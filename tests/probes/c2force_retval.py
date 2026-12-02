@@ -98,13 +98,20 @@ def c2force_retval_tests():
         j = _json.load(open(os.path.join(d, "v.json")))
     except (OSError, ValueError):
         j = {}
-    check("c2force return review: void sum derived to sum_r's bytes (s into eax) is REVIEW, exit 7, not MATCH; the "
-          "REVIEW line names eax and the void return; --json carries it",
-          (rc, bool(_re.search(r"^# REVIEW: retail returns a value in eax; our source returns void \(ret at \+0x\w+ "
+    got = (rc, bool(_re.search(r"^# REVIEW: retail returns a value in eax; our source returns void \(ret at \+0x\w+ "
                                r"\(last written at [0-9a-f,]+\);", out, _re.M)), "the code is the original's (bdiff 0)" in out,
            j.get("verdict"), j.get("bdiff"), (j.get("return_review") or {}).get("kind"),
-           len((j.get("return_review") or {}).get("review") or [])),
-          (7, True, True, "REVIEW", 0, "void", 1))
+           len((j.get("return_review") or {}).get("review") or []))
+    if c2build.name().startswith("15.00"):
+        # cl 15.00 unrolls sum's loop by 2 and gives it one more callee-saved accumulator than sum_r (ebx), which no
+        # register choice removes: the derive ends bdiff 7 (STUCK). The review still fires on the forced code (the
+        # REVIEW line, kind void); the verdict stays STUCK, never MATCH
+        check("c2force return review (15.00): void sum forced toward sum_r: the REVIEW line fires; STUCK (exit 5, the "
+              "unrolled loop's extra accumulator is no register choice), never MATCH",
+              (got[0], got[1], got[3], got[5], got[6]), (5, True, "STUCK", "void", 1))
+    else:
+        check("c2force return review: void sum derived to sum_r's bytes (s into eax) is REVIEW, exit 7, not MATCH; the "
+              "REVIEW line names eax and the void return; --json carries it", got, (7, True, True, "REVIEW", 0, "void", 1))
     # sum_r itself (an int return) forced to its own registers: eax is its return value, nothing to review
     rc, out = _c2f(src, "--func", "sum_r", "--asm-vs", orig, "--force", "reg:s=eax")
     check("c2force return review: an int function whose eax is its return value: no REVIEW, no NOTE, exit 0",
