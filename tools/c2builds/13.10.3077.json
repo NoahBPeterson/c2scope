@@ -2030,6 +2030,15 @@
     "-",
     "-"
    ]
+  },
+  "inline": {
+   "top": "107724b7",
+   "sict": "1078cf54",
+   "icgd": "1078d1aa",
+   "cc": "1078cfe9",
+   "cand": "eax",
+   "node": "99",
+   "nfl": "69"
   }
  },
  "absent_functions": [

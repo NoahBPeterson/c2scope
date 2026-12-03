@@ -32,8 +32,9 @@ Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Con
 `sswap:A,B` / `spill:VAR` / `pad:OFF=N` (test only; these three: "Slot pairs, spill, pad" below),
 `unspill:VAR` (a web c2 spilled for a benefit <= 0 kept in a register; "Constants" below),
 `hold:R:L1<L2[<..]` ("Schedule" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
-`headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below),
-`--derive KINDS` (with `--asm-vs`, default `swap,reg,slot,colour,unspill,scratch,order,fpreg,spill`; given with `--directives` /
+`headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below), `inline:[CALLER,]PATH=yes|no` / `inlinelog:` ("Inline
+decisions" below),
+`--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,slot,colour,unspill,scratch,order,fpreg,spill`; given with `--directives` /
 `--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
@@ -119,7 +120,8 @@ a SpillObvious look (spill). For fpreg and spill c2force writes the k of the `re
 translates it to the DLL's count (`dll_line`: fp_ordinals, spill_ordinals), so in a file `#k` means the regs row
 everywhere. A constant's lines count per name (`k0#2` the second sighting of the zero, `imm0#2` of any constant).
 `slot`, `corder` / `cwidth`, `csplit` / `cjoin` take no `#k` (`@IDX` names a frame element), `swap FUNC K` counts
-the function's operand sorts and a flow site's `L<a>#k` its k-th site of that pair: neither depends on the lines.
+the function's operand sorts and a flow site's `L<a>#k` its k-th site of that pair: neither depends on the lines; an
+`inline` line's `CALLEE#k` counts the sites with the same chain of enclosing sites ("Inline decisions").
 
 **Name limits** (the same in the DLL, FNMAX / VNMAX, and in c2force.py, FUNC_MAX / VAR_MAX): a FUNC of up to 1023
 characters (EASTL instantiations run to 797), a VAR of up to 255 (each name of a corder chain too), and the trace's
@@ -747,7 +749,7 @@ From davurphy's audit of c2force (items C1 to C5; their commits, ported 2026-12-
 derive and must tell its outcomes apart. All x86; with `--budget SEC` and `--jobs N` above they make one set of
 options:
 
-- **Kinds are checked.** `--derive` takes `swap,reg,slot,colour,unspill,scratch,flow,order,fpreg,spill`; an unknown
+- **Kinds are checked.** `--derive` takes `inline,swap,reg,slot,colour,unspill,scratch,flow,order,fpreg,spill`; an unknown
   name (a typo: `--derive scrach`) is exit 1 before any compile, and `--derive` without `--asm-vs` too. The run prints
   `# derive: KINDS` (with `not run: K (c2 B has no ... decision point)` for the kinds the build lacks) and `# kinds
   that ran: ...`; "nothing derived" quotes only what ran.
@@ -1865,6 +1867,179 @@ kept: un-hoists the first loop's `fild`, which the original hoists); 4 more tria
 merges with copies off) were renamed and scored again; the round ends at 31 / 11 with its own chains applied. Also fixed: `--write-directives` lost every flow line
 when another line was dropped as dead (the rewrite wrote only the other kinds): M&B's round-2 input of 0x494e40 had
 no `headmerge L35 off`.
+
+## Inline decisions: `inline FUNC PATH yes|no` (Mount & Blade request, 2026-12-02)
+
+```sh
+# the sites c2's inliner weighs in F, numbered as a line names them (nothing forced)
+uv run tools/c2force.py SRC --func F --force inlinelog: -- FLAGS
+# keep the second call of add1 in two a call; inline big into callbig although the cost model says no; check the run
+uv run tools/c2force.py tests/data/c2force/inline.c --func two --force 'inline:add1#2=no' \
+    --force 'inline:_callbig,big=yes' --run tests/data/c2force/inlinedrv.c -- /O2 /MT /Gy
+# a site inside inlined copies: the chain of enclosing sites (M&B 0x419e90)
+inline ??1resmgr@@QAE@XZ ??_Glod_mesh@rgl@@QAEPAXI@Z#1/??1lod_mesh@rgl@@QAE@XZ#1/??_I@YGXPAXIHP6EX0@Z@Z#1/??1mesh_list@rgl@@QAE@XZ#1 no
+# derived from the original's listing (the default --derive runs it first)
+uv run tools/c2force.py SRC --func F --asm-vs orig.s --write-directives F.c2force -- FLAGS
+```
+
+c2's inliner (inline.md) decides per call site whether the callee's IL is copied into the caller. That happens in
+the caller's own compile (`dop2_InitialOptsAndSetup` -> `Inline`), before Globopt, so it changes everything after it:
+every other kind's names (temps, webs, frame elements, lex numbers, flow sites) are those of the compile the inline
+lines give. Each line is one of c2's own choices at that site:
+
+- **`no`**: the call stays a call. Always legal: a call computes what the inlined copy computes. It applies to
+  `__forceinline` callees too (`fi` in the probe): the call is correct code, since c2 compiles every function c1xx
+  sends it out of line, an inline or `__forceinline` one included (inline.md rule 15; `_fi PROC` is in the forced
+  listing and the program runs equal); a callee whose body is in no object of the link would fail to link, never
+  run wrong.
+- **`yes`**: only the cost model is overridden. The answer of `InlCallGraphDecision` (ICGD: size, benefits, the
+  bloat term, `c > 450`, the catch-handler and zero-weight tests, `v < 74`, InlBadCandidate) becomes 1; every test c2
+  makes outside it still applies, and a site one of them stops is **refused** with the test:
+
+  | refusal | what kept the call (inline.md) |
+  |---|---|
+  | `not a candidate` | InlCallTupleIsCandidate never passed the call to the inliner: no site is logged. A callee with `try` / `__try`, varargs, `__declspec(noinline)`, its address taken, self-recursion, a class returned by value with a destructor, unwind state into a caller without EH state, an indirect or virtual call. Reported for a `yes` whose callee our listing calls directly; otherwise `not reached` |
+  | `depth` | ShouldInlineCallTuple rejected it before the cost model: the site's depth above its limit (`#pragma inline_depth`; probe `deep`, `inline_depth(0)`) or the recursion limit |
+  | `il-path` | the callee is not compiled yet (a call-graph back edge, inline.md rule 7): c2 decides on its IL size and, on that path's accept, a dllimport test; neither is forced (a limit of this kind, not a claim that the site is illegal) |
+  | `later` | ICGD said yes (or was forced to), then GetCandidateInsertionPoint / GetInlinee / ShouldInlineInlinee / InlineInlinee kept the call: an `_alloca` callee (probe `al`), the callee's frame size, the IL budget |
+
+  Why ICGD is the line: everything in it weighs code size against speed (c2 inlines the same callee at a cheaper
+  site, and `__forceinline` skips all of it, inline.md rule 5); everything outside it is about whether the copy can
+  be made at all.
+
+**Sites and numbering.** A site is one ShouldInlineCallTuple call: the inliner weighing one direct call, at depth D
+(1: the call is in FUNC's own IL; D: inside a copy inlined at depth D-1). `CALLEE#k` is the k-th site of CALLEE
+among the sites with the same chain of enclosing sites, in the order c2 weighs them: its IL order (the source order of
+the calls; several in one statement in the order c1xx emits them), each inlined site's own sites right after it
+(inline.md "Forcing one site"). PATH is that chain, `A#i/B#j/CALLEE#k`. So the numbers depend on nothing a line
+forces: a `no` on `inner#1` removes `inner#1/add1#1` from the compile but leaves `inner#2/add1#1` its name. A PATH of
+one name without `#k` (`inline F add1 no`) is a plain line: every site of that callee at any depth; any other PATH
+names one chain of exactly its length. For a site the first line with a `#k` or a chain decides, else the first
+plain line (the `#k` rule of the other kinds). Names are c2's decorated names (`_f` for C; `f` matches `_f`); FUNC is
+the function being compiled, as for every kind, and may be another function than `--func` (`--force
+inline:CALLER,PATH=yes|no`; without CALLER it is --func's). Limits: FUNC and each callee name 1023 characters, PATH
+4095 and 32 sites, depth 64, 8192 distinct (chain, callee) pairs a function, 512 inline lines; a line past one is
+`bad`, never cut. `--force inlinelog:` (`inlinelog FUNC`) prints the sites and their numbers without forcing
+anything; `c2inline.py` (13.10) prints the same name on each row.
+
+**The report** (one line per directive; `# c2force N applied|same|refused FUNC inline SITE yes|no: why` per site in
+the log, `# c2force inline-site FUNC SEQ PATH depth D limit L line N cost yes|no|- sict 0|1 -> inline|call` per site
+weighed):
+
+```text
+  inline add1#2                               no  applied  1 site(s): _add1#2 (c2 inlines it (the cost model said yes), kept a call)
+  inline big                                  yes applied  1 site(s): _big#1 (inlined (the cost model said no))
+  inline al                                   yes REFUSED  _al#1: later: a test after the cost model kept the call (...)
+  inline inner                                yes REFUSED  _inner#1: depth: rejected before the cost model (depth 1, limit 0: ...)
+  inline va                                   yes REFUSED  not a candidate: c2 never weighed a call to va in _callva: ...
+  inline fi                                   no  applied  1 site(s): _fi#1 (c2 inlines it (before the cost model: __forceinline), kept a call)
+  inline inner#2/add1                         no  applied  1 site(s): _inner#2/_add1#1 (c2 inlines it (...), kept a call)
+```
+
+`same` (c2's own choice at every site the line reached), `refused` and `not reached` lines are left out of
+`--write-directives` as `# SAME:` / `# REFUSED:` / `# NOT REACHED:` comments with the reason, so a check that
+requires every line applied (M&B c2force_chk) passes on the written file. "Unforced" in the report (the listing
+comparison, `--run`, the return-value review) is stock c2: with inline lines, c2force compiles the function once
+without them first.
+
+**How [C].** Four entry hooks per build (table key `force.inline`: `top`, `sict`, `icgd`, `cc`, and `cand`, `node`,
+`nfl`), all four or none, added only to a compile whose directive file has an inline line:
+
+| build | Inline (`top`) | ShouldInlineCallTuple (`sict`, CANDIDATES in) | InlCallGraphDecision | ConsiderCandidate | callee node / flags |
+|---|---|---|---|---|---|
+| 13.10.3052 | 1077a716 | 1078e0c2 (eax) | 1078e318 | 1078e157 | SYM+0x99 / +0x69 |
+| 13.10.3077 | 107724b7 | 1078cf54 (eax) | 1078d1aa | 1078cfe9 | SYM+0x99 / +0x69 |
+| 14.00.50727.762 | 10b69110 | 10b69e90 (edi) | 10b6a040 | 10b69860 | SYM+0x88 / +0x50 |
+| 15.00.30729.1 | 510b00d0 | 510b0f20 (edi) | 510b10d0 | 510b0830 | SYM+0x88 / +0x50 |
+
+At Inline's entry the DLL takes the function's name (`_CurFunc` names the inlinee while a copy is made, so it cannot
+be read later) and starts the numbering afresh. ConsiderCandidate's entry opens a site; SICT's entry names it (the
+callee: the call tuple at CANDIDATES+4, its leaf at +0x28, the SYM at leaf+0x18 for a leaf of kind 4, else through
+leaf+0x18 -> +8 -> +0; the depth and limit: stack arguments 2 and 3) and finds its line. Exit frames (the flow
+points' mechanism) read and change the answers: ICGD's return becomes 1 for `yes`, SICT's becomes 0 for `no`, and
+ConsiderCandidate's return (1: inlined) gives the outcome and the report line. Nothing is skipped: each function runs
+as c2 runs it, and only a return value changes, to the other answer c2 itself gives there. `--hookchk` checks each
+build: the four entries are the index's functions of those names, SICT reads `[cand+4]`, then `+0x28` and `cmp byte
+[..+8], 4` within its first 16 instructions, reads the node and flags offsets and calls ICGD, ConsiderCandidate calls
+SICT, and nothing branches into the displaced bytes. A traced compile with c2inline's hooks on these entries turns the
+inline lines off (`overlap a traced hook`).
+
+**Order and stage interactions.**
+- **Top-down decisions inside one compile.** Inlining a site adds its body's sites (weighed at depth D+1, rule 6) and
+  raises the caller's instruction count, the bloat term of every later site (inline.md "Reasons" 5); a `no` removes
+  them. The numbering does not move, but a later site's cost-model numbers can, so a site c2 inlined beside a forced
+  one may come out the other way: each compile's report says per site what happened (`applied` / `same`).
+- **Bottom-up across functions.** c2 compiles callees first (rule 1) and the cost model weighs a callee's *compiled*
+  size, which includes what was inlined into it. A line for another function G (`inline G X no`) changes G's own
+  body and so the size every later caller weighs at its sites of G. It does not reach the copies of G already
+  inlined elsewhere: a copy is G's IL from before its own inlining (rule 6), and its sites are re-decided in the
+  caller's compile, named there by a PATH under the caller (`A#i/X#k`). That is why M&B 0x419e90's line names
+  ~resmgr, not ~lod_mesh.
+- **LTCG / PGO** (`PtInl*`, `PogoInline*`): not covered; the PGO branch inside SICT is not forced.
+
+**The derive (`inline`, first in the default set).** With `--asm-vs`, before every other kind: the stock compile logs
+every site, and rounds of trial compiles look for the lines. Candidates: from an alignment of our instructions with
+the original's (calls matched as calls whatever the target, registers and numbers masked), a call only the original
+makes asks for `no` on a site ours inlined, and a direct call only ours makes for `yes` on a site of that callee the
+cost model kept a call. Calls often pair up across an inlined copy (0x426a30: the original's call to _Pop_heap_0
+pairs with ours to _Adjust_heap inside the inlined _Pop_heap_0; 0x419e90: the original's ~mesh_list call with a
+`delete` of ours), so when ours is longer the derive also tries plain `no` lines for the inlined callees that have a
+body (3 or more instructions in their out-of-line copy in our listing), nearest the length difference first, and the
+inlined depth-1 sites, largest callee first (`yes` lines for the kept calls when ours is shorter). Each round compiles
+up to 8 candidates and keeps the one with the lowest (rdiff, bdiff) among those that do not move the call counts
+further apart: a trial that does is out whatever the rest says (a `no` on a tiny iterator accessor lowered bdiff 92
+-> 82 on 0x426a30 with two calls more), but fewer calls apart is no merit of its own (0x419e90: `??_Glod_mesh no`
+brought the counts to 19 / 19 by accident with rdiff 37, `??1mesh_list no` left them 2 apart with rdiff 21: the
+source's other difference adds calls). rdiff (register-blind) comes before bdiff because the registers are derived
+only after the inline lines (0x426a30's `_Pop_heap_0#1 no`: rdiff 26 -> 16 while bdiff rose 92 -> 127). At most 16
+trial compiles. Then the inline lines go to every
+later compile (`C2FORCE_MORE`, before the flow lines), the base is compiled again with them, the eligibility check
+runs on that compile, and every other kind is derived on it. The written file has the inline lines first.
+`--minimize` keeps them (they are not among the lines it tries: as the flow lines, they reach every compile). A later
+round (`--rounds`, `--directives F --derive ...`) compiles the given inline lines, derives inline again on top of
+them, and when that adds a line the given lines of the other kinds are dropped (their names belong to the compile
+without it) and derived again on the new compile (`# the inline derive changed the inline lines ...`). The
+return-value review and the rest of the report run on the forced compile as for every kind; the review's "unforced"
+side is the compile with only the inline lines forced, since it asks whether a forced *pick* left a value at the
+`ret` (callbig with big inlined ends with an inlined temporary in edx, which the stock call clobbers: compared with
+stock it read as REVIEW). When the calls or branches still differ after the inline lines, the other kinds are not
+derived, but the inline lines are forced, reported and written (`# NOT ELIGIBLE for the other kinds, with the inline
+lines forced`; verdict STUCK, not exit 4).
+
+**Validation.** tests/probes/c2force_inline.py (tests/data/c2force/inline.c, inlinedrv.c), identical on 13.10.3052,
+13.10.3077, 14.00 and 15.00: the outcomes in the report above, the forced listing (two calls add1 once, callbig no
+longer calls big, callfi calls fi, nest calls add1 once), the run (70 lines EQUAL), the written file (4 lines, 3
+`# REFUSED:`), and the derive: from the bytes of a forced compile alone it finds `inline _two _add1#2 no` (3 trials:
+#1, #2, the plain line; bdiff 6 -> 0) and `inline _callbig _big#1 yes`, both MATCH, kept by `--minimize`.
+
+**Mount & Blade (cl 13.10.3052, `/O2 /MT /Gy /TP`, the module sources of their tree; aligned bdiff / rdiff of our
+listing against the original's bytes, local wine).**
+
+| row | stock | full derive, no inline (before) | the inline derive's line | inline line, the other kinds derived on it (after) |
+|---|---|---|---|---|
+| 0x419e90 resmgr::~resmgr | 258 / 58; calls 22 / 19, branches 30 / 24 | NOT ELIGIBLE (exit 4); with `--force-eligible`: 219 / 57 (3 reg / slot lines applied, 6 refused) | `inline ??1resmgr@@QAE@XZ ??1mesh_list@rgl@@QAE@XZ no` (the one ~mesh_list site, depth 4: `??_Glod_mesh#1/??1lod_mesh#1/??_I#1/??1mesh_list#1`) | 188 / 21 with the line alone (calls 21 / 19, branches 26 / 24: still not eligible); `--force-eligible`: the other kinds derived on it add nothing (5 refused, 2 partly), 188 / 21 |
+| 0x426a30 std::_Sort (sort_range) | 92 / 26 | 44 / 22 (STUCK) | `inline ?sort_range@@... ??$_Pop_heap_0@...#1 no` (the depth-1 site: ours now calls _Pop_heap_0 as the original does, instead of inlining it and calling _Adjust_heap) | 127 / 16 with the line alone (branches 9 / 10: not eligible); `--force-eligible`: 4 reg lines and order chains on it, **31 / 9** (STUCK: 5 instructions on one side, registers) |
+
+~resmgr: the line is what c2inline's v 73 against 74 asked for (inline.md, M&B's note: "no source shape adds 2 to
+d'"), and it takes the aligned figure from 258 to 188 and rdiff from 58 to 21; what is left is the row's second,
+independent difference (lane 10's per-type `delete[]` switch against the original's one virtual vector-deleting call:
+3 calls and 2 branches more), which no choice of c2's changes. The derive's first round (8 trials, plain lines of the
+callees by body size) also found `??_Glod_mesh@rgl@@QAEPAXI@Z no`, which brings the call counts to 19 / 19 by accident
+(rdiff 37): kept by an earlier version of the score (call distance first), rejected by the final one (the calls may not
+move apart; among the rest the lower rdiff). _Sort: the `no` loses one conditional branch (ours 9, the original 10),
+so the original's `if (1 < last - first)` guard around the call, or the inlined pop_heap's own, is a source difference
+left for M&B; with it, the register and order derive gets to 31 (from 44 without the line). The derive's earlier
+version (bdiff first) had rejected this line (bdiff 92 -> 127 before the registers move) and kept a `no` on an
+iterator `operator-` that lowered bdiff to 82 with two calls more: the reasons for the final score.
+
+**Limits.**
+- **cl 17.00 x64: not ported.** Its SICT has another shape (CANDIDATES in ecx, the callee leaf at tuple+0x30, its
+  kind at +0xc, the SYM at +0x24, the depth in stack argument 1), and 17.00's c2 compiles functions on worker threads,
+  so the DLL's per-function inline state (one site stack, one numbering) would have to be per thread; the x64 c2force
+  (`main64`) also has no phase that runs a kind before the base compile. Both are work, not a blocker.
+- `yes` on an `il-path` site (a call-graph back edge) is refused: forcing it would mean entering SICT's IL-size path
+  past its budget while keeping its dllimport test.
+- A line changes only the function it names; a callee's out-of-line body changes the size its callers weigh (above).
 
 ## x64: cl 17.00 NColor (milestone 3)
 

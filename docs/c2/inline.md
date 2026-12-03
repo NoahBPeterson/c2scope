@@ -535,6 +535,40 @@ Not covered: whether 14.00/15.00 use the same walk (rule 1 was seen there; the c
 were not tried), `/GL` (the order is then the linker's), `#pragma inline_depth` / `inline_recursion` and `-vol`,
 and what the `FUNC+0x20 & 0x400000` skip in `CgBottomUpOrder` is.
 
+### Forcing one site: c2force `inline FUNC PATH yes|no` (2026-12-02)
+
+c2force (c2force.md "Inline") forces the decision per call site on 13.10.3052, 13.10.3077, 14.00 and 15.00. What it
+relies on, read in the code of all four builds and seen in traces **[C]**:
+
+- **The decision points.** `ConsiderCandidate` calls `ShouldInlineCallTuple` (SICT) once per candidate, at its start
+  (the only call site of SICT on each build); SICT is the whole yes/no for that site: the leaf kind, the PGO path, the
+  depth test (`depth > limit`, stack arguments 2 and 3), `__forceinline` (SSR flag 0x2000: yes before the cost model),
+  the IL-size path when the callee has no ready call-graph node (13.10 SYM+0x99 / flags +0x69; 14.00 and 15.00
+  +0x88 / +0x50; ready = flags bit 1 set and bit 4 clear), else `InlCallGraphDecision` (ICGD, its only caller is SICT),
+  whose answer SICT returns as it is. After SICT says yes, ConsiderCandidate runs GetCandidateInsertionPoint,
+  GetInlinee (`_alloca`, the callee's frame size, InlineeIsTooBig), ShouldInlineInlinee and InlineInlinee, any of which
+  keeps the call; its return is 1 when the call was inlined. The candidate filter (InlCallTupleIsCandidate, rule 2
+  and "Reasons" 1) runs before, so a call it rejects never reaches SICT.
+- **Which tests are cost and which are legality.** Everything inside ICGD weighs bytes against speed: `c > 450`, the
+  early accept, the bloat term, the catch-handler flag (a site in a handler with d >= 14: tiny callees are inlined
+  there, so a handler is no correctness barrier), a block weight of 0, `v < 74`, and InlBadCandidate (rule 8a; on
+  13.10 called at ICGD's end). `__forceinline` skips all of it (rule 5): every site c2 rejects there could be
+  inlined correctly, so c2force's `yes` overrides ICGD's answer only. Outside ICGD the tests stay: the candidate
+  filter (EH callees, varargs, noinline, address taken, recursion, class returns), the depth / recursion limits, the
+  IL-size path of a callee not compiled yet (also a dllimport test on its accept path), and GetInlinee's family.
+- **Visit order.** Sites are weighed in IL order (GetInlineCandidates, rule 8), and an inlined site's own sites are
+  weighed inside its ConsiderCandidate, before the next site of the enclosing level: `nest` (`inner(x) + inner(x+5)`,
+  inner calling add1) logs inner#1, inner#1/add1#1, inner#2, inner#2/add1#1 (tests/data/c2force/inline.c). So a
+  depth-D site's enclosing site is the last depth-(D-1) site weighed before it, which is what c2force's PATH names.
+- **`_CurFunc` is not the function being compiled during Inline**: while a copy is made it names the inlinee (`two`'s
+  second add1 site was logged under `_add1` by c2inline's `g_CurFunc` spec). The function is read at Inline's entry.
+- **The depth limit SICT compares with** is 16 at every site of a plain compile (traced on 13.10.3052; 14.00 and 15.00 read the same arguments), and
+  `#pragma inline_depth(n)` sets it to n for the depth-1 sites only: under `inline_depth(1)` a depth-2 site still
+  had limit 16 and was inlined; `inline_depth(0)` stops the depth-1 sites ("decided before the cost model").
+
+c2inline.py prints each row's site name on a second line (`site _inner#2/_add1#1  (c2force: inline _nest ...)`),
+the same numbering c2force uses.
+
 ---
 
 ## Probes

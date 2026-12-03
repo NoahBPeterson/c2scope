@@ -1942,6 +1942,15 @@
     "-",
     "-"
    ]
+  },
+  "inline": {
+   "top": "510b00d0",
+   "sict": "510b0f20",
+   "icgd": "510b10d0",
+   "cc": "510b0830",
+   "cand": "edi",
+   "node": "88",
+   "nfl": "50"
   }
  },
  "absent_functions": [

@@ -147,11 +147,21 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                            # `on` for headmerge / crossjump / ftail / blockmove: they have no size
                                            # rule, so a site they skipped has code that differs (refused; `c2trace.py
                                            # merges SRC --func F --pairs` says per site which test failed)
+    inline  FUNC CALLEE[#k] yes|no  # x86 (13.10, 14.00, 15.00): the inliner's choice at one call site, before
+                                    # Globopt. no: the call stays a call (always legal, __forceinline too); yes:
+                                    # only the cost model is overridden, and a site c2 stops for another reason is
+                                    # refused with it (not a candidate, depth, il-path, later: _alloca, frame size).
+                                    # #k counts the callee's sites with the same enclosing chain; a site inside
+                                    # inlined copies is A#i/B#j/CALLEE#k. `inlinelog FUNC` (--force inlinelog:)
+                                    # lists every site as a line names it. Every other kind is named on the compile
+                                    # these lines give: the derive does inline first (kind `inline`, default)
 
 Workflow:
 
 1. Use it last, on a draft whose instruction count and shape already match (icount, aligned diff with registers
-   masked). It cannot fix a missing instruction, a different block, a frame size or an instruction choice.
+   masked). It cannot fix a missing instruction, a different block, a frame size or an instruction choice. One shape
+   difference it can force: a call the original makes where ours inlines the callee, or the reverse (`inline`; the
+   default derive tries it first, `# inline derive against ...`, and `c2inline.py` says why c2 chose as it did).
 2. Derive, minimize and write the file in one run, with the original's listing and the row's own flags:
    `uv run tools/c2force.py --c2 BUILD SRC --func DECORATED --asm-vs orig.s --write-directives F.c2force --minimize
    --keep K -- FLAGS`. x64: `--c2 17.00 --image GAME.exe --va 0xVA --size N` instead of `--asm-vs` (no `--minimize`

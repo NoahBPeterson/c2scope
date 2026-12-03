@@ -143,6 +143,13 @@ def force_point(kind="reg"):
 # the flow points' numbers in c2trace.dll (force_flow)
 FLOW_POINTS = (("tail", 1), ("walk", 2), ("size", 3), ("copy", 4), ("move", 5), ("jcchead", 6), ("dohead", 7),
                ("ftail", 8), ("cross", 9))
+# c2force inline decisions (docs/c2/c2force.md "Inline"): the points' numbers in c2trace.dll (force_inline). Table key
+# force.inline: top (Inline's entry), sict (ShouldInlineCallTuple's entry), icgd (InlCallGraphDecision's entry), cc
+# (ConsiderCandidate's entry), cand (where SICT has the CANDIDATES), node / nfl (the callee SYM's call-graph node and
+# flags offsets: the node is ready when bit 1 of the flags is set and bit 4 clear). 14.00.50727.762 (inline.obj):
+FORCE14["inline"] = {"top": "10b69110", "sict": "10b69e90", "icgd": "10b6a040", "cc": "10b69860", "cand": "edi",
+                     "node": "88", "nfl": "50"}
+INLINE_POINTS = (("top", 1), ("sict", 2), ("icgd", 3), ("cc", 4))
 
 
 def force_file(force=None):
@@ -892,6 +899,7 @@ static void ffload(char *line, int n);        /* c2force x87 stack or memory (T3
 static void fbload(char *line, int n);        /* c2force spill, below */
 static void feload(char *line, int n);        /* c2force colour membership (csplit, cjoin), below */
 static void flload(char *line, int n);        /* c2force cross-block placement, below */
+static void inload(char *line, int n);        /* c2force inline decisions, below */
 static void fload(void) {
     static char line[32768];                    /* a corder line of 256 names (M&B 0x49fa10: 111) */
     char path[MAX_PATH], fn[FNMAX], var[VNMAX], rg[16], kw[16];
@@ -908,6 +916,9 @@ static void fload(void) {
             out("# c2force %d bad (a line longer than %d characters)\n", nfdir, (int)sizeof line - 1); nfdir++; continue;
         }
         if (sscanf(line, "%15s", kw) != 1 || kw[0] == '#') continue;
+        if (!strcmp(kw, "inline") || !strcmp(kw, "inlinelog")) {   /* its own limits: callee names up to FNMAX - 1 */
+            inload(line, nfdir); nfdir++; continue;
+        }
         {   /* FUNC (the second word) longer than FNMAX - 1: one bad line, not a FUNC cut short whose rest is read as
              * VAR (audit B4: a 300-character FUNC was cut at 255 and never applied, silently) */
             const char *w = line + strspn(line, " \t");
@@ -2552,6 +2563,218 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
     }
 }
 
+/* c2force inline decisions (docs/c2/c2force.md "Inline", docs/c2/inline.md): per call site, before Globopt.
+ *   inline FUNC PATH yes|no     FUNC: the function being compiled (as for every kind); PATH: CALLEE[#k] or
+ *                               A[#i]/B[#j]/.../CALLEE[#k] (a site inside inlined copies: the chain of enclosing sites)
+ *   inlinelog FUNC              nothing forced: every site the inliner weighs in FUNC is logged
+ * A site is one ShouldInlineCallTuple (SICT) call: the inliner weighing one call, at depth D (1: the call is in FUNC's own
+ * IL; D: in a copy inlined at depth D-1). Numbering: CALLEE#k is the k-th site of CALLEE among the sites with the same
+ * enclosing chain, in the order c2 weighs them (IL order; a nested site right after the site whose copy holds it); so a
+ * forced site changes no other site's number, nested sites of a site forced `no` are simply never weighed. A one-segment
+ * PATH without #k matches every site of CALLEE at any depth (a plain line); any other PATH matches one chain of exactly
+ * its length. For a site the first specific line decides, else the first plain line.
+ *   no   SICT's answer becomes 0 at its exit (the call stays a call: always correct code; a __forceinline callee too)
+ *   yes  only InlCallGraphDecision's answer (the cost model) becomes 1 at its exit; every test c2 makes outside it
+ *        still applies: the candidate filter (never a site), the inline depth / recursion limits and the IL-size path of
+ *        a callee not compiled yet (SICT returns 0 before the cost model: refused depth / il-path), and the tests after
+ *        SICT (GetCandidateInsertionPoint, GetInlinee: _alloca, frame size, ...: refused later)
+ * The cfg: finl <hook id> <point> <cand loc> <node off> <flags off>: point 1 Inline's entry (the function's name: c2's
+ * _CurFunc names the inlinee while a copy is made), 2 SICT's entry (cand loc: the CANDIDATES; s2 depth, s3 depth limit;
+ * the callee's call-graph node at SYM+<node off>, ready when bit 1 of SYM+<flags off> is set and bit 4 clear), 3
+ * InlCallGraphDecision's entry, 4 ConsiderCandidate's entry (its return: the call was inlined). 2-4 get an exit frame. */
+#define MAXIN 512
+#define MAXISEG 32
+#define MAXIDEP 64
+#define INHASH 16384
+typedef struct { int n; char func[FNMAX]; int yes, nseg, plain, log; char path[4096]; char *seg[MAXISEG]; int k[MAXISEG]; } INDir;
+static INDir indir[MAXIN]; static int nindir;
+static int inpt[MAXHOOK]; static FLoc incand; static int INNODE = 0x99, INFL = 0x69;
+static char intop[FNMAX]; static int inon;
+static char inlname[MAXIDEP + 1][FNMAX]; static int inlk[MAXIDEP + 1]; static unsigned __int64 inlh[MAXIDEP + 1];
+static unsigned __int64 inkey[INHASH]; static int incnt[INHASH], inused[INHASH], ninused, infull;
+typedef struct { int depth, lim, dir, node, icgd, sict, fyes, fno, seq; } InSite;
+static InSite instk[MAXDEPTH]; static int ninstk, inseq, inline1[MAXIDEP + 1];
+static void inload(char *line, int n) {           /* inline FUNC PATH yes|no | inlinelog FUNC */
+    char kw[16], *w[4], *p, *h; int nw = 0; INDir *d;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))      /* '#k' in PATH is not a comment: one after a blank is */
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    for (p = strtok(line, " \t\r\n"); p && nw < 4; p = strtok(NULL, " \t\r\n")) w[nw++] = p;
+    if (nindir >= MAXIN) { out("# c2force %d bad (too many inline lines: at most %d)\n", n, MAXIN); return; }
+    if (nw < 2) { out("# c2force %d bad\n", n); return; }
+    strncpy(kw, w[0], sizeof kw - 1); kw[sizeof kw - 1] = 0;
+    if (strlen(w[1]) > FNMAX - 1) { out("# c2force %d bad (FUNC longer than %d characters)\n", n, FNMAX - 1); return; }
+    d = &indir[nindir];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, w[1]);
+    if (!strcmp(kw, "inlinelog")) {
+        if (nw != 2) { out("# c2force %d bad\n", n); return; }
+        d->log = 1; nindir++;
+        out("# c2force %d directive inlinelog %s\n", n, d->func);
+        return;
+    }
+    if (nw != 4 || (strcmp(w[3], "yes") && strcmp(w[3], "no"))) { out("# c2force %d bad\n", n); return; }
+    if (strlen(w[2]) > sizeof d->path - 1) { out("# c2force %d bad (a PATH longer than %d characters)\n", n, (int)sizeof d->path - 1); return; }
+    d->yes = !strcmp(w[3], "yes");
+    strcpy(d->path, w[2]);
+    for (p = d->path; p && *p; ) {                 /* NAME[#k] segments, '/' between */
+        char *e = strchr(p, '/'), *k;
+        if (e) *e = 0;
+        if (d->nseg >= MAXISEG) { out("# c2force %d bad (a PATH of more than %d sites)\n", n, MAXISEG); return; }
+        k = strchr(p, '#');
+        d->k[d->nseg] = 0;
+        if (k) { *k = 0; d->k[d->nseg] = atoi(k + 1); if (d->k[d->nseg] < 1) { out("# c2force %d bad (#k from 1)\n", n); return; } }
+        if (!*p || strlen(p) > FNMAX - 1) { out("# c2force %d bad (a callee name empty or longer than %d characters)\n", n, FNMAX - 1); return; }
+        d->seg[d->nseg++] = p;
+        p = e ? e + 1 : NULL;
+    }
+    if (!d->nseg) { out("# c2force %d bad\n", n); return; }
+    d->plain = d->nseg == 1 && !d->k[0];
+    out("# c2force %d directive inline %s %s %s\n", n, d->func, w[2], w[3]);
+    nindir++;
+}
+static int inname(const char *want, const char *nm) {   /* a directive's name against c2's: `f` matches `_f` too */
+    return !strcmp(want, nm) || (nm[0] == '_' && !strcmp(want, nm + 1));
+}
+static unsigned __int64 infnv(unsigned __int64 h, const char *s, int k) {
+    while (*s) { h ^= (BYTE)*s++; h *= 0x100000001b3ULL; }
+    h ^= 0xff; h *= 0x100000001b3ULL;
+    h ^= (unsigned __int64)k; h *= 0x100000001b3ULL;
+    return h;
+}
+static int inbump(unsigned __int64 key) {          /* sites so far with this enclosing chain and callee (+1) */
+    unsigned q = (unsigned)(key ^ (key >> 29)) & (INHASH - 1); int m;
+    for (m = 0; m < INHASH; m++, q = (q + 1) & (INHASH - 1)) {
+        if (incnt[q] && inkey[q] == key) return ++incnt[q];
+        if (!incnt[q]) {
+            if (ninused >= INHASH / 2) { infull = 1; return 0; }
+            inkey[q] = key; incnt[q] = 1; inused[ninused++] = q;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int infind(int dep) {                       /* the line that decides this site (lname/lk 1..dep), or -1 */
+    int q, i, pass;
+    for (pass = 0; pass < 2; pass++)
+        for (q = 0; q < nindir; q++) {
+            INDir *d = &indir[q];
+            if (d->log || !inname(d->func, intop) || d->plain != pass) continue;
+            if (d->plain) { if (inname(d->seg[0], inlname[dep])) return q; continue; }
+            if (d->nseg != dep) continue;
+            for (i = 0; i < dep && inname(d->seg[i], inlname[i + 1]) && (!d->k[i] || d->k[i] == inlk[i + 1]); i++) ;
+            if (i == dep) return q;
+        }
+    return -1;
+}
+static char *inpath(int dep, char *buf, int max) {
+    int i, m = 0;
+    buf[0] = 0;
+    for (i = 1; i <= dep && m < max - 40; i++)
+        m += _snprintf(buf + m, max - m - 1, "%s%s#%d", i > 1 ? "/" : "", inlname[i], inlk[i]);
+    buf[max - 1] = 0;
+    return buf;
+}
+static void inframe(int h, DWORD *stk) {           /* the return of this call goes through an exit stub (inexit) */
+    DWORD esp0 = (DWORD)stk, tid = GetCurrentThreadId(); int k, me = thr(); static int hint;
+    for (k = 0; k < MAXDEPTH; k++)
+        if (frames[k].tid == tid && frames[k].esp <= esp0) { frames[k].tid = 0; tdep[me]--; }
+    for (k = 0; k < MAXDEPTH && frames[(hint + k) % MAXDEPTH].tid; k++) ;
+    if (k < MAXDEPTH) {
+        int slot = (hint + k) % MAXDEPTH;
+        Frame *f = &frames[slot];
+        hint = slot + 1;
+        f->hook = h; f->esp = esp0; f->ret = stk[0]; f->tid = tid; f->d = tdep[me];
+        for (k = 0; k < NSAVE; k++) f->save[k] = 0;
+        stk[0] = (DWORD)(exits + 10 * slot);
+        tdep[me]++;
+    }
+}
+static void force_inline(int h, Regs *r, DWORD *stk) {
+    int pt = inpt[h], q;
+    if (pt == 1) {                                 /* Inline's entry: a new function; its sites are numbered afresh */
+        for (q = 0; q < ninused; q++) incnt[inused[q]] = 0;
+        ninused = 0; infull = 0; ninstk = 0; inon = 0; inseq = 0;
+        if (!nindir || !fcurname(intop, sizeof intop)) { intop[0] = 0; return; }
+        for (q = 0; q < nindir; q++)
+            if (inname(indir[q].func, intop) || (indir[q].log && !strcmp(indir[q].func, "*"))) inon = 1;
+        return;
+    }
+    if (!inon) return;
+    if (pt == 4) {                                 /* ConsiderCandidate: a site begins (SICT names it) */
+        InSite *s;
+        if (ninstk >= MAXDEPTH) return;
+        s = &instk[ninstk++];
+        memset(s, 0, sizeof *s);
+        s->depth = -1; s->dir = -1; s->icgd = -1; s->sict = -1;
+        inframe(h, stk);
+        return;
+    }
+    if (pt == 2) {                                 /* SICT: the site's callee and depth */
+        DWORD cand = *flocp(&incand, r, stk), tup = rd(cand + 4), leaf = rd(tup + 0x28), sym, nm;
+        int dep = (int)stk[2]; unsigned __int64 key; InSite *s = ninstk ? &instk[ninstk - 1] : NULL;
+        if (!s || s->depth != -1 || dep < 1 || dep > MAXIDEP || infull) return;
+        sym = rb(leaf + 8) == 4 ? rd(leaf + 0x18) : rd(rd(rd(leaf + 0x18) + 8));
+        nm = sym ? rd(sym + 4) : 0;
+        if (!nm || !rstr(nm, inlname[dep], FNMAX)) strcpy(inlname[dep], "?");
+        key = infnv(dep > 1 ? inlh[dep - 1] : 0xcbf29ce484222325ULL, inlname[dep], 0);
+        inlk[dep] = inbump(key);
+        if (!inlk[dep]) { if (infull) out("# c2force inline %s: more than %d sites, the rest not named\n", intop, INHASH / 2); return; }
+        inlh[dep] = infnv(key, "", inlk[dep]);
+        inline1[dep] = (int)(rd(tup + LLINE) & 0xffff);  /* the call's line (relative to the function) */
+        s->depth = dep; s->lim = (int)stk[3]; s->seq = ++inseq;
+        s->node = sym && rd(sym + INNODE) && (rd(sym + INFL) & 2) && !(rd(sym + INFL) & 0x10);
+        s->dir = infind(dep);
+        inframe(h, stk);
+        return;
+    }
+    if (pt == 3 && ninstk && instk[ninstk - 1].depth > 0) inframe(h, stk);   /* the cost model */
+}
+static void inexit(int h, Regs *r) {
+    int pt = inpt[h]; InSite *s = ninstk ? &instk[ninstk - 1] : NULL;
+    char pb[8192];
+    if (!s) return;
+    if (pt == 3) {                                 /* InlCallGraphDecision returned: `yes` overrides a cost-model no */
+        s->icgd = r->eax != 0;
+        if (s->dir >= 0 && indir[s->dir].yes && !r->eax) { r->eax = 1; s->fyes = 1; }
+        return;
+    }
+    if (pt == 2) {                                 /* SICT returned: `no` keeps the call */
+        s->sict = r->eax != 0;
+        if (s->dir >= 0 && !indir[s->dir].yes && r->eax) { r->eax = 0; s->fno = 1; }
+        return;
+    }
+    if (pt == 4) {                                 /* ConsiderCandidate returned: the site's outcome */
+        int fin = r->eax != 0, own = s->fyes ? 0 : s->sict;
+        ninstk--;
+        if (s->depth < 1) return;
+        inpath(s->depth, pb, sizeof pb);
+        out("# c2force inline-site %s %d %s depth %d limit %d line %d cost %s sict %d -> %s\n", intop, s->seq, pb,
+            s->depth, s->lim, inline1[1], s->icgd < 0 ? "-" : s->icgd ? "yes" : "no", own, fin ? "inline" : "call");
+        if (s->dir >= 0) {
+            INDir *d = &indir[s->dir];
+            if (!d->yes && s->fno)
+                out("# c2force %d applied %s inline %s no: c2 inlines it (%s), kept a call\n", d->n, intop, pb,
+                    s->icgd > 0 ? "the cost model said yes" : "before the cost model: __forceinline");
+            else if (!d->yes)
+                out("# c2force %d same %s inline %s no: already a call (c2's own choice)\n", d->n, intop, pb);
+            else if (fin && s->fyes)
+                out("# c2force %d applied %s inline %s yes: inlined (the cost model said no)\n", d->n, intop, pb);
+            else if (fin)
+                out("# c2force %d same %s inline %s yes: c2 inlines it already\n", d->n, intop, pb);
+            else if (own || s->fyes)
+                out("# c2force %d refused %s inline %s yes: later: a test after the cost model kept the call "
+                    "(GetCandidateInsertionPoint / GetInlinee / ShouldInlineInlinee / InlineInlinee: _alloca, the "
+                    "callee's frame size, ...)\n", d->n, intop, pb);
+            else if (s->node)
+                out("# c2force %d refused %s inline %s yes: depth: rejected before the cost model (depth %d, limit "
+                    "%d: #pragma inline_depth, or the recursion limit)\n", d->n, intop, pb, s->depth, s->lim);
+            else
+                out("# c2force %d refused %s inline %s yes: il-path: the callee is not compiled yet (a call-graph "
+                    "back edge): c2 decides on its IL size and a dllimport test, which are not forced\n", d->n, intop, pb);
+        }
+    }
+}
+
 /* c2force scratch picks (ticket T32, docs/c2/c2force.md "Scratch"): RegAssign's register for a named tmpreg (regalloc.md
  * section 6), as an oracle. Directive `scratch FUNC tN[#k] REG [keep]`: temp tN (SYM+0x1c; #k: its k-th pick) gets REG.
  * The point is RegAssign's preference test (after the preference is derived, before the cursor is read): REG becomes
@@ -2680,6 +2903,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
     if (i == FWPRE) { fwmark = 1; return; }
     if (flpoint[i]) { force_flow(i, r, stk); return; }   /* c2force cross-block placement */
+    if (inpt[i]) { force_inline(i, r, stk); return; }   /* c2force inline decisions */
     if (i == FFHOOK) { force_fpreg(r, stk); return; }  /* c2force x87 stack or memory (T35 M3b) */
     if (i == FBHOOK) { force_spill(r, stk); if (!h->ne && !h->exitp) return; }  /* c2force spill (a traced probe there logs too) */
     for (k = 0; k < MAXDEPTH; k++)    /* this thread's frames abandoned by longjmp */
@@ -2723,6 +2947,7 @@ static void __cdecl on_exit2(Regs *r) {
     if (f->tid) { f->tid = 0; tdep[me] = d; }
     if (f->hook == FEHOOK) { force_elem_exit(); return; }   /* c2force colour membership: no event line */
     if (flpoint[f->hook]) { flexit(f, k, r); return; }   /* c2force cross-block placement: a skippable call's result */
+    if (inpt[f->hook]) { inexit(f->hook, r); return; }   /* c2force inline decisions: a site's answers */
     if (!infunc()) return;
     if (seq < maxev) {
         thrmark(me);
@@ -2909,6 +3134,14 @@ static void install(BYTE *base) {
                         if (!floc(l2, &flloc[q][1])) floc("eax", &flloc[q][1]);
                         if (!floc(l3, &flloc[q][2])) floc("eax", &flloc[q][2]);
                     }
+        } else if (!strcmp(a, "finl")) {           /* c2force inline decisions: one point */
+            char l1[32]; int id, pt, q; unsigned long no, fo;
+            if (sscanf(line, "finl %d %d %31s %lx %lx", &id, &pt, l1, &no, &fo) == 5)
+                for (q = 0; q < nhooks; q++)
+                    if (hooks[q].id == id) {
+                        inpt[q] = pt;
+                        if (pt == 2) { if (!floc(l1, &incand)) inpt[q] = 0; INNODE = (int)no; INFL = (int)fo; }
+                    }
         } else if (!strcmp(a, "fsp")) {            /* c2force spill: SpillObvious' look at one web */
             char l1[32];
             if (!(sscanf(line, "fsp %d %31s", &FBHOOKID, l1) == 2 && floc(l1, &fbweb))) FBHOOKID = -1;
@@ -2992,6 +3225,12 @@ static void install(BYTE *base) {
     if (FBHOOKID >= 0) {                                /* c2force spill */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FBHOOKID) FBHOOK = i;
         out("# c2force spillpoint %d\n", FBHOOK);
+    }
+    {                                                   /* c2force inline decisions: all four points or none */
+        int pts = 0;
+        for (i = 0; i < nhooks; i++) if (inpt[i]) pts |= 1 << inpt[i];
+        if (pts && pts != 0x1e) for (i = 0; i < nhooks; i++) inpt[i] = 0;
+        if (pts) out("# c2force inlinepoint %d\n", pts == 0x1e ? 4 : -1);
     }
     if (FWHOOKID >= 0) {                                /* c2force operand swaps (T35 M3a) */
         for (i = 0; i < nhooks; i++) { if (hooks[i].id == FWHOOKID) FWHOOK = i; if (hooks[i].id == FWPREID) FWPRE = i; }
@@ -3502,6 +3741,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             if h.get("fflow"):                  # c2force cross-block placement: the point, ret N, its locations
                 pt, rn, locs = h["fflow"]
                 f.write("fflow %d %d %d %s\n" % (k, pt, rn, " ".join(locs)))
+            if h.get("finl"):                   # c2force inline decisions: the point, the CANDIDATES' loc, node / flags
+                f.write("finl %d %d %s %s %s\n" % ((k,) + tuple(h["finl"])))
             if h.get("fsp"):                    # c2force spill: where SpillObvious holds the web
                 f.write("fsp %d %s\n" % (k, h["fsp"]["web"]))
             if h.get("fswap"):                  # c2force operand swaps (T35 M3a): where the sorted node is
@@ -3709,6 +3950,20 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                 lh = parse_hook(img, at[0])
                 lh["fflow"] = (pt, at[1], at[2:5])
                 fhooks = fhooks + [lh]
+        ip = force_point("inline")      # inline decisions (docs/c2/c2force.md "Inline"): only with an inline line
+        if ip and re.search(r"(?m)^\s*inline(?:log)?\s", open(ff, errors="replace").read()):
+            ats = [(nm, pt, ip[nm]) for nm, pt in INLINE_POINTS]
+            clash = [nm for nm, _pt, at in ats if [h for h in hooks if h.get("va") is not None and
+                                                    abs(h["va"] - int(at, 16)) < 7]]
+            if clash:                   # c2inline's own hooks sit on these entries: all four or none
+                print("c2force: the inline point(s) %s overlap a traced hook; inline lines are off in this compile" %
+                      ", ".join(clash), file=sys.stderr)
+            else:
+                for nm, pt, at in ats:
+                    ih = parse_hook(img, at)
+                    ih["finl"] = (pt, ip.get("cand", "-") if nm == "sict" else "-", ip.get("node", "0"),
+                                  ip.get("nfl", "0"))
+                    fhooks = fhooks + [ih]
         qp = force_point("sched")       # T32 M4: the scheduler's pick and region points
         if qp:
             qh, rh = parse_hook(img, qp["pick"]), parse_hook(img, qp["region"])

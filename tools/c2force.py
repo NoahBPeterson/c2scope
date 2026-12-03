@@ -32,7 +32,12 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     / `ftail` / `crossjump FUNC L<a>[#k] off`, `flowlog FUNC` (docs/c2/c2force.md "Flow"; `--force
                     KIND:SITE=on|off`, `--force flowlog:`; `--derive ...,flow` tries the flips one at a time, nearest
                     the differing code first, `--flow-cap N` compiles / `--flow-time SEC`; no `on` for the four
-                    without a size rule: refused, `c2trace.py merges --pairs` says per site why c2 did nothing)
+                    without a size rule: refused, `c2trace.py merges --pairs` says per site why c2 did nothing),
+                    and the inliner's per-site choice `inline FUNC CALLEE[#k] yes|no` (a site inside inlined copies:
+                    `A#i/B#j/CALLEE#k`; `inlinelog FUNC` lists the sites; `--force inline:[CALLER,]PATH=yes|no`,
+                    `--force inlinelog:`): `no` keeps a call, `yes` overrides only the cost model and is refused
+                    where another test of c2 stops it (docs/c2/c2force.md "Inline decisions"; derived first, kind
+                    `inline`, and every later compile of the run has these lines)
 
 --json FILE         the run's record as JSON (verdict, exit status, bdiff / rdiff, eligibility counts, residual class,
                     kinds that ran, compiles, seconds, one entry per round), written however the run ends
@@ -148,8 +153,10 @@ def read_directives(path):
         ln = re.sub(r"\s#.*", "", ln).strip()
         if not ln or ln.startswith("#"):
             continue
-        name_limits(path, ln)
         f = ln.split()
+        if f[0] in ("inline", "inlinelog"):            # read_more (its own limits: callee names, inline_line)
+            continue
+        name_limits(path, ln)
         if f[0] in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap", "fpreg",
                     "spill", "unspill", "pad") + FLOW_KINDS + ("flowlog",):   # read_more
             continue
@@ -1075,9 +1082,16 @@ def read_more(path):
         ln = re.sub(r"\s#.*", "", ln).strip()
         f = ln.split()
         if not f or f[0] not in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap",
-                                 "fpreg", "spill", "unspill", "pad") + FLOW_KINDS + ("flowlog",):
+                                 "fpreg", "spill", "unspill", "pad", "inline", "inlinelog") + FLOW_KINDS + ("flowlog",):
             continue
         out[f[0]].append(f[1:])
+    for f in out["inline"]:
+        if len(f) != 3:
+            sys.exit("c2force: %s: %r: want `inline FUNC CALLEE[#k] yes|no`" % (path, " ".join(["inline"] + f)))
+        inline_line(f[0], f[1], f[2], "%s: %r" % (path, " ".join(["inline"] + f)))
+    for f in out["inlinelog"]:
+        if len(f) != 1:
+            sys.exit("c2force: %s: %r: want `inlinelog FUNC`" % (path, " ".join(["inlinelog"] + f)))
     for f in out["swap"]:
         if len(f) != 2 or not re.fullmatch(r"\d+", f[1]):
             sys.exit("c2force: %s: %r: want `swap FUNC K` (K: the function's K-th operand sort)" % (path, " ".join(["swap"] + f)))
@@ -2651,9 +2665,14 @@ def flow_sites(log, fname=None):
     return out
 
 
+INLINE_MORE = []        # the run's inline lines: every compile after the inline phase (C2FORCE_MORE, before the flow lines)
+
+
 def set_flow(lines, keep):
     """The run's flow lines (docs/c2/c2force.md "Flow") go to every later compile: C2FORCE_MORE names a file of them,
-    which c2trace.force_file joins to each compile's directive file (or uses alone)."""
+    which c2trace.force_file joins to each compile's directive file (or uses alone). The inline lines (INLINE_MORE,
+    "Inline") come first: they decide the IL every other kind is named on."""
+    lines = list(INLINE_MORE) + [x for x in lines if x not in INLINE_MORE]
     if lines:
         path = os.path.join(keep, "flow.c2force")
         os.makedirs(keep, exist_ok=True)
@@ -2953,6 +2972,303 @@ def flow_candidates(sites):
         elif any(i.get("ret") for kk, ss, i in sites if kk == k and ss == site):
             late.append((["%s %s off" % (k, nm)], "it returned nonzero"))
     return out + late
+
+
+# ---------------------------------------------------------------------------------- inline decisions
+# docs/c2/c2force.md "Inline". `inline FUNC PATH yes|no`, PATH = CALLEE[#k] or A[#i]/../CALLEE[#k] (a site inside
+# inlined copies), `inlinelog FUNC`: c2's inliner (inline.md) per call site, before Globopt, so these lines reach every
+# compile of the run (C2FORCE_MORE, before the flow lines) and every other kind's names are read on the compile they
+# give. `no` keeps a call (always legal); `yes` overrides only the cost model (InlCallGraphDecision): every legality
+# test outside it still applies, and a site it stops is refused with the test (depth, il-path, later).
+INSITE = re.compile(r"^# c2force inline-site (\S+) (\d+) (\S+) depth (\d+) limit (-?\d+) line (\d+) cost (\S+) sict (\d+) "
+                    r"-> (inline|call)$")
+INLINE_EV = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) inline (\S+) (yes|no): (.*)$")
+INDIRE = re.compile(r"^# c2force (\d+) directive (inline(?:log)? .*)$")
+INSEG = re.compile(r"[^\s/#]+(?:#[1-9]\d*)?")
+
+
+def inline_line(func, path, yn, where):
+    """The directive line `inline FUNC PATH yes|no`, checked (as the DLL reads it: its limits are FUNC_MAX for FUNC and
+    for each callee name, 4095 characters for PATH, 32 sites a PATH)."""
+    segs = path.split("/")
+    if yn not in ("yes", "no") or not all(INSEG.fullmatch(s) for s in segs) or len(segs) > 32 or len(path) > 4095:
+        sys.exit("c2force: %s: want `inline FUNC CALLEE[#k] yes|no` (or a PATH A[#i]/B[#j]/CALLEE[#k] of at most 32 "
+                 "sites, 4095 characters; #k from 1)" % where)
+    if len(func) > FUNC_MAX or any(len(s.split("#")[0]) > FUNC_MAX for s in segs):
+        sys.exit("c2force: %s: a name longer than %d characters (FNMAX)" % (where, FUNC_MAX))
+    return "inline %s %s %s" % (func, path, yn)
+
+
+def parse_inline(text, fname):
+    """--force inline:[CALLER,]PATH=yes|no / inlinelog:[CALLER] -> the directive line (CALLER: --func's name)."""
+    if text.startswith("inlinelog:"):
+        return "inlinelog %s" % (text[len("inlinelog:"):] or fname)
+    m = re.fullmatch(r"inline:(?:([^,=\s]+),)?([^,=\s]+)=(yes|no)", text)
+    if not m:
+        sys.exit("c2force: --force %r: want inline:[CALLER,]CALLEE[#k]=yes|no (a nested site: A[#i]/CALLEE[#k])" % text)
+    return inline_line(m.group(1) or fname, m.group(2), m.group(3), "--force %r" % text)
+
+
+def is_inline(line):
+    return line.split(None, 1)[0] in ("inline", "inlinelog")
+
+
+def inline_sites(log, fname=None):
+    """The sites c2's inliner weighed (the `# c2force inline-site` lines of a compile with an inline or inlinelog line
+    for the function), in the order it weighed them: [{func, seq, path, callee, depth, limit, line, cost (yes / no /
+    None: decided before the cost model), sict (c2's own answer), inlined}]."""
+    out = []
+    for ln in log.splitlines():
+        m = INSITE.match(ln)
+        if m and (not fname or m.group(1) in (fname, "_" + fname)):
+            out.append({"func": m.group(1), "seq": int(m.group(2)), "path": m.group(3),
+                        "callee": m.group(3).split("/")[-1].split("#")[0], "depth": int(m.group(4)),
+                        "limit": int(m.group(5)), "line": int(m.group(6)),
+                        "cost": None if m.group(7) == "-" else m.group(7) == "yes", "sict": m.group(8) == "1",
+                        "inlined": m.group(9) == "inline"})
+    out.sort(key=lambda s: (s["func"], s["seq"]))
+    return out
+
+
+def print_sites(sites, head="# the sites c2's inliner weighed"):
+    """The numbering users write lines with: one row per site, `PATH` as a line names it."""
+    print("%s (%d; `inline FUNC PATH yes|no`, PATH as listed, a nested site after its enclosing one):" % (
+        head, len(sites)))
+    for s in sites:
+        why = "the cost model said %s" % ("yes" if s["cost"] else "no") if s["cost"] is not None else \
+            "decided before the cost model (__forceinline, the depth limit, or the IL-size path)"
+        print("#   %-48s depth %d line %-4d %-6s (%s)" % (s["path"], s["depth"], s["line"],
+                                                         "INLINE" if s["inlined"] else "call", why))
+
+
+def report_inline(idirs, log, dead, asm=None):
+    """One line per inline directive (matched by its text to the DLL's echo); -> Counter. `dead` gets the indices (into
+    idirs) of lines that did nothing (refused, not reached, or c2's own choice at every site it reached)."""
+    counts = collections.Counter()
+    num = {}
+    for ln in log.splitlines():
+        m = INDIRE.match(ln)
+        if m:
+            num.setdefault(" ".join(m.group(2).split()), int(m.group(1)))
+    ev = collections.defaultdict(list)
+    for ln in log.splitlines():
+        m = INLINE_EV.match(ln)
+        if m:
+            ev[int(m.group(1))].append((m.group(2), m.group(4), m.group(6)))
+    sites = inline_sites(log)
+    for k, line in enumerate(idirs):
+        f = line.split()
+        if f[0] == "inlinelog":
+            continue
+        head = "  inline %-36s %-3s" % (f[2], f[3])
+        n = num.get(" ".join(f))
+        if n is None:
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(k)
+            continue
+        es = ev.get(n, [])
+        ap = [e for e in es if e[0] == "applied"]
+        if ap:
+            print(head + " applied  %d site(s): %s" % (len(ap), "; ".join("%s (%s)" % (e[1], e[2]) for e in ap[:4])))
+            counts["applied"] += 1
+            for e in es:
+                if e[0] != "applied":
+                    print("      also %s at %s: %s" % (e[0], e[1], e[2]))
+        elif [e for e in es if e[0] == "refused"]:
+            rf = [e for e in es if e[0] == "refused"]
+            print(head + " REFUSED  %s" % "; ".join("%s: %s" % (e[1], e[2]) for e in rf[:3]))
+            counts["refused"] += 1
+            dead.add(k)
+        elif es:
+            print(head + " same     (the compiler's own choice: %s)" % "; ".join("%s: %s" % (e[1], e[2]) for e in es[:3]))
+            counts["same"] += 1
+            dead.add(k)
+        else:
+            callee = f[2].split("/")[-1].split("#")[0]
+            mine = [s for s in sites if s["func"] in (f[1], "_" + f[1])]
+            of = [s["path"] for s in mine if s["callee"] in (callee, "_" + callee)]
+            if of:
+                why = "no site %s in %s; the sites of %s: %s" % (f[2], f[1], callee, ", ".join(of[:8]))
+            else:
+                why = ("c2 never weighed a call to %s in %s: not an inline candidate (InlCallTupleIsCandidate: a callee "
+                       "with try / __try, varargs, __declspec(noinline), its address taken, self-recursive, returning a "
+                       "class with a destructor by value, unwind state into a caller without EH state; or an indirect / "
+                       "virtual call); `--force inlinelog:` lists the sites it weighs" % (callee, f[1]))
+            try:
+                ours_calls = listing_calls(asm, f[1]) if asm else []
+            except KeyError:
+                ours_calls = []
+            called = callee in ours_calls or "_" + callee in ours_calls
+            if f[3] == "yes" and called and not of:
+                print(head + " REFUSED  not a candidate: " + why)
+                counts["refused"] += 1
+            else:
+                print(head + " not reached: " + why)
+                counts["not reached"] += 1
+            dead.add(k)
+    return counts
+
+
+def listing_calls(asm, fname):
+    """The call targets our listing names (`call _f`, `call ?f@@..`), in order."""
+    return [ops.split()[-1] for mn, ops in tsweep.listing_instrs(asm, fname) if mn == "call" and ops]
+
+
+def orig_call_lines(L, orig, srcl):
+    """Where our code and the original's differ around calls, from the alignment of the instruction shapes (calls
+    matched as calls whatever the target; registers and numbers masked) -> (near, mine, more, less): `near` [(our
+    source line, n)] per call only the original makes, n how many more instructions ours has in that stretch (about
+    the size of what ours inlined in its place); `mine` [(our index, target)] per call only ours makes; `more` / `less`
+    [(our source line, n)] per stretch where ours has n >= 2 instructions more / fewer than the original (a call on
+    both sides but ours inlined something before it: _Sort's _Pop_heap_0, whose own call to _Adjust_heap pairs with
+    the original's call)."""
+    a = [" ".join(x) for x in tsweep.cs_text(L)]
+    b = [" ".join(x) for x in orig]
+
+    def sh(t):
+        if t.startswith("call"):
+            return "call"
+        t = re.sub(r"\b(?:e?[abcd]x|[abcd][lh]|e?[sd]i|[sd]il|e?[sb]p)\b", "R", t)
+        return re.sub(r"\b(?:0x[0-9a-f]+|\d+)\b", "N", t)
+    sm = difflib.SequenceMatcher(None, [sh(x) for x in a], [sh(x) for x in b], autojunk=False)
+    near, mine, more, less = [], [], [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        q = min(i1, len(srcl) - 1) if srcl else None
+        line = srcl[q] if q is not None and q >= 0 else None
+        nb = sum(1 for x in b[j1:j2] if x.startswith("call"))
+        na = [i for i in range(i1, i2) if a[i].startswith("call")]
+        for _ in range(max(0, nb - len(na))):
+            near.append((line, max(1, (i2 - i1) - (j2 - j1) + nb)))
+        mine += [(i, L[i][1].split()[-1] if L[i][1] else "") for i in na[nb:]] if len(na) > nb else []
+        d = (i2 - i1) - (j2 - j1)
+        if d >= 2:
+            more.append((line, d))
+        elif d <= -2:
+            less.append((line, -d))
+    return near, mine, more, less
+
+
+def derive_inline(src, cl, keep, func, fname, asm_vs, log0, asm0, given, cap=16, say=print):
+    """The inline derive (docs/c2/c2force.md "Inline decisions"): runs first, on the stock compile (log0 / asm0, every
+    site logged), before every other kind, as rounds of trial compiles. Candidates: from the alignment
+    (orig_call_lines), a call only the original makes asks for `no` on a site ours inlined (nearest in body size, then
+    by source line), a direct call only ours makes for `yes` on a site of that callee the cost model kept a call; when
+    ours is longer, plain `no` lines for the inlined callees with a body (3 or more instructions in their out-of-line
+    copy) nearest the length difference first, and the inlined depth-1 sites largest first; when shorter, plain `yes`
+    lines for the kept calls the same way. A callee with several candidate sites also gets its plain line. Each round
+    compiles at most 8; the best trial is kept when it lowers (rdiff, bdiff) without moving the call counts further
+    apart, and the next round starts from it. At most `cap` trial compiles in all. -> (the derived lines, the last compile's
+    (log, asm))."""
+    orig = tsweep.orig_instrs(asm_vs)
+    n_orig = shape_counts(orig)[1]
+    cur, cur_log, cur_asm, out = list(given), log0, asm0, []
+    seen = set(cur)
+
+    def score(asm):
+        """(how far the call counts are apart, rdiff, bdiff). A trial whose calls are further apart than now is out
+        whatever the rest says (a `no` on a tiny accessor once lowered bdiff 92 -> 82 with two calls more); among the
+        others the lower (rdiff, bdiff) wins, not the fewer calls apart (0x419e90: `??_Glod_mesh no` brings the calls
+        to 19 / 19 by accident, rdiff 37; `??1mesh_list no`, 2 apart, rdiff 21: the source's other difference adds
+        calls). rdiff first, register-blind, since the registers are derived after the inline lines (0x426a30's
+        _Pop_heap_0 `no`: rdiff 26 -> 16, bdiff 92 -> 127 until then). Which calls pair up is not counted: an alignment
+        of calls matched whatever the target pairs them arbitrarily (~resmgr's ~mesh_list call with a delete)."""
+        L_ = tsweep.listing_instrs(asm, fname)
+        return (abs(shape_counts(L_)[1] - n_orig), tsweep.rdiff(L_, orig), tsweep.bdiff(L_, orig)), L_
+
+    best, L = score(cur_asm)
+    say("# inline derive against %s: calls the original %d, ours %d (%d apart); rdiff %d bdiff %d" % (
+        os.path.basename(asm_vs), n_orig, shape_counts(L)[1], best[0], best[1], best[2]))
+    compiles, rnd = 0, 0
+    while best[2] and compiles < cap and not out_of_time():
+        rnd += 1
+        sites = inline_sites(cur_log, fname)
+        srcl, base = listing_srclines(cur_asm, fname)
+        near, mine, more, less = orig_call_lines(L, orig, srcl)
+        size = {}                   # a callee's own instructions (its out-of-line body in our listing), if it has one
+        for s_ in sites:
+            if s_["callee"] not in size:
+                try:
+                    size[s_["callee"]] = len(tsweep.listing_instrs(cur_asm, s_["callee"]))
+                except (KeyError, ValueError):
+                    size[s_["callee"]] = None
+
+        def fit(s_, blocks):        # (size difference, line distance) to the nearest stretch
+            n = size.get(s_["callee"])
+            return min([(abs(n - u) if n else 999, abs(s_["line"] - (x - base)) if x is not None else 0)
+                        for x, u in blocks] or [(999, 0)])
+        names = {t for _i, t in mine}
+        inl = [s for s in sites if s["inlined"]]
+        kept = [s for s in sites if not s["inlined"] and s["cost"] is False]
+        cands = []
+        if near:                    # the original calls where ours has none: a `no` on a site ours inlined
+            cands += [(s, "no") for s in sorted(inl, key=lambda s: (fit(s, near), s["depth"], s["seq"]))]
+        if names:                   # ours calls where the original has no call: `yes` where the cost model said no
+            cands += [(s, "yes") for s in kept if s["callee"] in names]
+        # ours longer or shorter overall, without a call one side lacks (the calls pair up across an inlined copy:
+        # 0x426a30's _Pop_heap_0 calls _Adjust_heap where the original calls _Pop_heap_0): the callees of a body size
+        # (their out-of-line copy in our listing, 3 or more instructions), as a plain line nearest the length
+        # difference first, and the inlined depth-1 sites, largest callee first
+        net = len(L) - len(orig)
+        plain = {}
+        for s_ in (inl if net > 0 or more else kept if net < 0 or less else []):
+            if (size.get(s_["callee"]) or 0) >= 3:
+                plain.setdefault(s_["callee"], s_)
+        yn = "no" if net > 0 or more else "yes"
+        for c in sorted(plain, key=lambda c: (abs(size[c] - abs(net)), -size[c], plain[c]["seq"]))[:4]:
+            cands.append((dict(plain[c], path=c), yn))
+        if yn == "no":
+            top = [s_ for s_ in inl if s_["depth"] == 1 and (size.get(s_["callee"]) or 0) >= 3]
+            cands += [(s_, "no") for s_ in sorted(top, key=lambda s_: (-size[s_["callee"]], s_["seq"]))[:4]]
+        lines, dup = [], set()
+        for s, yn in cands:
+            ln = inline_line(fname, s["path"], yn, "derived")
+            if ln not in seen and ln not in dup and not avoided(ln):
+                dup.add(ln)
+                lines.append((ln, s))
+        per = collections.Counter((s["callee"], ln.split()[-1]) for ln, s in lines)
+        for (c, yn), n in per.items():
+            ln = inline_line(fname, c, yn, "derived")
+            if n > 1 and ln not in seen and ln not in dup and not avoided(ln):
+                lines.append((ln, None))
+        lines = lines[:max(1, min(8, cap - compiles))]
+        if not lines:
+            say("#   no candidate site: %d call(s) only the original makes, %d only ours makes (%s), %d stretch(es) "
+                "where ours is longer, %d shorter; %d site(s) weighed, %d inlined, %d kept a call by the cost model" % (
+                    len(near), len(mine), ", ".join(sorted(names))[:200] or "none direct", len(more), len(less),
+                    len(sites), len(inl), len(kept)))
+            break
+        say("#   round %d, %d trial(s): %s" % (rnd, len(lines), "; ".join(l.split(None, 2)[2] for l, _s in lines)))
+
+        def trial(item):
+            ln, _s = item
+            d = os.path.join(keep, "r%d_%d" % (rnd, lines.index(item)))
+            lg, asm, _o = compile_one(src, cl, d, func, [], cur + [ln, "inlinelog %s" % fname])
+            return lg, asm
+        res = pmap(trial, lines)
+        compiles += len(lines)
+        pick = None
+        for (ln, s), (lg, asm) in zip(lines, res):
+            seen.add(ln)
+            sc, _L = score(asm)
+            say("#     %-70s calls %d apart, rdiff %d bdiff %d" % (ln.split(None, 2)[2][:70], sc[0], sc[1], sc[2]))
+            # calls further apart than now: out, whatever the rest (the guard); else the lower (rdiff, bdiff)
+            if sc[0] <= best[0] and sc[1:] < best[1:] and (pick is None or sc[1:] < pick[0][1:]):
+                pick = (sc, ln, lg, asm)
+        if pick is None:
+            say("#   no trial brought the code closer: stopped")
+            break
+        best, ln, cur_log, cur_asm = pick[0], pick[1], pick[2], pick[3]
+        _sc, L = score(cur_asm)
+        cur.append(ln)
+        out.append(ln)
+        say("#   kept: %s (calls %d apart, rdiff %d bdiff %d)" % (ln, best[0], best[1], best[2]))
+    if compiles >= cap and best[1] + best[2]:
+        say("#   the inline derive's %d trial compiles are spent (calls %d apart, rdiff %d)" % (
+            cap, best[0], best[1]))
+    return out, (cur_log, cur_asm)
 
 
 # ---------------------------------------------------------------------------------- operand swaps (T35 M3a)
@@ -3754,6 +4070,13 @@ def hookchk_more(build):
                     row = _im.func(int(v[0], 16))
                     v = v + [row["symbol"] if row else None, fn]
                 pts["flow_" + nm] = {"at": v[0], "flow": v}
+            # inline decisions ("Inline"): four function entries, each the index's function of that name
+            ipt = c2trace.force_point("inline")
+            for nm, want in (INLINE_ENTRY.items() if ipt else ()):
+                _im = _im or _Image("c2")
+                row = _im.func(int(ipt[nm], 16))
+                pts["inline_" + nm] = {"at": ipt[nm], "inline": ipt, "sym": row["symbol"] if row else None,
+                                       "want": want}
         path = c2trace.c2build.orig_c2() if c2trace.c2build.table() else os.path.join(c2trace.ROOT, "Bin", "c2.dll")
     finally:
         if old is None:
@@ -3858,6 +4181,8 @@ def hookchk_more(build):
                 k2 += 1
         if kind.startswith("flow_"):
             probs += flow_shape(kind, fp["flow"], at, ins, md, img, base)
+        if kind.startswith("inline_"):
+            probs += inline_shape(kind, fp, at, md, img, base)
         if kind == "sched_region" and not (ins[0].mnemonic == "mov" and ins[0].op_str.startswith("dword ptr [0x")):
             probs.append("sched_region: %x is not a store of the region's entry node" % at)
         spans.append((kind, at, n))
@@ -3873,6 +4198,68 @@ def hookchk_more(build):
         for kind, at, n in spans:
             if tg is not None and at < tg < at + n and _insn_start(build, md, img, base, base + o):
                 probs.append("%s: %x may branch into the displaced bytes %x..%x" % (kind, base + o, at, at + n))
+    return probs
+
+
+INLINE_ENTRY = {"top": "Inline@", "sict": "ShouldInlineCallTuple", "icgd": "InlCallGraphDecision",
+                "cc": "ConsiderCandidate"}
+
+
+def _reach(md, img, base, at, limit=3000):
+    """The instructions reachable from `at` (jumps and BBT chunks followed, calls not entered), by address."""
+    seen, todo = {}, [at]
+    while todo and len(seen) < limit:
+        va = todo.pop()
+        while va not in seen:
+            i = next(md.disasm(img[va - base:va - base + 16], va), None)
+            if i is None:
+                break
+            seen[va] = i
+            if i.mnemonic in ("ret", "int3"):
+                break
+            if i.mnemonic.startswith("j"):
+                try:
+                    todo.append(int(i.op_str, 16))
+                except ValueError:
+                    break
+                if i.mnemonic == "jmp":
+                    break
+            va += i.size
+    return seen
+
+
+def inline_shape(kind, fp, at, md, img, base):
+    """hookchk of one inline point (docs/c2/c2force.md "Inline"): the entry is the index's function of that name; SICT
+    reads the call tuple off the CANDIDATES in `cand` (`[cand + 4]`, directly or through a register it is moved to),
+    then the callee leaf (`+ 0x28`) and its kind (`cmp byte ptr [.. + 8], 4`), the callee's node and flags (`+ node`,
+    `+ nfl`), and calls InlCallGraphDecision; ConsiderCandidate calls SICT."""
+    nm, probs, ip = kind[7:], [], fp["inline"]
+    if not fp["sym"] or fp["want"] not in fp["sym"]:
+        return ["%s: %x is not the entry of %s (index: %s)" % (kind, at, fp["want"], fp["sym"])]
+    code = _reach(md, img, base, at)
+    if nm == "sict":
+        first = list(md.disasm(img[at - base:at - base + 96], at))[:16]     # the entry's straight line (13.10 chunks)
+        regs, ok = {ip["cand"]}, [False, False, False]
+        for i in first:
+            m = re.fullmatch(r"(e\w\w), (e\w\w)", i.op_str)
+            if i.mnemonic == "mov" and m and m.group(2) in regs:
+                regs.add(m.group(1))
+            if i.mnemonic == "mov" and any(i.op_str.endswith("dword ptr [%s + 4]" % r) for r in regs):
+                ok[0] = True
+            if ok[0] and i.mnemonic == "mov" and i.op_str.endswith("+ 0x28]"):
+                ok[1] = True
+            if ok[1] and i.mnemonic == "cmp" and re.fullmatch(r"byte ptr \[e\w\w \+ 8\], 4", i.op_str):
+                ok[2] = True
+        if not all(ok):
+            probs.append("sict: %x does not read [%s+4], then +0x28 and `cmp byte [..+8], 4` within 16 instructions "
+                         "(the call tuple, the callee leaf and its kind)" % (at, ip["cand"]))
+        for off in ("node", "nfl"):
+            if not any("+ 0x%x]" % int(ip[off], 16) in i.op_str for i in code.values()):
+                probs.append("sict: the callee's %s offset 0x%s is never read" % (off, ip[off]))
+        if not any(i.mnemonic == "call" and i.op_str == "0x%x" % int(ip["icgd"], 16) for i in code.values()):
+            probs.append("sict: no `call %s` (InlCallGraphDecision)" % ip["icgd"])
+    if nm == "cc" and not any(i.mnemonic == "call" and i.op_str == "0x%x" % int(ip["sict"], 16) for i in code.values()):
+        probs.append("cc: ConsiderCandidate %x does not call %s (ShouldInlineCallTuple)" % (at, ip["sict"]))
     return probs
 
 
@@ -5105,8 +5492,9 @@ def note_lines(notes):
 
 
 # The kinds --derive takes (x86), and the default set; flow only when named.
-DERIVE_KINDS = ("swap", "reg", "slot", "colour", "unspill", "scratch", "flow", "order", "fpreg", "spill")
-DERIVE_DEFAULT = ("swap", "reg", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
+# inline first: it decides the IL every other kind is named on ("Inline")
+DERIVE_KINDS = ("inline", "swap", "reg", "slot", "colour", "unspill", "scratch", "flow", "order", "fpreg", "spill")
+DERIVE_DEFAULT = ("inline", "swap", "reg", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
 
 
 def derive_kinds(text):
@@ -5129,8 +5517,8 @@ def kinds_lacking(kinds):
     pt = c2trace.force_point
     need = {"swap": pt("swap"), "slot": pt("slot"), "colour": (pt("slot") or {}).get("colour"), "unspill": pt("spill"),
             "spill": pt("spill"), "scratch": pt("scratch"), "flow": pt("flow"), "order": pt("sched"),
-            "fpreg": pt("fpreg")}
-    point = {"unspill": "spill", "order": "schedule", "fpreg": "FPColor (13.10 only)"}
+            "fpreg": pt("fpreg"), "inline": pt("inline")}
+    point = {"unspill": "spill", "order": "schedule", "fpreg": "FPColor (13.10 only)", "inline": "inline"}
     return {k: "c2 %s has no %s decision point in its build table" % (c2trace.c2build.name(), point.get(k, k))
             for k in kinds if k in need and not need[k]}
 
@@ -5449,8 +5837,22 @@ def _main(argv):
         a.func = q
         c2trace.ARGV_FUNC = q                       # the trace's function filter (read from sys.argv at import)
 
-    progress("base compile (unforced, regs hooks)")
-    log0, asm0, obj0 = compile_one(src, cl, os.path.join(keep, "base"), a.func)
+    # inline decisions ("Inline"): given lines, or the inline derive (first, before every other kind). The base
+    # compile is then stock c2 with every site logged (`inlinelog *`), and a second base compile has the inline lines
+    given_more = read_more(a.directives) if a.directives else {}
+    inl_given = bool([x for x in a.force if x.startswith(("inline:", "inlinelog:"))] or given_more.get("inline") or
+                     given_more.get("inlinelog"))
+    inl_derive = bool("inline" in asked and a.asm_vs and (not (a.force or a.directives) or a.derive) and
+                      c2trace.force_point("inline") and not (a.target and "inline" not in TARGETS[a.target]["kinds"]))
+    if inl_given and not c2trace.force_point("inline"):
+        sys.exit("c2force: c2 %s has no inline decision points in its build table (\"force\": \"inline\"; x86 13.10, "
+                 "14.00, 15.00)" % c2trace.c2build.name())
+    inl_on = inl_given or inl_derive
+    INLINE_MORE[:] = []
+    os.environ.pop("C2FORCE_MORE", None)
+    progress("base compile (unforced, regs hooks%s)" % (", every inline site logged" if inl_on else ""))
+    log0, asm0, obj0 = compile_one(src, cl, os.path.join(keep, "base"), a.func, [] if inl_on else None,
+                                   ["inlinelog *"] if inl_on else ())
     fn0 = pick_func(rows_of(log0, a.func), a.func, asm0, a.asm_vs)
     if fn0 is None:
         sys.exit("c2force: no function matching %r was register-allocated" % a.func)
@@ -5504,6 +5906,52 @@ def _main(argv):
                                   "".join("; not run: %s (%s)" % (k, w) for k, w in sorted(lacks.items()))))
     JSON.update(func=fname, src=src, c2=c2trace.c2build.name(), asm_vs=a.asm_vs, kinds_asked=asked if deriving else [],
                 kinds_not_run=lacks, target=a.target)
+    # inline decisions first (docs/c2/c2force.md "Inline"): the given lines and the derived ones go to every later
+    # compile (C2FORCE_MORE); the base is compiled again with them, and every other kind is named on that compile
+    idirs, stock, inl_changed = [], None, False
+    if inl_on:
+        idirs = [parse_inline(x, fname) for x in a.force if x.startswith(("inline:", "inlinelog:"))]
+        idirs += ["inline %s" % " ".join(f) for f in given_more.get("inline", [])]
+        idirs += ["inlinelog %s" % f[0] for f in given_more.get("inlinelog", [])]
+        stock = (log0, asm0, obj0)
+        if [x for x in idirs if x.startswith("inlinelog")] or "inline" in derive:
+            print_sites(inline_sites(log0, fname), "# the sites c2's inliner weighed in %s (stock c2)" % fname)
+        if "inline" in derive:
+            ran.append("inline")
+            progress("derive inline")
+            lg, asm_ = log0, asm0
+            if [x for x in idirs if x.startswith("inline ")]:     # the given lines first (a later round)
+                lg, asm_, _ = compile_one(src, cl, os.path.join(keep, "inline-given"), a.func, [],
+                                          idirs + ["inlinelog %s" % fname])
+            new, _last = derive_inline(src, cl, os.path.join(keep, "inline"), a.func, fname, a.asm_vs, lg, asm_, idirs)
+            for x in new:
+                print("#   inline %s" % x.split(None, 1)[1])
+            idirs += new
+            inl_changed = bool(new)
+        derive.discard("inline")
+        INLINE_MORE[:] = [x for x in idirs if x.startswith("inline ")]
+        set_flow([], keep)
+        if INLINE_MORE:
+            progress("base compile (the inline lines forced)")
+            log0, asm0, obj0 = compile_one(src, cl, os.path.join(keep, "base-inline"), a.func)
+            fn0 = pick_func(rows_of(log0, a.func), a.func, asm0, a.asm_vs)
+            if fn0 is None:
+                sys.exit("c2force: no function matching %r was register-allocated with the inline lines forced" % a.func)
+            FPK.clear()
+            FPK.update(fp_ordinals(fn0))
+            FPK["_fn"] = fn0
+            SPK.clear()
+            SPK.update(spill_ordinals(fn0))
+            print("# the inline lines (%d) reach every compile of this run; the other kinds are read on that compile "
+                  "(listing against stock c2: bdiff %d, %d -> %d instructions)" % (
+                      len(INLINE_MORE), tsweep.bdiff(tsweep.listing_instrs(asm0, fname),
+                                                     tsweep.listing_instrs(stock[1], fname)),
+                      len(tsweep.listing_instrs(stock[1], fname)), len(tsweep.listing_instrs(asm0, fname))))
+        elif not a.asm_vs and not derive and not [x for x in a.force if not x.startswith(("inline:", "inlinelog:"))] \
+                and not (a.directives and [x for x in file_lines(a.directives) if not is_inline(x)]):
+            progress("done")                        # only inlinelog: the sites are the answer
+            return 0
+    JSON["inline_lines"] = list(INLINE_MORE)
     if a.asm_vs:
         # eligibility (audit C2): the original's counts beside ours, before any derive; a shape no choice changes
         # stops a derive here (exit 4) unless --force-eligible, or flow is derived (block merges and copies)
@@ -5515,6 +5963,12 @@ def _main(argv):
                    elig["calls"][1], elig["calls"][0], elig["jcc"][1], elig["jcc"][0])) \
             if not elig["shape_same"] else None
         elig["eligible"] = not why
+        if why and derive and "flow" not in derive and not a.force_eligible and INLINE_MORE:
+            # the inline lines are a result of their own: forced and reported (and written), the other kinds not derived
+            print("# NOT ELIGIBLE for the other kinds, with the inline lines forced: %s. They are not derived; the "
+                  "inline lines are forced and reported below (--force-eligible derives the rest anyway)" % why)
+            JSON["why"] = why
+            derive.clear()
         if why and derive and "flow" not in derive and not a.force_eligible:
             print("# NOT ELIGIBLE: %s. Change the source's structure first (`icount.py SRC --func F --asm-vs ORIG` "
                   "names the instructions on one side, `c2trace.py il --diff` the pass); a block merged or copied "
@@ -5531,7 +5985,8 @@ def _main(argv):
                   "pre-allocation difference (`icount.py`, `realize.py`)" % (elig["n_orig"], elig["n_ours"]))
     wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "hold:", "scratch:", "corder:", "cwidth:",
                                                                   "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:",
-                                                                  "csplit:", "cjoin:", "flowlog:") + tuple(k + ":" for k in FLOW_KINDS))]
+                                                                  "csplit:", "cjoin:", "flowlog:", "inline:", "inlinelog:") +
+                                                                 tuple(k + ":" for k in FLOW_KINDS))]
     # cross-block placement (docs/c2/c2force.md "Flow"): whole lines, applied to every compile of the run (C2FORCE_MORE)
     ldirs = [parse_flow(x, fname) for x in a.force if x.split(":")[0] in FLOW_KINDS]
     ldirs += ["flowlog %s" % fname for x in a.force if x.startswith("flowlog:")]
@@ -5579,6 +6034,17 @@ def _main(argv):
             if len(f) not in (3, 4) or (len(f) == 4 and f[3] != "keep") or not re.fullmatch(r"t\d+(#\d+)?", f[1]):
                 sys.exit("c2force: %s: %r: want `scratch FUNC tN[#k] REG [keep]`" % (a.directives, " ".join(["scratch"] + f)))
             cdirs.append((f[0], f[1], " ".join(f[2:])))
+    if inl_changed and (dirs or sdirs or odirs or cdirs or kdirs or xdirs or wdirs or pdirs or ldirs):
+        # the given lines were named on a compile without the new inline lines: their names (temps, webs, lex
+        # numbers, sites) belong to other IL. Dropped, and their kinds derived again on the compile with them
+        print("# the inline derive changed the inline lines (now %d): the %d given line(s) of other kinds were named on "
+              "the compile without them; dropped, and derived again (%s)" % (
+                  len(INLINE_MORE),
+                  len(dirs) + len(sdirs) + len(odirs) + len(cdirs) + len(kdirs) + len(xdirs) + len(wdirs) + len(pdirs) +
+                  len(ldirs), ", ".join(k for k in asked if k != "inline" and k not in lacks) or "no kind"))
+        dirs, sdirs, odirs, cdirs, kdirs, xdirs, wdirs, pdirs, ldirs = [], [], [], [], [], [], [], [], []
+        derive |= {k for k in asked if k != "inline" and k not in lacks and
+                   (not a.target or k in TARGETS[a.target]["kinds"])}
     set_flow(ldirs, keep)
     der = {"reg": [], "slot": [], "colour": [], "scratch": [], "order": [], "swap": []}   # derived this run (drop_worse)
     fixes = {}                                     # derived order chain -> the chain closed over our DAG (drop_worse)
@@ -5891,7 +6357,9 @@ def _main(argv):
                                           if lacks else ""))
     JSON.update(kinds_ran=list(ran), skipped=list(SKIPPED))
     fl_real = [x for x in ldirs if not x.startswith("flowlog ")]
+    ireal = list(INLINE_MORE)                       # the inline lines (given and derived): C2FORCE_MORE, file first
     if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not fl_real and \
+            not ireal and \
             a.asm_vs:
         L0 = tsweep.listing_instrs(asm0, fname)
         orig = tsweep.orig_instrs(a.asm_vs)
@@ -5942,7 +6410,8 @@ def _main(argv):
     if any(len(d) == 2 for d in xdirs) and not c2trace.force_point("swap"):
         sys.exit("c2force: c2 %s has no operand-sort decision point in its build table (\"force\": \"swap\")" %
                  c2trace.c2build.name())
-    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not ldirs:
+    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not ldirs and \
+            not ireal:
         sys.exit("c2force: nothing to force (give --force reg:VAR=REG / slot:VAR=OFF / order:R:A<B or --directives)")
     if odirs and not c2trace.force_point("sched"):
         sys.exit("c2force: c2 %s has no schedule decision point in its build table (\"force\": \"sched\")" % c2trace.c2build.name())
@@ -5971,6 +6440,7 @@ def _main(argv):
             if SKIPPED:
                 f.write("# budget: the derive stopped at the --budget deadline (%d s); not done: %s\n" % (
                     a.budget, "; ".join(SKIPPED)))
+            f.writelines(x + "\n" for x in ireal)       # upstream of every other kind
             f.writelines("reg %s %s %s\n" % d for d in dirs)
             f.writelines(x + "\n" for x in slines + ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) +
                          colour_lines(kdirs) + pad_lines(pdirs) + swap_lines(xdirs) +
@@ -5991,7 +6461,7 @@ def _main(argv):
     fn1 = pick_func(rows_of(log1, a.func), a.func)
 
     print("%s  c2 %s  %d directive(s)" % (fname, c2trace.c2build.name(), len(dirs) + len(sdirs) + len(cdirs) + len(odirs) +
-                                           len(kdirs) + len(pdirs) + len(xdirs) + len(fl_real)))
+                                           len(kdirs) + len(pdirs) + len(xdirs) + len(fl_real) + len(ireal)))
     counts = collections.Counter()
     cap = Capture(sys.stdout)                   # the report's lines: each dead directive's reason, for the file
     sys.stdout = cap
@@ -6092,6 +6562,11 @@ def _main(argv):
             sys.exit("c2force: c2 %s has no flow points in its build table (\"force\": \"flow\"; x86 14.00, 15.00, 13.10)"
                      % c2trace.c2build.name())
         counts.update(report_flow(ldirs, log1, fdead))
+    idead = Dead(cap)
+    if ireal:                                       # inline decisions: upstream of everything, reported last
+        if "# c2force inlinepoint 4" not in log1:
+            sys.exit("c2force: the traced c2trace.dll did not set up the inline points (old DLL? `c2trace.py install`)")
+        counts.update(report_inline(ireal, log1, idead, asm1))
     sys.stdout = cap.out
     print("# %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())))
     used = ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) + klines   # as compiled
@@ -6129,15 +6604,20 @@ def _main(argv):
                 print("# the written set (without the %d line(s) that did nothing) gives the forced code: re-verified "
                       "(one compile)" % (len(dead) + len(fix)))
     fl = [(k, x) for k, x in enumerate(ldirs) if not x.startswith("flowlog ")]
-    if a.write_directives and (dead or fix or fdead):   # the flow lines last, as written
-        alldead = Dead()
-        alldead.update(dead)
-        alldead.why.update(dead.why)
+    if a.write_directives and (dead or fix or fdead or idead):   # the inline lines first, the flow lines last
+        alldead, nI = Dead(), len(ireal)
+        for k in idead:
+            alldead.add(k)
+            alldead.why[k] = idead.why.get(k, [])
+        for k in dead:
+            alldead.add(nI + k)
+            alldead.why[nI + k] = dead.why.get(k, [])
         for q, (k, x) in enumerate(fl):
             if k in fdead:
-                alldead.add(len(flines) + q)
-                alldead.why[len(flines) + q] = fdead.why.get(k, [])
-        rewrite_directives(a.write_directives, flines + [x for _, x in fl], alldead, fix, extra=note_lines(notes))
+                alldead.add(nI + len(flines) + q)
+                alldead.why[nI + len(flines) + q] = fdead.why.get(k, [])
+        rewrite_directives(a.write_directives, ireal + flines + [x for _, x in fl], alldead,
+                           {nI + k: v for k, v in fix.items()}, extra=note_lines(notes))
     if sdirs or kdirs or pdirs:
         print("# slots that moved (listing, unforced -> forced): %s" % (" ".join(slot_moves(asm0, asm1, fname)) or "none"))
 
@@ -6156,6 +6636,9 @@ def _main(argv):
                 moved.append("%s %s->%s" % (nm, was, r.get("out")))
         print("# registers that moved (regs, unforced -> forced): %s" % (" ".join(moved) or "none"))
 
+    asm_inl = asm0                                  # the compile with only the inline lines forced (the review's base)
+    if ireal and stock:                             # "unforced" is stock c2: the inline lines are forced choices too
+        asm0, obj0 = stock[1], stock[2]
     L0, L1 = tsweep.listing_instrs(asm0, fname), tsweep.listing_instrs(asm1, fname)
     orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
     print("# forced listing against the unforced one: bdiff %d (%d -> %d instructions)" % (
@@ -6167,7 +6650,8 @@ def _main(argv):
         b0_, b1_ = tsweep.bdiff(L0, orig), tsweep.bdiff(L1, orig)
         r0_, r1_ = tsweep.rdiff(L0, orig), tsweep.rdiff(L1, orig)
         print("# against %s: unforced bdiff %d rdiff %d; forced bdiff %d rdiff %d" % (a.asm_vs, b0_, r0_, b1_, r1_))
-        what = " and ".join(x for x, on in (("cross-block placements", fl_real),
+        what = " and ".join(x for x, on in (("inline decisions", [x for k, x in enumerate(ireal) if k not in idead]),
+                                            ("cross-block placements", fl_real),
                                             ("operand sorts", [d for d in xdirs if len(d) == 2]),
                                             ("x87 stack choices", [d for d in xdirs if is_fpreg(d)]),
                                             ("spills", [d for d in xdirs if is_spill(d)]), ("registers", dirs), ("slots", sdirs),
@@ -6180,7 +6664,7 @@ def _main(argv):
         elif b1_ == 0:
             print("# oracle: with these %s forced the code is the original's (bdiff 0): %s choice is the only "
                   "difference. Next: find the source edit that makes stock c2 choose them (rasim need/want, slotwant)."
-                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("cross-block placements", "cross-block placement")))
+                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("cross-block placements", "cross-block placement").replace("inline decisions", "inline-decision")))
             if fl_real:
                 print("# the cross-block placements: `c2trace.py merges` says why each tail / head pair merged or not "
                       "(a register, a call target, the size rule), docs/c2/il_fg.md sections 7-8 the rules")
@@ -6195,6 +6679,7 @@ def _main(argv):
                     if SKIPPED:
                         f.write("# budget: the run stopped at the --budget deadline (%d s); not done: %s\n" % (
                             a.budget, "; ".join(SKIPPED)))
+                    f.writelines(x + "\n" for k, x in enumerate(ireal) if k not in idead)   # (C2FORCE_MORE: kept)
                     f.writelines(x + "\n" for x in short)
                     # the flow lines apply to every compile of the run (C2FORCE_MORE), so minimize kept them all
                     f.writelines(x + "\n" for k, x in enumerate(ldirs) if k not in fdead and not x.startswith("flowlog "))
@@ -6241,7 +6726,10 @@ def _main(argv):
     verdict = "PAD" if padded else ("MATCH" if b1_ == 0 else "STUCK") if a.asm_vs else None
     # the return-value review (audit R1): a void function whose forced code and retail both leave a value in eax
     rr = return_check("x86", src, fname, cl, os.path.join(keep, "ret-il"), rows_x86(L1),
-                      rows_x86(orig) if a.asm_vs else None, rows_x86(L0), final)
+                      rows_x86(orig) if a.asm_vs else None,
+                      # the review asks whether a forced *pick* left a value at the ret: with inline lines its base is
+                      # the compile they give (an inlined body's temporary in edx is no pick: callbig's big)
+                      rows_x86(tsweep.listing_instrs(asm_inl, fname) if ireal and stock else L0), final)
     JSON["return_review"] = rr
     if rr["review"] and verdict == "MATCH":
         print("# not an equivalent: the bytes match, but our source drops a value retail returns (the REVIEW line "
@@ -6264,7 +6752,7 @@ def _main(argv):
             "file" if wd else "directive set") if not tp else "%d problem(s) above" % len(tp)))
         if tp and verdict != "PAD":                # a file its replay misreads is no result, a match or not
             verdict = "TARGET"
-    JSON.update(file=wd, lines=len(file_lines(wd)) if wd else len(final) + len(fl_real), n_stock=len(L0),
+    JSON.update(file=wd, lines=len(file_lines(wd)) if wd else len(final) + len(fl_real) + len(ireal), n_stock=len(L0),
                 n_forced=len(L1), skipped=list(SKIPPED))
     if a.asm_vs:
         rc_ = residual_class(L1, orig)

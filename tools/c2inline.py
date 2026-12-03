@@ -136,6 +136,7 @@ def main(argv):
     REG = ("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi", "esp")
     s32 = lambda x: (int(x, 16) ^ 0x80000000) - 0x80000000
     names, rows, cur = {}, [], None
+    sitek = {}                     # (function, enclosing site, callee) -> sites so far: c2force's #k
     stack = []
     order, done = [], {}           # order: names in @Inline@4 entry order; done: name -> position in the emission order
     for line in log.splitlines():
@@ -158,6 +159,12 @@ def main(argv):
             cur = dict(func=("in " + prow["callee"]) if prow else top, callee=v[1].strip('"'), depth=dp,
                        top=prow["top"] if prow else top,                         # the function being compiled
                        ready=bool(int(v[2], 16) & 2), size=0)                   # callee FUNC+0x69 bit 1
+            # c2force's site name (docs/c2/c2force.md "Inline"): CALLEE#k, k counted among the sites with the same
+            # enclosing chain; a nested site is its enclosing site's name, '/', its own
+            par = prow["site"] if prow else ""
+            kk = (cur["top"], par, cur["callee"])
+            sitek[kk] = sitek.get(kk, 0) + 1
+            cur["site"] = (par + "/" if par else "") + "%s#%d" % (cur["callee"], sitek[kk])
             rows.append(cur)
             stack.append(cur)
         elif kind == "X" and hook == 7 and stack:
@@ -243,6 +250,7 @@ def main(argv):
             (r["func"] or "?")[:34], r["callee"][:34], r["depth"], r["size"], r.get("c", ""), r.get("d", ""),
             ("%d" % round(r["B"] * 100 / 255)) if "B" in r else "",
             r.get("dp", ""), r.get("w", ""), r.get("v", ""), body, verdict, why))
+        print("%-34s   site %s  (c2force: inline %s %s yes|no)" % ("", r["site"], r["top"], r["site"]))
         shown += 1
     if not shown:
         print("(no call site matched)")

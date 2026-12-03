@@ -2036,6 +2036,15 @@
     "-",
     "-"
    ]
+  },
+  "inline": {
+   "top": "1077a716",
+   "sict": "1078e0c2",
+   "icgd": "1078e318",
+   "cc": "1078e157",
+   "cand": "eax",
+   "node": "99",
+   "nfl": "69"
   }
  },
  "absent_functions": [
