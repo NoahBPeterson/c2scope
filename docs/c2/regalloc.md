@@ -312,6 +312,9 @@ is queued, so the subtraction is not replayed; open question 2]**
     round's pieces the **higher `num` wins**.
   `rasim check` with these rules: 29/29, 69/69 and 69/69 pops on the three Fallout 3 snapshots, 2546/2548 on the
   26k-instruction synthetic (work/scratch/big/b250.c). **[C]**
+  The order is forceable: `prio FUNC VAR first|last|before:OTHER|after:OTHER|N` sets a web's prio at SpillObvious'
+  look (docs/c2/c2force.md "Pop order"; tests/data/c2force/prio_reach.c is a source whose stock compile is a forced
+  order, byte for byte).
 
 **One rule for every register class and every build. [C]** There is one list and one insert routine per Color
 run; the class only selects which globregs are in it. The compare is the same instruction sequence in all three
@@ -1395,7 +1398,9 @@ other operand orders): none gives the original's tail; the closest, the OR repea
 non-empty arm its own block and the eax split but does not merge the arms back (10/14 against 9/13 now).
 0x529c30 t437 gets esi from cursor eax; one more call before it in the walk (`rins:3`) gives edi, the original's.
 These are the what-ifs `rasim scratch` answers (`want:t437=edi`); `rdrop:K` means instruction K is gone, in
-another block, or one of mov / lea / imul, not merely without a memory operand.
+another block, or one of mov / lea / imul, not merely without a memory operand. The answer itself is forceable:
+`riscify FUNC K REG|none` (docs/c2/c2force.md "Riscify": GetReg's register for call K, or no split; refused
+reserved / busy / byte / reset).
 
 **Other temps with no record** (the `?` rows), read from the IL at `RewriteAsReal`'s entry (end of Color) and, on
 13.10, at Riscify's entry:

@@ -24,7 +24,7 @@ def c2force_kind_names_tests():
     except SystemExit as e:
         got = str(e.code)
     check("c2force --derive: an unknown kind is an error naming it and the kinds (offline)",
-          (bool(got and "unknown kind scrach" in got and "reg,slot" in got), C.derive_kinds(None),
+          (bool(got and "unknown kind scrach" in got and "reg,prio,slot" in got), C.derive_kinds(None),
            C.derive_kinds(" reg, scratch,order,reg")),
           (True, list(C.DERIVE_DEFAULT), ["reg", "scratch", "order"]))
     lk = C.kinds_lacking(list(C.DERIVE_KINDS))

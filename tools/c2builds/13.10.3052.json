@@ -2037,6 +2037,12 @@
     "-"
    ]
   },
+  "riscify": {
+   "getreg": "10786b9d",
+   "cursor": "108b0228",
+   "list": "108a9734",
+   "count": "108b022c"
+  },
   "inline": {
    "top": "1077a716",
    "sict": "1078e0c2",

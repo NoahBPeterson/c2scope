@@ -31,10 +31,11 @@ Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Con
 ("Frame elements") / `swap:K` / `fpreg:VAR=st|mem` (repeatable; these two: "x87" below) /
 `sswap:A,B` / `spill:VAR` / `pad:OFF=N` (test only; these three: "Slot pairs, spill, pad" below),
 `unspill:VAR` (a web c2 spilled for a benefit <= 0 kept in a register; "Constants" below),
-`hold:R:L1<L2[<..]` ("Schedule" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
+`hold:R:L1<L2[<..]` ("Schedule" below), `prio:VAR=first|last|before:OTHER|after:OTHER|N` (Color's pop order,
+"Pop order" below), `riscify:K=REG|none` (13.10's Riscify, "Riscify" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
 `headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below), `inline:[CALLER,]PATH=yes|no` / `inlinelog:` ("Inline
 decisions" below),
-`--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,slot,colour,unspill,scratch,order,fpreg,spill`; given with `--directives` /
+`--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,slot,colour,unspill,scratch,order,fpreg,spill`; `prio` and `riscify` are opt-in, see "Pop order" and "Riscify"; given with `--directives` /
 `--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
@@ -110,7 +111,7 @@ often than it seems: a variable declared in two scopes, a split variable's piece
 regs rows of all constant candidates carry key 0). M&B 0x4c25e0 has two webs named `a`: `reg a edx` moves both
 (aligned 21), `reg a#2 edx` the one the original has in edx (aligned 10).
 
-**One `#k` rule for every kind that takes it** (reg, x64 reg (NColor regions), scratch, fpreg, spill / unspill; since
+**One `#k` rule for every kind that takes it** (reg, x64 reg (NColor regions), scratch, fpreg, spill / unspill, prio; since
 2026-12-01, audit B3): `VAR#k` is the k-th *sighting* of VAR in the function at that kind's decision point, counted
 by every line of VAR whatever the line order and whether it applied; for each sighting the line whose `#k` it is
 decides, else the first plain line (no `#k`) of that name. So `reg F i edi` with `reg F i#2 esi`, in either order,
@@ -124,7 +125,8 @@ translates it to the DLL's count (`dll_line`: fp_ordinals, spill_ordinals), so i
 everywhere. A constant's lines count per name (`k0#2` the second sighting of the zero, `imm0#2` of any constant).
 `slot`, `corder` / `cwidth`, `csplit` / `cjoin` take no `#k` (`@IDX` names a frame element), `swap FUNC K` counts
 the function's operand sorts and a flow site's `L<a>#k` its k-th site of that pair: neither depends on the lines; an
-`inline` line's `CALLEE#k` counts the sites with the same chain of enclosing sites ("Inline decisions").
+`inline` line's `CALLEE#k` counts the sites with the same chain of enclosing sites ("Inline decisions"). `prio`
+counts as `spill` does (regs rows, translated to SpillObvious looks); `riscify FUNC K` numbers GetReg calls, no name.
 
 **Name limits** (the same in the DLL, FNMAX / VNMAX, and in c2force.py, FUNC_MAX / VAR_MAX): a FUNC of up to 1023
 characters (EASTL instantiations run to 797), a VAR of up to 255 (each name of a corder chain too), and the trace's
@@ -216,16 +218,18 @@ scratch pick 3 (t139), which Color never sees. Files: `work/scratch/c2force/spor
 
 ## Limits
 
-- `reg`: integer and XMM webs coloured by ChoosePhysReg only (scratch picks: `scratch` below). Riscify (13.10) is not
-  forced; x87 values are `fpreg` (stack or memory, "x87" below): FPColor's choice on 13.10, Color's class 1 on 14.00 /
+- `reg`: integer and XMM webs coloured by ChoosePhysReg only (scratch picks: `scratch` below; Riscify's register,
+  13.10: `riscify`, section "Riscify"); x87 values are `fpreg` (stack or memory, "x87" below): FPColor's choice on 13.10, Color's class 1 on 14.00 /
   15.00 (pop order and benefit; the GF number and the mapper's stack slots are not choices); a regmap WANTS row for
   such a value is listed as skipped with its phase.
 - `--asm-vs` without directives takes regmap's single-register WANTS rows and does not iterate: a forced choice can
   move other values (00700ff0), and a second round (regmap on the forced compile) is not run.
 - Directives are keyed by name; a name shared by several webs applies to each (use `#k`; the derive does, below).
-- Forcing changes only the choice: priorities and splits were decided before (a whole spill is `spill`, "Slot pairs,
-  spill, pad"), so a forced compile can be a
-  state no stock compile reaches (correct code, as the run checks show, but not proof of a source).
+- A `reg` line changes only the register; the pop order that led to it is `prio` (section "Pop order"), a whole
+  spill `spill`, and the splits follow from those (section "Pop order", "Splits"): one is left, InsertSplitPoints'
+  cut of a web that still has a register free (and CmdReduceSplits' pruning, InitialSplitPoints), not forced. A forced
+  compile can be a state no stock compile reaches (correct code, as the run checks show, but not proof of a source);
+  prio_reach.c shows one forced order a source does reach, byte for byte.
 
 ## Constants: `reg FUNC k<value> REG` (Mount & Blade request 1, 2026-11-30)
 
@@ -330,6 +334,150 @@ got ebx, which is what `already ebx` said; the 16 spill/defer ones are zeros the
 (`mov dword ptr [esp+0x10], 0`). The `unspill` derive finds no candidate there. What is left of the row's 236 / 114
 (192 / 123 with F17's set) is slot numbers, the hoisted `mov [esp+0x28], ebx` store's place, the frame size (0xd8
 against 0xe0) and the x87 tan block (the 2026-11-18 notes), not the zero.
+
+## Pop order: `prio FUNC VAR[#k] first|last|before:OTHER|after:OTHER|N` (2026-12-03)
+
+```sh
+# pop v ahead of w (v then takes the register w took); check the program
+uv run tools/c2force.py --c2 15.00 tests/data/c2force/prio.c --func f --force prio:v=before:w \
+    --run tests/data/c2force/priodrv.c
+# the derive replaces a reg line by the pop order that explains it (`--derive ...,prio`; opt-in)
+uv run tools/c2force.py --c2 15.00 near.cpp --func F --asm-vs orig.s --derive reg,prio -- ...
+```
+
+`reg` forces the last of Color's decisions, the register ChoosePhysReg gives a web. Every web reaches it in an order,
+and the order decides most of what `reg` lines force: ChoosePhysReg takes the lowest-weight register of the web's
+avail set (all weights 0 for most webs: the first free one in `_RegOrders`), and UpdateAffectedGlobregs then takes
+that register from every neighbour still in the list. Two webs that want the same register get it in pop order. So a
+derive that finds `reg v esi` and `reg w edi` where c2 gave w esi and v edi usually needs one choice, not two: v
+popped before w.
+
+**What there is to choose [C].** Color's list is sorted by InsertInList: **prio** (+0xc, signed, descending), then
+**defOrd** (+0x44, unsigned, descending), a full tie going to the later insert (regalloc.md 3.4; one compare on all
+four x86 builds). prio is Spillcosts' sum of reference costs times the block's pressure and weight, less the pressure
+of the blocks the web lives through unreferenced (regalloc.md 3.2): a heuristic number. The list is built at three
+places, each after Spillcosts and SpillObvious: OrderGlobregs (the first pass of a class), InsertNewGlobregs (every
+split round's pieces) and BetterToDefer's re-queue (a foldable def, at min(component prio) - 1). Deferred webs (benefit
+<= 0) go to a tail ordered by benefit (InsertByBenefit, which overwrites prio with a neighbour's).
+
+**Legality [C for the mechanism, argued for reachability].** Color is correct for any list order: each pop tests the
+web's own benefit (SpillOrDefer), its foldability (BetterToDefer) and its avail set (HandleCurrUncolorable), all
+against the state the earlier pops left, and every colouring removes its register from its neighbours. No check of
+c2's looks at the order itself, so no order is refused as illegal, and a forced order goes through every test a
+stock pop does. Reachability: prio is a weighted reference count, so another source (more references, in blocks of
+higher pressure or in a loop) raises it; the probe below shows a source whose stock compile is the forced one byte
+for byte. That is evidence for the kind, not a proof for every forced order (a forced prio can sit where no reference
+count reaches, as a forced register can): a forced build is still an equivalent, never a match.
+
+**Where, per build [C].** The spill point (section "Spill": SpillObvious' look at one web, `mov edx, [gr+0x24]; cmp
+edx, 2`), after Spillcosts gave the web its prio and before OrderGlobregs / InsertNewGlobregs insert it, for the first
+pass and every split round. The DLL sets +0xc there, so the insert, BetterToDefer's min, InsertByBenefit's copy and
+every later step read it as Spillcosts' number. 13.10.3052 10784210, 13.10.3077 10782b10, 14.00 10b115b2, 15.00
+51063b42 (`force.spill`; `--hookchk` checks the point). x86 only: 17.00's NColor has no priority list of this kind
+(its candidates are ordered by NColPrioritizeCandidates; the region's register is `reg` there).
+
+**Directives.** `--force prio:VAR=MODE` or a file line `prio FUNC VAR[#k] MODE`:
+
+| MODE | the DLL sets | |
+|---|---|---|
+| `first` | 0x7fffff00 less the line's place among the prio lines | popped first in its list; several `first` lines pop in file order |
+| `last` | -0x7fffff00 less the line's place | behind every web Spillcosts costed (a deferred web's copied prio still sorts by benefit) |
+| `before:OTHER[#k]` | OTHER's prio + 1 | VAR pops right ahead of OTHER (above it and every web between them) |
+| `after:OTHER[#k]` | OTHER's prio - 1 | VAR pops right behind OTHER |
+| `N` | N | an explicit priority |
+
+`before:` / `after:` are resolved by c2force on the unforced compile's pops (the regs rows: OTHER's prio at its first
+pop) and sent to the DLL as a number, only for VAR's first pop (`VAR#1`, its SpillObvious look as for `spill`): a
+web cut before its pop was costed in an earlier pass at another pressure and keeps its own prio. When the unforced
+order already has VAR there, the line is sent as `same` (the web is logged, nothing changed). VAR, OTHER: `regs` row
+names (`k<value>` for a constant, as for `reg`); `#k` counts regs rows (pop order), translated to the k-th
+SpillObvious look as for `spill` (the `#k` rule above). The x87 class on 14.00 / 15.00 is Color's class 1 and is
+reached too (`fpreg st` is `prio first` plus a benefit of at least 1); on 13.10 x87 values are FPColor's (`fpreg`).
+
+**Report.** Log: `# c2force N prio FUNC VAR gr G web W nrefs R benefit B prio P -> Q #k`. Per line:
+
+- `applied (web W prio P -> Q): pop a -> b; registers ... -> ...`: VAR popped at the forced prio (first / last / N),
+  or ahead of / behind OTHER in the forced compile;
+- `applied ... the unforced order already has it` (counted applied, as `reg`'s `same`);
+- `REFUSED` before compiling: OTHER (or VAR) has no pop in the unforced compile (no web, spilled by SpillObvious, or
+  cut before its pop: `first` / `last` reach every web of the name); the two are in different classes (each class
+  has its own list); or they are never in the list together (OTHER pops in a pass before the split round that costed
+  VAR, or the reverse);
+- `REFUSED (set, but c2's own step overrides the order)`: the prio was set and c2 put the web elsewhere: a benefit <=
+  0 (the pop sends it to SpillOrDefer whatever its place: `unspill` gives it a benefit), BetterToDefer's re-queue
+  (min(component prio) - 1), a RestrictToReg pin to the head, or no pop at all (SpillObvious spilled a web of fewer
+  than 2 references);
+- `not reached`: no web of that name went through SpillObvious (reason from the unforced `regs`, as for `spill`).
+
+**Derive (kind `prio`, opt-in since 2026-12-03 after 0x00d9d420 below, right after `reg`).** For each derived reg line `reg FUNC V REG` whose web got
+another register unforced and whose REG an earlier colouring took (holder: the colouring that listed V as a
+neighbour and got REG, as for an `interferes` refusal), the candidate is `prio FUNC V before:C`, C that holder (the
+`need 'V>C'` question of rasim). Each is tried **in place of its reg line**, one forced compile on top of every other
+line, at most 6, and kept when the prio line applies and the code is no further from the original (bdiff, then
+rdiff); a derived reg line the new order makes c2's own choice is then left out (`(now c2's own choice, left out:
+...)`). The candidates not kept go through the pair stage (`--pairs`); the replaced reg lines stay derived lines, so
+the reg kind's pair trials can still bring one back. No candidate when REG was free when V popped (ChoosePhysReg's
+weights chose, not the order).
+
+**Splits: covered by `prio`, `reg` and `spill`, no directive of their own [C code; I where stated].** Every way a web
+is cut before or at its pop follows from state the three directives already set: (1) OrderGlobregs splits a web whose
+avail set is empty when the class starts (a call's kill set: no register exists for it; InsertAdditionalSplitsOne
+puts the cuts where a register becomes free); (2) UpdateAffectedGlobregs splits a neighbour whose last register a
+colouring took, and HandleCurrUncolorable a web popped with nothing left: both are functions of which webs were
+coloured before it and with what (pop order and registers); (3) SpillOrDefer cuts a deferred web with enterloads
+into one-block pieces (benefit: `spill` / `unspill`); (4) InsertSplitPoints cuts the uncoloured webs live where the
+coloured values plus an instruction's temporaries reach `_MaxPhysRegs` (K): which webs are coloured there is the pop
+order. The pieces then come from deterministic rules (the maximal stretches over which one register is free;
+NewLiveRanges' connected parts; regalloc.md 3.6.5, 3.6.11). Evidence: in the probes the split goes with the order,
+not with a separate choice (prio.c's `sp` on 15.00: `n`, cut by InsertSplitPoints in passes 1 and 2 and coloured as
+a pass-3 piece unforced, popped `first` is coloured whole in pass 1; x87color.c `rowk`, `fpreg r st`: r, cut while
+the coefficients' pieces were coloured, stays whole). What is not covered: InsertSplitPoints' cut of a web that still has a register free (the
+point (4) when the count reaches K is c2's heuristic: keeping the web whole would leave it to be split later only if
+no register is left, HandleCurrUncolorable's path), CmdReduceSplits' pruning of that set (class 0; its rule is read
+only in outline, regalloc.md section 9), and InitialSplitPoints (not read). Forcing "no split here" would mean taking
+a web out of InsertSplitPoints' returned set and out of the split points' own sets before UpdateAffectedGlobregs; not
+built: no real row has needed it yet (the measured rows below all differ in registers that pop order and register
+lines explain), and the split point sets' layout per build is not read. **[I]**
+
+**Probes** (tests/data/c2force/prio.c, prio_reach.c, priodrv.c; tests/probes/c2force_prio.py, 8 checks, identical on
+13.10.3052, 13.10.3077, 14.00 and 15.00 except where said):
+
+- **The reached state.** prio.c's f: v and w live across calls; w (5 references) pops first and takes esi, v edi.
+  `prio v before:w` applied (pop 2 -> 1, edi -> esi). prio_reach.c is the same function with v's four uses written
+  in both arms of the `if`: v's priority rises above w's (the arms' pressure counts v), stock c2 pops v first, and
+  the late flow optimiser merges the two identical tails again, so its instructions are f's: **the forced f is
+  prio_reach.c's stock code, bdiff 0, 38 instructions on every build** (against the unforced f: bdiff 33). So this
+  forced order is one a source reaches, with the same bytes. Run equal (priodrv.c, 88 lines).
+- `w after:v` gives the same code; `v first` applied; `w before:v` the unforced order (applied, c2's own);
+  `v before:zz` refused (no pop to compare); `zz first` not reached; `--directives` with `v#1 before:w` applied and
+  `w#2 last` not reached (one web).
+- XMM (`/arch:SSE2`, class 6): fx's `local8 before:local10` applied (xmm1 -> xmm0); `o before:local8` refused (o is
+  int: another class's list); `param7 first` (pop 5 -> 1, xmm4 -> xmm0) and `local10 last`; runs equal.
+- `sp`: `prio n first`: n coloured whole in pass 1 (15.00: unforced, cut before its pop, coloured in pass 3; the
+  other builds colour it whole either way).
+- Derive: the forced f as the original: regmap derives `reg v esi` and `reg w edi`; the prio search puts `prio v
+  before:w` in place of v's line and leaves w's out as c2's own choice: one pop order, bdiff 0; the default derive
+  (every kind) ends MATCH with it.
+
+**Real rows (before / after this kind, read-only; 2026-12-03).**
+
+- Spore (cl 15.00), the STUCK rows of the c2force-miss mining with `register` left and a forced bdiff of 120 or less,
+  22 of 59 measured (each row two full derives: every default kind without `prio`, then the default with it; sources
+  from the project's working branch). The prio search found candidates in 10 and kept lines in 7; every one of the 22 also
+  has `icount` left (an instruction count apart), so none reaches 0. Aligned (bdiff, rdiff) without -> with prio:
+  00b146a0 (103, 81) -> (103, 78), 5 reg lines -> 3 prio lines; 00f374f0 (64, 24) -> (61, 24); 00a57da0, 00a57f20,
+  01041d50, 00a01a00 unchanged with fewer reg lines (6 -> 5 + 1 prio, 1 -> 1 prio, 2 -> 1 prio); **00d9d420 (110, 84)
+  -> (116, 85), worse**: the prio search itself improved its stage (129 -> 121) but the later kinds and the leave-out
+  trials ended elsewhere than without it (without prio the reg pair stage found `pa ebx`, 119 -> 110). The other 12
+  rows: no change (no derived reg line, or none a pop order explains).
+- Mount & Blade (cl 13.10.3052), the 21 c2force-equivalent rows (match/c2force/forced.txt), `--derive reg` against
+  `--derive reg,prio` from their sources and the originals (read-only): 15 derive no reg line (their files force
+  scratch, order, slot or x87 choices), 4 are not eligible (shape), 0x46bc70 MATCH with one reg line (no candidate).
+  0x4c25e0 (19, 1) both: four reg lines -> `prio t482 before:a#2` and one reg line; 0x41a6b0 (38, 1): a candidate
+  (`_Newvec#1 before:t275`), not kept.
+
+So on these rows the pop order replaces register lines (one prio line standing for two or more registers) more often
+than it improves the score: the register differences they keep are mostly not pop-order differences.
 
 ## Slots (milestone 2): `slot FUNC VAR OFF`
 
@@ -478,6 +626,68 @@ while the temp lives, regalloc.md 6.2), and the temp is an integer one (`class`)
 the cursor; unless `keep`, a forced eax / ecx / edx also sets `_NextIntPos` to the entry after REG, which is what a
 rotation pick of REG leaves, so the later rotation picks run in the phase the original has. Table key
 `force.scratch` (tmp / leaf locations, _RegMap, regAvail, _BvConflicts, _RegSym, _NextIntPos, _IntPhysRegs).
+
+## Riscify (cl 13.10): `riscify FUNC K REG|none` (2026-12-03)
+
+```sh
+# the register Riscify gives the load it splits off `p[i] |= b` (GetReg call 5), or no split; check the program
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/riscify.c --func rsp --force riscify:5=ebx \
+    --run tests/data/c2force/riscifydrv.c
+uv run tools/c2trace.py scratch tests/data/c2force/riscify.c --func rsp --c2 13.10.3052   # the R rows: calls 1..7
+```
+
+**What Riscify decides that nothing else forced [C, regalloc.md 6.6].** 13.10 runs Riscify after RegSimpleAssign
+(14.00 and 15.00 have no such pass). For every instruction whose opcode has `_Opcode_dope & 0x400` (add, or, cmp,
+push, test, ...; never mov, lea, imul) it asks GetReg for a register, walking each block from its last instruction
+up; with an answer R it splits the first memory operand off into a load to a new temp (`add eax, [m]` -> `mov R, [m];
+add eax, R`; a memory destination becomes load, op, store). Two of its outputs are choices: **which register** (GetReg
+rotates over `_IntPhysRegs` from a cursor that every successful call moves and every block resets, skipping the busy
+set: a heuristic, the same kind as RegAssign's rotation) and **whether to split** (only GetReg finding nothing stops
+it). What happens to a split later is c2's own: RiscifyEarlyUndo puts 16-bit splits back, Riscify_undo (PreEncode)
+every split whose load is still next to its use; those are consequences, not choices (`c2trace.py scratch` says per
+R row which one happened). Before this kind, a Riscify temp's register was a regs `?` / scratch `R` row c2force could
+only explain (`rasim scratch want:`), not force.
+
+**Where [C].** GetReg's entry and return: 3052 `@GetReg@8` 10786b9d, 3077 10785179 (`force.riscify`: getreg,
+cursor, list, count; the cursor 108b0228 / 108b022c, `_IntPhysRegs` 108a9734 / 108a9738, its count 108b022c /
+108b0230). At the entry the DLL reads what the answer depends on: the busy set (arg 1: the set's first node, chunk 0,
+a bit per register), the byte flag (arg 2) and the cursor; at the return (eax: c2's number, 0 none) it replaces the
+answer and sets the cursor as GetReg itself would have (REG's entry; unchanged for `none`, as GetReg leaves it when it
+finds nothing), so every later call in the walk follows the forced one. The DLL counts GetReg calls per function: K
+is the K-th call, the R rows of `c2trace.py scratch` (a function's EH funclets, if Riscify walks them, count too).
+`--hookchk` checks that the point is `@GetReg@8`'s entry and that GetReg reads the count, writes the cursor
+(`mov [cursor], esi`), indexes the list and ends `ret 8`. The hook is installed only for a directive file with a
+riscify line (a traced GetReg, scratch's origin event, gets the force before its log).
+
+**Directives and legality.** `--force riscify:K=REG|none` or `riscify FUNC K REG|none`:
+
+| reason | check | why |
+|---|---|---|
+| `reserved` | REG not in `_IntPhysRegs` (as GetReg reads it) | ebx / ebp zeroed there when the function cannot use them; esp never listed |
+| `busy` | REG in the call's busy set | live there: GetReg itself skips it in every pass |
+| `byte` | a byte value and REG not eax, ecx, edx or ebx | GetReg's own byte test |
+| `reset` | the cursor is at its block reset at the call (the block's first call, or no earlier call in the walk found anything) and GetReg found a register | from the reset GetReg's answer is fixed (the first free entry in pass order); another register needs a cursor some earlier call left, and none did |
+
+Otherwise REG is a register GetReg returns for some cursor position (the first free entry after it), and the cursor
+there is the product of the calls before it in the walk (the instructions after it in the block): the same standing as
+a forced `scratch` pick. `none` is always correct code (the instruction keeps its memory operand, as when no register
+is free) but stock c2 reaches it only when every listed register is busy. Log: `# c2force N applied|same|refused FUNC
+riscify call K busy B byte Y cursor C got R0 -> R` (`want R: why` when refused). Report: `applied (busy ...): edx ->
+ebx; the cursor moves to ebx's entry`, `applied ... already` (c2's own), `REFUSED (...)`, `not reached` (no call K:
+/O2 or /Ot only, `_PogoFlag != 1`).
+
+**Derive (kind `riscify`, opt-in (not yet measured on real rows), 13.10 only, after `scratch`).** A scratch trace with the origin events
+(c2scratch.riscify_calls) on the compile with every earlier line forced; for each call whose split the final code
+keeps (temps made, a listing offset), the original's register at the aligned instruction (c2scratch.orig_regs, the
+scratch derive's alignment); each call whose register differs is tried as `riscify FUNC K REG` on top of the kept
+lines, one forced compile each, at most 6, kept when the code comes closer (bdiff, then rdiff) and the line applies;
+then the pair stage (a later call's answer depends on the cursor an earlier one in the walk leaves).
+
+**Probes** (tests/data/c2force/riscify.c, riscifydrv.c; tests/probes/c2force_riscify.py, 4 checks, 13.10.3052 and
+13.10.3077; skipped on 14.00 / 15.00): rsp's calls 5 (`p[i] |= b`, edx) -> ebx and 2 (`q[2]`'s load, edx) -> esi
+applied (both splits kept, the cursor moved with them), run equal; call 5 `none` applied (not split: 22 -> 20
+instructions), call 1 `esi` refused `reset`, call 7 `esi` refused `busy`, call 40 not reached, run equal; the derive
+finds both lines against the forced rsp as the original (bdiff 0); `--hookchk` ok on both builds.
 
 ## Schedule (milestone 4): `order FUNC R L1 < L2 [< ...]`
 
@@ -2450,8 +2660,9 @@ register or a fixed operand" (volatile registers) or "a fixed use".
 
 Not refused because they are only preferences: anti-preferences (r12 / rbp / r13 as a base need a SIB byte or a
 disp8), the preference windows of other lifetimes (fallback B), a scratch register freed too recently (fallback C),
-callee-saved before scratch (the order). A register that covers only part of the region is refused (`interferes`):
-forcing a partial cover (a split chosen by NColBestCoverage) is not supported.
+callee-saved before scratch (the order). A register that covers only part of the region is refused (`interferes`)
+where c2 found a full cover; where c2's own pick is a partial cover (NColBestCoverage), another partial cover is
+forced ("x64 partial covers" below).
 
 **Byte registers.** All 16 GPRs have a byte form with REX (spl bpl sil dil r8b..r15b are 53..64 in the byte family);
 NColor never allocates ah..dh (no order list or initial set has 65..68), so the only conflict would be a fixed ah
@@ -2520,11 +2731,51 @@ lifetimes differ from ours (one: the original keeps a value in rdx over the rang
 `interferes`, so no choice in our lifetime structure gives it). Unwind check: no forced object of the 224 names a
 callee-saved register its unwind data does not save. Files: in work/ (batch.py, results.json; not published).
 
+### x64 partial covers: `reg FUNC VAR#k REG` on a region NColBestCoverage split (2026-12-03)
+
+```sh
+uv run tools/c2force.py --c2 17.00 tests/data/c2force/partial64.cpp --func pc2 --force 'reg:p#1=rdx' \
+    --run tests/data/c2force/partialdrv64.cpp
+```
+
+**What there is to choose [C, ncolor.md 4.3, 4.4].** DPA returns a full cover whenever a register of the order list
+covers the whole region (the walk and its fallbacks A / B / C). Only when none does it calls
+`NColBestCoverage(L, R, useable, first, last, &nRanges)`: every useable register of the order is scored by the
+clusters of the region it can hold (benefit of the appearances less the entry costs, weighted 4^depth), the best
+score wins, its clusters go to the range array (TLS f668) and their count to `nRanges`, and PCR's partial path
+(NColIsLousyCoverage / NColTryToImproveAllocation, then NColSeparateProcessedRegion) cuts the region to those ranges
+and processes the rest again. Which register wins is a score: a heuristic among registers that each cover a part.
+
+**How.** At the same hook as `reg` (after DPA, 1006875b), when the full-cover test refuses REG (`interferes`) and
+c2's own pick is a partial cover (fullCover 0 at the hook), the DLL calls NColBestCoverage again with a useable set
+holding REG alone (a one-node sparse BV in the DLL): BestCoverage fills f668 and the count for REG exactly as it does
+for its own winner, and returns REG when REG covers some part. The DLL then sets the pick to REG and the count where
+PCR keeps it (DPA passes its `&benefit`, PCR's `[esp+0x20]`, to BestCoverage as `&nRanges`; table keys `force.reg.best`
+1006a030 and `nranges` s8), fullCover stays 0, and PCR's partial path runs as if REG had scored best; every step
+after it is c2's (NColTryToImproveAllocation may still replace it, as for c2's own winner). `--hookchk 17.00` checks
+that `best` begins as a function, that DPA pushes `[ebp+0x1c]` as BestCoverage's last argument and that PCR passes
+`[esp+0x20]` as DPA's `&benefit`.
+
+**Legality.** Allowed only where c2 itself takes a partial cover: then no register covers the whole region, and
+c2's choice was among partial covers by score; REG must cover a part (BestCoverage restricted to REG returns it).
+Refused `interferes` otherwise: when c2 found a full cover ("c2 found a full cover, so it never takes a partial
+one") and when REG scores nothing. The other refusals (`class`, `reserved`, `trimmed`) are unchanged. The report:
+`applied ... rax -> rdx; a partial cover, as NColBestCoverage takes one (N ranges; ...)`.
+
+**Probe** (tests/data/c2force/partial64.cpp, partialdrv64.cpp; `c2force64_partial_tests` in tests/probes/c2force64.py):
+nine values live across every call take the callee-saved registers, so p has no full cover; BestCoverage gives its
+region #1 rax over 24..31. `reg p#1 rdx` applied as a partial cover (7 edits, 79 instructions both); `reg c rcx` (c's
+region has a full cover, r14d) refused `interferes`; run equal (85 lines). The forced rdx sits in an argument
+register at the next call, which the register-argument review flags (REVIEW), as it should.
+
+**Not forced still:** the window stealing of NColTryToImproveAllocation, NColMakePhysregAvail's forced spills, and a
+partial cover that is not BestCoverage's clusters for REG (another cut of the region).
+
 ### Limits (x64)
 
-- One choice per region: the register of a region DPA returned. Partial covers (NColBestCoverage's split), the
-  window stealing of NColTryToImproveAllocation, NColMakePhysregAvail's forced spills and the regions that get no
-  register are not forced; nor are values NColor never sees (fixed / pre-assigned registers of the IL, the
+- One choice per region: the register of a region DPA returned, a full cover, or a partial cover where c2's own pick
+  is one ("x64 partial covers" above). The window stealing of NColTryToImproveAllocation, NColMakePhysregAvail's
+  forced spills and the regions that get no register are not forced; nor are values NColor never sees (fixed / pre-assigned registers of the IL, the
   emitter's scratch registers).
 - The derive search is greedy (one move at a time on top of the kept ones, all moves together first). Two moves that
   only help together and that refuse alone are tried by the pair trials (`--pairs N`, section "Pair trials" under

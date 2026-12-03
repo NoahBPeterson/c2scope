@@ -25,7 +25,9 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     and run both: the outputs must be equal (the forced code is still correct code)
 --directives FILE   more directives, the C2FORCE format: `reg FUNC VAR REG` (FUNC as c2 names it: `_f` / `?f@@..`),
                     `slot`, `corder FUNC A < B`, `cwidth FUNC VAR N`, `csplit FUNC VAR`, `cjoin FUNC A B`,
-                    `scratch`, `order`, `hold` (an order chain that
+                    `scratch`, `order`, `prio FUNC VAR[#k] first|last|before:OTHER|after:OTHER|N` (Color's pop
+                    order; docs/c2/c2force.md "Pop order"), `riscify FUNC K REG|none` (cl 13.10: Riscify's K-th
+                    GetReg call; "Riscify"), `hold` (an order chain that
                     holds a later node back while an earlier one is not ready), `spill` / `unspill` (a web kept in
                     memory / one c2 spilled for its benefit kept in a register), and the cross-block placements
                     `tailmerge FUNC L<a>,L<b>[#k] on|off`, `codemotion FUNC L<a>[#k] on|off`, `blockmove` / `headmerge`
@@ -259,7 +261,9 @@ def did_apply(log, i, same=True):
             return True
     if any(e["what"] in ("applied", "held") for e in order_log(log)[0].get(i, [])):
         return True
-    return bool(spill_log(log).get(i) or fpreg_log(log).get(i))
+    if any(e["what"] in ok for e in riscify_log(log).get(i, [])):
+        return True
+    return bool(spill_log(log).get(i) or fpreg_log(log).get(i) or prio_log(log).get(i))
 
 
 def dll_order(lines):
@@ -318,7 +322,7 @@ def read_directives(path):
             continue
         name_limits(path, ln)
         if f[0] in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap", "fpreg",
-                    "spill", "unspill", "pad") + FLOW_KINDS + ("flowlog",):   # read_more
+                    "spill", "unspill", "pad", "prio", "riscify") + FLOW_KINDS + ("flowlog",):   # read_more
             continue
         if f[0] != "reg" or len(f) != 4:
             sys.exit("c2force: %s: %r: want `reg FUNC VAR REG`, `slot FUNC VAR OFF`, `corder FUNC A < B`, `cwidth FUNC "
@@ -1725,8 +1729,9 @@ def read_more(path):
     for ln in open(path):
         ln = re.sub(r"\s#.*", "", ln).strip()
         f = ln.split()
-        if not f or f[0] not in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap",
-                                 "fpreg", "spill", "unspill", "pad", "inline", "inlinelog") + FLOW_KINDS + ("flowlog",):
+        if not f or f[0] not in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin",
+                                 "swap", "fpreg", "spill", "unspill", "pad", "inline", "inlinelog",
+                                 "prio", "riscify") + FLOW_KINDS + ("flowlog",):
             continue
         out[f[0]].append(f[1:])
     for f in out["inline"]:
@@ -1750,6 +1755,15 @@ def read_more(path):
         for f in out[kw]:
             if len(f) != 2:
                 sys.exit("c2force: %s: %r: want `%s FUNC VAR[#k]`" % (path, " ".join([kw] + f), kw))
+    for f in out["riscify"]:
+        if len(f) != 3 or not re.fullmatch(r"\d+", f[1]) or int(f[1]) < 1 or \
+                f[2] not in ("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi", "none"):
+            sys.exit("c2force: %s: %r: want `riscify FUNC K REG|none` (cl 13.10: the K-th GetReg call)" % (
+                path, " ".join(["riscify"] + f)))
+    for f in out["prio"]:
+        if len(f) != 3 or not PRIO_MODE.fullmatch(f[2]):
+            sys.exit("c2force: %s: %r: want `prio FUNC VAR[#k] first|last|before:OTHER[#k]|after:OTHER[#k]|N`" % (
+                path, " ".join(["prio"] + f)))
     for f in out["fpreg"]:
         if len(f) != 3 or f[2] not in ("st", "mem"):
             sys.exit("c2force: %s: %r: want `fpreg FUNC VAR[#k] st|mem`" % (path, " ".join(["fpreg"] + f)))
@@ -2552,11 +2566,17 @@ def swap_lines(xdirs):
     """The T35 kinds' lines and spill's: (FUNC, K) a swap, (FUNC, VAR, st|mem) an fpreg, (FUNC, VAR, "spill") /
     (FUNC, VAR, "unspill")."""
     return ["swap %s %d" % d if len(d) == 2 else "%s %s %s" % (d[2], d[0], d[1]) if is_spill(d) else
-            "fpreg %s %s %s" % d for d in xdirs]
+            "prio %s %s %s" % (d[0], d[1], d[3]) if is_prio(d) else
+            "riscify %s %d %s" % (d[0], d[1], d[3]) if is_riscify(d) else "fpreg %s %s %s" % d for d in xdirs]
 
 
 def is_fpreg(d):
     return len(d) == 3 and d[2] not in ("spill", "unspill")
+
+
+def is_prio(d):
+    """A pop-order line: (FUNC, VAR, "prio", first|last|before:OTHER|after:OTHER|N) (section "Pop order")."""
+    return len(d) == 4 and d[2] == "prio"
 
 
 def is_spill(d):
@@ -4605,6 +4625,8 @@ def dll_line(x):
     becomes the insert number of that row's web (fp_ordinals); a k with no row becomes 9999 (never reached; the
     report says why)."""
     f = x.split()
+    if len(f) == 4 and f[0] == "prio":
+        return prio_dll_line(f)
     if len(f) == 3 and f[0] in ("spill", "unspill") and "#" in f[2]:
         v, _, k = f[2].partition("#")
         if k.isdigit():
@@ -4749,11 +4771,419 @@ def report_fpreg(k, d, base, fev, echo, dead, fn0, fn1, counts):
         dead.add(base + k)
 
 
-def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None):
-    """One line per swap / fpreg directive (index base + k); -> Counter of outcomes."""
+# ---------------------------------------------------------------------------------- pop order (prio)
+# docs/c2/c2force.md "Pop order". `prio FUNC VAR[#k] first|last|before:OTHER[#k]|after:OTHER[#k]|N`: the prio Color's
+# list sorts by (InsertInList: prio descending, then defOrd), set as SpillObvious looks at the web (the spill point).
+# The DLL takes first, last, same or a number; before / after are resolved here, on the unforced compile's pops.
+PRIO_MODE = re.compile(r"first|last|same|(?:before|after):[^\s:#]+(?:#\d+)?|-?\d+")
+PRLINE = re.compile(r"^# c2force (\d+) prio (\S+) (\S+) gr ([0-9a-f]+) web ([0-9a-f]+) nrefs (-?\d+) benefit (-?\d+) "
+                    r"prio (-?\d+) -> (-?\d+) #(\d+)$")
+PRK = {}            # spill_ordinals of the unforced compile over the classes prio reaches, and "_fn": that compile
+
+
+def parse_prio(text):
+    """prio:VAR=first|last|before:OTHER|after:OTHER|N -> (VAR, "prio", MODE)."""
+    m = re.fullmatch(r"prio:([^=\s]+)=(\S+)", text)
+    if not m or not PRIO_MODE.fullmatch(m.group(2)):
+        sys.exit("c2force: --force %r: want prio:VAR=first, prio:VAR=last, prio:VAR=before:OTHER, prio:VAR=after:OTHER "
+                 "or prio:VAR=N (VAR, OTHER: `regs` row names, #k for the k-th row of a name)" % text)
+    name_limits("--force", "prio - %s %s" % m.groups())
+    return m.group(1), "prio", m.group(2)
+
+
+def prio_log(log):
+    ev = collections.defaultdict(list)
+    for ln in log.splitlines():
+        m = PRLINE.match(ln)
+        if m:
+            ev[int(m.group(1))].append(dict(web=int(m.group(5), 16), gr=int(m.group(4), 16), nrefs=int(m.group(6)),
+                                            ben=int(m.group(7)), was=int(m.group(8)), prio=int(m.group(9)),
+                                            nth=int(m.group(10))))
+    return ev
+
+
+def prio_classes(fn):
+    """The register classes whose webs go through Color's list (and so SpillObvious): every class of fn's rows, less
+    the x87 class on 13.10 (FPColor's own list: `fpreg`)."""
+    cls = {r.get("cls") for r in (fn or {}).get("rows", [])}
+    return tuple(c for c in cls if not (c == 1 and (fn or {}).get("fp")))
+
+
+def set_prio_base(fn0):
+    PRK.clear()
+    PRK.update(spill_ordinals(fn0, prio_classes(fn0)))
+    PRK["_fn"] = fn0
+
+
+def prio_rows(fn, var):
+    """The rows of VAR (a regs name or k<value>; VAR#k the k-th) in the classes prio reaches, in pop order."""
+    b, _, k = var.partition("#")
+    cls = prio_classes(fn)
+    rows = [r for r in (fn or {}).get("rows", []) if named(r, b) and r.get("cls") in cls]
+    return rows[int(k) - 1:int(k)] if k else rows
+
+
+def prio_resolve(fn, var, mode):
+    """The DLL's form of a prio line's MODE on the unforced compile fn: (first | last | same | N, None), or (None, why)
+    when no list order puts VAR there. before:OTHER is OTHER's prio + 1 (VAR then pops right ahead of OTHER: above it
+    and every web between them), after:OTHER its prio - 1; `same` when the unforced order already has it (the DLL
+    then only logs the web). Refused: a name with no pop (cut before it, or spilled by SpillObvious: no priority to
+    compare), OTHER in another class (another list), or the two never in the list together (one popped before the
+    split round that costed the other)."""
+    if not mode.startswith(("before:", "after:")):
+        return mode, None
+    rel, other = mode.split(":", 1)
+    vs, os_ = prio_rows(fn, var), prio_rows(fn, other)
+    if not vs:
+        return None, "%s has no pop in the unforced compile (no web, or SpillObvious spilled it, or a split cut it " \
+                     "before its pop): `%s` needs its priority; `first` / `last` reach every web of the name" % (var, mode)
+    if not os_:
+        return None, "%s has no pop in the unforced compile, so there is no priority to put %s %s" % (other, var, rel)
+    v, o = vs[0], os_[0]
+    if v.get("cls") != o.get("cls"):
+        return None, "%s is class %s and %s class %s: each class has its own list (Color colours the classes one " \
+                     "after the other)" % (var, v.get("cls"), other, o.get("cls"))
+    first, second = (v, o) if rel == "before" else (o, v)
+    born = _so_pass(fn, first) or 1
+    if (second.get("npass") or 0) < born:
+        return None, "%s pops in pass %d, before %s exists (a piece of split round %d): no priority puts %s %s it" % (
+            second["name"], second.get("npass") or 0, first["name"], born, var, rel)
+    if (v["pop"] < o["pop"]) == (rel == "before"):
+        return "same", None
+    return str(o["prio"] + (1 if rel == "before" else -1)), None
+
+
+def prio_dll_line(f):
+    """`prio FUNC VAR[#k] MODE` as the DLL gets it: #k the k-th regs row becomes the k-th SpillObvious look of that
+    name (spill_ordinals), before / after a number (prio_resolve on the unforced compile). A line that cannot be
+    resolved names no web (`VAR#99999`): never reached; the report says why."""
+    _, fn_, var, mode = f
+    val, why = prio_resolve(PRK.get("_fn"), var, mode)
+    if val is None:
+        return "prio %s %s#99999 same" % (fn_, var.partition("#")[0])
+    if "#" not in var and mode.startswith(("before:", "after:")) and val != "same":
+        var += "#1"         # the number is the first pop's: only that web gets it (a web cut before its pop, costed
+                            # in an earlier pass at another pressure, keeps its own prio)
+    if "#" in var:
+        v, _, k = var.partition("#")
+        if k.isdigit():
+            var = "%s#%d" % (v, PRK.get((v, int(k)), 9999))
+    return "prio %s %s %s" % (fn_, var, val)
+
+
+def _class_order(fn, cls):
+    return [(r["name"], r.get("npass")) for r in (fn or {}).get("rows", []) if r.get("cls") == cls]
+
+
+def report_prio(k, d, base, pev, echo, dead, fn0, fn1, counts):
+    f, var, _, mode = d
+    head = "  prio %-14s %-10s" % (var, mode)
+    if echo.get(base + k) in ("unsupported", "bad"):
+        print(head + " BAD directive (the DLL could not read it)")
+        counts["bad"] += 1
+        dead.add(base + k)
+        return
+    val, why = prio_resolve(fn0, var, mode)
+    if val is None:
+        print(head + " REFUSED  " + why)
+        counts["refused"] += 1
+        dead.add(base + k)
+        return
+    es = pev.get(base + k, [])
+    if not es:
+        b, _, nth = var.partition("#")
+        nr = len(prio_rows(fn0, b))
+        print(head + " not reached: " + (
+            "%s has %d row(s) in the regs report, not #%s%s" % (b, nr, nth, _unrowed(b, nr))
+            if nth and nr and int(nth) > nr else
+            "web #%s of %s was not looked at by SpillObvious in the forced compile" % (nth, b) if nth and nr else
+            "no web named %s went through SpillObvious (%s)" % (
+                var, not_reached(fn0 if f == fn0.get("name") else None, var) if fn0 else "not register-allocated")))
+        counts["not reached"] += 1
+        dead.add(base + k)
+        return
+    rows0 = prio_rows(fn0, var)
+    grs = {(e["gr"], e["web"]) for e in es}
+    rows1 = [r for r in prio_rows(fn1, var.partition("#")[0]) if (r.get("gr"), r.get("id")) in grs] or \
+        prio_rows(fn1, var)
+    pieces = ", ".join("web %x prio %d -> %d" % (e["web"], e["was"], e["prio"]) for e in es)
+    cls = (rows0 or rows1 or [{}])[0].get("cls")
+    o0, o1 = _class_order(fn0, cls), _class_order(fn1, cls)
+    p0 = "pop %d" % rows0[0]["pop"] if rows0 else "no pop"
+    p1 = "pop %d" % rows1[0]["pop"] if rows1 else "no pop"
+    regs0 = ", ".join(str(r.get("out") or "?") for r in rows0) or "-"
+    regs1 = ", ".join(str(r.get("out") or "?") for r in rows1) or "-"
+    if val == "same" or (o0 == o1 and all(e["was"] == e["prio"] for e in es)):
+        print(head + " applied  (%s): the unforced order already has it (the compiler's own choice); %s" % (pieces, p0))
+        counts["applied"] += 1
+        return
+    if mode.startswith(("before:", "after:")):
+        other = mode.split(":", 1)[1]
+        os1 = prio_rows(fn1, other)
+        held = bool(rows1 and os1 and (rows1[0]["pop"] < os1[0]["pop"]) == mode.startswith("before:"))
+    else:
+        held = any(r.get("prio") == es[0]["prio"] for r in rows1)
+    if held and rows1 and not any(_in_reg(r.get("out")) for r in rows1) and all(r.get("ben", 1) <= 0 for r in rows1):
+        held = False            # popped where asked, but with no benefit the pop only sends it to SpillOrDefer
+    if held:
+        print(head + " applied  (%s): %s -> %s; registers %s -> %s" % (pieces, p0, p1, regs0, regs1))
+        counts["applied"] += 1
+        return
+    if not rows1:
+        why = "no pop in the forced compile: SpillObvious spilled it (fewer than 2 references) or a split cut it first"
+    elif any(r.get("ben", 1) <= 0 for r in rows1):
+        why = "its benefit is not positive: the pop sends it to SpillOrDefer (deferred, then spilled or cut; the " \
+              "deferred tail is ordered by benefit, InsertByBenefit copies a neighbour's prio), whatever its place: " \
+              "`unspill` gives it a benefit"
+    else:
+        why = "c2 re-queued it at another priority (BetterToDefer: a foldable def pops after its components, at " \
+              "min(component prio) - 1), or RestrictToReg pinned it to the head"
+    print(head + " REFUSED  (%s): set, but c2's own step overrides the order: %s; %s -> %s; registers %s -> %s" % (
+        pieces, why, p0, p1, regs0, regs1))
+    counts["refused"] += 1
+
+
+def prio_candidates(fn, regs, fname):
+    """[(reg line, prio line)]: for each derived reg line `reg FUNC V REG` whose web got another register unforced,
+    the web that took REG first (holder: an earlier colouring that listed V as a neighbour) -> `prio FUNC V
+    before:C`: V popped ahead of C picks REG itself if nothing else holds it (rasim's `need 'V>C'`). No candidate when
+    no colouring took REG (it was free when V popped: ChoosePhysReg's weights chose, not the order)."""
+    out = []
+    for d in regs:
+        f, v, reg = d
+        b, _, k = v.partition("#")
+        cols = colourings(fn, b)
+        if not cols:
+            continue
+        r = cols[int(k) - 1] if k and int(k) <= len(cols) else cols[0]
+        if r.get("out") == reg or r.get("cls") not in prio_classes(fn):
+            continue
+        rows = prio_rows(fn, b)
+        vk = "%s#%d" % (b, rows.index(r) + 1) if len(rows) > 1 else b
+        m = re.match(r"(\S+) holds it \(pop (\d+)", holder(fn, dict(gr=r["gr"], had=r.get("out"), want=reg, var=b)))
+        if not m:                   # REG was free when V popped: ChoosePhysReg's weights chose, not the order
+            continue
+        crow = next((x for x in fn["rows"] if x["pop"] == int(m.group(2))), None)
+        crows = prio_rows(fn, m.group(1))
+        c = "%s#%d" % (m.group(1), crows.index(crow) + 1) if crow in crows and len(crows) > 1 else m.group(1)
+        line = "prio %s %s before:%s" % (f, vk, c)
+        if prio_resolve(fn, vk, line.split()[3])[0] not in (None, "same"):
+            out.append((d, line))
+    return out
+
+
+def derive_prio(src, cl, keep, func, fname, asm_vs, fn, dirs, mine, other, say=print, cap=6):
+    """Pop orders that explain derived register lines: each derived reg line (`mine`) whose register an earlier
+    colouring took gets the trial `prio V before:C` in its place (prio_candidates), one forced compile each on top of
+    every other line (`dirs` less that one, `other`: the other kinds' lines), at most `cap`; kept when the forced code
+    is no further from the original (bdiff, then rdiff): one choice upstream of the register replaces the forced
+    register. Then the candidates left out are tried in pairs (search_pairs, --pairs). -> (dirs, [prio tuples])."""
+    cands = prio_candidates(fn, [d for d in dirs if d in mine], fname)[:cap]
+    if not cands:
+        say("# prio search: no derived register a pop order explains (no reg line whose register an earlier "
+            "colouring took)")
+        return dirs, []
+    orig = tsweep.orig_instrs(asm_vs)
+    cnt = [0]
+
+    def score_log(lines):
+        rl = [tuple(x.split()[1:4]) for x in lines if x.startswith("reg ")]
+        cnt[0] += 1
+        log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % cnt[0]), func, rl,
+                                  [x for x in lines if not x.startswith("reg ")])
+        L = tsweep.listing_instrs(asm, fname)
+        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+
+    cur, kept, alone = list(dirs), [], []
+
+    def lines(c, ps):
+        return ["reg %s %s %s" % d for d in c] + list(other) + list(ps)
+    best = score_log(lines(cur, []))[0]
+    say("# prio search: %d register line(s) a pop order may explain (%s); with the other lines bdiff %d rdiff %d" % (
+        len(cands), "; ".join(p.split(None, 2)[2] for _, p in cands), best[0], best[1]))
+    for d, p in cands:
+        if out_of_time():
+            skip_for_budget("the rest of the prio search")
+            break
+        trial = [x for x in cur if x != d]
+        ls = lines(trial, kept + [p])
+        sc, log = score_log(ls)
+        held = did_apply(log, dll_order(ls).index(p))
+        if held and sc <= best:
+            say("#   %s   (in place of `reg %s %s %s`: bdiff %d rdiff %d)" % (p, d[0], d[1], d[2], sc[0], sc[1]))
+            cur, best = trial, sc
+            kept.append(p)
+            ev, _ = force_log(log)              # derived reg lines the new order made c2's own choice: not needed
+            same = [x for k, x in enumerate(cur) if x in mine and ev.get(k) and
+                    all(e["what"] == "same" for e in ev[k])]
+            if same:
+                say("#     (now c2's own choice, left out: %s)" % "; ".join("reg %s %s %s" % x for x in same))
+                cur = [x for x in cur if x not in same]
+        else:
+            alone.append((sc, p))
+    more, best = search_pairs("prio search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])],
+                              lambda: lines(cur, kept), best, score_log, say=say,
+                              compat=lambda a_, b_: a_[0].split()[2] != b_[0].split()[2])
+    out = [(fname, p.split()[2], "prio", p.split()[3]) for p in kept + more]
+    return cur, out
+
+
+# ---------------------------------------------------------------------------------- Riscify (13.10)
+# docs/c2/c2force.md "Riscify". `riscify FUNC K REG|none`: the K-th GetReg call of FUNC (the R rows of `c2trace.py
+# scratch`) returns REG, or nothing (the instruction is not split).
+RGLINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) riscify call (\d+) busy ([0-9a-f]+) byte (\d) "
+                    r"cursor (-?\d+) got (\S+)(?: -> (\S+)| want (\S+): (.*))?$")
+
+
+def parse_riscify(text):
+    """riscify:K=REG|none -> (K, "riscify", REG)."""
+    m = re.fullmatch(r"riscify:(\d+)=(\w+)", text)
+    if not m or int(m.group(1)) < 1 or m.group(2) not in ("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi", "none"):
+        sys.exit("c2force: --force %r: want riscify:K=REG or riscify:K=none (K: the K-th GetReg call, the R rows of "
+                 "`c2trace.py scratch`; REG one of eax ecx edx ebx ebp esi edi)" % text)
+    return int(m.group(1)), "riscify", m.group(2)
+
+
+def is_riscify(d):
+    return len(d) == 4 and d[2] == "riscify"
+
+
+def riscify_log(log):
+    ev = collections.defaultdict(list)
+    for ln in log.splitlines():
+        m = RGLINE.match(ln)
+        if m:
+            ev[int(m.group(1))].append(dict(what=m.group(2), call=int(m.group(4)), busy=int(m.group(5), 16),
+                                            byte=m.group(6) == "1", cur=int(m.group(7)), got=m.group(8),
+                                            to=m.group(9), want=m.group(10), why=m.group(11)))
+    return ev
+
+
+def report_riscify(k, d, base, gev, echo, dead, counts):
+    f, kk, _, reg = d
+    head = "  riscify %-10s %-5s" % ("call %d" % kk, reg)
+    if echo.get(base + k) in ("unsupported", "bad"):
+        print(head + " BAD directive (the DLL could not read it)")
+        counts["bad"] += 1
+        dead.add(base + k)
+        return
+    es = gev.get(base + k, [])
+    if not es:
+        print(head + " not reached: %s has no GetReg call %d (Riscify asks GetReg once per candidate instruction: "
+                     "`c2trace.py scratch --func ...` lists them as R rows; /O2 or /Ot only, cl 13.10)" % (f, kk))
+        counts["not reached"] += 1
+        dead.add(base + k)
+        return
+    e = es[0]
+    busy = ",".join(n for r, n in sorted(c2scratch_rname().items()) if r and e["busy"] >> r & 1) or "-"
+    if e["what"] == "same":
+        print(head + " applied  (busy %s): already %s (the compiler's own choice)" % (busy, e["got"]))
+        counts["applied"] += 1
+    elif e["what"] == "applied":
+        print(head + " applied  (busy %s, cursor entry %d): %s -> %s%s" % (
+            busy, e["cur"], e["got"], e["to"], "; the instruction is not split" if e["to"] == "none" else
+            "; the cursor moves to %s's entry, as GetReg sets it (later calls in the walk follow)" % e["to"]))
+        counts["applied"] += 1
+    else:
+        print(head + " REFUSED  (busy %s): kept %s; %s" % (busy, e["got"], e["why"]))
+        counts["refused"] += 1
+        dead.add(base + k)
+
+
+def c2scratch_rname():
+    import c2scratch
+    return c2scratch.RNAME
+
+
+def riscify_wants(src, cl, keep, fname, asm_vs, lines=()):
+    """Riscify's GetReg calls of fname's body (c2scratch.riscify_calls) on a compile forced by `lines`, each split
+    kept in the final code with the original's register at the aligned instruction (c2scratch.orig_regs). ->
+    [(call, the original's register or None, why)]."""
+    import c2scratch
+    os.makedirs(keep, exist_ok=True)
+    path = None
+    if lines:
+        path = os.path.join(keep, "c2force.txt")
+        with open(path, "w") as f:
+            f.writelines(dll_line(x) + "\n" for x in lines)
+    hooks, oh = c2scratch.HOOKS, c2scratch.origin_hooks()
+    _, _, rc, out, log = c2trace.run_trace(src, hooks + c2scratch._color_hooks() + [h for _, h in oh], cl, keep=keep,
+                                           quiet=True, force=path or False)
+    if rc:
+        compile_failed(out, rc, keep)
+    segs, final = c2scratch.parse_segments(log, fname, cbase=len(hooks), obase=len(hooks) + len(c2scratch._color_hooks()),
+                                           oroles=[r for r, _ in oh])
+    segs = [s for s in segs if s["picks"]] or segs[:1]
+    if not segs or not final:
+        return []
+    pos = c2scratch.offsets(final)
+    body = max(range(len(segs)), key=lambda k: len(segs[k]["picks"]))
+    calls = [c for c in c2scratch.riscify_calls(segs[body], pos, final) if c["reg"] and c["made"] and c["off"] is not None]
+    if not calls:
+        return []
+    asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
+    tups = [x["tup"] for x in (segs[body].get("origin") or {}).get("gr") or []]     # call n is the n-th GetReg event
+    picks = [dict(n=c["n"], instr=tups[c["n"] - 1] if c["n"] <= len(tups) else None, reg=c["reg"]) for c in calls]
+    got, _np, _no, _nr = c2scratch.orig_regs(picks, pos, asm, fname, asm_vs)
+    return [(c,) + tuple(got.get(c["n"], (None, "?"))) for c in calls]
+
+
+def derive_riscify(src, cl, keep, func, fname, asm_vs, given, say=print, cap=6):
+    """[(fname, K, "riscify", REG)]: the GetReg calls whose split the final code keeps in another register than the
+    original's at the aligned instruction (riscify_wants), each tried as `riscify FUNC K REG` on top of the lines
+    kept so far (`given`), one forced compile each, at most `cap`, kept when the forced code comes closer to the
+    original (bdiff, then rdiff); then the left-out ones in pairs (a later call's register depends on the cursor an
+    earlier one in the walk leaves)."""
+    wants = riscify_wants(src, cl, os.path.join(keep, "trace"), fname, asm_vs, given)
+    cand = ["riscify %s %d %s" % (fname, c["n"], r) for c, r, _w in wants if r and r != c["reg"] and r in REGS[:8]
+            and r != "esp"][:cap]
+    if not cand:
+        say("# riscify search: no GetReg call whose kept split has another register than the original's (%d split(s) "
+            "kept in the final code)" % len(wants))
+        return []
+    orig = tsweep.orig_instrs(asm_vs)
+    cnt = [0]
+
+    def score_log(lines):
+        rl = [tuple(x.split()[1:4]) for x in lines if x.startswith("reg ")]
+        cnt[0] += 1
+        log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % cnt[0]), func, rl,
+                                  [x for x in lines if not x.startswith("reg ")])
+        L = tsweep.listing_instrs(asm, fname)
+        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+    best = score_log(list(given))[0]
+    say("# riscify search: %d GetReg call(s) whose split has another register than the original's (%s); with the "
+        "other lines bdiff %d rdiff %d" % (len(cand), "; ".join(x.split(None, 2)[2] for x in cand), best[0], best[1]))
+    kept, alone = [], []
+    for x in cand:
+        if out_of_time():
+            skip_for_budget("the rest of the riscify search")
+            break
+        ls = list(given) + kept + [x]
+        sc, log = score_log(ls)
+        if sc < best and did_apply(log, dll_order(ls).index(x)):
+            kept.append(x)
+            best = sc
+            say("#   %s   (bdiff %d rdiff %d)" % (x, sc[0], sc[1]))
+        else:
+            alone.append((sc, x))
+    more, best = search_pairs("riscify search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])],
+                              lambda: list(given) + kept, best, score_log, say=say,
+                              compat=lambda a_, b_: a_[0].split()[2] != b_[0].split()[2])
+    return [(fname, int(x.split()[2]), "riscify", x.split()[3]) for x in kept + more]
+
+
+def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None, pev=None, gev=None):
+    """One line per swap / fpreg / spill / prio directive (index base + k); -> Counter of outcomes."""
     dead = set() if dead is None else dead
     counts = collections.Counter()
     for k, d in enumerate(xdirs):
+        if is_prio(d):
+            report_prio(k, d, base, pev or {}, echo, dead, fn0, fn1, counts)
+            continue
+        if is_riscify(d):
+            report_riscify(k, d, base, gev or {}, echo, dead, counts)
+            continue
         if is_spill(d):
             report_spill(k, d, base, bev or {}, echo, dead, fn0, fn1, counts)
             continue
@@ -5081,6 +5511,12 @@ def hookchk_more(build):
                    "elem": sp.get("elem") and dict(sp["elem"], colours=sp["colours"], ncolours=sp["ncolours"]),
                    "swap": c2trace.force_point("swap"), "fpreg": c2trace.force_point("fpreg"),
                    "spill": c2trace.force_point("spill")}
+            gp = c2trace.force_point("riscify")         # 13.10: Riscify's GetReg (entry and return)
+            if gp:
+                _im = _im or _Image("c2")
+                row = _im.func(int(gp["getreg"], 16))
+                pts["riscify"] = dict(gp, at=gp["getreg"], sym=row["symbol"] if row else None,
+                                      size=row["size"] if row else 0)
             # cross-block placement ("Flow"): every point; a function entry is checked against the index's name
             for nm, v in (c2trace.force_point("flow") or {}).items():
                 fn = FLOW_ENTRY.get(nm)
@@ -5174,6 +5610,20 @@ def hookchk_more(build):
                                     ins[2].op_str == "edx, dword ptr [%s + 0xc]" % fp["web"]):
             probs.append("fpreg: %x is not FPAddToPriorityList's insertion (`mov edx, [web+0xc]`, the prio compare, "
                          "within 3 instructions)" % at)
+        if kind == "riscify":                         # GetReg: the entry, the cursor read and write, the list, ret 8
+            body = [(i.mnemonic, i.op_str) for i in md.disasm(img[at - base:at - base + (fp.get("size") or 0x120)], at)]
+            want = [("mov", "dword ptr [0x%x], esi" % int(fp["cursor"], 16)),
+                    ("mov", "ebx, dword ptr [0x%x]" % int(fp["count"], 16)), ("ret", "8")]
+            if fp.get("sym") != "@GetReg@8":
+                probs.append("riscify: %x is not @GetReg@8's entry (the index names %s)" % (at, fp.get("sym")))
+            for w in want:
+                if w not in body:
+                    probs.append("riscify: no `%s %s` in GetReg (%x)" % (w[0], w[1], at))
+            if not any(m == "mov" and o.endswith("dword ptr [0x%x]" % int(fp["cursor"], 16)) and o.startswith("e")
+                       for m, o in body):
+                probs.append("riscify: GetReg (%x) does not read the cursor %s" % (at, fp["cursor"]))
+            if not any("*4 + 0x%x]" % int(fp["list"], 16) in o for _m, o in body):
+                probs.append("riscify: GetReg (%x) does not index the register list %s" % (at, fp["list"]))
         if kind == "spill" and not (len(ins) > 1 and ins[0].mnemonic == "mov" and
                                     ins[0].op_str == "edx, dword ptr [%s + 0x24]" % fp["web"] and
                                     ins[1].mnemonic == "cmp" and ins[1].op_str == "edx, 2"):
@@ -5867,8 +6317,9 @@ def run_check64(driver, objs, keep):
 
 def hookchk64(fp, path):
     """The x64 decision point in the pristine c2.dll: `call NColDeterminePhysregAvail` right before it, >= 5 bytes of
-    whole instructions there, no rel8 / rel32 branch into the displaced bytes, and the two c2 functions the DLL
-    calls begin as functions (push ebp; mov ebp, esp)."""
+    whole instructions there, no rel8 / rel32 branch into the displaced bytes, and the c2 functions the DLL calls
+    begin as functions (push ebp; mov ebp, esp); for partial covers, that DPA hands BestCoverage its &benefit (PCR's
+    [esp+0x20], the `nranges` loc) as &nRanges."""
     import capstone, pefile, struct
     pe = pefile.PE(path, fast_load=True)
     base = pe.OPTIONAL_HEADER.ImageBase
@@ -5887,10 +6338,23 @@ def hookchk64(fp, path):
         k += 1
     if n < 5:
         probs.append("fewer than 5 bytes decode at %x" % at)
-    for f in ("ffo", "covered"):
+    for f in ("ffo", "covered") + (("best",) if fp.get("best") else ()):
         a = int(fp[f], 16) - base
         if img[a:a + 3] != b"\x55\x8b\xec":
             probs.append("%s %s does not begin `push ebp; mov ebp, esp`" % (f, fp[f]))
+    if fp.get("best"):              # partial covers: DPA passes its &benefit (PCR's [esp+0x20]) as BestCoverage's
+        dpa = int(fp["dpa"], 16)    # &nRanges, so `nranges` (s8) is where the count lands
+        body = list(md.disasm(img[dpa - base:dpa - base + 0x600], dpa))
+        ok = any(i.mnemonic == "call" and i.op_str == "0x%x" % int(fp["best"], 16) and
+                 [x.op_str for x in body[max(0, k - 8):k] if x.mnemonic == "push"][:1] == ["dword ptr [ebp + 0x1c]"]
+                 for k, i in enumerate(body))
+        pcr = list(md.disasm(img[at - 0x30 - base:at - base], at - 0x30))
+        if not ok:
+            probs.append("best: DPA (%s) does not call %s with its &benefit ([ebp+0x1c]) as &nRanges" % (fp["dpa"],
+                                                                                                    fp["best"]))
+        if fp.get("nranges") != "s8" or not any(i.mnemonic == "lea" and i.op_str == "eax, [esp + 0x20]" for i in pcr):
+            probs.append("best: PCR does not pass [esp+0x20] as DPA's &benefit before %x (nranges %s)" % (
+                at, fp.get("nranges")))
     # inside the hooked function (fp["func"]: its first and end address) only instruction starts of the linear
     # decode count; elsewhere every byte pattern does (the conservative scan of hookchk)
     f0, f1 = (int(x, 16) for x in fp["func"])
@@ -6463,8 +6927,10 @@ def main64(argv):
                     undone = "; UNDONE later: final %s%s" % (",".join(fin), " (given back by NColPostspill)" if any(
                         master64(g) == master64(e["want"]) for g in (rec1 or {}).get("given", [])) else "")
                 if e["what"] == "applied":
-                    print(head + " applied  %s region #%d %x..%x: %s -> %s%s" % (e["var"], e["nth"], e["first"],
-                                                                               e["last"], e["had"], e["want"], undone))
+                    print(head + " applied  %s region #%d %x..%x: %s -> %s%s%s" % (
+                        e["var"], e["nth"], e["first"], e["last"], e["had"], e["want"],
+                        "; a partial cover, as NColBestCoverage takes one (%s)" % e["why"][len("partial ("):-1]
+                        if (e.get("why") or "").startswith("partial (") else "", undone))
                 else:
                     print(head + " applied  %s region #%d %x..%x: already %s (the compiler's own choice)%s" % (
                         e["var"], e["nth"], e["first"], e["last"], e["had"], undone))
@@ -6736,7 +7202,11 @@ def note_lines(notes):
 
 # The kinds --derive takes (x86), and the default set; flow only when named.
 # inline first: it decides the IL every other kind is named on ("Inline")
-DERIVE_KINDS = ("inline", "swap", "reg", "slot", "colour", "unspill", "scratch", "flow", "order", "fpreg", "spill")
+DERIVE_KINDS = ("inline", "swap", "reg", "prio", "slot", "colour", "unspill", "scratch", "riscify", "flow", "order",
+                "fpreg", "spill")
+# prio and riscify are opt-in (--derive ...,prio / ...,riscify): on Spore 0x00d9d420 the prio derive ended worse than
+# without it (bdiff 110 -> 116; the later reg pair stage had found a better set), and riscify is not yet measured on
+# real rows (c2force.md "Pop order", "Riscify").
 DERIVE_DEFAULT = ("inline", "swap", "reg", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
 
 
@@ -6759,9 +7229,9 @@ def kinds_lacking(kinds):
     """{kind: why} for the kinds this c2 build has no decision point for: they are not derived, and the run says so."""
     pt = c2trace.force_point
     need = {"swap": pt("swap"), "slot": pt("slot"), "colour": (pt("slot") or {}).get("colour"), "unspill": pt("spill"),
-            "spill": pt("spill"), "scratch": pt("scratch"), "flow": pt("flow"), "order": pt("sched"),
+            "spill": pt("spill"), "prio": pt("spill"), "riscify": pt("riscify"), "scratch": pt("scratch"), "flow": pt("flow"), "order": pt("sched"),
             "fpreg": pt("fpreg"), "inline": pt("inline")}
-    point = {"unspill": "spill", "order": "schedule", "fpreg": "x87 stack-or-memory", "inline": "inline"}
+    point = {"unspill": "spill", "prio": "pop-order (spill point)", "riscify": "Riscify (13.10 only)", "order": "schedule", "fpreg": "x87 stack-or-memory", "inline": "inline"}
     return {k: "c2 %s has no %s decision point in its build table" % (c2trace.c2build.name(), point.get(k, k))
             for k in kinds if k in need and not need[k]}
 
@@ -7254,6 +7724,7 @@ def _main(argv):
     FPK["_fn"] = fn0
     SPK.clear()
     SPK.update(spill_ordinals(fn0))
+    set_prio_base(fn0)
     asm_func = a.asm_func or fname
 
     explicit = bool(a.force or a.directives)
@@ -7320,6 +7791,7 @@ def _main(argv):
             FPK["_fn"] = fn0
             SPK.clear()
             SPK.update(spill_ordinals(fn0))
+            set_prio_base(fn0)
             print("# the inline lines (%d) reach every compile of this run; the other kinds are read on that compile "
                   "(listing against stock c2: bdiff %d, %d -> %d instructions)" % (
                       len(INLINE_MORE), tsweep.bdiff(tsweep.listing_instrs(asm0, fname),
@@ -7362,7 +7834,7 @@ def _main(argv):
                   "forced register can add or drop a save or a copy; still stuck on the count, it is a source or "
                   "pre-allocation difference (`icount.py`, `realize.py`)" % (elig["n_orig"], elig["n_ours"]))
     wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "hold:", "scratch:", "corder:", "cwidth:",
-                                                                  "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:",
+                                                                  "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:", "prio:", "riscify:",
                                                                   "csplit:", "cjoin:", "flowlog:", "inline:", "inlinelog:") +
                                                                  tuple(k + ":" for k in FLOW_KINDS))]
     # cross-block placement (docs/c2/c2force.md "Flow"): whole lines, applied to every compile of the run (C2FORCE_MORE)
@@ -7378,6 +7850,8 @@ def _main(argv):
     xdirs += [(fname,) + parse_fpreg(x) for x in a.force if x.startswith("fpreg:")]      # x87 stack / memory (M3b)
     xdirs += [(fname, parse_spill(x), "spill") for x in a.force if x.startswith("spill:")]   # keep a value in memory
     xdirs += [(fname, parse_spill(x, "unspill"), "unspill") for x in a.force if x.startswith("unspill:")]   # register
+    xdirs += [(fname,) + parse_prio(x) for x in a.force if x.startswith("prio:")]       # Color's pop order
+    xdirs += [(fname,) + parse_riscify(x) for x in a.force if x.startswith("riscify:")]  # 13.10 GetReg
     pdirs = [(fname,) + parse_pad(x) + (None,) for x in a.force if x.startswith("pad:")]    # test only: a hole
     wdirs = [(fname,) + tuple(x[6:].split(",")) for x in a.force if x.startswith("sswap:")]  # two elements trade slots
     if any(len(w) != 3 for w in wdirs):
@@ -7391,6 +7865,8 @@ def _main(argv):
         xdirs += [(f[0], f[1], f[2]) for f in more.get("fpreg", [])]
         xdirs += [(f[0], f[1], "spill") for f in more.get("spill", [])]
         xdirs += [(f[0], f[1], "unspill") for f in more.get("unspill", [])]
+        xdirs += [(f[0], f[1], "prio", f[2]) for f in more.get("prio", [])]
+        xdirs += [(f[0], int(f[1]), "riscify", f[2]) for f in more.get("riscify", [])]
         pdirs += [(f[0], int(f[1], 0), int(f[2]), None) for f in more.get("pad", [])]
         wdirs += [tuple(f) for f in more.get("sswap", [])]
         ldirs += ["%s %s" % (k, " ".join(f)) for k in FLOW_KINDS + ("flowlog",) for f in more.get(k, [])]
@@ -7649,6 +8125,20 @@ def _main(argv):
                 der["reg"] = [d for d in der["reg"] if d in nd] + [d for d in nd if d not in dirs]
                 dirs = nd
                 notes.extend(dr)
+    gate("prio")
+    if "prio" in derive and c2trace.force_point("spill") and der["reg"]:
+        # pop orders that explain derived register lines (section "Pop order"): each in place of its reg line, kept
+        # when the forced code is no further from the original
+        nd, pl = derive_prio(src, cl, os.path.join(keep, "prio"), a.func, fname, a.asm_vs, fn0, dirs, der["reg"],
+                             ["slot %s %s %d" % d for d in sdirs] + colour_lines(kdirs) + swap_lines(xdirs))
+        dirs = nd               # (der["reg"] keeps the replaced lines: the pair stage may still bring one back)
+        for d in pl:
+            if not avoided(swap_lines([d])[0]):
+                xdirs.append(d)
+                der["swap"].append(d)
+    elif "prio" in derive and c2trace.force_point("spill"):
+        print("# prio search: no derived register line to explain%s" % (
+            "" if "reg" in derive else " (the prio derive replaces reg lines: --derive reg,prio)"))
     gate("unspill")
     if "unspill" in derive and c2trace.force_point("spill"):   # after the registers: a kept web takes one
         have = {d[1] for d in xdirs if is_spill(d)}
@@ -7687,6 +8177,15 @@ def _main(argv):
                 if not avoided("scratch %s %s %s" % d):
                     cdirs.append(d)
                     der["scratch"].append(d)
+    gate("riscify")
+    if "riscify" in derive and c2trace.force_point("riscify"):   # 13.10: after RegSimpleAssign, as Riscify runs
+        for d in derive_riscify(src, cl, os.path.join(keep, "riscify"), a.func, fname, a.asm_vs,
+                                ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
+                                ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) + colour_lines(kdirs) +
+                                swap_lines(xdirs)):
+            if not avoided(swap_lines([d])[0]):
+                xdirs.append(d)
+                der["swap"].append(d)
     gate("flow")
     if "flow" in derive:                          # after the allocation (registers, slots, scratch picks), before order
         if not c2trace.force_point("flow"):
@@ -7821,6 +8320,13 @@ def _main(argv):
                  "13.10 FPColor's list, 14.00 / 15.00 Color's class 1 at SpillObvious)" % c2trace.c2build.name())
     if any(is_spill(d) for d in xdirs) and not c2trace.force_point("spill"):
         sys.exit("c2force: c2 %s has no spill decision point in its build table (\"force\": \"spill\")" %
+                 c2trace.c2build.name())
+    if any(is_riscify(d) for d in xdirs) and not c2trace.force_point("riscify"):
+        sys.exit("c2force: c2 %s has no Riscify (riscify lines: cl 13.10 only; 14.00 and 15.00 have no such pass)" %
+                 c2trace.c2build.name())
+    if any(is_prio(d) for d in xdirs) and not c2trace.force_point("spill"):
+        sys.exit("c2force: c2 %s has no pop-order decision point in its build table (prio acts at the spill point, "
+                 "\"force\": \"spill\"; x86 13.10, 14.00, 15.00; x64 17.00's NColor has no Color list)" %
                  c2trace.c2build.name())
     if any(len(d) == 2 for d in xdirs) and not c2trace.force_point("swap"):
         sys.exit("c2force: c2 %s has no operand-sort decision point in its build table (\"force\": \"swap\")" %
@@ -7966,11 +8472,13 @@ def _main(argv):
     if xdirs:                                       # operand swaps: after the colour lines
         if any(len(d) == 2 for d in xdirs) and ("# c2force swappoint" not in log1 or "# c2force swappoint -1" in log1):
             sys.exit("c2force: the traced c2trace.dll did not set up the swap point (old DLL? `c2trace.py install`)")
-        if any(is_spill(d) for d in xdirs) and ("# c2force spillpoint" not in log1 or "# c2force spillpoint -1" in log1):
+        if any(is_spill(d) or is_prio(d) for d in xdirs) and ("# c2force spillpoint" not in log1 or
+                                                              "# c2force spillpoint -1" in log1):
             sys.exit("c2force: the traced c2trace.dll did not set up the spill point (old DLL? `c2trace.py install`)")
         _swap_opnames()
         counts.update(report_swaps(xdirs, len(dirs) + len(sdirs) + len(cdirs) + len(odirs) + len(kdirs) + len(pdirs), swap_log(log1),
-                                   echo, dead, fpreg_log(log1), fn0, fn1, spill_log(log1)))
+                                   echo, dead, fpreg_log(log1), fn0, fn1, spill_log(log1), prio_log(log1),
+                                   riscify_log(log1)))
     fdead = Dead(cap)
     if fl_real:                                     # cross-block placement: after every other kind
         if not c2trace.force_point("flow"):
@@ -8069,7 +8577,10 @@ def _main(argv):
                                             ("cross-block placements", fl_real),
                                             ("operand sorts", [d for d in xdirs if len(d) == 2]),
                                             ("x87 stack choices", [d for d in xdirs if is_fpreg(d)]),
-                                            ("spills", [d for d in xdirs if is_spill(d)]), ("registers", dirs), ("slots", sdirs),
+                                            ("spills", [d for d in xdirs if is_spill(d)]),
+                                            ("priorities", [d for d in xdirs if is_prio(d)]),
+                                            ("Riscify registers", [d for d in xdirs if is_riscify(d)]),
+                                            ("registers", dirs), ("slots", sdirs),
                                             ("colours", kdirs), ("scratch picks", cdirs), ("orders", odirs)) if on)
         if padded:
             print("# %s Forced bdiff %d against %s with the hole (%s)." % (PADNOTE, b1_, os.path.basename(a.asm_vs),
@@ -8079,7 +8590,7 @@ def _main(argv):
         elif b1_ == 0:
             print("# oracle: with these %s forced the code is the original's (bdiff 0): %s choice is the only "
                   "difference. Next: find the source edit that makes stock c2 choose them (rasim need/want, slotwant)."
-                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("cross-block placements", "cross-block placement").replace("inline decisions", "inline-decision")))
+                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("priorities", "pop-order").replace("Riscify registers", "Riscify-register").replace("cross-block placements", "cross-block placement").replace("inline decisions", "inline-decision")))
             if fl_real:
                 print("# the cross-block placements: `c2trace.py merges` says why each tail / head pair merged or not "
                       "(a register, a call target, the size rule), docs/c2/il_fg.md sections 7-8 the rules")

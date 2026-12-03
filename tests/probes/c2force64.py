@@ -273,6 +273,22 @@ def c2force64_retval_tests():
 
 
 
+def c2force64_partial_tests():
+    """Partial covers (docs/c2/c2force.md "x64 partial covers"): partial64.cpp's p has no full cover (nine values take
+    the callee-saved registers, p lives across the calls), so NColBestCoverage gives its region #1 rax over the part
+    after them; `reg p#1 rdx` re-runs BestCoverage with rdx alone and takes that partial cover; a region c2 covers
+    fully (c, r14d) refuses a partial one."""
+    D = os.path.join(HERE, "tests", "data", "c2force")
+    out = _c2force64(os.path.join(D, "partial64.cpp"), "--func", "pc2", "--force", "reg:p#1=rdx", "--force",
+                     "reg:c=rcx", "--run", os.path.join(D, "partialdrv64.cpp"))
+    check("c2force64 partial cover: p#1 (c2: rax, a partial cover) -> rdx applied as a partial cover (7 edits); c "
+          "(a full cover) -> rcx refused interferes (c2 never takes a partial cover when a full one exists); run equal",
+          (_dirs64(out), bool(_re.search(r"reg p#1 .*rax -> rdx; a partial cover", out)),
+           bool(_re.search(r"forced listing against the unforced one: 7 edits", out)),
+           bool(_re.search(r"outputs EQUAL", out))),
+          ({"p#1=rdx": "applied", "c=rcx": "REFUSED interferes"}, True, True, True))
+
+
 def c2force64_regarg_tests():
     """The register-argument review on x64 (docs/c2/c2force.md "Register arguments at a call"):
     tests/data/c2force/regarg.c's walk (hf(i)) forced to walk_r's code (hf2(i, s)): s moved into rdx, a slot our call
@@ -400,3 +416,4 @@ if X64:
     c2force64_colour_tests()
     c2force64_retval_tests()
     c2force64_regarg_tests()
+    c2force64_partial_tests()

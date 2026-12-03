@@ -906,6 +906,8 @@ static void fkload(char *line, int n);        /* c2force colour order / width, b
 static void fwload(char *line, int n);        /* c2force operand swaps (T35 M3a), below */
 static void ffload(char *line, int n);        /* c2force x87 stack or memory (T35 M3b), below */
 static void fbload(char *line, int n);        /* c2force spill, below */
+static void prload(char *line, int n);        /* c2force prio, below */
+static void rgload(char *line, int n);        /* c2force riscify, below */
 static void feload(char *line, int n);        /* c2force colour membership (csplit, cjoin), below */
 static void flload(char *line, int n);        /* c2force cross-block placement, below */
 static void inload(char *line, int n);        /* c2force inline decisions, below */
@@ -953,6 +955,8 @@ static void fload(void) {
         if (!strcmp(kw, "swap")) { fwload(line, nfdir); nfdir++; continue; }  /* operand swaps (T35 M3a) */
         if (!strcmp(kw, "fpreg")) { ffload(line, nfdir); nfdir++; continue; }  /* x87 stack / memory (T35 M3b) */
         if (!strcmp(kw, "spill") || !strcmp(kw, "unspill")) { fbload(line, nfdir); nfdir++; continue; }  /* memory / register */
+        if (!strcmp(kw, "prio")) { prload(line, nfdir); nfdir++; continue; }  /* Color's pop order */
+        if (!strcmp(kw, "riscify")) { rgload(line, nfdir); nfdir++; continue; }  /* 13.10 Riscify's GetReg */
         if (!strcmp(kw, "tailmerge") || !strcmp(kw, "codemotion") || !strcmp(kw, "blockmove") || !strcmp(kw, "headmerge")
             || !strcmp(kw, "ftail") || !strcmp(kw, "crossjump") || !strcmp(kw, "flowlog")) {
             flload(line, nfdir); nfdir++; continue;          /* cross-block placement */
@@ -1102,6 +1106,7 @@ static void force_reg(Regs *r, DWORD *stk) {
  * fold checks, the loads, R+0x1c, NColUpdateRegisterUsage's cuts from every alias, Postspill, the rewrite) sees the
  * forced register as if NColDeterminePhysregAvail had returned it with full cover.
  *     fpoint64 <id> <P> <full> <L> <R> <use> <first> <last> <fullmem> <ffo> <covered> <regattrib> <phys> <init>
+ *              [<NColBestCoverage> <nRanges loc>]   (a partial cover: docs/c2/c2force.md "Limits (x64)")
  * ffo / covered: NColFindFirstOverlappingAvailRegion / NColDetermineCovered, c2's own full-cover test (the one the
  * preference pass of NColDeterminePhysregAvail makes); regattrib: RegAttrib; phys / init: the TLS offsets of the
  * physreg SYM table and of the qword int initial register set. A directive's REG (rax..r15, xmm0..15) becomes the
@@ -1112,7 +1117,9 @@ static void force_reg(Regs *r, DWORD *stk) {
  * <reg> )avail <useable> tup <first> <last>[: why]". */
 static int FX64;
 static FLoc fxl[8];          /* P, full, L, R, use, first, last, fullmem */
-static DWORD FXFFO, FXCOV, FXATTR, FXPHYS, FXINIT;
+static DWORD FXFFO, FXCOV, FXATTR, FXPHYS, FXINIT, FXBEST; static FLoc fxnr;   /* FXBEST: NColBestCoverage; fxnr:
+                                         * where PCR keeps DPA's benefit, which BestCoverage fills with nRanges */
+typedef DWORD (__fastcall *FxBest)(DWORD l, DWORD r, DWORD use, DWORD first, DWORD last, DWORD pn);
 typedef DWORD (__fastcall *FxFfo)(DWORD p, DWORD first, DWORD last);
 typedef int (__fastcall *FxCov)(DWORD ranges, DWORD avail, DWORD l, DWORD p);
 static const char *fxnames[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -1210,9 +1217,33 @@ static void force_ncol(Regs *r, DWORD *stk) {
                     rr = ((FxFfo)(FXFFO + delta))(pf, first, last);
                     if (!rr || !((FxCov)(FXCOV + delta))(rd(R + 0x10), rr, L, pf)) {
                         _snprintf(why, sizeof why, "interferes (%s is not available over the whole region %lx..%lx: a "
-                                  "call, a fixed register or a candidate allocated before holds it there)", want, first, last);
+                                  "call, a fixed register or a candidate allocated before holds it there%s)", want, first,
+                                  last, *flocp(&fxl[1], r, stk) ? "; c2 found a full cover, so it never takes a partial one"
+                                  : "");
                         why[sizeof why - 1] = 0;
                         w = why;
+                        if (!*flocp(&fxl[1], r, stk) && FXBEST) {
+                            /* c2's own pick is a partial cover (NColBestCoverage: no register covers the whole region),
+                             * so the choice is among partial covers: BestCoverage again, its useable set REG alone,
+                             * fills the covered ranges (TLS f668) and their count for REG, as if REG had scored best */
+                            static DWORD node[4], bv[2]; DWORD nr = 0, got;
+                            node[0] = (DWORD)fnum & ~63u; node[1] = node[2] = node[3] = 0;
+                            node[(fnum & 63) < 32 ? 1 : 2] = 1u << (fnum & 31);
+                            bv[0] = (DWORD)node; bv[1] = rd(use + 4);
+                            got = ((FxBest)(FXBEST + delta))(L, R, (DWORD)bv, first, last, (DWORD)&nr);
+                            if (got == pf && nr > 0) {
+                                *flocp(&fxl[0], r, stk) = pf;            /* fullCover stays 0: PCR's partial path */
+                                *flocp(&fxnr, r, stk) = nr;
+                                out("# c2force %d applied %s %s web %lx gr %lx #%d %s -> %s avail %s tup %lx %lx: partial "
+                                    "(%lu ranges; c2's pick was a partial cover too)\n", d->n, fn, var, web, L, d->seen,
+                                    had, want, av, first, last, nr);
+                                continue;
+                            }
+                            _snprintf(why, sizeof why, "interferes (%s covers no part of the region %lx..%lx that "
+                                      "NColBestCoverage would take: c2's pick is a partial cover, and %s scores none)",
+                                      want, first, last, want);
+                            why[sizeof why - 1] = 0;
+                        }
                     }
                 }
             }
@@ -2422,6 +2453,144 @@ static void force_spill(Regs *r, DWORD *stk) {
     }
 }
 
+/* c2force prio (docs/c2/c2force.md "Pop order"): the order Color pops webs. OrderGlobregs and every split round's
+ * InsertNewGlobregs insert each web with InsertInList, sorted by prio (+0xc, Spillcosts' weighted reference count,
+ * signed, descending) then defOrd (+0x44, unsigned, descending) (regalloc.md 3.4): a heuristic order, and Color is
+ * correct for any order (each pop tests the web's own benefit, defer and avail set against the state the earlier pops
+ * left; UpdateAffectedGlobregs then takes the register from the neighbours). The directive sets the prio of every
+ * web named VAR (VAR#k: the k-th sighting) as SpillObvious looks at it, right after Spillcosts gave it and before the
+ * insert, at the spill point (so the list, BetterToDefer's min(component prio) - 1, InsertByBenefit's copied prio,
+ * every later pop see it as Spillcosts' number):
+ *     prio FUNC VAR[#k] first     0x7fffff00 less the line's place among the prio lines (several pop in file order)
+ *     prio FUNC VAR[#k] last      -0x7fffff00 less the line's place (behind every web Spillcosts costed)
+ *     prio FUNC VAR[#k] N         N (c2force writes `before:OTHER` / `after:OTHER` so, from the unforced priorities)
+ *     prio FUNC VAR[#k] same      nothing changed, the web logged (before / after that the unforced order has)
+ * Benefit and avail are not touched: a web with benefit <= 0 still goes to SpillOrDefer when popped, a foldable def
+ * is still re-queued by BetterToDefer (class 0), a RestrictToReg pin still goes to the head. The point and the web's
+ * location are spill's (fsp). Log: `# c2force N prio FUNC VAR gr G web W nrefs R benefit B prio P -> Q #k`. */
+#define MAXPR 512
+typedef struct { int n; char func[FNMAX]; char var[VNMAX]; int nth; int seen; int mode; int val; } PRDir;   /* mode: 1
+                                                                                  * first, 2 last, 3 val, 4 same */
+static PRDir prdir[MAXPR]; static int nprdir;
+static void prload(char *line, int n) {           /* prio FUNC VAR[#k] first|last|N */
+    char fn[FNMAX], var[VNMAX], w[32], *h, *e; PRDir *d; long v = 0;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    if (nprdir >= MAXPR || sscanf(line, "prio %1023s %255s %31s", fn, var, w) != 3) { out("# c2force %d bad\n", n); return; }
+    if (strcmp(w, "first") && strcmp(w, "last") && strcmp(w, "same")) {
+        v = strtol(w, &e, 0);
+        if (*e || e == w || v > 0x7ffffff0L || v < -0x7ffffff0L) { out("# c2force %d bad\n", n); return; }
+    }
+    d = &prdir[nprdir++];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, fn);
+    d->mode = !strcmp(w, "first") ? 1 : !strcmp(w, "last") ? 2 : !strcmp(w, "same") ? 4 : 3;
+    d->val = (int)v;
+    h = strchr(var, '#');                       /* VAR#k: only the k-th web named VAR that SpillObvious looks at */
+    if (h) { *h = 0; d->nth = atoi(h + 1); }
+    strcpy(d->var, var);
+    out("# c2force %d directive prio %s %s %d %s\n", n, d->func, d->var, d->nth, w);
+}
+static void force_prio(Regs *r, DWORD *stk) {
+    char fn[1024], nm[VNMAX], knm[40]; int i, done = 0, isk, pass, pr, nw; DWORD gr;
+    if (!nprdir || !fcurname(fn, sizeof fn)) return;
+    gr = *flocp(&fbweb, r, stk);
+    if (!gr) return;
+    fgrname(gr, nm, sizeof nm);
+    isk = fgrkname(gr, knm, sizeof knm);        /* a constant's web answers to imm<key> and k<value>, as for reg */
+    for (pass = 0; pass < 2 && !done; pass++)   /* FPICKS: a line's own #k first, then a plain line */
+    for (i = 0; i < nprdir; i++) {
+        PRDir *d = &prdir[i];
+        const char *lv;
+        if ((strcmp(d->var, nm) && !(isk && !strcmp(d->var, knm))) ||
+            !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        lv = isk && !strcmp(d->var, knm) ? knm : nm;
+        if (!pass) d->seen++;   /* every line of the name counts each sighting (FPICKS) */
+        if (done || !FPICKS(d, pass)) continue;
+        done = 1;
+        pr = (int)rd(gr + 0xc);
+        nw = d->mode == 1 ? 0x7fffff00 - i : d->mode == 2 ? -0x7fffff00 - i : d->mode == 4 ? pr : d->val;
+        *(DWORD *)(gr + 0xc) = (DWORD)nw;
+        out("# c2force %d prio %s %s gr %x web %x nrefs %d benefit %d prio %d -> %d #%d\n", d->n, fn, lv, gr,
+            rd(gr + 0x1c), (int)rd(gr + 0x24), (int)rd(gr + 0x40), pr, nw, d->seen);
+    }
+}
+
+/* c2force riscify (docs/c2/c2force.md "Riscify"; cl 13.10 only, regalloc.md 6.6): Riscify splits a memory operand off
+ * into a load to a new temp (`add eax, [m]` -> `mov R, [m]; add eax, R`) and asks GetReg for R: a rotation over
+ * _IntPhysRegs from a cursor (set to the entry taken by every call that finds one; reset at every block, which Riscify
+ * walks from its last instruction up), the busy set (live registers there) and a byte flag; 0 (nothing free) leaves
+ * the instruction as it is. The register is a heuristic's (the cursor's place depends on the calls before it in the
+ * walk), so the directive picks it among the ones GetReg could return there:
+ *     riscify FUNC K REG     the K-th GetReg call of FUNC returns REG (and the cursor goes to REG's entry, as GetReg
+ *                            would have set it): refused when REG is not in the list (reserved: ebx / ebp off), busy,
+ *                            not byte-addressable for a byte value, or when the cursor is at its block reset (the
+ *                            first call of a block: no earlier call moved it, so GetReg's answer is fixed)
+ *     riscify FUNC K none    the call finds nothing: the instruction is not split (the cursor stays)
+ * The point is GetReg's entry (busy set [*arg1] node +8, byte flag arg2, the cursor) and its return (eax). The cfg:
+ *     fgr <hook id> <cursor va> <list va> <count va> */
+#define MAXRG 256
+typedef struct { int n; char func[FNMAX]; int k; int reg; } RGDir;   /* reg: 0 none, else c2's number (eax 1 .. edi 8) */
+static RGDir rgdir[MAXRG]; static int nrgdir;
+static int FGHOOKID = -1, FGHOOK = -1; static DWORD FGCUR, FGLIST, FGCNT;
+static DWORD fgbusy, fgbyte, fgcur0; static int fgcalls; static char fgfn[FNMAX];
+static void rgload(char *line, int n) {           /* riscify FUNC K REG|none */
+    char fn[FNMAX], w[16], *h; int k; RGDir *d;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    if (nrgdir >= MAXRG || sscanf(line, "riscify %1023s %d %15s", fn, &k, w) != 3 || k < 1 ||
+        (strcmp(w, "none") && (fregnum(w) < 1 || fregnum(w) > 8))) { out("# c2force %d bad\n", n); return; }
+    d = &rgdir[nrgdir++];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, fn); d->k = k; d->reg = strcmp(w, "none") ? fregnum(w) : 0;
+    out("# c2force %d directive riscify %s %d %s\n", n, d->func, d->k, w);
+}
+static void fgentry(Regs *r, DWORD *stk) {        /* GetReg's entry: what its answer depends on */
+    char fn[FNMAX]; DWORD p = 0;
+    (void)r;
+    if (!fcurname(fn, sizeof fn)) fn[0] = 0;
+    if (strcmp(fn, fgfn)) { strcpy(fgfn, fn); fgcalls = 0; }
+    fgcalls++;
+    fgbusy = 0;
+    if (readd(stk[1], &p) && p && rd(p) == 0) fgbusy = rd(p + 8);   /* the set's first node, chunk 0: bit per register */
+    fgbyte = stk[2];
+    fgcur0 = rd(FGCUR + delta);
+}
+static void force_getreg_exit(Regs *r) {          /* GetReg's return: eax the register (0 none) */
+    int i, j, got = (int)r->eax, idx = -1, cnt = (int)rd(FGCNT + delta);
+    const char *why = NULL;
+    if (cnt < 1 || cnt > 8) cnt = 8;
+    for (i = 0; i < nrgdir; i++) {
+        RGDir *d = &rgdir[i];
+        if (d->k != fgcalls || !(!strcmp(d->func, fgfn) || (fgfn[0] == '_' && !strcmp(d->func, fgfn + 1)))) continue;
+        for (j = 0; j < 8; j++) {
+            DWORD e = rd(FGLIST + delta + 4 * j);
+            if (!e) break;
+            if ((int)e == d->reg) idx = j;
+        }
+        if (d->reg == got) why = "";
+        else if (!d->reg) why = NULL;
+        else if (idx < 0) why = "reserved (not in _IntPhysRegs: ebx / ebp not available to this function)";
+        else if (fgbusy >> d->reg & 1) why = "busy (live there: in GetReg's busy set)";
+        else if (fgbyte && d->reg > 4) why = "byte (a byte value: eax, ecx, edx or ebx only)";
+        else if ((int)fgcur0 == cnt - 1 && got) why = "reset (the first call of its block: the cursor is at its reset, so "
+                                                     "GetReg's answer is fixed; no history gives another register)";
+        if (why && !*why) {
+            out("# c2force %d same %s riscify call %d busy %x byte %d cursor %d got %s\n", d->n, fgfn, fgcalls, fgbusy,
+                fgbyte != 0, (int)fgcur0, got ? fregname(got) : "none");
+        } else if (why) {
+            out("# c2force %d refused %s riscify call %d busy %x byte %d cursor %d got %s want %s: %s\n", d->n, fgfn,
+                fgcalls, fgbusy, fgbyte != 0, (int)fgcur0, got ? fregname(got) : "none", fregname(d->reg), why);
+        } else {
+            r->eax = (DWORD)d->reg;
+            *(DWORD *)(FGCUR + delta) = d->reg ? (DWORD)idx : fgcur0;   /* as GetReg leaves it */
+            out("# c2force %d applied %s riscify call %d busy %x byte %d cursor %d got %s -> %s\n", d->n, fgfn, fgcalls,
+                fgbusy, fgbyte != 0, (int)fgcur0, got ? fregname(got) : "none", d->reg ? fregname(d->reg) : "none");
+        }
+        return;
+    }
+}
+
 /* c2force cross-block placement (docs/c2/c2force.md "Flow"): the late flow optimiser's choices after register allocation
  * (FgDoLateFlowOpts mode 2 and FgCodeMotion, il_fg.md sections 7-8), per site. A SITE is L<a>[,L<b>][#k]: the source
  * line(s) of the jump(s) (tuple +0x14, relative to the function, as `c2trace.py merges` prints l<n>), #k the k-th site of
@@ -2953,6 +3122,18 @@ static void __cdecl on_entry_(int i, Regs *r) {
         }
         return;
     }
+    if (i == FGHOOK) {                                 /* c2force riscify: GetReg's entry, then its return */
+        fgentry(r, stk);
+        if (!h->ne && !h->nx) {                        /* our own hook: the exit frame, no event line */
+            for (k = 0; k < MAXDEPTH && frames[k].tid; k++) ;
+            if (k == MAXDEPTH) return;
+            f = &frames[k];
+            f->hook = i; f->esp = esp0; f->ret = stk[0]; f->tid = tid; f->d = tdep[me];
+            stk[0] = (DWORD)(exits + 10 * k);
+            tdep[me]++;
+            return;
+        }                                              /* a traced GetReg (scratch's event): its exit forces, then logs */
+    }
     if (i == FQREG) { force_region(); return; }        /* c2force schedule (T32 M4) */
     if (i == FCHOOK) { force_scratch(r, stk); return; }  /* c2force scratch picks */
     if (i == FQPICK) { force_pick(r, stk); return; }
@@ -2962,7 +3143,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (inpt[i]) { force_inline(i, r, stk); return; }   /* c2force inline decisions */
     if (i == FFHOOK) { force_fpreg(r, stk); if (i != FBHOOK) return; }  /* c2force x87 stack or memory (T35 M3b; on
                                                      * 14.00 / 15.00 it shares the spill point: spill's turn next) */
-    if (i == FBHOOK) { force_spill(r, stk); if (!h->ne && !h->exitp) return; }  /* c2force spill (a traced probe there logs too) */
+    if (i == FBHOOK) { force_prio(r, stk); force_spill(r, stk); if (!h->ne && !h->exitp) return; }  /* prio: pop order */  /* c2force spill (a traced probe there logs too) */
     for (k = 0; k < MAXDEPTH; k++)    /* this thread's frames abandoned by longjmp */
         if (frames[k].tid == tid && frames[k].esp <= esp0) { frames[k].tid = 0; tdep[me]--; }
     depth = tdep[me];
@@ -3003,6 +3184,7 @@ static void __cdecl on_exit2(Regs *r) {
     d = f->d;
     if (f->tid) { f->tid = 0; tdep[me] = d; }
     if (f->hook == FEHOOK) { force_elem_exit(); return; }   /* c2force colour membership: no event line */
+    if (f->hook == FGHOOK) { force_getreg_exit(r); if (!h->ne && !h->nx) return; }   /* c2force riscify */
     if (flpoint[f->hook]) { flexit(f, k, r); return; }   /* c2force cross-block placement: a skippable call's result */
     if (inpt[f->hook]) { inexit(f->hook, r); return; }   /* c2force inline decisions: a site's answers */
     if (!infunc()) return;
@@ -3157,11 +3339,13 @@ static void install(BYTE *base) {
             if (nb >= 1 && floc(g, &fgr)) for (q = 0; q < nb; q++) if (floc(b[q], &fbest[nfbest])) nfbest++;
             if (!nfbest) FHOOKID = -1;
         } else if (!strcmp(a, "fpoint64")) {       /* c2force on x64 (NColor): force_ncol's locations and functions */
-            char l8[8][32]; unsigned long f1, f2, f3, f4, f5; int q;
-            if (sscanf(line, "fpoint64 %d %31s %31s %31s %31s %31s %31s %31s %31s %lx %lx %lx %lx %lx", &FHOOKID, l8[0],
-                       l8[1], l8[2], l8[3], l8[4], l8[5], l8[6], l8[7], &f1, &f2, &f3, &f4, &f5) == 14) {
+            char l8[8][32], ln[32]; unsigned long f1, f2, f3, f4, f5, f6; int q, nf;
+            nf = sscanf(line, "fpoint64 %d %31s %31s %31s %31s %31s %31s %31s %31s %lx %lx %lx %lx %lx %lx %31s", &FHOOKID,
+                        l8[0], l8[1], l8[2], l8[3], l8[4], l8[5], l8[6], l8[7], &f1, &f2, &f3, &f4, &f5, &f6, ln);
+            if (nf == 14 || nf == 16) {
                 for (q = 0; q < 8; q++) if (!floc(l8[q], &fxl[q])) FHOOKID = -1;
                 FXFFO = f1; FXCOV = f2; FXATTR = f3; FXPHYS = f4; FXINIT = f5; FX64 = 1;
+                if (nf == 16 && floc(ln, &fxnr)) FXBEST = f6;   /* partial covers (NColBestCoverage, nRanges' loc) */
             } else FHOOKID = -1;
         } else if (!strcmp(a, "fscratch")) {       /* c2force scratch picks: force_scratch's locations and globals */
             char l1[32], l2[32]; unsigned long v[6];
@@ -3213,6 +3397,8 @@ static void install(BYTE *base) {
                         }
                         if (pt == 5 && !floc(l1, &innloc)) inpt[q] = 0;
                     }
+        } else if (!strcmp(a, "fgr")) {            /* c2force riscify: GetReg (13.10) */
+            if (sscanf(line, "fgr %d %lx %lx %lx", &FGHOOKID, &FGCUR, &FGLIST, &FGCNT) != 4) FGHOOKID = -1;
         } else if (!strcmp(a, "fsp")) {            /* c2force spill: SpillObvious' look at one web */
             char l1[32];
             if (!(sscanf(line, "fsp %d %31s", &FBHOOKID, l1) == 2 && floc(l1, &fbweb))) FBHOOKID = -1;
@@ -3292,6 +3478,10 @@ static void install(BYTE *base) {
     if (FFHOOKID >= 0) {                                /* c2force x87 stack or memory (T35 M3b) */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FFHOOKID) FFHOOK = i;
         out("# c2force fppoint %d\n", FFHOOK);
+    }
+    if (FGHOOKID >= 0) {                                /* c2force riscify */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FGHOOKID) FGHOOK = i;
+        out("# c2force riscifypoint %d\n", FGHOOK);
     }
     if (FBHOOKID >= 0) {                                /* c2force spill */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FBHOOKID) FBHOOK = i;
@@ -3818,6 +4008,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                 f.write("finl %d %s\n" % (k, " ".join(str(x) for x in h["finl"])))
             if h.get("fsp"):                    # c2force spill: where SpillObvious holds the web
                 f.write("fsp %d %s\n" % (k, h["fsp"]["web"]))
+            if h.get("fgr"):                    # c2force riscify (13.10): GetReg's cursor, register list, count
+                f.write("fgr %d %s %s %s\n" % (k, h["fgr"]["cursor"], h["fgr"]["list"], h["fgr"]["count"]))
             if h.get("fswap"):                  # c2force operand swaps (T35 M3a): where the sorted node is
                 f.write("fswap %d %s %d %s\n" % (k, h["fswap"]["tup"], k + 1 if h["fswap"].get("pre") else -1,
                                                 h["fswap"].get("fpcls", "4000")))
@@ -3830,8 +4022,9 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             if h.get("force"):                  # c2force's decision point (force_point): no events of its own
                 fp = h["force"]
                 if fp.get("kind") == "ncol":    # x64 NColor (17.00, T32 M3): force_ncol's locations and functions
-                    f.write("fpoint64 %d %s %s\n" % (k, " ".join(fp["locs"]), " ".join(
-                        fp[x] for x in ("ffo", "covered", "regattrib", "phys", "init"))))
+                    f.write("fpoint64 %d %s %s%s\n" % (k, " ".join(fp["locs"]), " ".join(
+                        fp[x] for x in ("ffo", "covered", "regattrib", "phys", "init")),
+                        " %s %s" % (fp["best"], fp["nranges"]) if fp.get("best") and fp.get("nranges") else ""))
                     continue
                 f.write("fpoint %d %s %s\n" % (k, fp["gr"], " ".join(fp["best"])))
                 if fp.get("regavail"):
@@ -4003,6 +4196,15 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                 fhooks = fhooks + same
             if same and xp and xp.get("cls") and int(xp["at"], 16) == int(bp["at"], 16):
                 same[0]["ffp"] = xp     # 14.00 / 15.00: fpreg at the same look (the DLL: fpreg, then spill)
+        gp = force_point("riscify")     # 13.10: Riscify's GetReg, its entry and return; only with a riscify line
+        if gp and re.search(r"(?m)^\s*riscify\s", open(ff, errors="replace").read()):
+            same = [h for h in hooks if h.get("va") == int(gp["getreg"], 16)]
+            if same:                    # a traced GetReg (scratch's origin event): its exit forces first, then logs
+                same[0]["fgr"] = gp
+            else:
+                gh = parse_hook(img, gp["getreg"])
+                gh["fgr"] = gp
+                fhooks = fhooks + [gh]
         wp = force_point("swap")        # T35 M3a: the operand sort's return (OptLeftWeightTree)
         if wp:
             lo = int(wp["at"], 16)

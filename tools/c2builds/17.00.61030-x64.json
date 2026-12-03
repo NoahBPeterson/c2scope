@@ -1856,7 +1856,9 @@
    "covered": "1018f620",
    "regattrib": "10001a40",
    "phys": "113f4",
-   "init": "11970"
+   "init": "11970",
+   "best": "1006a030",
+   "nranges": "s8"
   },
   "slot": {
    "kind": "stackpack",

@@ -110,7 +110,8 @@ its callee is a `__fastcall` method) does not change the verdict.
 
 Directives (`C2FORCE` file; `--force KIND:...` on the command line):
 
-    reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name). VAR alone
+    reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name; x64: also a
+                                    # partial cover where c2's own pick is NColBestCoverage's). VAR alone
                                     # hits every web of that name; #k picks one (the k-th coloured web or piece)
                                     # x86: a constant kept in a register is k<value> (k0, k-1, k1: the zero,
                                     # minus one, one; regs shows `imm0 ... = 0 (const, 4 bytes) k0`)
@@ -125,6 +126,12 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
     unspill FUNC VAR[#k]            # x86: the other way: a web Color spilled or deferred for a benefit <= 0 (regs
                                     # `spill/defer`; a constant's: each use an immediate) gets the least positive
                                     # benefit and is coloured (`unspill FUNC k0`: the zero loaded once, `xor ebx, ebx`)
+    prio    FUNC VAR[#k] MODE       # x86 Color's pop order: MODE first | last | before:OTHER | after:OTHER | N. The
+                                    # order two webs wanting one register get it in; usually one prio line explains
+                                    # two reg lines (`--derive ...,prio`, opt-in, tries `prio V before:C` for `reg V R`, C the
+                                    # web that took R). Splits follow from the order (no directive of their own)
+    riscify FUNC K REG|none         # cl 13.10: Riscify's K-th GetReg call (the R rows of `c2trace.py scratch`) gives
+                                    # the split-off load REG, or no split; refused reserved / busy / byte / reset
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
                                     # (x87 nodes too: c2's FP stack order and SchmdBadForFPSch are re-checked)
     hold    FUNC R L1 < L2 [< ..]   # x86: `order` that also holds back: while an earlier node is not ready, a later
