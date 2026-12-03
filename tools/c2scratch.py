@@ -30,7 +30,8 @@ a new temp gets (block, cursor > register, busy registers, temps made), and unde
 or not and whether the split survived (not split: no memory operand / no free register; split, undone by
 RiscifyEarlyUndo or after Schedule; split, kept: what was scheduled in between). Rows marked ?: the other temps of the final
 code that no pick, Color pop or GetReg call gave a register, with the phase that did (IL at RewriteAsReal and at
-Riscify's entry). A pick whose IL name differs from the final code's ends with [temp tN in the final code].
+Riscify's entry). A pick whose IL name differs from the final code's ends with [temp tN in the final code]: tN is
+the name a `scratch FUNC tN REG` line (c2force) uses; c2force also takes the IL name and maps it to tN.
 docs/c2/regalloc.md 6.6.
 
 --why (every c2 build: 14.00, 15.00, 13.10.3077, 13.10.3052; tools/c2builds/*.json hooks.scratch_x) adds what RegAssign saw: the cursor after the pick, the candidate set (which of eax ecx edx were
@@ -322,13 +323,23 @@ _WIDE = {"al": "eax", "ah": "eax", "ax": "eax", "bl": "ebx", "bh": "ebx", "bx": 
          "cx": "ecx", "dl": "edx", "dh": "edx", "dx": "edx", "si": "esi", "di": "edi", "bp": "ebp"}
 
 
-def _ilregs(lines):
+# TREG with the XMM registers (15.00 also writes the scalar views xmm0s / xmm0d / xmm0l): origins() covers every
+# temp the final code gives an integer or XMM register (spore-decomp: 184 XMM rows of regmap skipped as "no web named
+# tN" were temps that take their source's register, `mulss xmm1=t322 <- xmm1=_vdz ...`, with no origin found)
+XTREG = re.compile(r"\b(e[abcd]x|e[sd]i|ebp|[abcd][lhx]|[sd]i|bp|xmm[0-7][sdl]?)=(t\d+):")
+
+
+def _wreg(r):
+    return r[:4] if r.startswith("xmm") else _WIDE.get(r, r)
+
+
+def _ilregs(lines, rx=TREG):
     """{temp: register} for every `reg=tN` operand of the I lines of an IL dump (the first register seen)."""
     out = {}
     for l in lines or []:
         if l.startswith("I ") and "|" in l:
-            for r, t in TREG.findall(l.split("|", 1)[1]):
-                out.setdefault(t, _WIDE.get(r, r))
+            for r, t in rx.findall(l.split("|", 1)[1]):
+                out.setdefault(t, _wreg(r))
     return out
 
 
@@ -453,13 +464,15 @@ def origins(seg, final, picked, rcalls):
     o = seg.get("origin") or {}
     color = seg.get("color") or {}
     made = {t for c in rcalls for t in c["made"]}
-    ra, rp, rm = _ilregs(o.get("ra")), _ilregs(o.get("rp")) if "rp" in o else None, _ilregs(o.get("rm")) if "rm" in o else None
+    ra = _ilregs(o.get("ra"), XTREG)
+    rp = _ilregs(o.get("rp"), XTREG) if "rp" in o else None
+    rm = _ilregs(o.get("rm"), XTREG) if "rm" in o else None
     out, seen, off = [], set(), 0
     for l in final:
         if not l.startswith("I "):
             continue
         f = l.split()
-        for r, t in TREG.findall(l.split("|", 1)[1] if "|" in l else ""):
+        for r, t in XTREG.findall(l.split("|", 1)[1] if "|" in l else ""):
             if t in seen or t in picked or t in color or t in made:
                 continue
             seen.add(t)
@@ -473,7 +486,7 @@ def origins(seg, final, picked, rcalls):
                 ph = "after Riscify (RiscifyEarlyUndo, MdmAvoidMOBStalls or a later pass)"
             else:
                 ph = "RewriteAsReal, RegSimpleAssign without a RegAssign call, or a later pass"
-            out.append((t, _WIDE.get(r, r), off, ph, "%s | %s" % (f[2], l.split("|", 1)[1].strip() if "|" in l else "")))
+            out.append((t, _wreg(r), off, ph, "%s | %s" % (f[2], l.split("|", 1)[1].strip() if "|" in l else "")))
         off += int(f[4])
     return out
 
@@ -668,6 +681,10 @@ def main(argv):
                     ",".join(p["cand"]) or "none", off, ("[%s]  " % p["why"]) if p["why"] else "", ins))
             else:
                 print("%4d  %-4s %-4s %-4s %-4s %6s  %s" % (p["n"], p["cur"], p["pref"] or "-", _how(p), p["reg"] or "?", off, ins))
+        if any(p["tmp"] is not None and (re.match(r"\s*(t\d+):", _instr(p)[2]) or [None, None])[1] != "t%d" % p["tmp"]
+               for p in s["picks"]):
+            print("# [temp tN in the final code]: a `scratch FUNC tN REG` line (c2force) names that temp, not the IL name "
+                  "before it (c2force maps an IL name to it)")
         if k == body:
             crow, hidden = color_rows(s, final, picked, a.color)
             print("# C: not a scratch pick. Color gave the value its register (`regs --why` says why); the numbered rows")

@@ -39,8 +39,20 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     where another test of c2 stops it (docs/c2/c2force.md "Inline decisions"; derived first, kind
                     `inline`, and every later compile of the run has these lines)
 
+                    A `scratch` line names the final code's temp (`[temp tN in the final code]` in `c2trace.py
+                    scratch`); a line naming the IL name before it is mapped to that temp (one scratch trace).
+
+The derive re-pins what its own lines knock off the original (docs/c2/c2force.md "Cascades"): a scratch pick stock
+had right that the forced picks' rotation cursor moves (re-pinned one per forced compile, to a fixed point, at most
+6), and a value whose register stock had right that a derived reg line moves (re-pinned; a line that drops a
+callee-saved register stock and the original save is left out when the code is closer without it). An XMM temp
+that takes its register from a Color web gets a trial `reg` line for that web. A STUCK verdict with issue order left
+quotes schedwant's WANTED perturbations of the stock compile (source levers; --json `source_levers`). Every command
+a hint quotes names the build (`--c2 B`).
+
 --json FILE         the run's record as JSON (verdict, exit status, bdiff / rdiff, eligibility counts, residual class,
-                    kinds that ran, compiles, seconds, one entry per round), written however the run ends
+                    kinds that ran, compiles, seconds, one entry per round, source_levers), written however the run
+                    ends
 --force-eligible    derive even when the shape differs (see exit status 4)
 --target upstream4  derive and write only what spore-decomp's replay reads (UPSTREAM4_KINDS: reg, scratch, slot,
                     order; never `hold`: a chain that would become one is a `# dropped:` block) within its limits
@@ -54,10 +66,12 @@ Exit status (x86; EXIT): 0 done, or with --asm-vs the forced code is the origina
 the unforced code is); 1 a usage or setup error; 2 a compile failed (or argparse's usage error); 3 a test-only pad
 (never an equivalent); with --asm-vs: 4 not eligible (the calls or conditional branches differ, which no forced
 choice changes: nothing derived; --force-eligible or --derive ...,flow derives anyway), 5 stuck (bdiff above 0 after
-forcing, or nothing derived), 6 the written file breaks --target, 7 REVIEW: bdiff 0, but our source returns void (or
-a narrower type) where the forced code and the original leave a value in eax (edx:eax; x64 rax, xmm0) that a forced
-choice put there: byte equality may hide a missing return value (docs/c2/c2force.md "Return values"). An x64 run
-(cl 17.00) ends 0, or 7 for the same review (rax, xmm0).
+forcing, or nothing derived), 6 the written file breaks --target, 7 REVIEW: bdiff 0, but a forced choice left a
+value where the ABI hands it on and our source has no use for it: our source returns void (or a narrower type) where
+the forced code and the original leave a value in eax (edx:eax; x64 rax, xmm0) at a ret (docs/c2/c2force.md "Return
+values"), or our callee takes nothing in a register (ecx, edx; x64 rcx, rdx, r8, r9, xmm0..3) where the forced code
+and the original's call leave a value (docs/c2/c2force.md "Register arguments at a call"): byte equality may hide a
+missing return value or argument. An x64 run (cl 17.00) ends 0, or 7 for the same reviews.
 
 Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
 source exists for them. Do not submit or land it as a match.
@@ -332,6 +346,12 @@ def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
     have, votes, where, agree, order, notes = regmap.analyse(final, asm, asm_func, tsweep.orig_instrs(asm_vs))
     out = []
     WSEG.clear()
+    AGREE.clear()                   # the values whose every vote agrees with our register (reg_cascade re-pins them)
+    VOTED.clear()
+    VOTED.update(regmap.regs_name(k[0]) for k in have if votes[k])
+    for key in have:
+        if key[1] in ("int", "xmm") and votes[key] and not where[key] and len(have[key]) == 1:
+            AGREE[regmap.regs_name(key[0])] = next(iter(have[key]))
     for key in sorted(have, key=lambda v: -sum(have[v].values())):
         var, cls = key
         if cls not in ("int", "xmm") or not votes[key]:
@@ -367,6 +387,109 @@ KNAME = re.compile(r"k-?\d+")
 KSEG = {}       # {k<value>: [(stretch, our register, the original's, votes)]}: regmap_wants' stretches of a mixed constant
 WSEG = {}       # {regs name: Counter(the original's register: votes)}: the differing votes of a value with mixed votes
 FINAL = []      # regmap_wants' final IL (the reg derive's compile)
+VOTED = set()   # regs names regmap_wants had votes for (int and XMM)
+INHERIT = {}    # {Color web: Counter(register)}: the reg derive's temps that take their register from that web
+AGREE = {}      # {regs name: register}: regmap_wants' values whose every vote agrees with ours (stock = the original's)
+CALLEE_SAVED = ("ebx", "esi", "edi", "ebp")
+
+
+def saved_regs(instrs):
+    """The callee-saved registers a listing restores (`pop REG`): what its prologue saves."""
+    out = set()
+    for x in instrs:
+        ops = (x[1] if isinstance(x[1], str) else ", ".join(x[1])).strip() if len(x) > 1 else ""
+        if x[0] == "pop" and ops in CALLEE_SAVED:
+            out.add(ops)
+    return out
+
+
+def moved_values(fn0, fn1, lines):
+    """[(directive name VAR[#k], stock register, forced register)] for the colourings whose register differs between
+    stock (fn0) and a forced compile (fn1) that no line in `lines` (reg tuples) names, and whose every regmap vote
+    agreed with the stock register (AGREE): values the forced lines displaced from the original's register."""
+    named_ = {d[1].partition("#")[0] for d in lines}
+    out = []
+    for name in sorted({r["name"] for r in (fn0 or {}).get("rows", [])}):
+        if name in named_ or name not in AGREE or KNAME.fullmatch(name) or name.startswith("imm"):
+            continue
+        c0, c1 = colourings(fn0, name), colourings(fn1, name)
+        if len(c0) != len(c1):
+            continue
+        for k, (r0, r1) in enumerate(zip(c0, c1)):
+            if r0["out"] != r1["out"] and r0["out"] == AGREE[name]:
+                out.append((name if len(c0) == 1 else "%s#%d" % (name, k + 1), r0["out"], r1["out"]))
+    return out
+
+
+def reg_cascade(src, cl, keep, func, fname, asm_vs, fn0, asm0, dirs, mine, other, say=print, rounds=3):
+    """Bug 3 of spore-decomp's c2force misses (0x00ba85c0: `reg compare ebp` is right for compare, but stock kept it in
+    ebx, and with it forced no value is in ebx: retail's push ebx / pop ebx vanish) and the reg side of the rotation
+    cascade: a forced Color choice can move another value that stock already had in the original's register. One
+    compile with the reg lines (`dirs`; `mine`: the derived ones) and the other kinds' lines (`other`) finds the values
+    that moved (moved_values) and the callee-saved registers stock and the original both save that the forced code no
+    longer does. Then, as trials: the lines plus a re-pin of each moved value to its stock register (repeated while
+    re-pins move others, `rounds` compiles at most), and, for a lost callee-saved register, the lines without the
+    derived ones that moved a value off it (with the re-pins). The best by (bdiff, rdiff) is kept; on a tie the lines
+    as derived. -> (reg lines as kept, [(line, why)] dropped)."""
+    if not mine or out_of_time():
+        return dirs, []
+    orig = tsweep.orig_instrs(asm_vs)
+    n = [0]
+
+    def run(ds, what):
+        n[0] += 1
+        progress("reg cascade %d: %s" % (n[0], what))
+        log, asm, _ = compile_one(src, cl, os.path.join(keep, "regcascade%d" % n[0]), func, list(ds), list(other))
+        L = tsweep.listing_instrs(asm, fname)
+        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), pick_func(rows_of(log, func), func), L
+    sc, fn1, L1 = run(dirs, "the derived reg lines")
+    if fn1 is None:
+        return dirs, []
+    moved = moved_values(fn0, fn1, dirs)
+    s0 = saved_regs(tsweep.listing_instrs(asm0, fname))
+    lost = sorted((s0 & saved_regs(orig)) - saved_regs(L1))
+    if not moved and not lost:
+        return dirs, []
+    say("# reg cascade: with the derived reg lines bdiff %d rdiff %d; %s%s" % (
+        sc[0], sc[1], "moved off the original's register: %s" % " ".join("%s %s->%s" % m for m in moved)
+        if moved else "no value moved", "; callee-saved register(s) stock and the original save, the forced code "
+        "not: %s" % " ".join(lost) if lost else ""))
+    trials = [(sc, list(dirs), [], "the lines as derived")]
+    pins, cur = [], list(dirs)
+    for _ in range(rounds):
+        if not moved or out_of_time():
+            break
+        pins += [(fname, nm, r0) for nm, r0, _r1 in moved if (fname, nm, r0) not in pins]
+        cur = list(dirs) + pins
+        sc2, fn2, _L2 = run(cur, "with %d re-pin(s)" % len(pins))
+        trials.append((sc2, list(cur), [], "with the re-pins (%s)" % ", ".join("%s %s" % p[1:] for p in pins)))
+        moved = moved_values(fn0, fn2, cur) if fn2 is not None else []
+    if lost and not out_of_time():
+        off = []
+        for d in mine:
+            if any(r["out"] in lost for r in colourings(fn0, d[1].partition("#")[0])):
+                off.append(d)
+        if off:
+            keep_ = [x for x in dirs if x not in off]
+            ds = keep_ + [p for p in pins if p[1].partition("#")[0] not in {d[1].partition("#")[0] for d in off}]
+            sc3, _fn3, _L3 = run(ds, "without the line(s) that take %s" % "/".join(lost))
+            trials.append((sc3, ds, off, "without %s (they take %s off stock's value; re-pins kept)" % (
+                ", ".join("reg %s %s" % d[1:] for d in off), "/".join(lost))))
+    best = min(trials, key=lambda t: t[0])         # (a tie: the earliest, the lines as derived)
+    for t in trials[1:]:
+        say("#   %s: bdiff %d rdiff %d%s" % (t[3], t[0][0], t[0][1], "  <- kept" if t is best else ""))
+    if best is trials[0]:
+        say("#   kept the reg lines as derived (no trial is closer)")
+        return dirs, []
+    dropped = [("reg %s %s %s" % d, ["displaced a callee-saved register stock and the original save (%s); closer "
+                                     "without it (bdiff %d rdiff %d with, %d %d without)" % (
+                                         "/".join(lost), sc[0], sc[1], best[0][0], best[0][1])]) for d in best[2]]
+    for d in best[1]:
+        if d not in dirs:
+            say("#   reg %s %s %s   (re-pinned: stock had the original's register; a forced line moved it)" % d)
+    for x, _w in dropped:
+        say("#   dropped  %s" % x)
+    return best[1], dropped
 
 
 def inherits(final, var, colour, depth=6):
@@ -649,16 +772,21 @@ def _target(ops):
     return int(t[:-1], 16) if t.endswith("h") else int(t, 16)
 
 
-def insn_writes(mn, ops, fam, edx_fam=False):
+def insn_writes(mn, ops, fam, edx_fam=False, ecx_fam=False):
     """True when the instruction writes a register of `fam` (one name family: eax ax al ah), named or implicit.
-    edx_fam: fam is the edx / rdx family (for the implicit writes of mul, div, cdq ...)."""
+    edx_fam: fam is the edx / rdx family (for the implicit writes of mul, div, cdq ...); ecx_fam: the ecx / rcx family
+    (a rep prefix, loop, cpuid, rdtscp count or write it)."""
     mn = mn.lower()
     ops_ = _ops(ops.lower())
     imp = _IMPLICIT.get(mn)
+    if ecx_fam:
+        if mn.startswith("rep") or mn.startswith("loop") or mn in ("cpuid", "rdtscp"):
+            return True
+        imp = None                                  # (mul, div, cdq ... write eax / edx, never ecx)
     if imp and imp[1 if edx_fam else 0]:
         return True
     if mn == "imul" and len(ops_) == 1:
-        return True
+        return not ecx_fam
     if mn in ("xchg", "xadd"):
         return any(o in fam for o in ops_)
     if mn in _READ_FIRST or _JCC.fullmatch(mn) or not ops_:
@@ -666,13 +794,10 @@ def insn_writes(mn, ops, fam, edx_fam=False):
     return ops_[0] in fam
 
 
-def ret_writers(rows, fam, edx_fam=False):
-    """[(ret address, {writer})] for each `ret` of a function given as rows [(address, mnemonic, operands)] (one
-    function, in address order): on the paths from the entry to that ret, which instruction last wrote a register of
-    `fam` (`set@ADDR`), or `call` (a call clobbers eax, edx, rax, xmm0), or `entry` (no write: the caller's value). A
-    jump out of the function (a tail call) ends its path with no ret; an indirect jump (a switch) goes to every block
-    start that no fall-through reaches (an over-approximation: more writers merge, so fewer rets look set). Only a ret
-    whose every writer is `set@...` holds a value the function itself computed."""
+def _flow(rows, fam, edx_fam=False, ecx_fam=False, pop_junk=False):
+    """The data flow under ret_writers and call_writers: (rows, {index: the writer set on entry to that instruction},
+    [indices of the rets]). pop_junk: a `pop` into fam is no value of the function's own (`pop`: x86 cleans a cdecl
+    call's argument with `pop ecx`)."""
     at = {a: k for k, (a, _m, _o) in enumerate(rows)}
     starts = [rows[k + 1][0] for k in range(len(rows) - 1)
               if rows[k][1].lower().startswith(("ret", "jmp")) or rows[k][1].lower() in ("int3", "hlt", "ud2")]
@@ -689,7 +814,7 @@ def ret_writers(rows, fam, edx_fam=False):
             t = _target(ops)
             if t is not None:
                 return [t] if t in at else []
-            if "<target>" in ops or re.fullmatch(r"\w+", ops.strip()) and not re.fullmatch(r"[re]?[a-d]x|[re]?[sd]i|r\d+", ops.strip()):
+            if _tail_jump(ops):
                 return []                                   # a tail call to a named function
             return sorted(set(starts))                      # a switch through a table
         if _JCC.fullmatch(mn):
@@ -698,7 +823,7 @@ def ret_writers(rows, fam, edx_fam=False):
         return nxt
 
     if not rows:
-        return []
+        return rows, {}, []
     state = {0: frozenset(["entry"])}
     work, rets = [0], []
     while work:
@@ -708,8 +833,8 @@ def ret_writers(rows, fam, edx_fam=False):
             rets.append(k)
         if mn.lower() == "call":
             out = frozenset(["call"])
-        elif insn_writes(mn, ops, fam, edx_fam):
-            out = frozenset(["set@%x" % a])
+        elif insn_writes(mn, ops, fam, edx_fam, ecx_fam):
+            out = frozenset(["pop" if pop_junk and mn.lower() == "pop" else "set@%x" % a])
         else:
             out = state[k]
         for t in succ(k):
@@ -718,7 +843,24 @@ def ret_writers(rows, fam, edx_fam=False):
             if new != state.get(j):
                 state[j] = new
                 work.append(j)
-    return [(rows[k][0], state[k]) for k in sorted(set(rets))]
+    return rows, state, sorted(set(rets))
+
+
+def _tail_jump(ops):
+    """A `jmp` operand that names another function (a tail call), not a switch through a register or a table."""
+    return "<target>" in ops or bool(re.fullmatch(r"\w+", ops.strip()) and not re.fullmatch(r"[re]?[a-d]x|[re]?[sd]i|r\d+",
+                                                                                           ops.strip()))
+
+
+def ret_writers(rows, fam, edx_fam=False):
+    """[(ret address, {writer})] for each `ret` of a function given as rows [(address, mnemonic, operands)] (one
+    function, in address order): on the paths from the entry to that ret, which instruction last wrote a register of
+    `fam` (`set@ADDR`), or `call` (a call clobbers eax, edx, rax, xmm0), or `entry` (no write: the caller's value). A
+    jump out of the function (a tail call) ends its path with no ret; an indirect jump (a switch) goes to every block
+    start that no fall-through reaches (an over-approximation: more writers merge, so fewer rets look set). Only a ret
+    whose every writer is `set@...` holds a value the function itself computed."""
+    rows, state, rets = _flow(rows, fam, edx_fam)
+    return [(rows[k][0], state[k]) for k in rets]
 
 
 def writer_text(rows, ws):
@@ -755,20 +897,39 @@ def rows_x86(ins):
         out.text = {addrs[k]: "%s %s" % (x[0], " ".join(re.sub(r"(\$\w*|\btv\d+)\[e[sb]p[^\]]*\]", r"\1",
                                                                x[1]).lower().split()))
                     for k, x in enumerate(list(ins)[:len(txt)])}
+        # the call review names each call's callee from the listing's text (the bytes hold a relocation)
+        out.callee = {addrs[k]: callee_key(x[1]) for k, x in enumerate(list(ins)[:len(txt)])
+                      if x[0].lower() == "call" or x[0].lower() == "jmp" and txt[k][1] == "<target>"}
     return out
 
 
 class Rows(list):
-    """rows_x86's result; `text` (our listings only): {address: the listing's text with frame operands by name}."""
+    """rows_x86's result; `text` (our listings only): {address: the listing's text with frame operands by name};
+    `callee` (our listings only): {address of a call or tail jump: callee_key of its operand}."""
     text = None
+    callee = None
 
 
-def rows_x64(rows):
-    """The same from x64check.listing / orig_rows64 rows [("+0x0004", "mov eax, ecx")]."""
-    out = []
+def rows_x64(rows, func=None):
+    """The same from x64check.listing / orig_rows64 rows [("+0x0004", "mov eax, ecx")]. func: obj_func64's (coff,
+    symbol, rows, extent) of our object, whose relocations name each call's callee (`callee`, as rows_x86's)."""
+    out = Rows()
     for o, t in rows or []:
         p = t.split(None, 1)
         out.append((int(o.lstrip("+"), 16), p[0], p[1] if len(p) > 1 else ""))
+    if func is not None:
+        coff, sym, _r, extent = func
+        sec = coff.sections[sym["section"]]
+        base = sym["value"]
+        out.callee = {}
+        for k, (a, mn, ops) in enumerate(out):
+            if mn != "call" and not (mn == "jmp" and ops == "<target>"):
+                continue
+            end = out[k + 1][0] if k + 1 < len(out) else extent
+            names = [coff.symbols.get(si, {}).get("name") for va, si, _t in sec["relocs"] if base + a < va < base + end]
+            nm = next((n for n in names if n), None)
+            out.callee[a] = ("indirect" if not nm or re.search(r"\[(?!rip\])", ops) or re.fullmatch(r"r\w+", ops)
+                             else ("mem:" + nm) if "[rip]" in ops else nm)
     return out
 
 
@@ -922,6 +1083,331 @@ def return_review(arch, kind, how, forced, orig, unforced, lines):
                             else "the forced code leaves a value written in %s" % r, rets,
                             "; %s give %s elsewhere" % (", ".join("`%s`" % t for t in tg[:3]), r) if tg else "", how)))
     return out
+
+
+# ------------------------------------------------------------- register arguments at a call (the second hole)
+# docs/c2/c2force.md "Register arguments at a call". The return value's hole, at a call: a forced pick can leave a
+# value in a register the ABI makes an input of the callee (x86 ecx for __thiscall, ecx / edx for __fastcall; x64 rcx,
+# rdx, r8, r9 and xmm0..3 by argument slot) while our call passes nothing there. If our source declares the callee
+# with fewer register arguments than retail's (a free function where retail calls a method, a missing parameter), the
+# call's bytes match and retail's callee reads the value; ours takes nothing. Which registers our call passes is read
+# from c2's IL after lowering (CALL_PASS: each call tuple names its register sources, `ecx=t64`, whatever the
+# convention, indirect and virtual calls too); each call of the forced code is paired with the IL's by its callee (the
+# listing's operand or, on x64, the object's relocation), indirect calls by their order. For each register our call
+# does not pass, call_writers finds the instruction that last wrote it before the call (ret_writers' data flow; a call
+# kills it, a `pop ecx` cleaning a cdecl call's argument is no value), in the forced code, the original's and the
+# unforced compile's; call_review is return_review's rule at a call.
+ARG_REGS = {"x86": (("ecx", ("ecx", "cx", "cl", "ch"), 0), ("edx", ("edx", "dx", "dl", "dh"), 1)),
+            "x64": (("rcx", ("rcx", "ecx", "cx", "cl", "ch"), 0), ("rdx", ("rdx", "edx", "dx", "dl", "dh"), 1),
+                    ("r8", ("r8", "r8d", "r8w", "r8b"), 2), ("r9", ("r9", "r9d", "r9w", "r9b"), 3),
+                    ("xmm0", ("xmm0", "ymm0"), 0), ("xmm1", ("xmm1", "ymm1"), 1), ("xmm2", ("xmm2", "ymm2"), 2),
+                    ("xmm3", ("xmm3", "ymm3"), 3))}
+CALL_PASS = "@dop2_PostLowerPreRegAllocGlobalOpts@4"     # the first pass after lowering: OPARGs are register moves
+_REGNAME = re.compile(r"(?:[re]?[a-d]x|[a-d][lh]|[re]?[sd]il?|[re]?[sb]pl?|r\d+[dwb]?|[xy]mm\d+)", re.I)
+
+
+def arg_slot(arch, name):
+    """(our ARG_REGS register, its argument slot) of a register name as the IL or a listing writes it, or None."""
+    n = name.lower()
+    return next(((r, sl) for r, fam, sl in ARG_REGS[arch] if n in fam), None)
+
+
+def callee_key(ops):
+    """A call's callee as the listing names it: the symbol (`_h`, `@hf@4`, `?m@C@@QAEXH@Z`), `mem:SYM` for a call
+    through a named pointer (`DWORD PTR __imp__f@4`), `indirect` for one through a register or an address."""
+    o = re.sub(r"\s+", " ", ops.strip())
+    o = re.sub(r"^(?:SHORT|NEAR|FAR) ", "", o, flags=re.I)
+    m = re.fullmatch(r"(?:[A-Z]*WORD PTR )(?:\w+:)?\[?([^\s\[\]+*]+)\]?", o, re.I)
+    if m and not _REGNAME.fullmatch(m.group(1)):
+        return "mem:" + m.group(1)
+    if re.fullmatch(r"[^\s\[\]+*,]+", o) and not _REGNAME.fullmatch(o) and o != "<target>":
+        return o
+    return "indirect"
+
+
+def il_calls(il_lines, arch):
+    """[(callee key, frozenset of argument slots our call passes in registers, register names)] for each call (and
+    tail jump to a function) in c2's IL after lowering, in order. The call tuple's sources name every register
+    argument (`ecx=t64:1004`); the callee is the `s0=NAME` note (a direct call), a named pointer (`mem:NAME`), or
+    `indirect`."""
+    out = []
+    for ln in il_lines or []:
+        f = ln.split(None, 5)
+        if len(f) < 6 or f[0] != "I" or f[2] not in ("call", "jmp"):
+            continue
+        body, _, notes = f[5].partition(" ; ")
+        s0 = re.search(r"(?:^| )s0=(\S+)", notes)
+        if f[2] == "jmp" and not s0:
+            continue                                # a jump to a label
+        srcs = body.partition("<-")[2].split()
+        if s0:
+            key = s0.group(1)
+        else:
+            m = re.fullmatch(r"([^\[\]:\s=]+):[0-9a-f]+", srcs[0]) if srcs else None
+            key = "mem:" + m.group(1) if m and not re.fullmatch(r"[tks]\d+", m.group(1)) else "indirect"
+        names = [m.group(1) for t in srcs for m in [re.match(r"(\w+)=", t)] if m]
+        slots = frozenset(x[1] for x in (arg_slot(arch, n) for n in names) if x)
+        out.append((key, slots, names))
+    return out
+
+
+CALL_ARGS = {}      # {(src, fname, cl, inline lines): (il_calls, how)}: one IL trace per function and run
+
+
+def our_calls(arch, src, fname, cl, keep):
+    """(il_calls, how) of our function from one traced compile at CALL_PASS (with the run's inline lines,
+    C2FORCE_MORE, so the calls are the forced compile's), or (None, why) when the IL cannot be read."""
+    more = os.environ.get("C2FORCE_MORE")
+    key = (src, fname, tuple(cl), open(more).read() if more and os.path.isfile(more) else None)
+    if key not in CALL_ARGS:
+        try:
+            import c2il
+            spec = c2il.SPEC + ("+" if c2trace.c2build.get("arch") == "x64" and c2il.SPEC.endswith("%") else "")
+            _i, hk, rc, out, log = c2trace.run_trace(src, [CALL_PASS + spec], list(cl), keep=keep, quiet=True,
+                                                     func=fname, force=False)
+            got = c2il.parse(log, hk, fname)
+            base = lambda n: n.strip('"').lstrip("?_@").split("@")[0]
+            lines = next((ls for _p, ls, f_ in [g for g in got if g[2].strip('"') == fname or base(g[2]) == base(fname)]
+                          + got), None)
+            if lines is None:
+                raise ValueError("function not seen at %s (rc %s)" % (CALL_PASS, rc))
+            calls = il_calls(lines, arch)
+            CALL_ARGS[key] = (calls, "our calls' register arguments from c2's IL at %s (%d call(s))" % (
+                CALL_PASS.strip("@").split("@")[0], len(calls)))
+        except Exception as e:                      # a build whose pass does not resolve, a parse failure
+            CALL_ARGS[key] = (None, "the IL after lowering could not be read (%s)" % (str(e) or type(e).__name__))
+    return CALL_ARGS[key]
+
+
+def call_sites(rows):
+    """Indices of the calls and tail jumps (a jump out of the function, or to a named one) in rows."""
+    at = {a for a, _m, _o in rows or []}
+    out = []
+    for k, (a, mn, ops) in enumerate(rows or []):
+        m = mn.lower()
+        if m == "call":
+            out.append(k)
+        elif m == "jmp":
+            t = _target(ops)
+            if t is not None and t not in at or t is None and _tail_jump(ops):
+                out.append(k)
+    return out
+
+
+def call_writers(rows, fam, edx_fam=False, ecx_fam=False):
+    """{index of a call site: the writers of `fam` on entry to it} (ret_writers' flow at calls: `set@ADDR`, `call`,
+    `entry`, or `pop`: a pop into a scratch register, the stack cleanup of a cdecl call, is no value)."""
+    rows, state, _rets = _flow(rows or [], fam, edx_fam, ecx_fam, pop_junk=True)
+    return {k: state.get(k, frozenset()) for k in call_sites(rows)}
+
+
+def arg_consumed(rows, k, fam, edx_fam=False, ecx_fam=False):
+    """True when the value in `fam` at the call rows[k] is this call's own operand: the call reads it (`call dword ptr
+    [edx+8]`, through a vtable), or it is pushed as a stack argument after its last write in the call's block (`lea
+    ecx, _buf$; push ecx; call _f`). A callee that also read it in a register would get one value twice: c2 put it
+    there to push it, not to pass it."""
+    if any(o in fam for o in re.findall(r"[a-z]\w*", rows[k][2].lower())):
+        return True
+    targets = {t for _a, m, o in rows if m.lower() == "jmp" or _JCC.fullmatch(m.lower()) for t in [_target(o)]
+               if t is not None}
+    for j in range(k - 1, -1, -1):
+        a, mn, ops = rows[j]
+        m = mn.lower()
+        if m == "push" and ops.strip().lower() in fam:
+            return True
+        if m == "call" or m.startswith(("ret", "jmp")) or _JCC.fullmatch(m) or insn_writes(mn, ops, fam, edx_fam, ecx_fam):
+            return False
+        if a in targets:                            # a block start: another path joins here
+            return False
+    return False
+
+
+def half_of_64(rows, k, w):
+    """True when the value at the call rows[k] is a half of a 64-bit value: written by adc / sbb (the high half), or by
+    add / sub whose carry an adc / sbb before the call takes (the low half). No x86 convention passes a register
+    argument that way (__fastcall passes an __int64 on the stack): `sub ecx, [esi+104]; sbb edx, [esi+108]` is a 64-bit
+    difference on its way to fild (M&B 0x4b71e0)."""
+    at = {a: j for j, (a, _m, _o) in enumerate(rows)}
+    for x in w:
+        j = at.get(int(x[4:], 16)) if x.startswith("set@") else None
+        if j is None:
+            continue
+        m = rows[j][1].lower()
+        if m in ("adc", "sbb"):
+            return True
+        if m in ("add", "sub") and j < k and any(rows[i][1].lower() in ("adc", "sbb") for i in range(j + 1, k)):
+            return True
+    return False
+
+
+_THISCALL = re.compile(r"@@[ABEFIJMNQRUV][A-D]E")       # a C++ member's decorated name: access, this cv, __thiscall
+
+
+def thiscall_callee(key, passed):
+    """True when our callee is a __thiscall member: its decorated name says so (`?clear_flags@Terrain@@QAEXI@Z`), or an
+    indirect call passing ecx alone (a virtual call)."""
+    return bool(key and (_THISCALL.search(key) and key.startswith("?") or key == "indirect" and passed == {0}))
+
+
+def _occurrences(rows, sites):
+    """{site index: (callee key, its occurrence among the sites with that key)}."""
+    names, seen, out = getattr(rows, "callee", None) or {}, {}, {}
+    for k in sites:
+        key = names.get(rows[k][0])
+        seen[key] = seen.get(key, -1) + 1
+        out[k] = (key, seen[key])
+    return out
+
+
+def call_passed(calls, keys):
+    """{site index: frozenset of the slots our call passes, or None (no IL call to pair it with: a helper c2 adds after
+    lowering, whose convention is fixed and retail's the same)} for keys {site index: (callee key, occurrence)}."""
+    by = {}
+    for key, slots, _n in calls or []:
+        by.setdefault(key, []).append(slots)
+    nind = sum(1 for key, _o in keys.values() if key == "indirect")
+    out = {}
+    for k, (key, occ) in keys.items():
+        got = by.get(key)
+        if key is None or not got:
+            out[k] = None
+        elif key == "indirect" and len(got) == nind:
+            out[k] = got[occ]
+        else:                                       # the union: a slot any of them passes is not reviewed
+            out[k] = frozenset().union(*got)
+    return out
+
+
+def call_review(arch, calls, how, forced, orig, unforced, lines):
+    """The register-argument review (see above): [(severity, register, line)], severity REVIEW (not an equivalent) or
+    NOTE. calls: il_calls of our function; forced / orig / unforced: rows (rows_x86 / rows_x64, forced and unforced
+    with `callee`; orig None without --asm-vs); lines: the forced compile's directive lines."""
+    out = []
+    if forced is None or calls is None:
+        return out
+    sf = call_sites(forced)
+    so = call_sites(orig) if orig is not None else None
+    su = call_sites(unforced) if unforced is not None else []
+    kf, ku = _occurrences(forced, sf), _occurrences(unforced or [], su)
+    upair = {v: k for k, v in ku.items()}
+    passed = call_passed(calls, kf)
+    for r, fam, slot in ARG_REGS[arch]:
+        edx, ecx = r in ("edx", "rdx"), r in ("ecx", "rcx")
+        sites = [k for k in sf if passed.get(k) is not None and slot not in passed[k]]
+        if not sites:
+            continue
+        wf = call_writers(forced, fam, edx, ecx)
+        wo = call_writers(orig, fam, edx, ecx) if orig is not None else None
+        wu = call_writers(unforced, fam, edx, ecx) if unforced is not None else {}
+        hits = []
+        for k in sites:
+            w = wf.get(k, frozenset())
+            if not is_set(w) or arg_consumed(forced, k, fam, edx, ecx) or arch == "x86" and half_of_64(forced, k, w):
+                continue
+            if wo is not None:
+                # retail's call at the same place in the call order (bdiff 0: the same calls, in order)
+                j = so[sf.index(k)] if len(so) == len(sf) else None
+                if j is None or not is_set(wo.get(j, frozenset())):
+                    continue
+            ku_ = upair.get(kf[k])
+            u = wu.get(ku_) if ku_ is not None else None
+            # forcing put the value there when the unforced compile leaves no value of its own there, or another one
+            made = ("the unforced compile has no such call to compare" if u is None else
+                    "the unforced compile leaves no value of its own in %s there" % r if not is_set(u) else
+                    "the unforced compile leaves another value there (%s; forced: %s)" % (
+                        "; ".join(writer_text(unforced, u)), "; ".join(writer_text(forced, w)))
+                    if writer_text(forced, w) != writer_text(unforced, u) else None)
+            # x86 edx is an argument only of a __fastcall: at a call to a __thiscall member of ours, retail's callee
+            # would have to be a __fastcall method to read it (a NOTE, not a REVIEW)
+            weak = arch == "x86" and edx and thiscall_callee(kf[k][0], passed[k])
+            hits.append((forced[k][0], w, made, kf[k][0], weak))
+        if not hits:
+            continue
+        tg = line_targets(lines, fam)
+        # a kept line giving this register decides only beside a slot / colour line, as in return_review
+        moved = any(directive_text(x).split()[:1] in (["slot"], ["sswap"], ["corder"], ["cwidth"], ["csplit"],
+                                                       ["cjoin"]) for x in lines)
+
+        def where(hs):
+            return ", ".join("call `%s` at +0x%x (%s last written by %s)" % (
+                key if key != "indirect" else "(indirect)", a, r, "; ".join("`%s`" % x for x in writer_text(forced, w)))
+                for a, w, _m, key, _w in hs[:3]) + (" and %d more" % (len(hs) - 3) if len(hs) > 3 else "")
+        strong = [h for h in hits if not h[4]]
+        weak = [h for h in hits if h[4] and (h[2] or tg and moved)]
+        if weak:
+            out.append(("NOTE", r, "a forced choice put a value in %s at %d call(s) to a __thiscall member of our "
+                        "source (%s; %s): retail's callee reads %s only if it is a __fastcall method, which our "
+                        "declaration says it is not. Worth a look at retail's callee if it is a guess." % (
+                            r, len(weak), where(weak), next((h[2] for h in weak if h[2]), "a kept line gives it"), r)))
+            hits = [h for h in hits if h not in weak]
+            if not hits:
+                continue
+        forced_made = any(h[2] for h in strong) or bool(tg and moved and strong)
+        # the REVIEW names the calls forcing changed (all of them beside a slot / colour line), a NOTE every one
+        shown = [h for h in hits if h[2]] if forced_made and any(h[2] for h in hits) else hits
+        at = where(shown)
+        if forced_made:
+            made = next((h[2] for h in hits if h[2]), None)
+            why = "; ".join(x for x in ("; ".join("`%s`" % t for t in tg[:3]) + " gives %s" % r if tg else None,
+                                        made + ": a forced choice put it there" if made else None) if x)
+            out.append(("REVIEW", r, "retail's call may pass a value in %s; our source's callee takes nothing there "
+                        "(%s; %s%s). Byte equality can hide a missing argument: check retail's callee (does it read "
+                        "%s: %s?) and declare it so in the source, or show the value is a dead temporary." % (
+                            r, at, why, "" if orig is not None else "; no --asm-vs: whether retail's call has it "
+                            "there too is not checked", r, "a __thiscall / __fastcall function, a method, a missing "
+                            "parameter" if arch == "x86" else "a missing parameter, a method's this")))
+        else:
+            out.append(("NOTE", r, "%s at %d call(s) whose callee takes nothing there in our source (%s), as the "
+                        "unforced compile does too, by the same instructions (a temporary's last write, not a forced "
+                        "choice%s; how: %s)" % (
+                            "the forced code and the original leave a value written in %s" % r if orig is not None
+                            else "the forced code leaves a value written in %s" % r, len(hits), at,
+                            "; %s give %s elsewhere" % (", ".join("`%s`" % t for t in tg[:3]), r) if tg else "", how)))
+    return out
+
+
+def call_check(arch, src, fname, cl, keep, forced, orig, unforced, lines):
+    """The register-argument review of one forced compile (call_review), printed: `# REVIEW: ...` / `# NOTE: ...`
+    lines. Our calls are read (one IL trace) only when the forced code leaves some argument register written at a call.
+    -> {"how", "calls", "helpers", "review": [line], "note": [line]} for --json; review non-empty = not an
+    equivalent."""
+    res = {"how": None, "calls": None, "helpers": [], "review": [], "note": []}
+    if forced is None:
+        return res
+    sf = call_sites(forced)
+    if not sf or not any(is_set(w) for r, fam, _s in ARG_REGS[arch]
+                         for w in call_writers(forced, fam, r in ("edx", "rdx"), r in ("ecx", "rcx")).values()):
+        res["how"] = ("no call" if not sf else "no call has an argument register written by the function before it") + \
+            ": nothing to review"
+        return res
+    calls, how = our_calls(arch, src, fname, cl, keep)
+    res.update(how=how, calls=None if calls is None else [{"callee": k, "regs": n} for k, _s, n in calls])
+    if calls is None:
+        print("# register arguments: our calls' conventions are unknown (%s); the call review did not run" % how)
+        return res
+    kf = _occurrences(forced, sf)
+    res["helpers"] = sorted({kf[k][0] or "?" for k, v in call_passed(calls, kf).items() if v is None})
+    for sev, _r, text in call_review(arch, calls, how, forced, orig, unforced, lines):
+        print("# %s: %s" % (sev, text))
+        res["review" if sev == "REVIEW" else "note"].append(text)
+    return res
+
+
+def review_what(rr, cr):
+    """What the REVIEW lines of a run (return_check's rr, call_check's cr) say, for the `not an equivalent` line."""
+    return " and ".join(x for x, on in (("our source drops a value retail returns", rr["review"]),
+                                        ("retail's call may pass an argument our callee does not take",
+                                         cr["review"])) if on)
+
+
+def review_comments(path, texts):
+    """A written directive file's `# REVIEW ...` comment lines: the run's REVIEW lines (return value, register
+    arguments), replacing the ones an earlier run wrote. A replay of the file is still not an equivalent."""
+    with open(path) as f:
+        text = [x for x in f if not x.startswith("# REVIEW")]
+    text += ["# REVIEW (not an equivalent: verdict REVIEW at bdiff 0): %s\n" % t for t in texts]
+    with open(path, "w") as f:
+        f.writelines(text)
 
 
 def run_check(driver, objs, keep, cl):
@@ -1786,7 +2272,8 @@ def rewrite_directives(path, lines, dead, fix=None, extra=()):
     why = getattr(dead, "why", {})
     with open(path) as f:
         head = [x for x in f if x.startswith("#") and not x.startswith(("# dropped", "# trimmed", "# REFUSED",
-                                                                        "# NOT REACHED", "# BAD", "# SAME", "#   "))]
+                                                                        "# NOT REACHED", "# BAD", "# SAME", "#   ",
+                                                                        "# REVIEW"))]
     with open(path, "w") as f:
         f.writelines(head)
         f.writelines(y + "\n" for k, x in enumerate(lines) if k not in dead for y in fix.get(k, [x]))
@@ -2209,7 +2696,11 @@ def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, de
                                                                                          sc[1])]))
             cur, best, blog = trial, sc, last[0]
             continue
-        if kind in ("order", "slot", "colour", "swap") and 2 <= len(mine) <= per_line:
+        # scratch lines one by one too (up to 2 * per_line): they interact through RegAssign's rotation cursor, and a
+        # pick derived from a tied vote can knock later ones off (spore-decomp 0x007d4730: without `t311 eax` alone
+        # bdiff 23 -> 21)
+        if (kind in ("order", "slot", "colour", "swap") and 2 <= len(mine) <= per_line) or \
+                (kind == "scratch" and 2 <= len(mine) <= 2 * per_line):
             if not out_of_time():
                 score_many([(dict(cur, **{kind: [x for x in cur[kind] if x != d]}), "without %s" % text[kind](d))
                             for d in mine if not (d in idle and kind != "slot")])
@@ -3986,6 +4477,8 @@ def scratch_picks(src, cl, keep, fname, asm_vs, lines=()):
     if not segs or not final:
         return []
     picks = max(segs, key=lambda s: len(s["picks"]))["picks"]
+    if not asm_vs:                  # (scratch_il_names: the picks alone)
+        return [(p, None, "") for p in picks]
     asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
     got, _np, _no, _nr = c2scratch.orig_regs(picks, c2scratch.offsets(final), asm, fname, asm_vs, final)
     return [(p,) + tuple(got.get(p["n"], (None, "?"))) for p in picks]
@@ -4003,6 +4496,94 @@ def derive_scratch(picks, fname):
             out.append((fname, "t%d%s" % (p["tmp"], "#%d" % seen[p["tmp"]] if n > 1 else ""), r,
                         "pick %d: ours %s%s" % (p["n"], p.get("reg"), " (%s)" % why if why else "")))
     return out
+
+
+def pick_names(picks):
+    """{pick number: tN[#k]} for scratch_picks' rows: the name a `scratch` line gives each pick (derive_scratch's: the
+    final code's temp, `#k` when the temp has several picks). The same pick has the same name in another compile of
+    the same IL (a forced pick moves registers, not temps)."""
+    many = collections.Counter(p["tmp"] for p, _r, _w in picks if p.get("tmp") is not None)
+    seen, out = collections.Counter(), {}
+    for p, _r, _w in picks:
+        if p.get("tmp") is None:
+            continue
+        seen[p["tmp"]] += 1
+        out[p["n"]] = "t%d%s" % (p["tmp"], "#%d" % seen[p["tmp"]] if many[p["tmp"]] > 1 else "")
+    return out
+
+
+def scratch_il_names(picks):
+    """{IL name: [tN[#k]]}: a pick's instruction can name another temp than the final code's (several IL names share
+    one tmpreg: `c2trace.py scratch` prints `[temp t89 in the final code]` beside `t235: ...`). A `scratch` line names
+    the final code's temp; this maps the IL name to it (scratch_resolve)."""
+    import c2scratch
+    names, out = pick_names(picks), {}
+    for p, _r, _w in picks:
+        m = re.match(r"\s*(t\d+):", c2scratch._instr(p)[2])
+        if m and p["n"] in names and m.group(1) != names[p["n"]].partition("#")[0]:
+            out.setdefault(m.group(1), []).append(names[p["n"]])
+    return out
+
+
+def scratch_resolve(cdirs, picks, say=print):
+    """cdirs with each line that names a pick by its IL name (not a final-code temp with a pick) renamed to the final
+    code's temp, when that IL name belongs to one pick (usability a: `scratch F t235 edx` was "not reached" where
+    `t89` applies). The rest as given."""
+    have = {nm.partition("#")[0] for nm in pick_names(picks).values()}
+    il = scratch_il_names(picks)
+    out = []
+    for f, t, r in cdirs:
+        base, _, k = t.partition("#")
+        if base not in have and len(il.get(base, ())) == 1 and not k:
+            say("# scratch %s %s: %s is the IL name at pick time; the final code's temp (what the DLL matches) is %s: "
+                "`scratch %s %s %s` used" % (t, r, base, il[base][0], f, il[base][0], r))
+            out.append((f, il[base][0], r))
+        else:
+            out.append((f, t, r))
+    return out
+
+
+CASCADE_ROUNDS = 6      # scratch_cascade: forced compiles at most (each re-pins the earliest pick that moved)
+
+
+def scratch_cascade(src, cl, keep, fname, asm_vs, other, cdirs, picks0, say=print, rounds=None):
+    """The rotation cascade (spore-decomp 0x0083f790, 0x007d4730): a forced scratch pick moves RegAssign's cursor
+    (_NextIntPos) as a rotation pick of its register would, so a later pick that stock c2 already had equal to the
+    original's can take another register once the earlier lines are forced. picks0: scratch_picks on the compile the
+    lines were derived on (the stock picks); `other`: the other kinds' lines; cdirs: the scratch lines (given and
+    derived). Each round compiles with the lines so far and re-pins the earliest such pick to its stock register (the
+    original's), until none moved (a fixed point), `rounds` compiles (CASCADE_ROUNDS; the last round re-pins every
+    pick that moved) or the --budget deadline. -> [(fname, tN[#k], REG)], the re-pins in order."""
+    rounds = CASCADE_ROUNDS if rounds is None else rounds
+    names0 = pick_names(picks0)
+    good = {}                       # tN[#k] -> the register stock c2 gave it, which is the original's
+    for p, r, _w in picks0:
+        nm = names0.get(p["n"])
+        if nm and r and p.get("reg") == r and r in REGS[:8] and r != "esp":
+            good.setdefault(nm, r)
+    added = []
+    if not good or not cdirs:
+        return added
+    for k in range(rounds):
+        if out_of_time():
+            skip_for_budget("the scratch cascade check (round %d)" % (k + 1))
+            break
+        have = {d[1] for d in cdirs} | {d[1] for d in added}
+        pk = scratch_picks(src, cl, os.path.join(keep, "cascade%d" % (k + 1)), fname, asm_vs,
+                           list(other) + ["scratch %s %s %s" % d for d in list(cdirs) + added])
+        names = pick_names(pk)
+        moved = sorted(((p["n"], names[p["n"]], p.get("reg")) for p, _r, _w in pk if p["n"] in names and
+                        names[p["n"]] in good and names[p["n"]] not in have and p.get("reg") != good[names[p["n"]]]))
+        if not moved:
+            if added:
+                say("# scratch cascade: a fixed point after %d forced compile(s): no pick stock had right moved" % (k + 1))
+            break
+        take = moved if k == rounds - 1 else moved[:1]
+        for n, nm, now in take:
+            added.append((fname, nm, good[nm]))
+            say("#   scratch %s %s %s   (re-pinned: pick %d, stock %s = the original's, %s once the lines before it "
+                "are forced: they move the rotation cursor)" % (fname, nm, good[nm], n, good[nm], now))
+    return added
 
 
 def report_scratch(cdirs, base, ev, echo, fname, dead=None):
@@ -5086,7 +5667,7 @@ def main64(argv):
                     "format: the file to check in beside the source and give to --directives")
     ap.add_argument("--keep")
     ap.add_argument("--json", metavar="FILE", help="the run's record (main writes it): verdict MATCH / STUCK / REVIEW "
-                    "(or DONE without an original), edits, return_review")
+                    "(or DONE without an original), edits, return_review, call_review")
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
     keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force64_")
@@ -5351,13 +5932,17 @@ def main64(argv):
     rr = return_check("x64", src, fname, cl, os.path.join(keep, "ret-il"), rows_x64(f1[2]) if f1 else None,
                       rows_x64(orig) if orig is not None else None, rows_x64(f0[2]) if f0 else None,
                       ["reg %s %s %s" % d for k, d in enumerate(dirs) if k not in dead])
-    review = bool(rr["review"]) and m1 is not None and m1["edits"] == 0 and not m1.get("errors")
-    JSON.update(func=fname, c2=c2trace.c2build.name(), return_review=rr, verdict="DONE" if m1 is None else
-                "REVIEW" if review else "MATCH" if m1["edits"] == 0 and not m1.get("errors") else "STUCK",
+    # the register-argument review: rcx, rdx, r8, r9 / xmm0..3 left written at a call that passes nothing there
+    cr = call_check("x64", src, fname, cl, os.path.join(keep, "call-il"), rows_x64(f1[2], f1) if f1 else None,
+                    rows_x64(orig) if orig is not None else None, rows_x64(f0[2], f0) if f0 else None,
+                    ["reg %s %s %s" % d for k, d in enumerate(dirs) if k not in dead])
+    review = bool(rr["review"] or cr["review"]) and m1 is not None and m1["edits"] == 0 and not m1.get("errors")
+    JSON.update(func=fname, c2=c2trace.c2build.name(), return_review=rr, call_review=cr, verdict="DONE" if m1 is None
+                else "REVIEW" if review else "MATCH" if m1["edits"] == 0 and not m1.get("errors") else "STUCK",
                 edits=m1["edits"] if m1 is not None else None)
     if review:
-        print("# not an equivalent: the code matches, but our source drops a value retail returns (the REVIEW line "
-              "above); verdict REVIEW (exit 7)")
+        print("# not an equivalent: the code matches, but %s (the REVIEW line above); verdict REVIEW (exit 7)" %
+              review_what(rr, cr))
     if a.run:
         res = run_check64(a.run, [obj0, obj1], keep)
         same = res[0] == res[1]
@@ -5530,7 +6115,8 @@ def kinds_lacking(kinds):
 # 4 not eligible (the shape differs: no choice adds or removes a call or a branch; --force-eligible derives anyway),
 # 5 stuck (bdiff above 0 after forcing, or nothing derived), 6 the written file breaks --target, 7 review (bdiff 0,
 # but our source returns void, or a narrower type, where the forced code and retail leave a value in eax / edx:
-# return_review). Without --asm-vs a run ends 0 as before (a REVIEW line is still printed).
+# return_review; or our callee takes nothing in an argument register the forced code and retail's call leave a value
+# in: call_review). Without --asm-vs a run ends 0 as before (a REVIEW line is still printed).
 EXIT = {"MATCH": 0, "ERROR": 1, "COMPILE_FAILED": 2, "PAD": 3, "NOT_ELIGIBLE": 4, "STUCK": 5, "NOTHING_DERIVED": 5,
         "TARGET": 6, "REVIEW": 7}
 
@@ -5712,7 +6298,17 @@ def run_rounds(a, tool, cl, ap):
 
 
 def main(argv):
-    """_main, with the --json record written however the run ends: a verdict, a usage error, a failed compile."""
+    """_main, with the --json record written however the run ends: a verdict, a usage error, a failed compile; stdout
+    names the build in every quoted command (HintBuild) while it runs."""
+    old = sys.stdout
+    try:
+        return _main_json(argv)
+    finally:
+        if isinstance(sys.stdout, HintBuild) and not isinstance(old, HintBuild):
+            sys.stdout = old
+
+
+def _main_json(argv):
     path = json_path(argv) if argv[:1] != ["--hookchk"] else None
     JSON.clear()
     if not path:
@@ -5742,11 +6338,130 @@ def main(argv):
         write_json(path, rec)
 
 
+LEVER_CUT = {"true": "lex %(b)s stops computing from lex %(a)s's value (another operand)",
+             "anti": "a register reuse between lex %(a)s and %(b)s goes away (another allocation, not a source edit as such)",
+             "output": "a register reuse between lex %(a)s and %(b)s goes away (another allocation)",
+             "control": "lex %(b)s stops being ordered after lex %(a)s by control (a branch or call boundary moves)",
+             "volatile": "the volatile order between lex %(a)s and %(b)s goes away (a non-volatile access)",
+             "mem": "lex %(a)s and %(b)s stop aliasing (one of them a local / parameter whose address is not taken, or "
+                    "both through one base register at disjoint offsets)"}
+
+
+def lever_meaning(label):
+    """One line for a schedwant perturbation (`ns:1-1`, `cut:2>3(anti)`, `unalias:14`, `a + b`): the source change it
+    stands for (schedwant's MEANING, shortened)."""
+    out = []
+    for p in label.split(" + "):
+        m = re.fullmatch(r"ns:(\d+)([+-])1", p)
+        if m:
+            out.append("one %s use of lex %s's result inside the region%s" % (
+                "more" if m.group(2) == "+" else "fewer", m.group(1), " (or it feeds a push)" if m.group(2) == "+" else ""))
+            continue
+        m = re.fullmatch(r"(un)?alias:(\d+)", p)
+        if m:
+            out.append("lex %s stops aliasing the region's other memory accesses (read a local or parameter whose address "
+                       "is not taken, or a typed access instead of a cast one)" % m.group(2) if m.group(1) else
+                       "lex %s becomes a store the scheduler cannot separate from the object's other stores" % m.group(2))
+            continue
+        m = re.fullmatch(r"cut:(\d+)>(\d+)\(([\w+-]+)\)", p)
+        if m:
+            t = m.group(3)
+            k = "mem" if t.startswith("mem") else t.split("+")[0]
+            out.append(LEVER_CUT.get(k, "the %s edge lex %%(a)s > %%(b)s goes away" % t) % dict(a=m.group(1), b=m.group(2)))
+            continue
+        m = re.fullmatch(r"lat0:(\d+)>(\d+)", p)
+        if m:
+            out.append("the reload lex %s of lex %s's store gets latency 0 (the stored variable also referenced through "
+                       "its address)" % (m.group(2), m.group(1)))
+            continue
+        out.append(p)
+    return "; and ".join(out)
+
+
+def parse_levers(text):
+    """{region: [WANTED label]} from schedwant's report (`-- region K ...` headers, `WANTED a + b` lines)."""
+    out, reg = {}, None
+    for ln in text.splitlines():
+        m = re.match(r"-- region (\d+) ", ln)
+        if m:
+            reg = int(m.group(1))
+            continue
+        m = re.match(r"\s+WANTED (\S.*?)\s*$", ln)
+        if m and reg is not None:
+            out.setdefault(reg, []).append(m.group(1))
+    return out
+
+
+def source_levers(src, cl, func, asm_vs, asm_func=None, timeout=None, keep=None):
+    """schedwant on the STOCK compile (no directive file, no inline / flow lines: its levers are edits to the stock
+    source) against the original: {region: [WANTED label]}, or a string saying why there is none (a failure, the
+    deadline). Same source, flags and c2 build as the derive (--c2 passed explicitly)."""
+    cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "schedwant.py"),
+           "--c2", c2trace.c2build.cli_name(), src, "--func", func, "--asm-vs", asm_vs]
+    if asm_func:
+        cmd += ["--asm-func", asm_func]
+    if keep:
+        cmd += ["--keep", keep]
+    env = {k: v for k, v in os.environ.items() if k not in ("C2FORCE", "C2FORCE_MORE")}
+    try:
+        r = subprocess.run(cmd + ["--"] + list(cl), capture_output=True, text=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "schedwant did not finish in %d s" % timeout
+    if r.returncode:
+        return "schedwant failed (exit %d): %s" % (r.returncode, (r.stderr or r.stdout).strip().splitlines()[-1:])
+    return parse_levers(r.stdout)
+
+
+def report_levers(levers, cap=4, regions=8):
+    """The verdict block's lines for source_levers' result."""
+    if isinstance(levers, str):
+        print("# source levers for the issue order: not read (%s)" % levers)
+        return
+    if not levers:
+        print("# source levers for the issue order: schedwant finds no single perturbation (or pair) of the stock "
+              "compile's DAG that gives the original's order in any region (an operand sort or the statement order "
+              "itself: `schedwant.py SRC --func F --asm-vs ORIG`)")
+        return
+    print("# source levers for the issue order (schedwant on the STOCK compile; region and lex numbers are the stock "
+          "compile's, not those of the forced compile's order lines): each WANTED change, made in the source, gives the "
+          "original's order there with stock cl")
+    for r in sorted(levers)[:regions]:
+        for lab in levers[r][:cap]:
+            print("#   region %d: %-28s %s" % (r, lab, lever_meaning(lab)))
+        if len(levers[r]) > cap:
+            print("#   region %d: (%d more: `schedwant.py SRC --func F --asm-vs ORIG`)" % (r, len(levers[r]) - cap))
+    if len(levers) > regions:
+        print("#   (%d more region(s) with levers)" % (len(levers) - regions))
+
+
+HINT_TOOL = re.compile(r"`((?:c2trace|schedwant|icount|realize|slotwant|framefields|c2force|opsites|tsweep|regmap)"
+                       r"(?:\.py)?) (?!--c2 )")
+
+
+class HintBuild:
+    """stdout with the c2 build named in every command a hint quotes: `schedwant.py SRC ...` -> `schedwant.py --c2 15.00
+    SRC ...` (spore-decomp: schedwant without --c2 runs 14.00, and the hint did not say which build the derive used)."""
+
+    def __init__(self, out, build):
+        self.out, self.rep = out, r"`\1 --c2 %s " % build
+
+    def write(self, x):
+        return self.out.write(HINT_TOOL.sub(self.rep, x) if "`" in x else x)
+
+    def flush(self):
+        self.out.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.out, name)
+
+
 def _main(argv):
     try:                        # one line at a time even into a file or pipe: a derive runs 3..25 minutes (M&B 0x5213d0)
         sys.stdout.reconfigure(line_buffering=True)
     except (AttributeError, ValueError):
         pass
+    if not isinstance(sys.stdout, HintBuild):
+        sys.stdout = HintBuild(sys.stdout, c2trace.c2build.cli_name())     # (main puts the old one back)
     if argv[:1] == ["--hookchk"]:
         bad = 0
         for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00"]:
@@ -6046,6 +6761,13 @@ def _main(argv):
         derive |= {k for k in asked if k != "inline" and k not in lacks and
                    (not a.target or k in TARGETS[a.target]["kinds"])}
     set_flow(ldirs, keep)
+    if cdirs and c2trace.force_point("scratch"):
+        # a given line may name a pick by its IL name (`c2trace.py scratch` prints that first): mapped to the final
+        # code's temp, which the DLL matches. One scratch trace, with the other given lines forced
+        cdirs = scratch_resolve(cdirs, scratch_picks(
+            src, cl, os.path.join(keep, "scratch-names"), fname, None,
+            ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] + order_lines(odirs) +
+            colour_lines(kdirs) + swap_lines(xdirs)))
     der = {"reg": [], "slot": [], "colour": [], "scratch": [], "order": [], "swap": []}   # derived this run (drop_worse)
     fixes = {}                                     # derived order chain -> the chain closed over our DAG (drop_worse)
 
@@ -6187,6 +6909,8 @@ def _main(argv):
         derived, srcs = regmap_wants(src, a.func, a.asm_vs, asm_func, cl, keep)
         colour = {r["name"] for r in fn0["rows"]} | {c2regs.kname(r) for r in fn0["rows"]} - {None}
         print("# directives derived from %s (regmap: the original's register per value)" % a.asm_vs)
+        import regmap
+        INHERIT.clear()             # {Color web: Counter(register)}: what the temps that take its register want
         given = {d[1].partition("#")[0] for d in dirs}  # a second round keeps the given directive for a value
         ebp_orig = ebp_frame(tsweep.orig_instrs(a.asm_vs))
         for var, reg, note, fr in derived:
@@ -6217,11 +6941,14 @@ def _main(argv):
                 why = mixed_note(fn0, var, note) if not reg and note.startswith("mixed votes") else \
                     note if not reg else "not a Color web: %s" % (
                     srcs.get(var) or srcs.get("_" + var) or not_reached(fn0, var)).replace("%s", var)
-                if reg and "takes its source's register" in why:
+                if reg and ("takes its source's register" in why or "RewriteAsReal, RegSimpleAssign" in why):
                     ch = inherits(FINAL, var, colour)
                     if ch:
                         why += "; it takes its register from %s, a Color web: a `reg` line for that one moves it" % (
                             " <- ".join(ch))
+                        web = regmap.regs_name(ch[-1])
+                        if web not in VOTED and web not in given:   # the web has no votes of its own: a trial
+                            INHERIT.setdefault(web, collections.Counter())[reg] += 1
                 print("#   skip %s%s: %s" % (var, " -> " + reg if reg else "", why))
         for var in [v for v, r, _n, _f in derived if r is None and v in KSEG and v not in given and v in colour]:
             for d in derive_kwebs(src, cl, os.path.join(keep, "kweb"), a.func, fname, a.asm_vs, fn0,
@@ -6241,6 +6968,24 @@ def _main(argv):
                                   + colour_lines(kdirs) + swap_lines(xdirs), var, cap=6, want=WSEG[var]):
                 dirs.append(d)
                 der["reg"].append(d)
+        # a temp that takes its register from a Color web with no votes of its own (an XMM product `mulss xmm1=t322 <-
+        # xmm1=_vdz ...`, spore-decomp 0x006c8d80): a `reg` line for the web, kept when the code comes closer; at
+        # most 3 webs, one wanted register each
+        for web in sorted(INHERIT, key=lambda w: (-sum(INHERIT[w].values()), w))[:3]:
+            if web not in colour or any(d[1].partition("#")[0] == web for d in dirs):
+                continue
+            for d in derive_kwebs(src, cl, os.path.join(keep, "inh_" + re.sub(r"\W", "_", web)), a.func, fname,
+                                  a.asm_vs, fn0, ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs]
+                                  + colour_lines(kdirs) + swap_lines(xdirs), web, cap=2, want=INHERIT[web]):
+                dirs.append(d)
+                der["reg"].append(d)
+        if der["reg"]:                             # values the derived lines move off the original's register
+            nd, dr = reg_cascade(src, cl, keep, a.func, fname, a.asm_vs, fn0, asm0, dirs, der["reg"],
+                                 ["slot %s %s %d" % d for d in sdirs] + colour_lines(kdirs) + swap_lines(xdirs))
+            if nd != dirs:
+                der["reg"] = [d for d in der["reg"] if d in nd] + [d for d in nd if d not in dirs]
+                dirs = nd
+                notes.extend(dr)
     gate("unspill")
     if "unspill" in derive and c2trace.force_point("spill"):   # after the registers: a kept web takes one
         have = {d[1] for d in xdirs if is_spill(d)}
@@ -6272,6 +7017,13 @@ def _main(argv):
             cdirs.append((f, t, r))
             der["scratch"].append(cdirs[-1])
             print("#   scratch %s %s %s   (%s)" % (f, t, r, note))
+        if der["scratch"]:                         # the picks those lines knock off the original's (rotation cascade)
+            for d in scratch_cascade(src, cl, os.path.join(keep, "scratch"), fname, a.asm_vs,
+                                     ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] +
+                                     order_lines(odirs) + colour_lines(kdirs) + swap_lines(xdirs), cdirs, pk):
+                if not avoided("scratch %s %s %s" % d):
+                    cdirs.append(d)
+                    der["scratch"].append(d)
     gate("flow")
     if "flow" in derive:                          # after the allocation (registers, slots, scratch picks), before order
         if not c2trace.force_point("flow"):
@@ -6731,11 +7483,18 @@ def _main(argv):
                       # the compile they give (an inlined body's temporary in edx is no pick: callbig's big)
                       rows_x86(tsweep.listing_instrs(asm_inl, fname) if ireal and stock else L0), final)
     JSON["return_review"] = rr
-    if rr["review"] and verdict == "MATCH":
-        print("# not an equivalent: the bytes match, but our source drops a value retail returns (the REVIEW line "
-              "above); verdict REVIEW")
+    # the register-argument review: ecx / edx left written at a call whose callee takes nothing there in our source
+    cr = call_check("x86", src, fname, cl, os.path.join(keep, "call-il"), rows_x86(L1),
+                    rows_x86(orig) if a.asm_vs else None,
+                    rows_x86(tsweep.listing_instrs(asm_inl, fname) if ireal and stock else L0), final)
+    JSON["call_review"] = cr
+    if (rr["review"] or cr["review"]) and verdict == "MATCH":
+        print("# not an equivalent: the bytes match, but %s (the REVIEW line above); verdict REVIEW" %
+              review_what(rr, cr))
         verdict = "REVIEW"
     wd = a.write_directives if a.write_directives and os.path.exists(a.write_directives) else None
+    if wd:
+        review_comments(wd, rr["review"] + cr["review"])
     if a.target:
         # the file as the target's replay reads it: long comment lines wrapped, then its limits checked (audit C4)
         if wd:
@@ -6757,6 +7516,21 @@ def _main(argv):
     if a.asm_vs:
         rc_ = residual_class(L1, orig)
         JSON.update(bdiff=b1_, rdiff=r1_, unforced={"bdiff": b0_, "rdiff": r0_}, residual=rc_)
+        if verdict == "STUCK" and deriving and "order" in rc_["classes"]:
+            # the order left over: schedwant's WANTED perturbations of the stock compile are source edits that give
+            # the original's order with stock cl (spore-decomp: 41 of 109 STUCK-on-order rows had one; 0x0083f790's
+            # `unalias:14` was the fix)
+            if out_of_time():
+                skip_for_budget("schedwant's source levers for the order left over")
+                print("# source levers for the issue order: not read (the --budget deadline)")
+                JSON["source_levers"] = None
+            else:
+                progress("source levers (schedwant on the stock compile)")
+                lv = source_levers(src, cl, fname, a.asm_vs, a.asm_func, keep=os.path.join(keep, "schedwant"),
+                                   timeout=max(30, int(DEADLINE[0] - time.time())) if DEADLINE[0] else 1800)
+                report_levers(lv)
+                JSON["source_levers"] = lv if isinstance(lv, str) else [
+                    dict(region=r, lever=x, meaning=lever_meaning(x)) for r in sorted(lv) for x in lv[r]]
     if verdict:
         print("# verdict: %s (exit %d)%s" % (verdict, EXIT[verdict], ": bdiff %d, left: %s" % (
             b1_, ", ".join(rc_["classes"]) or rc_["class"]) if verdict == "STUCK" else ""))
@@ -6770,7 +7544,8 @@ def _main(argv):
     if verdict == "STUCK" and not a.derive:
         # a replay (--directives, no --derive) leaves the byte verdict to its caller, as before the audit's statuses:
         # its own rule (M&B c2force_chk: run_all's masked compare) can pass a row c2force's aligned score calls STUCK.
-        # REVIEW still exits 7: a replayed row whose forcing hides a dropped return value must not pass.
+        # REVIEW still exits 7: a replayed row whose forcing hides a dropped return value (or a register argument
+        # our callee does not take) must not pass.
         return 0
     return EXIT[verdict] if verdict else 0
 

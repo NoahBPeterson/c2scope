@@ -98,6 +98,16 @@ then add the return value to the source, or show the value is a dead temporary. 
 32-bit return, and for rax / xmm0 on x64. A `# NOTE:` about eax (stock cl leaves the same value there) does not
 change the verdict.
 
+**The same at a call: a forced match can hide a missing register argument.** If our source declares a callee with
+fewer register arguments than retail's (a free function where retail calls a method, a `__fastcall` missing its
+second parameter), a forced pick can leave a value in ecx / edx (x64 rcx, rdx, r8, r9, xmm0..3) at the call: the
+bytes match, retail's callee reads it, ours takes nothing. c2force reads which registers each of our calls passes
+from c2's IL and checks the registers it does not: such a row prints `# REVIEW: retail's call may pass a value in
+ecx; our source's callee takes nothing there` and ends `# verdict: REVIEW (exit 7)`. Read retail's callee (does it
+read the register before writing it?) and declare it so in the source, or show the value is a dead temporary. A
+`# NOTE:` (stock cl leaves the same value there, or edx at a call to a `__thiscall` member, which retail reads only if
+its callee is a `__fastcall` method) does not change the verdict.
+
 Directives (`C2FORCE` file; `--force KIND:...` on the command line):
 
     reg     FUNC VAR[#k] REG        # x86 Color / x64 NColor: VAR's register (regs / c2ncol row name). VAR alone
@@ -167,7 +177,7 @@ Workflow:
    --keep K -- FLAGS`. x64: `--c2 17.00 --image GAME.exe --va 0xVA --size N` instead of `--asm-vs` (no `--minimize`
    on x64; its files are 1 to 6 lines). Pass the full decorated name for long C++ names.
 3. Read the report: every directive `applied` or `same`; `bytes: MATCH` (x64) or `forced bdiff 0` (x86) and the last
-   line `# verdict: MATCH (exit 0)` (exit 7, REVIEW: the caveat above; 4 not eligible: the calls or branches differ,
+   line `# verdict: MATCH (exit 0)` (exit 7, REVIEW: the caveats above; 4 not eligible: the calls or branches differ,
    nothing derived; 5 stuck; `--json FILE` writes the verdict, residual class and counts for a script); on x64
    no `NOT SAVED`, no `UNDONE later ... NColPostspill`, no `HIGH-BYTE CONFLICT`. x64 slot lines are
    `slot FUNC VAR pI` (parameter home I) or `slot FUNC VAR N` (a packed local offset: the listing's `name$` minus the

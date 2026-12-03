@@ -313,7 +313,7 @@ RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "tar
 
 
 def rust_engine():
-    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+    if c2build.rust_bin(RUST_BIN) is None:   # (also a binary this host cannot run)
         return None
     return RUST_BIN
 

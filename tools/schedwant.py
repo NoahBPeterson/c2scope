@@ -659,7 +659,7 @@ RUST_MIN_NODES = 8      # smaller regions: a few hundred replays, less than star
 
 
 def rust_engine():
-    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+    if c2trace.c2build.rust_bin(RUST_BIN) is None:   # (also a binary this host cannot run)
         return None
     return RUST_BIN
 
@@ -1208,6 +1208,10 @@ def main(argv):
     a = ap.parse_args(argv)
     if not a.asm_vs and not a.want_lex and not a.want_src:
         ap.error("need --asm-vs ORIG.s, --want-src VARIANT.cpp or --region K --want-lex ...")
+    # the build first: without --c2 / C2_BUILD this is 14.00, and another build's order differs (spore-decomp ran
+    # 15.00 rows through 14.00 without noticing)
+    print("# schedwant: c2 %s (%s)" % (c2trace.c2build.name(), "--c2 / C2_BUILD" if os.environ.get("C2_BUILD") else
+                                       "the default build: neither --c2 nor C2_BUILD is set"))
     if c2trace.c2build.get("arch") == "x64":
         return main17(a, cl)
     import tempfile, shutil, c2scratch

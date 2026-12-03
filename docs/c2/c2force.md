@@ -52,11 +52,14 @@ every directive the match does not need, one forced compile per trial, and short
 (Spore 00fe49e0: 5 derived lines -> 4, the two chains 4 and 16 nodes -> 2 and 8; replayed, bdiff 0), repeated to a
 fixed point (section "The derive as a tool" below). The derive's other options, for a program that runs it: `--json
 FILE`, `--rounds N`, `--revise`, `--target upstream4`, `--force-eligible`, `--budget SEC`, `--jobs N`, and the exit
-statuses (0 match, 4 not eligible, 5 stuck, 6 target, 7 REVIEW: "The derive as a tool" and "Return values" below).
+statuses (0 match, 4 not eligible, 5 stuck, 6 target, 7 REVIEW: "The derive as a tool", "Return values" and "Register
+arguments at a call" below).
 
 **A bdiff-0 row is not an equivalent when the verdict is REVIEW (exit 7).** Our source returns void (or a narrower
 type) where the forced code and retail leave a value in eax (edx:eax; x64 rax / xmm0) that a forced choice put
-there: the bytes match, but our source may lack a return value retail has ("Return values" below).
+there: the bytes match, but our source may lack a return value retail has ("Return values" below). Or our callee
+takes nothing in ecx / edx (x64 rcx, rdx, r8, r9, xmm0..3) where the forced code and retail's call leave a value a
+forced choice put there: retail's callee may read an argument ours lacks ("Register arguments at a call" below).
 
 ## Where the hook sits, per build, and why **[C]**
 
@@ -672,6 +675,57 @@ area; 0x507400 `_n$96391` 24 bytes off); the derive used that reading alone and 
 with our depth, every element of the three is at our offset (125 of 125, 34 of 34, 4 of 4), so nothing is derived:
 0x507400's forced code is bdiff 5 (unforced 5) instead of 8 with the bogus applied move.
 
+### Cascades, XMM origins, source levers (spore-decomp's c2force misses, 2026-12-03)
+
+A derived line is read on one compile and forced on another, and forcing it can knock off choices that stock c2
+already had equal to the original's. The derive now checks for that itself.
+
+- **The scratch-rotation cascade** (`scratch_cascade`). A forced eax / ecx / edx pick moves RegAssign's cursor as a
+  rotation pick of that register would, so a later pick that stock had right can rotate to another register. After
+  the scratch lines are derived, each round compiles with them and re-pins the earliest pick that stock had equal to
+  the original's and that moved (`#   scratch F tN REG   (re-pinned: pick n, ...)`), until none moved (a fixed point)
+  or 6 rounds (the last re-pins every pick that moved), within `--budget`. Picks are matched across compiles by
+  their name (`tN`, `tN#k`): a forced pick moves registers, not temps. Spore 0x0083f790 (FileParser_ParseFiles): the
+  derive gave `t245 eax`, `t228 ecx` and two order chains, STUCK at bdiff 14; with the re-pin `t227 ecx` (pick 18,
+  stock ecx = retail's, edx with the two lines forced) the order derive runs on the right picks and the result is
+  MATCH (bdiff 0) with one order chain. The scratch kind's lines are also tried one at a time in the leave-out
+  check (up to 8 lines): they interact through the cursor, and a pick derived from a tied vote can knock later ones
+  off (Spore 0x007d4730: without `t311 eax`, bdiff 23 -> 15).
+- **The reg side** (`reg_cascade`). One compile with the derived reg lines; a value whose every regmap vote agreed
+  with stock's register (`AGREE`) and whose colouring moved is re-pinned (`reg F VAR[#k] REG (re-pinned ...)`,
+  repeated while re-pins move others, 3 compiles at most). A callee-saved register stock and the original both save
+  (`pop REG`) that the forced code no longer saves (Spore 0x00ba85c0: `reg compare ebp` is right for compare, but
+  stock had compare in ebx and nothing else takes ebx, so retail's push ebx / pop ebx vanish) gets a trial without
+  the derived lines that moved a value off it. The best of the trials by (bdiff, rdiff) is kept, the lines as derived
+  on a tie; a line left out is a `# dropped:` block. (0x00ba85c0: without the line bdiff 38, with it 34: kept; the
+  value retail keeps in ebx, `12 - first`, is not in our source at all.)
+- **XMM temps** (`c2scratch.origins`). regmap's XMM rows for temps that take their register from a source operand
+  (`mulss xmm1=t322 <- xmm1=_vdz ...`, the destination of a two-address SSE op) were skipped as "no web named t322",
+  read as a renumbering; the cause was that the origin table covered integer registers only. It now covers xmm0..7
+  (and the scalar views xmm0s / d / l), so the skip says where the register comes from and names the Color web
+  (`it takes its register from _vdz`); a web with no votes of its own gets a trial `reg` line (at most 3 webs, 2
+  compiles each; Spore 0x006c8d80 `vdz xmm3`). The regmap compile and the base compile were the same IL already (a
+  `--derive reg` run with no other line shows the same skips): no line was read on another compile.
+- **IL names in `scratch` lines.** `c2trace.py scratch` prints a pick's IL name with `[temp tN in the final code]`
+  beside it; the DLL matches tN. A given `scratch F t235 REG` naming the IL name of one pick is mapped to its tN
+  (`# scratch t235 edx: t235 is the IL name at pick time; ... t89: ... used`), from one scratch trace with the other
+  given lines forced.
+- **The build in every hint.** Each command a printed hint quotes (`schedwant.py`, `c2trace.py ...`, `icount.py`,
+  `realize.py`, `slotwant.py`, ...) carries `--c2 B` of the run; schedwant prints the build it uses first (without
+  `--c2` / C2_BUILD it is 14.00).
+- **Source levers for the order left over.** A STUCK verdict whose residual has `order` (with a derive) runs
+  schedwant on the STOCK compile (no directive file, no inline / flow lines: its levers are stock-source edits; same
+  source, flags and build) and prints each region's WANTED perturbations with a one-line meaning (`ns:1-1` one fewer
+  use of lex 1's result in the region, `cut:2>3(anti)` a register reuse gone, `unalias:14` lex 14 stops aliasing:
+  Spore 0x0083f790's fix was a typed `Server::MessageSend` call instead of a hand-cast vtable call). Region and lex
+  numbers are the stock compile's, not those of the forced compile's order lines. --json `source_levers`: [{region,
+  lever, meaning}], or a string saying why none were read (the --budget deadline, a schedwant failure).
+
+Spore rows, derive (`--minimize`, cl 15.00) before / after: 0x0083f790 STUCK 14 -> MATCH 0; 0x007d4730 STUCK 23 -> 15;
+0x006c8d80 342 -> 332; 0x006c9750 342 -> 334; 0x00ba85c0 33 -> 33 (the check runs and keeps the line).
+Probes: tests/probes/c2force_cascade.py on tests/data/c2force/cascade.c (copy6: one forced pick flips five; keep3:
+`reg x ebx` moves y), on 15.00, 14.00, 13.10.3077 and 13.10.3052.
+
 ### The derive's written set, hold on refused pairs, progress, budget, failure messages (2026-11-30)
 
 **No line a replay refuses.** `--write-directives` leaves out every line the forced compile refused, did not reach
@@ -760,13 +814,13 @@ options:
   warning (a forced register can add or drop a save or a copy).
 - **Exit statuses** (`EXIT`): 0 MATCH (forced bdiff 0; with nothing to force, the unforced code), 1 a usage or setup
   error, 2 a compile failed, 3 PAD (test only), 4 NOT_ELIGIBLE, 5 STUCK / NOTHING_DERIVED (bdiff above 0, with the
-  residual class), 6 TARGET (the written file breaks `--target`), 7 REVIEW (bdiff 0, but the return-value review
-  below flagged it: not an equivalent). The last line is `# verdict: V (exit N)`.
+  residual class), 6 TARGET (the written file breaks `--target`), 7 REVIEW (bdiff 0, but the return-value or the
+  register-argument review below flagged it: not an equivalent). The last line is `# verdict: V (exit N)`.
 - **`--json FILE`**: the run's record however it ends (a usage error too): verdict, exit, bdiff / rdiff (forced and
   unforced), eligibility counts, residual (`class`: the first of frame, frame-kind, icount, layout, order, register,
   fields, pad, else other; `classes`; `detail`), kinds asked / ran / not run, lines, file, compiles / cached /
-  seconds, skipped (budget), target_problems, return_review (kind, how, review, note) and `rounds` (one entry per
-  round).
+  seconds, skipped (budget), target_problems, return_review (kind, how, review, note), call_review (how, calls,
+  helpers, review, note) and `rounds` (one entry per round).
 - **`--rounds N`** (1 to 4): the derive again on the previous round's file (`--directives FILE --derive KINDS
   --revise`, each round its own process), until bdiff 0, bdiff stops falling, the directive set repeats, or a round
   ends in another status (its verdict is the run's). The best round's file is written; a REVIEW round counts as a
@@ -837,26 +891,20 @@ What to do with a REVIEW row: read retail's callers (do they read eax after the 
 caller? davurphy's wrapper c2force_auto.py follows every caller up to 3 levels), run the behavioural tester on stock
 vs retail, and add the return value to the source when they read it; a dead temporary can be shown dead the same way.
 
-**The general rule, and the other places (not checked yet).** A forced pick can paper over a semantic difference
-wherever the ABI makes a register an output that the callee or caller reads, while our source's value there is dead:
-the bytes then carry retail's live value and our source has no use for it. The return registers at a `ret` are the
-case checked above. The others:
+**The general rule, and the other places.** A forced pick can paper over a semantic difference wherever the ABI
+makes a register an output that the callee or caller reads, while our source's value there is dead: the bytes then
+carry retail's live value and our source has no use for it. The return registers at a `ret` are the case checked
+above. The others:
 - **Register arguments at a call**: ecx for a `__thiscall` callee, ecx / edx for `__fastcall`, x64 rcx, rdx, r8, r9
-  (xmm0..3 for floats). If our source declares the callee with fewer register arguments than retail's (a free
-  function where retail calls a method, a missing parameter), a value whose last use is before the call can be forced
-  into ecx (or edx) and stay there at the call: the call's bytes match, the callee reads it in retail, our callee
-  takes nothing. The same check fits: at each call, which instruction last wrote each argument register our call
-  does not pass (the callee's convention and parameter count from the IL's OPCALL / OPARG or its decorated name), on
-  the forced and the original code. Eligibility does not catch it (a register argument adds no push), and a TU-local
-  callee's binding is the audit's R3 (davurphy's callcontract checks callee declarations against retail's callers).
+  (xmm0..3 for floats). Checked since 2026-12-03: the next section.
 - **eax / edx after a call**, read by our code where our callee returns void: not possible, c2 never reads a register
   its IL does not define.
 - **Callee-saved registers** (ebx, esi, edi, ebp; x64 rbx, rbp, rsi, rdi, r12..r15, xmm6..15) at a `ret`: c2 saves
   every one it uses whatever the pick, so they are never an output; nothing to paper over.
 - **The x87 stack and the flags**: fixed by the IL (depth, compares), not by a pick.
 
-So the return value and register arguments are the two holes; only the return value has a recorded case (Spore
-0x00ebbd70).
+So the return value and register arguments are the two holes, and both are checked; only the return value has a
+recorded case (Spore 0x00ebbd70).
 
 **Mount & Blade's rows** (2026-12-01; their 20 recorded c2force rows, match/c2force/*.c2force, replayed with
 `--directives` and `--asm-vs` of retail's bytes on 13.10.3052): no REVIEW. 12 are void; 7 of those leave a value of
@@ -873,6 +921,96 @@ Tests: tests/probes/c2force_retval.py, tests/data/c2force/retval.c: `sum` (void)
 s); stock cl gives sum s in ecx, i in eax and sum_r the reverse; `--derive reg` on sum against sum_r's bytes reaches
 bdiff 0 and is REVIEW (exit 7); sum_r forced to its own registers is MATCH with no review; offline checks of the data
 flow, the IL reading and the rule.
+
+## Register arguments at a call: the second hole (2026-12-03)
+
+The return value's hole, at a call. **If our source declares a callee with fewer register arguments than retail's**
+(a free function where retail calls a method, a missing parameter of a `__fastcall`), a value whose last use is
+before the call can be forced into ecx (or edx; x64 rcx, rdx, r8, r9, xmm0..3) and stay there at the call: the call's
+bytes match, retail's callee reads it, ours takes nothing. Eligibility does not catch it (a register argument adds no
+push), and a TU-local callee's binding is the audit's R3 (davurphy's callcontract checks callee declarations against
+retail's callers). c2force checks it on every forced compile (x86 and cl 17.00 x64), beside the return value:
+
+```text
+# REVIEW: retail's call may pass a value in ecx; our source's callee takes nothing there (call `_h` at +0x1f (ecx
+#   last written by `add ecx, eax`; `xor ecx, ecx`); `reg _acc s ecx` gives ecx; the unforced compile leaves another
+#   value there (...): a forced choice put it there). Byte equality can hide a missing argument: check retail's
+#   callee (does it read ecx: a __thiscall / __fastcall function, a method, a missing parameter?) ...
+# not an equivalent: the bytes match, but retail's call may pass an argument our callee does not take (the REVIEW
+#   line above); verdict REVIEW
+# verdict: REVIEW (exit 7)
+```
+
+How it decides:
+- **Which registers our call passes** (`our_calls`, one traced compile, only when some call has an argument register
+  written by the function before it): c2's IL at `dop2_PostLowerPreRegAllocGlobalOpts`, the first pass after
+  lowering, where each call tuple names its register sources (`call ... <- ?m@C@@QAEXH@Z ecx=t64 ...`). That covers
+  every convention and every kind of call (direct, through a named pointer, virtual) without decoding names; an
+  `__int64` argument of a `__fastcall` goes on the stack and the IL shows it so. The run's inline lines apply
+  (C2FORCE_MORE), so the IL's calls are the forced compile's. Each call of the forced listing is paired with the IL's
+  by its callee: the listing's operand (x86: `_h`, `@hf@4`, `?m@C@@QAEXH@Z`, `mem:SYM` through a named pointer,
+  `indirect` through a register or an address) or, on x64, the object's relocation at the call; indirect calls by
+  their order (when the counts differ, the union of what they pass). A call the IL has no tuple for is a helper c2
+  adds after lowering (`__security_check_cookie`, `__chkstk`, `__ftol2`): its convention is fixed and retail's call is
+  the same helper, so it is not reviewed (`--json` lists them as `helpers`).
+- **What is reviewed**: x86 ecx and edx (`__thiscall` passes ecx, `__fastcall` ecx then edx); x64 the four argument
+  slots, each by its integer and its xmm register (rcx / xmm0, rdx / xmm1, r8 / xmm2, r9 / xmm3); a slot our call
+  passes in either register is not reviewed.
+- **Which instruction last wrote each register before the call** (`call_writers`): ret_writers' data flow, stopped
+  at calls instead of rets (a call kills the register, a `pop ecx` cleaning a cdecl call's argument is no value; rep,
+  loop, cpuid write ecx), on the forced code, the original's (`--asm-vs`, the same call in call order) and the
+  unforced compile (the same callee's same occurrence; with inline lines the inline-only compile, as the return
+  review).
+- **Not an argument, whatever the writers**: the value is this call's own operand (pushed as a stack argument after
+  its last write, `lea ecx, _buf$; push ecx; call _f`, or read by the call, `call dword ptr [edx+8]` through a
+  vtable), or a half of a 64-bit value (written by adc / sbb, or by add / sub whose carry an adc / sbb before the call
+  takes: no x86 convention passes an `__int64` in ecx:edx).
+- **REVIEW** (verdict 7 at bdiff 0, never an equivalent) when the forced code and the original's call both leave the
+  register written by the function and forcing put it there: the unforced compile leaves no value of its own there,
+  or another one (other writer text, compared with frame operands by name); a kept `reg` / `scratch` line giving the
+  register decides on its own only beside a slot or colour line, as in the return review.
+- **NOTE** (no change of verdict) when stock cl leaves the same value there too (a temporary's last write before the
+  call), and for **edx at a call to a `__thiscall` member of ours** (its decorated name says `__thiscall`, or a
+  virtual call passing ecx alone) even when forcing put it there: retail's callee reads edx only if it is a
+  `__fastcall` method, which our declaration of the member says it is not. The NOTE names the call; worth a look when
+  the member's declaration is a guess.
+- Without `--asm-vs` the REVIEW line is printed (whether retail's call has the register written is not checked) and
+  the exit stays 0. `--json` carries `call_review` (how, calls: callee and register arguments per IL call, helpers,
+  review, note); a written directive file (`--write-directives`) gets each REVIEW line as a `# REVIEW (not an
+  equivalent ...)` comment, replaced on the next run, so a replay of the file (`--directives`) is still REVIEW.
+
+What is read, per build:
+
+| build | arch | our call's register arguments | the call's callee in our code | registers reviewed |
+| --- | --- | --- | --- | --- |
+| 13.10.3052, 13.10.3077, 14.00, 15.00 | x86 | IL at dop2_PostLowerPreRegAllocGlobalOpts (`%+` dump: `s0=` names the callee) | the listing's call operand | ecx, edx |
+| 17.00 | x64 | the same pass, extended dump (`%+` added, as il2c does) | the object's relocation at the call | rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3 by slot |
+
+What to do with a REVIEW row: read retail's callee at that call (does its body read ecx / edx before writing it: a
+method, a `__fastcall` with a second argument?) and its other callers (do they set the register?), then declare the
+callee so in the source; or show the value is a dead temporary.
+
+**Mount & Blade's rows** (2026-12-03; their 21 recorded rows, match/c2force/*.c2force, replayed with this c2force,
+`--directives` and `--asm-vs` of retail's bytes on 13.10.3052, as c2force_chk invokes it): no REVIEW, every row ends
+as before (18 MATCH, 3 STUCK on c2force's aligned score: 0x49b930, 0x4d9450, 0x52ba10). 12 call NOTEs in 9 rows
+where stock cl leaves the same value at the call (`_rand` after `cdq; idiv ecx`, `operator delete` with ecx a member load, a
+`lookup` with edx a loaded field), and 5 NOTEs for edx forced at a call to a `__thiscall` member: 0x46bc70
+(`clear_flags`: `reg $S5 edx`, the static guard's word), 0x4db660 (`StrTable::lookup`), 0x4b71e0 (`Event::commit`:
+edx the high word of `g_ticks[i]`), 0x41a6b0 (`vector::_Xlen`, `size`: a `scratch ... edx` line), 0x52ba10 (three
+`MissionBlocker` members: edx `g_mission`). The first version of the rule (no consumption, 64-bit or `__thiscall`
+test) flagged 7 rows REVIEW: edx through a vtable (`mov edx, [esi]; call [edx+8]`, 0x51ee80, 0x51a420), ecx pushed
+as the stack argument (`lea ecx, _none$; push ecx`, 0x4db660, 0x4b71e0), edx:ecx a 64-bit difference on its way to
+fild (`sub ecx, [esi+104]; sbb edx, [esi+108]`, 0x4b71e0), and edx at `__thiscall` members (the five above).
+
+Tests: tests/probes/c2force_regarg.py, tests/data/c2force/regarg.c (x86): `acc` (`h()`) against `acc_r` (`hf(s)`, a
+`__fastcall` taking s in ecx): `--derive reg` reaches bdiff 0 and is REVIEW (exit 7) on ecx (and on edx, where the
+value s swapped with goes), the written file carries the `# REVIEW` comment and its replay exits 7; `two` (`hf(i)`)
+against `two_r` (`hf2(i, s)`): REVIEW on edx (15.00 unrolls the loop and keeps one more instruction in two_r: STUCK,
+the REVIEW line still printed); acc_r forced to its own registers is MATCH with no review; `walk` against `walk_r`:
+stock cl leaves s in edx itself, a NOTE and MATCH; offline checks of callee_key, il_calls (thiscall, virtual,
+fastcall pointer, cdecl, an `__int64` argument, x64 slots), call_writers, the consumption / 64-bit / `__thiscall`
+rules and the x64 slot rule. tests/probes/c2force64.py (17.00): walk forced to walk_r's code is REVIEW on rdx, walk_r
+against itself has none.
 
 ## Validation (M2, M4, scratch)
 

@@ -1566,7 +1566,8 @@ RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "tar
 def rust_engine():
     """The c2scope binary, or None (not built, C2SCOPE_PY=1, or a composed unit (--unit) whose line labels only the
     Python code knows: then the Python code runs)."""
-    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(RUST_BIN):
+    import c2build
+    if c2build.rust_bin(RUST_BIN) is None:   # (also a binary this host cannot run)
         return None
     um = sys.modules.get("unitcompose")
     if um is not None and getattr(um, "ACTIVE", None):

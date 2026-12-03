@@ -5253,9 +5253,9 @@ def rust_engine():
     import os
     exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + \
         (".exe" if os.name == "nt" else "")
-    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(exe):
-        return None
-    return exe
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import c2build
+    return c2build.rust_bin(exe)     # None also for a binary this host cannot run
 
 
 def main(argv):

@@ -271,8 +271,41 @@ def c2force64_retval_tests():
           (r.returncode, "# REVIEW" in r.stdout, bool(_re.search(r"^# forced against the original: edits 0 ", r.stdout,
                                                                   _re.M))), (0, False, True))
 
+
+
+def c2force64_regarg_tests():
+    """The register-argument review on x64 (docs/c2/c2force.md "Register arguments at a call"):
+    tests/data/c2force/regarg.c's walk (hf(i)) forced to walk_r's code (hf2(i, s)): s moved into rdx, a slot our call
+    does not pass, is REVIEW (exit 7); walk_r against itself has nothing to review (its rdx is hf2's argument)."""
+    import json as _json, tempfile as _tf
+    src = os.path.join(HERE, "tests", "data", "c2force", "regarg.c")
+    keep = _tf.mkdtemp(prefix="c2force64_regarg_")
+    _c2force64(src, "--func", "walk_r", "--force", "reg:s$1=rdx", "--keep", os.path.join(keep, "r"))
+    orig = _orig64(os.path.join(keep, "r", "base", "regarg.obj"), "walk_r", os.path.join(keep, "orig_walk_r.txt"))
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00", src, "--func", "walk",
+                 "--asm-vs", orig, "--json", os.path.join(keep, "walk.json")], capture_output=True, text=True, cwd=HERE)
+    out = r.stdout + r.stderr
+    try:
+        j = _json.load(open(os.path.join(keep, "walk.json")))
+    except (OSError, ValueError):
+        j = {}
+    check("c2force64 call review: walk (hf(i)) derived to walk_r's code (hf2(i, s), edits 0) is REVIEW (exit 7), the "
+          "line names rdx; --json carries call_review",
+          (bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M)), r.returncode,
+           bool(_re.search(r"^# REVIEW: retail's call may pass a value in rdx; our source's callee takes nothing there "
+                           r"\(call `hf` at", out, _re.M)), j.get("verdict"),
+           any("in rdx" in x for x in (j.get("call_review") or {}).get("review") or [])),
+          (True, 7, True, "REVIEW", True))
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00", src, "--func", "walk_r",
+                 "--asm-vs", orig, "--force", "reg:s$1=rdx"], capture_output=True, text=True, cwd=HERE)
+    check("c2force64 call review: walk_r (rdx is hf2's argument) against itself: no REVIEW, exit 0",
+          (r.returncode, "# REVIEW" in r.stdout, bool(_re.search(r"^# forced against the original: edits 0 ", r.stdout,
+                                                                  _re.M))), (0, False, True))
+
+
 if X64:
     c2force64_tests()
     c2force64_slot_tests()
     c2force64_colour_tests()
     c2force64_retval_tests()
+    c2force64_regarg_tests()

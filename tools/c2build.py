@@ -91,6 +91,14 @@ def name():
     return ALIASES.get(b, b)
 
 
+def cli_name():
+    """The shortest `--c2` spelling of this build (15.00 for 15.00.30729.1, 13.10 for 13.10.3077, 3052 for
+    13.10.3052): what a printed command line passes to name it."""
+    n = name()
+    al = sorted((k for k, v in ALIASES.items() if v == n and re.fullmatch(r"\d+\.[\d.]+", k)), key=lambda k: (len(k), k))
+    return al[0] if al else n
+
+
 def table():
     """The build table, or None for the default build."""
     n = name()
@@ -146,6 +154,31 @@ WINDOWS = os.name == "nt"     # a Windows host runs the compilers directly; macO
 def exe(path):
     """A program built here (rasim): `path.exe` on Windows."""
     return path + ".exe" if WINDOWS else path
+
+
+_RUNS = {}
+
+
+def rust_bin(path):
+    """A tools/c2rs program (c2scope) when this host can run it, else None so the caller takes its Python path:
+    C2SCOPE_PY=1, not built, or a binary of another platform (a macOS build in a Linux checkout: `OSError: Exec format
+    error`). The first call per path starts it once (`--help`); a binary that cannot start gets a one-line note on
+    stderr."""
+    if os.environ.get("C2SCOPE_PY", "") not in ("", "0") or not os.path.isfile(path):
+        return None
+    if path not in _RUNS:
+        import subprocess
+        try:
+            subprocess.run([path, "--help"], capture_output=True, timeout=60)
+            _RUNS[path] = True
+        except subprocess.TimeoutExpired:
+            _RUNS[path] = True                  # it started
+        except OSError as e:
+            _RUNS[path] = False
+            sys.stderr.write("note: %s cannot run on this host (%s): using the Python code (rebuild with `cargo build "
+                             "--release --manifest-path tools/c2rs/Cargo.toml`, or C2SCOPE_PY=1 to silence this)\n" % (
+                                 relpath(path, ROOT), e.strerror or e))
+    return path if _RUNS[path] else None
 
 
 def link_dir(src, dst):
