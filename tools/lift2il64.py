@@ -223,6 +223,8 @@ class Lifter:
         self.ret_ty = None                  # "1008" / "1004" / "2001" when rax does
         self.value_ret = False
         self.calls = []                     # (index, arity, stack slots)
+        self.slot_tys = {}                  # frame slot name -> the types it is read / written as
+        self.hit_set = set(kept_hit_tests(self.ins)) if self.opts.get("keeptest") else set()
         if end - va < size and not self.switches:
             pass
 
@@ -821,7 +823,13 @@ class Lifter:
             self.intrin(k, "_ReturnAddress", t, [])
             return t
         if fo is not None:
-            return self.frame_name(fo, ty)
+            nm = self.frame_name(fo, ty)
+            self.slot_tys.setdefault(nm.rsplit(":", 1)[0], set()).add(ty)
+            if i.mnemonic == "mov" and op is i.operands[0] and not ty.startswith("e"):
+                src = i.operands[1]           # an int store of a known 0 (bits and value agree for a float)
+                z = src.type == X.X86_OP_IMM and src.imm == 0 or self.is_zero(k, src)
+                self.slot_tys[nm.rsplit(":", 1)[0]].add("z" if z else "nz")
+            return nm
         if idx and (base == "rsp" or base == "rbp" and rbp is not None):
             fr = self.frame_region
             fo = (rsp if base == "rsp" else rbp) + m.disp if (base == "rsp" or rbp is not None) else None
@@ -2203,6 +2211,10 @@ class Lifter:
                     if m == "test":
                         if a == b2:
                             b2 = "0:%s" % a.rsplit(":", 1)[1]
+                            if self.opts.get("keeptest") and i.address in self.hit_set and a.endswith(":1008"):
+                                t = self.temp("1008")        # a lookup's kept hit-arc test (kept_hit_tests)
+                                self.intrin(k, "hold16p", t, [(a, "")])
+                                a = t
                         else:
                             t = self.temp(a.rsplit(":", 1)[1])
                             self.emit(k, "and", [t], [a, b2])
@@ -2973,6 +2985,51 @@ def layout_dupret(text, va):
     return re.sub(r"^\s*(L[0-9a-f]+):;\n", lambda m: m.group(0) if m.group(1) in used else "", text, flags=re.M)
 
 
+def _negate(c):
+    """!(c), with a lone top-level == / != flipped (cl reads both the same; the source's spelling)."""
+    depth, ops = 0, []
+    for n, ch in enumerate(c):
+        depth += ch == "("
+        depth -= ch == ")"
+        if depth == 0 and c[n:n + 4] in (" == ", " != "):
+            ops.append(n)
+    if len(ops) == 1 and not re.search(r"&&|\|\||\?", c):
+        n = ops[0]
+        return c[:n] + (" != " if c[n:n + 4] == " == " else " == ") + c[n + 4:]
+    return "!(%s)" % c
+
+
+def early_returns(text):
+    """`if (c) goto L; ..; return x; L:;` (a short tail ending in a return, just above the label) as
+    `if (!c) { ..; return x; }`: the source's early return. As a goto over the tail cl lays the return out where
+    the label's code would go and merges later identical returns into another one."""
+    lines = text.split("\n")
+    out, k = [], 0
+    while k < len(lines):
+        m = re.match(r"^(\s*)if \((.*)\) goto (L[0-9a-f]+);$", lines[k])
+        if m:
+            ind, lab = m.group(1), m.group(3)
+            tail, j = [], k + 1
+            while j < len(lines) and j <= k + 4 and lines[j].startswith(ind) and \
+                    not lines[j].startswith(ind + " ") and not re.search(r"[{}:]|\bgoto\b", lines[j]):
+                tail.append(lines[j])
+                if lines[j].strip().startswith("return"):
+                    break
+                j += 1
+            if tail and tail[-1].strip().startswith("return") and j + 1 < len(lines) and \
+                    lines[j + 1] == "%s%s:;" % (ind, lab):
+                out.append("%sif (%s) {" % (ind, _negate(m.group(2))))
+                out += ["    " + t for t in tail]
+                out.append(ind + "}")
+                k = j + 1
+                if not re.search(r"\bgoto %s;" % lab, "\n".join(out + lines[k + 1:])):
+                    k += 1                       # the label's last goto is gone
+                continue
+        out.append(lines[k])
+        k += 1
+    return "\n".join(out)
+
+
 def layout_elseswap(text, va):
     """Every `if (c) { A } else { B }` as `if (!(c)) { B } else { A }` (cl lays the then-arm first)."""
     lines = text.split("\n")
@@ -3259,6 +3316,8 @@ def make_emitter(il, params, ret):
                             "struct NewArr%d { char b[%d]; static void* operator new[](size_t sz) { return (void*)sz; } };\n"
                             "inline __int64 newsize%d(unsigned __int64 n) { return (__int64)new NewArr%d[n]; }\n"
                             % (S, S, S, S))
+                if nm == "hold16p" and not any("Hold16 " in p for p in self.prelude):
+                    self.prelude.append(HOLD16P)
                 mnc = re.match(r"^nullcast_(down|up)(\d+)$", nm)
                 if mnc:
                     K = int(mnc.group(2))
@@ -3519,6 +3578,118 @@ def kept_null_joins(ins):
     return out
 
 
+def frame_tailjmp(lf):
+    """The original ends a path in a tail jump after tearing its frame down (`add rsp, N` / `pop r; jmp target`)."""
+    return any(lf.is_tailjmp(i) and k > 0 and (lf.ins[k - 1].mnemonic == "pop" or
+                                              lf.ins[k - 1].mnemonic == "add" and lf.ins[k - 1].op_str.startswith("rsp"))
+               for k, i in enumerate(lf.ins))
+
+
+VCALL = re.compile(r"^(\s*(?:\w+ = \([\w ]+\))?)\(\((vc\d+)\*\)\((\w+)\)\)->s(\d+)\((.*)\);$")
+
+
+def tail_blocks(text, va):
+    """cl 17.00 x64 makes no tail call while a local whose address escaped is in scope. The locals whose address
+    is taken (`&v_lh0`, `&lframe`) are declared in a block that ends with the last statement naming them, and a
+    virtual call followed by a return is written through a function pointer (a member call through the vtable is
+    not tail-called even then). For an original that tears its frame down and jumps to the callee."""
+    m = re.search(r"^\S[^\n]* FUN_%x\([^\n]*\)\n\{\n" % va, text, re.M)
+    if not m:
+        return text
+    head, lines = text[:m.end()], text[m.end():].split("\n")
+    body = "\n".join(lines)
+    esc = sorted(set(re.findall(r"&(v_l\w+|lframe)\b", body)))
+    decl = {}
+    for n, ln in enumerate(lines):
+        d = re.match(r"^    [^\s(][^;()]* (\w+);$", ln)
+        if d and d.group(1) in esc:
+            decl[d.group(1)] = n
+    if not esc or set(esc) - set(decl):
+        return text
+    ndecl = max(n for n, ln in enumerate(lines) if re.match(r"^    [^\s(][^;=()]* \w+(\[\d+\])?;$", ln) or
+                ln.startswith("    struct {")) + 1 if lines else 0
+    names = set(esc)                  # and the variables that carry one of their addresses
+    while True:
+        more = {q.group(1) for q in re.finditer(r"^\s*(v\d+) = \(__int64\)\((\(__int64\)&)?(\w+)\);$", body,
+                                               re.M) if q.group(3) in names and (q.group(2) or q.group(3) not in esc)}
+        more -= names
+        if not more:
+            break
+        names |= more
+    pat = re.compile(r"\b(%s)\b" % "|".join(sorted(names)))
+    uses = [n for n in range(ndecl, len(lines)) if pat.search(lines[n])]
+    if not uses:
+        return text
+    depth, before, after = 1, [], []
+    for ln in lines:
+        before.append(depth)
+        depth += ln.count("{") - ln.count("}")
+        after.append(depth)
+    first = max(j for j in range(ndecl, uses[0] + 1) if before[j] == 1)
+    last = min([j for j in range(uses[-1], len(lines)) if after[j] == 1] or [None]) if True else None
+    if last is None or last + 1 >= len(lines) or not lines[last + 1:] or \
+            not any(l.strip().startswith("return") or VCALL.match(l) or re.match(r"^\s*FUN_", l)
+                    for l in lines[last + 1:]):
+        return text
+    out = []
+    for n, ln in enumerate(lines):
+        if n in decl.values():
+            continue
+        if n == first:
+            out.append("    {")
+            out += ["    " + lines[decl[x]] for x in esc]
+        out.append("    " + ln if first <= n <= last and ln.strip() else ln)
+        if n == last:
+            out.append("    }")
+    vcs = dict(re.findall(r"^struct (vc\d+) \{\n(?:    virtual void s\d+\(\);\n)*    virtual ([^\n]*);\n\};", head,
+                          re.M) and [])
+    for st in re.finditer(r"^struct (vc\d+) \{\n((?:    virtual [^\n]*\n)+)\};", head, re.M):
+        vcs[st.group(1)] = st.group(2).strip().split("\n")[-1].strip()
+    for n in range(len(out) - 1):
+        v = VCALL.match(out[n])
+        if v and out[n + 1].strip().startswith("return") and v.group(2) in vcs:
+            dm = re.match(r"virtual (.+) s(\d+)\((.*)\);$", vcs[v.group(2)])
+            if not dm or dm.group(2) != v.group(4):
+                continue
+            tys = ["__int64"] + [t for t in dm.group(3).split(", ") if t]
+            out[n] = "%s((%s (*)(%s))(*(__int64*)(*(__int64*)(%s) + %d)))(%s);" % (
+                v.group(1), dm.group(1), ", ".join(tys), v.group(3), 8 * int(v.group(4)),
+                ", ".join(["(__int64)(%s)" % v.group(3)] + ([v.group(5)] if v.group(5) else [])))
+    return head + "\n".join(out)
+
+
+def kept_hit_tests(ins):
+    """Addresses of null tests the original keeps on a lookup's hit arc: `F: test r, r; je/jne` where F is not
+    reached by falling through, and every jump into F is a `je F` right after a compare that reads memory through r
+    (`cmp [r + N], key; je F`: the hit compare of an inlined hash-table find). Every path into F has r tested non-null
+    already and cl threads the test away for every plain spelling."""
+    at = {i.address: k for k, i in enumerate(ins)}
+    into = {}
+    for k, i in enumerate(ins):
+        if i.mnemonic.startswith("j") and i.op_str.startswith("0x"):
+            into.setdefault(int(i.op_str, 16), []).append(k)
+    out = []
+    for k in range(1, len(ins) - 1):
+        a, b, p = ins[k], ins[k + 1], ins[k - 1]
+        if a.mnemonic != "test" or b.mnemonic not in ("je", "jne"):
+            continue
+        r = a.op_str.split(", ")
+        if len(r) != 2 or r[0] != r[1] or not r[0].startswith("r") or p.mnemonic not in ("ret", "jmp"):
+            continue
+        js = into.get(a.address, [])
+        if js and all(ins[j].mnemonic == "je" and j > 0 and ins[j - 1].mnemonic == "cmp" and
+                      re.search(r"\[%s(?: [+-] [^\]]*)?\]" % r[0], ins[j - 1].op_str) for j in js):
+            out.append(a.address)
+    return out
+
+
+# a value read through an inline function returning a 16-byte struct (a hidden return slot): cl no longer knows
+# it from the dominating tests and keeps a test of it (the source's find() returning an iterator {entry, end})
+HOLD16P = ("struct Hold16 { __int64 p; __int64 q; };\n"
+           "inline Hold16 hold16(__int64 p) { Hold16 r; r.p = p; r.q = 0; return r; }\n"
+           "inline __int64 hold16p(__int64 p) { return hold16(p).p; }\n")
+
+
 NULLJOIN = re.compile(r"^(\s*)if \((v\d+) != \(__int64\)0\) \{\n\1    \2 = \(__int64\)\(\*\(([\w ]+)\*\)\(\(char\*\)\(\2\)"
                       r"( \+ (\d+))?\)\);\n\1\}\n(?=\1if \(\(?\2 [!=]= \(__int64\)0\))", re.M)
 
@@ -3760,6 +3931,44 @@ def retslots(text, img, va):
     return out[:sig.start()] + extra + out[sig.start():]
 
 
+BITSLOT_INT = {4: ("1004", "2004"), 8: ("1008", "2008")}
+BITSLOT_FLT = {4: "e004", 8: "e008"}
+
+
+def bit_slots(text, slot_tys):
+    """A frame slot stored as a float and loaded as an int of the same size, or the other way round (`movss
+    [rsp + N], xmm0; mov eax, [rsp + N]`: cl spilling a float and copying its bits): every access of the other kind
+    through a pointer to the slot, `*(unsigned int*)&v_lh2`. Lifted as the declared variable with a cast, the copy
+    is a conversion (cvttss2si; and `float = (int)x` warns C4244, refused)."""
+    for nm, tys in sorted(slot_tys.items()):
+        for sz in (4, 8):
+            if BITSLOT_FLT[sz] not in tys or not tys & set(BITSLOT_INT[sz]):
+                continue
+            v = "v" + nm
+            m = re.search(r"^    ([\w ]+) %s;$" % re.escape(v), text, re.M)
+            if not m:
+                continue
+            decl = m.group(1)
+            flt = "float" if sz == 4 else "double"
+            ints = ("int", "unsigned int") if sz == 4 else ("__int64", "unsigned __int64")
+            if decl == flt:
+                other = "|".join(re.escape(t) for t in ints)
+            elif decl in ints:
+                other = re.escape(flt)
+            else:
+                continue
+            if decl == flt and "nz" not in tys:
+                # only zeros stored as int: the source's `x = 0.0f` (cl storing a zero register); a conversion,
+                # written explicitly (C4244)
+                text = re.sub(r"^(\s*)%s = (\((?:%s)\)[^;]*);$" % (re.escape(v), other),
+                              lambda q: "%s%s = (%s)(%s);" % (q.group(1), v, flt, q.group(2)), text, flags=re.M)
+            text = re.sub(r"^(\s*)%s = \((%s)\)" % (re.escape(v), other),
+                          lambda q: "%s*(%s*)&%s = (%s)" % (q.group(1), q.group(2), v, q.group(2)), text, flags=re.M)
+            text = re.sub(r"\((%s)\)\(%s\)" % (other, re.escape(v)),
+                          lambda q: "(*(%s*)&%s)" % (q.group(1), v), text)
+    return text
+
+
 def variants(img, va, size):
     """[(opts, C++ text)]: the default lifting first, then the readings the bytes leave open (whether rax / xmm0
     at a ret is a value), each text once."""
@@ -3816,6 +4025,10 @@ def variants(img, va, size):
     if kept_null_joins(lf.ins) and null_join_accessors(text, va) != text:
         alts = alts + [dict(a, nulljoin=1) for a in [{}] + alts]   # an unthreaded null-check join: ?: accessor
 
+    if frame_tailjmp(lf) and tail_blocks(text, va) != text:
+        alts = alts + [dict(a, tailblock=1) for a in [{}] + alts]   # escaped locals in a block: the tail jump
+    if kept_hit_tests(lf.ins):
+        alts = alts + [dict(a, keeptest=1) for a in [{}] + alts]   # a lookup's kept hit-arc null test
     alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
     # 4 readings in 7% of 590 the x64 game near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
     if lf.eh_help is not None:                   # the game has a C++ exception frame here: only an EH body can match
@@ -3954,6 +4167,8 @@ def unit(img, va, size, opts=None):
             head.append("%s FUN_%x(%s);" % (r, cva, ", ".join(sig)))
     sig = "%s FUN_%x(%s)\n" % (ret, va, ", ".join(typed) or "void")
     text = "\n".join(head) + ("\n\n" if head else "") + sig + body + "\n"
+    if not lf.opts.get("nobitslot"):
+        text = bit_slots(text, lf.slot_tys)
     if lf.opts.get("pcopy", PCOPY):
         text = param_copies(text, va)
     if lf.opts.get("outsize", OUTSIZE):
@@ -3968,6 +4183,8 @@ def unit(img, va, size, opts=None):
         text = pre_decrements(text)
     if lf.opts.get("layout") == "dupret":
         text = layout_dupret(text, va)
+    if lf.opts.get("layout") == "dupret" and not lf.opts.get("noearlyret") or lf.opts.get("earlyret"):
+        text = early_returns(text)
     if lf.opts.get("layout") == "elseswap":
         text = layout_elseswap(text, va)
     if lf.opts.get("deadload"):
@@ -3978,6 +4195,8 @@ def unit(img, va, size, opts=None):
         text = null_join_accessors(text, va)
     if lf.opts.get("fneg"):
         text = float_negs(text)
+    if lf.opts.get("tailblock"):
+        text = tail_blocks(text, va)
     if not lf.opts.get("nofnptr"):
         text = global_fnptrs(text)
     # INT_MIN: `-2147483648` is unary minus on an unsigned literal (C4146, refused as Q11; +2^31 in an __int64)

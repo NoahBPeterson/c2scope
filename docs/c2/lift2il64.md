@@ -427,3 +427,53 @@ as units of their own (no typed globals; the body leaves globals they use untype
 - Hidden return slots. A class returned by value is lifted as a named local and a pointer, not as `T x = f();`, so
   cl can place its slot elsewhere (frameinfo64 finds these slots).
 - Register choice beyond what regfix64 can ask realize for.
+
+## Near-miss causes, fourth pass (hand-worked near-misses)
+
+137 open functions 1 to 4 edits off were worked by hand; the lifter-side causes from them:
+- float bits through a stack slot (`Lifter.slot_tys`, `bit_slots`, a rule; opts `nobitslot`): a frame slot stored as
+  a float and loaded as an int of the same size, or the other way round (`movss [rsp + N], xmm0; mov eax,
+  [rsp + N]`), is cl copying the float's bits. The access of the other kind is written through a pointer to the
+  slot, `*(int*)&v_lh2`. Lifted as the declared variable with a cast, the copy was a conversion (`cvttss2si`), and
+  an int stored into a float slot (`float = (int)x`) warned C4244, refused at submit. When every int store into the
+  float slot stores a known 0 (`mov [rsp + N], ebx` with ebx zeroed: the source's `x = 0.0f`, cl storing its zero
+  register), the store stays a value, written `v = (float)(..)`: as bits cl no longer keeps the 0.0 it compares
+  against in a callee-saved xmm.
+- early returns under `dupret` (`early_returns`; opts `noearlyret`): `if (c) goto L; ..; return x; L:;`, a short
+  tail ending in a return just above its label, is `if (!c) { ..; return x; }`. As a goto over the tail cl lays the
+  return out where the label's code goes and merges later identical returns into that one; the early return keeps
+  the original's order. `earlyret` applies it outside `dupret` (the plain structuring did not produce the form in
+  the samples).
+- `keeptest` (a variant when `kept_hit_tests` finds one): an inlined hash-table find whose hit arc keeps a null
+  test, `F: test r, r; je miss` where F is reached only by jumps `cmp [r + N], key; je F` and not by falling
+  through. Every arc into F has r tested non-null already, and cl threads the test away for every plain spelling
+  (an inline find returning the entry, `found = 0` on the miss arcs, `?:` with an inline accessor, a barrier). Read
+  through an inline function returning a 16-byte struct, `t = hold16p(r)` (`hold16(p).p`, a struct returned through
+  a hidden slot), the value is no longer the one the dominating tests saw and cl keeps the test. The source shape is
+  the table's `find()` returning an iterator `{entry, end}` by value. An 8-byte struct (returned in rax) does not
+  keep it.
+- `tailblock` (a variant when the original tears its frame down and jumps to a callee, and the lift has locals
+  whose address is taken): cl 17.00 x64 makes no tail call while an escaped local is in scope. The escaped locals
+  (and the variables that carry their addresses) are declared in a block that ends with the last statement naming
+  them, and a virtual call followed by `return` is written as a call through a function pointer read from the
+  vtable: a member call through a `vcN` class is not tail-called even with the block. Not reproduced: an original
+  that takes the address of a parameter's own home slot and still tail-calls (every spelling of `&a1`, a by-value
+  struct parameter, a block-scoped copy, keeps the call, or moves the slot).
+
+On the 137 (every variant, the best kept, lint off): matches 0 -> 11 (6 `keeptest`, 3 `tailblock`, 1 bit slot,
+1 early return), edits 375 -> 345, 13 closer and none further; every match also passes with the lint on. On 338
+other open functions (240 no-match, 60 that did not build, 60 that did not lift, the 6 matches; at most 1,200
+bytes): no match won or lost, no new build failure, edits 15553 -> 15529, 8 closer and none further (bit slots 4,
+`keeptest` 2, `tailblock` 2).
+
+Bench note: the compile kit's diff compares instruction text, so a candidate can be no match with 0 differing rows (the
+same instruction in another encoding: `cmp ax, imm16` as `66 3D iw` against cl's `66 83 F8 ib`, a longer jump, a
+rex prefix). Rank such a row by its byte-differing instructions (relocation and displacement fields masked) rather
+than as 0 edits. A "relocation target differs at +N" error when the code is a different length is the comparison
+reading the original's bytes at our relocation's offset (the instruction moved), not a wrong target: the lift's
+lea target was checked right in both cases looked at.
+
+Looked at and not fixed: an original that takes the address of a parameter's home slot and still makes its tail
+call (above); a second kept null test at a function's end before a release call, after the lookup's own (wrapping
+it as well does not keep it); a 4-byte local whose address the callee returns (a constructor returning `this`),
+which outsize cannot type, leaving the frame one slot off.
