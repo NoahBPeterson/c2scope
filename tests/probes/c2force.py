@@ -472,12 +472,13 @@ def c2force_x87_tests():
           (_orders(out), bool(_re.search(r"outputs EQUAL", out))),
           ({"0:7<9": "applied", "0:8<6": "REFUSED not-ready"}, True))
     out = _c2force(src, "--func", "store3", "--force", "order:0:5<4")
-    fp13 = bool(_c2b.get("force", {}).get("fpreg")) if _c2b.table() is not None else False
+    _fp = (_c2b.get("force") or {}).get("fpreg") if _c2b.table() is not None else None
+    fp13 = bool(_fp) and not _fp.get("cls")   # 13.10's FPColor point (14.00 / 15.00's is Color's class 1: `cls`)
     check("c2force order store3: the second fst first: 13.10 refused x87-order (its DAG leaves two fst unordered, the "
           "FP stack order does not); 14.00 / 15.00 not-ready (their DAG orders them)", _orders(out),
           {"0:5<4": "REFUSED x87-order" if fp13 else "REFUSED not-ready"})
-    if not (_c2b.get("force", {}).get("fpreg") if _c2b.table() is not None else False):
-        skip("c2force fpreg (3 checks)", "FPColor is 13.10's (force.fpreg)")
+    if not fp13:                         # 14.00 / 15.00: Color's class 1 (tests/probes/c2force_x87.py)
+        skip("c2force fpreg (3 checks)", "FPColor is 13.10's (force.fpreg; 14.00 / 15.00: probes/c2force_x87.py)")
         return
     out = _c2force(src, "--func", "nest3", "--force", "fpreg:c=st", "--run", drv)
     out2 = _c2force(src, "--func", "nest3", "--force", "fpreg:b=mem", "--force", "fpreg:zz=st", "--run", drv)

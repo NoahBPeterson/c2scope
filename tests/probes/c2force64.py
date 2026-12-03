@@ -303,7 +303,98 @@ def c2force64_regarg_tests():
                                                                   _re.M))), (0, False, True))
 
 
+def c2force64_inline_tests():
+    """Inline decisions on cl 17.00 x64 (docs/c2/c2force.md "Inline decisions", x64): tests/data/c2force/inline64.c,
+    inlinedrv64.c; the x86 probe's questions (c2force_inline.py) plus il-path (a call-graph back edge)."""
+    import json as _json, tempfile as _tf, capstone as _cs, pefile as _pe
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    import c2force as C
+    ip = C.c2trace.force_point("inline")
+    pe = _pe.PE(C.c2trace.c2build.orig_c2(), fast_load=True)
+    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
+    shp = lambda nm, ipx: C.inline_shape("inline_" + nm, {"inline": ipx, "sym": "@ShouldInlineCallTuple@32",
+                                                           "want": "ShouldInlineCallTuple"}, int(ipx[nm], 16), md, img, base)
+    check("c2force64 inline: hookchk's shape test passes 17.00's SICT (CANDIDATES in ecx, leaf +0x30, kind +0xc) and the "
+          "node probe (`test ebx, ebx; je` before the cost model), and fails the x86 layout and a probe off the test "
+          "(offline)",
+          (shp("sict", ip), shp("nodeat", ip), len(shp("sict", dict(ip, layout=["28", "8"] + ip["layout"][2:]))),
+           len(shp("nodeat", dict(ip, nodeat="1010bd2e")))), ([], [], 1, 1))
+    src = os.path.join(HERE, "tests", "data", "c2force", "inline64.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "inlinedrv64.c")
+    d = _tf.mkdtemp(prefix="c2force64_inline_")
+    lines = ["inline two add1#2 no", "inline callbig big yes", "inline callal al yes", "inline deep inner yes",
+             "inline callva va yes", "inline callfi fi no", "inline nest inner#2/add1 no", "inline even odd yes"]
+    with open(os.path.join(d, "all.c2force"), "w") as f:
+        f.writelines(x + "\n" for x in lines)
+    out = _c2force64(src, "--func", "nest", "--directives", os.path.join(d, "all.c2force"), "--run", drv, "--keep",
+                     os.path.join(d, "all"), "--write-directives", os.path.join(d, "all.out.c2force"))
+    got = {}
+    for m in _re.finditer(r"^  inline (\S+)\s+(yes|no)\s+(applied|same|REFUSED|not reached)\s*(.*)$", out, _re.M):
+        w2 = _re.search(r"(?:^|: )(later|depth|il-path|budget|not a candidate)\b", m.group(4))
+        got["%s %s" % (m.group(1), m.group(2))] = m.group(3) + (" " + w2.group(1) if m.group(3) == "REFUSED" and w2
+                                                                else "")
+    check("c2force64 inline: no on a site c2 inlines (add1#2 of two; the nested inner#2/add1; the __forceinline fi) "
+          "applied, yes on a cost-model reject (big) applied; yes refused for c2's reasons: al later (_alloca), inner "
+          "depth (inline_depth(0)), va not a candidate (varargs), odd il-path (the back edge even -> odd: odd is not "
+          "compiled yet)",
+          got, {"add1#2 no": "applied", "big yes": "applied", "al yes": "REFUSED later", "inner yes": "REFUSED depth",
+                "va yes": "REFUSED not a candidate", "fi no": "applied", "inner#2/add1 no": "applied",
+                "odd yes": "REFUSED il-path"})
+    obj = os.path.join(d, "all", "forced", "inline64.obj")
+
+    def calls(fn):
+        g = C.obj_func64(obj, fn) if os.path.exists(obj) else None
+        return sorted(C.rows_x64(g[2], g).callee.values()) if g else None
+    check("c2force64 inline: the forced object: two calls add1 once (#1 still inlined), callbig no longer calls big, "
+          "callfi calls fi, nest calls add1 once (the second inner's copy); the forced program runs EQUAL",
+          (calls("two"), calls("callbig"), calls("callfi"), calls("nest"), bool(_re.search(r"outputs EQUAL", out))),
+          (["add1"], [], ["fi"], ["add1"], True))
+    wr = open(os.path.join(d, "all.out.c2force")).read() if os.path.exists(os.path.join(d, "all.out.c2force")) else ""
+    check("c2force64 inline: --write-directives keeps the applied lines (first) and comments out the refused ones",
+          ([x for x in wr.splitlines() if x and not x.startswith("#")],
+           sorted(_re.findall(r"^# REFUSED: (inline \S+ \S+ yes)$", wr, _re.M))),
+          (["inline two add1#2 no", "inline callbig big yes", "inline callfi fi no", "inline nest inner#2/add1 no"],
+           ["inline callal al yes", "inline callva va yes", "inline deep inner yes", "inline even odd yes"]))
+    # determinism: the worker threads number each function's sites on their own (per-thread state in the DLL)
+    import x64check as _x
+    objs = []
+    for k in (1, 2):
+        _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00", src, "--func", "nest",
+                 "--directives", os.path.join(d, "all.c2force"), "--keep", os.path.join(d, "det%d" % k)],
+                capture_output=True, text=True, cwd=HERE, env=dict(os.environ, CCACHE="0"))
+        try:
+            co = _x.Coff(os.path.join(d, "det%d" % k, "forced", "inline64.obj"))
+            objs.append([bytes(s["data"]) for s in co.sections if s and s.get("name", "").startswith(".text")])
+        except (OSError, ValueError, KeyError):
+            objs.append(None)
+    check("c2force64 inline: two uncached forced compiles of the same directive file give the same code",
+          bool(objs[0]) and objs[0] == objs[1], True)
+    # the derive: "originals" are forced compiles (two with add1#2 kept a call; callbig with big inlined)
+    _c2force64(src, "--func", "two", "--force", "inline:add1#2=no", "--force", "inline:callbig,big=yes", "--keep",
+               os.path.join(d, "o"))
+    res = {}
+    for fn in ("two", "callbig"):
+        orig = _orig64(os.path.join(d, "o", "forced", "inline64.obj"), fn, os.path.join(d, fn + ".s"))
+        wd = os.path.join(d, fn + ".c2force")
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00", src, "--func", fn,
+                     "--asm-vs", orig, "--write-directives", wd, "--json", os.path.join(d, fn + ".json")],
+                    capture_output=True, text=True, cwd=HERE)
+        try:
+            j = _json.load(open(os.path.join(d, fn + ".json")))
+        except (OSError, ValueError):
+            j = {}
+        res[fn] = (r.returncode, j.get("verdict"), j.get("inline_lines"),
+                   [x for x in (open(wd).read().splitlines() if os.path.exists(wd) else []) if x and not x.startswith("#")])
+    check("c2force64 inline derive: from the original's listing alone, the line that makes two's second add1 a call "
+          "(`no`, #k picks the site) and the one that inlines big into callbig (`yes`); MATCH (two's call review reads "
+          "the compile with only the inline lines forced: rdx at the add1 call is an inlined temporary's, not REVIEW)",
+          res, {"two": (0, "MATCH", ["inline two add1#2 no"], ["inline two add1#2 no"]),
+                "callbig": (0, "MATCH", ["inline callbig big#1 yes"], ["inline callbig big#1 yes"])})
+
+
 if X64:
+    c2force64_inline_tests()
     c2force64_tests()
     c2force64_slot_tests()
     c2force64_colour_tests()

@@ -1889,6 +1889,26 @@
    "nnext": "c",
    "colour": "100e1da4",
    "cthis": "edi"
+  },
+  "inline": {
+   "top": "100969c0",
+   "sict": "1010bc30",
+   "icgd": "1010af70",
+   "cc": "1010b9a0",
+   "cand": "ecx",
+   "node": "58",
+   "layout": [
+    "30",
+    "c",
+    "24",
+    "24",
+    "c",
+    "4",
+    "1",
+    "2"
+   ],
+   "nodeat": "1010bd2a",
+   "nodeloc": "ebx"
   }
  },
  "regnames": {

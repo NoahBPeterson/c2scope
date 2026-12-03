@@ -537,8 +537,8 @@ and what the `FUNC+0x20 & 0x400000` skip in `CgBottomUpOrder` is.
 
 ### Forcing one site: c2force `inline FUNC PATH yes|no` (2026-12-02)
 
-c2force (c2force.md "Inline") forces the decision per call site on 13.10.3052, 13.10.3077, 14.00 and 15.00. What it
-relies on, read in the code of all four builds and seen in traces **[C]**:
+c2force (c2force.md "Inline") forces the decision per call site on 13.10.3052, 13.10.3077, 14.00, 15.00 and (below)
+cl 17.00 x64. What it relies on, read in the code of the four x86 builds and seen in traces **[C]**:
 
 - **The decision points.** `ConsiderCandidate` calls `ShouldInlineCallTuple` (SICT) once per candidate, at its start
   (the only call site of SICT on each build); SICT is the whole yes/no for that site: the leaf kind, the PGO path, the
@@ -568,6 +568,32 @@ relies on, read in the code of all four builds and seen in traces **[C]**:
 
 c2inline.py prints each row's site name on a second line (`site _inner#2/_add1#1  (c2force: inline _nest ...)`),
 the same numbering c2force uses.
+
+**cl 17.00 x64 (2026-12-03).** The same four functions (x86_amd64 inline.obj; the table's `force.inline`), the same
+order of decisions, read in the code and traced on tests/data/c2force/inline64.c **[C]**:
+
+- **SICT is `__fastcall`**: CANDIDATES in ecx, FUNC in edx, then on the stack the depth (word 1), its limit (word 2),
+  the IL-size budget of the IL-size path (word 3: 1000, or twice the caller's IL size when that is more), a byte, an
+  int64 (`ret 0x18`). The call tuple is still CANDIDATES+4; its callee leaf is at tuple+0x30, the leaf's kind byte at
+  +0xc, the SYM at leaf+0x24 for kind 4, else at [[leaf+0x24]+0xc]+4.
+- **Tests in SICT, in order**: a flag of the object at TLS+0xdd24 (+0x5c bit 0x8000000) that says yes at once; the
+  PGO paths; the relative depth (TLS+0xeba0: `depth - base > 16` or `> limit`: no, even for `__forceinline`); `depth > limit` unless
+  the limit is 0xff or the callee is `__forceinline` (SYM+0x5c bit 0x2000, yes before the cost model); a dllimport
+  callee (SYM+0x3b bit 0x400: InlCanInlineDllImport). Then the split at 1010bd2a, `test ebx, ebx`: ebx is the callee's
+  call-graph node (SYM+0x58) only when the worker thread may read its bottom-up information deterministically
+  (TLS+0xdcf4 on, `BottomUpInformation::IsReadDeterministic` or a global, and the per-thread table at TLS+0x858
+  without bit 0 for that SYM; then `MTDependencyGraph::MarkCalleesBottomupSafe`), else 0: the IL-size path
+  (`[TLS+0xeadc] > 0x88b8`: no; callee IL size SYM+0x60 <= word 3 or <= 0x28: yes). With a node, a new budget test
+  (`[TLS+0xeadc] > 0x11170`: no) before ICGD, whose answer SICT returns. The flags the x86 builds read (node ready =
+  flags bit 1, not bit 4) are not used: c2force reads ebx at 1010bd2a instead (a probe, point 5).
+- **Threads.** Functions are compiled on 4 worker threads; Inline, ConsiderCandidate, SICT and ICGD of one function
+  all run on its thread, with `_CurFunc` in that thread's TLS block (+0xdccc). Each function's sites come in IL order
+  as on x86 (the nested ones right after their site), so the numbering is the x86 one.
+- **Measured on inline64.c**: inline.c's `big` (12 stores) is inlined by 17.00's cost model; a 40-store `big` is not
+  (ICGD no); `al` (`_alloca`): ICGD no, and forced yes is kept a call later (GetInlinee); `inline_depth(0)`: limit 0,
+  no before the cost model; `varargs`: never a site. The back edge `even` -> `odd` (odd calls even; even is compiled
+  first) is weighed on the IL-size path: `odd` (512 stores) is past the budget 1000 (`cost -`, sict 0), while a smaller
+  `odd` (256 stores, `even` as large) passed SICT there (its IL within twice even's) and was kept a call later.
 
 ---
 

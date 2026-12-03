@@ -133,9 +133,11 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # xor, ==, !=, x87 too) the other way round; a float chain of 3+ is refused `assoc`;
                                     # an add folded into an address: which register is the SIB base. K is printed on
                                     # every row of `symkeys.py sites` / `events` and opsites (`K 311 ...`)
-    fpreg   FUNC VAR[#k] st|mem     # 13.10: FPColor keeps the float value VAR on the x87 stack (st, if c2's own
-                                    # colourability test passes) or drops it to memory (mem); a struct local's
-                                    # field is VAR+OFF (`t+4`: its regs row is an unnamed local<key>); #k as for reg
+    fpreg   FUNC VAR[#k] st|mem     # x87: keep the float value VAR on the stack (st: popped first, kept if c2's own
+                                    # tests pass: 13.10 FPColor's colourability, 14.00 / 15.00 Color's class 1 with
+                                    # its 8-slot split counter and call kills) or drop it to memory (mem); a struct
+                                    # local's field is VAR+OFF (`t+4`: its regs row is an unnamed local<key>); #k as
+                                    # for reg
     corder  FUNC A < B [< ..]       # frame: the colours (slots) of elements A, B in this address order, in the
                                     # positions they hold (when slot lines are refused overlap / noslot as a group;
                                     # x64: local colours only, a frame size change is refused `frame`)
@@ -157,10 +159,11 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                            # `on` for headmerge / crossjump / ftail / blockmove: they have no size
                                            # rule, so a site they skipped has code that differs (refused; `c2trace.py
                                            # merges SRC --func F --pairs` says per site which test failed)
-    inline  FUNC CALLEE[#k] yes|no  # x86 (13.10, 14.00, 15.00): the inliner's choice at one call site, before
+    inline  FUNC CALLEE[#k] yes|no  # 13.10, 14.00, 15.00, 17.00 x64: the inliner's choice at one call site, before
                                     # Globopt. no: the call stays a call (always legal, __forceinline too); yes:
                                     # only the cost model is overridden, and a site c2 stops for another reason is
-                                    # refused with it (not a candidate, depth, il-path, later: _alloca, frame size).
+                                    # refused with it (not a candidate, depth, il-path, later: _alloca, frame size;
+                                    # 17.00 also budget: the caller's IL past c2's inlining budget).
                                     # #k counts the callee's sites with the same enclosing chain; a site inside
                                     # inlined copies is A#i/B#j/CALLEE#k. `inlinelog FUNC` (--force inlinelog:)
                                     # lists every site as a line names it. Every other kind is named on the compile
@@ -269,7 +272,7 @@ yours, and none of them is guaranteed to find one):
 | an `order` refused `not-ready` (a dependence edge, usually a memory alias the original's source did not have; `hold` covers a node that waits only on a predecessor not issued yet, and reports `it waits on this node through the DAG` otherwise) | `schedwant.py ... --dagdiff` names the edge; `schedwant` levers `unalias:X` / `alias:X` / `cut:X>Y` say which source change removes it. Every M&B not-ready left (0x479980, 0x479e20, 0x4b7460, 0x492530, 0x4832b0) is such an edge |
 | an instruction the original holds back while it is the only ready one (c2 never leaves a cycle idle) | `schedwant.py SRC --func F --asm-vs orig.s`: a different dependence, or an earlier instruction count, made the original's ready set differ; if it finds nothing (x87 regions often), compare counts with `icount` |
 | an instruction in another basic block decided before allocation: a test range analysis folds, a value hoisted or sunk across a branch, loop strength reduction (two induction pointers or one), jump threading, the early tail duplication, the block order (DFS successor order) | `c2trace.py il --diff` for the pass that moved it; rules in docs/c2/layout.md, il_fg.md sections 1-6. The post-allocation choices are forceable: `tailmerge`, `codemotion`, `blockmove`, `headmerge`, `ftail`, `crossjump` (c2force.md "Flow"; `c2trace.py merges` says why a pair merged or not). A cross jump or head merge c2 did not make is not one of them: no size rule decides it, `merges --pairs` names the shape test that failed (M&B 0x4c25e0: `different destinations`, a store the original's source made before the `if`). FgEarlyTailDup only copies the 1-2 instruction block before the exit (c2force.md "Mount & Blade F18") |
-| x87 reversed forms (`fsub` / `fsubr`, `fdiv` / `fdivr`, an inverted compare: c2 never chooses between them), `fpreg` on 14.00 / 15.00 | the source's operand order and temporaries (docs/c2/x87.md); x87 issue order, commutative operand order and 13.10 stack-or-memory are forceable (`order`, `swap`, `fpreg`) |
+| x87 reversed forms (`fsub` / `fsubr`, `fdiv` / `fdivr`, an inverted compare: c2 never chooses between them); an x87 value kept across a call that kills the stack (`fpreg st` keeps its pieces, never the call's store and reload) | the source's operand order and temporaries (docs/c2/x87.md); a callee that pushes no x87 value (x87.md 12.2); x87 issue order, commutative operand order and stack-or-memory are forceable (`order`, `swap`, `fpreg`, the last on 13.10, 14.00 and 15.00) |
 | which operand a two-address op overwrites (`x = x op y` is `op x, y` whatever the sort); a SIB order the derive cannot read: a scaled index (`[p + i*4]`: codegen's), an address of three or more registers' sum, a line whose folded adds and addresses do not pair, an add whose result reaches the address through a copy (M&B 0x4caa40 `swap 844`: give it by hand; an add folded straight into its address is `swap`, derived) | the source's operand order (`a + b` vs `b + a`, `x ^= y` vs `y ^= x`) |
 | an add materialised before its first use (`lea esi, [edx+eax]; mov eax, [esi+0x30]`) against folded into it (`mov eax, [esi+edx+0x30]; add esi, edx`, 13.10; opsites says `gone`): the pointer is a single-use temp copied into a local (SubsumePseudos merges it into the index's register, legality tests only), then the scheduler breaks the add's dependence (`order` keeps the use after the add, but the add stays two-address) | the source: read the address once more as an expression (`if ((troops[ids[j]].flags30 & 0x10) != 0)` with the pointer kept for the rest), so the optimiser numbers it as a value of its own that the add defines directly (`lea`). M&B 0x5181c0: 0 / 0 with that one edit; c2force.md "Mount & Blade F17" |
 | a store the original keeps and ours drops as dead, or the reverse (c2force never adds or removes an instruction) | `realize.py edit SRC --func F keep:VAR[@LINE] --asm-vs orig.s`: names the pass that removed it (GdfRemoveDeadStores, a copy propagation, or code generation) and compiles opt.md section 6's constructs (an address-taken local before a later call, a destructible local still in scope, a store through a pointer in its own block, volatile, a later use); docs/c2/realize.md 2.11. The reverse (ours keeps one): the same rules, usually an address that escapes in ours and not in the original (callee summaries: `calleesum.py`) |
@@ -339,7 +342,8 @@ From `docs/c2/frontend.md`, `immcand.md`, `symkeys.md` and `x87.md`; each is an 
   - On 13.10, x87 goes through a separate pass, FPColor (docs/c2/x87.md section 11). It is modelled:
     `rasim check / need 'A>B'` and `need stack:V`.
   - On 14.00 and 15.00, x87 values are coloured in Color like the integer registers (class 1). Their Color
-    decisions are read from the trace, not predicted. The mapping onto the x87 stack afterwards is modelled
+    decisions are read from the trace, not predicted (`c2force fpreg` forces them: a value popped first or
+    spilled). The mapping onto the x87 stack afterwards is modelled
     (docs/c2/x87.md section 12: `rasim check --predict`, `need stack:V`): which calls kill the stack, fxch,
     pops, fldz and airlocks.
   - Split points made between rounds are still read from the trace.

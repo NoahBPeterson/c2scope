@@ -4631,9 +4631,10 @@ x64_merges_tests()
 def c2force_x64_tests():
     """c2force on cl 17.00 x64 (NColor, ticket T32 M3): tests/probes/c2force64.py, which the x86 builds' probe loop only
     loads (it calls its checks under X64)."""
-    f = os.path.join(HERE, "tests", "probes", "c2force64.py")
-    if X64 and os.path.exists(f):
-        exec(compile(open(f).read(), f, "exec"), dict(globals(), __file__=f))
+    for f in (os.path.join(HERE, "tests", "probes", "c2force64.py"), os.path.join(HERE, "tests", "probes",
+                                                                                 "c2force_pairs.py")):
+        if X64 and os.path.exists(f):
+            exec(compile(open(f).read(), f, "exec"), dict(globals(), __file__=f))
 
 
 c2force_x64_tests()

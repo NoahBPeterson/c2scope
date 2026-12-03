@@ -118,8 +118,8 @@ gives the second colouring esi and every other edi; `i#1 edi` then `i#2 edi` rea
 counted a sighting only for the lines its loop reached and stopped at the first applied one: `i#2` after `i#1` was
 never reached, and a plain line before a `#k` line took every sighting). A sighting is, per kind: a ChoosePhysReg
 call (reg: the k-th `regs` row of the name with a register, pop order, what `colourings()` lists), an NColor region
-(x64), a RegAssign pick of tN (scratch: `c2trace.py scratch` numbers them), an FPAddToPriorityList insert (fpreg) and
-a SpillObvious look (spill). For fpreg and spill c2force writes the k of the `regs` row (pop order, as for reg) and
+(x64), a RegAssign pick of tN (scratch: `c2trace.py scratch` numbers them), an FPAddToPriorityList insert (fpreg,
+13.10; on 14.00 / 15.00 a SpillObvious look at a class-1 web) and a SpillObvious look (spill). For fpreg and spill c2force writes the k of the `regs` row (pop order, as for reg) and
 translates it to the DLL's count (`dll_line`: fp_ordinals, spill_ordinals), so in a file `#k` means the regs row
 everywhere. A constant's lines count per name (`k0#2` the second sighting of the zero, `imm0#2` of any constant).
 `slot`, `corder` / `cwidth`, `csplit` / `cjoin` take no `#k` (`@IDX` names a frame element), `swap FUNC K` counts
@@ -217,8 +217,9 @@ scratch pick 3 (t139), which Color never sees. Files: `work/scratch/c2force/spor
 ## Limits
 
 - `reg`: integer and XMM webs coloured by ChoosePhysReg only (scratch picks: `scratch` below). Riscify (13.10) is not
-  forced; x87 values are `fpreg` on 13.10 (FPColor's stack-or-memory choice, "x87" below) and not forced on 14.00 /
-  15.00 (the stack mapping); a regmap WANTS row for such a value is listed as skipped with its phase.
+  forced; x87 values are `fpreg` (stack or memory, "x87" below): FPColor's choice on 13.10, Color's class 1 on 14.00 /
+  15.00 (pop order and benefit; the GF number and the mapper's stack slots are not choices); a regmap WANTS row for
+  such a value is listed as skipped with its phase.
 - `--asm-vs` without directives takes regmap's single-register WANTS rows and does not iterate: a forced choice can
   move other values (00700ff0), and a second round (regmap on the forced compile) is not run.
 - Directives are keyed by name; a name shared by several webs applies to each (use `#k`; the derive does, below).
@@ -565,7 +566,8 @@ first) traces every function of the unit, since the pass-2 operand sorts and the
 before the DLL's function filter names the function; on M&B 0x4caa40 (poly_mesh_edge_face_ops.cpp) that compile
 and its 100 MB log are 479 of 721 s, on 0x4daa10 514 of 631 s. A row without commutative-operand differences can
 leave it out: `--derive reg,slot,colour,scratch,order,fpreg`. Repeated forced compiles of one directive set are
-ccache hits (a second derive of a row takes seconds).
+ccache hits (a second derive of a row takes seconds). Each search, and the leave-out checks, end with the pair trials
+(`--pairs N`, section "Pair trials" below): two moves that only help together.
 
 **Names the derive writes, and what its report says.**
 
@@ -726,6 +728,76 @@ Spore rows, derive (`--minimize`, cl 15.00) before / after: 0x0083f790 STUCK 14 
 Probes: tests/probes/c2force_cascade.py on tests/data/c2force/cascade.c (copy6: one forced pick flips five; keep3:
 `reg x ebx` moves y), on 15.00, 14.00, 13.10.3077 and 13.10.3052.
 
+### Pair trials: moves that only help together (`--pairs N`, 2026-12-03)
+
+Every derive search is greedy: the vote kinds (reg, slot, colour, scratch, order, swap) are derived all at once and
+drop_worse leaves a kind, then single lines, out when the code is closer without them; the searches (the reg web
+search, colour membership, unspill, fpreg, spill; on x64 the register, slot and colour searches) try one move at a
+time on top of the kept ones, after an all-at-once trial where they have one. Two moves that only help together,
+each refused or worse alone, were found only when the all-at-once trial worked, and a third, wrong line in that
+trial loses them both. The **pair stage** runs after each search and after drop_worse's checks:
+
+- **Candidates**: the moves the search did not keep, best first: the closest alone (its trial's bdiff, rdiff) in a
+  search, the vote order for drop_worse's lines (regmap's most-voted value first), the last step's moves first on
+  x64. The top N (`--pairs N`, default 6: 15 pairs) are tried in pairs on top of what the search kept.
+- **The swap**: a move refused `interferes` is tried first with the move that frees its register: the value that
+  holds it (x86 `holder`: the earlier colouring that took the register; x64 `holder64`: the candidate processed
+  before whose region holds it) to the register the refused one kept. For drop_worse that is each derived reg line
+  of the kept set refused interferes in its best compile; for the x64 register search each proposed move refused
+  alone. The holder's move needs no vote of its own: x64's register map often proposes none for it.
+- **Kept** when the pair's score is below the search's best (bdiff then rdiff; x64 edits, mapcost, byte errors) and
+  both lines held in that compile (applied, or c2's own choice once the other is forced; never refused or not
+  reached). Each line of a kept pair is then tried alone, and one alone as close is kept alone (`(of the pair A + B,
+  this one alone is as close)`); later pairs are tried on top of the kept ones. A line drop_worse dropped and a pair
+  put back loses its `# dropped:` note. On x64 a kept pair starts the greedy steps again (at most 3 rounds), since
+  the new compile's map proposes other moves.
+- **Bounded**: at most 16 trial compiles per search (PAIR_CAP), none past `--budget` (`# budget: the rest of the
+  pair trials (...) not done`), within x64's `--max-compiles`. Trials are ccache hits when the set was compiled
+  before (drop_worse's memo too). One per kind in drop_worse, upstream first (reg, slot, colour, scratch, order,
+  swap); a kind with fewer than two lines left out and no refused line is skipped without a compile.
+- **Report**: `# pair kept (WHAT): LINES (bdiff A rdiff B -> C D)` per kept pair, and `# pair trials (WHAT): N
+  move(s) not kept alone, P pair(s) (H of them a refused move with its register's holder), T trial compile(s);
+  kept: ...` per stage; `--json` `pairs`: `{n, tried, kept: [lines], stages}`. `--pairs 0` turns it off.
+
+Kinds that pair already: `sswap` / pair_slots (two elements that trade slots: the derive completes a slot line
+with the other element's) and the hold on refused pairs below (the not-ready pairs of an order chain) are left as
+they are; the pair stage over drop_worse's slot and order lines tries pairs of whole lines, not those. The flow
+derive (`--derive flow`) has no pair stage: its flips rename the order regions (remap_orders) and are bounded by
+`--flow-cap` / `--flow-time` already. The x86 scratch cascade (re-pinning picks the forced ones rotate) is a fixed
+point of its own and runs before drop_worse; the pair stage then sees its lines like any other.
+
+Probes (tests/probes/c2force_pairs.py on tests/data/c2force/pairs.c and pairs64.cpp; 13.10.3052, 13.10.3077,
+14.00, 15.00 and 17.00):
+
+- `trade` (x86): the original is trade with its two values x and y in each other's callee-saved register. A file
+  with both lines and a wrong third one (`reg w` to the free callee-saved register: w has ten uses) given back
+  with `--derive reg --revise` (a later round judging its lines): all three are worse than none (14.00: bdiff 23
+  against 17), so drop_worse leaves the kind out: STUCK, bdiff 17, with `--pairs 0`. The pair trials try (x, y)
+  first: bdiff 0; x alone is as close (y then takes x's register by itself): `# pair kept ...: reg _trade x ebx`,
+  MATCH.
+- `trade`, the swap: the file holds only the line of the value coloured later (14.00: `reg y edi`), refused
+  `interferes` (x holds edi), and `--derive scratch --revise` judges it without deriving a reg line beside it:
+  STUCK, bdiff 17, without pairs; with them the holder's move `reg x ebx` (the register y kept) is tried with it:
+  MATCH, both lines written.
+- `trade64` (17.00): the original is trade64 with c$1 in rbp and z$1 in rsi. The register map proposes one move,
+  w$1 -> rdi, refused alone (z$1 holds edi), and nothing else: the greedy search derives nothing (edits 15). The
+  pair stage tries the refused move with z$1's move to rsi (the register w$1 kept): z$1 alone is as close (15 -> 6
+  edits); on that compile the map proposes c$1 -> rbp, the next greedy step keeps it: edits 0, `c$1=rbp z$1=rsi`.
+
+Real rows, the full derive (no `--directives`; `--derive reg,slot,colour,unspill,scratch,order,fpreg,spill`, fpreg
+on 13.10 only; `--jobs 1 --budget 1500`), `--pairs 0` first, then the default on the same keep cache, so the second
+run's new compiles are the pair trials' cost:
+
+| rows | --pairs 0 | --pairs 6 | pair trials (compiles) |
+|---|---|---|---|
+| M&B (13.10.3052), 12 rows of match/c2force | 6 MATCH, 2 STUCK (bdiff 4, 2), 1 NOTHING_DERIVED (4), 3 NOT_ELIGIBLE | the same | none ran: no kind had two lines left out or a kept reg line refused `interferes` (0 compiles) |
+| Spore (15.00), 9 STUCK rows of the c2force misses | STUCK, bdiff 15, 33, 9, 10, 12, 16, 13, 20, 21 | 0x00987590 **9 -> 5** (rdiff 7 -> 6), the rest the same | 3 rows ran a stage: 0x00987590 12 trials (13 compiles; a dropped order chain put back), 0x00bc8970 6, 0x007d4730 1, 0x00ba85c0 1 (nothing kept); 6 rows none |
+
+So on these rows the stage is cheap (0 compiles where nothing qualifies, 1 to 13 where it does) and rarely the
+difference: the greedy derive's misses here are mostly outside a pair of its own moves (frame, instruction count,
+order the derive misplaces). 0x00987590's gain is one order chain drop_worse had left out with its kind, whose
+partner in the pair turned out unneeded (`this one alone is as close`).
+
 ### The derive's written set, hold on refused pairs, progress, budget, failure messages (2026-11-30)
 
 **No line a replay refuses.** `--write-directives` leaves out every line the forced compile refused, did not reach
@@ -830,6 +902,9 @@ options:
 - **`--minimize`** repeats its line pass and chain pass to a fixed point (at most 4 passes; one greedy pass could
   keep a line a later removal made unneeded), keeps a trial only when bdiff is 0 *and* every order / hold pair holds
   (a shortened chain applied in part replays as PARTLY), and memoises trials.
+- **`--pairs N`** (default 6, 0 = off): the pair trials after each search and after the leave-out checks
+  (section "Pair trials" above); `--json` `pairs` = `{n, tried, kept, stages}`. A later round (`--rounds`) gets the
+  same N.
 - **Dropped lines are not derived again.** A file's `# dropped: LINE` blocks (and `# REFUSED:` / `# NOT REACHED:` /
   `# BAD:` / `# SAME:` / `# trimmed (...)`) are read when it is given back: a later round skips those lines
   (`#   skip LINE: dropped in FILE`) and carries the blocks into the file it writes. drop_worse writes `# dropped:`
@@ -1065,7 +1140,8 @@ compile).
 ## x87 (ticket T35 M3): operand swaps, FPColor's stack choice, `order` on x87 nodes
 
 Three knobs, each a choice c2 itself makes between correct alternatives, each checked by c2's own test where one
-applies. As everywhere here, a forced build is an equivalent, never a match.
+applies; the second, `fpreg`, also on 14.00 / 15.00, where it is Color's class 1 ((d) below). As everywhere here, a
+forced build is an equivalent, never a match.
 
 ```sh
 # (a) the K-th operand sort of prod the other way round (`symkeys.py sites` / `events` print K; --asm-vs derives it)
@@ -1074,6 +1150,9 @@ uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func prod --f
 uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func nest3 --force fpreg:c=st --force fpreg:b=mem
 # (c) an x87 faddp before an integer load in region 0
 uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/x87.c --func dot2 --force 'order:0:7<9'
+# (d) 14.00 / 15.00: pop r first among the x87 webs (Color's class 1): it stays whole on the stack; a in memory
+uv run tools/c2force.py --c2 15.00 tests/data/c2force/x87color.c --func rowk --force fpreg:r=st --run tests/data/c2force/x87colordrv.c
+uv run tools/c2force.py --c2 15.00 tests/data/c2force/x87color.c --func press --force fpreg:a=mem
 ```
 
 ### (a) Operand swaps: `swap FUNC K`
@@ -1157,8 +1236,8 @@ The field is named by offset, not member name: c2 has no member names.
 
 **Derive (kind `fpreg`, last).** The original's stack code has no names, so this is a search: each x87 web c2 left
 off the stack (temps and constants aside) is tried as `st` on top of everything derived before it, at most 12, one
-forced compile each, kept when bdiff (then rdiff) improves. Not on 14.00 / 15.00, where x87 values are Color's
-class 1 and the mapper places them (x87.md sections 2-5): no table key there.
+forced compile each, kept when bdiff (then rdiff) improves. On 14.00 / 15.00 the same search at Color's class 1
+((d) below).
 
 ### (c) `order` on x87 nodes
 
@@ -1189,6 +1268,93 @@ Table key `force.sched` (`bad`, `badkind` 1 = 13.10's ecx / edx / eax / push con
 the fpreg point (the prio compare within 3 instructions) and, before the pick, the `call` of SchmdBadForFPSch and a
 read of the busy table.
 
+### (d) 14.00 / 15.00: `fpreg FUNC VAR[#k] st|mem` at Color's class 1
+
+**What there is to choose [C].** On 14.00 and 15.00 x87 values are not FPColor's: they are webs of Color's class 1
+(GF0..GF7), coloured by the integer loop and mapped onto the stack after Color by X87MapGFxToSTx (x87.md sections 2,
+10, 12). Which webs stay on the stack is decided by Color's own steps for that class:
+
+- the **benefit** (+0x40): SpillObvious spills a one-reference web, the pop sends a benefit <= 0 to SpillOrDefer
+  (deferred, then spilled or cut into one-block pieces that are spilled);
+- the **pop order** (prio +0xc descending, then defOrd): `ChoosePhysReg`'s weights are all 0 for class 1, so the GF
+  number is the first free one and carries no choice (it only orders airlock pops, x87.md rule 11); what decides is
+  *when* a web is popped: each colouring takes a GF number from its neighbours' sets, and InsertSplitPoints' counter
+  (K = `_MaxPhysRegs[1]` = 8: coloured values live plus temporaries) cuts a still-uncoloured web around every
+  instruction where a colouring made the count reach K (RemoveSplitGlobregs then takes it off the list before its
+  pop; its pieces come back re-costed). A web that crosses a call killing GF0..GF7 has an empty set and is split by
+  OrderGlobregs before any pop.
+
+Both are heuristics' outputs, the same two as FPColor's on 13.10, so the directive is the same: `st` makes the web
+the next one popped, `mem` sends it to memory. The colouring order needs no second spelling: several `st` lines pop
+in file order, ahead of every web without a line, which keeps c2's order behind them (`corder` is the frame's colour
+order, not Color's). Not forced: the GF number (no weight chooses it), the split points themselves (`csplit` /
+`cjoin` are frame elements), and a call's kill set (a callee's body decides it, x87.md 12.2: a source lever).
+
+**Where, per build [C].** The spill point, SpillObvious' look at one web (`mov edx, [gr+0x24]; cmp edx, 2`): it runs
+right after Spillcosts gave the web its prio and benefit and before OrderGlobregs (the first pass) or
+InsertNewGlobregs (every split round's pieces) inserts it, so the list, the pop, SpillOrDefer and every later step
+see the forced values as if Spillcosts had made them. SpillObvious sees every class; only class 1 answers, read from
+Color's frame at the point (both builds call SpillObvious from Color only, at two sites):
+
+| build | `at` (= `force.spill`) | web | class | why |
+|---|---|---|---|---|
+| 14.00 | 10b115b2 (SpillObvious 10b11560) | eax | `s3` | the ebx SpillObvious pushed first; Color holds the class counter in ebx (`push ebx` to Spillcosts, `[ebx*4+_NewGlobregs]` before both calls 10b0d164, 10b0d2ba) |
+| 15.00 | 51063b42 (SpillObvious 51063af0) | eax | `ebp-4`, base 512582c8 | its saved ebx; Color holds `lea ebx, [esi*4+_NewGlobregs]` (5105fa76) and reads `[ebx]` before both calls (5105fab0, 5105fc05): class = (ebx - 512582c8) / 4 (+ c2's load delta) |
+
+Table key `force.fpreg` with `cls` (and `clsbase`): FORCE14 in c2trace.py, tools/c2builds/15.00.30729.1.json. The
+DLL attaches fpreg to the spill point's hook (one trampoline; fpreg first, then spill); the cfg line is `ffp <hook>
+<web> <cls> <clsbase>`. `--hookchk` checks that `at` is the spill point inside SpillObvious, that `cls` is where its
+prologue saved ebx (a walk of the pushes, `mov ebp, esp`, `sub esp`), and that every call of SpillObvious in .text
+has ebx as the class (14.00: `[ebx*4 + ...]` within the 8 instructions before) or as &table[class] (15.00: a read
+of `[ebx]` there and `lea ebx, [r*4 + clsbase]` in the caller).
+
+- `st`: prio 0x7fffff00 less the line's place among the fpreg lines, benefit >= 1 (as on 13.10). The web is popped
+  first in its pass; everything after is Color's: OrderGlobregs still splits it at a call that kills the stack (each
+  piece is named VAR and popped first in its round), BetterToDefer may still fold it, SpillObvious still spills a
+  one-reference web whose def is not an enterload, and InsertSplitPoints still cuts it where the temporaries alone
+  reach K. Reported `applied` when every piece of VAR ends with a GF register (on the stack), `PARTLY` when some
+  piece is `spill/defer`, `REFUSED` when none has a GF register.
+- `mem`: benefit -0x1000000 (spill's: on 14.00 / 15.00 a benefit of 0 is still coloured in one block with three
+  references, regalloc.md 3.6.1). Always correct: every x87 value has a home. `fpreg VAR mem` is `spill VAR` for an
+  x87 web (the spill point does not look at the class: `spill` reached x87 webs before; fpreg names only them).
+
+Log: `# c2force N applied FUNC fpreg VAR gr G web W prio P benefit B -> st|mem #k color`. `#k`: the k-th regs row of
+VAR with a class-1 row, translated to the k-th SpillObvious look at a class-1 web of that name (spill_ordinals of the
+x87 rows). A web cut before its pop has no row (only its pieces have), so `VAR#k` names pieces; plain VAR reaches the
+web itself. The report marks a row whose web was costed in a later pass (a piece) `GF4 (a piece of pass 3)`.
+
+**Derive (kind `fpreg`, last).** The 13.10 search (each candidate tried alone on top of every line derived before
+it, at most 12 `st` and 12 `mem`, kept when bdiff then rdiff improves), with the candidates of class 1: `st` for a
+value with a `spill/defer` row *or* a row that is a piece (its first web was cut before its pop, so only its pieces
+are on the stack; the 13.10 rule "left off the stack" missed them all), `mem` for a whole web on the stack;
+temporaries and constants left out of `st` as on 13.10.
+
+**Probes** (tests/data/c2force/x87color.c, x87colordrv.c; tests/probes/c2force_x87.py, 8 checks, the same results on
+14.00 and 15.00):
+
+- `press`: seven values live across a statement that needs three temporaries (`(p8-p9)/(p10-p11)*((p12-p13)/(p14-
+  p15))`): f and g, coloured last (equal prio, the smallest defOrd), are cut there (stored after their def, `fld
+  _g$` after the statement). `g st`: g is popped first and stays whole (a pass-1 GF register; e is cut in its place);
+  `a mem`: every piece of a in memory; `zz` not reached; runs equal.
+- `across`: x crosses an external call: `x st` applied, but its two pieces are c2's split at the call (unchanged code);
+  `x mem` every piece in memory; runs equal.
+- `rowk`, the shape of Spore's SP::RotateSH row (x87.md 10.1): four coefficients cross the call, so the second pass
+  is costed at P + 4 and their row pieces (cost 6, prio 84) outrank r (cost 8, prio 80, three uses, never split): r
+  is cut by InsertSplitPoints when the stack fills and read from memory. `r st` pops it first: r stays whole, a row
+  value is cut instead (bdiff 60 from the unforced code), run equal; `k1#2 mem` (k1's piece after the call) applied,
+  `k1#9` not reached. `rasim check --predict` on the forced snapshot (`r st`, `k1#2 mem`): calls, blocks and every
+  x87 instruction predicted (the forced Color result feeds the same mapper model).
+- derive: the forced rowk as the original, `--derive fpreg`: the search (st: k1 k2 k3 k4 r a c and the pieces) keeps
+  `r st`, bdiff 0; the default derive (every kind) also ends MATCH. The forced press (`a mem`) as the original: `a
+  mem`, bdiff 0.
+- `--hookchk` ok on 14.00 and 15.00 with the fpreg point (and 13.10.3077, 13.10.3052, 17.00 unchanged).
+
+**Spore SP::RotateSH.** x87.md 10.1 found no source that gives retail's row 1 (R6[0][0]'s row web coloured ahead of
+the two-reference pieces of the float temporaries and the `dq` values). The directive is that order: `fpreg FUNC
+NAME st`, NAME the regs name of R6[0][0]'s row-1 web (`#k` for that row's web of the name), asks the oracle question
+"is the colouring order the only difference in band 7?". Not run here (the Spore draft is not in this repository);
+rowk is its shape.
+
 ### Validation (T35 M3)
 
 **Probes** (`tests/data/c2force/x87.c`, `x87drv.c`; `tests/probes/c2force.py`, 9 checks, 6 on 14.00 / 15.00):
@@ -1198,7 +1364,8 @@ add swapped, run equal); the derive path (the forced prod as the original: `swap
 (it was refused `x87`); `dot2` the faddp before an integer load applied, run equal, an integer load before an fmul
 not-ready; `store3` refused x87-order on 13.10 (14.00 and 15.00: not-ready, their DAG orders the two fst); 13.10 only: `nest3` c st applied, b mem applied, zz not reached, runs equal;
 the fpreg search finds `c st` against the forced nest3 (bdiff 0); `across` x st PARTLY. x87drv.c prints every
-result with `%.17g`. The probe file: 36 / 36 on 13.10.3052 and 13.10.3077, 33 / 33 on 15.00 and 14.00 (the fpreg group skipped there).
+result with `%.17g`. The probe file: 36 / 36 on 13.10.3052 and 13.10.3077, 33 / 33 on 15.00 and 14.00 (the 13.10 fpreg
+group skipped there; 14.00 / 15.00's fpreg checks are tests/probes/c2force_x87.py, (d) above).
 
 **Real cases (Mount & Blade, cl 13.10.3052).** The near-miss rows of the M&B c2force batch (`work/c2force` of
 mountandblade-decomp) with an x87 refusal, plus 0x43bdb0 and 0x49ebd0, on today's M&B sources; every kind derived from
@@ -2037,8 +2204,9 @@ lines give. Each line is one of c2's own choices at that site:
   | refusal | what kept the call (inline.md) |
   |---|---|
   | `not a candidate` | InlCallTupleIsCandidate never passed the call to the inliner: no site is logged. A callee with `try` / `__try`, varargs, `__declspec(noinline)`, its address taken, self-recursion, a class returned by value with a destructor, unwind state into a caller without EH state, an indirect or virtual call. Reported for a `yes` whose callee our listing calls directly; otherwise `not reached` |
-  | `depth` | ShouldInlineCallTuple rejected it before the cost model: the site's depth above its limit (`#pragma inline_depth`; probe `deep`, `inline_depth(0)`) or the recursion limit |
-  | `il-path` | the callee is not compiled yet (a call-graph back edge, inline.md rule 7): c2 decides on its IL size and, on that path's accept, a dllimport test; neither is forced (a limit of this kind, not a claim that the site is illegal) |
+  | `depth` | ShouldInlineCallTuple rejected it before the cost model: the site's depth above its limit (`#pragma inline_depth`; probe `deep`, `inline_depth(0)`) or the recursion limit (17.00: also a dllimport callee c2 cannot inline) |
+  | `il-path` | the callee is not compiled yet (a call-graph back edge, inline.md rule 7): c2 decides on its IL size and, on that path's accept, a dllimport test; neither is forced (a limit of this kind, not a claim that the site is illegal). 17.00: also a callee whose bottom-up information this worker thread may not read deterministically (probe `odd` of inline64.c) |
+  | `budget` | 17.00 only: SICT had the callee's node, then refused before the cost model because the caller's IL is past c2's inlining budget (`[TLS+0xeadc] > 0x11170`) |
   | `later` | ICGD said yes (or was forced to), then GetCandidateInsertionPoint / GetInlinee / ShouldInlineInlinee / InlineInlinee kept the call: an `_alloca` callee (probe `al`), the callee's frame size, the IL budget |
 
   Why ICGD is the line: everything in it weighs code size against speed (c2 inlines the same callee at a cheaper
@@ -2081,7 +2249,8 @@ comparison, `--run`, the return-value review) is stock c2: with inline lines, c2
 without them first.
 
 **How [C].** Four entry hooks per build (table key `force.inline`: `top`, `sict`, `icgd`, `cc`, and `cand`, `node`,
-`nfl`), all four or none, added only to a compile whose directive file has an inline line:
+`nfl`; 17.00 also `layout`, `nodeat`, `nodeloc`), all four or none, added only to a compile whose directive file has an
+inline line:
 
 | build | Inline (`top`) | ShouldInlineCallTuple (`sict`, CANDIDATES in) | InlCallGraphDecision | ConsiderCandidate | callee node / flags |
 |---|---|---|---|---|---|
@@ -2089,6 +2258,7 @@ without them first.
 | 13.10.3077 | 107724b7 | 1078cf54 (eax) | 1078d1aa | 1078cfe9 | SYM+0x99 / +0x69 |
 | 14.00.50727.762 | 10b69110 | 10b69e90 (edi) | 10b6a040 | 10b69860 | SYM+0x88 / +0x50 |
 | 15.00.30729.1 | 510b00d0 | 510b0f20 (edi) | 510b10d0 | 510b0830 | SYM+0x88 / +0x50 |
+| 17.00.61030-x64 | 100969c0 | 1010bc30 (ecx) | 1010af70 | 1010b9a0 | ebx at the probe 1010bd2a (SYM+0x58) |
 
 At Inline's entry the DLL takes the function's name (`_CurFunc` names the inlinee while a copy is made, so it cannot
 be read later) and starts the numbering afresh. ConsiderCandidate's entry opens a site; SICT's entry names it (the
@@ -2101,6 +2271,20 @@ build: the four entries are the index's functions of those names, SICT reads `[c
 [..+8], 4` within its first 16 instructions, reads the node and flags offsets and calls ICGD, ConsiderCandidate calls
 SICT, and nothing branches into the displaced bytes. A traced compile with c2inline's hooks on these entries turns the
 inline lines off (`overlap a traced hook`).
+
+**cl 17.00 x64 [C]** (inline.md "cl 17.00 x64"). SICT is `__fastcall` with another layout, given by the table's
+`layout` (callee leaf at tuple+0x30, its kind byte at +0xc, the SYM at leaf+0x24, else [[leaf+0x24]+0xc]+4; depth and
+limit in stack words 1 and 2; the x86 defaults are 0x28, 8, 0x18, 0x18 / 8 / 0, words 2 and 3). The x86 test of a
+ready node (SYM flags) does not hold there: 17.00 uses a callee's call-graph node only when its worker thread may read
+the callee's bottom-up information deterministically. So a fifth point, a probe at SICT's `test ebx, ebx` (1010bd2a,
+after the depth and dllimport tests, before the budget test and ICGD; `nodeat`, `nodeloc`), reads the node SICT goes on
+with; a `yes` that SICT refused before ICGD is then `depth` (the probe not reached), `il-path` (node 0) or `budget` (a
+node and no cost model). The probe displaces `test ebx, ebx; je rel8; cmp ...` (the DLL re-encodes the `je`). c2
+compiles functions on 4 worker threads, so the DLL's inline state (the function's name, the site numbering, the open
+sites) is per thread: one block per thread ordinal, allocated on the thread's first Inline (the x86 builds have one);
+each function is inlined on one thread, so its numbering is the single-threaded one. Two uncached forced compiles of
+one directive file give the same code (inline64.c, 15 code sections). `--hookchk 17.00` also checks the layout's
+reads in SICT and that `nodeat` is a `test NODE, NODE; je` reached from SICT's entry with ICGD's call after it.
 
 **Order and stage interactions.**
 - **Top-down decisions inside one compile.** Inlining a site adds its body's sites (weighed at depth D+1, rule 6) and
@@ -2144,6 +2328,15 @@ stock it read as REVIEW). When the calls or branches still differ after the inli
 derived, but the inline lines are forced, reported and written (`# NOT ELIGIBLE for the other kinds, with the inline
 lines forced`; verdict STUCK, not exit 4).
 
+**Validation (x64).** tests/probes/c2force64.py `c2force64_inline_tests` (tests/data/c2force/inline64.c, inlinedrv64.c;
+inline.c's `big` is inlined by 17.00's cost model, inline64.c's 40-store one is not, and the back edge even -> odd
+gives an IL-size site): every outcome below as on x86 plus `odd yes` REFUSED il-path; the forced object (two calls add1
+once, callbig no call, callfi calls fi, nest calls add1 once); the run (80 lines EQUAL); the written file (4 lines, 4
+`# REFUSED:`); two uncached forced compiles give the same code; the derive from a forced object's listing alone finds
+`inline two add1#2 no` (3 trials) and `inline callbig big#1 yes` (2), both MATCH. two's MATCH needs the call review's
+unforced side to be the inline-only compile: against stock (no call) the forced code's rdx at the add1 call read as
+REVIEW.
+
 **Validation.** tests/probes/c2force_inline.py (tests/data/c2force/inline.c, inlinedrv.c), identical on 13.10.3052,
 13.10.3077, 14.00 and 15.00: the outcomes in the report above, the forced listing (two calls add1 once, callbig no
 longer calls big, callfi calls fi, nest calls add1 once), the run (70 lines EQUAL), the written file (4 lines, 3
@@ -2171,10 +2364,11 @@ version (bdiff first) had rejected this line (bdiff 92 -> 127 before the registe
 iterator `operator-` that lowered bdiff to 82 with two calls more: the reasons for the final score.
 
 **Limits.**
-- **cl 17.00 x64: not ported.** Its SICT has another shape (CANDIDATES in ecx, the callee leaf at tuple+0x30, its
-  kind at +0xc, the SYM at +0x24, the depth in stack argument 1), and 17.00's c2 compiles functions on worker threads,
-  so the DLL's per-function inline state (one site stack, one numbering) would have to be per thread; the x64 c2force
-  (`main64`) also has no phase that runs a kind before the base compile. Both are work, not a blocker.
+- **cl 17.00 x64** (main64): inline lines are given as on x86 (`--force inline:...`, `inlinelog:`, a directive file),
+  or derived first when nothing is given and there is an original (`--image` / `--asm-vs`; derive_inline64: the x86
+  candidates, scored by (calls apart, x64metrics' shape, edits), no source lines); the registers, slots and colours
+  are then derived on the compile with the inline lines (C2FORCE_MORE). There is no `--derive KINDS` on x64 and no
+  `--minimize` / `--rounds`; a site's `line` is the call's line relative to the function as on x86.
 - `yes` on an `il-path` site (a call-graph back edge) is refused: forcing it would mean entering SICT's IL-size path
   past its budget while keeping its dllimport test.
 - A line changes only the function it names; a callee's out-of-line body changes the size its callers weigh (above).
@@ -2196,6 +2390,8 @@ uv run tools/c2force.py --c2 17.00 lifted.cpp --func FUN_<va> --directives FUN_<
 uv run tools/c2force.py --hookchk 17.00
 ```
 
+Inline lines (`inline FUNC PATH yes|no`, `--force inline:...`, `--force inlinelog:`) as on x86: "Inline decisions"
+above (its x64 paragraphs); derived first, before the registers, when an original is given and nothing is forced.
 Options as on x86, plus `--image EXE --va VA [--size N]` (the original's bytes: x64check's compare, relocations
 resolved, and x64metrics' edits / shape / mapcost), `--asm-vs FILE` (an original listing, rows `+0x0000  mnem ops`),
 `--max-compiles N` (the derive search, 30), `--write-directives FILE`. `--run` links with stock cl 17.00 x64 and an
@@ -2330,8 +2526,14 @@ callee-saved register its unwind data does not save. Files: in work/ (batch.py, 
   window stealing of NColTryToImproveAllocation, NColMakePhysregAvail's forced spills and the regions that get no
   register are not forced; nor are values NColor never sees (fixed / pre-assigned registers of the IL, the
   emitter's scratch registers).
-- The derive search is greedy (one move at a time on top of the kept ones, all moves together first); two moves that
-  only help together and that refuse alone are found only by the all-at-once trial.
+- The derive search is greedy (one move at a time on top of the kept ones, all moves together first). Two moves that
+  only help together and that refuse alone are tried by the pair trials (`--pairs N`, section "Pair trials" under
+  the derive): the moves its steps proposed and did not keep, in pairs on top of the kept ones, and a move refused
+  `interferes` with the move of the candidate holding its register to the register the refused one kept; a kept
+  pair starts the greedy steps again. What the pair trials cannot reach is a move the register map never proposes:
+  x64metrics' regpairs is one map for the whole function (`our register -> the original's` by vote), so a value
+  that the original keeps elsewhere while the majority of its register's uses agree is never a candidate (a test
+  function with b$1, y$1 and z$1 in ebx, the original with y$1 in edi: ebx -> ebx wins the vote, no move names y$1).
 - Stack slots: the next section (M2 on x64).
 
 ## x64 slots: cl 17.00 StackPack (milestone 2 on x64)
