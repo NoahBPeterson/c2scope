@@ -4265,6 +4265,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                                ccache.file_sha(os.path.join(TBIN, "c2trace.dll")), "trace"] +
                    (["force", open(ff, errors="replace").read()] if ff else []))
     hit = ccache.get(k)
+    ccache.disk_guard(d)            # a full disk truncates logs, listings and objects without an error: stop first
     t0 = time.time()
     STATS["cached" if hit else "compiles"] += 1
     if hit:
@@ -4301,6 +4302,16 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
             # closing `# end seq` line (its process killed with the caller's: a truncated 5 MB of 100 MB was cached
             # and replayed as a trace without the function, M&B 0x4caa40)
             ccache.put(k, {"log": log, "asm": asm, "obj": obj}, {"rc": rc, "out": out, "src": os.path.abspath(src)})
+        ccache.disk_guard(d, when="after a compile")
+        if os.path.exists(log) and rc == 0 and not _log_ended(log):
+            # cl succeeded but the trace has no closing `# end seq` line: truncated (a full disk; M&B's RunPod run
+            # read such logs as traces without the function, 26 garbage rows). Not a result.
+            msg = ("the trace log %s has no closing `# end seq` line although cl succeeded: truncated (a full disk?); "
+                   "not read" % log)
+            sys.stderr.write("c2trace: " + msg + "\n")
+            print("# ERROR " + msg)
+            sys.stdout.flush()
+            sys.exit(2)
     STATS["seconds"] += time.time() - t0
     if not os.path.exists(log):
         sys.stdout.write(out)

@@ -13,6 +13,9 @@ Size cap: CCACHE_MAX_GB (default 20). At most once a minute (across processes) a
 is over the cap, removes the least recently used entries (a hit refreshes an entry's time) down to 80% of the cap.
 Trace logs are large (up to hundreds of MB), so an uncapped cache filled the disk within a day.
 
+A disk under the C2_MIN_FREE_GB floor (default 2) stops a traced compile with an error (status 28) before it runs and
+after it ran, rather than let truncated output pass as a result (disk_guard).
+
 A compile that died with an internal compiler error (C1001 in the stored output) is never stored, and an entry
 holding one is a miss: a traced c2 can crash for reasons the key does not cover (the compile server's copy of the
 tracer, a transient failure there). One such crash at 09:24 on 2026-11-19 was replayed by every later run of
@@ -117,11 +120,17 @@ def put(k, files, info):
     d = os.path.join(DIR, k)
     tmp = d + ".tmp%d" % os.getpid()
     shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp)
-    for name, path in files.items():
-        if path and os.path.exists(path):
-            shutil.copy(path, os.path.join(tmp, name))
-    json.dump(info, open(os.path.join(tmp, "meta.json"), "w"))
+    try:
+        os.makedirs(tmp)
+        for name, path in files.items():
+            if path and os.path.exists(path):
+                shutil.copy(path, os.path.join(tmp, name))
+        with open(os.path.join(tmp, "meta.json"), "w") as f:
+            json.dump(info, f)
+    except OSError:                   # a full disk: no entry (a partial one would be replayed as a result)
+        shutil.rmtree(tmp, ignore_errors=True)
+        disk_guard(d, when="storing a cache entry")
+        return None
     shutil.rmtree(d, ignore_errors=True)
     try:
         os.rename(tmp, d)
@@ -129,6 +138,70 @@ def put(k, files, info):
         shutil.rmtree(tmp, ignore_errors=True)
     maybe_prune()
     return d
+
+
+class DiskFull(SystemExit):
+    """Raised (as a SystemExit, so no caller's `except Exception` swallows it) when a disk holding compile output is
+    below the free-space floor."""
+
+
+def min_free():
+    """The free-space floor in bytes: C2_MIN_FREE_GB, default 2. A RunPod run filled its 40 GB disk with kept trial
+    directories, this cache and wine prefixes, and 26 rows came out as garbage without an error (M&B, 2026-12-03):
+    cl and the tracer write truncated files when the disk is full, and nothing downstream noticed."""
+    try:
+        return float(os.environ.get("C2_MIN_FREE_GB", "2")) * 1e9
+    except ValueError:
+        return 2e9
+
+
+def disk_guard(*paths, when="before a compile"):
+    """Exit loudly (DiskFull, status 28 = ENOSPC) when the disk of any of paths (or of the cache) has less free space
+    than min_free(). Prunes this cache once first when the cache's own disk is the short one."""
+    floor = min_free()
+    if floor <= 0:
+        return
+    seen = set()
+    for p in list(paths) + [DIR]:
+        q = p
+        while q and not os.path.exists(q):
+            q = os.path.dirname(q)
+        if not q:
+            continue
+        try:
+            st = os.stat(q)
+            if st.st_dev in seen:
+                continue
+            seen.add(st.st_dev)
+            free = shutil.disk_usage(q).free
+            if free < floor and os.path.isdir(DIR) and os.stat(DIR).st_dev == st.st_dev:
+                # prune only what reaches the floor (with as much again to spare), and only when the cache can reach it
+                # at all: a floor no prune can meet empties nothing
+                total, short = total_bytes(), floor - free
+                if total >= short:
+                    prune(max(0, (total - 2 * short) / 0.8))
+                    free = shutil.disk_usage(q).free
+        except OSError:
+            continue
+        if free < floor:
+            msg = ("disk full: %.2f GB free on the disk of %s (%s), under the C2_MIN_FREE_GB floor of %.1f GB; "
+                   "stopping rather than reading truncated compile output. Free space (work/cache: `uv run "
+                   "tools/ccache.py prune`; kept --keep directories: c2force --slim) and rerun"
+                   % (free / 1e9, q, when, floor / 1e9))
+            sys.stderr.write("c2trace: " + msg + "\n")
+            print("# ERROR " + msg)
+            sys.stdout.flush()
+            raise DiskFull(28)
+
+
+def total_bytes():
+    total = 0
+    for name in os.listdir(DIR) if os.path.isdir(DIR) else []:
+        try:
+            total += sum(e.stat().st_size for e in os.scandir(os.path.join(DIR, name)) if e.is_file())
+        except OSError:
+            continue
+    return total
 
 
 def max_bytes():

@@ -128,7 +128,7 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # benefit and is coloured (`unspill FUNC k0`: the zero loaded once, `xor ebx, ebx`)
     prio    FUNC VAR[#k] MODE       # x86 Color's pop order: MODE first | last | before:OTHER | after:OTHER | N. The
                                     # order two webs wanting one register get it in; usually one prio line explains
-                                    # two reg lines (`--derive ...,prio`, opt-in, tries `prio V before:C` for `reg V R`, C the
+                                    # two reg lines (kind prio, in the default under its guard, tries `prio V before:C` for `reg V R`, C the
                                     # web that took R). Splits follow from the order (no directive of their own)
     riscify FUNC K REG|none         # cl 13.10: Riscify's K-th GetReg call (the R rows of `c2trace.py scratch`) gives
                                     # the split-off load REG, or no split; refused reserved / busy / byte / reset

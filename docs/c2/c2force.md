@@ -35,11 +35,11 @@ Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Con
 "Pop order" below), `riscify:K=REG|none` (13.10's Riscify, "Riscify" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
 `headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below), `inline:[CALLER,]PATH=yes|no` / `inlinelog:` ("Inline
 decisions" below),
-`--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,slot,colour,unspill,scratch,order,fpreg,spill`; `prio` and `riscify` are opt-in, see "Pop order" and "Riscify"; given with `--directives` /
+`--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,prio,slot,colour,unspill,scratch,order,fpreg,spill`; `prio` under its guard ("Pop order"), `riscify` opt-in ("Riscify"); given with `--directives` /
 `--force` it
 derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
-DRIVER.c`, `--keep DIR`, `--c2 BUILD`, and cl arguments after `--`. Compiles run locally (a compile server's
+DRIVER.c`, `--keep DIR` (`--slim`: each trial compile's trace log deleted once read, only `base/` and `forced/` keep theirs; C2FORCE_SLIM=1 the same), `--c2 BUILD`, and cl arguments after `--`. A disk under C2_MIN_FREE_GB (default 2) free stops every traced compile with `# ERROR disk full` (exit 28) before and after it runs, and a trace log cl wrote without its closing line is an error: a full disk truncates output without one (M&B's RunPod run, 26 garbage rows). Compiles run locally (a compile server's
 c2trace.dll may predate the force code).
 
 `--write-directives FILE` is rewritten after the forced compile without the directives that did nothing there
@@ -341,7 +341,7 @@ against 0xe0) and the x87 tan block (the 2026-11-18 notes), not the zero.
 # pop v ahead of w (v then takes the register w took); check the program
 uv run tools/c2force.py --c2 15.00 tests/data/c2force/prio.c --func f --force prio:v=before:w \
     --run tests/data/c2force/priodrv.c
-# the derive replaces a reg line by the pop order that explains it (`--derive ...,prio`; opt-in)
+# the derive replaces a reg line by the pop order that explains it (kind prio, in the default)
 uv run tools/c2force.py --c2 15.00 near.cpp --func F --asm-vs orig.s --derive reg,prio -- ...
 ```
 
@@ -409,7 +409,7 @@ reached too (`fpreg st` is `prio first` plus a benefit of at least 1); on 13.10 
   than 2 references);
 - `not reached`: no web of that name went through SpillObvious (reason from the unforced `regs`, as for `spill`).
 
-**Derive (kind `prio`, opt-in since 2026-12-03 after 0x00d9d420 below, right after `reg`).** For each derived reg line `reg FUNC V REG` whose web got
+**Derive (kind `prio`, in the default under the prio guard below, right after `reg`).** For each derived reg line `reg FUNC V REG` whose web got
 another register unforced and whose REG an earlier colouring took (holder: the colouring that listed V as a
 neighbour and got REG, as for an `interferes` refusal), the candidate is `prio FUNC V before:C`, C that holder (the
 `need 'V>C'` question of rasim). Each is tried **in place of its reg line**, one forced compile on top of every other
@@ -478,6 +478,18 @@ lines explain), and the split point sets' layout per build is not read. **[I]**
 
 So on these rows the pop order replaces register lines (one prio line standing for two or more registers) more often
 than it improves the score: the register differences they keep are mostly not pop-order differences.
+
+**The prio guard (2026-12-03; prio back in the default derive).** A prio line is kept at its own stage when the
+code is no further from the original, but the kinds after it then start from another place, and the run can end
+worse than without it (00d9d420 above). So a derive with prio that keeps a prio line and ends short of bdiff 0 is
+made again without the prio kind (its report in KEEP/prio-guard/noprio.txt, its keep dir KEEP/noprio), and the
+closer end (bdiff, then rdiff; a tie keeps the prio run) is the result: its report, its `--write-directives` file,
+its `--json` record with `prio_guard` {prio_lines, twin: {bdiff, rdiff, verdict, exit}, kept: prio | noprio}, and its
+forced compile in KEEP/forced (the prio run's moved to KEEP/forced.prio). A run that keeps no prio line, or ends at
+bdiff 0, is not made twice. C2FORCE_PRIO_GUARD=0 turns it off. Spore 00d9d420 (cl 15.00, the source as of
+2026-12-03): without the guard 116 / 85 with 5 prio lines; with it the no-prio run's 110 / 84 is the result (the
+second run 42 s on top of 65). The first real win of the kind: M&B decode_utf8 0x487b00, closed by one `prio cnt
+before:out_len` line (F34, 2026-12-03).
 
 ## Slots (milestone 2): `slot FUNC VAR OFF`
 
@@ -676,7 +688,7 @@ riscify call K busy B byte Y cursor C got R0 -> R` (`want R: why` when refused).
 ebx; the cursor moves to ebx's entry`, `applied ... already` (c2's own), `REFUSED (...)`, `not reached` (no call K:
 /O2 or /Ot only, `_PogoFlag != 1`).
 
-**Derive (kind `riscify`, opt-in (not yet measured on real rows), 13.10 only, after `scratch`).** A scratch trace with the origin events
+**Derive (kind `riscify`, opt-in (`--derive ...,riscify`; M&B F34: no row closed by it), 13.10 only, after `scratch`).** A scratch trace with the origin events
 (c2scratch.riscify_calls) on the compile with every earlier line forced; for each call whose split the final code
 keeps (temps made, a listing offset), the original's register at the aligned instruction (c2scratch.orig_regs, the
 scratch derive's alignment); each call whose register differs is tried as `riscify FUNC K REG` on top of the kept

@@ -52,6 +52,12 @@ that takes its register from a Color web gets a trial `reg` line for that web. A
 quotes schedwant's WANTED perturbations of the stock compile (source levers; --json `source_levers`). Every command
 a hint quotes names the build (`--c2 B`).
 
+--slim              delete each trial compile's trace log (tens of MB) once it is read; KEEP/base and KEEP/forced keep
+                    theirs (C2FORCE_SLIM=1 the same). A disk under C2_MIN_FREE_GB (default 2) free stops any traced
+                    compile with `# ERROR disk full` (exit 28): a full disk truncates cl's output without an error.
+prio guard          a derive with prio (a default kind) that keeps a prio line and ends short of bdiff 0 is made again
+                    without prio, and the closer end is the result (`# prio guard:` lines; --json `prio_guard`; the
+                    other run in KEEP/noprio or KEEP/forced.prio). C2FORCE_PRIO_GUARD=0 turns it off.
 --pairs N           the pair trials (default 6; 0 = off): after each derive search (the reg web search, colour
                     membership, unspill, fpreg, spill) and after the leave-out checks (per kind: the derived lines
                     left out), the top N moves not kept alone are tried in pairs on top of the kept ones (at most 15
@@ -85,7 +91,7 @@ missing return value or argument. An x64 run (cl 17.00) ends 0, or 7 for the sam
 Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
 source exists for them. Do not submit or land it as a match.
 """
-import argparse, bisect, collections, difflib, json, os, re, subprocess, sys, tempfile, time
+import argparse, bisect, collections, difflib, json, os, re, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2regs, tsweep, msvc
 
@@ -1617,6 +1623,51 @@ def compile_failed(out, rc, keep):
     sys.exit(2)
 
 
+SLIM = []                           # --slim / C2FORCE_SLIM=1: [the run's keep root]
+
+
+def set_slim(on, keep):
+    """--slim: a trial compile's trace log (tens of MB: c2trace.log, the .pdb) is deleted once it is read; only the
+    keep root's base/ and forced/ keep theirs, and the listings, objects and directive files stay everywhere. A
+    derive kept 0.2 to 2 GB a row without it (M&B's RunPod run: 18 GB across workers filled the disk)."""
+    del SLIM[:]
+    if on or os.environ.get("C2FORCE_SLIM", "") not in ("", "0"):
+        SLIM.append(os.path.realpath(keep))
+        import atexit
+        atexit.register(slim_sweep, SLIM[0])
+        os.environ["C2FORCE_SLIM"] = "1"            # a nested c2force (--rounds' rounds) is slim too
+
+
+def _slim_keep(d, root):
+    d = os.path.realpath(d)
+    return d in (root, os.path.join(root, "base"), os.path.join(root, "forced"))
+
+
+def slim_dir(d):
+    """Under --slim: drop d's trace log and .pdb, unless d is the root's base/ or forced/."""
+    if not SLIM or _slim_keep(d, SLIM[0]):
+        return
+    for f in os.listdir(d) if os.path.isdir(d) else []:
+        if f == "c2trace.log" or f.endswith(".pdb"):
+            try:
+                os.remove(os.path.join(d, f))
+            except OSError:
+                pass
+
+
+def slim_sweep(root):
+    """At exit under --slim: every trace log and .pdb under root but base/'s and forced/'s (the ones compile_one did
+    not drop: the reviews', schedwant's)."""
+    for d, _dirs, files in os.walk(root):
+        if not _slim_keep(d, root) and any(f == "c2trace.log" or f.endswith(".pdb") for f in files):
+            for f in files:
+                if f == "c2trace.log" or f.endswith(".pdb"):
+                    try:
+                        os.remove(os.path.join(d, f))
+                    except OSError:
+                        pass
+
+
 def compile_one(src, cl, keep, func, directives=None, more=()):
     """A traced regs compile; with directives (reg tuples, then `more`: whole slot / order lines), forced.
     -> (log, asm path, obj path)."""
@@ -1633,6 +1684,7 @@ def compile_one(src, cl, keep, func, directives=None, more=()):
         if path:
             os.environ["C2FORCE"] = path            # (compile_failed names the directive file from it)
         compile_failed(out, rc, keep)
+    slim_dir(keep)
     stem = os.path.splitext(os.path.basename(src))[0]
     return log, os.path.join(keep, stem + ".asm"), os.path.join(keep, stem + ".obj")
 
@@ -5993,6 +6045,7 @@ def compile64(src, cl, keep, directives=None, slots=(), colours=(), more=()):
         if path:
             os.environ["C2FORCE"] = path            # (compile_failed names the directive file from it)
         compile_failed(out, rc, keep)
+    slim_dir(keep)
     stem = os.path.splitext(os.path.basename(src))[0]
     return log, os.path.join(keep, stem + ".obj")
 
@@ -6708,6 +6761,8 @@ def main64(argv):
     ap.add_argument("--write-directives", help="write the directives used (given or derived) to FILE, the C2FORCE "
                     "format: the file to check in beside the source and give to --directives")
     ap.add_argument("--keep")
+    ap.add_argument("--slim", action="store_true", help="delete each trial compile's trace log (tens of MB) once "
+                    "it is read; base/ and forced/ keep theirs, listings and objects stay (C2FORCE_SLIM=1 the same)")
     ap.add_argument("--json", metavar="FILE", help="the run's record (main writes it): verdict MATCH / STUCK / REVIEW "
                     "(or DONE without an original), edits, return_review, call_review, pairs")
     ap.add_argument("--pairs", type=int, default=6, metavar="N", help="deriving: after each search's greedy steps, "
@@ -6718,6 +6773,7 @@ def main64(argv):
     a = ap.parse_args(tool)
     set_pairs(a.pairs)
     keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force64_")
+    set_slim(a.slim, keep)
     src = os.path.abspath(a.src)
     pe = orig = None
     if a.image:
@@ -7204,10 +7260,10 @@ def note_lines(notes):
 # inline first: it decides the IL every other kind is named on ("Inline")
 DERIVE_KINDS = ("inline", "swap", "reg", "prio", "slot", "colour", "unspill", "scratch", "riscify", "flow", "order",
                 "fpreg", "spill")
-# prio and riscify are opt-in (--derive ...,prio / ...,riscify): on Spore 0x00d9d420 the prio derive ended worse than
-# without it (bdiff 110 -> 116; the later reg pair stage had found a better set), and riscify is not yet measured on
-# real rows (c2force.md "Pop order", "Riscify").
-DERIVE_DEFAULT = ("inline", "swap", "reg", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
+# prio is in the default under its guard (run_prio_guard: a run whose prio lines end worse than the same run without
+# prio takes the other; Spore 0x00d9d420 ended 116 against 110 without the guard). riscify is opt-in (--derive
+# ...,riscify): no row closed by it yet (M&B F34, 2026-12-03; c2force.md "Riscify").
+DERIVE_DEFAULT = ("inline", "swap", "reg", "prio", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
 
 
 def derive_kinds(text):
@@ -7425,6 +7481,106 @@ def run_rounds(a, tool, cl, ap):
     return code
 
 
+def prio_guarded(a, asked):
+    """The prio guard applies: deriving from an original with prio among the kinds, x86 with a spill point, and not
+    inside a guard's own run (C2FORCE_PRIO_GUARD=0)."""
+    return bool(a.asm_vs and "prio" in asked and (not (a.force or a.directives) or a.derive) and
+                os.environ.get("C2FORCE_PRIO_GUARD", "1") != "0" and c2trace.force_point("spill") and
+                not (a.target and "prio" not in TARGETS[a.target]["kinds"]))
+
+
+def _guard_rec(jf, wf):
+    try:
+        rec = json.load(open(jf))
+    except (OSError, ValueError):
+        rec = {}
+    lines = file_lines(wf) if os.path.exists(wf) else []
+    return rec, lines
+
+
+def run_prio_guard(a, tool, cl, ap, asked):
+    """The prio guard (docs/c2/c2force.md "Pop order"): a prio line is kept at its own stage when the code is no
+    further from the original, but the kinds after it then search from another place, and can end worse than they
+    would without it (Spore 0x00d9d420: prio 129 -> 121, the run's end 116 against 110 without prio). So the run is
+    made as asked; when it ends short of bdiff 0 with a prio line in its file, it is made again without the prio kind,
+    and the better end (bdiff, then rdiff; a tie keeps the prio run) is the result: its report, its file
+    (--write-directives), its --json record (with `prio_guard`), its forced compile in KEEP/forced (the other's beside
+    it: forced.prio or noprio/). A run with prio is never worse than one without."""
+    keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force_")
+    g = os.path.join(keep, "prio-guard")
+    os.makedirs(g, exist_ok=True)
+    base = strip_options(tool, {"--write-directives", "--json", "--keep", "--derive"}, ap)
+    env = dict(os.environ, C2FORCE_PRIO_GUARD="0")
+    me = [sys.executable, os.path.abspath(__file__)]
+    t0 = time.time()
+    jA = os.path.join(g, "prio.json")
+    wA = os.path.abspath(a.write_directives) if a.write_directives else os.path.join(g, "prio.c2force")
+    for f in (jA,) + (() if a.write_directives else (wA,)):
+        if os.path.exists(f):
+            os.remove(f)
+    sys.stdout.flush()
+    rA = subprocess.run(me + base + ["--derive", ",".join(asked), "--keep", keep, "--json", jA,
+                                     "--write-directives", wA, "--"] + cl, env=env)
+    recA, linesA = _guard_rec(jA, wA)
+    pl = [x for x in linesA if x.startswith("prio ")]
+    res = dict(rec=recA, file=wA, code=rA.returncode, which="prio")
+    guard = dict(prio_lines=pl, twin=None)
+    scA = (recA.get("bdiff"), recA.get("rdiff") or 0)
+    if pl and recA.get("verdict") == "STUCK" and scA[0]:
+        left = None if a.budget is None else a.budget - (time.time() - t0)
+        if left is not None and left < 1:
+            print("# prio guard: no run without prio (the --budget deadline); the prio run's result stands")
+            guard["twin"] = "skipped: budget"
+        else:
+            kinds = [k for k in asked if k != "prio"]
+            kB = os.path.join(keep, "noprio")
+            jB, wB = os.path.join(g, "noprio.json"), os.path.join(g, "noprio.c2force")
+            for f in (jB, wB):
+                if os.path.exists(f):
+                    os.remove(f)
+            argsB = strip_options(base, {"--budget"}, ap) + (["--budget", "%.1f" % left] if left is not None else [])
+            print("# prio guard: the run kept %d prio line(s) and ends at bdiff %d rdiff %d: the same run without "
+                  "prio (--derive %s; report in %s)" % (len(pl), scA[0], scA[1], ",".join(kinds),
+                                                         os.path.join(g, "noprio.txt")))
+            sys.stdout.flush()
+            with open(os.path.join(g, "noprio.txt"), "w") as out:
+                rB = subprocess.run(me + argsB + ["--derive", ",".join(kinds), "--keep", kB, "--json", jB,
+                                                  "--write-directives", wB, "--"] + cl, env=env, stdout=out,
+                                    stderr=subprocess.STDOUT)
+            recB, _ = _guard_rec(jB, wB)
+            scB = (recB.get("bdiff"), recB.get("rdiff") or 0)
+            guard["twin"] = dict(bdiff=scB[0], rdiff=scB[1], verdict=recB.get("verdict"), exit=rB.returncode)
+            if scB[0] is not None and rB.returncode in (EXIT["MATCH"], EXIT["STUCK"], EXIT["REVIEW"]) and scB < scA:
+                print("# prio guard: without prio the run ends closer (bdiff %d rdiff %d against %d %d): its result "
+                      "is the run's; its report:" % (scB[0], scB[1], scA[0], scA[1]))
+                sys.stdout.write(open(os.path.join(g, "noprio.txt"), errors="replace").read())
+                fa, fb = os.path.join(keep, "forced"), os.path.join(kB, "forced")
+                if os.path.isdir(fa) and os.path.isdir(fb):
+                    if os.path.isdir(fa + ".prio"):
+                        shutil.rmtree(fa + ".prio")
+                    os.rename(fa, fa + ".prio")
+                    shutil.copytree(fb, fa)
+                res = dict(rec=recB, file=wB, code=rB.returncode, which="noprio")
+            else:
+                print("# prio guard: without prio bdiff %s rdiff %s (exit %d): the prio run's result stands" % (
+                    scB[0], scB[1], rB.returncode))
+    guard["kept"] = res["which"]
+    if a.write_directives and res["which"] == "noprio" and os.path.exists(res["file"]):
+        shutil.copy(res["file"], a.write_directives)
+        print("# prio guard: the no-prio run's directives written to %s" % a.write_directives)
+    JSON.clear()
+    JSON.update(res["rec"])
+    JSON["prio_guard"] = guard
+    if a.write_directives:
+        JSON["file"] = a.write_directives
+    v = res["rec"].get("verdict")
+    if guard["twin"] and v:
+        print("# verdict: %s (exit %d)%s (prio guard: the %s run)" % (
+            v, res["code"], ": bdiff %d" % res["rec"]["bdiff"] if v == "STUCK" else "",
+            "prio" if res["which"] == "prio" else "no-prio"))
+    return res["code"]
+
+
 def main(argv):
     """_main, with the --json record written however the run ends: a verdict, a usage error, a failed compile; stdout
     names the build in every quoted command (HintBuild) while it runs."""
@@ -7608,6 +7764,8 @@ def _main(argv):
     ap.add_argument("--asm-func")
     ap.add_argument("--run", help="DRIVER.c: link both objects with it, run, compare the outputs")
     ap.add_argument("--keep")
+    ap.add_argument("--slim", action="store_true", help="delete each trial compile's trace log (tens of MB) once "
+                    "it is read; base/ and forced/ keep theirs, listings and objects stay (C2FORCE_SLIM=1 the same)")
     ap.add_argument("--write-directives", help="write the directives used (given or derived) to FILE (C2FORCE format)")
     ap.add_argument("--minimize", action="store_true", help="with --asm-vs and --write-directives, when the forced "
                     "compile is the original's: leave out every directive (and order-chain node) the match does not "
@@ -7665,6 +7823,10 @@ def _main(argv):
     if a.revise and not ((a.directives or a.force) and a.derive):
         sys.exit("c2force: --revise needs --directives (or --force) and --derive: it judges the given lines with "
                  "the derived ones")
+    if prio_guarded(a, asked):
+        if (a.rounds or 1) > 1 and (a.directives or a.force) and not a.derive:
+            sys.exit("c2force: --rounds with --directives / --force needs --derive (the kinds each round derives)")
+        return run_prio_guard(a, tool, cl, ap, asked)
     if (a.rounds or 1) > 1:
         if not a.asm_vs:
             sys.exit("c2force: --rounds needs --asm-vs (each round derives from the original)")
@@ -7674,6 +7836,7 @@ def _main(argv):
     if not c2trace.force_point("reg"):
         sys.exit("c2force: c2 %s has no register decision point in its build table (\"force\")" % c2trace.c2build.name())
     keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force_")
+    set_slim(a.slim, keep)
     src = os.path.abspath(a.src)
     if re.fullmatch(r"@?0x[0-9a-fA-F]+", a.func):
         # --func 0xVA: the function the source marks with that address (`// @ 0xVA` before its definition)

@@ -123,12 +123,37 @@ def c2force_prio_tests():
            bool(_re.search(r"left out: reg _f w edi", out)), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M)),
            bool(_re.search(r"with these priorities forced", out))),
           (["prio _f v before:w"], True, True, True))
-    # every default kind plus prio (opt-in since 2026-12-03): prio still fits in with the rest
-    out = _c2pr(src, "--func", "f", "--asm-vs", orig, "--derive",
-                "inline,swap,reg,prio,slot,colour,unspill,scratch,order,fpreg,spill", *sse)
-    check("c2force prio: the default derive plus prio ends MATCH with the prio line",
-          (bool(_re.search(r"^  prio v\s+before:w\s+applied", out, _re.M)), bool(_re.search(r"verdict: MATCH", out))),
-          (True, True))
-
+    # the default derive (prio is a default kind, under its guard): MATCH with the prio line, no second run
+    jf = os.path.join(d, "g.json")
+    out = _c2pr(src, "--func", "f", "--asm-vs", orig, "--json", jf, *sse)
+    import json as _json
+    g = _json.load(open(jf)).get("prio_guard") or {}
+    check("c2force prio: the default derive ends MATCH with the prio line; the prio guard has nothing to compare",
+          (bool(_re.search(r"^  prio v\s+before:w\s+applied", out, _re.M)), bool(_re.search(r"verdict: MATCH", out)),
+           g.get("kept"), g.get("twin")),
+          (True, True, "prio", None))
+    # the guard's second run: an original one instruction away (a `cld` before the ret) ends STUCK with the prio line
+    # kept, so the same run without prio is made; it ends no closer, and the prio run stands
+    lines = open(orig).read().splitlines()
+    lines.insert(len(lines) - 1, lines[-1].split()[0] + " cld")
+    bad = os.path.join(d, "orig_cld.s")
+    open(bad, "w").write("\n".join(lines) + "\n")
+    kb = _tf.mkdtemp(prefix="c2force_prio5_")
+    out = _c2pr(src, "--func", "f", "--asm-vs", bad, "--json", jf, "--keep", kb, "--slim", *sse)
+    g = _json.load(open(jf)).get("prio_guard") or {}
+    logs = sorted(os.path.relpath(os.path.join(r_, f), kb) for r_, _ds, fs in os.walk(kb) for f in fs
+                  if f == "c2trace.log")
+    check("c2force prio guard: STUCK with a prio line -> the no-prio run (KEEP/noprio), no closer: the prio run "
+          "stands; --slim: only base/ and forced/ (of each run) keep a trace log",
+          (bool(_re.search(r"# prio guard: without prio bdiff 1 rdiff \d+ \(exit 5\): the prio run's result stands",
+                           out)), g.get("kept"), (g.get("twin") or {}).get("verdict"), logs),
+          (True, "prio", "STUCK", ["base/c2trace.log", "forced/c2trace.log", os.path.join("noprio", "base", "c2trace.log"),
+                                   os.path.join("noprio", "forced", "c2trace.log")]))
+    # a disk under the free-space floor: no compile, `# ERROR disk full`, exit 28
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "f", "--keep",
+                 _tf.mkdtemp(prefix="c2force_prio6_")] + sse, capture_output=True, text=True, cwd=HERE,
+                env=dict(os.environ, C2_MIN_FREE_GB="1e9"))
+    check("c2trace disk guard: C2_MIN_FREE_GB above the free space stops the compile (# ERROR disk full, exit 28)",
+          (r.returncode, "# ERROR disk full" in r.stdout), (28, True))
 
 c2force_prio_tests()
