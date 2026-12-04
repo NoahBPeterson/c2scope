@@ -2284,6 +2284,10 @@ class Lifter:
                     self.emit(k, "OPASSIGN", ["%s:1008" % self.var_written(k, "rax")],
                               ["%s:1004" % self.var_read(k, "rax")])
                     continue
+                if m in ("cwde",):                       # eax = (int)(short)ax
+                    self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "rax")],
+                              ["%s:1002" % self.var_read(k, "rax")])
+                    continue
                 if k in self.tls_addr:
                     self.emit(k, "OPASSIGN", [self.dst(k, ops[0])], ["?gta_%x@@3HA:1008" % self.tls_addr[k]])
                     continue
