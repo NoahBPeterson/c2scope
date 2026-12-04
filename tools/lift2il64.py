@@ -2728,6 +2728,20 @@ class Lifter:
             self.emit(k, "OPASSIGN", [d], [self.frame_name(fo, "1008")], "s0=&")
             return
         ty = d.rsplit(":", 1)[1]
+        if self.opts.get("leamul") and base and idx and canon(base) == canon(idx) and m.scale in (2, 4, 8):
+            # `lea r, [x + x*2]` is cl's `x * 3` (x*5, x*9: an index times a 24/40/72-byte element). Lifted as a
+            # shift and an add, cl compiled it back as a 32-bit add (`mov eax, ecx; add rax, rax; add eax, ecx`);
+            # fo4decomp stepper `mulfold` undid it per line (0x140ca6040). A reading, not the default: 8 functions
+            # with the lea, 7 equal, 1 worse (0x140031f30 125 -> 130) as the default. 2026-12-05
+            ct = "1004" if ty == "2004" else ty
+            xv = "%s:%s" % (self.var_read(k, canon(base)), ty)
+            if m.disp:
+                t = self.temp(ty)
+                self.emit(k, "imul", [t], [xv, "%d:%s" % (m.scale + 1, ct)])
+                self.emit(k, "add", [d], [t, "%d:%s" % (m.disp, ct)])
+            else:
+                self.emit(k, "imul", [d], [xv, "%d:%s" % (m.scale + 1, ct)])
+            return
         terms = []
         if base:
             terms.append("%s:%s" % (self.var_read(k, canon(base)), ty))
