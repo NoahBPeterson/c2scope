@@ -559,7 +559,11 @@ class Lifter:
         registers (and of the incoming arguments) into the frame and their restores. Returns the set; fills
         self.rsp_at (index -> rsp delta from the entry before it)."""
         out = set()
-        self.r11_frame = self.ins[0].mnemonic == "mov" and self.ins[0].op_str == "r11, rsp"
+        # `mov r11, rsp` / `mov rax, rsp` first: that register is rsp at the entry, the saves and homes go through it
+        # (cl 17.00 x64 uses rax in big functions with many saves; f4decomp stepper 2026-12-04)
+        i0 = self.ins[0]
+        self.anchor = i0.op_str.split(",")[0] if i0.mnemonic == "mov" and i0.op_str in ("r11, rsp", "rax, rsp") else None
+        self.r11_frame = self.anchor is not None
         self.eh_help = None
         if self.r11_frame:
             out.add(0)
@@ -666,8 +670,8 @@ class Lifter:
             return rsp + op.mem.disp
         if b == "rbp" and rbp is not None:
             return rbp + op.mem.disp
-        if b == "r11" and self.r11_frame and self.reach_defs.get((k, "r11")) == {(0, "r11")}:
-            return op.mem.disp                       # `mov r11, rsp` first: r11 is rsp at the entry
+        if b and b == getattr(self, "anchor", None) and self.reach_defs.get((k, b)) == {(0, b)}:
+            return op.mem.disp                       # `mov r11/rax, rsp` first: that register is rsp at the entry
         return None
 
     def frame_name(self, off, ty):
@@ -721,6 +725,19 @@ class Lifter:
                     fo = (self.rsp_at[k] if b == "rsp" else self.rbp_at[k]) + op.mem.disp
                     leas.add(fo)
                     acc.append((fo, op.size))
+        if not self.opts.get("nooverlap"):
+            # slots read and written with overlapping accesses of other sizes (a 16-byte vector stored, its floats
+            # read back one by one) are one object in memory: lifted as separate variables per type, the reads
+            # never saw the store (C4700, 0x1421d1d70; f4decomp stepper 2026-12-04)
+            spans = sorted(set(acc))
+            for x in range(len(spans)):
+                a, n = spans[x]
+                for y in range(x + 1, len(spans)):
+                    b, m = spans[y]
+                    if b >= a + n:
+                        break
+                    if (a, n) != (b, m):
+                        leas.add(min(a, b))
         if not leas:
             return
         lo = min(leas)
@@ -1774,8 +1791,14 @@ class Lifter:
         self.find_divs()
         self.webs()
         self.mark_vectors()
+        self.call_pre = {}
         for k in self.call_toks:
+            n0 = len(self.lines)
             self.call_toks[k] = self.call_args(k, tail=self.ins[k].mnemonic == "jmp")
+            # what reading the arguments emitted (a float taken from a vector web: _mm_cvtss_f32) belongs at the
+            # call, not before the body, where it read values not yet set (C4700; f4decomp stepper 2026-12-04)
+            self.call_pre[k] = self.lines[n0:]
+            del self.lines[n0:]
         self.lift_body()
         self.rv_copies()
         # cl gives an address-taken local the first home slot no parameter has: a local in home slot h means
@@ -2577,6 +2600,7 @@ class Lifter:
         raise Unsupported("atomic %s" % m)
 
     def lift_call(self, k, i):
+        self.lines.extend(getattr(self, "call_pre", {}).pop(k, []))
         toks = self.call_toks[k]
         tgt = i.operands[0]
         targs = []
