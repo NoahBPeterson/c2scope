@@ -1668,6 +1668,40 @@ def slim_sweep(root):
                         pass
 
 
+SEARCH = [False]    # a derive's searches are running: a trial compile that crashes c2 is a failed trial (trial_crash)
+CRASHES = []        # [directive file] of the trials that crashed c2 (--json trial_crashes)
+
+
+def trial_crash(out, rc, keep, path, func, stem):
+    """A search's trial compile that died in c2 (C1001: an exception inside c2, e.g. M&B NavData::find_path
+    0x4b6b40, `fpreg F df+8#2 st` beside other lines: a jump to address 0 in 13.10.3052's register allocation, in some
+    hook layouts only) is a trial that failed, not the end of the run: reported, and scored as the worst trial (an
+    empty listing, a log with nothing applied), so no search keeps its lines. -> (log, asm, obj) or None (not such a
+    case: compile_failed ends the run)."""
+    capped = rc == c2trace.LOGCAP_RC or "# log cap reached" in out
+    if not (SEARCH[0] and path and ("C1001" in out or "INTERNAL COMPILER ERROR" in out or capped)):
+        return None
+    if capped:
+        out = "C1001-like: the trace log reached its cap (C2TRACE_MAXLOG_MB): c2 looped under the forced lines\n" + out
+    CRASHES.append(path)
+    JSON["trial_crashes"] = list(CRASHES)
+    errs = [x.strip() for x in out.splitlines() if "C1001" in x][:1]
+    if capped:
+        errs = ["the trace log reached its cap: c2 looped"]
+    try:                                            # its log: tens of GB at the cap, of no use
+        if capped:
+            os.remove(os.path.join(keep, "c2trace.log"))
+    except OSError:
+        pass
+    print("# trial crashed c2 (%s, cl rc %d): its lines are not kept; directives %s (a c2force bug or a choice c2 "
+          "cannot take: report it)" % (" | ".join(errs) or "C1001", rc, path))
+    sys.stdout.flush()
+    asm = os.path.join(keep, stem + ".asm")
+    with open(asm, "w") as f:                       # the function with no instructions: the worst score
+        f.write("%s PROC\n%s ENDP\n" % (func, func))
+    return "", asm, os.path.join(keep, stem + ".obj")
+
+
 def compile_one(src, cl, keep, func, directives=None, more=()):
     """A traced regs compile; with directives (reg tuples, then `more`: whole slot / order lines), forced.
     -> (log, asm path, obj path)."""
@@ -1681,6 +1715,11 @@ def compile_one(src, cl, keep, func, directives=None, more=()):
             f.writelines(dll_line(x) + "\n" for x in more)
     _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=keep, quiet=True, force=path)
     if rc:
+        if "# log cap reached" in log[-300:]:
+            out += "\n# log cap reached (C2TRACE_MAXLOG_MB): c2 wrote more trace than the cap allows\n"
+        tc = trial_crash(out, rc, keep, path, func, os.path.splitext(os.path.basename(src))[0])
+        if tc:
+            return tc
         if path:
             os.environ["C2FORCE"] = path            # (compile_failed names the directive file from it)
         compile_failed(out, rc, keep)
@@ -7808,6 +7847,7 @@ def _main(argv):
                     "replaced")
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
+    SEARCH[0] = False
     asked = derive_kinds(a.derive)                 # checked before any compile: a typo stops here
     if a.derive and not a.asm_vs:
         sys.exit("c2force: --derive needs --asm-vs (the original's listing to derive from)")
@@ -7867,6 +7907,8 @@ def _main(argv):
     fn0 = pick_func(rows_of(log0, a.func), a.func, asm0, a.asm_vs)
     if fn0 is None:
         sys.exit("c2force: no function matching %r was register-allocated" % a.func)
+    SEARCH[0] = True                                # from here to the final forced compile: trials (trial_crash)
+    del CRASHES[:]
     fname = fn0["name"]
     if len(fname) == 79 and (full_name(asm0, fname) or (len(a.func) > 79 and a.func.startswith(fname))):
         # a c2trace.dll before FNMAX logged names cut to 79 characters (its `$` strings), but the DLL compares a
@@ -8537,6 +8579,10 @@ def _main(argv):
     plines = ["pad %s %s %d" % (f, (r[0] or "@-1"), n) for f, o, n, r in pdirs]
     klines = colour_lines(kdirs) + plines + swap_lines(xdirs)
     progress("forced compile")
+    SEARCH[0] = False                               # the result's own compile: a crash here ends the run
+    if CRASHES:
+        print("# %d trial(s) crashed c2 and were scored as failed (their directive files above; --json "
+              "trial_crashes)" % len(CRASHES))
     log1, asm1, obj1 = compile_one(src, cl, os.path.join(keep, "forced"), a.func, dirs,
                                    slines + clines + order_lines(odirs) + klines)
     if "# c2force point -1" in log1 or "# c2force point" not in log1:

@@ -317,9 +317,23 @@ static int blen;
 static int eachflush;
 static BYTE *exits;           /* per-depth exit stubs */
 
+/* The log's size cap (C2TRACE_MAXLOG_MB, default 4096): a forced choice c2 cannot take can leave it looping, a traced
+ * event at a time, until the disk is full (M&B Agent::shoot 0x44e2b0: one fpreg trial's log grew to 33 GB). Past the
+ * cap the log gets `# log cap reached` and the compile is ended (exit status 0xc2, LOGCAP_RC in c2trace.py). */
+static unsigned __int64 logtotal, logcap;
 static void flush(void) {
     DWORD w;
-    if (blen && logf != INVALID_HANDLE_VALUE) WriteFile(logf, buf, blen, &w, NULL);
+    if (blen && logf != INVALID_HANDLE_VALUE) {
+        WriteFile(logf, buf, blen, &w, NULL);
+        logtotal += (DWORD)blen;
+        if (logcap && logtotal > logcap) {
+            char m[160]; int k = _snprintf(m, sizeof m, "\n# log cap reached: %lu MB (C2TRACE_MAXLOG_MB); the compile "
+                                           "is stopped\n", (DWORD)(logtotal >> 20));
+            if (k > 0) WriteFile(logf, m, (DWORD)k, &w, NULL);
+            CloseHandle(logf);
+            TerminateProcess(GetCurrentProcess(), 0xc2);
+        }
+    }
     blen = 0;
 }
 static void out(const char *fmt, ...) {
@@ -3452,6 +3466,8 @@ static void install(BYTE *base) {
     fclose(fp);
     if (GetEnvironmentVariableA("C2TRACE_LOG", path, sizeof path))
         logf = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    logcap = (unsigned __int64)4096 << 20;
+    if (GetEnvironmentVariableA("C2TRACE_MAXLOG_MB", path, sizeof path)) logcap = (unsigned __int64)atoi(path) << 20;
     InitializeCriticalSection(&lk); lkinit = 1;
     delta = (DWORD)base - imgbase;
     out("# c2trace base %x hooks %d\n", (DWORD)base, nhooks);
@@ -3563,13 +3579,40 @@ static void install(BYTE *base) {
     flush();
 }
 
+/* An exception in c2 ends the compile in C1001 (c2's own handler, P2\main.c line 148), which says nothing of where. A
+ * vectored handler records the first few access violations and other faults raised inside c2.dll's own code (code,
+ * c2 VA, registers, the trace's seq) and lets c2's handlers run as before; DllMain's detach writes them, before
+ * `# end seq`, as `# exception CODE at c2 VA ...` lines. Faults in this DLL are not recorded: its rd() reads are
+ * guarded and fault by design. */
+static char fault_txt[4][256]; static LONG nfault;
+static LONG WINAPI fault_log(EXCEPTION_POINTERS *ep) {
+    CONTEXT *c = ep->ContextRecord; DWORD a = (DWORD)ep->ExceptionRecord->ExceptionAddress, k;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    HMODULE me = GetModuleHandleA("c2trace.dll");
+    if (code == 0x406D1388 || code == 0x40010006 || (me && a >= (DWORD)me && a < (DWORD)me + 0x100000))
+        return EXCEPTION_CONTINUE_SEARCH;
+    k = (DWORD)InterlockedIncrement(&nfault) - 1;
+    if (k < 4)
+        _snprintf(fault_txt[k], 255, "# exception %08lx at %08lx (c2 va: less delta) %s %08lx eax %lx ebx %lx ecx %lx edx %lx esi %lx "
+                  "edi %lx ebp %lx esp %lx seq %lu\n", code, a,
+                  code == 0xC0000005 && ep->ExceptionRecord->NumberParameters >= 2 ?
+                  (ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading") : "info",
+                  ep->ExceptionRecord->NumberParameters >= 2 ? (DWORD)ep->ExceptionRecord->ExceptionInformation[1] : 0,
+                  c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp, seq);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hi, DWORD reason, LPVOID res) {
     if (reason == DLL_PROCESS_ATTACH) {
         HMODULE c2 = GetModuleHandleA("c2.dll");
         DisableThreadLibraryCalls(hi);
         if (c2) install((BYTE *)c2);
+        if (c2 && logf != INVALID_HANDLE_VALUE) AddVectoredExceptionHandler(1, fault_log);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (logf != INVALID_HANDLE_VALUE) {
+            LONG k;
+            for (k = 0; k < nfault && k < 4; k++) out("\n%s", fault_txt[k]);
+            if (nfault > 4) out("# exceptions in c2: %ld (the first 4 above)\n", nfault);
             out("# end seq %lu\n", seq);
             flush(); CloseHandle(logf); logf = INVALID_HANDLE_VALUE;
         }
@@ -3618,6 +3661,9 @@ def patch_c2(data):
     pe = pefile.PE(data=bytes(data), fast_load=True)
     struct.pack_into("<I", data, opt + 64, pe.generate_checksum())
     return bytes(data)
+
+
+LOGCAP_RC = 0xc2          # c2trace.dll ended the compile at its log size cap (C2TRACE_MAXLOG_MB): `# log cap reached`
 
 
 def _log_ended(log):
@@ -4317,7 +4363,12 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         sys.stdout.write(out)
         sys.exit("no log: the compile failed before c2 ran (cl rc %d)" % rc if rc else
                  "no log written: c2trace.dll did not load or C2TRACE_* did not reach wine")
-    text = open(log, errors="replace").read()
+    if rc == LOGCAP_RC:             # a log at its size cap (GBs): only its tail, which says so
+        with open(log, "rb") as f:
+            f.seek(max(0, os.path.getsize(log) - 4096))
+            text = f.read().decode("latin-1")
+    else:
+        text = open(log, errors="replace").read()
     if "\nset fename 1" in "\n" + open(cfg).read() and "# fename 1" not in text[:4096]:
         sys.stderr.write("c2trace: the c2trace.dll that ran this compile predates `set fename` (a compile server's copy: "
                          "redeploy %s there, or C2TRACE_REMOTE=0): call-target names in the plain IL dump are the old, "
