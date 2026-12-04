@@ -1122,6 +1122,23 @@ class Lifter:
                 raise Unsupported("TLS index load")
             self.tls_skip |= {q, k, j}
             self.tls_base.add(j)
+            # `mov c, [b + e*8]; mov r, SECREL(v); add c, r`: c = &v (0x140b38fb0: a thread variable saved, set and
+            # restored through the pointer)
+            c = canon(self.md.reg_name(ins[j].operands[0].reg))
+            for q2 in range(j + 1, min(j + 14, len(ins))):
+                i2 = ins[q2]
+                if i2.mnemonic == "add" and len(i2.operands) == 2 and i2.operands[0].type == X.X86_OP_REG and \
+                        canon(self.md.reg_name(i2.operands[0].reg)) == c and i2.operands[1].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i2.operands[1].reg))
+                    ds = self.reach_defs.get((q2, r), set())
+                    d = next(iter(ds)) if len(ds) == 1 else None
+                    if d is not None and d[0] not in ("entry", "undef") and ins[d[0]].mnemonic == "mov" and \
+                            ins[d[0]].operands[1].type == X.X86_OP_IMM:
+                        self.tls_addr[q2] = self.img.tls_start() + ins[d[0]].operands[1].imm
+                        self.tls_skip.add(d[0])
+                    break
+                if c in (canon(self.md.reg_name(x)) for x in i2.regs_access()[1]):
+                    break                                # c written by something else first
 
     @staticmethod
     def cc_of(jm, fl):
