@@ -4146,8 +4146,9 @@ def unit(img, va, size, opts=None):
     _LAYOUT[0] = (opts or {}).get("layout")
     em = make_emitter(il, params, ret)
     body = em.body()
-    conflict = {cva: c for cva, c in em.calls.items() if len(c["sigs"]) > 1}
-    if conflict and not lf.opts.get("callsig"):
+    have = lf.opts.get("callsig") or {}
+    conflict = {cva: c for cva, c in em.calls.items() if len(c["sigs"]) > 1 and cva not in have}
+    if conflict:
         # one callee, two signatures: a stale xmm / integer register read as an argument at some call site. Take
         # an integer register wherever the call sites disagree and lift again.
         fs = {}
@@ -4159,7 +4160,7 @@ def unit(img, va, size, opts=None):
                 ts = {x[p] for x in sigs if p < len(x)}
                 kinds.append("x" if ts and all(t in ("float", "double") for t in ts) else "r")
             fs[cva] = kinds
-        return unit(img, va, size, dict(lf.opts, callsig=fs))
+        return unit(img, va, size, dict(lf.opts, callsig={**have, **fs}))
     try:
         import il2c_lift
         body = il2c_lift.drop_dead(body)
