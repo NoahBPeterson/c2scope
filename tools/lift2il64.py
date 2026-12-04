@@ -824,12 +824,9 @@ class Lifter:
                 return "?gt_%x@@3HA:%s" % (self.img.tls_start() + m.disp, ty)     # a __declspec(thread) variable
             if idx and m.scale == 1 and (tb(base) or tb(idx)):
                 off = idx if tb(base) else base             # [block + r], r = SECREL(var) loaded as a constant
-                ds = self.reach_defs.get((k, canon(off)), set())
-                vals = {self.ins[d[0]].operands[1].imm for d in ds if d[0] not in ("entry", "undef") and
-                        self.ins[d[0]].mnemonic == "mov" and self.ins[d[0]].operands[1].type == X.X86_OP_IMM}
-                if len(vals) == 1 and ds and all(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic == "mov"
-                                                 and self.ins[d[0]].operands[1].type == X.X86_OP_IMM for d in ds):
-                    return "?gt_%x@@3HA:%s" % (self.img.tls_start() + vals.pop() + m.disp, ty)
+                val = self.const_of(k, canon(off))     # through register copies (`mov ebp, edx`)
+                if val is not None and val >= 0:
+                    return "?gt_%x@@3HA:%s" % (self.img.tls_start() + val + m.disp, ty)
                 raise Unsupported("TLS access through a computed offset")
         if base == "rip":
             return "?g_%x@@3HA:%s" % (self.gaddr(i, m), ty)
