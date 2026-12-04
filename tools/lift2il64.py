@@ -919,6 +919,14 @@ class Lifter:
             # a hole: an argument register nothing sets (dead after an earlier call). The registers after it hold
             # the caller's temporaries, not arguments: the call takes the arguments before the hole
             arity = kinds.index(None)
+        op0 = self.ins[k].operands[0] if self.ins[k].operands else None
+        if not nstack and op0 is not None and op0.type == X.X86_OP_MEM and op0.mem.base:
+            # `call [r9 + 0x18]`: the argument register holding the callee's vtable is the call's address, not an
+            # argument (cl puts the vptr in the first free one after the arguments: 0x1425004f0 passed it as a
+            # 4th argument, `mov r9, r10` the original does not have)
+            b = canon(self.md.reg_name(op0.mem.base))
+            if b in ARGR and ARGR.index(b) < arity and ARGR.index(b) > 0:
+                arity = ARGR.index(b)
         forced = (self.opts.get("callsig") or {}).get(self.ins[k].operands[0].imm) \
             if self.ins[k].operands and self.ins[k].operands[0].type == X.X86_OP_IMM else None
         if forced is not None:                   # one signature per callee (another call site decided it)
@@ -3429,6 +3437,16 @@ def make_emitter(il, params, ret):
                     a0 = strip_reg(srcs[1]).rsplit(":", 1)[0]
                     a0 = self.argsrc.get(a0, a0)
                     disp = int(mv.group(2) or 0)
+
+                    def root(n, seen=()):
+                        while n in self.copies and n not in seen:
+                            seen += (n,)
+                            n = self.copies[n]
+                        return n
+                    if mo and mo.group(1) != a0 and root(mo.group(1)) == root(a0):
+                        a0 = mo.group(1)            # `this` passed through a copy of the vptr's base (0x1425004f0)
+                    if os.environ.get("VCDBG"):
+                        print("VCDBG", vp_src, a0, srcs[1], disp, file=sys.stderr)
                     if mo and mo.group(1) == a0 and disp % 8 == 0:
                         slot = disp // 8
                         cls = "vc%d" % len(self.prelude)

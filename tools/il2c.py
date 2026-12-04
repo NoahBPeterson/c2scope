@@ -175,6 +175,7 @@ class Emitter:
         self.prelude = []                         # declarations the body needs before the function (vtable shapes)
         self.loads = {}                           # temporary -> the token of the memory it was loaded from
         self.argsrc = {}                          # OPARG temporary -> the name it passes
+        self.copies = {}                          # temporary -> the temporary it is a plain copy of
 
     # --- operands
     def name_of(self, n):
@@ -399,6 +400,10 @@ class Emitter:
         if op in ("OPASSIGN", "mov") and d and s and strip_reg(s[0]).startswith("[") and \
                 re.match(r"^[ts]\d+:", strip_reg(d[0])):
             self.loads[strip_reg(d[0]).rsplit(":", 1)[0]] = strip_reg(s[0])
+        if op in ("OPASSIGN", "mov") and d and len(s) == 1 and re.match(r"^[ts]\d+:", strip_reg(d[0])) and \
+                re.match(r"^[tsa]\w*:", strip_reg(s[0])):
+            # a register copy (`mov rcx, rdi`): the vcall test follows it from the `this` argument to the vptr's base
+            self.copies[strip_reg(d[0]).rsplit(":", 1)[0]] = strip_reg(s[0]).rsplit(":", 1)[0]
         if op == "OPCALL":
             return self.call(L)
         if op == "OPCMP":
