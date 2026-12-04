@@ -7581,6 +7581,15 @@ def run_prio_guard(a, tool, cl, ap, asked):
             print("# prio guard: the run kept %d prio line(s) and ends at bdiff %d rdiff %d: the same run without "
                   "prio (--derive %s; report in %s)" % (len(pl), scA[0], scA[1], ",".join(kinds),
                                                          os.path.join(g, "noprio.txt")))
+            jp = json_path(tool + ["--"])
+            if jp:
+                # the prio run's record stands in --json while the second run goes on, so a run killed by an outside
+                # time limit (M&B's 20 minutes, F35) still leaves its result; twin "running" says it was cut short
+                rec = dict(recA, exit=rA.returncode, prio_guard=dict(guard, twin="running", kept="prio"))
+                if a.write_directives:
+                    rec["file"] = a.write_directives
+                write_json(jp, rec)
+                print("# prio guard: the prio run's result is in %s until the no-prio run ends" % jp)
             sys.stdout.flush()
             with open(os.path.join(g, "noprio.txt"), "w") as out:
                 rB = subprocess.run(me + argsB + ["--derive", ",".join(kinds), "--keep", kB, "--json", jB,

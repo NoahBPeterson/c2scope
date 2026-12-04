@@ -149,6 +149,31 @@ def c2force_prio_tests():
                            out)), g.get("kept"), (g.get("twin") or {}).get("verdict"), logs),
           (True, "prio", "STUCK", ["base/c2trace.log", "forced/c2trace.log", os.path.join("noprio", "base", "c2trace.log"),
                                    os.path.join("noprio", "forced", "c2trace.log")]))
+    # killed during the no-prio run (an outside time limit): --json already holds the prio run's record
+    import signal as _sig
+    jk = os.path.join(d, "k.json")
+    if os.path.exists(jk):
+        os.remove(jk)
+    p = _sp.Popen([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "f", "--asm-vs", bad,
+                   "--json", jk, "--keep", _tf.mkdtemp(prefix="c2force_prio7_")] + list(sse), stdout=_sp.PIPE,
+                  stderr=_sp.STDOUT, text=True, cwd=HERE, start_new_session=True)
+    seen = False
+    try:
+        for x in p.stdout:
+            if x.startswith("# prio guard: the prio run's result is in "):
+                seen = True
+                break
+    finally:
+        try:
+            os.killpg(p.pid, _sig.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.stdout.close()
+        p.wait()
+    k = _json.load(open(jk)) if os.path.exists(jk) else {}
+    check("c2force prio guard: killed during the no-prio run, --json holds the prio run's STUCK record (twin "
+          "running)", (seen, k.get("verdict"), k.get("bdiff"), k.get("exit"), (k.get("prio_guard") or {}).get("twin")),
+          (True, "STUCK", 1, 5, "running"))
     # a disk under the free-space floor: no compile, `# ERROR disk full`, exit 28
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "f", "--keep",
                  _tf.mkdtemp(prefix="c2force_prio6_")] + sse, capture_output=True, text=True, cwd=HERE,

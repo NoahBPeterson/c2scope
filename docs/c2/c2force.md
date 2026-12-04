@@ -485,7 +485,7 @@ worse than without it (00d9d420 above). So a derive with prio that keeps a prio 
 made again without the prio kind (its report in KEEP/prio-guard/noprio.txt, its keep dir KEEP/noprio), and the
 closer end (bdiff, then rdiff; a tie keeps the prio run) is the result: its report, its `--write-directives` file,
 its `--json` record with `prio_guard` {prio_lines, twin: {bdiff, rdiff, verdict, exit}, kept: prio | noprio}, and its
-forced compile in KEEP/forced (the prio run's moved to KEEP/forced.prio). A run that keeps no prio line, or ends at
+forced compile in KEEP/forced (the prio run's moved to KEEP/forced.prio). While the second run goes on, `--json` already holds the prio run's record (`prio_guard.twin` "running"), so a run killed by an outside time limit still leaves its result (M&B F35: 14 rows killed at 20 minutes after their first verdict). A run that keeps no prio line, or ends at
 bdiff 0, is not made twice. C2FORCE_PRIO_GUARD=0 turns it off. Spore 00d9d420 (cl 15.00, the source as of
 2026-12-03): without the guard 116 / 85 with 5 prio lines; with it the no-prio run's 110 / 84 is the result (the
 second run 42 s on top of 65). The first real win of the kind: M&B decode_utf8 0x487b00, closed by one `prio cnt
