@@ -2220,6 +2220,23 @@ class Lifter:
                 if m == "jmp":
                     tgt = ops[0]
                     if tgt.type == X.X86_OP_IMM:
+                        # a jmp to a block that is only a jcc: that jcc tests THIS path's flags, not those of the
+                        # instruction before it in memory (`dec ebp; test ebp, ebp; jmp J` with J: `jg top` shared
+                        # with `test r15d, r15d` falling into it: a loop whose two arms each test their own counter,
+                        # 0x1419e57d0). The jcc is duplicated here with these flags, then on to its fall-through.
+                        jb = self.bstart.get(tgt.imm)
+                        jx = self.bl[jb][0] if jb is not None and len(self.bl[jb]) == 1 else None
+                        ji = self.ins[jx] if jx is not None else None
+                        if flags and ji is not None and ji.mnemonic in CCOF and jx + 1 < len(self.ins) and \
+                                ji.operands and ji.operands[0].type == X.X86_OP_IMM:
+                            a, b2, fl = flags
+                            cc = self.cc_of(ji.mnemonic, fl)
+                            if cc is not None:
+                                t = self.temp("9000")
+                                self.emit(k, "OPCMP", [t], [a, b2])
+                                self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (cc, ji.operands[0].imm))
+                                self.emit(k, "OPGOTO", [], ["s0:0", "->"], "s0=L%x" % self.ins[jx + 1].address)
+                                continue
                         self.emit(k, "OPGOTO", [], ["s0:0", "->"], "s0=L%x" % tgt.imm)
                         continue
                     raise Unsupported("indirect jmp")
