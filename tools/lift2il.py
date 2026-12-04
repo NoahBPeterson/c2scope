@@ -481,6 +481,29 @@ class Lifter:
             return dict(kind="delete", off=fr(m0.operands[1]), dtor=f[2].operands[0].imm)
         raise Unsupported("EH: funclet shape %s %s" % (m0.mnemonic, m0.op_str))
 
+    def callee_pop(self, va, limit=0x1000, depth=4):
+        """The bytes a function at va pops on return (`ret N` -> N, `ret` -> 0), from its first `ret` in a linear
+        sweep. A function that ends in a tail jump (`jmp X` followed by int3 padding) pops what X pops. None when
+        neither comes before padding, undecodable bytes, the limit or `depth` tail jumps."""
+        cache = self.__dict__.setdefault("_callee_pop", {})
+        if va in cache:
+            return cache[va]
+        cache[va] = None                     # a cycle of tail jumps ends here
+        pop = None
+        ins = self.img.insns(va, limit) if hasattr(self.img, "insns") else []
+        for n, i in enumerate(ins):
+            if i.mnemonic == "ret":
+                pop = i.operands[0].imm if i.operands else 0
+                break
+            if i.mnemonic == "int3":
+                break
+            if i.mnemonic == "jmp" and i.operands and i.operands[0].type == X.X86_OP_IMM and depth and \
+                    n + 1 < len(ins) and ins[n + 1].mnemonic == "int3":
+                pop = self.callee_pop(i.operands[0].imm & 0xFFFFFFFF, limit, depth - 1)
+                break
+        cache[va] = pop
+        return pop
+
     def is_tailjmp(self, i):
         if i.mnemonic != "jmp" or not i.operands:
             return False
@@ -987,6 +1010,17 @@ class Lifter:
                                  any(d[0] in self.pair_pieces for d in self.reach_defs[(k, "eax")])
                                  for k, i in enumerate(self.ins)):
             self.fn_value = False
+        # every ret's eax is only a 16-bit `mov ax, ..`: a short's leftover from storing it (`mov ax, [esp+4];
+        # mov [ecx+0x44], ax; ret 4`, Scarface xb 0018f800 `m_Field44 = (unsigned short)a1;`). As an int return
+        # cl widens it (movzx); a void function leaves ax as it is
+        def _ax_only(ds):
+            return bool(ds) and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "mov" and
+                                    self.ins[d[0]].operands and self.ins[d[0]].operands[0].type == X.X86_OP_REG and
+                                    self.ins[d[0]].reg_name(self.ins[d[0]].operands[0].reg) == "ax" for d in ds)
+        if self.fn_value and not self.ret64:
+            rets = [self.reach_defs.get((k, "eax")) for k, i in enumerate(self.ins) if i.mnemonic == "ret"]
+            if rets and all(_ax_only(ds) for ds in rets):
+                self.fn_value = False
         if self.ret64:
             self.fn_value = True                       # edx:eax returned as one __int64 (find_i64)
         esp, ebp = 0, None
@@ -1301,6 +1335,15 @@ class Lifter:
                             for j in range(arity):
                                 self.args_read.add(4 + 4 * j)
                             thiscall = self.thiscall(k)
+                            if thiscall and tgt.type == X.X86_OP_IMM:
+                                # a __thiscall callee pops its own stack arguments, so it takes exactly what its
+                                # `ret N` pops: the slots this function read (ecx's own source among them, as in
+                                # `mov ecx, [esp+4]; jmp m`, i.e. `o->m();`) are not its arguments
+                                pop = self.callee_pop(tgt.imm & 0xFFFFFFFF)
+                                if pop is not None and pop // 4 < arity:   # it only ever drops slots: a callee
+                                    arity = pop // 4                       # popping more than this function read
+                                    # passes slots nobody wrote here (xb 000c72f0: `add ecx, 0x88; jmp m`)
+                                    args = ["_a%d:1004" % (4 + 4 * j) for j in range(arity)]
                             note = "s0=?FUN_%08x@@YAXXZ" % (tgt.imm & 0xFFFFFFFF) if tgt.type == X.X86_OP_IMM else ""
                             if thiscall:
                                 args = ["%s:1004" % self.var_read(k, "ecx")] + args

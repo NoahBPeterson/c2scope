@@ -669,13 +669,39 @@ def align_final(final, listing):
 
     def key(m):
         return {"repe": "rep", "repne": "rep", "repz": "rep", "repnz": "rep"}.get(m, m)
-    sm = difflib.SequenceMatcher(None, [key(m) for _j, m in fi], [key(m) for _k, m in li], autojunk=False)
-    out = {}
-    for op, i1, i2, j1, j2 in sm.get_opcodes():
-        if op == "equal":
-            for a, b in zip(range(i1, i2), range(j1, j2)):
-                out[li[b][0]] = fi[a][0]
-    return out
+
+    def fdst(t):
+        """The final IL line's destination register (`esi=t389:1004 <- ..` -> esi), else ''."""
+        body = t.split("|", 1)[-1].split(";")[0]
+        if "<-" not in body:
+            return ""
+        d = re.match(r"\s*(\w+)=", body.split("<-", 1)[0])
+        return REGS[d.group(1)][0] if d and d.group(1) in REGS else ""
+
+    def ldst(row):
+        """The listing instruction's first operand as a register (full name), else ''."""
+        o = (row[2] or "").split(",")[0].strip().lower() if len(row) > 2 else ""
+        return REGS[o][0] if o in REGS else ""
+
+    def run(fk, lk):
+        sm = difflib.SequenceMatcher(None, fk, lk, autojunk=False)
+        out = {}
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                for a, b in zip(range(i1, i2), range(j1, j2)):
+                    out[li[b][0]] = fi[a][0]
+        return out
+    out = run([key(m) for _j, m in fi], [key(m) for _k, m in li])
+    # A run of one mnemonic (`mov` after `mov`) lets the plain alignment slide an inserted or missing instruction
+    # anywhere along it (M&B 0x5094a0: the address `[esi+eax+164]` paired with the `mov esi, [g_game]` two before).
+    # Where both sides name the destination register they must agree; the plain alignment stays where the
+    # refined one pairs fewer instructions (a side whose registers are not read)
+    wr = ("mov", "lea", "movzx", "movsx", "add", "sub", "and", "or", "xor", "imul", "shl", "shr", "sar", "inc", "dec",
+          "neg", "not", "adc", "sbb")
+    fd = [fdst(final[j][2]) if m in wr else "" for j, m in fi]
+    ld = [ldst(listing[k]) if m in wr else "" for k, m in li]
+    fine = run([(key(m), d) for (_j, m), d in zip(fi, fd)], [(key(m), d) for (_k, m), d in zip(li, ld)])
+    return fine if len(fine) >= len(out) else out
 
 
 IL_NAME = re.compile(r"(?:^|\s)(?:[\w.()]+=)?([^\s\[\]:=()]+):[0-9a-f]+")
@@ -901,7 +927,8 @@ def analyse(f, bundle_f, orig, symkeys):
             r["status"], r["why"] = "fixed", "a constant operand sorts last"
             continue
         if len(e[4]) > 2 and not (i in folded and folded[i][0]):   # `[a + b + 8]`: the constant sorts last
-            r["status"], r["why"] = "n-ary", "%d operands: chains are not read" % len(e[4])
+            r["status"], r["why"] = "n-ary", "%d operands: chains are not read" % len(e[4]) + (
+                "; " + folded[i][1] if i in folded else "")
             continue
         if forced(codegen.get(p)):
             r["status"], r["why"] = "forced", "the codegen IL writes one of the operands (`x = x op y`): `op x, y` " \

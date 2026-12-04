@@ -13,7 +13,7 @@ il2c.Emitter writes the body; this module supplies what il2c otherwise reads fro
     `__stdcall` with `ret N`, else `__cdecl`; int when some ret returns eax, else void.
 il2c.py itself is not changed.
 """
-import collections, json, os, re, sys
+import collections, json, os, re, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -1938,6 +1938,61 @@ def _one_site(lf, il, img, k0, n, cva, csize, flags, cmask=None):
     return out, helper
 
 
+
+def _float_lit(v, single):
+    """The shortest decimal that reads back as v (as float when single); None for nan / inf."""
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    for n in range(1, 18):
+        t = "%.*g" % (n, v)
+        if (struct.unpack("<f", struct.pack("<f", float(t)))[0] if single else float(t)) == v:
+            break
+    t = repr(float(t))                                      # 1000.0, not 1e+03 (same digits, fixed when short)
+    if "e" in t:
+        m, e = t.split("e")
+        t = ("%s.0" % m if "." not in m else m) + "e" + str(int(e))
+    elif "." not in t:
+        t += ".0"
+    return t + ("f" if single else "")
+
+
+def rdata_floats(text, img):
+    """A float / double read from a global in a read-only data section (`fmul dword [0x39e148]`): the compiler's
+    pooled constant of a literal (`m * 1000.0f`, Scarface xb 000d84c0); as a global cl reads it through a name of
+    its own. Spelled as the literal, the global's declaration dropped when nothing else uses it."""
+    pe = getattr(img, "pe", None)
+    if pe is None:
+        return text
+    base = img.base
+
+    def ro(va):
+        for sc in pe.sections:
+            a = base + sc.VirtualAddress
+            if a <= va < a + max(sc.Misc_VirtualSize, sc.SizeOfRawData):
+                return not sc.Characteristics & 0xA0000020    # not writable, not code
+        return False
+
+    def sub(m):
+        ty, va = m.group(1), int(m.group(2), 16)
+        n = 4 if ty == "float" else 8
+        if not ro(va):
+            return m.group(0)
+        try:
+            raw = img.data[img.off(va):img.off(va) + n]
+        except Exception:                                   # noqa: BLE001 - outside the file: leave it
+            return m.group(0)
+        if len(raw) != n:
+            return m.group(0)
+        lit = _float_lit(struct.unpack("<f" if n == 4 else "<d", raw)[0], n == 4)
+        return "(%s)" % lit if lit else m.group(0)
+
+    text = re.sub(r"\(\*\((float|double)\*\)g_([0-9a-f]{8})\)", sub, text)
+    text = re.sub(r"(?<![(\w])\*\((float|double)\*\)g_([0-9a-f]{8})\b", sub, text)
+    for g_ in set(re.findall(r"(?m)^extern \"C\" unsigned char (g_[0-9a-f]{8})\[\];$", text)):
+        if len(re.findall(r"\b%s\b" % g_, text)) == 1:
+            text = re.sub(r"(?m)^extern \"C\" unsigned char %s\[\];\n" % g_, "", text)
+    return text.lstrip("\n")
+
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): _unit, then function addresses used as values resolved (`&FUN_<va>`, declared when no call
     declares it; a callee known only as a stand-in member keeps the data form g_<va>)."""
@@ -1962,6 +2017,8 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         if re.search(r"(?m)^(?:extern \"C\" )?[\w ]+\b__\w+ %s\(" % f_, text) and not partial:
             # what lift2il took for a by-value argument's copy constructor is also called as a plain function
             raise Unsupported("%s both a by-value class's copy constructor and a plain function" % f_)
+    if os.environ.get("L2C_RDATA_FLOATS", "1") != "0":
+        text = rdata_floats(text, img)
     if ret_void_self(text, va):
         text = re.sub(r"(?m)^(\s*)t\d+ = \(int\)(FUN_%08x\()" % va, r"\1\2", text)
     if not partial and getattr(lf, "eh", None) and re.search(r"\b\w*_u_esp\b", text):
@@ -2021,6 +2078,13 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         except degoto.Fail as ex:
             raise Unsupported(str(ex)[:300])
         text = lf.goto_variants[0][1]
+    if not od and os.environ.get("L2C_FRAMEPRAGMA", "1") != "0" and len(lf.ins) > 1 and \
+            lf.ins[0].mnemonic == "push" and lf.ins[0].op_str == "ebp" and \
+            lf.ins[1].mnemonic == "mov" and lf.ins[1].op_str == "ebp, esp":
+        # an ebp frame in an optimized unit: the source switched frame-pointer omission off for it (Scarface's
+        # Xbox build: 927 matched sources carry the pragma). Under /Oy cl would drop `push ebp; mov ebp, esp`;
+        # a unit already built with a frame (/Oy-, EH, a realigned or alloca frame) compiles the same with it
+        text = '#pragma optimize("y", off)\n' + text
     return text, lf
 
 
@@ -2337,7 +2401,16 @@ def bool_vars(text):
         mb = _BOOL_CMP.match(e)
         ml = re.match(r"^\(unsigned char\)\(\*\(unsigned char\*\)(.*)\)$", e)
         mr = re.match(r"^\(unsigned char\)\(\(unsigned char\)\((t\d+)\)\)$", e)
-        if mk:
+        ma = re.match(r"^\(unsigned char\)\(\(unsigned char\)\((a\d+)\)\)$", e)
+        if ma:
+            # the byte of an argument read nowhere else: the source's `bool` parameter (Scarface xb 0001e6a0
+            # `bool f(bool a) { g = a; return a; }`: as an int argument cl tests it, `test al, al; setne al`)
+            a = ma.group(1)
+            if len(re.findall(r"\b%s\b" % a, body)) != 2 or not re.search(r"\bint %s\b" % a, lines[0]):
+                return text
+            lines[0] = re.sub(r"\bint %s\b" % a, "bool %s" % a, lines[0])
+            edits.append((n, "%s%s = %s;" % (ind, x, a)))
+        elif mk:
             edits.append((n, "%s%s = %s;" % (ind, x, "true" if mk.group(1) == "1" else "false")))
         elif mc and mc.group(1) in grp:
             edits.append((n, "%s%s = %s;" % (ind, x, mc.group(1))))

@@ -2318,6 +2318,10 @@ static void force_swap(Regs *r, DWORD *stk) {
             out("# c2force %d applied %s swap %d op %x n %d w %x %x%s\n", d->n, fn, d->k, op, nops, rd(a + 0x10),
                 rd(b + 0x10), fp ? " x87" : "");
             *(DWORD *)b = a; *(DWORD *)a = c; *(DWORD *)(tup + 0x28) = b;   /* (a b c..) -> (b a c..) */
+            if (nops > 2) {   /* a chain (an address `base + index + d`): the list stays sorted by weight, as c2's
+                               * later passes take it (without this M&B 0x5094a0's `[esi+eax+0xa4]` lost its +0xa4) */
+                DWORD w = rd(a + 0x10); *(DWORD *)(a + 0x10) = rd(b + 0x10); *(DWORD *)(b + 0x10) = w;
+            }
         }
     }
 }

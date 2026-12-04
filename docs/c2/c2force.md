@@ -1405,13 +1405,13 @@ marks a sort. Table key `force.swap`:
 **Legality.** Exact for two operands (one commutative IEEE operation; integer and/or/xor/add/imul alike). Refused:
 `assoc` (an x87 node of three or more operands: 13.10 flattens `p->x + p->y + p->z` into one OPADD and sorts it,
 `fld z; fadd y; fadd x`; another order is another rounding, so it is not an equivalent; it is a source lever,
-symkeys.md section 3), `single` (one operand). Log: `# c2force N applied FUNC swap K op OP n N w W1 W2 [x87]`,
+symkeys.md section 3), `single` (one operand). An integer chain of three or more operands (an address `base + index + d`, which c2 flattens into one OPADD) is swapped with the two operands' weights (+0x10) exchanged too, so the list stays sorted by weight: c2's later passes rely on it, and without the exchange M&B CharSheet::load_troop 0x5094a0's `[esi+eax+0xa4]` became `[eax+esi]` (wrong code; 2026-12-04). Log: `# c2force N applied FUNC swap K op OP n N w W1 W2 [x87]`,
 `# c2force sort FUNC K op OP` for every sort of a function with swap lines.
 
 **Derive (kind `swap`, first: everything else is derived on the swap-forced compile).** opsites.analyse (symkeys.md
 section 13: a value graph over both listings pairs every commutative instruction by its operand values) gives the
 pass-2 sorts whose order the original shows the other way round (`swap`); each becomes `swap FUNC K` by its ordinal.
-Sorts opsites cannot read (`hidden`: an operand held on the x87 stack from before the block; `n-ary`; `memory`) are
+An address chain whose third operand is a constant (`[base + index + d]`) is read like a two-operand add (opsites' address folding: the base is the first sorted operand); before 2026-12-04 opsites paired our final IL with our listing by mnemonic alone, so in a run of `mov`s an address could pair with the wrong instruction and every such site read as `n-ary` (M&B 0x5094a0, 0x49e9c0: base/index order); the pairing now also compares the destination register. Sorts opsites cannot read (`hidden`: an operand held on the x87 stack from before the block; `n-ary`; `memory`) are
 not derived.
 
 **Not built: fsub / fdiv / fcom reversed forms.** OPSUB, OPDIV and OPCMP are not sorted (the switch above sends

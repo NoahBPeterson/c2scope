@@ -46,6 +46,28 @@ def load_masks():
     return out
 
 
+def base_relocs(pe, rva, size, base):
+    """The HIGHLOW (type 3) fixups of a PE base relocation directory, as sorted VAs.
+
+    The directory is a run of blocks: a page RVA and the block's byte size (both dwords), then one 16-bit entry
+    per fixup (type in the top 4 bits, offset in the page below). Until 2026-12-04 this was read as flat
+    (rva, type) dword pairs, which finds no fixup in a real table (Spore's SporeApp: 0 of 379,090), so `il2c_lift
+    lift BINARY` spelled every address as a number; corpus runs were unaffected (their masks decide)."""
+    import struct as _st
+    raw = pe.get_data(rva, size)
+    out, k = [], 0
+    while k + 8 <= len(raw):
+        page, n = _st.unpack_from("<II", raw, k)
+        if n < 8 or k + n > len(raw):
+            break
+        for j in range(k + 8, k + n - 1, 2):
+            e = _st.unpack_from("<H", raw, j)[0]
+            if e >> 12 == 3:
+                out.append(base + page + (e & 0xFFF))
+        k += n
+    return sorted(out)
+
+
 class Image:
     def __init__(self, path=IMAGE):
         self.pe = pefile.PE(path, fast_load=True)
@@ -57,13 +79,7 @@ class Image:
         self.relocs = []
         d = self.pe.OPTIONAL_HEADER.DATA_DIRECTORY[5]
         if d.VirtualAddress and d.Size:
-            import struct as _st
-            raw = self.pe.get_data(d.VirtualAddress, d.Size)
-            for k in range(0, len(raw) - 8, 8):
-                rva, typ = _st.unpack_from("<II", raw, k)
-                if typ == 3:
-                    self.relocs.append(rva + self.base)
-            self.relocs.sort()
+            self.relocs = base_relocs(self.pe, d.VirtualAddress, d.Size, self.base)
         self.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
         self.md.detail = True
 

@@ -2,7 +2,8 @@
 """Content-addressed cache for compiles and traces.
 
 A key covers the source text, the text of every file it pulls in with `#include "..."` (recursively, resolved
-against the including file's directory and the /I directories), the compiler arguments with output paths
+against the including file's directory and the /I directories, a wine `Z:\\` one as the host path it names), the
+compiler arguments with output paths
 removed, and any extra strings the caller adds (a trace config, the traced c2.dll's hash). System headers
 (`#include <...>`) are not hashed: they belong to the toolchain, which is fixed.
 
@@ -65,11 +66,27 @@ def include_closure(src, incdirs):
     return sorted(out)
 
 
+def host_path(p):
+    """A cl argument's path as this machine reads it: a wine `Z:\\dir\\x` (drive Z: is /) as `/dir/x`; others as given."""
+    if re.match(r"^[zZ]:[\\/]", p):
+        return "/" + p[3:].replace("\\", "/")
+    return p
+
+
 def key(src, args, extra=()):
-    incdirs = [a[2:] for a in args if a[:2].lower() == "/i" and len(a) > 2]
+    # include directories: `/Idir`, `-Idir` or `/I dir`. A wine path (`/IZ:\\...`, as M&B's builds pass them) is read
+    # as the host path it names: until 2026-12-04 it was looked up as written, found nothing, and the key held the
+    # .cpp alone, so a changed header replayed the old compile (M&B F36: WinMain 0x4d9450 passed its check from the
+    # cache after a dxutil.h change made it fail)
+    incdirs = []
+    for k, a in enumerate(args):
+        if a[:2].lower() in ("/i", "-i"):
+            d = a[2:] if len(a) > 2 else (args[k + 1] if k + 1 < len(args) else "")
+            if d:
+                incdirs.append(host_path(d))
     incdirs.append(os.path.join(ROOT, "src", "include"))
     h = hashlib.sha256()
-    h.update(b"v1\0")
+    h.update(b"v2\0")
     srcabs = os.path.abspath(src)
     for p in include_closure(src, incdirs):
         rel = "<src>" if p == srcabs else p
