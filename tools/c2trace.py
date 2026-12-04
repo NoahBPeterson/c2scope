@@ -3723,7 +3723,7 @@ def install():
     if c2build.table() and c2build.sha256(ORIG_C2) != c2build.get("c2_sha256"):
         sys.exit("%s is not c2.dll %s" % (ORIG_C2, c2build.get("version")))
     _replace(os.path.join(TBIN, "c2.dll"), patch_c2(orig))
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         src = os.path.join(d, "c2trace.c")
         open(src, "w").write(DLL_SRC)
         db = c2build.get("dll_build")         # a cross compiler (17.00 x64) builds c2trace.dll with an x86 cl
