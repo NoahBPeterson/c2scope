@@ -559,7 +559,11 @@ class Lifter:
         registers (and of the incoming arguments) into the frame and their restores. Returns the set; fills
         self.rsp_at (index -> rsp delta from the entry before it)."""
         out = set()
-        self.r11_frame = self.ins[0].mnemonic == "mov" and self.ins[0].op_str == "r11, rsp"
+        # `mov r11, rsp` / `mov rax, rsp` first: that register is rsp at the entry, the saves and homes go through it
+        # (cl 17.00 x64 uses rax in big functions with many saves; f4decomp stepper 2026-12-04)
+        i0 = self.ins[0]
+        self.anchor = i0.op_str.split(",")[0] if i0.mnemonic == "mov" and i0.op_str in ("r11, rsp", "rax, rsp") else None
+        self.r11_frame = self.anchor is not None
         self.eh_help = None
         if self.r11_frame:
             out.add(0)
@@ -666,8 +670,8 @@ class Lifter:
             return rsp + op.mem.disp
         if b == "rbp" and rbp is not None:
             return rbp + op.mem.disp
-        if b == "r11" and self.r11_frame and self.reach_defs.get((k, "r11")) == {(0, "r11")}:
-            return op.mem.disp                       # `mov r11, rsp` first: r11 is rsp at the entry
+        if b and b == getattr(self, "anchor", None) and self.reach_defs.get((k, b)) == {(0, b)}:
+            return op.mem.disp                       # `mov r11/rax, rsp` first: that register is rsp at the entry
         return None
 
     def frame_name(self, off, ty):
@@ -721,6 +725,19 @@ class Lifter:
                     fo = (self.rsp_at[k] if b == "rsp" else self.rbp_at[k]) + op.mem.disp
                     leas.add(fo)
                     acc.append((fo, op.size))
+        if not self.opts.get("nooverlap"):
+            # slots read and written with overlapping accesses of other sizes (a 16-byte vector stored, its floats
+            # read back one by one) are one object in memory: lifted as separate variables per type, the reads
+            # never saw the store (C4700, 0x1421d1d70; f4decomp stepper 2026-12-04)
+            spans = sorted(set(acc))
+            for x in range(len(spans)):
+                a, n = spans[x]
+                for y in range(x + 1, len(spans)):
+                    b, m = spans[y]
+                    if b >= a + n:
+                        break
+                    if (a, n) != (b, m):
+                        leas.add(min(a, b))
         if not leas:
             return
         lo = min(leas)
@@ -807,12 +824,9 @@ class Lifter:
                 return "?gt_%x@@3HA:%s" % (self.img.tls_start() + m.disp, ty)     # a __declspec(thread) variable
             if idx and m.scale == 1 and (tb(base) or tb(idx)):
                 off = idx if tb(base) else base             # [block + r], r = SECREL(var) loaded as a constant
-                ds = self.reach_defs.get((k, canon(off)), set())
-                vals = {self.ins[d[0]].operands[1].imm for d in ds if d[0] not in ("entry", "undef") and
-                        self.ins[d[0]].mnemonic == "mov" and self.ins[d[0]].operands[1].type == X.X86_OP_IMM}
-                if len(vals) == 1 and ds and all(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic == "mov"
-                                                 and self.ins[d[0]].operands[1].type == X.X86_OP_IMM for d in ds):
-                    return "?gt_%x@@3HA:%s" % (self.img.tls_start() + vals.pop() + m.disp, ty)
+                val = self.const_of(k, canon(off))     # through register copies (`mov ebp, edx`)
+                if val is not None and val >= 0:
+                    return "?gt_%x@@3HA:%s" % (self.img.tls_start() + val + m.disp, ty)
                 raise Unsupported("TLS access through a computed offset")
         if base == "rip":
             return "?g_%x@@3HA:%s" % (self.gaddr(i, m), ty)
@@ -905,6 +919,14 @@ class Lifter:
             # a hole: an argument register nothing sets (dead after an earlier call). The registers after it hold
             # the caller's temporaries, not arguments: the call takes the arguments before the hole
             arity = kinds.index(None)
+        op0 = self.ins[k].operands[0] if self.ins[k].operands else None
+        if not nstack and op0 is not None and op0.type == X.X86_OP_MEM and op0.mem.base:
+            # `call [r9 + 0x18]`: the argument register holding the callee's vtable is the call's address, not an
+            # argument (cl puts the vptr in the first free one after the arguments: 0x1425004f0 passed it as a
+            # 4th argument, `mov r9, r10` the original does not have)
+            b = canon(self.md.reg_name(op0.mem.base))
+            if b in ARGR and ARGR.index(b) < arity and ARGR.index(b) > 0:
+                arity = ARGR.index(b)
         forced = (self.opts.get("callsig") or {}).get(self.ins[k].operands[0].imm) \
             if self.ins[k].operands and self.ins[k].operands[0].type == X.X86_OP_IMM else None
         if forced is not None:                   # one signature per callee (another call site decided it)
@@ -1105,6 +1127,23 @@ class Lifter:
                 raise Unsupported("TLS index load")
             self.tls_skip |= {q, k, j}
             self.tls_base.add(j)
+            # `mov c, [b + e*8]; mov r, SECREL(v); add c, r`: c = &v (0x140b38fb0: a thread variable saved, set and
+            # restored through the pointer)
+            c = canon(self.md.reg_name(ins[j].operands[0].reg))
+            for q2 in range(j + 1, min(j + 14, len(ins))):
+                i2 = ins[q2]
+                if i2.mnemonic == "add" and len(i2.operands) == 2 and i2.operands[0].type == X.X86_OP_REG and \
+                        canon(self.md.reg_name(i2.operands[0].reg)) == c and i2.operands[1].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i2.operands[1].reg))
+                    ds = self.reach_defs.get((q2, r), set())
+                    d = next(iter(ds)) if len(ds) == 1 else None
+                    if d is not None and d[0] not in ("entry", "undef") and ins[d[0]].mnemonic == "mov" and \
+                            ins[d[0]].operands[1].type == X.X86_OP_IMM:
+                        self.tls_addr[q2] = self.img.tls_start() + ins[d[0]].operands[1].imm
+                        self.tls_skip.add(d[0])
+                    break
+                if c in (canon(self.md.reg_name(x)) for x in i2.regs_access()[1]):
+                    break                                # c written by something else first
 
     @staticmethod
     def cc_of(jm, fl):
@@ -1774,8 +1813,14 @@ class Lifter:
         self.find_divs()
         self.webs()
         self.mark_vectors()
+        self.call_pre = {}
         for k in self.call_toks:
+            n0 = len(self.lines)
             self.call_toks[k] = self.call_args(k, tail=self.ins[k].mnemonic == "jmp")
+            # what reading the arguments emitted (a float taken from a vector web: _mm_cvtss_f32) belongs at the
+            # call, not before the body, where it read values not yet set (C4700; f4decomp stepper 2026-12-04)
+            self.call_pre[k] = self.lines[n0:]
+            del self.lines[n0:]
         self.lift_body()
         self.rv_copies()
         # cl gives an address-taken local the first home slot no parameter has: a local in home slot h means
@@ -2183,6 +2228,23 @@ class Lifter:
                 if m == "jmp":
                     tgt = ops[0]
                     if tgt.type == X.X86_OP_IMM:
+                        # a jmp to a block that is only a jcc: that jcc tests THIS path's flags, not those of the
+                        # instruction before it in memory (`dec ebp; test ebp, ebp; jmp J` with J: `jg top` shared
+                        # with `test r15d, r15d` falling into it: a loop whose two arms each test their own counter,
+                        # 0x1419e57d0). The jcc is duplicated here with these flags, then on to its fall-through.
+                        jb = self.bstart.get(tgt.imm)
+                        jx = self.bl[jb][0] if jb is not None and len(self.bl[jb]) == 1 else None
+                        ji = self.ins[jx] if jx is not None else None
+                        if flags and ji is not None and ji.mnemonic in CCOF and jx + 1 < len(self.ins) and \
+                                ji.operands and ji.operands[0].type == X.X86_OP_IMM:
+                            a, b2, fl = flags
+                            cc = self.cc_of(ji.mnemonic, fl)
+                            if cc is not None:
+                                t = self.temp("9000")
+                                self.emit(k, "OPCMP", [t], [a, b2])
+                                self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (cc, ji.operands[0].imm))
+                                self.emit(k, "OPGOTO", [], ["s0:0", "->"], "s0=L%x" % self.ins[jx + 1].address)
+                                continue
                         self.emit(k, "OPGOTO", [], ["s0:0", "->"], "s0=L%x" % tgt.imm)
                         continue
                     raise Unsupported("indirect jmp")
@@ -2243,6 +2305,10 @@ class Lifter:
                 if m in ("cdqe",):
                     self.emit(k, "OPASSIGN", ["%s:1008" % self.var_written(k, "rax")],
                               ["%s:1004" % self.var_read(k, "rax")])
+                    continue
+                if m in ("cwde",):                       # eax = (int)(short)ax
+                    self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "rax")],
+                              ["%s:1002" % self.var_read(k, "rax")])
                     continue
                 if k in self.tls_addr:
                     self.emit(k, "OPASSIGN", [self.dst(k, ops[0])], ["?gta_%x@@3HA:1008" % self.tls_addr[k]])
@@ -2577,6 +2643,7 @@ class Lifter:
         raise Unsupported("atomic %s" % m)
 
     def lift_call(self, k, i):
+        self.lines.extend(getattr(self, "call_pre", {}).pop(k, []))
         toks = self.call_toks[k]
         tgt = i.operands[0]
         targs = []
@@ -2661,6 +2728,20 @@ class Lifter:
             self.emit(k, "OPASSIGN", [d], [self.frame_name(fo, "1008")], "s0=&")
             return
         ty = d.rsplit(":", 1)[1]
+        if self.opts.get("leamul") and base and idx and canon(base) == canon(idx) and m.scale in (2, 4, 8):
+            # `lea r, [x + x*2]` is cl's `x * 3` (x*5, x*9: an index times a 24/40/72-byte element). Lifted as a
+            # shift and an add, cl compiled it back as a 32-bit add (`mov eax, ecx; add rax, rax; add eax, ecx`);
+            # fo4decomp stepper `mulfold` undid it per line (0x140ca6040). A reading, not the default: 8 functions
+            # with the lea, 7 equal, 1 worse (0x140031f30 125 -> 130) as the default. 2026-12-05
+            ct = "1004" if ty == "2004" else ty
+            xv = "%s:%s" % (self.var_read(k, canon(base)), ty)
+            if m.disp:
+                t = self.temp(ty)
+                self.emit(k, "imul", [t], [xv, "%d:%s" % (m.scale + 1, ct)])
+                self.emit(k, "add", [d], [t, "%d:%s" % (m.disp, ct)])
+            else:
+                self.emit(k, "imul", [d], [xv, "%d:%s" % (m.scale + 1, ct)])
+            return
         terms = []
         if base:
             terms.append("%s:%s" % (self.var_read(k, canon(base)), ty))
@@ -3370,6 +3451,16 @@ def make_emitter(il, params, ret):
                     a0 = strip_reg(srcs[1]).rsplit(":", 1)[0]
                     a0 = self.argsrc.get(a0, a0)
                     disp = int(mv.group(2) or 0)
+
+                    def root(n, seen=()):
+                        while n in self.copies and n not in seen:
+                            seen += (n,)
+                            n = self.copies[n]
+                        return n
+                    if mo and mo.group(1) != a0 and root(mo.group(1)) == root(a0):
+                        a0 = mo.group(1)            # `this` passed through a copy of the vptr's base (0x1425004f0)
+                    if os.environ.get("VCDBG"):
+                        print("VCDBG", vp_src, a0, srcs[1], disp, file=sys.stderr)
                     if mo and mo.group(1) == a0 and disp % 8 == 0:
                         slot = disp // 8
                         cls = "vc%d" % len(self.prelude)
@@ -4122,8 +4213,9 @@ def unit(img, va, size, opts=None):
     _LAYOUT[0] = (opts or {}).get("layout")
     em = make_emitter(il, params, ret)
     body = em.body()
-    conflict = {cva: c for cva, c in em.calls.items() if len(c["sigs"]) > 1}
-    if conflict and not lf.opts.get("callsig"):
+    have = lf.opts.get("callsig") or {}
+    conflict = {cva: c for cva, c in em.calls.items() if len(c["sigs"]) > 1 and cva not in have}
+    if conflict:
         # one callee, two signatures: a stale xmm / integer register read as an argument at some call site. Take
         # an integer register wherever the call sites disagree and lift again.
         fs = {}
@@ -4135,7 +4227,7 @@ def unit(img, va, size, opts=None):
                 ts = {x[p] for x in sigs if p < len(x)}
                 kinds.append("x" if ts and all(t in ("float", "double") for t in ts) else "r")
             fs[cva] = kinds
-        return unit(img, va, size, dict(lf.opts, callsig=fs))
+        return unit(img, va, size, dict(lf.opts, callsig={**have, **fs}))
     try:
         import il2c_lift
         body = il2c_lift.drop_dead(body)
