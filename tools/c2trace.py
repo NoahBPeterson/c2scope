@@ -3745,7 +3745,44 @@ def install():
             subprocess.run(cmd, shell=True, cwd=ROOT)
 
 
+_FAST = {}
+_FAST_LOCK = __import__("threading").Lock()
+
+
+def _fast_cl(root):
+    """(cl.exe, environment) of toolchain `root` as tools/msvc.py would run it, built once per process: a separate
+    msvc module instance with TC set to `root`. None off Windows (Wine needs msvc.py's prefix handling) or when the
+    toolchain has no cl.exe. fo4decomp 2026-12-05: msvc.py's Python start per traced compile was most of a short
+    compile's time (the f4c.py -> msvc11.py chain: 1.03 s against 0.42 s cl.exe straight)."""
+    with _FAST_LOCK:
+        if root not in _FAST:
+            res = None
+            try:
+                if msvc.NATIVE and not os.environ.get("C2TRACE_NO_FAST"):     # 1: the msvc.py route
+                    import importlib.util
+                    spec = importlib.util.spec_from_file_location("msvc_fast_%d" % len(_FAST),
+                                                                  os.path.join(ROOT, "tools", "msvc.py"))
+                    m = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(m)
+                    m.TC, m.BUILD = m.Path(root), None
+                    cl = m.tc("VC/Bin/cl.exe")
+                    if cl.is_file():
+                        res = (str(cl), m.env())
+            except Exception:                          # noqa: BLE001
+                res = None
+            _FAST[root] = res
+        return _FAST[root]
+
+
 def run_tool(args, trace=True, extra_env=None):
+    fast = _fast_cl(TRACE) if trace and not (args[:1] and (args[0] == "--tool" or args[0].lower() in msvc.TOOLS)) \
+        else None
+    if fast:                                           # cl.exe straight (what msvc.py would start), no Python start
+        e = dict(fast[1])
+        e["VS8_ROOT"] = TRACE
+        e.update(extra_env or {})
+        p = subprocess.run([fast[0]] + list(args), env=e, stdin=subprocess.DEVNULL, capture_output=True)
+        return p.returncode, (p.stdout + p.stderr).decode("latin-1")
     e = os.environ.copy()
     if trace:
         e["VS8_ROOT"] = TRACE
