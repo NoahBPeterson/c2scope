@@ -3855,7 +3855,7 @@ def x64_inputs(c, m):
             ok = all(pm[k] == m["got"].get(k, pm[k]) for k in pm if c.N.named(k))
             return "the block structure (ncolsim from the variant's IL: %s)" % ("as traced" if ok else "differs")
         return "the block structure (not predicted)"
-    pm = c.N.predict(c.base.f, d["edits"])
+    pm = c.N.predict_best(c.base.f, d["edits"])
     ok = all(pm[k] == m["got"].get(k, pm[k]) for k in pm if c.N.named(k))
     return "%s (ncolsim from them: %s)" % (" ".join(d["edits"]) or "no appearance / order change",
                                           "as traced" if ok else "differs")
@@ -3866,7 +3866,7 @@ def x64_show(c, tag, desc, m, verdict, also, pred):
     got = m["got"]
     chg = " ".join("%s:%s->%s" % (k, c.breg[k], got[k]) for k in c.breg if (N.named(k) or N.is_temp(k)) and k in got
                    and got[k] != c.breg[k])
-    pm = N.predict(c.base.f, m["d"]["edits"]) if not m["d"]["blocks"] else \
+    pm = N.predict_best(c.base.f, m["d"]["edits"]) if not m["d"]["blocks"] else \
         N.il_predict(m["r"].f) if m["r"].f.get("il_pre") else None
     okreq = None if pred is None else all(pred[k] == got.get(k, pred[k]) for k in pred if N.named(k))
     okm = None if pm is None else all(pm[k] == got.get(k, pm[k]) for k in pm if N.named(k))
@@ -3892,7 +3892,7 @@ def x64_cmd_edit(c, a):
     stats = dict(n=0, exact=0, req_ok=0, req_n=0, meas_ok=0, meas_n=0)
     meas, tried = [], {}
     for s, e in reqs:
-        pred = N.predict(c.base.f, e)
+        pred = N.predict_best(c.base.f, e)
         print("## %s  (ncolsim: %s)" % (s, " ".join("%s=%s" % (k, pred[k]) for k in pred if N.named(k) and
                                                        pred[k] != c.breg.get(k)) or "no register change predicted"))
         cons = []
@@ -3982,7 +3982,14 @@ def x64_pipeline(c, a):
     # code-neutrally and ncolsim predicts them exactly, while an appearance edit (+app / -app) had no code-neutral
     # construct in the lever benchmarks (docs/c2/ncolor.md 10.3); need() ranks by edit count alone
     answers = N.need(c.base.f, want, limit=8 * max(a.max_answers, 12))
-    answers = sorted(answers, key=lambda x: sum(e[:5] in ("+app:", "-app:") for e in x[0]))[:a.max_answers]
+    # partial answers (need(partial=True), 2026-12-05): the most wanted registers first, then order / box edits
+    fam = lambda r: N.ALIAS.get(r, r) if r else r                             # noqa: E731
+    nhit = lambda got: sum(fam(got.get(k)) == fam(v) for k, v in want.items())  # noqa: E731
+    answers = sorted(answers, key=lambda x: (-nhit(x[1]), sum(e[:5] in ("+app:", "-app:") for e in x[0])))[
+        :a.max_answers]
+    if answers and nhit(answers[0][1]) < len(want):
+        print("PARTIAL: no edit set gives every wanted register; the best gives %d of %d" % (
+            nhit(answers[0][1]), len(want)))
     if not answers:
         print("NOT FOUND: ncolsim has no appearance / order edit (singles, pairs) that gives the wanted registers%s" % (
             " (the temporaries' registers: see the levers above)" if any(N.is_temp(k) for k in want) else ""))
@@ -3992,6 +3999,10 @@ def x64_pipeline(c, a):
                                                  ("  side: " + " ".join("%s %s->%s" % s for s in side)) if side else ""))
     compiled, pok, pn = 0, 0, 0
     tried = {}
+    try:
+        h_base = nhit(N.predict_best(c.base.f, []))
+    except (Exception, SystemExit):
+        h_base = len(want)
 
     def run(tag, edits):
         nonlocal compiled
@@ -4051,7 +4062,7 @@ def x64_pipeline(c, a):
                                      if x.split(":")[:3] == [u[:4], var, b])
                     real[u].append((k, m, gained, v))
                     if len(ed) == 1 and _n == 1:
-                        pr = N.predict(c.base.f, ed)
+                        pr = N.predict_best(c.base.f, ed)
                         ok = all(pr[q] == m["got"].get(q, pr[q]) for q in pr if N.named(q))
                         pn += 1
                         pok += ok
@@ -4060,6 +4071,20 @@ def x64_pipeline(c, a):
                     print("FOUND (while realising answer %d, %s): %s %s; measured %s -> %s" % (
                         ai, " ".join(ed), k[0], k[1], x64_inputs(c, m), m["path"]))
                     return dict(answers=len(answers), compiled=compiled, found=m["path"], pred=(pok, pn))
+        # an edit without a construct (an order edit between statements far apart: 0x1416a5780's before:v1146:v1028,
+        # 213 vs 132) leaves the rest of the answer: built when its prediction still gives more wanted registers
+        # than the base (12 of 12 answers there carried that edit, and none was built)
+        miss = [u for u, _n in units if not real[u]]
+        if miss and len(miss) < len(units):
+            sub = [e for e, (u, _n) in zip(ed, units) if real[u]]
+            try:
+                psub = N.predict_best(c.base.f, sub)
+            except (Exception, SystemExit):
+                psub = None
+            if psub is not None and nhit(psub) > h_base:
+                print("  answer %d: no construct realises %s; the rest (%s) gives %d of %d wanted" % (
+                    ai, ", ".join(miss), " ".join(sub), nhit(psub), len(want)))
+                ed, units = sub, [(u, n) for u, n in units if real[u]]
         # combine: per unit the realisations, enough of them for its count, members not overlapping
         if all(real[u] for u, _n in units):
             pick = []
@@ -4077,7 +4102,7 @@ def x64_pipeline(c, a):
                 c.n += 1
                 m = build("c%04d" % c.n, [e for k in pick for e in k[2]])     # one per answer, beyond --max-compiles
                 if m is not None:
-                    pr = N.predict(c.base.f, ed)
+                    pr = N.predict_best(c.base.f, ed)
                     v, also = x64_verdict(ed, m)
                     ok = all(pr[q] == m["got"].get(q, pr[q]) for q in pr if N.named(q))
                     pn += 1
@@ -4149,7 +4174,7 @@ def x64_pair_search(c, a, pool, want, build, lim=None):
             pred = None
             if not any(m["d"]["blocks"] for m in ms):
                 try:
-                    pred = N.predict(c.base.f, [e for m in ms for e in m["d"]["edits"]])
+                    pred = N.predict_best(c.base.f, [e for m in ms for e in m["d"]["edits"]])
                 except SystemExit:
                     pred = None
             if pred is not None:
