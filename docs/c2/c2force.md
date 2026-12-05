@@ -111,6 +111,8 @@ often than it seems: a variable declared in two scopes, a split variable's piece
 regs rows of all constant candidates carry key 0). M&B 0x4c25e0 has two webs named `a`: `reg a edx` moves both
 (aligned 21), `reg a#2 edx` the one the original has in edx (aligned 10).
 
+**Scope numbers in frame element names** (slot, corder, cwidth, pad, csplit, cjoin; 2026-12-04). A block local or temporary is named with its scope number as the listing prints it (`_pi2$135317`), and that number counts every scope of the translation unit before it: an edit to a header or to an earlier function shifts it (M&B WinMain 0x4d9450: 2d18859b's header change moved every number by -30, and the landed corder line was refused `missing`). When no element of the function has the name exactly and exactly one has its stem (`_pi2$`), the DLL takes that element and logs `renumbered`; c2force prints `# renumbered OLD -> NEW` with the report (update the file). Two elements with the stem: the line is refused `missing` as before.
+
 **One `#k` rule for every kind that takes it** (reg, x64 reg (NColor regions), scratch, fpreg, spill / unspill, prio; since
 2026-12-01, audit B3): `VAR#k` is the k-th *sighting* of VAR in the function at that kind's decision point, counted
 by every line of VAR whatever the line order and whether it applied; for each sighting the line whose `#k` it is
@@ -1105,7 +1107,7 @@ options:
   conditional branches, returns`: when the calls or conditional branches differ no register, slot, scratch or order
   choice can close the gap, so nothing is derived and the exit status is 4 (NOT_ELIGIBLE); `--force-eligible` or
   `--derive ...,flow` (block merges and copies can) derives anyway. An instruction count difference alone is a
-  warning (a forced register can add or drop a save or a copy).
+  warning (a forced register can add or drop a save or a copy). Data the source puts in the code (`__asm _emit`: M&B's WinLicense markers, `jmp short` over "WL  ", an id, a zero dword, "WL  ") is not counted on either side: our listing's `DB` lines are data (a one-byte `DB 87` used to decode as `push edi`), and in the original's disassembly the marker's jmp and the garbage after it are data (2026-12-04; WinMain 0x4d9450 then counts 253 / 253).
 - **Exit statuses** (`EXIT`): 0 MATCH (forced bdiff 0; with nothing to force, the unforced code), 1 a usage or setup
   error, 2 a compile failed, 3 PAD (test only), 4 NOT_ELIGIBLE, 5 STUCK / NOTHING_DERIVED (bdiff above 0, with the
   residual class), 6 TARGET (the written file breaks `--target`), 7 REVIEW (bdiff 0, but the return-value or the

@@ -221,6 +221,8 @@ def _decode(off, code, mn, ops, rel=None):
     global _CS
     if mn == "npad":
         return ("npad", "", False, False)
+    if mn.lower() == "db":       # data the source put in the code (`__asm _emit`): a one-byte DB 87 decodes as `push
+        return ("db", code.hex(), False, False)   # edi`, but it is data (M&B WinMain 0x4d9450's WinLicense markers)
     if _CS is None:
         import capstone
         _CS = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if X64 else capstone.CS_MODE_32)
@@ -341,6 +343,19 @@ def _orig_instrs(path):
             for q in range(i, k):
                 if out[q][0] == "jmp":
                     out[q] = ("npad", "")
+    # an inline data marker the source emits (`__asm _emit`): a WinLicense / Themida SDK region marker is `jmp short`
+    # over "WL  ", an id, a zero dword and "WL  " (M&B src/platform/wl_marker.h, 18 or 23 bytes). Our listing shows
+    # its bytes as DB lines (data); disassembled here they were a jmp and garbage instructions (M&B WinMain 0x4d9450:
+    # 4 markers). They are data on this side too, the jmp with them (our listing has it as a DB byte)
+    for i in range(len(out) - 2):
+        x = _va(out[i][1]) if out[i][0] == "jmp" else None
+        if x is None or vn[i] is None or x - vn[i] not in (0x12, 0x17) or out[i + 1] != ("push", "edi") or \
+                out[i + 2] != ("dec", "esp"):
+            continue
+        k = next((q for q in range(i + 1, min(len(out), i + 24)) if vn[q] is not None and vn[q] >= x), None)
+        if k is not None and vn[k] == x:
+            for q in range(i, k):
+                out[q] = ("db", "")
     out = Instrs(out)
     out.decoded = [x + (False, False) for x in out]
     if X64:   # a TLS variable: `mov rax, gs:[0x58]` (the TLS array) then `mov r32, OFFSET var` (SECREL in ours, the

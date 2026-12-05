@@ -1333,6 +1333,26 @@ static int fsmatch(const char *want, const char *nm) {   /* exact listing name, 
     n = strcspn(a, "$");
     return n == strcspn(b, "$") && !strncmp(a, b, n) && b[n] == '$';
 }
+/* A directive's frame element name `x$N` whose N no element has any more: an edit to the translation unit before the
+ * function (a header, M&B 2d18859b) renumbers the scope suffixes of every later function (WinMain 0x4d9450's
+ * `_pi2$135317` became `_pi2$135287`). When no element is VAR exactly and exactly one has its stem (`_pi2$`), VAR
+ * becomes that element's name for this compile, logged as `renumbered`. Several with the stem: left as it is (the
+ * line is then refused missing, as before). */
+static void fsrenum(char *var, int nel, DWORD n2s, int n, const char *fn) {
+    int j, hits = 0; char nm[VNMAX], stem[VNMAX], got[VNMAX]; const char *dl = strrchr(var, '$');
+    if (var[0] == '@' || var[0] == '$' || !dl || !dl[1] || strspn(dl + 1, "0123456789") != strlen(dl + 1)) return;
+    for (j = 0; j < nel; j++) { fsname(rd(n2s + 4 * j), nm, sizeof nm); if (!strcmp(var, nm)) return; }
+    _snprintf(stem, sizeof stem, "%.*s", (int)(dl - var + 1), var); stem[sizeof stem - 1] = 0;
+    got[0] = 0;
+    for (j = 0; j < nel; j++) {
+        fsname(rd(n2s + 4 * j), nm, sizeof nm);
+        if (fsmatch(stem, nm)) { hits++; strcpy(got, nm); }
+    }
+    if (hits != 1) return;
+    out("# c2force %d renumbered %s %s -> %s (no element has the old scope number; one has its stem %s)\n", n, fn,
+        var, got, stem);
+    strcpy(var, got);
+}
 static long fsoff(DWORD sym) { return (long)(rb(sym + FS_KIND) == 3 ? rd(sym + FS_TOFF) : rd(rd(sym + FS_SSR) + 0x18)); }
 static void fsload(char *line, int n) {           /* slot FUNC VAR OFF */
     char fn[FNMAX], var[VNMAX], o[32], *e, *h; FSDir *d;
@@ -1418,6 +1438,7 @@ static void force_slot(Regs *r, DWORD *stk) {
         const char *w = NULL; char wb[300];
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
         d->seen++;
+        if (d->idx < 0) fsrenum(d->var, nel, n2s, d->n, fn);
         e = -1; hits = 0;
         for (j = 0; j < nel; j++) {
             fsname(rd(n2s + 4 * j), nm, sizeof nm);
@@ -1622,6 +1643,7 @@ static void force_colours(Regs *r, DWORD *stk) {
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
         d->seen++;
         why[0] = 0;
+        for (k = 0; k < (d->kind ? 1 : d->nv); k++) fsrenum(d->var[k], nel, n2s, d->n, fn);
         if (d->kind == 2) {                                     /* pad VAR N (test only) */
             long sz;
             int c = fkcolour(d->var[0], nel, n2s, col, ncol, why, sizeof why);
@@ -1744,8 +1766,13 @@ static int force_elem(Regs *r, DWORD *stk) {      /* 1: a forced call (the exit 
     for (cpick = -1, c = ncol - 1; c >= npar; c--) if (!fejoins(e, sym, c, nel)) { cpick = c; break; }   /* c2's pick */
     for (i = 0; i < nfedir; i++) {
         FEDir *d = &fedir[i];
-        int ia = d->a[0] == '@' ? atoi(d->a + 1) == e : fsmatch(d->a, nm);
-        int ib = d->kind && (d->b[0] == '@' ? atoi(d->b + 1) == e : fsmatch(d->b, nm));
+        int ia, ib;
+        if (!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1))) {
+            fsrenum(d->a, nel, n2s, d->n, fn);
+            if (d->kind) fsrenum(d->b, nel, n2s, d->n, fn);
+        }
+        ia = d->a[0] == '@' ? atoi(d->a + 1) == e : fsmatch(d->a, nm);
+        ib = d->kind && (d->b[0] == '@' ? atoi(d->b + 1) == e : fsmatch(d->b, nm));
         if (!ia && !ib) continue;
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
         x = feelem(ia ? d->a : d->b, nel, n2s);
@@ -1863,6 +1890,7 @@ static void force_slot64(Regs *r, DWORD *stk) {
         const char *w = NULL; char wb[300];
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
         d->seen++;
+        if (d->idx < 0) fsrenum(d->var, nel, n2s, d->n, fn);
         e = -1; hits = 0;
         for (j = 0; j < nel; j++) {
             fsname(rd(n2s + 4 * j), nm, sizeof nm);

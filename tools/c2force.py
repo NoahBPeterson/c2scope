@@ -8709,6 +8709,11 @@ def _main(argv):
             sys.exit("c2force: the traced c2trace.dll did not set up the inline points (old DLL? `c2trace.py install`)")
         counts.update(report_inline(ireal, log1, idead, asm1))
     sys.stdout = cap.out
+    # a frame element name whose scope number an edit before the function shifted (`_pi2$135317` -> `_pi2$135287`):
+    # the DLL took the one element with its stem; the file still names the old number
+    for m in re.finditer(r"^# c2force \d+ renumbered \S+ (\S+) -> (\S+)", log1, re.M):
+        print("# renumbered %s -> %s (an edit before the function shifted its scope number; the one element with its "
+              "stem; update the file)" % (m.group(1), m.group(2)))
     print("# %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())))
     used = ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) + klines   # as compiled
     flines = ["reg %s %s %s" % d for d in dirs] + slines + clines + order_lines(odirs) + colour_lines(kdirs) + \

@@ -2,7 +2,7 @@
 # on the current C2_BUILD (the same outcomes on 15.00, 14.00, 13.10.3077 and 13.10.3052), plus the offline check of
 # every build's decision point (no compile). The forced builds are linked with tests/data/c2force/driver.c and run:
 # their output must equal the unforced build's.
-import re as _re, subprocess as _sp, sys as _sys
+import re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 
 
 def _c2force(*args):
@@ -166,6 +166,22 @@ def c2force_slot_tests():
     check("c2force slots sswap a,b: the pair as two slot lines (each at the other's offset), both applied, run equal",
           (bool(m) and m.group(2) != m.group(4), bool(_re.search(r"^# 2 applied$", out, _re.M)),
            bool(_re.search(r"outputs EQUAL", out))), (True, True, True))
+    # a scope number an edit before the function shifted: the one element with the name's stem is taken (renumbered)
+    rsrc = os.path.join(HERE, "tests", "data", "c2force", "renum.c")
+    lst = _re.search(r"the \d+ elements: (.*)\)", _c2force(rsrc, "--func", "blk", "--force", "slot:zz=-16"))
+    el = dict(_re.findall(r"(_a\$\d+)@(-?\d+)", lst.group(1))) if lst else {}
+    if len(el) == 1:
+        nm, off = next(iter(el.items()))
+        old = _re.sub(r"\$(\d+)$", lambda x: "$%d" % (int(x.group(1)) + 7), nm)
+        f = os.path.join(_tf.mkdtemp(prefix="c2force_renum_"), "r.c2force")
+        open(f, "w").write("slot _blk %s %s\n" % (old, off))
+        out = _c2force(rsrc, "--func", "blk", "--directives", f)
+        check("c2force slots renumbered: `_a$N+7` (no element has it) takes the one element with the stem `_a$`, at "
+              "its own offset (c2's choice), not refused missing",
+              (bool(_re.search(r"^# renumbered %s -> %s " % (_re.escape(old), _re.escape(nm)), out, _re.M)),
+               "missing" in out), (True, False))
+    else:
+        check("c2force slots renumbered: renum.c's block local is one element _a$N", sorted(el), ["_a$N"])
 
 
 c2force_slot_tests()
