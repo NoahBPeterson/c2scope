@@ -1311,7 +1311,7 @@ def print_imms(f):
     The walk frees unused immediates bucket by bucket (0..63): bucket = value & 63 for a constant, the c1 symbol
     number (SSR +0x28) & 63 for an address, so a declaration before the function changes the order."""
     if not f.imms:
-        print("# immediates: none traced (pass --imm; 13.00.9044 only)")
+        print("# immediates: none traced (pass --imm; 13.00.9044 and 13.00.9466 only)")
         return
     seen = {}
     for x in f.imms:
@@ -3041,7 +3041,7 @@ def main(argv=None):
     ap.add_argument("--leaves", action="store_true")
     ap.add_argument("--trim", action="store_true", help="trace the unit without the file-scope definitions --func (one "
                     "function) does not reach by name: a big unit's export in a fraction of the time (symkeys.md 5)")
-    ap.add_argument("--imm", action="store_true", help="keys (13.00.9044): also trace and print the immediate table "
+    ap.add_argument("--imm", action="store_true", help="keys (13.00.9044, 13.00.9466): also trace and print the immediate table "
                     "(constants / addresses held in registers: no key; their bucket, c1 number and globreg numbers)")
     ap.add_argument("--n")
     ap.add_argument("--vs", help="compare: the traced variant (export JSON) to predict")
@@ -3084,7 +3084,7 @@ def main(argv=None):
         if not a.src:
             ap.error("need <src> or --from")
         if a.imm and not all(r in HOOKS for r in IMM_ROLES):
-            sys.exit("--imm: this build table has no immediate-table hooks (13.00.9044 only)")
+            sys.exit("--imm: this build table has no immediate-table hooks (13.00.9044 and 13.00.9466 only)")
         funcs = trace(a.src, cl, imm=a.imm, func=a.func, trim=a.trim)
     sel = [f for f in funcs if f.name and c2trace.func_match(a.func, f.name)]
     if a.func and not sel:

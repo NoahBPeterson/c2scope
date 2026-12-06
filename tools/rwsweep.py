@@ -1249,9 +1249,15 @@ def body_of(text, func):
     return helpersweep.body_of(text, func)
 
 
+C_UNIT = False       # set by main from /TC: a C unit gets no template prelude (the C++-only families then fail to build)
+CXX_FAMILIES = ("wrap", "alias", "touch", "unalias", "byval")
+
+
 def prelude_for(text):
     """PRELUDE without the helpers the source already defines (an earlier rwsweep or realize variant as the input:
-    a second copy is C2995)."""
+    a second copy is C2995). Empty for a C unit."""
+    if C_UNIT:
+        return ""
     return "".join(ln + "\n" for ln in PRELUDE.splitlines()
                    if not any(re.search(r"(?:inline|__forceinline)[^;{]*\b%s\s*\(" % nm, text)
                               for nm in re.findall(r"\b(hs_\w+)\s*\(", ln)))
@@ -1761,6 +1767,14 @@ def main():
         except RuntimeError as e:
             sys.exit("--ci: %s (--c2 %s)" % (e, row["c2"]))
         ci = dict(row=row, corp=corp, sym=row.get("sym") or a.func, flags=" ".join(cl))
+    global C_UNIT
+    C_UNIT = any(x.upper() in ("/TC", "-TC") for x in cl)
+    if C_UNIT:
+        dropped = [f for f in a.families.split(",") if f in CXX_FAMILIES]
+        a.families = ",".join(f for f in a.families.split(",") if f not in CXX_FAMILIES)
+        if dropped:
+            print("C unit (/TC): no helper prelude; families left out (they write C++): %s" % ",".join(dropped),
+                  flush=True)
     A, Bn = a.want.split(">") if a.want else (None, None)
     text = open(a.tu).read()
     hdr = os.path.dirname(os.path.abspath(a.tu))

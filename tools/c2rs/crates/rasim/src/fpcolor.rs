@@ -1367,7 +1367,13 @@ fn fpcheck(il: &Il, w: u32) -> CheckOut {
     let nends = el.len();
     let mut split = false;
     let mut ext = false;
-    for (d, ld) in &dl {
+    // 13.00.9466 (107e2796..107e27d0): a coloured web whose enterload W's moves below joins W's live set at that def,
+    // so the loop after this one tests its ends too. 13.10 never took the move in validation (port-1310.md 12), so the
+    // rule is 9466's only (port-1300-9466.md 8.4)
+    let enter_joins = OPSHIFT.load(std::sync::atomic::Ordering::Relaxed) != 0;
+    for di_ in 0..dl.len() {
+        let d = &dl[di_].0.clone();
+        let mut ld = dl[di_].1.clone();
         for k in 0..el.len() {
             let (e, le) = el[k].clone();
             // X: coloured below W at its def, gone at its end: such a C ends while W is above it
@@ -1382,7 +1388,7 @@ fn fpcheck(il: &Il, w: u32) -> CheckOut {
                 }
             }
             // Y: coloured at W's end but not at its def: a C pushed above W that is still there when W ends
-            let mut y: BTreeSet<u32> = le.difference(ld).copied().collect();
+            let mut y: BTreeSet<u32> = le.difference(&ld).copied().collect();
             if !y.is_empty() {
                 if let Some(di) = ck.il.ix(*d) {
                     if ck.il.tups[di].op == 0x26a {
@@ -1396,6 +1402,9 @@ fn fpcheck(il: &Il, w: u32) -> CheckOut {
                             let g = ck.il.tups[t].dst.first().cloned().unwrap_or_default();
                             if g.col && y.contains(&ck.il.num(g.gr)) {
                                 y.remove(&ck.il.num(g.gr));
+                                if enter_joins {
+                                    ld.insert(ck.il.num(g.gr));
+                                }
                                 ck.out.enter += 1;
                                 let m = ck.il.tups.remove(cur);
                                 // t shifted down by one after the removal

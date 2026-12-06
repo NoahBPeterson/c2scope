@@ -14,6 +14,8 @@ pub struct Params {
     pub model: String,
     pub ready: Option<Vec<String>>,
     pub cyc_entry: bool,
+    /// table key sched_p6_slots (cl 13.00.9466): readiness per slot, busy counters updated after the cycle
+    pub p6_slots: bool,
 }
 
 impl Params {
@@ -29,6 +31,7 @@ impl Params {
             model: v["model"].as_str().unwrap_or("").to_string(),
             ready: v["ready"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()),
             cyc_entry: v["cyc_entry"].as_bool().unwrap_or(false),
+            p6_slots: v["p6_slots"].as_bool().unwrap_or(false),
         }
     }
 
@@ -628,6 +631,18 @@ fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
                     preds.entry(e.1).or_default().push(e.0);
                 }
             }
+            // cl 13.00.9466 (c2sched.py simulate_p6, sched_p6_slots): a node first made ready by slot j's issue is
+            // visible to slots j+1.. only, and the busy counters take a cycle's costs after all its picks
+            let mut spreds: HashMap<i64, HashSet<i64>> = HashMap::new();
+            if p.p6_slots {
+                for e in &r.edges {
+                    if e.5 & 0x1f == 0 {
+                        spreds.entry(e.1).or_default().insert(e.0);
+                    }
+                }
+            }
+            let mut added: HashSet<i64> = HashSet::new();
+            let mut pending: Vec<i64> = vec![];
             let mut busy = [0i64; 4];
             let mut ready: Vec<i64> = vec![];
             let mut issued: HashSet<i64> = HashSet::new();
@@ -636,8 +651,14 @@ fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
             let mut snap: Vec<i64> = vec![];
             for e in &r.events {
                 match e {
-                    Ev::Add(t) => ready.push(*t),
+                    Ev::Add(t) => {
+                        if p.p6_slots && added.insert(*t) {
+                            pending.push(*t);
+                        }
+                        ready.push(*t)
+                    }
                     Ev::Sel(c) => {
+                        pending.clear();
                         if let Some(l) = last {
                             for _ in l..*c {
                                 for b in busy.iter_mut() {
@@ -653,9 +674,17 @@ fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
                         let c = cyc.ok_or_else(|| Fail("TypeError: cyc is None".into()))?;
                         let mut used: HashSet<i64> = HashSet::new();
                         let ts: Vec<i64> = ts0.iter().cloned().filter(|&x| x != 0).collect();
-                        for &t in &ts {
-                            let pool: Vec<i64> = if used.is_empty() && t == ts[0] && n >= 0 { snap.clone() } else { vec![] };
-                            let pool = if t == ts[0] { pool } else { ready.iter().cloned().filter(|x| !issued.contains(x)).collect() };
+                        // the highest slot of this cycle that holds a non-breakable predecessor of each pending node
+                        let when: HashMap<i64, i64> = pending.iter().map(|&x| {
+                            let w = ts.iter().enumerate().filter(|(_, s)| spreds.get(&x).map_or(false, |ps| ps.contains(s)))
+                                .map(|(j, _)| j as i64).max().unwrap_or(-1);
+                            (x, w)
+                        }).collect();
+                        let mut late: Vec<i64> = vec![];
+                        for (j, &t) in ts.iter().enumerate() {
+                            let pool: Vec<i64> = if j == 0 { snap.clone() } else {
+                                ready.iter().cloned().filter(|x| !issued.contains(x) && *when.get(x).unwrap_or(&-1) < j as i64).collect()
+                            };
                             let unit_ok = |x: i64, busy: &[i64; 4], used: &HashSet<i64>| -> Result<Option<i64>, Fail> {
                                 let u = node(nn, x)?.unit & 0xff;
                                 if u >= 4 {
@@ -713,8 +742,15 @@ fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
                             }
                             let u = unit_ok(t, &busy, &used)?.unwrap_or(0);
                             used.insert(u);
-                            busy[u as usize] = busy[u as usize].max(0) + p.op_cost(node(nn, t)?.op).1;
+                            if p.p6_slots {
+                                late.push(u);
+                            } else {
+                                busy[u as usize] = busy[u as usize].max(0) + p.op_cost(node(nn, t)?.op).1;
+                            }
                             issued.insert(t);
+                        }
+                        for (&u, &t) in late.iter().zip(ts.iter()) {
+                            busy[u as usize] = busy[u as usize].max(0) + p.op_cost(node(nn, t)?.op).1;
                         }
                         issued.extend(ts0.iter().cloned());
                     }

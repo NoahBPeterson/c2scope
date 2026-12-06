@@ -406,20 +406,39 @@ def simulate_p6(funcs, verbose=False):
                     return False                           # cmp: only for these jcc type codes
                 return len([p for p in preds.get(j, ()) if p in N and p and p not in issued]) != 1
 
+            # cl 13.00.9466 only (table key sched_p6_slots; port-1300-9466.md 5): (1) a node first made ready by the
+            # successor walk of the node issued in slot j is visible to slots j+1.. only (SchSelectInstrs walks the
+            # list again from its head after each issue, 1075fe24 -> 1075f7ea); the trace logs a cycle's adds before
+            # its exit, so each first add is placed at the highest slot of this cycle holding one of its
+            # non-breakable predecessors (the edge marks of hook 6). (2) The busy counters change only after the
+            # cycle (SchSchedGraph adds the issued nodes' costs once SchSelectInstrs returns, 1075f768), so every
+            # slot of a cycle tests the counters the cycle began with.
+            slot_ready = c2trace.c2build.get("sched_p6_slots")
+            spreds, added, pending = {}, set(), []
+            for ea, eb_, _lat, _typ, _plat, mark in r["edges"] if slot_ready else ():
+                spreds.setdefault(eb_, set()).add((ea, mark & 0x1f))
+
             busy = [0, 0, 0, 0]
             ready, issued, cyc, last = [], set(), None, None
             for e in r["events"]:
                 if e[0] == "add":
+                    if slot_ready and e[1] not in added:
+                        added.add(e[1])
+                        pending.append(e[1])
                     ready.append(e[1])
                 elif e[0] == "sel":
                     if last is not None:
                         for c in range(last, e[1]):
                             busy = [b - 1 for b in busy]
+                    pending = []
                     cyc, last, snap = e[1], e[1], [t for t in ready if t not in issued]
                 else:
-                    used = set()
-                    for j, t in enumerate(x for x in e[2] if x):
-                        pool = snap if j == 0 else [x for x in ready if x not in issued]
+                    used, late = set(), []
+                    slots = [x for x in e[2] if x]
+                    when = {x: max([j for j, s in enumerate(slots) if (s, 0) in spreds.get(x, ())] or [-1])
+                            for x in pending}
+                    for j, t in enumerate(slots):
+                        pool = snap if j == 0 else [x for x in ready if x not in issued and when.get(x, -1) < j]
 
                         def unit_ok(x):
                             u = N[x]["unit"] & 0xff
@@ -440,8 +459,13 @@ def simulate_p6(funcs, verbose=False):
                         u = unit_ok(t)
                         u = 0 if u is None else u
                         used.add(u)
-                        busy[u] = max(busy[u], 0) + op_cost(N[t]["op"])[1]
+                        if slot_ready:
+                            late.append(u)
+                        else:
+                            busy[u] = max(busy[u], 0) + op_cost(N[t]["op"])[1]
                         issued.add(t)
+                    for u, t in zip(late, slots):
+                        busy[u] = max(busy[u], 0) + op_cost(N[t]["op"])[1]
                     issued.update(e[2])
     return n - bad, n
 
@@ -503,7 +527,8 @@ def run_rust(a, log=None):
         with os.fdopen(fd, "w") as fp:
             json.dump(dict(cost=[list(r) for r in (_COST or [])] if a.verify else [], hwt=list(HWT),
                            delay_cmp=[int(x, 16) for x in c2trace.c2build.get("sched_delay_cmp", [])],
-                           model=c2trace.c2build.get("sched_model") or "", ready=READY, cyc_entry=CYC_ENTRY), fp)
+                           model=c2trace.c2build.get("sched_model") or "", ready=READY, cyc_entry=CYC_ENTRY,
+                           p6_slots=bool(c2trace.c2build.get("sched_p6_slots"))), fp)
         tmp.append(pp)
         argv = ["sched", "log", path, "--params", pp, "--func", a.func]
         argv += ["--verify"] if a.verify else []
