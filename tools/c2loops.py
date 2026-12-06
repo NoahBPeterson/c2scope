@@ -72,19 +72,21 @@ _15 = dict(sym=0x24, num=0x3f, flag=0x43, sites=[
 ])
 
 
-def _13(v):
-    """13.10.3052 / 3077: the same code at other addresses; v = their VAs in the order below."""
-    return dict(sym=0x1c, num=0x28, flag=0x3f, sites=[
+def _13(v, blks="edx"):
+    """13.10.3052 / 3077 (and 13.00.9466): the same code at other addresses; v = their VAs in the order below (None:
+    the build has no such site; 9466 has no LurUnrollModuloDoLoop); blks = where FgCoalesceLabelGroupBlks has the
+    label's symbol (9466: ecx)."""
+    return dict(sym=0x1c, num=0x28, flag=0x3f, sites=[x for x in [
         ("find", v[0], ["eax>0x1c>0x28"]),
         ("coalesce", v[1], ["eax>0x28", "eax>0x3f", "edi>0x1c>0x28"]),        # FgCoalesceLabelGroup (flagged only)
-        ("coalesce", v[2], ["edx>0x28", "edx>0x3f", "eax>0x1c>0x28"]),        # FgCoalesceLabelGroupBlks
+        ("coalesce", v[2], ["%s>0x28" % blks, "%s>0x3f" % blks, "eax>0x1c>0x28"]),   # FgCoalesceLabelGroupBlks
         ("coalesce", v[3], ["esi>0x1c>0x28", "esi>0x1c>0x3f", "edi>0x1c>0x28"]),   # FgCoalesceLabel
         ("remove", v[4], ["s1>0x1c>0x28", "s1>0x1c>0x3f", "s0"]),
         ("align", v[5], ["eax", "s1>0x1c>0x28"]),
         ("loops", v[6], ["s0"]),
         ("unroll", v[7], ["eax>0x28"]),                                      # LurUnrollModuloDoLoop: or ebp, 4
         ("clear", v[8], ["edx>0x1c>0>0x1c>0x28"]),                           # LoptRemoveEmptyLoop: and ecx, ~4
-    ])
+    ] if x[1]])
 
 
 BUILDS = {
@@ -94,6 +96,10 @@ BUILDS = {
                          "1080f745", "1072b37d"]),
     "13.10.3077": _13(["1074dd0f", "10728e86", "10731246", "1071ba87", "1075f185", "107a448f", "1075ea4f",
                          "1080f775", "1072b375"]),
+    # 13.00.9466 (port-1300-9466.md): read in its code (the same instructions; FgCoalesceLabelGroupBlks tests the
+    # flag through ecx, `mov edx, 4; test [ecx+0x3f], dl`)
+    "13.00.9466": _13(["107404d4", "1070c291", "107161aa", "107793c0", "10707b2e", "107792de", "107402f9",
+                         None, "10749ce7"], blks="ecx"),
 }
 def table():
     t = BUILDS.get(c2build.name())
@@ -124,7 +130,8 @@ def markers():
     import c2il
     from image import Image
     img = Image("c2")
-    d = [r["symbol"] for r in sorted(img.rows, key=lambda r: r["va"]) if re.match(r"[@?]dop2_(?!GetInitialTuples)", r["symbol"])]
+    d = [r["symbol"] for r in sorted(img.rows, key=lambda r: r["va"]) if r.get("flags") != "chunk" and
+         re.match(r"[@?]dop2_(?!GetInitialTuples)", r["symbol"])]
     return list(dict.fromkeys(d + [p for p in c2il.DEFAULT if "CoalesceLabels" not in p]))
 
 

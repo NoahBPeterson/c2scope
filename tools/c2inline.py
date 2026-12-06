@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """c2inline: why c2 inlined a call here (or not), per call site, from one traced compile.  Doc: docs/c2/inline.md
 
-usage: c2inline.py SRC [--func F] [--callee C] [--order] [--with OTHER.cpp,..] -- <cl args>       (C2_BUILD=13.10.3052 / 13.10.3077)
+usage: c2inline.py SRC [--func F] [--callee C] [--order] [--with OTHER.cpp,..] -- <cl args>       (C2_BUILD=13.10.3052 / 13.10.3077 / 13.00.9466)
 
 For every call site the inliner weighs (InlCallGraphDecision, the /O2 cost model of inline.md rule 3) it prints the
 function being compiled, the callee, the inlining depth, and the model's numbers:
@@ -52,6 +52,19 @@ PROBES = [
 ]
 
 
+# 13.00.9466 (VC7.0; port-1300-9466.md): the same cost model at fixed addresses (its code differs from the
+# signatures above), and other argument places: InlCallGraphDecision reads the callee's size at FUNC+0x78 (13.10
+# +0x81) and the loop share at +0x4a (13.10 +0x4e); ShouldInlineCallTuple has the CANDIDATES in edi, the depth in its
+# first stack word and the caller's FUNC in ebx, and the callee's flags at +0x64 (13.10 +0x69); ConsiderCandidate's
+# candidate is eax. Read in InlCallGraphDecision 10771671, SICT 107715e6, ConsiderCandidate 10771500.
+BUILD_HOOKS = {
+    "13.00.9466": dict(
+        probes={"c": ("10771718", "esi,ebp"), "d": ("10771792", "edx,eax"), "B": ("107717a5", "s5>0x48"),
+                "v": ("1077181c", "eax,ebp,ebx,esi,s6>0")},
+        icgd="s1>4>4$,s1>4>0x78", sict="edi>4>0x28>0x18>4$,edi>4>0x28>0x18>0x64,s1,ebx", cc="eax"),
+}
+
+
 def reverse_first(order):
     """(index, name) for the first occurrence of each name."""
     seen = {}
@@ -92,17 +105,21 @@ def main(argv):
     ap.add_argument("--keep")
     a = ap.parse_args(argv)
     import c2build, c2trace
-    if not c2build.name().startswith("13.10"):
-        sys.exit("c2inline: 13.10 builds only (C2_BUILD=13.10.3052 / 13.10.3077); 14.00: work/scratch/inline/hooks.sh")
+    bh = BUILD_HOOKS.get(c2build.name())
+    if not c2build.name().startswith("13.10") and not bh:
+        sys.exit("c2inline: 13.10 and 13.00.9466 builds only (C2_BUILD=13.10.3052 / 13.10.3077 / 13.00.9466); 14.00: "
+                 "work/scratch/inline/hooks.sh")
     cf = c2trace.curfunc_va()
-    pr = find_probes(os.path.join(c2trace.TBIN, "c2.dll"))
+    pr = bh["probes"] if bh else find_probes(os.path.join(c2trace.TBIN, "c2.dll"))
     hooks = ["@Inline@4=g%s>0>0>4$" % cf,          # hook order is the log's hook index (parsed below)
-             "@InlCallGraphDecision@12=s1>4>4$,s1>4>0x81/xeax"] + ["%s=%s" % pr[n] for n in ("c", "d", "v", "B")] + \
+             "@InlCallGraphDecision@12=%s/xeax" % (bh["icgd"] if bh else "s1>4>4$,s1>4>0x81")] + \
+            ["%s=%s" % pr[n] for n in ("c", "d", "v", "B")] + \
             ["@dop2_EncodeAndRelated@4=g%s>0>0>4$" % cf,        # hook 6: the function's code is emitted (it is done)
              # hook 7: one per call site weighed; the caller, the callee, the dword at callee FUNC+0x69 (bit 1: the callee
              # has been compiled, its call-graph data is complete), the depth. hook 8: ConsiderCandidate's final verdict
-             "@ShouldInlineCallTuple@28=g%s>0>0>4$,eax>4>0x28>0x18>4$,eax>4>0x28>0x18>0x69,s2,s1/xeax" % cf,
-             "@ConsiderCandidate@36=ecx/xeax",
+             "@ShouldInlineCallTuple@28=g%s>0>0>4$,%s/xeax" % (
+                 cf, bh["sict"] if bh else "eax>4>0x28>0x18>4$,eax>4>0x28>0x18>0x69,s2,s1"),
+             "@ConsiderCandidate@36=%s/xeax" % (bh["cc"] if bh else "ecx"),
              # hooks 9-13, the stages after the cost model: their exits say where a site that ICGD accepted was kept
              "@GetCandidateInsertionPoint@12=ecx/xeax", "@GetInlinee@28=ecx/xeax", "@ShouldInlineInlinee@20=ecx/xeax",
              "@InlineInlinee@20=ecx/xeax", "@InlBadCandidate@12=ecx/xeax"]

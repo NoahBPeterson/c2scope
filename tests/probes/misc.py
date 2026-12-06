@@ -6,7 +6,7 @@ import re
 
 
 def _all4(v):
-    return {k: v for k in ("14.00", "15.00", "13.10.3077", "13.10.3052")}
+    return {k: v for k in ("14.00", "15.00", "13.10.3077", "13.10.3052", "13.00.9466")}
 
 
 def rx_misc_tests():
@@ -17,7 +17,8 @@ def rx_misc_tests():
     asm = rule_compile("RX_x87free.cpp")
     got = tuple(f for f in ("k_geti", "k_getd", "k_void", "k_getd2", "k_ext")
                 if not re.search(r"fstp\s+QWORD PTR _y\$", rule_proc(asm, "?%s@" % f)))
-    check("RX_x87free kept across x87-free callees", got, _all4(("k_geti", "k_getd"))[RKEY])
+    check("RX_x87free kept across x87-free callees", got,     # VC7.0 also keeps y across the void voidfp()
+          (_all4(("k_geti", "k_getd")) | {"13.00.9466": ("k_geti", "k_getd", "k_void")})[RKEY])
 
     # loadcse.md 3: which RMWs survive; 13.10 = Riscify split, put back by Riscify_undo when still adjacent
     asm = rule_compile("RX_rmw13.cpp")
@@ -28,9 +29,9 @@ def rx_misc_tests():
                "r_imm_read_call", "r_reg_from_mem", "r_vol_imm", "r_loop_imm", "r_imm_call0_before",
                "r_glob_call_before", "r_imm_esi_after", "r_imm_two_bases", "r_reg_ready", "r_reg_ready2",
                "r_imm_result")
-    want = {"14.00": ("r_loop_imm",), "15.00": ("r_loop_imm",), "13.10.3077": split13, "13.10.3052": split13}
+    want = {"14.00": ("r_loop_imm",), "15.00": ("r_loop_imm",), "13.10.3077": split13, "13.10.3052": split13, "13.00.9466": split13}
     check("RX_rmw13 functions without a memory RMW", got, want[RKEY])
-    if RKEY.startswith("13.10"):
+    if c2build.v13(RKEY):
         # the RMW tuple is at Riscify, split after it, back at MdmSuperHack only when nothing was scheduled between
         def cnt(func):
             out = tool("il", os.path.join(rules, "RX_rmw13.cpp"), "--func", func, "--at",

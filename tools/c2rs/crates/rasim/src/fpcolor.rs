@@ -33,6 +33,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[derive(Deserialize)]
 struct FSnap {
     func: String,
+    /// {build, ops}: the c2 build the snapshot is from (13.00.9466: its pseudo-opcodes are 13.10's minus 2)
+    #[serde(default)]
+    c2: Option<Value>,
     #[serde(default)]
     passes: Vec<IPass>,
     #[serde(default)]
@@ -98,9 +101,20 @@ struct Web {
     seq: usize, // insertion index (for name@k)
 }
 
+/// Opcodes below are 13.10's; a 13.00.9466 snapshot's pseudo-opcodes (from its `_last`, 0x247) are 2 lower and are
+/// renumbered as they are read (Il::parse), so the same constants hold (port-1300-9466.md section 4).
+static OPSHIFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn op13(v: u32) -> u32 {
+    let k = OPSHIFT.load(std::sync::atomic::Ordering::Relaxed);
+    if k != 0 && v >= 0x247 { v + k } else { v }
+}
+
 fn load(path: &str) -> FSnap {
     let txt = std::fs::read_to_string(path).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)));
-    serde_json::from_str(&txt).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)))
+    let s: FSnap = serde_json::from_str(&txt).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)));
+    let b = s.c2.as_ref().and_then(|c| c.get("build")).and_then(|x| x.as_str()).unwrap_or("");
+    OPSHIFT.store(if b == "13.00.9466" { 2 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    s
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -806,7 +820,7 @@ impl Il {
                 "L" => il.tups.push(Tup { t: hx(f[1]), tk: TK::Lab, op: 0, kind: 27, ty: 0, b16: 0, b17: 0, line: 0, dst: vec![], src: vec![] }),
                 "N" => {
                     let k: u8 = f.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
-                    il.tups.push(Tup { t: hx(f[1]), tk: TK::Other(k), op: f.get(3).map(|x| hx(x)).unwrap_or(0), kind: k, ty: 0, b16: 0, b17: 0, line: 0, dst: vec![], src: vec![] })
+                    il.tups.push(Tup { t: hx(f[1]), tk: TK::Other(k), op: f.get(3).map(|x| op13(hx(x))).unwrap_or(0), kind: k, ty: 0, b16: 0, b17: 0, line: 0, dst: vec![], src: vec![] })
                 }
                 "I" => {
                     let (head, rest) = ln.split_once('|').unwrap_or((ln, ""));
@@ -815,7 +829,7 @@ impl Il {
                     il.tups.push(Tup {
                         t: hx(h[1]),
                         tk: TK::Ins,
-                        op: hx(h[2]),
+                        op: op13(hx(h[2])),
                         kind: h[3].parse().unwrap_or(0),
                         ty: hx(h[4]),
                         b16: h[5].parse().unwrap_or(0),

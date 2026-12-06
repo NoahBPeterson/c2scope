@@ -77,18 +77,22 @@ def c2force_prio_tests():
           (_prx(out), _ts.bdiff(Lb, R), _prx(out2)),
           ({"w=after:v": "applied"}, 0, {"v=first": "applied", "w=before:v": "applied", "v=before:zz": "REFUSED",
                                          "zz=first": "not reached"}))
-    # XMM class (6): fx's two doubles; another class is another list
-    out = _c2pr(src, "--func", "fx", "--force", "prio:local8=before:local10", "--force", "prio:o=before:local8",
-                "--run", drv, *sse)
-    check("c2force prio fx (XMM class): local8 before local10 applied (xmm1 -> xmm0); o (int) before local8 refused "
-          "(another class's list); run equal",
-          (_prx(out), bool(_re.search(r"prio local8 .*registers xmm1 -> xmm0", out)),
-           bool(_re.search(r"prio o .*REFUSED .*each class has its own list", out)), eq(out)),
-          ({"local8=before:local10": "applied", "o=before:local8": "REFUSED"}, True, True, True))
-    out = _c2pr(src, "--func", "fx", "--force", "prio:param7=first", "--force", "prio:local10=last", "--run", drv, *sse)
-    check("c2force prio fx: param7 first (pop 5 -> 1, xmm0) and local10 last applied; run equal",
-          (_prx(out), bool(_re.search(r"prio param7 .*pop 5 -> pop 1; registers xmm4 -> xmm0", out)), eq(out)),
-          ({"param7=first": "applied", "local10=last": "applied"}, True, True))
+    # XMM class (6): fx's two doubles; another class is another list (no /arch:SSE2 on VC7.0: skipped)
+    if lacking("sse2"):
+        skip("c2force prio fx (XMM class, 2 checks)", lacking("sse2"))
+    else:
+        out = _c2pr(src, "--func", "fx", "--force", "prio:local8=before:local10", "--force", "prio:o=before:local8",
+                    "--run", drv, *sse)
+        check("c2force prio fx (XMM class): local8 before local10 applied (xmm1 -> xmm0); o (int) before local8 "
+              "refused (another class's list); run equal",
+              (_prx(out), bool(_re.search(r"prio local8 .*registers xmm1 -> xmm0", out)),
+               bool(_re.search(r"prio o .*REFUSED .*each class has its own list", out)), eq(out)),
+              ({"local8=before:local10": "applied", "o=before:local8": "REFUSED"}, True, True, True))
+        out = _c2pr(src, "--func", "fx", "--force", "prio:param7=first", "--force", "prio:local10=last", "--run", drv,
+                    *sse)
+        check("c2force prio fx: param7 first (pop 5 -> 1, xmm0) and local10 last applied; run equal",
+              (_prx(out), bool(_re.search(r"prio param7 .*pop 5 -> pop 1; registers xmm4 -> xmm0", out)), eq(out)),
+              ({"param7=first": "applied", "local10=last": "applied"}, True, True))
     # a split that follows from the pop order: 15.00 cuts sp's n twice before its pop (pieces costed in passes 2, 3);
     # popped first it is one web of pass 1 (the other builds colour it whole either way)
     d0 = _tf.mkdtemp(prefix="c2force_prio0_")

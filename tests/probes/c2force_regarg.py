@@ -142,6 +142,9 @@ def c2force_regarg_tests():
     if lacking("regs") or X64 or ARCH:
         skip("c2force call review (5 compiled checks)", lacking("regs") or "x86 only")
         return
+    if c2build.table() is not None and "force" not in c2build.table():
+        skip("c2force call review (5 compiled checks)", "no c2force table for this build (13.00.9044)")
+        return
     src = os.path.join(HERE, "tests", "data", "c2force", "regarg.c")
     d = _tf.mkdtemp(prefix="c2force_regarg_")
     # "retail": the _r functions as stock cl compiles them (the unforced compile of a run on one of them)

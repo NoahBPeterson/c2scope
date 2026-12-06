@@ -277,14 +277,14 @@ int f3(unsigned char *p, int n, int k) { unsigned char a=p[0],b=p[1],c=p[2],d=p[
     m = re.search(r"^\s+all\s+\d+\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", r, re.M)
     check("rasim check --predict: 9 rounds of byte-register code: list head, branch, spill/defer, register, no-reg sets, "
           "cut sets, split rounds, SpillObvious", m.groups() if m else None,
-          ("34/34", "34/34", "24/24", "10/10", "2/2", "3/3", "5/5", "46/46") if BUILD.startswith("13.00") else
-          ("34/34", "34/34", "24/24", "10/10", "4/4", "4/4", "8/8", "44/44" if BUILD.startswith("13.10") else "45/45"))
+          ("34/34", "34/34", "24/24", "10/10", "2/2", "3/3", "5/5", "46/46") if BUILD == "13.00.9044" else
+          ("34/34", "34/34", "24/24", "10/10", "4/4", "4/4", "8/8", "44/44" if c2build.v13(BUILD) else "45/45"))
     m = re.search(r"state: (\d+) places", r)
     check("rasim check --predict: the model's records never differ from c2's", m.group(1) if m else None, "0")
     m = re.search(r"record numbers .*?: (\d+) of (\d+) records .*\n.*ascending number: (\S+); enterloads at one place in "
                   r"ascending piece number: (\S+)", r)
     check("rasim check --predict: every piece's record number (LIFO free list), parent order, reload order (f3)",
-          m.groups() if m else None, ("26", "26", "1/1", "2/2") if BUILD.startswith("13.00") else ("28", "28", "3/3", "4/4"))
+          m.groups() if m else None, ("26", "26", "1/1", "2/2") if BUILD == "13.00.9044" else ("28", "28", "3/3", "4/4"))
     # the reload order after a loop follows the record numbers, which a dead mention of y moves (regalloc.md 3.6.9)
     SN = os.path.join(HERE, "tests", "data", "splitnum.c")
     order = {}
@@ -312,14 +312,17 @@ int f3(unsigned char *p, int n, int k) { unsigned char a=p[0],b=p[1],c=p[2],d=p[
         r = subprocess.run([rasim, "pieces", ps], capture_output=True, text=True).stdout
         m = re.search(r"piece sequence (\S+); blocks walked (\S+); per-block terms (\S+); .*pieces exact (\S+)", r)
         check("rasim pieces (f4): records, blocks, terms of every piece, from the round's IL",
-              m.groups() if m else None, ("2/2", "2/2", "8/9", "8/9") if BUILD.startswith("13.10") else ("2/2", "2/2", "9/9", "9/9"))
+              m.groups() if m else None, ("2/2", "2/2", "8/9", "8/9") if BUILD.startswith("13.10") else
+              ("2/2", "2/2", "7/9", "7/9") if BUILD == "13.00.9466" else ("2/2", "2/2", "9/9", "9/9"))
+        # (13.10, VC7.0: the misses are the two-address dst accept rule of CmdCanDirectSubstitute, regalloc.md 3.6.11
+        # item 9, not read to the end; on VC7.0 it hits piece f as well as 14)
         r = subprocess.run([rasim, "pieces", ps, "--chain"], capture_output=True, text=True).stdout
         m2 = re.search(r"piece sequence (\S+); .*pieces exact (\S+)", r)
         r = subprocess.run([rasim, "check", ps, "--predict", "--pieces"], capture_output=True, text=True).stdout
         m3 = re.search(r"pieces: (\d+) of the (\d+) records", r)
         check("rasim pieces --chain and check --predict --pieces (f4): the same from the first round, 8 of 8 records",
               (m2.groups() if m2 else None, m3.groups() if m3 else None),
-              (("2/2", "8/9" if BUILD.startswith("13.10") else "9/9"), ("8", "8")))
+              (("2/2", "8/9" if BUILD.startswith("13.10") else "6/9" if BUILD == "13.00.9466" else "9/9"), ("8", "8")))
 
 # immediate candidates (docs/c2/immcand.md) and the --func forms (tracer.md)
 IMM = os.path.join(HERE, "tests", "data", "immcand.c")
@@ -473,13 +476,16 @@ def symkeys_export_tests():
         for f in fs:
             if name and name not in f["name"]:
                 continue
-            f = dict(f, syms=[{k: v for k, v in s.items() if k not in ("ptr", "ssr")} for s in f["syms"]],
+            ren = {}         # 13.10 / VC7.0 number front-end temps across the file: trimming renumbers $T<n>
+            tn = lambda v: ren.setdefault(v, "$T#%d" % len(ren)) if re.fullmatch(r"\$T\d+", str(v)) else v
+            f = dict(f, syms=[{k: (tn(v) if k == "name" else v) for k, v in s.items() if k not in ("ptr", "ssr")}
+                              for s in f["syms"]],
                      events=[e[:3] if e[0] == "free" else e for e in f["events"]])
             out.append(f)
         return out
     js = {t: json.load(open(os.path.join(d, t + ".json"))) for t in outs}
     check("symkeys export: progress on stderr (tracing, parsed); --func parses only its functions, the same as from a "
-          "full parse; --trim (7 of 9 definitions removed here) gives the same export but for symbol pointers",
+          "full parse; --trim (7 of 9 definitions removed here) gives the same export but for symbol pointers and temp numbers",
           (bool(re.search(r"^symkeys: \[\d+ s\] tracing symkeys\.cpp", outs["one"], re.M)),
            bool(re.search(r"^symkeys: \[\d+ s\] parsed 1 function \(those matching --func", outs["one"], re.M)),
            len(js["all"]) > 3, norm(js["all"], "kinl") == norm(js["one"]),
@@ -557,9 +563,9 @@ def symkeys_levers_tests():
     # key selectors: two field views of dir share the name `_dir+4`
     out = symkeys("keys", "--from", jl, "--func", "kv")
     ks = [int(m.group(1)) for m in re.finditer(r"^\s+(\d+) frame\s+\d+\s+_dir\+4\s", out, re.M)]
-    if not BUILD.startswith("13.10"):
+    if not c2build.v13(BUILD):
         ks = []          # 14.00 / 15.00 name the two views `_dir+4.b0` / `_dir+4.f4`: no shared name
-    check("symkeys keys: a struct local has two field views with one name (_dir+4; 13.10)", len(ks) >= 2 or not BUILD.startswith("13.10"), True)
+    check("symkeys keys: a struct local has two field views with one name (_dir+4; 13.10)", len(ks) >= 2 or not c2build.v13(BUILD), True)
     if len(ks) >= 2:
         out = symkeys("whatif", "--from", jl, "--func", "kv", "add:frame@_dir+4@%d:1" % ks[1])
         rows = re.findall(r"^\s+_dir\+4\s+(\d+) ->\s+(\d+)", out, re.M)
@@ -754,7 +760,7 @@ def x87stack_tests():
            "ref:_real@00000000" in r.stdout), (True, True, True))
 
 
-if BUILD.startswith("13.10"):
+if c2build.v13(BUILD):            # FPColor (13.10, and VC7.0's 13.00.9466)
     fpcolor_tests()
     fpcheck_tests()
 elif lacking("x87view"):
@@ -2475,7 +2481,12 @@ def merges_tests():
         check("merges: a forwarder to f1 merges like one callee (c3 = c1)", got["c3"][0], got["c1"][0])
         check("merges: one scratch pick per arm: every pair stops at a register, none merged",
               (got["r1"][0], len(re.findall(r"stop: register", got["r1"][1].split("-- iteration 2")[0])) >= 3), (0, True))
-        check("merges: three picks per arm: the same lea register, both pairs merged", got["r2"][0], 2)
+        if BUILD == "13.00.9466":     # the walk passes the lea (5 matched) but the tail is 20 bytes: not above 20
+            check("merges: three picks per arm: the walk passes the lea; VC7.0 counts the tail 20 bytes, so none merged",
+                  (got["r2"][0], len(re.findall(r"5 matched: stop: operand \S+ / \S+; size 20 <= 20", got["r2"][1])) >= 2),
+                  (0, True))
+        else:
+            check("merges: three picks per arm: the same lea register, both pairs merged", got["r2"][0], 2)
     if lacking("noinline"):
         skip("il: every call target printed by its own name (callnames.cpp)", lacking("noinline"))
     else:
@@ -2518,6 +2529,11 @@ def loopheads_tests():
         check("loopheads: x87 loop (13.10): both heads flagged (LgFindLoops, LurUnrollModuloDoLoop), the rolled one "
               "padded", ("set by LurUnrollModuloDoLoop" in x87, bool(re.search(r"flag\s+pad 9\s+o=7", x87)),
                          "without the flag" in x87), (True, True, False))
+    elif BUILD == "13.00.9466":
+        check("loopheads: x87 loop (13.00.9466): LgFindLoops flags the kept head (padded); VC7.0 has no "
+              "LurUnrollModuloDoLoop, so the rolled copy's head is never flagged",
+              ("set by LgFindLoops" in x87, bool(re.search(r"flag\s+pad 4\s+o=12", x87)),
+               "without the flag: $L" in x87, "LurUnrollModuloDoLoop" in x87), (True, True, True, False))
     else:
         check("loopheads: x87 loop (14.00/15.00): the flag moves to an airlock label that FgDoLateFlowOpts removes",
               (x87.count("moved to label"), x87.count("from InsertConstraintAirLockBlockBetween"),
@@ -2696,7 +2712,7 @@ def loadcse_tests():
     def statuses(j):
         return [ld["status"] for loc in j["locations"] for ld in loc["loads"]]
 
-    old13 = BUILD.startswith("13.10")
+    old13 = c2build.v13(BUILD)          # Riscify splits the RMW again (13.10, VC7.0)
     j = rep("drain0")
     check("loadcse: one end pointer for read and decrement: no RMW (M2 shared result)",
           [("M2" in r["status"], r["status"].startswith("NOT FORMED")) for r in j["rmw"]], [(True, True)])
@@ -2704,8 +2720,12 @@ def loadcse_tests():
     check("loadcse: through an inline accessor on the sub-object: RMW formed%s" % (", split again on 13.10" if old13 else ""),
           [r["status"] for r in j["rmw"]], ["FORMED, SPLIT after allocation" if old13 else "FORMED"])
     j = rep("::twolevel")
-    check("loadcse: store through p->q in the arm: its reads get another alias class (R2)",
-          any(s_.startswith("RELOADED R2") for s_ in statuses(j)), True)
+    if BUILD == "13.00.9466":    # VC7.0 keeps the arm's reads in the first one's class: p->q is loaded once
+        check("loadcse: store through p->q in the arm: VC7.0 reuses its reads (one class, no reload)",
+              (any(s_.startswith("RELOADED") for s_ in statuses(j)), statuses(j).count("REUSED") >= 3), (False, True))
+    else:
+        check("loadcse: store through p->q in the arm: its reads get another alias class (R2)",
+              any(s_.startswith("RELOADED R2") for s_ in statuses(j)), True)
     j = rep("::twolevel_local")
     check("loadcse: the same with Q* q = p->q: nothing reloaded", any(s_.startswith("RELOADED") for s_ in statuses(j)), False)
     j = rep("::refmember")
@@ -3696,7 +3716,7 @@ def untraced_tests():
     rs = subprocess.run([rasim, "scratch", rsnap], capture_output=True, text=True).stdout
     m = re.search(r"riscify: (\d+) of (\d+) GetReg calls predicted \(register\); cursor right at (\d+) of", rs)
     unm = re.findall(r"^\s+\?\s+(t\d+)\s+\S+\s+\S+\s+.*\[(.+)\]$", out, re.M)
-    if BUILD.startswith("13.10"):
+    if c2build.v13(BUILD):               # Riscify: 13.10 and VC7.0
         check("scratch: Riscify's GetReg call makes the load temp (edx), offset known; rasim replays every call",
               (len(rrows), rrows[0][1] if rrows else None, rrows[0][2] != "gone" if rrows else None,
                m and m.group(1) == m.group(2) == m.group(3)), (1, "edx", True, True))
@@ -3800,8 +3820,8 @@ def mbrequest_tests():
           (why.get("v"), why.get("x"), why.get("copy")), ("volatile", "address-taken:", "every"))
     r = subprocess.run([rasim, "need", msnap, "reg:v=esi"], capture_output=True, text=True)
     check("rasim need on a variable with no row prints its reason", "has no row in the regs table: volatile" in r.stdout + r.stderr, True)
-    # 4. Riscify (cl 13.10): split and kept (the scheduler separated load and store), split and undone, not split
-    if BUILD.startswith("13.10"):
+    # 4. Riscify (cl 13.10, VC7.0): split and kept (the scheduler separated load and store), split and undone, not split
+    if c2build.v13(BUILD):
         src = os.path.join(HERE, "tests", "data", "riscify2.c")
         res = []
         for fn in ("rmw", "rmw0"):
@@ -3935,14 +3955,15 @@ def rules_calls_tests():
                 for f in ([], ["/DBEFORE"], ["/DAFTER"], ["/DCALLER"], ["/arch:SSE2"]))
     want = {"14.00": ("ebx", None, None, None, None), "15.00": ("ebx", None, None, None, None),
             "13.10.3077": ("ebx", "ebx", "ebx", None, "ebx"), "13.10.3052": ("ebx", "ebx", "ebx", None, "ebx"),
-            "13.00.9044": (None,) * 5}
+            "13.00.9044": (None,) * 5, "13.00.9466": ("ebx", "ebx", "ebx", None, "ebx")}
     check("R850: ebx register parameter: declared / before / after / caller / SSE2", got, want[RKEY])
     hook = {"14.00": "@MdmFlexParams@4=g10d08fe0>0", "15.00": "512306d0=g512470d8>0",        # _FHasMustAlign
             "13.10.3077": "1074b268=eax>0x99>0x50", "13.10.3052": "1074c0c7=eax>0x99>0x50",  # CGNODE+0x50
-            "13.00.9044": "@MdmFlexParams@4=ecx>0>0x14"}                                     # SSR+0x14 (0x2000 = no flex)
+            "13.00.9044": "@MdmFlexParams@4=ecx>0>0x14",                                     # SSR+0x14 (0x2000 = no flex)
+            "13.00.9466": "1075ca9d=eax>0x8c>0x4c"}                                          # CGNODE+0x4c (13.10 +0x50)
     ev = [rule_trace("R850_mustalign.cpp", "?helper@@", hook[RKEY], f) for f in ("/DAFTER", "/DCALLER")]
     val = [int(e[0].rsplit("=", 1)[1], 16) if e else None for e in ev]
-    if RKEY.startswith("13.10"):
+    if c2build.v13(RKEY):
         got = [v & 0x1000 if v is not None else None for v in val]
         check("R850 trace: CGNODE+0x50 bit 0x1000 (caller has must-align): after 0, caller set", got, [0, 0x1000])
     elif RKEY == "13.00.9044":
@@ -3959,7 +3980,7 @@ def rules_calls_tests():
     # R860/R865: ReachingOccurGenKill calls CmdInsertEnter (the entry enter-load) for each register-typed parameter
     # of a may-be-flexible function (SSR+0xb4); probe on that call (9044: 0 without LTCG)
     site = {"14.00": "10b56fb0", "15.00": "510a55ae", "13.10.3077": "1077e8e7", "13.10.3052": "10782217",
-            "13.00.9044": "1077b8df"}[RKEY]
+            "13.00.9044": "1077b8df", "13.00.9466": "1071e4f5"}[RKEY]
     got = (len(rule_trace("R860_structparam.cpp", "?find@@", site)),
            len(rule_trace("R860_structparam.cpp", "?find@@", site, "/DSCALAR")),
            len(rule_trace("R865_enterload.cpp", "?late@@", site)),
@@ -3973,7 +3994,7 @@ def rules_calls_tests():
     got = (bool(re.search(r"mov\s+\w+, DWORD PTR _info\$", ext)), regp(st).get("info") or "load " + "".join(early))
     want = {"14.00": (True, "ebx"), "13.10.3077": (True, "ebx"), "13.10.3052": (True, "ebx"),
             "15.00": (True, "load ebp"),    # 15.00 unrolls the loop: ebp at the top, never a register parameter
-            "13.00.9044": (True, "load ")}  # 9044: static is like extern without LTCG (loaded in the preheader)
+            "13.00.9044": (True, "load "), "13.00.9466": (True, "ebx")}  # 9044: static is like extern without LTCG (loaded in the preheader)
     check("R865: extern loads info at its use; static: ebx parameter (15.00: early ebp load)", got, want[RKEY])
     # R1050: which copy forms delete `if (c)` (no test left in the function)
     asm = rule_compile("R1050_nonnull_copy.cpp")
@@ -3981,7 +4002,7 @@ def rules_calls_tests():
              "memcpy4", "memset4", "memcpyv")
     got = " ".join(f for f in forms if re.search(r"\stest\s", rule_proc(asm, "?x_%s@@" % f)))
     same = "memcopy memcopyf memset memsetw memset4 memcpyv"
-    want = {"14.00": same, "15.00": same, "13.10.3077": same, "13.10.3052": same, "13.00.9044": same}
+    want = {"14.00": same, "15.00": same, "13.10.3077": same, "13.10.3052": same, "13.00.9044": same, "13.00.9466": same}
     check("R1050: null test kept after (inline size-parameter memcpy, memset, call)", got, want[RKEY])
 
 
@@ -4026,7 +4047,7 @@ def rules_question_tests():
     pieces = lambda f: [(int(p), r) for blk in parts if blk.startswith("?" + f)
                         for p, r in re.findall(r"^\s+\d+\s+i\s+local\s+(-?\d+)\s+\S+\s+\S+\s+\S+\s+(\S+)", blk, re.M)]
     pc = ([(40, "eax"), (15, "spill/defer")], [(40, "eax"), (25, "ecx")])
-    want = {"14.00": pc, "15.00": pc, "13.10.3077": pc, "13.10.3052": pc, "13.00.9044": pc}
+    want = {"14.00": pc, "15.00": pc, "13.10.3077": pc, "13.10.3052": pc, "13.00.9044": pc, "13.00.9466": pc}
     check("R871: i's pieces (prio, reg): shared 40 eax / 15 spill, arms 40 eax / 25 ecx",
           (pieces("row_shared")[:2], pieces("row_arms")[:2]), want[RKEY])
     asm = open(os.path.join(kd, "R871_branchrow.asm"), errors="replace").read() if \
@@ -4036,12 +4057,12 @@ def rules_question_tests():
            len(re.findall(r"imul\s+eax, ecx", ar)))
     want = {"14.00": (True, True, 1), "15.00": (True, True, 1),       # FgTryHeadMerge merges the arms after Color
             "13.10.3077": (True, True, 2), "13.10.3052": (True, True, 2),  # the scheduled arms differ at the imul
-            "13.00.9044": (True, True, 2)}
+            "13.00.9044": (True, True, 2), "13.00.9466": (True, True, 2)}
     check("R871 listing: shared imul [i]; arms xor ecx,ecx, imul eax,ecx (13.10: in both arms)", got, want[RKEY])
     out = tool("il", os.path.join(RULES, "R871_branchrow.cpp"), "--func", "row_arms", "--at", "@Color@4",
                "--count", "imul", "--", "/TP", "/O2")
     m = re.search(r"@Color@4\s+(\d+)", out)
-    want = {"14.00": 2, "15.00": 2, "13.10.3077": 2, "13.10.3052": 2, "13.00.9044": 2}
+    want = {"14.00": 2, "15.00": 2, "13.10.3077": 2, "13.10.3052": 2, "13.00.9044": 2, "13.00.9466": 2}
     check("R871 il: two imuls of i in row_arms at Color (no CSE across the arms)", int(m.group(1)) if m else None,
           want[RKEY])
     # R1100: completely unrolled unless a call, do-while, `!=` exit test or no integer counter (9044: none unrolled)
@@ -4049,14 +4070,15 @@ def rules_question_tests():
     fs = ("u_glob", "u_param", "scale@V3", "u_dbl", "u_call", "u_sink", "u_do", "u_ptr", "u_ne", "u_end", "u_copy")
     got = " ".join(f for f in fs if looped(rule_proc(asm, "?" + f + "@")))
     kept = "u_call u_sink u_do u_ne u_end"
-    want = {"14.00": kept, "15.00": kept, "13.10.3077": kept, "13.10.3052": kept, "13.00.9044": " ".join(fs)}
+    want = {"14.00": kept, "15.00": kept, "13.10.3077": kept, "13.10.3052": kept, "13.00.9044": " ".join(fs),
+            "13.00.9466": "u_call u_sink u_do u_ptr u_ne u_end"}   # VC7.0 keeps u_ptr's 3-trip pointer loop
     check("R1100: loops kept: call, call use, do-while, `!=` test, pointer end test", got, want[RKEY])
     # R900: a float local's home round trip (fstp/fld or a store across a call)
     asm = listing("R900_floatlocal.cpp")
     fs = ("fx_expr", "dx_expr", "fx_load", "dx_load", "fx_member", "fx_loadcall", "dx_loadcall", "fx_param")
     got = " ".join(f for f in fs if re.search(r"(?:fstp|mov)\s+[DQ]WORD PTR _[ks]\$", rule_proc(asm, "?" + f + "@")))
     new, old = "fx_expr fx_load fx_member fx_loadcall dx_loadcall", "fx_loadcall dx_loadcall"
-    want = {"14.00": new, "15.00": new, "13.10.3077": old, "13.10.3052": old, "13.00.9044": old}
+    want = {"14.00": new, "15.00": new, "13.10.3077": old, "13.10.3052": old, "13.00.9044": old, "13.00.9466": old}
     check("R900: locals stored to their home (float: expression or load; 13.10 and double: only across a call)",
           got, want[RKEY])
     # R460: an ebp base with scale 1 becomes the SIB index (LoRewriteEBPOpindexed); scale 4 keeps ebp as the base
@@ -4064,7 +4086,7 @@ def rules_question_tests():
     got = tuple((re.findall(r"DWORD PTR (\[[^\]]*ebp[^\]]*\])", rule_proc(asm, "?" + f + "@")) or [None])[0]
                 for f in ("ebp_idx", "ebp_idx0", "ebp_idx4"))
     sib = ("[esi+ebp+12]", "[esi+ebp]", "[ebp+esi*4+12]")
-    want = {"14.00": sib, "15.00": sib, "13.10.3077": sib, "13.10.3052": sib, "13.00.9044": sib}
+    want = {"14.00": sib, "15.00": sib, "13.10.3077": sib, "13.10.3052": sib, "13.00.9044": sib, "13.00.9466": sib}
     check("R460: [esi+ebp+12], [esi+ebp], [ebp+esi*4+12]", got, want[RKEY])
     # R200/R450: memory leaf [p+0] hashes d + (OPLOAD - OPILLEGAL) + (h(p) << 8); a member at d != 0 is OPADD(p, d)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "sites",
@@ -4073,7 +4095,7 @@ def rules_question_tests():
     hs = re.findall(r"^(?:K +\d+ )?pass 2 line\s+\d+ OPMUL\s+1st .*\bh([0-9a-f]{4})\n\s+2nd .*\bh([0-9a-f]{4})", r.stdout, re.M)
     new, old = [("4008", "2008"), ("0081", "0059")], [("4008", "2008"), ("007e", "0056")]
     want = {"14.00": new, "15.00": new, "13.10.3077": old, "13.10.3052": old,
-            "13.00.9044": [("4007", "2007"), ("0077", "004f")]}
+            "13.00.9044": [("4007", "2007"), ("0077", "004f")], "13.00.9466": old}
     check("R200/R450: OPMUL sort hashes [p+0]/[q+0] 4008/2008; p->c, q->b 81/59 (13.10: 7e/56)", hs, want[RKEY])
 
 
@@ -4174,7 +4196,7 @@ def rules_misc_tests():
     width = lambda f: (re.findall(r"(?:fld|fcomp|fmul)\s+(DWORD|QWORD) PTR __real@", p.get(f, "")) or ["-"])[0]
     got = tuple(width(f) for f in ("?l99@@YAHXZ", "?m99@@YAHPAUP@@@Z", "?m100@@YAHPAUP@@@Z", "?mul6@@YAMPAUP@@@Z"))
     want = {"14.00": ("QWORD", "DWORD", "QWORD", "QWORD"), "15.00": ("QWORD", "DWORD", "QWORD", "QWORD"),
-            "13.10.3077": ("DWORD",) * 4, "13.10.3052": ("DWORD",) * 4, "13.00.9044": ("DWORD",) * 4}
+            "13.10.3077": ("DWORD",) * 4, "13.10.3052": ("DWORD",) * 4, "13.00.9044": ("DWORD",) * 4, "13.00.9466": ("DWORD",) * 4}
     check("R420: constant on the left / member 99 / member 100 / multiply", got, want[RKEY])
 
     # R1270: is the res store (+24) issued right before the call (sunk) or before the size store (pinned)?
@@ -4191,7 +4213,7 @@ def rules_misc_tests():
     got = " ".join(f for f in fs if pinned(f))
     new, old = "b_inplace b_var b_reread b_ptr", "b_var b_reread b_ptr"
     check("R1270: res store pinned after the size store by a non-literal index / pointer copy",
-          got, {"14.00": new, "15.00": new, "13.10.3077": old, "13.10.3052": old, "13.00.9044": old}[RKEY])
+          got, {"14.00": new, "15.00": new, "13.10.3077": old, "13.10.3052": old, "13.00.9044": old, "13.00.9466": old}[RKEY])
     # R1275: the vtable store issues before the EH state store when a member has its own inlined constructor
     # (9044's P5 scheduler pairs the member store +12/+16 with the state store, so vtable issues after on all five)
     p = procs(listing("R1275_member_ctor.cpp", "/EHsc"))
@@ -4270,7 +4292,7 @@ def rules_misc_tests():
         first.setdefault(m.group(2), (int(m.group(1)), m.group(3)))
     got = (first.get("0", (0, ""))[1].startswith("V::operator=#1"), first.get("0", (99,))[0] < first.get("12", (0,))[0])
     want = {"14.00": (True, True), "15.00": (True, True), "13.10.3077": (False, True), "13.10.3052": (False, True),
-            "13.00.9044": (False, True)}
+            "13.00.9044": (False, True), "13.00.9466": (False, True)}
     check("R310: element 0's view made in operator=#1 with a lower key than element 1's", got, want[RKEY])
     # R470: the double accumulator's first add sorts the accumulator first by count
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "sites", os.path.join(RULES, "R470_double_acc.cpp"),
@@ -4298,7 +4320,7 @@ def rules_misc_tests():
     new, old = (False, False, True, True, True, True), (False, False, True, True, False, False)
     check("R1150: shift swaps no bswap; intrinsic bswap; _rotl rol; shift rotates rol/ror (13.10: no)", got,
           {"14.00": new, "15.00": new, "13.10.3077": old, "13.10.3052": old,
-           "13.00.9044": (False, False, False, True, False, False)}[RKEY])
+           "13.00.9044": (False, False, False, True, False, False), "13.00.9466": old}[RKEY])
     # R1250: two tag temporaries are two loads, one tag twice one load
     p = procs(listing("R1250_tag_temps.cpp", "/EHsc"))
     loads = lambda f: sum(1 for x in instrs(next((v for k, v in p.items() if k.startswith("?%s@@" % f)), ""))[0]
@@ -5118,8 +5140,8 @@ def inline_order_tests():
     """c2inline --order and the body column (docs/c2/inline.md "Compile order"): the callee-first bottom-up order,
     a cycle's back edge (the callee is not compiled yet: body no), a virtual call (no edge: caller first), and
     /Od (source order). 13.10 only: the probes are 13.10's."""
-    if not BUILD.startswith("13.10"):
-        skip("c2inline order/body (18 checks)", "13.10 builds only (C2_BUILD=13.10.3052 / 13.10.3077)")
+    if not c2build.v13(BUILD):
+        skip("c2inline order/body (18 checks)", "13.10 and 13.00.9466 builds only (C2_BUILD=13.10.3052 / 13.10.3077 / 13.00.9466)")
         return
     src = os.path.join(HERE, "tests", "data", "inline_order.cpp")
 

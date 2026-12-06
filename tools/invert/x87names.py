@@ -48,7 +48,7 @@ def require(pt, build):
         return "call"
     if pt.depth >= 7:
         return "pressure"
-    return "member" if build.startswith("13.10") else "named"
+    return "member" if build.startswith("13.10") or build == "13.00.9466" else "named"
 
 
 # x87round's reason classes that each predicted property is compatible with (the true source's reason)

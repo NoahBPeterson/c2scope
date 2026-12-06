@@ -449,6 +449,9 @@ def _fpev(cur, ev, k, v, grs):
         fp["ev"].append(dict(t="split", set=_sbvset(v), after_pop=len(fp["pops"])))
         return
     if name in ("rm", "keep"):      # a member of the split set leaves the list / a worthless web stays (initial set)
+        if name == "keep" and len(v) > 5 and v[5] == 0:
+            return                  # a build that hooks the membership test itself (13.00.9044 / 9466: the jcc; no
+                                    # keep-only instruction) logs the test's value last: 0 = not in the set, dropped
         fp["ev"].append(dict(t=name, gr="%x" % v[0], num=v[1], name=_grname(*v[2:5]), after_pop=len(fp["pops"])))
         if name == "rm":
             # a web split before it was popped (at a call: FPInitialRegPressure; or for stack depth after another
@@ -1343,7 +1346,7 @@ def regs_log(path, hooks):
 def _add_x87(a, funcs):
     """14.00 / 15.00: the x87 stack decisions after Color (tools/c2x87.py, docs/c2/x87.md section 12) as snapshot key
     x87, from one more traced compile; skipped on 13.10 (FPColor) and with C2X87=0."""
-    if os.environ.get("C2X87") == "0" or c2trace.c2build.name().startswith("13.10"):
+    if os.environ.get("C2X87") == "0" or c2trace.c2build.v13():
         return
     try:
         import c2x87

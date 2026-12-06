@@ -518,6 +518,8 @@ def _bside(lst, va0=None):
                     tg[len(out) - 1] = _num(d[1])
                 except ValueError:
                     pass
+    while out and out[-1] == ("npad",) and len(out) > 1:    # fill after the last instruction (a linker that pads
+        out.pop()                                           # functions with nop, VC7.1 link.exe): not code
     return out, at, tg
 
 

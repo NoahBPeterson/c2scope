@@ -1297,6 +1297,10 @@ static int FS_SSR = 0, FS_KIND = 4, FS_TNUM = 0x1c, FS_TOFF = 0x28, FS_SIZE = 0x
 static int FSHOOKID = -1, FSHOOK = -1, FS64 = 0;
 static DWORD FS_NEL, FS_N2S, FS_LOD, FS_COL, FS_NCOL, FS_FUNC, FS_OVL;
 static int FS_CAP, FS_FLAGS, FS_ALLOCA, FS_NOHOME, FS_COOKIE, FS_GSCOPY;
+/* the colour record (`fcol`): its size and the offset of its /GS byte (13.10: 0x1c, +0x18; 13.00.9466: 0x18, none = -1);
+ * FS_COOKIE 0: the build's FUNC has no cookie field force_slot reads (13.00.9466: its packer has no /GS rule) */
+static int FS_CSZ = 0x1c, FS_CGS = 0x18;
+#define FSCOLGS(col, j) (FS_CGS >= 0 && rb((col) + FS_CSZ * (j) + FS_CGS))
 static int fsbit(DWORD sbv, int n) {            /* bit n of an SBV (14.00/15.00 64-bit nodes, 13.10 32-bit) */
     DWORD x = sbv ? rd(sbv) : 0; int k = 0;
     while (x && k++ < 100000) {
@@ -1431,7 +1435,7 @@ static void force_slot(Regs *r, DWORD *stk) {
     nel = (int)rd(FS_NEL + delta); n2s = rd(FS_N2S + delta); lod = rd(FS_LOD + delta);
     col = rd(FS_COL + delta); ncol = (int)rd(FS_NCOL + delta); func = rd(FS_FUNC + delta);
     if (nel <= 0 || nel > 100000 || !n2s || !lod) return;
-    for (j = 0; j < ncol && j < 100000; j++) if (rb(col + 0x1c * j + 0x18)) gs = 1;
+    for (j = 0; j < ncol && j < 100000; j++) if (FSCOLGS(col, j)) gs = 1;
     for (i = 0; i < nfsdir; i++) {                              /* 1: each directive on its own */
         FSDir *d = &fsdir[i];
         long eoff, esz, a, cap; BYTE code, ek;
@@ -1509,7 +1513,7 @@ static void force_slot(Regs *r, DWORD *stk) {
                         else if (!nov++) _snprintf(why[c] + wl - 1, 300 - wl, "; ..)");
                     }
                 }
-                else if (rb(xs + 4) == 5 && func && (rd(func + FS_COOKIE) || (rd(func + FS_FLAGS) & (DWORD)FS_GSCOPY) ||
+                else if (rb(xs + 4) == 5 && func && ((FS_COOKIE && rd(func + FS_COOKIE)) || (rd(func + FS_FLAGS) & (DWORD)FS_GSCOPY) ||
                                                 (rd(func + FS_FLAGS) & (DWORD)FS_ALLOCA) || (rb(func + FS_NOHOME) & 1)))
                     _snprintf(why[c], 300, "param-home (%s's home: c2 offers no parameter homes in this function: a /GS "
                               "cookie or GS copies, alloca, or FUNC's no-home bit)", xn);
@@ -1614,12 +1618,12 @@ static int fkcolour(const char *var, int nel, DWORD n2s, DWORD col, int ncol, ch
     }
     if (e < 0) { _snprintf(why, max, "missing (no frame element %s)", var); return -1; }
     if (hits > 1) { _snprintf(why, max, "ambiguous (%d elements are %s: give @IDX)", hits, var); return -1; }
-    for (c = 0; c < ncol; c++) if (fsbit(rd(col + 0x1c * c), e)) return c;
+    for (c = 0; c < ncol; c++) if (fsbit(rd(col + FS_CSZ * c), e)) return c;
     _snprintf(why, max, "nocolour (no colour lists %s, element %d)", var, e);
     return -1;
 }
 static void force_colours(Regs *r, DWORD *stk) {
-    static char buf[32768]; static int cs[MAXFKV], ps[MAXFKV]; static BYTE tmp[MAXFKV][0x1c];
+    static char buf[32768]; static int cs[MAXFKV], ps[MAXFKV]; static BYTE tmp[MAXFKV][0x20];
     char fn[1024], why[300];
     int i, k, j, nel, ncol, npar, gs = 0, ebpf, m;
     DWORD n2s, col, func;
@@ -1637,7 +1641,7 @@ static void force_colours(Regs *r, DWORD *stk) {
     ebpf = (long)*flocp(&fkstep, r, stk) == 1;   /* the offset loop's step: +1 EBP frame (colour 0 nearest ebp), -1 ESP */
     }
     if (nel <= 0 || nel > 100000 || !n2s || !col || ncol <= 0 || ncol > 100000 || npar < 0 || npar > ncol) return;
-    for (j = 0; j < ncol; j++) if (rb(col + 0x1c * j + 0x18)) gs = 1;
+    for (j = 0; j < ncol; j++) if (FSCOLGS(col, j)) gs = 1;
     for (i = 0; i < nfkdir; i++) {
         FKDir *d = &fkdir[i];
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
@@ -1648,13 +1652,13 @@ static void force_colours(Regs *r, DWORD *stk) {
             long sz;
             int c = fkcolour(d->var[0], nel, n2s, col, ncol, why, sizeof why);
             if (c < 0) { out("# c2force %d refused %s pad %s: %s\n", d->n, fn, d->var[0], why); continue; }
-            sz = (long)rd(col + 0x1c * c + 8);
+            sz = (long)rd(col + FS_CSZ * c + 8);
             if (FK64) _snprintf(why, sizeof why, "x64 (pad is built for the x86 packer only)");
             else if (c < npar) _snprintf(why, sizeof why, "param (colour %d is a parameter's home)", c);
             else if (gs) _snprintf(why, sizeof why, "gs (the function has /GS buffers)");
             else if (d->w <= 0 || d->w > 256) _snprintf(why, sizeof why, "bad (%ld bytes: want 1..256)", d->w);
             if (why[0]) { out("# c2force %d refused %s pad %s colour %d size %ld: %s\n", d->n, fn, d->var[0], c, sz, why); continue; }
-            *(DWORD *)(col + 0x1c * c + 8) = (DWORD)(sz + d->w);
+            *(DWORD *)(col + FS_CSZ * c + 8) = (DWORD)(sz + d->w);
             out("# c2force %d applied %s pad %s colour %d size %ld -> %ld (%s frame; test only)\n", d->n, fn, d->var[0], c,
                 sz, sz + d->w, ebpf ? "ebp" : "esp");
             continue;
@@ -1663,7 +1667,7 @@ static void force_colours(Regs *r, DWORD *stk) {
             long a, cap, sz;
             int c = fkcolour(d->var[0], nel, n2s, col, ncol, why, sizeof why);
             if (c < 0) { out("# c2force %d refused %s cwidth %s: %s\n", d->n, fn, d->var[0], why); continue; }
-            a = (long)rd(col + 0x1c * c + 0x14); sz = (long)rd(col + 0x1c * c + 8);
+            a = (long)rd(col + FS_CSZ * c + 0x14); sz = (long)rd(col + FS_CSZ * c + 8);
             cap = func ? (long)rd(func + FS_CAP) : 0;
             if (!cap) cap = defcap;
             if (c < npar && FK64) _snprintf(why, sizeof why, "param (colour %d is parameter home p%d: homes are never reordered or widened)", c, c);
@@ -1674,7 +1678,7 @@ static void force_colours(Regs *r, DWORD *stk) {
             else if (d->w > cap) _snprintf(why, sizeof why, "align (%ld is above the function's alignment cap %ld)", d->w, cap);
             if (why[0]) { out("# c2force %d refused %s cwidth %s colour %d size %ld align %ld: %s\n", d->n, fn, d->var[0], c, sz, a, why); continue; }
             if (d->w == a) { out("# c2force %d same %s cwidth %s colour %d size %ld align %ld\n", d->n, fn, d->var[0], c, sz, a); continue; }
-            *(DWORD *)(col + 0x1c * c + 0x14) = (DWORD)d->w;
+            *(DWORD *)(col + FS_CSZ * c + 0x14) = (DWORD)d->w;
             out("# c2force %d applied %s cwidth %s colour %d size %ld align %ld -> %ld\n", d->n, fn, d->var[0], c, sz, a, d->w);
             continue;
         }
@@ -1697,8 +1701,8 @@ static void force_colours(Regs *r, DWORD *stk) {
         for (k = 0; k < d->nv; k++)
             m += _snprintf(buf + m, sizeof buf - m, " %s c%d->c%d", d->var[k], cs[k], ebpf ? ps[d->nv - 1 - k] : ps[k]);
         if (!j) { out("# c2force %d same %s corder%s (%s frame)\n", d->n, fn, buf, FK64 ? "rsp" : ebpf ? "ebp" : "esp"); continue; }
-        for (k = 0; k < d->nv; k++) memcpy(tmp[k], (void *)(col + 0x1c * cs[k]), 0x1c);
-        for (k = 0; k < d->nv; k++) memcpy((void *)(col + 0x1c * (ebpf ? ps[d->nv - 1 - k] : ps[k])), tmp[k], 0x1c);
+        for (k = 0; k < d->nv; k++) memcpy(tmp[k], (void *)(col + FS_CSZ * cs[k]), FS_CSZ);
+        for (k = 0; k < d->nv; k++) memcpy((void *)(col + FS_CSZ * (ebpf ? ps[d->nv - 1 - k] : ps[k])), tmp[k], FS_CSZ);
         out("# c2force %d applied %s corder%s (%s frame)\n", d->n, fn, buf, FK64 ? "rsp" : ebpf ? "ebp" : "esp");
     }
 }
@@ -1743,10 +1747,10 @@ static int feelem(const char *var, int nel, DWORD n2s) {   /* the element of tha
     return hits > 1 ? -2 : e;
 }
 static int fejoins(int e, DWORD sym, int c, int nel) {     /* colorElemental's own test of colour c: 0 ok, 1 size, 2 conflict */
-    DWORD lod = rd(FS_LOD + delta), le = rd(lod + 4 * e), mem = rd(fe_col + 0x1c * c);
+    DWORD lod = rd(FS_LOD + delta), le = rd(lod + 4 * e), mem = rd(fe_col + FS_CSZ * c);
     int j;
-    if ((long)rd(sym + FS_SIZE) > 2 * (long)rd(fe_col + 0x1c * c + 8)) return 1;
-    if (fsbit(rd(fe_col + 0x1c * c + 4), e)) return 2;
+    if ((long)rd(sym + FS_SIZE) > 2 * (long)rd(fe_col + FS_CSZ * c + 8)) return 1;
+    if (fsbit(rd(fe_col + FS_CSZ * c + 4), e)) return 2;
     for (j = 0; j < nel; j++) if (fsbit(mem, j) && fsbit(le, j)) return 2;
     return 0;
 }
@@ -1790,13 +1794,13 @@ static int force_elem(Regs *r, DWORD *stk) {      /* 1: a forced call (the exit 
             int p = feelem(ia ? d->b : d->a, nel, n2s);
             if (p == -1) { out("# c2force %d refused %s cjoin %s: missing (no frame element %s)\n", d->n, fn, nm, ia ? d->b : d->a); continue; }
             if (p == -2) { out("# c2force %d refused %s cjoin %s: ambiguous (several elements are %s: give @IDX)\n", d->n, fn, nm, ia ? d->b : d->a); continue; }
-            for (xc = -1, k = 0; k < ncol; k++) if (fsbit(rd(fe_col + 0x1c * k), p)) { xc = k; break; }
+            for (xc = -1, k = 0; k < ncol; k++) if (fsbit(rd(fe_col + FS_CSZ * k), p)) { xc = k; break; }
             if (xc < 0) continue;                 /* not coloured yet: it is the later one and joins this element's colour */
             fsname(rd(n2s + 4 * p), pn, sizeof pn);
             if (!why[0] && xc < npar) _snprintf(why, sizeof why, "param (%s is in colour %d, a parameter's home: homes are offered before colorElemental)", pn, xc);
             if (!why[0] && (k = fejoins(e, sym, xc, nel)) == 1)
                 _snprintf(why, sizeof why, "size (%s is %ld bytes, more than twice colour %d's %ld: c2's size test)", nm,
-                          (long)rd(sym + FS_SIZE), xc, (long)rd(fe_col + 0x1c * xc + 8));
+                          (long)rd(sym + FS_SIZE), xc, (long)rd(fe_col + FS_CSZ * xc + 8));
             else if (!why[0] && k == 2)
                 _snprintf(why, sizeof why, "conflict (%s is live where a member of colour %d is defined, or the other way "
                           "round: LiveOnDef)", nm, xc);
@@ -1806,8 +1810,8 @@ static int force_elem(Regs *r, DWORD *stk) {      /* 1: a forced call (the exit 
         }
         if (ncol - npar > 512) return 0;
         for (c = npar; c < ncol; c++) {           /* every local colour but the target refuses by c2's size test */
-            fe_sz[c - npar] = rd(fe_col + 0x1c * c + 8);
-            if (c != fe_c) *(DWORD *)(fe_col + 0x1c * c + 8) = 0;
+            fe_sz[c - npar] = rd(fe_col + FS_CSZ * c + 8);
+            if (c != fe_c) *(DWORD *)(fe_col + FS_CSZ * c + 8) = 0;
         }
         fepend = i; fe_e = e; fe_c0 = cpick; fe_ncol = ncol; fe_npar = npar;
         return 1;
@@ -1822,10 +1826,10 @@ static void force_elem_exit(void) {               /* colorElemental returned: th
     fepend = -1;
     if (col != fe_col) { out("# c2force %d refused ? %s: layout (the colour table moved)\n", d->n, d->a); return; }
     for (c = fe_npar; c < fe_ncol; c++)
-        if (c != fe_c || rd(col + 0x1c * c + 8) == 0) *(DWORD *)(col + 0x1c * c + 8) = fe_sz[c - fe_npar];
-        else if ((long)rd(col + 0x1c * c + 8) < (long)fe_sz[c - fe_npar]) *(DWORD *)(col + 0x1c * c + 8) = fe_sz[c - fe_npar];
+        if (c != fe_c || rd(col + FS_CSZ * c + 8) == 0) *(DWORD *)(col + FS_CSZ * c + 8) = fe_sz[c - fe_npar];
+        else if ((long)rd(col + FS_CSZ * c + 8) < (long)fe_sz[c - fe_npar]) *(DWORD *)(col + FS_CSZ * c + 8) = fe_sz[c - fe_npar];
     ncol = (int)rd(FS_NCOL + delta);
-    for (c = 0; c < ncol; c++) if (fsbit(rd(col + 0x1c * c), fe_e)) { now = c; break; }
+    for (c = 0; c < ncol; c++) if (fsbit(rd(col + FS_CSZ * c), fe_e)) { now = c; break; }
     fcurname(fn, sizeof fn);
     fsname(rd(rd(FS_N2S + delta) + 4 * fe_e), nm, sizeof nm);
     if (d->kind ? now == fe_c : now >= fe_ncol)
@@ -1883,7 +1887,7 @@ static void force_slot64(Regs *r, DWORD *stk) {
     cap = func ? (long)rd(func + FS_CAP) : 0;
     if (!cap) cap = 16;
     nP = func && rb(func + FS_SHADOW) && !rd(tls + FS_TNOHOME);
-    for (j = 0; j < ncol; j++) if (rb(col + 0x1c * j + 0x18)) gs = 1;
+    for (j = 0; j < ncol; j++) if (FSCOLGS(col, j)) gs = 1;
     for (i = 0; i < nfsdir; i++) {                              /* 1: each directive on its own */
         FSDir *d = &fsdir[i];
         long eoff, esz, a; BYTE ek; int ec;
@@ -1902,7 +1906,7 @@ static void force_slot64(Regs *r, DWORD *stk) {
             ls[0] = 0;
             for (j = 0; j < nel && m < (int)sizeof ls - 100; j++) {
                 xs = rd(n2s + 4 * j); fsname(xs, xn, sizeof xn);
-                for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), j); ec++) ;
+                for (ec = 0; ec < ncol && !fsbit(rd(col + FS_CSZ * ec), j); ec++) ;
                 fs64pos(ob, sizeof ob, ec < npar, fsoff(xs));
                 m += _snprintf(ls + m, sizeof ls - m, m ? " %s@%s" : "%s@%s", xn, ob);
             }
@@ -1913,10 +1917,10 @@ static void force_slot64(Regs *r, DWORD *stk) {
         sym = rd(n2s + 4 * e);
         fsname(sym, nm, sizeof nm);
         eoff = fsoff(sym); esz = (long)rd(sym + FS_SIZE); ek = rb(sym + FS_KIND);
-        for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), e); ec++) ;
+        for (ec = 0; ec < ncol && !fsbit(rd(col + FS_CSZ * ec), e); ec++) ;
         fs64pos(ob, sizeof ob, ec < npar, eoff);
         tc = -1;                                     /* the target colour: a home by its offset, a local by range */
-        if (d->home >= 0) { for (k = 0; k < npar; k++) if ((long)rd(col + 0x1c * k + 0x10) == d->off) { tc = k; break; } }
+        if (d->home >= 0) { for (k = 0; k < npar; k++) if ((long)rd(col + FS_CSZ * k + 0x10) == d->off) { tc = k; break; } }
         else if (nn == ncol)
             for (k = npar; k < ncol; k++) {
                 long b = (long)rd(node[k]), z = (long)rd(node[k] + 4);
@@ -1949,8 +1953,8 @@ static void force_slot64(Regs *r, DWORD *stk) {
                     _snprintf(wb, sizeof wb, "align (home p%d: (%ld - 8) is not a multiple of %ld, the packer's home test)",
                               d->home, d->off, a);
                     wb[sizeof wb - 1] = 0; w = wb;
-                } else if (esz > (long)rd(col + 0x1c * tc + 8)) {
-                    _snprintf(wb, sizeof wb, "noslot (%ld bytes do not fit home p%d's %ld)", esz, d->home, (long)rd(col + 0x1c * tc + 8));
+                } else if (esz > (long)rd(col + FS_CSZ * tc + 8)) {
+                    _snprintf(wb, sizeof wb, "noslot (%ld bytes do not fit home p%d's %ld)", esz, d->home, (long)rd(col + FS_CSZ * tc + 8));
                     wb[sizeof wb - 1] = 0; w = wb;
                 }
             } else {
@@ -1980,7 +1984,7 @@ static void force_slot64(Regs *r, DWORD *stk) {
                 xs = rd(n2s + 4 * j);
                 for (xm = 0, q = 0; q < nc; q++) if (cok[q] && ce[q] == j) { xm = 1; break; }
                 if (xm) { xo = coff[q]; xc = ccol[q]; }
-                else { xo = fsoff(xs); for (xc = 0; xc < ncol && !fsbit(rd(col + 0x1c * xc), j); xc++) ; }
+                else { xo = fsoff(xs); for (xc = 0; xc < ncol && !fsbit(rd(col + FS_CSZ * xc), j); xc++) ; }
                 if (xc >= ncol || (xc < npar) != ehome) continue;          /* another space: never the same bytes */
                 xz = (long)rd(xs + FS_SIZE);
                 if (xo >= eo + ez || eo >= xo + xz) continue;
@@ -2003,7 +2007,7 @@ static void force_slot64(Regs *r, DWORD *stk) {
         if (cok[c]) continue;
         sym = rd(n2s + 4 * ce[c]);
         fsname(sym, nm, sizeof nm);
-        for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), ce[c]); ec++) ;
+        for (ec = 0; ec < ncol && !fsbit(rd(col + FS_CSZ * ec), ce[c]); ec++) ;
         fs64pos(ob, sizeof ob, ec < npar, fsoff(sym));
         fs64pos(nb, sizeof nb, ccol[c] < npar, coff[c]);
         out("# c2force %d refused %s %s elem %d size %ld %s want %s: %s\n", d->n, fn, nm, ce[c], (long)rd(sym + FS_SIZE),
@@ -2014,7 +2018,7 @@ static void force_slot64(Regs *r, DWORD *stk) {
         if (!cok[c]) continue;
         sym = rd(n2s + 4 * ce[c]);
         fsname(sym, nm, sizeof nm);
-        for (ec = 0; ec < ncol && !fsbit(rd(col + 0x1c * ec), ce[c]); ec++) ;
+        for (ec = 0; ec < ncol && !fsbit(rd(col + FS_CSZ * ec), ce[c]); ec++) ;
         fs64pos(ob, sizeof ob, ec < npar, fsoff(sym));
         fs64pos(nb, sizeof nb, ccol[c] < npar, coff[c]);
         fs64pos(bb, sizeof bb, ccol[c] < npar, (long)rd(node[ccol[c]]));
@@ -3465,6 +3469,9 @@ static void install(BYTE *base) {
                 FS_CAP = (int)v[6]; FS_FLAGS = (int)v[7]; FS_ALLOCA = (int)v[8]; FS_NOHOME = (int)v[9];
                 FS_COOKIE = (int)v[10]; FS_GSCOPY = (int)v[11]; FS_OVL = v[12];
             } else FSHOOKID = -1;
+        } else if (!strcmp(a, "fcol")) {           /* c2force slots: the colour record's size and /GS byte (-1: none) */
+            int v0, v1;
+            if (sscanf(line, "fcol %x %d", &v0, &v1) == 2 && v0 >= 0x14 && v0 <= 0x20) { FS_CSZ = v0; FS_CGS = v1; }
         } else if (!strcmp(a, "fcolour")) {        /* c2force colour order / width: the hook, the parameter count */
             unsigned long v[1]; char l1[32];
             if (sscanf(line, "fcolour %d %lx %31s", &FKHOOKID, &v[0], l1) == 3 && floc(l1, &fkstep)) FK_NPAR = v[0];
@@ -4070,6 +4077,9 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                 f.write("fslot64 %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT64_KEYS)))
             elif h.get("fslot"):                # c2force slots (T32 M2): force_slot's globals
                 f.write("fslot %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT_KEYS)))
+            if h.get("fslot") and h["fslot"].get("csize"):   # the colour record (13.00.9466: 0x18 bytes, no /GS byte)
+                f.write("fcol %s %d\n" % (h["fslot"]["csize"], int(h["fslot"].get("cgs", "18"), 16)
+                                          if h["fslot"].get("cgs", "18") != "-" else -1))
             if h.get("fcolour") and h["fcolour"].get("kind") == "stackpack":   # x64 (17.00): StackPack in a register
                 f.write("fcolour64 %d %s\n" % (k, h["fcolour"]["cthis"]))
             elif h.get("fcolour"):              # c2force colour order / width: after the colour sort

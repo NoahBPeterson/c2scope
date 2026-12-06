@@ -39,7 +39,7 @@ def rf_norm(proc):
 asm = rule_compile("RF_scopekill.cpp")
 got = tuple(rf_frame(rule_proc(asm, "?%s@@" % f)) for f in ("loop16", "loop20", "loop64", "flat16", "flat20"))
 want = {"14.00": (32, 20, 64, 16, 20), "15.00": (32, 20, 64, 16, 20),
-        "13.10.3077": (32, 40, 128, 16, 20), "13.10.3052": (32, 40, 128, 16, 20), "13.00.9044": (32, 40, 128, 16, 20)}
+        "13.10.3077": (32, 40, 128, 16, 20), "13.10.3052": (32, 40, 128, 16, 20), "13.00.9044": (32, 40, 128, 16, 20), "13.00.9466": (32, 40, 128, 16, 20)}
 check("RF scopekill: block locals share: loop16/20/64, flat16/20", got, want[RKEY])
 
 # frame.md 1: /Od automatics come in _LocalSyms order, which follows the names (VC6 front end: alphabetical here).
@@ -48,7 +48,7 @@ got = tuple(tuple(sorted(rf_syms(rule_compile("RF_odorder.cpp", "/Od", *f), "?od
 o1 = (("n", 8), ("w", -4), ("x", -8), ("y", -12), ("z", -16), ("d", -20), ("e", -24))
 o2 = (("n", 8), ("w", -4), ("y", -8), ("x", -12), ("z", -16), ("d", -20), ("e", -24))
 check("RF odorder: /Od slots, declared y w z x / x z w y", got,
-      ({"13.00.9044": (o1, o1)} | {k: (o1, o2) for k in ("14.00", "15.00", "13.10.3077", "13.10.3052")})[RKEY])
+      ({"13.00.9044": (o1, o1)} | {k: (o1, o2) for k in ("14.00", "15.00", "13.10.3077", "13.10.3052", "13.00.9466")})[RKEY])
 
 # frame.md 6: permuting hoisted declarations changes nothing (registers, spills and slots).
 lst = [rule_compile("RF_declorder.cpp", "/DORDER=%d" % o) for o in (1, 2, 3)]
@@ -66,7 +66,7 @@ got = tuple(("C" if "_$ArrayPad" in rf_syms(asm, "?%s@@" % f) else "-") + ("S" i
 w14 = ("C-", "C-", "--", "CS", "CS", "CS", "CS", "CS", "C-", "C-", "CS")
 w13 = ("--", "--", "--", "--", "--", "C-", "C-", "C-", "C-", "C-", "C-")
 check("RF gsbuf: cookie / struct copy per function", got,
-      {"14.00": w14, "15.00": w14, "13.10.3077": w13, "13.10.3052": w13, "13.00.9044": ("--",) * 11}[RKEY])
+      {"14.00": w14, "15.00": w14, "13.10.3077": w13, "13.10.3052": w13, "13.00.9044": ("--",) * 11, "13.00.9466": w13}[RKEY])
 got = tuple("_$ArrayPad" in rf_syms(asm, "?%s@@" % f) for f in ("q_c4", "q_c5", "q_s3", "q_i2", "q_sc", "q_si"))
 check("RF gsbuf: GS buffer: char[4] char[5] short[3] int[2] {char[16]} {int,int[8]}", got,
       (False,) * 6 if RKEY == "13.00.9044" else (False, True, True, False, True, False))
@@ -75,7 +75,7 @@ check("RF gsbuf: GS buffer: char[4] char[5] short[3] int[2] {char[16]} {int,int[
 asm = rule_compile("RF_parhome.cpp", "/GS")
 got = (rf_syms(asm, "?nobuf@@").get("x"), rf_syms(asm, "?buf@@").get("x"))
 check("RF parhome: x offset without / with a GS buffer", got,
-      {"14.00": (8, -16), "15.00": (8, -16), "13.10.3077": (8, 8), "13.10.3052": (8, 8), "13.00.9044": (8, 8)}[RKEY])
+      {"14.00": (8, -16), "15.00": (8, -16), "13.10.3077": (8, 8), "13.10.3052": (8, 8), "13.00.9044": (8, 8), "13.00.9466": (8, 8)}[RKEY])
 
 # frame.md 4.9 (/O1 /GS): EBP adjustment puts the lowest slot at ebp-0x80 in the GS function; 9044 has no TryEbpAdjust.
 asm = rule_compile("RF_ebpadj.cpp", "/O1", "/GS")
@@ -84,7 +84,8 @@ got = tuple(lea(f) for f in ("big", "gs", "small")) + (rf_frame(rule_proc(asm, "
 check("RF ebpadj: lea ebp in big / gs / small, gs frame", got,
       {"14.00": (None, "288", None, 416), "15.00": (None, "288", None, 416),
        "13.10.3077": (None, "284", None, 412), "13.10.3052": (None, "284", None, 412),
-       "13.00.9044": (None, None, None, 408)}[RKEY])
+       "13.00.9044": (None, None, None, 408), "13.00.9466": (None, None, None, 412)}[RKEY])   # VC7.0: no TryEbpAdjust under /GS (its cookie
+                                                     # is xor'ed with the return address through ebp)
 
 # frame.md 4.6 / 6: an align(16) local raises the cap (a double then gets 8); two 8-byte locals in a loop: and esp,-8
 # (9044 StkSetStackAlignment only aligns ESP when FUNC+0x64 & 0x80000 is set by an explicitly aligned local).
@@ -128,7 +129,7 @@ hk = {"14.00": ("@UndoRegCandidate@12", "@GrgChangeRegToImmed@12=eax>4", "@Creat
       "15.00": ("510a7d10", "510a7ef0=eax>4", "510a9120"),
       "13.10.3077": ("@UndoRegCandidate@12", "@GrgChangeRegToImmed@12=eax>4", "@CreateGlobregs@4"),
       "13.10.3052": ("@UndoRegCandidate@12", "@GrgChangeRegToImmed@12=eax>4", "@CreateGlobregs@4"),
-      "13.00.9044": ("@UndoRegCandidate@12", "@GrgChangeRegToImmed@12=s1>4", "@GrgFreeUnusedImmeds@4")}[RKEY]
+      "13.00.9044": ("@UndoRegCandidate@12", "@GrgChangeRegToImmed@12=s1>4", "@GrgFreeUnusedImmeds@4"), "13.00.9466": ("@UndoRegCandidate@12", "@GrgChangeRegToImmed@12=eax>4", "@CreateGlobregs@4")}[RKEY]
 
 
 def rf_undo(func):

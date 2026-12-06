@@ -22,6 +22,8 @@ A non-default build is described by tools/c2builds/<build>.json:
                           symbol layout overrides (see DLL_SRC in c2trace.py, directive `set`)
   functions               {decorated name: [rva hex, contiguous size, confidence, how it was found]}: every c2
                           function a tool hooks or looks up by name on this build (`c2build.py names` checks it)
+  chunks                  optional {name: [[rva, size], ..]}: code of a table function away from its entry (a build
+                          with no PDB, 13.00.9466), so an address there is named; index rows of kind "chunk"
   absent_functions        base names the tools hook that this build does not carry (not in its c2.dll, not ported,
                           or not under the tools' spelling): the tool that needs one does not run on this build
   probes                  {va hex: label} mid-function hook addresses that are legal for this build
@@ -89,6 +91,13 @@ _argv()
 def name():
     b = (os.environ.get("C2_BUILD") or DEFAULT).strip()
     return ALIASES.get(b, b)
+
+
+def v13(build=None):
+    """True for the 13.10 back ends and VC7.0's (13.00.9466, the same back end one release earlier): FPColor for x87
+    values, Riscify, no /fp switch (port-1300-9466.md). 13.00.9044 keeps its own branches (port-1300.md)."""
+    b = ALIASES.get(build, build) if build else name()
+    return b.startswith("13.10") or b == "13.00.9466"
 
 
 def cli_name():
@@ -242,6 +251,11 @@ def index_rows(build=None, full=True):
     for va, label in t.get("probes", {}).items():
         rows.append(dict(va=int(va, 16), size=16, symbol=label, flags="probe"))
         seen.add(rows[-1]["va"])
+    for sym, runs in t.get("chunks", {}).items():   # a build without a PDB (13.00.9466): a function's code away from
+        for va, size in runs:                       # its entry, under its name (kind "chunk": not an entry)
+            if base + int(va, 16) not in seen:
+                rows.append(dict(va=base + int(va, 16), size=int(size), symbol=sym, flags="chunk"))
+                seen.add(rows[-1]["va"])
     idx = index_path(build)
     if full and os.path.exists(idx):
         for r in csv.DictReader(open(idx)):

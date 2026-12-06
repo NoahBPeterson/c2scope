@@ -2164,7 +2164,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if not od and os.environ.get("L2C_PARAMARGS", "1") != "0":
         body = param_args(body)
     body = drop_unused_decls(size_addressed_locals(fold_aggregates(body, lf), lf))
-    if not od and os.environ.get("C2_BUILD", "").startswith(("13.10", "3052")) and os.environ.get("INVERT_OFF") != "1" \
+    if not od and os.environ.get("C2_BUILD", "").startswith(("13.10", "3052", "13.00.9466", "9466", "vc70")) and os.environ.get("INVERT_OFF") != "1" \
             and os.environ.get("INVERT_X87") != "0":     # invert: x87names (13.10 rounds a float field, not a local)
         from invert import x87names as inv_x87
         body = inv_x87.members_13(body)

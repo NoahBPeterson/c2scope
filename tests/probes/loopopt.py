@@ -10,7 +10,7 @@ _FIV = {"15.00": "?LoptFindInductionVariables@@YIHPAUtagLOOP@@@Z"}.get(RKEY, "@L
 _LP_FUNCS = ("idx", "ik", "ivk", "ivv", "next", "two", "jac", "jact", "itaken", "mulc")
 # 15.00 unrolls the loop by two before this pass, so its counts are one higher where a pointer is derived
 _LP_W13 = (2, 3, 1, 1, 0, 2, 2, 1, 0, 2)
-_LP_WANT = {"13.10.3077": _LP_W13, "13.10.3052": _LP_W13, "14.00": _LP_W13, "15.00": (3, 4, 1, 1, 0, 3, 2, 1, 0, 3)}
+_LP_WANT = {"13.10.3077": _LP_W13, "13.10.3052": _LP_W13, "14.00": _LP_W13, "15.00": (3, 4, 1, 1, 0, 3, 2, 1, 0, 3), "13.00.9466": _LP_W13}
 
 
 def _lp_ins(asm, f):

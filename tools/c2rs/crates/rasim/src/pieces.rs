@@ -426,7 +426,16 @@ pub struct Bld {
     x87nib: u32,
 }
 pub fn bld(name: &str) -> Bld {
-    if name.starts_with("13.10") {
+    if name == "13.00.9466" {
+        // VC7.0 (port-1300-9466.md): 13.10's back end, every pseudo-opcode 2 lower, _RegSym 0x10865dac
+        Bld {
+            enterload: 0x268,
+            exitsave: 0x269,
+            regclass: [-1, 0, 0, 0, 1, 0, -1, 0, -1, -1, -1, 5, 6, 6, 6, -1],
+            regsym: 0x10865dac,
+            x87nib: 0x4000,
+        }
+    } else if name.starts_with("13.10") {
         Bld {
             enterload: 0x26a,
             exitsave: 0x26b,

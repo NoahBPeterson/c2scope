@@ -4,7 +4,7 @@
 // a use after a loop, a use in an if arm inside a loop. k64: 64-bit constants (only the low dword is hashed).
 // dnest: K in a nested if arm and after the outer join: where does the load go (2.4, AvoidAirlocks)?
 void g(int); void g2(int, int); int h(void);
-#if _MSC_VER < 1300
+#if _MSC_VER < 1310          /* VC6, VC7.0: no long long */
 struct L { __int64 v; int w; };
 #define I64(x) x##i64
 #else

@@ -33,7 +33,7 @@ def rc_regs(out):
     return res
 
 
-ALL4 = lambda v: {k: v for k in ("14.00", "15.00", "13.10.3077", "13.10.3052")}
+ALL4 = lambda v: {k: v for k in ("14.00", "15.00", "13.10.3077", "13.10.3052", "13.00.9466")}
 
 # 4.3 / 5: equal priorities pop by defPos descending: earlier def in one block, def in the later block across blocks
 asm = rule_compile("RC_tie.cpp")
@@ -67,7 +67,7 @@ got = tuple((re.findall(r"\bmov\s+(e\w\w), DWORD PTR \?G@@3HA", rule_proc(asm, p
             for p in ("?gn0@@", "?gn1@@"))
 check("RC_gname: register of G: read in the loop / local copy", got,
       {"14.00": ("edi", "edx"), "15.00": ("edx", "ecx"), "13.10.3077": ("edi", "edx"),
-       "13.10.3052": ("edi", "edx")}[RKEY])
+       "13.10.3052": ("edi", "edx"), "13.00.9466": ("edi", "edx")}[RKEY])
 
 # 8: x87 join takes the fall-through arm's layout; the other arm gets the fxch (14.00/15.00; 13.10 maps with FPColor)
 p = rule_proc(rule_compile("RC_x87join.cpp"), "?j1@@")
@@ -77,7 +77,7 @@ k2 = [i for i, x in enumerate(ins) if "?g2@@3NA" in x[1]]
 got = (" ".join(ins[k1[0] - 1]).strip() if k1 else None, " ".join(ins[k2[0] + 1]).strip() if k2 else None)
 check("RC_x87join: before the g1 store / after the g2 store", got,
       {"14.00": ("fxch ST(1)", "fxch ST(1)"), "15.00": ("fxch ST(1)", "fxch ST(1)"),
-       "13.10.3077": ("fld ST(1)", "fld ST(0)"), "13.10.3052": ("fld ST(1)", "fld ST(0)")}[RKEY])
+       "13.10.3077": ("fld ST(1)", "fld ST(0)"), "13.10.3052": ("fld ST(1)", "fld ST(0)"), "13.00.9466": ("fld ST(1)", "fld ST(0)")}[RKEY])
 
 # traced (regs): loop weight, webs per lifetime, surviving copies, named global read
 R = lambda f: os.path.join(HERE, "tests", "data", "rules", f)
@@ -85,7 +85,7 @@ out = tool("regs", R("RC_loopw.cpp"), "--func", "loopw", "--why", "b", "--", "/O
 got = re.findall(r"^\s+block\s+\d+\s+w=(\d+)\s+P=(\d+)\s+refs cost 2", out, re.M)
 check("RC_loopw: b's referenced blocks (w, P): entry, loop body", got,
       {"14.00": [("1", "5"), ("2", "3")], "15.00": [("1", "5"), ("2", "3")],
-       "13.10.3077": [("1", "4"), ("2", "2")], "13.10.3052": [("1", "4"), ("2", "2")]}[RKEY])
+       "13.10.3077": [("1", "4"), ("2", "2")], "13.10.3052": [("1", "4"), ("2", "2")], "13.00.9466": [("1", "4"), ("2", "2")]}[RKEY])
 rg = rc_regs(tool("regs", R("RC_web.cpp"), "--", "/O2", "/TP"))
 got = ([(v, n) for v, _, n, _ in rg.get("nw", [])], [(v, n) for v, _, n, _ in rg.get("tw", [])])
 check("RC_web: x = q(x) two webs / a += t one web (var, refs)", got,
@@ -97,4 +97,4 @@ rg = rc_regs(tool("regs", R("RC_gname.cpp"), "--", "/O2", "/TP"))
 pr = lambda f, v: [(p, n) for w, p, n, _ in rg.get(f, []) if w == v]
 check("RC_gname: (prio, refs) of G's web in gn0 / of l in gn1", (pr("gn0", "?G@@3HA"), pr("gn1", "l")),
       {"14.00": ([(24, 1)], [(32, 2)]), "15.00": ([(60, 3)], [(78, 4)]),
-       "13.10.3077": ([(20, 1)], [(29, 2)]), "13.10.3052": ([(20, 1)], [(29, 2)])}[RKEY])
+       "13.10.3077": ([(20, 1)], [(29, 2)]), "13.10.3052": ([(20, 1)], [(29, 2)]), "13.00.9466": ([(20, 1)], [(29, 2)])}[RKEY])

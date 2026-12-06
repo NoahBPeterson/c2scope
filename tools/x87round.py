@@ -901,7 +901,7 @@ def footer(sa, sb, srcinfo, kills, cl):
     rows, _ = compare(sa, sb)
     ours = [p for kind, a, b in rows if kind in ("ours", "unpaired-ours") and a for p in a[1]]
     cls = collections.Counter(reason(p, sa, srcinfo, kills)[0] for p in ours)
-    if cls and not c2trace.c2build.name().startswith("13.10") and \
+    if cls and not c2trace.c2build.v13() and \
             not any(c.lower().startswith(("/fp:fast", "-fp:fast")) for c in cl) and \
             any(k.startswith(("float local", "float parameter", "float member", "float temporary")) for k in cls):
         print("\n# note: %d of our points are float-typed homes. /fp:precise (the default on %s) rounds every float assignment "

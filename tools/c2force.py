@@ -5702,7 +5702,7 @@ def hookchk_more(build):
             probs.append("fpreg: %x is not FPAddToPriorityList's insertion (`mov edx, [web+0xc]`, the prio compare, "
                          "within 3 instructions)" % at)
         if kind == "riscify":                         # GetReg: the entry, the cursor read and write, the list, ret 8
-            body = [(i.mnemonic, i.op_str) for i in md.disasm(img[at - base:at - base + (fp.get("size") or 0x120)], at)]
+            body = [(i.mnemonic, i.op_str) for i in md.disasm(img[at - base:at - base + max(fp.get("size") or 0, 0x120)], at)]
             want = [("mov", "dword ptr [0x%x], esi" % int(fp["cursor"], 16)),
                     ("mov", "ebx, dword ptr [0x%x]" % int(fp["count"], 16)), ("ret", "8")]
             if fp.get("sym") != "@GetReg@8":
@@ -5724,7 +5724,12 @@ def hookchk_more(build):
                       if i and sum(x.size for x in i) == at - st]
             tail = before[0][-3:] if before else []
             st = [k for k, x in enumerate(tail) if x.mnemonic == "mov" and x.op_str == "dword ptr [%s + 0x28], eax" % fp["tup"]]
-            if not (st and st[0] > 0 and tail[st[0] - 1].mnemonic == "call"):
+            if fp.get("pre"):                         # 14.00 / 15.00 / 13.00.9466: `at` is the join's `call OptHashNode`;
+                pre = int(fp["pre"], 16)                  # the sort path (push comparator; call; store) is checked at pre
+                pi = list(md.disasm(img[pre - base:pre - base + 16], pre))[:3]
+                st = [1] if (len(ins) and ins[0].mnemonic == "call" and len(pi) == 3 and pi[2].mnemonic == "mov" and
+                             pi[2].op_str == "dword ptr [%s + 0x28], eax" % fp["tup"]) else st
+            if not (st and st[0] > 0 and (fp.get("pre") or tail[st[0] - 1].mnemonic == "call")):
                 probs.append("swap: %x does not follow `call MscMergeSort; mov [%s+0x28], eax` (OptLeftWeightTree's "
                              "sort)" % (at, fp["tup"]))
             if fp.get("pre"):
@@ -5923,9 +5928,36 @@ def _insn_start(build, md, img, base, va):
         else:
             os.environ["C2_BUILD"] = old
     if not fn or fn.get("flags") == "address":
-        return True
+        return _explored_start(build, va)
     starts = {i.address for i in md.disasm(img[fn["va"] - base:fn["va"] - base + fn["size"]], fn["va"])}
     return va in starts
+
+
+_EXPLORED = {}
+def _explored_start(build, va):
+    """A build with no function index (13.00.9466: no PDB): False when c2port's flow-followed disassembly of its
+    c2.dll (every export and table function as an entry) has an instruction that covers va without starting there;
+    True otherwise (an instruction start, or code it never reached)."""
+    if build not in _EXPLORED:
+        cov = None
+        try:
+            import c2build, c2port
+            b = c2build.ALIASES.get(build, build)
+            t = c2build._table_of(b)
+            dll = c2build.tcpath(c2build.toolchain(build=b), "VC", "Bin", "c2.dll") if t else None
+            if dll and os.path.isfile(dll):
+                I = c2port.Img(dll)
+                I.exports = list(set(I.exports) | {int(v[0], 16) for v in t.get("functions", {}).values()})
+                I.explore()
+                cov = {}
+                for r, (size, *_x) in I.ins.items():
+                    for k in range(1, size):
+                        cov[I.base + r + k] = True
+        except Exception:
+            cov = None
+        _EXPLORED[build] = cov
+    cov = _EXPLORED[build]
+    return not (cov and cov.get(va))
 
 
 def slot_moves(asm0, asm1, fname):
@@ -7796,7 +7828,7 @@ def _main(argv):
         sys.stdout = HintBuild(sys.stdout, c2trace.c2build.cli_name())     # (main puts the old one back)
     if argv[:1] == ["--hookchk"]:
         bad = 0
-        for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00"]:
+        for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "13.00.9466"]:
             p = hookchk(b) + hookchk_more(b)          # (T32 M2/M4: the slot and schedule points)
             print("%-12s %s" % (b, "ok" if not p else "; ".join(p)))
             bad += bool(p)

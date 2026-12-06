@@ -25,7 +25,7 @@ X87R_OLD = {
     "f_vol": [("ours", ["volatile / address-taken"])],
     "f_spill": [("ours", ["spill under x87 pressure"])] * 2 + [("unpaired-orig", [])],
 }
-X87R_WANT = {k: (X87R_OLD if k.startswith("13.10") else X87R_NEW) for k in ("14.00", "15.00", "13.10.3077", "13.10.3052")}
+X87R_WANT = {k: (X87R_OLD if c2build.v13(k) else X87R_NEW) for k in ("14.00", "15.00", "13.10.3077", "13.10.3052", "13.00.9466")}
 
 
 def x87round_tests():

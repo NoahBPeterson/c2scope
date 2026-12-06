@@ -45,7 +45,7 @@ def frontend_probe_tests():
     asm = rule_compile("RE_switch_sparse.cpp")
     got = tuple(fe_same(asm, "?%s1@" % k, "?%s%d@" % (k, i)) for k in "pqr" for i in (2, 3))
     want = {"14.00": (True, True, False, False, True, True), "15.00": (True, True, False, False, True, True),
-            "13.10.3077": (True,) * 6, "13.10.3052": (True,) * 6, "13.00.9044": (True,) * 6}
+            "13.10.3077": (True,) * 6, "13.10.3052": (True,) * 6, "13.00.9044": (True,) * 6, "13.00.9466": (True,) * 6}
     check("RE switch: p1==p2, p1==p3, q1==q2, q1==q3, r1==r2, r1==r3", got, want[RKEY])
 
     # frontend_il.md 2.4: /O2 call order for two calls under one binary operator (IL order is left to right).
@@ -58,7 +58,7 @@ def frontend_probe_tests():
     w14 = "ba ba ba ab ab ba ba ba ba ba ba ab ba pa pa sa abc abc bca ab ab ab ab ab ba ab ba bca ba ba ab ab abc ab"
     w13 = "ba ba ba ab ba ba ba ba ba ba ba ba ba pa pa sa cba bac cba ab ab ba ba ba ba ba ba cba ba ba ab ab abc ab"
     w90 = "ba ba ba ba ba ba ba ba ba ba ba ba ba pa pa sa cba bac cba ab ab ba ba ba ba ba ba cba ba ba ab ab abc ab"
-    want = {"14.00": w14, "15.00": w14, "13.10.3077": w13, "13.10.3052": w13, "13.00.9044": w90}
+    want = {"14.00": w14, "15.00": w14, "13.10.3077": w13, "13.10.3052": w13, "13.00.9044": w90, "13.00.9466": w13}
     check("RE call order: 34 shapes (o_and .. s_seq)", got, want[RKEY])
 
     # il_sym.md 8: /Od frame order of locals depends on their names, not on declaration or first use.
@@ -71,7 +71,7 @@ def frontend_probe_tests():
     want = "yxz abc xyz q3q2q5q4q1 pwkdm yxz"
     check("RE /Od frame order (from -8 down): fa fb fc fd fe ff", " ".join(got),
           {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want,
-           "13.00.9044": "xyz abc xyz q5q1q2q3q4 pdwkm xyz"}[RKEY])
+           "13.00.9044": "xyz abc xyz q5q1q2q3q4 pdwkm xyz", "13.00.9466": want}[RKEY])
 
     # frontend_il.md 3B rule 10: x(v) in the list == `x = v;` first in the body iff no member declared after x is
     # initialised (a class member counts even without an initialiser; VC6 puts the vptr store after mem-inits).
@@ -80,7 +80,7 @@ def frontend_probe_tests():
     want = (True, False, True, False, True)
     check("RE ctor: T1..T5 list == body (trailing, member after, vptr, scalar after, trailing+use)", got,
           {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want,
-           "13.00.9044": (True, False, False, False, True)}[RKEY])
+           "13.00.9044": (True, False, False, False, True), "13.00.9466": want}[RKEY])
 
     # frontend_il.md 3A rule 33: no thread-safe statics: a bit test and `or` on the guard, no lock, no helper.
     # VC6 uses a 1-byte guard (`or cl, al; mov BYTE PTR ?$S..., cl`) rather than a memory `or DWORD PTR ?$S...`.
@@ -91,7 +91,7 @@ def frontend_probe_tests():
     got = (bool(_re.search(r"\b(lock|xchg|cmpxchg)\b", f)), ors, calls)
     want = (False, 2, ["??0K@@QAE@H@Z", "?h@@YAHH@Z", "_atexit"])
     check("RE static local: lock/xchg, guard `or`s, calls", got,
-          {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": want}[RKEY])
+          {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": want, "13.00.9466": want}[RKEY])
 
     # frontend_il.md 5 (0x00487210): `new D(a)` state byte = 1 between operator new and the constructor, 0 after.
     asm = rule_compile("RE_new_state.cpp", "/EHsc")
@@ -102,7 +102,7 @@ def frontend_probe_tests():
             seq.append(m.group(1) or "s" + m.group(2))
     want = ["??0D@@QAE@XZ", "??2@YAPAXI@Z", "s1", "??0D@@QAE@H@Z", "s0", "?h@@YAXXZ"]
     check("RE new state: ctor, new, state 1, ctor(int), state 0, h", seq[:6],
-          {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": want}[RKEY])
+          {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": want, "13.00.9466": want}[RKEY])
 
     # frontend_il.md 4.11: implicit members come out in order of first need (a destructor right after the first
     # constructor that needs it), not ctor/dtor/copy/assign; a global's ??__E/??__F stay at the end (VC6 emits its
@@ -118,7 +118,7 @@ def frontend_probe_tests():
                 "_$E4 _$E1 _$E3 _$E2 before u ctor dtor cpy asg after"]
     else:
         e = {"14.00": "??__Egfirst ??__Fgfirst", "15.00": "??__Egfirst ??__Fgfirst", "13.10.3077": "_$E1 _$E2",
-             "13.10.3052": "_$E1 _$E2"}[RKEY]
+             "13.10.3052": "_$E1 _$E2", "13.00.9466": "_$E1 _$E2"}[RKEY]
         want = ["before asg cpy dtor ctor after u " + e, "before ctor dtor cpy asg after u " + e]
     check("RE implicit member order: use asg,cpy,ctor / ctor,cpy,asg", got, want)
 
@@ -129,7 +129,7 @@ def frontend_probe_tests():
     want = ["c1 c2", "c2 c1 c3", "c1 c2 c3", "c3 c2 c1 c4", "c2 c3 c1 c4", "c4 c3 c2 c1 c5", "c2 c1 c3"]
     w90 = ["c1 c2", "c1 c2 c3", "c1 c2 c3", "c1 c2 c3 c4", "c1 c2 c3 c4", "c1 c2 c3 c4 c5", "c1 c2 c3"]
     check("RE cycles: C2 C3 C3X C4 C4X C5 CC", got,
-          {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": w90}[RKEY])
+          {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": w90, "13.00.9466": want}[RKEY])
 
     # frontend_il.md 3A rule 8: NRVO iff exactly one `return` statement and it names one non-static local. 13.10 / VC6
     # have no NRVO.
@@ -137,7 +137,7 @@ def frontend_probe_tests():
     got = "".join("c" if "??0K@@QAE@ABU0@@Z" in b else "e" for n, b in fe_procs(asm) if _re.match(r"\?n\d+@", n))
     w = "ecccecceeccce"
     check("RE NRVO n1..n13 (e = elided, c = copy ctor)", got,
-          {"14.00": w, "15.00": w, "13.10.3077": "c" * 13, "13.10.3052": "c" * 13, "13.00.9044": "c" * 13}[RKEY])
+          {"14.00": w, "15.00": w, "13.10.3077": "c" * 13, "13.10.3052": "c" * 13, "13.00.9044": "c" * 13, "13.00.9466": "c" * 13}[RKEY])
 
     # frontend.md: no `lea [this+4]` survives from the member address temporary; by-value and by-reference accessors
     # give the same code (calls, stores, loops between the reads) except next to a local with a destructor: without
@@ -150,7 +150,7 @@ def frontend_probe_tests():
                              for k in ("plain", "call", "alias", "loop", "pass", "p2", "eh", "ehp"))
         want = (0, True, True, True, True, True, True, bool(fl), not fl)
         check("RE member reads %s: lea, v==r plain call alias loop pass p2 eh ehp" % " ".join(fl), got,
-              {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": want}[RKEY])
+              {"14.00": want, "15.00": want, "13.10.3077": want, "13.10.3052": want, "13.00.9044": want, "13.00.9466": want}[RKEY])
 
 
 frontend_probe_tests()

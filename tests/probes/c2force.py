@@ -155,7 +155,10 @@ def c2force_slot_tests():
     check("c2force slots unsafe: x into p's home refused: p (a cdecl call argument only) never shares",
           (_slots(out), "never shares" in out), ({"x=8": "REFUSED overlap"}, True))
     out = _c2force(src, "--func", "gsbuf", "--force", "slot:x=-20", "--", "/GS")
-    check("c2force slots gsbuf /GS: refused gs (a /GS buffer)", _slots(out), {"x=-20": "REFUSED gs"})
+    # VC7.0 (13.00.9466): /GS adds the cookie only (no buffer ordering, no /GS level in its packer's colours), so the
+    # move is checked like any other: x and b are live together
+    check("c2force slots gsbuf /GS: refused gs (a /GS buffer; VC7.0: overlap)", _slots(out),
+          {"x=-20": "REFUSED overlap" if BUILD == "13.00.9466" else "REFUSED gs"})
     out = _c2force(src, "--func", "swap", "--force", "slot:a=-4", "--force", "slot:b=-8", "--run", drv)
     one = _c2force(src, "--func", "swap", "--force", "slot:a=-4")
     check("c2force slots swap: a and b (live together) swap slots as one layout, run equal; a alone refused overlap",
@@ -238,7 +241,8 @@ def c2force_colour_tests():
           ({"cwidth ch 4": "applied", "cwidth i 2": "REFUSED narrower", "cwidth i 8": "REFUSED align",
             "cwidth ch 3": "REFUSED bad"}, "_ch$ -5->-8", True))
     out = _c2force(src, "--func", "gsbuf", "--force", "corder:x<b", "--force", "cwidth:x=4", "--", "/GS")
-    check("c2force colours gsbuf /GS: refused gs (a /GS buffer)", _colours(out),
+    check("c2force colours gsbuf /GS: refused gs (a /GS buffer; VC7.0: no /GS rule, both lines its layout already)",
+          _colours(out), {"corder x < b": "same", "cwidth x 4": "same"} if BUILD == "13.00.9466" else
           {"corder x < b": "REFUSED gs", "cwidth x 4": "REFUSED gs"})
     # the derive path: the forced three above as "the original" (--asm-vs), from the unforced source
     _sys.path.insert(0, os.path.join(HERE, "tools"))
@@ -612,8 +616,8 @@ def c2force_addrfold_tests():
     if lacking("regs") or X64 or ARCH:
         skip("c2force addrfold (2 checks)", lacking("regs") or "x86 only")
         return
-    if not BUILD.startswith("13.10"):
-        skip("c2force addrfold (2 checks)", "13.10 only: Riscify's load split and the break of `add r, r2`")
+    if not c2build.v13(BUILD):
+        skip("c2force addrfold (2 checks)", "13.10 / 13.00.9466 only: Riscify's load split and the break of `add r, r2`")
         return
     import tempfile as _tf
     src = os.path.join(HERE, "tests", "data", "c2force", "addrfold.cpp")

@@ -128,7 +128,7 @@ def c2force_cascade_offline_tests():
           "#   - issue order: `schedwant.py --c2 15.00 SRC --func F --asm-vs ORIG`; `c2trace.py --c2 15.00 regs --why x`; "
           "`schedwant.py --c2 13.10 SRC`; `rasim want`\n")
     check("c2build cli_name: the shortest --c2 spelling of this build (offline)",
-          B.cli_name() == {"14.00": "14.00", "15.00.30729.1": "15.00", "13.10.3077": "13.10"}.get(B.name(), B.name()),
+          B.cli_name() == {"14.00": "14.00", "15.00.30729.1": "15.00", "13.10.3077": "13.10", "13.00.9044": "13.00"}.get(B.name(), B.name()),
           True)
     # (c) rust_bin: a file that is not a program for this host falls back (None) with one note; C2SCOPE_PY=1 too
     d = _tf.mkdtemp(prefix="c2force_rs_")

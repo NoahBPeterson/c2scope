@@ -30,7 +30,7 @@ the function, listing offset in the final code or `gone`), how many instructions
 call/register stop, which are the ones a source edit can change); --off keeps the pairs and merges that involve an
 instruction at one of these listing offsets (a jump, or a compared instruction: what to pass for one case of a big
 switch); --all also prints FgDoLateFlowOpts runs other than mode 2.
-Builds: 14.00 (default), 13.10.3077, 13.10.3052, 15.00, 17.00 x64.
+Builds: 14.00 (default), 13.10.3077, 13.10.3052, 13.00.9466, 15.00, 17.00 x64.
 """
 import argparse, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -58,6 +58,12 @@ BUILDS = {
         dohead="@FgDoCommonHeadMerge@8=s1,s2/xeax", jcchead="@FgTryHeadMerge@4=s1/xeax"),
 }
 BUILDS["13.10.3052"] = dict(BUILDS["13.10.3077"], walk="107ac90f=s6,esi,ebx,s9,s10", size="107afab8=ebp,edi")
+# 13.00.9466 (VC7.0; port-1300-9466.md): the same entries; FgDoCommonTailMerge has a /GS frame, so the walk's stack
+# words are one higher (10779e02: matches [esp+0x1c], whole-block points [esp+0x28] / [esp+0x2c]); size 10779f2a
+BUILDS["13.00.9466"] = dict(BUILDS["13.10.3077"], walk="10779e02=s7,esi,ebx,s10,s11", size="10779f2a=ebp,edi")
+# the mode dop2_FinalFlowOpts passes FgDoLateFlowOpts (the run reported without --all): 2, VC7.0's 1 (10756efc
+# `mov eax, 1`; its FG_MERGE_ENUM has one value fewer)
+FINAL_MODE = {"13.00.9466": 1}
 # 15.00 (PDB names, ebp frames): FgDoCommonTailMerge(ecx = A, edx = B, [pass, &out]); the walk keeps B in esi
 BUILDS["15.00.30729.1"] = dict(
     late="?FgDoLateFlowOpts@@YIXPAUtagFUNC@@W4FG_MERGE_ENUM@@@Z=eax,ecx>0>4$",
@@ -104,7 +110,7 @@ ILINE = re.compile(r"^I (\S+) (\S+) (\d+) (\d+) \|(.*?)(?: ; (.*))?$")
 def hooks_for(build):
     b = BUILDS.get(build)
     if not b:
-        sys.exit("merges: c2 build %s not ported (14.00, 13.10.3077, 13.10.3052, 15.00.30729.1, 17.00.61030-x64)" % build)
+        sys.exit("merges: c2 build %s not ported (14.00, 13.10.3077, 13.10.3052, 13.00.9466, 15.00.30729.1, 17.00.61030-x64)" % build)
     h = dict(b)
     h["once"] = b["once"] + c2il.SPEC                 # name + IL dump at each FgDoLateFlowOptsOnce
     # @Encode@4: the final IL with encoded lengths (offsets); on x64 the scratch hooks are not ported, so the same
@@ -514,7 +520,7 @@ def main(argv):
     if not funcs:
         sys.exit("function %r not seen at FgDoLateFlowOpts" % a.func)
     for g in funcs:
-        if g["mode"] != 2 and not a.all:
+        if g["mode"] != FINAL_MODE.get(c2build.name(), 2) and not a.all:
             continue
         print("== %s  FgDoLateFlowOpts mode %d (a tuple is shown as: address, l<n> source line offset in the "
               "function, @off listing offset or gone)" % (g["name"], g["mode"]))

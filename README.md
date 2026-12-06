@@ -1,22 +1,23 @@
 # c2scope: see inside the MSVC back end while it compiles
 
 Tools that look inside Microsoft's C++ back end (`c2.dll`) while it compiles your source, so that matching a
-decompiled function becomes prediction instead of guessing. Six compilers are supported, each as one exact build
+decompiled function becomes prediction instead of guessing. Seven compilers are supported, each as one exact build
 of `c2.dll` (setup checks its SHA-256):
 
 | product | also called | `cl.exe` | `c2.dll` | option | used by |
 |---|---|---|---|---|---|
 | Visual C++ 6.0 SP5/SP6 **with Processor Pack 5** | VC6 + PP | 12.00.8804 | 13.00.9044 | `--c2 9044` | VC6-era targets (Vampire: Bloodlines) |
+| Visual Studio .NET 2002 | VC7.0, MSVC 2002 | 13.00.9466 | the same | `--c2 9466` | VC7.0-era targets |
 | Visual Studio .NET 2003 | VC7.1, MSVC 2003 | 13.10.3077 / 13.10.3052 | the same | `--c2 13.10` / `--c2 13.10.3052` | Mount & Blade |
 | Visual Studio 2005 SP1 | VC8, MSVC 2005 | 14.00.50727.762 | the same | default | Fallout 3 |
 | Visual Studio 2008 SP1 | VC9, MSVC 2008 | 15.00.30729.1 | the same | `--c2 15.00` | Spore |
 | Visual Studio 2012 Update 4, x86_amd64 (64-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same | `--c2 17.00` | x64 targets |
 | Xbox 360 XDK 2.0.9328 (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
 
-**Looking for "VC7"?** VC7.1 (Visual Studio .NET 2003) is supported: use `--c2 13.10`. Not supported, because their
-`c2.dll` is a different build (setup refuses it):
-- **VC7.0, Visual Studio .NET 2002** (`cl` 13.00.9466). Its version also starts with 13.00, like the VC6 Processor
-  Pack back end above, but it is a different compiler.
+**Looking for "VC7"?** Both are supported: VC7.1 (Visual Studio .NET 2003) is `--c2 13.10` and VC7.0 (Visual Studio
+.NET 2002) is `--c2 9466`. VC7.0's version also starts with 13.00, like the VC6 Processor Pack back end, but it is a
+different compiler; plain `--c2 13.00` means 9044. Not supported, because their `c2.dll` is a different build (setup
+refuses it):
 - **Plain VC6 without the Processor Pack** (`c2.dll` 12.00.8168 and the later 12.00 builds of the service packs).
   The Processor Pack replaces VC6's `c2.dll` with 13.00.9044.
 - Other service packs or updates of the products in the table, e.g. VS2005 RTM, VS2008 RTM or VS .NET 2003 SP1
@@ -32,7 +33,7 @@ allocation without changing any code.
 
 The specs in `docs/c2/` describe what the compiler does (front end, optimiser, instruction selection, register
 allocation, scheduler, inliner, block layout, x87, stack frame, IL) with each rule marked confirmed or inferred
-and backed by probe compiles. VS2005 is the reference; `docs/c2/port-1300.md` (VC6 + Processor Pack), `port-1310.md` (VS .NET 2003),
+and backed by probe compiles. VS2005 is the reference; `docs/c2/port-1300.md` (VC6 + Processor Pack), `port-1300-9466.md` (VS .NET 2002), `port-1310.md` (VS .NET 2003),
 `port-1500.md` (VS2008) and `port-1700.md` (VS2012 x64) cover the others.
 
 No Microsoft code or binaries are included. You need your own copy of each toolchain. Setup patches a private
@@ -62,7 +63,9 @@ For the other compilers, after the setup above: `uv run tools/c2build.py setup -
 then add the same `--c2` option to any tool command. For 17.00, stage an unpacked VS2012 first with
 `uv run tools/c2stage_vs2012.py ROOT`; the x64 back end is a different allocator (NColor), scheduler and frame
 packer, and docs/c2/port-1700.md lists which tools run there. For 9044, docs/c2/port-1300.md says where its headers come from
-(VC6 SP6's Include/Lib) and which tools run. `tools/c2build.py` explains where it looks for each toolchain.
+(VC6 SP6's Include/Lib) and which tools run. For 9466, stage VC7.0's `bin/` with `include/` and `lib/` (VC7.1's
+work) and VC7.1's link.exe in `extra/`, then `uv run tools/c2build.py setup --c2 9466 --from STAGE`
+(docs/c2/port-1300-9466.md section 10; /LTCG needs VC7.0's own linker). `tools/c2build.py` explains where it looks for each toolchain.
 
 Coding agents: read `AGENTS.md` first (which tool for which symptom, and the rules that avoid wrong answers).
 

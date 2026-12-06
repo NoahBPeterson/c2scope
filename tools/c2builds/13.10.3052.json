@@ -1575,7 +1575,7 @@
    "free2": "107a89fc=esi>0x1c,esi>4",
    "uservar": "10776b83=eax>4$,eax,eax>0x28/xeax",
    "equivp": "10791d7f=eax,ebx,s6",
-   "splice": "1078ebc4=s6>0x28>0x18>4$,s6>0x14/xeax",
+   "splice": "1078ebc4=s5>0x28>0x18>4$,s5>0x14/xeax",
    "read": "10776d16/xeax",
    "opt": "10774580=g10881d70>0>0>4$",
    "gc": "10773dac",

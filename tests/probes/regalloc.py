@@ -2,7 +2,7 @@
 # "Not tested, or open". Sources: tests/data/rules/RA_*. Exec'd by tests/run_tests.py (probe_modules) with its
 # helpers in scope (check, rule_compile, rule_proc, tool, RKEY, RULES, HERE).
 
-RA_ALL4 = lambda v: {k: v for k in ("14.00", "15.00", "13.10.3077", "13.10.3052")}
+RA_ALL4 = lambda v: {k: v for k in ("14.00", "15.00", "13.10.3077", "13.10.3052", "13.00.9466")}
 
 
 def ra_regs(out):
@@ -34,7 +34,7 @@ pr = lambda f: [x[1] for x in r.get(f, []) if x[0] == "i"]
 check("RA_immweb: 1000 webs once / twice / once in a loop; prio(i) with 1000 vs k",
       (imm("i_once"), imm("i_twice"), imm("i_loop"), pr("i_loop"), pr("i_loopv")),
       {"14.00": (0, 1, 0, [37], [37]), "15.00": (0, 1, 0, [37], [37]),
-       "13.10.3077": (0, 1, 0, [32], [32]), "13.10.3052": (0, 1, 0, [32], [32])}[RKEY])
+       "13.10.3077": (0, 1, 0, [32], [32]), "13.10.3052": (0, 1, 0, [32], [32]), "13.00.9466": (0, 1, 0, [32], [32])}[RKEY])
 
 # 4 / 4.2 (validation.md open item): +100*benefit on a neighbour's last free register. c (a byte value live
 # across calls) has only ebx; the third call-crossing value then takes ebp instead of ebx. /DINTC: no such term.
@@ -78,10 +78,13 @@ check("RA_declorder: x's register: x,y / y,x declared / x first init / y first i
       tuple(xreg(f) for f in ("d_xy", "d_yx", "d_ix", "d_iy")), RA_ALL4(("esi", "esi", "esi", "edi"))[RKEY])
 
 # 3.4: the cross-block defOrd tie for XMM values (class 6): b (later block) before c, both prio 28
-out = tool("regs", os.path.join(RULES, "RA_xmmtie.c"), "--func", "tx", "--all-classes", "--", "/O2", "/arch:SSE2")
-r = ra_regs(out).get("tx", [])
-check("RA_xmmtie: first two XMM pops (prio, defOrd)", [(x[1], x[2]) for x in r[:2]],
-      RA_ALL4([(28, 23), (28, 8)])[RKEY])
+if lacking("sse2"):
+    skip("RA_xmmtie: first two XMM pops (prio, defOrd)", lacking("sse2"))
+else:
+    out = tool("regs", os.path.join(RULES, "RA_xmmtie.c"), "--func", "tx", "--all-classes", "--", "/O2", "/arch:SSE2")
+    r = ra_regs(out).get("tx", [])
+    check("RA_xmmtie: first two XMM pops (prio, defOrd)", [(x[1], x[2]) for x in r[:2]],
+          RA_ALL4([(28, 23), (28, 8)])[RKEY])
 
 # 3.6.9 "The numbering": record numbers are not first-mention order for parameters
 d = tempfile.mkdtemp()
@@ -103,8 +106,8 @@ got = tuple(ra_lea_ebp(rule_proc(rule_compile("RA_ebpadj.cpp", "/O1", "/GS", *f.
             for f in ("/DNB=200", "/DNB=512", "/DNB=4000", "/DNB=200 /DNI=100", "/DNB=600 /DNI=100"))
 check("RA_ebpadj: lea ebp N for buf 200 / 512 / 4000 / 200+ints / 600+ints (/GS)", got,
       {"14.00": (108, 400, 3888, 108, 736), "15.00": (108, 400, 3888, 108, 736),
-       "13.10.3077": (108, None, None, 108, 736), "13.10.3052": (108, None, None, 108, 736)}[RKEY])
+       "13.10.3077": (108, None, None, 108, 736), "13.10.3052": (108, None, None, 108, 736), "13.00.9466": (108, None, None, 108, None)}[RKEY])   # VC7.0: none in a /GS function
 got = tuple(ra_lea_ebp(rule_proc(rule_compile("RA_ebpadj2.cpp", "/O1", "/GS-", "/DNP=%d" % n), "?ec@@"))
             for n in (0, 1, 5, 20))
 check("RA_ebpadj2: lea ebp N with 0 / 1 / 5 / 20 parameters (0x78 - 4n; none at 20)", got,
-      RA_ALL4((120, 116, 100, None))[RKEY])
+      (RA_ALL4((120, 116, 100, None)) | {"13.00.9466": (120, 116, 100, 40)})[RKEY])   # VC7.0 adjusts at 20 too

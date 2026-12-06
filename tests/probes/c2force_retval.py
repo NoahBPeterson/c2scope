@@ -88,6 +88,9 @@ def c2force_retval_tests():
     if lacking("regs") or X64 or ARCH:
         skip("c2force return review (2 compiled checks)", lacking("regs") or "x86 only")
         return
+    if c2build.table() is not None and "force" not in c2build.table():
+        skip("c2force return review (2 compiled checks)", "no c2force table for this build (13.00.9044)")
+        return
     src = os.path.join(HERE, "tests", "data", "c2force", "retval.c")
     d = _tf.mkdtemp(prefix="c2force_retval_")
     # "retail": sum_r as stock cl compiles it (the unforced compile of a run on it)

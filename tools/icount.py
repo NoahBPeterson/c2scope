@@ -827,7 +827,7 @@ class Analysis:
                 desc = "GlobalOptimize sweep 2 (GoptOptimizeBlock per block with CSE: redundant loads and expressions)"
         elif s.name == "GoptConstantFoldCompareBlk":
             desc = "GoptConstantFoldCompareBlk (branches with a known outcome, before value numbering)"
-        elif s.name == "Schedule" and build_key().startswith("13.10"):
+        elif s.name == "Schedule" and c2build.v13(build_key()):
             cls = "riscify-undo"
             desc = ("Schedule, then Riscify_undo (13.10: a split memory operand put back into its use, as a new "
                     "tuple, unless the scheduler separated them; regalloc.md 6.6)")
@@ -1567,8 +1567,8 @@ def lift_view(snaps, asm, a):
 def fp_hints(an, cl):
     """Flag-level causes the IL cannot show. /fp:precise rounds every float assignment through its home: `fstp m`
     and `fld m` of the same slot, where /fp:fast keeps the value on the stack and stores a copy (`fst m`)."""
-    if any(c.lower().startswith(("/fp:fast", "-fp:fast")) for c in cl) or build_key().startswith("13.10"):
-        return []                                   # 13.10 has no /fp switch
+    if any(c.lower().startswith(("/fp:fast", "-fp:fast")) for c in cl) or c2build.v13(build_key()):
+        return []                                   # 13.10 (and VC7.0) has no /fp switch
     def trips(ins):
         out = []
         for i, s in enumerate(ins):
