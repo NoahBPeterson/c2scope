@@ -2514,26 +2514,106 @@ def edit_ok(f, e):
         return False
 
 
-def need(f, want, maxn=4, pairs=True, limit=12):
-    """Whatif edits that give the wanted registers: want = {short name: register}. Singles +app / -app of every
-    named global candidate in every block it is live in (N = 1..maxn), then pairs of the best singles. ->
-    [(edits, predicted {name: reg}, side effects [(name, before, after)])], fewest appearances moved first, then
-    fewest side effects."""
+_IL_CTX = {}
+
+
+def predict_il(g, edits):
+    """predict() on the IL model g (il_ctx): the preferences recomputed from the registers given so far (il_prefs_of),
+    so an order change that takes a preference's source away is seen (the traced preference lists are fixed
+    registers: v1009 of fo4 0x141b96700 "prefers" r14 only because a0 got r14 first). +app / -app move the IL
+    model's priority by the formula's difference; bucket / before / index / live as in predict."""
+    w = whatif_edits(edits)
+    h = with_live(with_index(g, edits), edits)
+    lists, lp = lists_after(h, w)
+    pm = dict(h.get("prio_of") or {})
+    if w:
+        st = h["state"]
+        for name, p in edited_prio(h, w).items():
+            c = next((x for x in h["cands"] if x["name"] == name), None)
+            p0 = prio(c, st) if c is not None else None
+            pm[name] = pm[name] + (p - p0) if (name in pm and p0 is not None and p is not None and
+                                              not any(e.startswith("prio:") for e in w)) else p
+    if lp:
+        pm.update(lp)
+    got = simulate(h, prio_of=pm, lists=lists if lists is not None else h.get("lists"),
+                   prefs_of=il_prefs_of(h, h["prefs_src"]) if h.get("prefs_src") else None)
+    return {short(k): v for k, v in got.items()}
+
+
+def il_ctx(f):
+    """The IL model of a traced run (il_model_state with the read, fold and sim rules), or None without the IL or when
+    it does not give the traced register of at least 90 % of the named candidates. Cached per run."""
+    hit = _IL_CTX.get(id(f))
+    if hit is not None and hit[0] is f:
+        return hit[1]
+    g = None
+    try:
+        if f.get("il"):
+            walk = WALK_FULL
+            g = il_model_state(dict(f, walk=walk), IL_USE + IL_MODEL + IL_READ + IL_FOLD + IL_SIM)
+            g["walk"] = walk
+            tr = regs_of(f)
+            got = predict_il(g, [])
+            keys = [k for k in tr if named(k)]
+            if not keys or sum(got.get(k) == tr[k] for k in keys) < 0.9 * len(keys):
+                g = None
+    except (Exception, SystemExit):
+        g = None
+    if len(_IL_CTX) > 16:
+        _IL_CTX.clear()
+    _IL_CTX[id(f)] = (f, g)
+    return g
+
+
+def predict_best(f, edits):
+    """predict_il on the run's IL model when it reproduces the run (il_ctx), else the snapshot predict."""
+    g = il_ctx(f)
+    return predict_il(g, edits) if g is not None else predict(f, edits)
+
+
+def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, model="auto"):
+    """Whatif edits that give the wanted registers: want = {short name: register}. -> [(edits, predicted {name: reg},
+    side effects [(name, before, after)])]: whole answers first (fewest appearances moved, then fewest side effects);
+    with none and `partial`, the edits that give the most wanted registers (then fewest side effects, fewest moved).
+
+    2026-12-05 (fo4 stepper, c2fix: 507 of 679 realize calls had no answer):
+    - the predictions run on the IL model (il_ctx: preferences follow the registers given so far) when the run has
+      its IL and the model reproduces it; else on the traced snapshot (predict). On four functions the IL model
+      gave the traced register of 16/16, 19/19, 16/19 and 24/26 named candidates, the snapshot 15/16, 19/19, 15/19,
+      24/26, and its answers for single wants were 6 of 28 against 3 (two of those three false);
+    - edits: +app / -app of every named global in every block it is live in, N in 1,2,3,4,6,8,12 (up to maxn), the
+      box of a named int candidate (`bucket:V=aggr`, realize's `box` construct: the same instructions in other
+      registers, ncolor.md 12.1), `before:A:B` for ties; singles, then pairs of the best 40, then triples of the
+      best 18 (within `budget` seconds). Boxes reached a whole 3-register cycle of fo4 0x141b96700 (two boxes)
+      where no appearance edit did;
+    - partial answers: a want set of 8-11 registers had no whole answer anywhere; the best partial ones go to
+      realize, whose variants are judged by the caller (the stepper: by rows)."""
     import itertools
+    import time as _time
+    t0 = _time.time()
     st = f["state"]
-    base = predict(f, [])
+    g = il_ctx(f) if model in ("auto", "il") else None
+    pred = (lambda ed: predict_il(g, ed)) if g is not None else (lambda ed: predict(f, ed))
+    fam = lambda r: ALIAS.get(r, r) if r else r       # noqa: E731  (esi and rsi are one want)
+    base = pred([])
+    want = {k: fam(v) for k, v in want.items()}
+    cands = (g or f)["cands"]
+    stg = (g or f)["state"]
     singles = []
-    for c in f["cands"]:
+    ns = [n for n in (1, 2, 3, 4, 6, 8, 12) if n <= maxn]
+    for c in cands:
         v = short(c["name"])
-        if not named(v) or not c.get("ranges") or prio(c, st) is None:
+        if not named(v) or not c.get("ranges") or prio(c, stg) is None:
             continue
-        blocks = sorted({blockof(st, t) for lo, hi in c["ranges"] for t in range(lo, hi + 1)} - {None})
-        cnt = apps_by_block(dict(cands=[c], state=st)).get(v, {})
+        blocks = sorted({blockof(stg, t) for lo, hi in c["ranges"] for t in range(lo, hi + 1)} - {None})
+        cnt = apps_by_block(dict(cands=[c], state=stg)).get(v, {})
         for b in blocks:
-            for n in range(1, maxn + 1):
+            for n in ns:
                 singles.append(["+app:%s:%d:%d" % (v, b, n)])
                 if cnt.get(b, 0) >= n:
                     singles.append(["-app:%s:%d:%d" % (v, b, n)])
+        if klass(c) == "int":
+            singles.append(["bucket:%s=aggr" % v])
     # equal priorities: the lifetime index decides (first reference earlier: a statement or declaration moved up);
     # two lifetimes tied to one register with preference windows: the index orders that register's window list
     # (_pw_relist: which windows the order walk sees)
@@ -2546,33 +2626,89 @@ def need(f, want, maxn=4, pairs=True, limit=12):
                 singles.append(["before:%s:%s" % (vx, vy)])
     out, near = [], []
 
+    errs = []                        # edits the model failed on (a model bug, not an illegal edit): reported below
+
     def score(ed):
         try:
-            got = predict(f, ed)
-        except SystemExit:
+            got = pred(ed)
+        except SystemExit:           # an edit the model refuses (not applicable here)
+            return None
+        except (KeyError, ValueError, IndexError) as e:
+            errs.append((ed, e))
             return None
         side = [(k, base.get(k), got.get(k)) for k in got if named(k) and got.get(k) != base.get(k) and k not in want]
         return got, side
 
-    for ed in singles:
+    hits = lambda got: sum(fam(got.get(k)) == w for k, w in want.items())      # noqa: E731
+    cost = lambda ed: sum(int(e.rsplit(":", 1)[1]) if e[:5] in ("+app:", "-app:") else 1 for e in ed)  # noqa: E731
+    # a partial answer is ranked by the instructions it puts right: each candidate weighs its appearances (a wanted
+    # register gained counts +, one lost -, any other named register moved -); a box that fixes three rarely used
+    # values and moves a busy one costs rows (fo4 0x140f51a80 box v1031: 3 of 11 wanted, rows 43 -> worse)
+    wt = {}
+    for c in cands:
+        wt[short(c["name"])] = max(1, len(c.get("apps") or ()))
+
+    def gain(got, side):
+        return sum(wt.get(k, 1) * ((fam(got.get(k)) == w) - (fam(base.get(k)) == w)) for k, w in want.items()) - \
+            sum(wt.get(k, 1) for k, _b, _a in side)
+    h0 = hits(base)
+    boxes = []                       # every box that moves a register: a box alone rarely gives a wanted register
+    for ed in singles:               # (it shifts a whole run of callee-saved registers), two or three do (0x141b96700)
         r = score(ed)
         if r is None:
             continue
         got, side = r
-        ok = all(got.get(k) == w for k, w in want.items())
-        cost = sum(int(e.rsplit(":", 1)[1]) if e[:5] in ("+app:", "-app:") else 1 for e in ed)
-        (out if ok else near).append((cost, len(side), ed, got, side))
+        h = hits(got)
+        if h == len(want):
+            # a whole answer stands whatever it moves (a swap moves its partner: tests swap1 / swap2); the side
+            # effects rank it, the caller judges the variant
+            out.append((cost(ed), sum(wt.get(k, 1) for k, _b, _a in side), ed, got, side))
+        elif h > h0 and gain(got, side) > 0:
+            near.append((gain(got, side), cost(ed), len(side), ed, got, side))
+        elif ed[0].startswith("bucket:") and got != base:
+            boxes.append((gain(got, side), cost(ed), len(side), ed, got, side))
+    key = lambda x: (-x[0], x[2], x[1])                                       # noqa: E731
+    near.sort(key=key)
     if pairs and not out:
-        pool = sorted(near, key=lambda x: (-sum(x[3].get(k) == w for k, w in want.items()), x[0]))[:40]
-        for x, y in itertools.combinations(pool, 2):
-            if x[2][0].split(":")[1:3] == y[2][0].split(":")[1:3]:
-                continue
-            ed = x[2] + y[2]
-            r = score(ed)
-            if r and all(r[0].get(k) == w for k, w in want.items()):
-                out.append((x[0] + y[0], len(r[1]), ed, r[0], r[1]))
+        for k, top in ((2, 30), (3, 8)):
+            pool = near[:top] + [b for b in boxes if b not in near[:top]]
+            for xs in itertools.combinations(pool, k):
+                if _time.time() - t0 > budget:
+                    break
+                # pairs found above join the triple pool: an entry may hold several edits. A repeated edit, or two
+                # edits of one kind on one candidate (alternatives, not a combination), is skipped; an order edit
+                # and a box of one candidate combine (0x1416a5780 gave "before:A:B bucket:C before:A:B")
+                ed = list(dict.fromkeys(e for x in xs for e in x[3]))
+                tgt = [(e.split(":")[0] == "before", e.split("=")[0].split(":")[1]) for e in ed]
+                if len(ed) < sum(len(x[3]) for x in xs) or len(set(tgt)) < len(ed):
+                    continue
+                r = score(ed)
+                if r is None:
+                    continue
+                h = hits(r[0])
+                if h == len(want):
+                    out.append((cost(ed), sum(wt.get(k, 1) for k, _b, _a in r[1]), ed, r[0], r[1]))
+                elif h > h0 and gain(r[0], r[1]) > 0:
+                    near.append((gain(r[0], r[1]), cost(ed), len(r[1]), ed, r[0], r[1]))
+            if out:
+                break
     out.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [(ed, got, side) for _c, _n, ed, got, side in out[:limit]]
+    res = [(ed, got, side) for _c, _n, ed, got, side in out[:limit]]
+    if not res and partial and near:
+        near.sort(key=key)
+        seen = set()
+        for _h, _c, _n, ed, got, side in near:
+            t = tuple(sorted(ed))
+            if t not in seen:
+                seen.add(t)
+                res.append((ed, got, side))
+            if len(res) >= limit:
+                break
+    if errs:
+        ed, e = errs[0]
+        print("ncolsim need: the model failed on %d edit sets, skipped (first: %s %s: %s)"
+              % (len(errs), " ".join(ed), type(e).__name__, e), file=sys.stderr)
+    return res
 
 
 def check_prediction(base_f, edits, run_f, names=None):
