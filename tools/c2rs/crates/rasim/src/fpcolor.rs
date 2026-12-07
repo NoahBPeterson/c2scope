@@ -108,12 +108,16 @@ fn op13(v: u32) -> u32 {
     let k = OPSHIFT.load(std::sync::atomic::Ordering::Relaxed);
     if k != 0 && v >= 0x247 { v + k } else { v }
 }
+/// The snapshot is from 13.00.9466 (VC7.0): gates that build's own rules, apart from the opcode renumbering above.
+static VC70: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn load(path: &str) -> FSnap {
     let txt = std::fs::read_to_string(path).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)));
     let s: FSnap = serde_json::from_str(&txt).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)));
     let b = s.c2.as_ref().and_then(|c| c.get("build")).and_then(|x| x.as_str()).unwrap_or("");
-    OPSHIFT.store(if b == "13.00.9466" { 2 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    let vc70 = b == "13.00.9466";
+    OPSHIFT.store(if vc70 { 2 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    VC70.store(vc70, std::sync::atomic::Ordering::Relaxed);
     s
 }
 
@@ -1370,7 +1374,7 @@ fn fpcheck(il: &Il, w: u32) -> CheckOut {
     // 13.00.9466 (107e2796..107e27d0): a coloured web whose enterload W's moves below joins W's live set at that def,
     // so the loop after this one tests its ends too. 13.10 never took the move in validation (port-1310.md 12), so the
     // rule is 9466's only (port-1300-9466.md 8.4)
-    let enter_joins = OPSHIFT.load(std::sync::atomic::Ordering::Relaxed) != 0;
+    let enter_joins = VC70.load(std::sync::atomic::Ordering::Relaxed);
     for di_ in 0..dl.len() {
         let d = &dl[di_].0.clone();
         let mut ld = dl[di_].1.clone();
