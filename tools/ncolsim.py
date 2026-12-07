@@ -2626,10 +2626,15 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
                 singles.append(["before:%s:%s" % (vx, vy)])
     out, near = [], []
 
+    errs = []                        # edits the model failed on (a model bug, not an illegal edit): reported below
+
     def score(ed):
         try:
             got = pred(ed)
-        except (SystemExit, KeyError, ValueError, IndexError):
+        except SystemExit:           # an edit the model refuses (not applicable here)
+            return None
+        except (KeyError, ValueError, IndexError) as e:
+            errs.append((ed, e))
             return None
         side = [(k, base.get(k), got.get(k)) for k in got if named(k) and got.get(k) != base.get(k) and k not in want]
         return got, side
@@ -2699,6 +2704,10 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
                 res.append((ed, got, side))
             if len(res) >= limit:
                 break
+    if errs:
+        ed, e = errs[0]
+        print("ncolsim need: the model failed on %d edit sets, skipped (first: %s %s: %s)"
+              % (len(errs), " ".join(ed), type(e).__name__, e), file=sys.stderr)
     return res
 
 
