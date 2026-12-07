@@ -313,6 +313,12 @@ impl Tally {
 
 struct Sim {
     ops: POps,
+    // 13.00.9466: a new PREF goes to the head of GLOBREG+0x38 (Spillcosts 10725c8a and _UpdatePrefsBv 10728e96 store
+    // the old head in the new record's next); the other builds append it. Only RestrictToReg's walk (the first of the
+    // largest counts) sees the order. docs/c2/port-1300-9466.md 8.4
+    pref_head: bool,
+    // 13.00.9466: UpdateAffectedGlobregs also puts a neighbour that already had no register into the no-register set
+    empty_nbr: bool,
     webs: Vec<Web>,
     list: Vec<usize>,
     cur: HashMap<String, usize>,
@@ -451,6 +457,7 @@ impl Sim {
     fn add_pref(&mut self, w: usize, r: u32) {
         match self.webs[w].prefs.iter_mut().find(|p| p.0 == r) {
             Some(p) => p.1 += 1,
+            None if self.pref_head => self.webs[w].prefs.insert(0, (r, 1)),
             None => self.webs[w].prefs.push((r, 1)),
         }
     }
@@ -561,7 +568,8 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
     let start = |n: u32| s.pops.iter().filter(|p| p.npass < n).map(|p| p.pop).max().unwrap_or(0);
 
     let ops = s.c2.as_ref().map_or(OPS14, |b| b.ops);
-    let mut sim = Sim { ops, webs: vec![], list: vec![], cur: HashMap::new(), misses: vec![], notes: vec![] };
+    let vc70 = s.c2.as_ref().map_or(false, |b| b.build == "13.00.9466");
+    let mut sim = Sim { ops, pref_head: vc70, empty_nbr: vc70, webs: vec![], list: vec![], cur: HashMap::new(), misses: vec![], notes: vec![] };
     let mut rounds: Vec<(u32, Tally)> = vec![];
     let mut subst = (0usize, 0usize);
     let mut folds = (0usize, 0usize);
@@ -1028,12 +1036,17 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
                             sim.misses.push(m);
                         }
                         // UpdateAffectedGlobregs 10b15470: the chosen register leaves every neighbour's avail set
+                        // (13.00.9466 10728a46..10728a84: the bit is cleared, then every neighbour whose avail is
+                        // empty joins the set, also one that was empty before: sim.empty_nbr)
+                        let empty_nbr = sim.empty_nbr;
                         let g = &mut sim.webs[y];
                         if g.avail != 0 {
                             g.avail &= !(1 << r);
                             if g.avail == 0 {
                                 pred_empty.insert(g.gr.clone());
                             }
+                        } else if empty_nbr {
+                            pred_empty.insert(g.gr.clone());
                         }
                     }
                     // replayed: FoldAwaySplitGlobreg (a web with no unfoldable reference may be folded instead)
