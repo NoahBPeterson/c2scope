@@ -725,10 +725,12 @@ class Lifter:
                     fo = (self.rsp_at[k] if b == "rsp" else self.rbp_at[k]) + op.mem.disp
                     leas.add(fo)
                     acc.append((fo, op.size))
-        if not self.opts.get("nooverlap"):
+        if self.opts.get("overlap"):
             # slots read and written with overlapping accesses of other sizes (a 16-byte vector stored, its floats
             # read back one by one) are one object in memory: lifted as separate variables per type, the reads
-            # never saw the store (C4700, 0x1421d1d70; f4decomp stepper 2026-12-04)
+            # never saw the store (C4700, 0x1421d1d70; f4decomp stepper 2026-12-04). A variant, not the default:
+            # on lbench64 near (128 functions) the default reading cost 4 functions (1402fe8f0 21 -> 150 differing
+            # bytes) for 1 gained
             spans = sorted(set(acc))
             for x in range(len(spans)):
                 a, n = spans[x]
@@ -3459,8 +3461,6 @@ def make_emitter(il, params, ret):
                         return n
                     if mo and mo.group(1) != a0 and root(mo.group(1)) == root(a0):
                         a0 = mo.group(1)            # `this` passed through a copy of the vptr's base (0x1425004f0)
-                    if os.environ.get("VCDBG"):
-                        print("VCDBG", vp_src, a0, srcs[1], disp, file=sys.stderr)
                     if mo and mo.group(1) == a0 and disp % 8 == 0:
                         slot = disp // 8
                         cls = "vc%d" % len(self.prelude)
@@ -4109,6 +4109,11 @@ def variants(img, va, size):
                 alts = alts + [dict(a, framelea=1) for a in [{}] + alts]   # as a field of the frame object
         except Exception:
             pass
+    try:
+        if unit(img, va, size, {"overlap": 1})[0] != text:   # overlapping slot accesses of other sizes as one object
+            alts = alts + [dict(a, overlap=1) for a in [{}] + alts]
+    except Exception:
+        pass
     if select_arms(text) != text:
         alts = alts + [dict(a, selarm=1) for a in [{}] + alts]   # an inline buffer or its heap pointer as ?:
     if float_negs(text) != text:
