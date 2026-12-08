@@ -34,6 +34,15 @@ sys.path.insert(0, HERE)
 import capstone
 from capstone import x86 as X
 
+TEMP_HI = 900000          # OPARG / compare temporaries past t999 (Lifter.temp)
+
+
+def is_temp(n):
+    """An OPARG / compare temporary's name (not a variable): t1..t999 and t900001.."""
+    k = int(n[1:])
+    return k < 1000 or k > TEMP_HI
+
+
 GPR = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 XMM = tuple("xmm%d" % n for n in range(16))
@@ -489,6 +498,7 @@ class Lifter:
                 n += 1
                 names[root] = "t%d" % (1000 + n)
         self.names = names
+        self.nwebs = n                  # webs are t1001..t(1000+nwebs); see temp and vtemp for the other ranges
 
     def byte_keep(self, k, r):
         """The read of r at k is only the partial write's "rest of the register" (`mov al, 1`, `xor al, al`, setcc)
@@ -874,7 +884,11 @@ class Lifter:
         return self.opnd(k, op, ty_hint)
 
     def temp(self, ty="1008"):
+        # t1..t999, then t900001..: a big function (over 999 OPARG / compare temporaries) ran into
+        # the webs' t1001.. and gave one name two types (C2679)
         self.ntemp += 1
+        if self.ntemp == 1000:
+            self.ntemp = TEMP_HI + 1
         return "t%d:%s" % (self.ntemp, ty)
 
     def emit(self, k, op, dsts, srcs, notes=""):
@@ -1474,7 +1488,7 @@ class Lifter:
 
     def vtemp(self, ty):
         self.vtemps += 1
-        return "t%d:%s" % (5000 + self.vtemps, ty)
+        return "t%d:%s" % (max(5000, 1000 + getattr(self, "nwebs", 0)) + self.vtemps, ty)   # past the webs
 
     def intrin(self, k, name, dst, args):
         """dst = name(args); args: (token, cast) where cast is "" or a pointer type for an address token."""
@@ -1980,7 +1994,7 @@ class Lifter:
                 continue
             root = self.find(key)
             nm = self.names.get(root)
-            if not nm or not nm.startswith("t1"):
+            if not nm or not nm.startswith("t"):     # a web (t1001..; over 999 webs, t2000.. too)
                 continue
             defs.setdefault(nm, []).append(key)
             bd = byte_def(*key)
@@ -3183,7 +3197,7 @@ def make_emitter(il, params, ret):
             for n, t in addr_only.items():
                 wide.setdefault(n, t)
             for n, t in wide.items():
-                if re.match(r"^t\d+$", n) and int(n[1:]) < 1000:
+                if re.match(r"^t\d+$", n) and is_temp(n):
                     continue                  # OPARG / compare temporaries: not variables
                 self.decl[self.name_of(n)] = CTYPE[t if t != "2004" else "2004"]
 
@@ -4243,7 +4257,8 @@ def unit(img, va, size, opts=None):
     # the register webs (t1001..) are variables, not compiler temporaries: named v1001.. so that tools keying on
     # `t\d+` for cl's own temporaries (ncolsim.named, realize --from-ncol) keep them; after drop_dead, which
     # works on the t-names
-    body = re.sub(r"\bt(1\d{3,})\b", r"v\1", body)
+    body = re.sub(r"\bt(\d+)\b", lambda m: "v" + m.group(1) if 1000 < int(m.group(1)) <= 1000 + lf.nwebs
+                  else m.group(0), body)
     if lf.opts.get("eh"):
         body = eh_wrap(body, lf.opts["eh"], ret)
     typed = ["%s a%d" % (CT.get(lf.args_read.get(p, "1008"), "__int64"), p) for p in range(nargs)]
