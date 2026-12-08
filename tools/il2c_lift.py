@@ -2230,7 +2230,22 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     declares it; a callee known only as a stand-in member keeps the data form g_<va>)."""
     global _LAST_EM
     _LAST_EM = None
-    text, lf = _unit(img, va, size, mask, flags, partial, od)
+    try:
+        text, lf = _unit(img, va, size, mask, flags, partial, od)
+    except Exception as ex:                  # (lift2il's Unsupported and il2c's are two classes)
+        if type(ex).__name__ != "Unsupported" or partial or os.environ.get("L2C_ASMBLOCK", "1") != "1" or \
+                not re.match(r"^(instruction|x87) ", str(ex)):
+            raise
+        # an instruction the lift does not model, in an /Od unit: the function may be one inline-asm block
+        # (asmlift: register-only code cl never writes at /Od), its body written back as that block
+        import asmlift
+        try:
+            return asmlift.asm_unit(img, va, size, mask, flags)
+        except Exception as ex2:
+            if type(ex2).__name__ != "Unsupported":
+                raise
+            raise ex
+
     if getattr(_LAST_EM, "slotbits_used", False) and os.environ.get("L2C_SLOTBITS", "1") == "1":
         # a frame slot read as the other 4-byte type: the cast reading as the alternative (lbench keeps the closer)
         em_keep = _LAST_EM
