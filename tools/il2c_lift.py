@@ -2401,11 +2401,71 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         v = void_alt(text, va)
         if v:
             lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("void", v)]
+    if getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_INLMETH", "1") == "1":
+        try:
+            v = inline_methods(text)
+        except Exception:
+            v = None
+        if v and v != text:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("inlmeth", v)]
+    if ">> " in text and not lf.goto_shapes and os.environ.get("L2C_VSIZE", "1") == "1":
+        v = vsize(text)
+        if v and v != text:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("vsize", v)]
+    if "il2c_bi_" in text and not lf.goto_shapes and os.environ.get("L2C_BIREF", "1") == "1":
+        v = bi_ref(text)
+        if v and v != text:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("biref", v)]
     if getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_INLGET", "1") == "1":
         g = inline_getters(text)
         if g:
             lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + g
     return text, lf
+
+
+_VSIZE = re.compile(r"\(int\)\(int\)\(\(int\)\(\(int\)\*\(int\*\)\(\(char\*\)(\w+) \+ 4\) - "
+                    r"\(int\)\*\(int\*\)\(char\*\)\1\) >> (\d)\)")
+
+
+def vsize(text):
+    """/Od `(end - begin) >> N` read through a pointer: a vector's inline size() (Spore 0048c050: the pointer is the
+    inlined method's `this`, a compiler temporary, so the frame's named locals and temporaries fall where retail's
+    do). A pointer local assigned once and read only there (`v = EXPR;`) becomes the call's object
+    (`((il2c_vsN*)(EXPR))->size()`, its declaration dropped); a parameter or `this` is used as it is. -> text or None"""
+    out, sizes = text, set()
+    for m in list(_VSIZE.finditer(text)):
+        v, n = m.group(1), m.group(2)
+        sizes.add(n)
+        uses = len(re.findall(r"\b%s\b" % re.escape(v), out))
+        ma = re.search(r"(?m)^(\s*)%s = ([^;\n]+);\n" % re.escape(v), out)
+        md = re.search(r"(?m)^\s*int %s;\n" % re.escape(v), out)
+        if v.startswith("v_") and ma and md and uses == 4:     # declaration, assignment, the two reads
+            obj = ma.group(2)
+            out = out.replace(ma.group(0), "", 1).replace(md.group(0), "", 1)
+        else:
+            obj = v
+        out = out.replace(m.group(0), "((il2c_vs%s*)(%s))->size()" % (n, obj), 1)
+    if not sizes:
+        return None
+    pre = "".join("struct il2c_vs%s { int b, e; __forceinline int size() const { return (e - b) >> %s; } };\n" % (n, n)
+                  for n in sorted(sizes))
+    i = out.find("\nstruct ")
+    return out[:i + 1] + pre + out[i + 1:] if i >= 0 else pre + out
+
+
+def bi_ref(text):
+    """An in-place constructor's parameters as references (`il2c_bi_fff(const float& p0, ..)`, the arguments the
+    variables themselves, no casts): with by-value parameters cl /Od copies one of them into a temporary before
+    reserving the argument room; a reference to a named local loads it straight (Spore 004982b0: 118 -> 11).
+    -> the variant text, or None"""
+    out = re.sub(r"(__forceinline il2c_bi_\w+\()([^)]*)(\))",
+                 lambda m: m.group(1) + ", ".join(re.sub(r"^(float|int) (p\d+)$", r"const \1& \2", a.strip())
+                                                  for a in m.group(2).split(",")) + m.group(3), text)
+    if out == text:
+        return None
+    # call sites: `il2c_bi_X(((float)(v)), ..)` -> `il2c_bi_X(v, ..)` for a plain variable
+    out = re.sub(r"\(\((?:float|int)\)\(([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\)\)", r"\1", out)
+    return out
 
 
 def void_alt(text, va):
@@ -2431,6 +2491,68 @@ def void_alt(text, va):
     s0 = m.group(0)
     return out.replace(s0, s0.replace("int ", "void ", 1) if not s0.startswith("extern") else
                        s0.replace('extern "C" int ', 'extern "C" void ', 1), 1)
+
+
+_AT = re.compile(r"(?m)^(\s+)(v_l\d+\w*) = \(int\)\(int\)\(\(int\)\*\(int\*\)\(\(char\*\)([^;\n]+?)\) \+ "
+                 r"\((\w+) << 2\)\);\n")
+
+
+def inline_methods(text):
+    """/Od: frame slots that are inlined methods' `this` (cl's sN symbols, placed after the named locals), written as
+    the calls: a vector's size() (`p = base; n = (end - begin) >> N` through p) and operator[] (`p = begin + i*4`,
+    read once as `*p`). The named locals that remain are placed again by the hash-walk solver (odframe.place_locals:
+    the lifter's names say their slots, `v_lN` at ebp-(N-4)), above the deepest one left. Spore 0048bdd0 and
+    0048c050 match this way by hand. -> the variant text or None"""
+    m_fn = re.search(r"(?m)^\w[^\n]*::FUN_[0-9a-f]{8}\([^\n]*\)\n\{\n", text)
+    if not m_fn:
+        return None
+    b0 = m_fn.end() - 2
+    head, body = text[:b0], text[b0:]
+    used = set()
+    def read_once(v, b):
+        return len(re.findall(r"\b%s\b" % re.escape(v), b))
+    for m in list(_VSIZE.finditer(body)):                           # size()
+        v, n = m.group(1), m.group(2)
+        ma = re.search(r"(?m)^\s*%s = ([^;\n]+);\n" % re.escape(v), body)
+        if not (v.startswith("v_l") and ma and read_once(v, body) == 4):
+            continue
+        body = body.replace(ma.group(0), "", 1)
+        body = re.sub(r"(?m)^    \w[\w ]*?\*? %s;\n" % re.escape(v), "", body, count=1)
+        body = body.replace(m.group(0), "((il2c_vs%s*)(%s))->size()" % (n, ma.group(1)), 1)
+        used.add("vs" + n)
+    for m in list(_AT.finditer(body)):                              # operator[]
+        v, base, idx = m.group(2), m.group(3), m.group(4)
+        rd = re.search(r"\(int\)\*\(int\*\)\(char\*\)%s\b|\*\(int\*\)\(char\*\)%s\b" % (re.escape(v), re.escape(v)), body)
+        if not rd or read_once(v, body) != 3:
+            continue
+        body = body.replace(m.group(0), "", 1)
+        body = re.sub(r"(?m)^    \w[\w ]*?\*? %s;\n" % re.escape(v), "", body, count=1)
+        body = body.replace(rd.group(0), "((il2c_va*)(%s))->at(%s)" % (base, idx), 1)
+        used.add("va")
+    if not used:
+        return None
+    # the named locals again: suffixes and fillers off, then the solver above the deepest slot left
+    decls = re.findall(r"(?m)^    ([\w ]+?\*?) (v_l(\d+)\w*)(\[\d+\])?;\n", body)
+    body = re.sub(r"(?m)^    int dead_\w+(?:\[\d+\])?;\n", "", body)
+    deep = 0
+    for ty, nm, n, arr in decls:
+        base_ = "v_l" + n
+        if nm != base_:
+            body = re.sub(r"(?<![\w.])%s\b" % re.escape(nm), base_, body)
+        deep = max(deep, int(n) - 4)
+    from invert import odframe as inv_odframe
+    placed = inv_odframe.place_locals(body, deep) if deep else body
+    if not placed:
+        return None
+    pre = ""
+    if "va" in used:
+        pre += "struct il2c_va { int* b; __forceinline int& at(int i) { return b[i]; } };\n"
+    for u in sorted(used):
+        if u.startswith("vs"):
+            pre += "struct il2c_vs%s { int b, e; __forceinline int size() const { return (e - b) >> %s; } };\n" % (u[2:], u[2:])
+    i = head.find("\nstruct ")
+    head = head[:i + 1] + pre + head[i + 1:] if i >= 0 else pre + head
+    return head + placed
 
 
 def inline_getters(text):
