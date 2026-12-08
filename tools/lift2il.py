@@ -996,6 +996,7 @@ class Lifter:
         self.find_tls()
         self.divs = self.find_divs()
         self.strlens = self.find_strlens()
+        self.wcscmps = self.find_wcscmps()
         self.pair_end = set()
         self.pair_pieces = set()                       # instructions folded into an __int64 add / sub
         self.call64 = set()                            # calls whose edx:eax an __int64 add / sub reads
@@ -1123,6 +1124,18 @@ class Lifter:
                     if k in self.skip:
                         if k in getattr(self, "div_end", {}):
                             flags = (self.div_end[k], "0:1004")   # the quotient's last step sets the flags a jcc reads
+                        continue
+                    if k in getattr(self, "wcscmps", {}):     # the wcscmp intrinsic's loop (find_wcscmps)
+                        k1_, k2_, kE_, y_ = self.wcscmps[k]
+                        ta_, tb_ = self.temp(), self.temp()
+                        for t_, k_ in ((ta_, k1_), (tb_, k2_)):
+                            o_ = self.ins[k_].operands[1]
+                            v_ = "%s:1004" % self.var_read(k_, full(self.md.reg_name(o_.reg))) \
+                                if o_.type == X.X86_OP_REG else self.opnd(k_, o_, esp, ebp)
+                            self.emit(k, "OPARG", [t_], [v_])
+                        self.emit(k, "OPCALL", ["%s:1004" % self.var_written(kE_, y_)],
+                                  ["?__lift_wcscmp@@YAXXZ:1004", ta_, tb_], "s0=?__lift_wcscmp@@YAXXZ")
+                        flags = None
                         continue
                     if k in self.strlens:
                         kl, p = self.strlens[k]
@@ -2258,8 +2271,95 @@ class Lifter:
                 return F4 if op.size == 4 else F8
         return F8
 
+    def trunc_cw(self, k):
+        """cl's inline truncation (/fp:fast, `(int)x` / `(unsigned char)x` of an x87 value): `fnstcw [A]; movzx r,
+        word [A]; or r, 0xc00; mov [B], r; fldcw [B]; .. fistp [D]; .. fldcw [A]`, pushes / pops between (the
+        slots compared at the same esp). -> (the pieces to drop, the fistp's index) or None"""
+        ins = self.ins
+        if os.environ.get("L2C_TRUNCCW", "1") != "1":
+            return None
+        def key(op, d):                               # a memory operand as (base, index, disp at entry esp)
+            if op.type != X.X86_OP_MEM:
+                return None
+            b = self.md.reg_name(op.mem.base) if op.mem.base else None
+            return (b, op.mem.index, op.mem.disp + (d if b == "esp" else 0))
+        d = 0
+        A = key(ins[k].operands[0], 0)
+        want = ["movzx", "or", "mov", "fldcw"]
+        drop, B, fi, rs = set(), None, None, None
+        for q in range(k + 1, min(len(ins), k + 20)):
+            j = ins[q]
+            if j.mnemonic.startswith(("j", "call", "ret")):
+                return None
+            if j.mnemonic in ("push", "pop"):
+                d += -4 if j.mnemonic == "push" else 4
+                continue
+            if want:
+                w = want.pop(0)
+                if j.mnemonic != w:
+                    return None
+                if w == "movzx" and key(j.operands[1], d) != A:
+                    return None
+                if w == "or" and not (j.operands[1].type == X.X86_OP_IMM and j.operands[1].imm == 0xc00):
+                    return None
+                if w == "mov":
+                    if j.operands[1].type != X.X86_OP_REG:
+                        return None
+                    B = key(j.operands[0], d)
+                if w == "fldcw" and key(j.operands[0], d) != B:
+                    return None
+                drop.add(q)
+                continue
+            if j.mnemonic in ("fistp", "fist") and fi is None:
+                fi = q
+            elif j.mnemonic == "fldcw" and key(j.operands[0], d) == A:
+                rs = q
+                break
+            elif j.mnemonic.startswith("f"):
+                return None                           # other x87 work under the truncating mode
+        if want or fi is None or rs is None:
+            return None
+        return drop | {rs}, fi
+
+    LOGSEQ = [("fldln2", ""), ("fxch", "st(1)"), ("fyl2x", "")]
+    EXPSEQ = [("fldl2e", ""), ("fmulp", "st(1)"), ("fld", "st(0)"), ("frndint", ""), ("fxch", "st(1)"),
+              ("fsub", "st(1)"), ("f2xm1", ""), ("fld1", ""), ("faddp", "st(1)"), ("fscale", ""), ("fstp", "st(1)")]
+
     def x87(self, k, i, esp, ebp):
         m, ops = i.mnemonic, i.operands
+        for seq_, fn_ in ((self.LOGSEQ, "log"), (self.EXPSEQ, "exp")):
+            # cl's inline log / exp (/fp:fast): ln 2 * log2(x); 2^(x log2 e) through f2xm1 / fscale
+            if m == seq_[0][0] and os.environ.get("L2C_X87MATH", "1") == "1" and self.fpu and \
+                    [(j.mnemonic, j.op_str) for j in self.ins[k:k + len(seq_)]] == seq_:
+                self.skip.update(range(k + 1, k + len(seq_)))
+                t = self.temp(F8)
+                f = "?__lift_%s@@YAXXZ" % fn_
+                self.emit(k, "OPCALL", [t], [f + ":1004", self.fpu.pop()], "s0=" + f)
+                self.fpu.append(t)
+                return
+        if m == "fnstcw" and ops and ops[0].type == X.X86_OP_MEM and self.trunc_cw(k):
+            drop, fi = self.trunc_cw(k)
+            self.skip.update(drop)
+            self.trunc_fistp = getattr(self, "trunc_fistp", set()) | {fi}
+            return
+        if m in ("fistp", "fist") and k in getattr(self, "trunc_fistp", ()) and ops[0].type == X.X86_OP_MEM and \
+                ops[0].size in (4, 8) and self.fpu:
+            v = self.fpu.pop() if m == "fistp" else self.fpu[-1]
+            d = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + (":1004" if ops[0].size == 4 else ":1008")
+            self.emit(k, "OPASSIGN", [d], [v])           # (int)x: a truncating conversion
+            return
+        if m in ("fnstcw", "fldcw") and ops and ops[0].type == X.X86_OP_MEM and \
+                os.environ.get("L2C_ASMCW", "1") == "1":
+            # the control word through inline asm (`__asm fnstcw cw` / `__asm fldcw cw`: no intrinsic in VC8):
+            # the slot is a named local the asm writes / reads (Spore 00689560)
+            v = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0]
+            if not re.match(r"^_l\d+$", v):
+                raise Unsupported("x87 %s of a non-frame operand" % m)
+            if m == "fnstcw":
+                self.emit(k, "OPASM", [v + ":1004"], [], "asm=fnstcw")
+            else:
+                self.emit(k, "OPASM", [], [v + ":1004"], "asm=fldcw")
+            return
         if m in ("fld", "fild"):
             if ops[0].type == X.X86_OP_REG:
                 self.fpu.append(self.fpu[self.st(ops[0])])
@@ -2545,6 +2645,9 @@ class Lifter:
                     # `mul ecx; mov esi, edx; shr esi, 4`: the quotient moved out of edx before its shift (Spore)
                     t = full(self.md.reg_name(x.operands[0].reg))
                     watch.add(t)
+                    if os.environ.get("L2C_DIVMOVED", "1") == "1":
+                        watch.discard("edx")              # the quotient left edx: edx may be reused (`xor edx,
+                        #                                   edx; div r` for another division, Spore 0087deb0)
                     steps = steps + [j]
                 elif signed and want[0] in ("fix", "shift", "mov") and x.mnemonic == "mov" and o.endswith(", edx") \
                         and x.operands[0].type == X.X86_OP_REG:
@@ -2677,6 +2780,80 @@ class Lifter:
                 continue
             out[ks] = (kl, p)
             self.skip.update([kl] + b)
+        return out
+
+    def find_wcscmps(self):
+        """/Od /Oi's wcscmp intrinsic: two frame pointers stored (`mov [ebp+P], a; .. mov [ebp+Q], b`), then
+          H: mov r, [ebp+P]; mov cx, word [r]; mov [ebp+T], cx; mov r2, [ebp+Q]; cmp cx, word [r2]; jne N;
+             cmp word [ebp+T], 0; je Z; (the same for the next word, +2); add [ebp+P], 4; add [ebp+Q], 4;
+             cmp word [ebp+T2], 0; jne H
+          Z: mov [ebp+R], 0; jmp E
+          N: sbb x, x; sbb x, -1; mov [ebp+R], x
+          E: mov y, [ebp+R]
+        is y = wcscmp(a, b) (Spore 004be100 and eight more). -> {index of the second store: (k1, k2, kE, y)};
+        the stores, the loop and E's load go in self.skip. Refused when a slot it uses is touched elsewhere."""
+        out = {}
+        if os.environ.get("L2C_WCSCMP", "1") != "1":
+            return out
+        ins = self.ins
+        def fr(op):                                   # an ebp-relative frame operand's displacement
+            if op.type != X.X86_OP_MEM or not op.mem.base or op.mem.index or \
+                    self.md.reg_name(op.mem.base) != "ebp":
+                return None
+            return op.mem.disp
+        for kS in range(1, len(ins) - 3):
+            a, b2, c = ins[kS], ins[kS + 1], ins[kS + 2]
+            if a.mnemonic != "sbb" or a.operands[0].type != X.X86_OP_REG or a.op_str.split(", ")[0] != \
+                    a.op_str.split(", ")[-1] or b2.mnemonic != "sbb" or not b2.op_str.endswith(", -1") or \
+                    c.mnemonic != "mov" or fr(c.operands[0]) is None:
+                continue
+            R = fr(c.operands[0])
+            kE = kS + 3
+            e = ins[kE]
+            if e.mnemonic != "mov" or e.operands[0].type != X.X86_OP_REG or fr(e.operands[1]) != R:
+                continue
+            kZ = kS - 2                               # Z: mov [ebp+R], 0; jmp E
+            z, zj = ins[kZ], ins[kZ + 1]
+            if z.mnemonic != "mov" or fr(z.operands[0]) != R or z.operands[1].type != X.X86_OP_IMM or \
+                    z.operands[1].imm != 0 or zj.mnemonic != "jmp" or zj.operands[0].imm != e.address:
+                continue
+            back = ins[kZ - 1]                        # jne H
+            if back.mnemonic != "jne" or back.operands[0].type != X.X86_OP_IMM:
+                continue
+            kH = next((q for q in range(kZ) if ins[q].address == back.operands[0].imm), None)
+            if kH is None or kZ - kH != 18:
+                continue
+            body = ins[kH:kZ]
+            if [j.mnemonic for j in body] != ["mov", "mov", "mov", "mov", "cmp", "jne", "cmp", "je", "mov", "mov",
+                                              "mov", "mov", "cmp", "jne", "add", "add", "cmp", "jne"]:
+                continue
+            P, Q = fr(body[0].operands[1]), fr(body[3].operands[1])
+            if P is None or Q is None or body[1].operands[1].size != 2 or \
+                    body[5].operands[0].imm != ins[kS].address or body[13].operands[0].imm != ins[kS].address or \
+                    body[7].operands[0].imm != z.address or fr(body[14].operands[0]) != P or \
+                    fr(body[15].operands[0]) != Q:
+                continue
+            # the two stores before H (the latest of each, straight-line)
+            k1 = k2 = None
+            for q in range(kH - 1, max(-1, kH - 12), -1):
+                j = ins[q]
+                if j.mnemonic.startswith(("j", "call", "ret")):
+                    break
+                if j.mnemonic == "mov" and j.operands[1].type in (X.X86_OP_REG, X.X86_OP_IMM) and \
+                        j.operands[0].size == 4:            # (an immediate: a string literal's address)
+                    if fr(j.operands[0]) == P and k1 is None:
+                        k1 = q
+                    elif fr(j.operands[0]) == Q and k2 is None:
+                        k2 = q
+            if k1 is None or k2 is None:
+                continue
+            region = set(range(kH, kE + 1))
+            slots = {fr(op) for q in region for op in ins[q].operands} - {None}
+            if any(fr(op) in slots for q in range(len(ins)) if q not in region and q not in (k1, k2)
+                   for op in ins[q].operands):
+                continue                              # a slot of the loop used elsewhere
+            out[max(k1, k2)] = (k1, k2, kE, full(self.md.reg_name(e.operands[0].reg)))
+            self.skip.update(region | {min(k1, k2)})
         return out
 
     def readers(self, d):

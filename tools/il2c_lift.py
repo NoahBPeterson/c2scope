@@ -184,6 +184,12 @@ class LiftEmitter(il2c.Emitter):
             mk = re.match(r"^(-?\d+):1004$", strip_reg(L["srcs"][1]))
             if mk and re.match(r"^(t\d+|_this)$", sn) and re.match(r"^t\d+$", dn):
                 self.addk[dn] = (sn, mk.group(1))     # `lea / add r, N`: a member's address (vcall_member)
+        if L["op"] == "OPASM":                   # inline asm on a named local (lift2il: fnstcw / fldcw)
+            x = L["dsts"][0] if L["dsts"] else L["srcs"][0]
+            nm = self.lvalue(x)
+            if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$", nm):
+                raise Unsupported("inline asm on %s" % nm)
+            return ("stmt", "__asm { %s word ptr [%s] }" % (L["notes"]["asm"], nm))
         if L["op"] == "OPEHSTATE":
             return ("stmt", "__EH(%s);" % L["srcs"][0].split(":")[0])
         if L["op"] == "OPEHRESUME":
@@ -493,6 +499,11 @@ class LiftEmitter(il2c.Emitter):
         if tgt == "?__lift_strlen@@YAXXZ":       # lift2il's inlined strlen loop: the strlen intrinsic
             self.needs_string = True
             return "%s = (int)strlen((const char*)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_wcscmp@@YAXXZ":       # lift2il's inlined wcscmp loop (/Oi): the wcscmp intrinsic
+            self.needs_string = True
+            self.intrin_pragma = getattr(self, "intrin_pragma", set()) | {"wcscmp"}   # also without /Oi
+            return "%s = (int)wcscmp((const wchar_t*)(%s), (const wchar_t*)(%s));" % (
+                self.lvalue(d[0]), self.rvalue(srcs[1], L), self.rvalue(srcs[2], L))
         if tgt == "?__lift_memcpy@@YAXXZ":       # lift2il's block copy (rep movsd): the memcpy intrinsic
             argv = [self.rvalue(a, L) for a in srcs[1:]]
             self.needs_string = True
@@ -2340,11 +2351,40 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                                                      (getattr(lf._slotalt_lf, "goto_variants", None) or [])]
     elif getattr(lf, "_slotalt", None) and lf._slotalt != text:
         lf.alt_variants = (getattr(lf, "alt_variants", None) or [("slotbits", text)]) + [("slotcast", lf._slotalt)]
+    if not lf.goto_shapes and os.environ.get("L2C_VOIDALT", "1") == "1":
+        v = void_alt(text, va)
+        if v:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("void", v)]
     if getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_INLGET", "1") == "1":
         g = inline_getters(text)
         if g:
             lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + g
     return text, lf
+
+
+def void_alt(text, va):
+    """An int function whose every return returns a temporary the statement before stored somewhere (`x = (int)(t);
+    return (int)(t);`): eax holds the stored value by accident (`cw ^= ..; __asm fldcw cw`, Spore 00689560), so
+    the void reading is a variant. -> the void text or None"""
+    m = re.search(r'(?m)^(extern "C" )?int (__cdecl |__stdcall |__fastcall )?FUN_%08x\(' % va, text) or \
+        re.search(r"(?m)^int (D_%08x::)FUN_%08x\(" % (va, va), text)
+    if not m:
+        return None
+    rets = list(re.finditer(r"(?m)^(\s+)return \(int\)\((t\d+)\);$", text))
+    if not rets or len(rets) != len(re.findall(r"(?m)^\s+return\b", text)):
+        return None
+    lines = text.split("\n")
+    for r in rets:
+        n = text[:r.start()].count("\n") - 1
+        while n > 0 and lines[n].strip().startswith("__asm "):
+            n -= 1                                     # (inline asm between: the store is still the last write)
+        prev = lines[n] if n >= 0 else ""
+        if not re.match(r"^\s+\S.* = \(int\)\(%s\);$" % r.group(2), prev) or prev.strip().startswith(r.group(2) + " "):
+            return None
+    out = re.sub(r"(?m)^(\s+)return \(int\)\((t\d+)\);$", r"\1return;", text)
+    s0 = m.group(0)
+    return out.replace(s0, s0.replace("int ", "void ", 1) if not s0.startswith("extern") else
+                       s0.replace('extern "C" int ', 'extern "C" void ', 1), 1)
 
 
 def inline_getters(text):
@@ -2825,7 +2865,8 @@ def sse_helpers_text():
 def heads(em, lang_c, cxx=False):
     """The declarations a unit needs: headers, il2c's prelude, the globals, the callees. cxx: callees get C++
     linkage (in an EH unit an extern "C" callee is assumed not to throw, and cl would drop the state stores)."""
-    head = (["#include <string.h>"] if em.needs_string else []) + (["#include <math.h>"] if em.needs_math else []) + \
+    head = (["#include <string.h>"] if em.needs_string else []) + \
+        ["#pragma intrinsic(%s)" % f for f in sorted(getattr(em, "intrin_pragma", ()))] + (["#include <math.h>"] if em.needs_math else []) + \
         ["".join(em.prelude)] * bool(em.prelude) + \
         [INTRIN[f] for f in sorted(em.intrin)] + \
         ([sse_helpers_text()] if getattr(em, "sse_helpers", False) else []) + \
