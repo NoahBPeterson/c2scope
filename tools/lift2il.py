@@ -1085,8 +1085,8 @@ class Lifter:
                         continue
                     if k in self.chains64:            # a 64-bit compare chain: one branch (find_i64)
                         ch = self.chains64[k]
-                        for q in ch["pieces"]:            # cmp / jcc leave esp alone: the lo cmp's operands
-                            self.at.setdefault(q, (esp, ebp))
+                        for q in list(ch["pieces"]) + ch.get("aux", []):   # cmp / jcc leave esp alone: the lo
+                            self.at.setdefault(q, (esp, ebp))             # cmp's operands (and a load between)
                         t = self.temp("9000")
                         self.emit(k, "OPCMP", [t], [self.pair_tok(ch["vals"][0]), self.pair_tok(ch["vals"][1])])
                         self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (ch["cc"], ch["T"]))
@@ -1094,6 +1094,31 @@ class Lifter:
                         self.fpu_at.setdefault(ch["T"], list(self.fpu))
                         self.fpu_branch(ch["T"], len(self.lines) - 2)
                         flags = self.carry = None
+                        continue
+                    if k in getattr(self, "dvrm", {}):     # _alldvrm: q = a / b; r = a % b (find_dvrm)
+                        d_ = self.dvrm[k]
+                        if d_.get("shl"):                  # _allshl: edx:eax << cl
+                            self.emit(k, "shl", [d_["q"]], [self.pair_tok(d_["A"]), "%s:1004" % self.var_read(k, "ecx")])
+                        else:
+                            a_, b_ = self.pair_tok(d_["A"]), self.pair_tok(d_["B"])
+                            self.emit(k, "OPDIV", [d_["q"]], [a_, b_])
+                            self.emit(k, "OPMOD", [d_["r"]], [a_, b_])
+                        for reg_, tk_, hi_ in (("eax", "q", 0), ("edx", "q", 1), ("ecx", "r", 0), ("ebx", "r", 1)):
+                            if tk_ not in d_:
+                                continue
+                            if any(x not in self.skip and x not in self.push64 for x in self.readers((k, reg_))):
+                                v_ = d_[tk_]
+                                if hi_:                    # a half read as an int: split back out
+                                    v_ = self.temp("1008")
+                                    self.emit(k, "sar", [v_], [d_[tk_], "32:1004"])
+                                self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, reg_)], [v_])
+                        flags = None
+                        continue
+                    if k in getattr(self, "push64", {}):   # an __int64 argument pushed as two dwords
+                        if self.out_top is None:
+                            self.out_top = esp
+                        self.out_args[esp - 8] = (self.pair_tok(self.push64[k]), 8)
+                        esp -= 8
                         continue
                     if k in self.skip:
                         if k in getattr(self, "div_end", {}):
@@ -2709,8 +2734,16 @@ class Lifter:
                     self.reach_defs.get((dh, "eax")) == self.reach_defs.get((kl, "eax")):
                 return ("sx", kl, ol)
             dl, dh = self.one_def(kl, rl), self.one_def(kh, rh)
+            if rl == "ecx" and rh == "ebx" and dl in getattr(self, "dvrm", {}) and dl < kh and \
+                    all(not self.ins[q].mnemonic.startswith(("j", "call", "ret")) and
+                        "ebx" not in self.regs(self.ins[q])[1] for q in range(dl + 1, kh)):
+                dh = dl                                  # _alldvrm writes ebx too (the def-use chains see a call
+                #                                          keep the callee-saved registers)
             if dl is None or dh is None:
                 return None
+            if dl == dh and dl in getattr(self, "dvrm", {}) and ((rl, rh) == ("eax", "edx") or
+                                                                (rl, rh) == ("ecx", "ebx") and "r" in self.dvrm[dl]):
+                return ("ptemp", self.dvrm[dl]["q" if rl == "eax" else "r"])   # _alldvrm's quotient / remainder
             if (dl, dh) in getattr(self, "preg", {}):    # an __int64 add / sub kept in registers (find_i64)
                 return ("ptemp", self.preg[(dl, dh)])
             il, ih = self.ins[dl], self.ins[dh]
@@ -2859,6 +2892,59 @@ class Lifter:
             self.pair_end.add(kend)
         return out
 
+    ALLDVRM = [("push", "edi"), ("push", "esi"), ("push", "ebp"), ("xor", "edi, edi"), ("xor", "ebp, ebp"),
+               ("mov", "eax, dword ptr [esp + 0x14]"), ("or", "eax, eax")]
+
+    def find_dvrm(self):
+        """Calls of the CRT's _alldvrm (recognised by its first instructions): `push b_hi; push b_lo; push a_hi;
+        push a_lo; call _alldvrm` is `q = a / b; r = a % b` on __int64, q in edx:eax and r in ebx:ecx (the
+        helper pops its arguments). cl calls it where one function divides and takes the remainder of the same
+        operands (Spore 011ecfa0, a recursive __int64 to decimal). -> {k: dict(q, r, A, B, pieces)}"""
+        out = {}
+        if os.environ.get("L2C_ALLDVRM", "1") != "1" or not hasattr(self.img, "insns"):
+            return out
+        ins = self.ins
+        for k, i in enumerate(ins):
+            if i.mnemonic != "call" or not i.operands or i.operands[0].type != X.X86_OP_IMM or k < 4:
+                continue
+            head = [(j.mnemonic, j.op_str) for j in self.img.insns(i.operands[0].imm & 0xFFFFFFFF, 32)][:7]
+            if [h[0] for h in head[:5]] == ["cmp", "jae", "cmp", "jae", "shld"] and head[0][1] == "cl, 0x40" and \
+                    head[4][1] == "edx, eax, cl" and os.environ.get("L2C_ALLSHL", "1") == "1":
+                # _allshl: edx:eax << cl, in place (`(__int64)x << n`, `((unsigned __int64)hi << 32) | lo`)
+                def last_w(r_):                           # the call reads edx:eax, which the def-use chains do
+                    for q_ in range(k - 1, max(-1, k - 12), -1):   # not model: the last write before it
+                        j_ = self.ins[q_]
+                        if j_.mnemonic.startswith(("j", "call", "ret")):
+                            return None
+                        if r_ in self.regs(j_)[1]:
+                            return q_
+                    return None
+                A = None
+                dl_, dh_ = last_w("eax"), last_w("edx")
+                if A is None and isinstance(dl_, int) and isinstance(dh_, int) and \
+                        self.ins[dl_].mnemonic == "mov" and len(self.ins[dl_].operands) == 2:
+                    ih_ = self.ins[dh_]                     # a 32-bit value widened: `mov eax, x; xor edx, edx`
+                    if ih_.mnemonic == "xor" and ih_.op_str == "edx, edx":
+                        A = ("zx", dl_, self.ins[dl_].operands[1])
+                    elif ih_.mnemonic == "cdq" and dh_ > dl_:
+                        A = ("sx", dl_, self.ins[dl_].operands[1])
+                if os.environ.get("I64_DEBUG"):
+                    sys.stderr.write("allshl %x: A=%r dl=%r dh=%r\n" % (i.address, A, dl_, dh_))
+                if A is not None:
+                    out[k] = dict(q=self.temp("1008"), A=A, shl=True, pieces={k})
+                continue
+            if head != self.ALLDVRM:
+                continue
+            ps = list(range(k - 4, k))
+            if any(ins[q].mnemonic != "push" for q in ps):
+                continue
+            A = self.pair_value(k - 1, ins[k - 1].operands[0], k - 2, ins[k - 2].operands[0], [])
+            B = self.pair_value(k - 3, ins[k - 3].operands[0], k - 4, ins[k - 4].operands[0], [])
+            if A is None or B is None:
+                continue
+            out[k] = dict(q=self.temp("1008"), r=self.temp("1008"), A=A, B=B, pieces=set(ps) | {k})
+        return out
+
     def find_i64(self):
         """__int64 values kept in registers, beyond find_pairs' stored results (cl at /O2, 13.10 and 15.00):
           - `add lo, x; adc hi, y` (sub / sbb) whose result stays in a register pair: one __int64 temp (a ptemp),
@@ -2877,7 +2963,9 @@ class Lifter:
         self.preg = {}
         self.st64 = {}
         self.ret64 = {}
+        self.push64 = {}
         items = []
+        self.dvrm = self.find_dvrm()
         for _round in range(3):                       # a fold can read one found later in the scan
             for kh, ih in enumerate(ins):
                 if kh in self.pair_pieces or ih.mnemonic not in ("adc", "sbb") or len(ih.operands) != 2 or \
@@ -2995,17 +3083,37 @@ class Lifter:
             v = self.pair_regs(k, "eax", k, "edx", used)
             if v is not None and v[0] == "ptemp":
                 items.append(dict(kind="ret", k=k, vals=[v], used=used, pieces={k}))
+        # an __int64 pushed as one argument: `push hi; push lo` of a ptemp (_alldvrm's quotient, f(p, v / 10))
+        for b in self.bl:
+            for ka, kb in zip(b, b[1:]):
+                if ins[ka].mnemonic != "push" or ins[kb].mnemonic != "push" or \
+                        ins[ka].operands[0].type != X.X86_OP_REG or ins[kb].operands[0].type != X.X86_OP_REG:
+                    continue
+                v = self.pair_value(kb, ins[kb].operands[0], ka, ins[ka].operands[0], [])
+                if v is not None and v[0] == "ptemp" and os.environ.get("L2C_PUSH64", "1") == "1":
+                    items.append(dict(kind="push64", ka=ka, kb=kb, vals=[v], used=[], pieces={kb}))
         tgt = lambda j: j.operands[0].imm if j.operands and j.operands[0].type == X.X86_OP_IMM else None
         for n, b in enumerate(self.bl):
             if len(b) < 2 or n + 2 >= len(self.bl):
                 continue
             k1, c1, j1 = b[-2], ins[b[-2]], ins[b[-1]]
             b2, b3 = self.bl[n + 1], self.bl[n + 2]
-            if c1.mnemonic != "cmp" or j1.mnemonic not in ("jl", "jg", "jb", "ja") or len(b2) != 1 or len(b3) != 2:
+            istest = lambda c: c.mnemonic == "test" and c.operands[0].type == X.X86_OP_REG and \
+                c.operands[1].type == X.X86_OP_REG and c.operands[0].reg == c.operands[1].reg
+            aux = []
+            if len(b2) == 2 and istest(c1) and ins[b2[0]].mnemonic == "mov" and \
+                    ins[b2[0]].operands[0].type == X.X86_OP_REG and ins[b2[0]].operands[1].type == X.X86_OP_MEM and \
+                    os.environ.get("L2C_TEST64", "1") == "1":
+                aux = [b2[0]]                             # `test hi, hi; jl; mov lo, [m]; jg; test lo, lo; jbe`:
+                b2 = b2[1:]                               # cl loads the low half between the jumps (v > 0)
+            if (c1.mnemonic != "cmp" and not istest(c1)) or j1.mnemonic not in ("jl", "jg", "jb", "ja") or \
+                    len(b2) != 1 or len(b3) != 2:
                 continue
             j2, c3, j3 = ins[b2[0]], ins[b3[0]], ins[b3[1]]
+            if istest(c1) != istest(c3) or (istest(c1) and os.environ.get("L2C_TEST64", "1") != "1"):
+                continue
             signed = j1.mnemonic in ("jl", "jg")
-            if {j1.mnemonic, j2.mnemonic} != ({"jl", "jg"} if signed else {"jb", "ja"}) or c3.mnemonic != "cmp" or \
+            if {j1.mnemonic, j2.mnemonic} != ({"jl", "jg"} if signed else {"jb", "ja"}) or c3.mnemonic not in ("cmp", "test") or \
                     j3.mnemonic not in ("jb", "jae", "jbe", "ja") or preds[n + 1] != {n} or preds[n + 2] != {n + 1}:
                 continue
             TL = tgt(j1) if j1.mnemonic in ("jl", "jb") else tgt(j2)
@@ -3018,20 +3126,25 @@ class Lifter:
             if TL != (T3 if m3 in ("jb", "jbe") else F3) or TG != (T3 if m3 in ("ja", "jae") else F3):
                 continue
             used = []
-            A = self.pair_value(b3[0], c3.operands[0], k1, c1.operands[0], used)
-            B = self.pair_value(b3[0], c3.operands[1], k1, c1.operands[1], used)
+            if istest(c1):                                # against 0; the halves' loads stay (other readers)
+                A = self.pair_value(b3[0], c3.operands[0], k1, c1.operands[0], [])
+                B = ("imm", 0)
+            else:
+                A = self.pair_value(b3[0], c3.operands[0], k1, c1.operands[0], used)
+                B = self.pair_value(b3[0], c3.operands[1], k1, c1.operands[1], used)
             if A is None or B is None:
                 continue
             cc = {"jb": "l", "jbe": "le", "ja": "g", "jae": "ge"}[m3] if signed else m3[1:]
             items.append(dict(kind="cmp", k1=k1, cc=cc, T=T3, vals=[A, B], used=used,
-                              pieces={k1, b[-1], b2[0], b3[0], b3[1]}))
+                              pieces={k1, b[-1], b2[0], b3[0], b3[1]}, aux=aux))
         for it in items:
             it["ok"] = True
         changed = True
         while changed:
             changed = False
             live = [it for it in items if it["ok"]]
-            toks = {it["tok"] for it in live if it["kind"] == "op"}
+            toks = {it["tok"] for it in live if it["kind"] == "op"} | \
+                {d[x] for d in self.dvrm.values() for x in ("q", "r") if x in d}
             covered = lambda its: set().union(*[it["pieces"] | {d for d, _ in it["used"]} for it in its]) if its \
                 else set()
             for it in live:
@@ -3092,6 +3205,9 @@ class Lifter:
                 self.pair_pieces.update(it["pieces"])
             elif it["kind"] == "ret":
                 self.ret64[it["k"]] = it["vals"][0][1]
+            elif it["kind"] == "push64":
+                self.push64[it["ka"]] = it["vals"][0]
+                self.skip.add(it["kb"])
             elif it["kind"] == "st":
                 ka, kb = it["ka"], it["kb"]
                 self.st64[max(ka, kb)] = (("mem", ka, ins[ka].operands[0]), it["vals"][0])
@@ -3100,6 +3216,8 @@ class Lifter:
             else:
                 chains[it["k1"]] = it
                 self.skip.update(it["pieces"] - {it["k1"]})
+        for k_, d_ in self.dvrm.items():
+            self.skip.update(d_["pieces"] - {k_})
         return chains
 
     def pair_tok(self, v):

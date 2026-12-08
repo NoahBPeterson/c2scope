@@ -630,6 +630,8 @@ class LiftEmitter(il2c.Emitter):
             c["ret"] = True
             if rt in ("float", "double"):        # an x87 result (lift2il saw st0 read after the call)
                 c["fret"] = rt
+            elif rt == "__int64" and os.environ.get("L2C_I64RET", "1") == "1" and c.get("fret") in (None, rt):
+                c["fret"] = rt                   # edx:eax read as one __int64: the callee returns one (no cdq)
             return "%s = (%s)%s;" % (self.lvalue(d[0]), rt, e)
         return e + ";"
 
@@ -2338,7 +2340,45 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                                                      (getattr(lf._slotalt_lf, "goto_variants", None) or [])]
     elif getattr(lf, "_slotalt", None) and lf._slotalt != text:
         lf.alt_variants = (getattr(lf, "alt_variants", None) or [("slotbits", text)]) + [("slotcast", lf._slotalt)]
+    if getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_INLGET", "1") == "1":
+        g = inline_getters(text)
+        if g:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + g
     return text, lf
+
+
+def inline_getters(text):
+    """/Od: a local assigned once from a member of this and read once (`v = this->m; if (v)`, `v = this->m;
+    v->f(..)`) is the return temporary of an inline getter (`if (get()) get()->f(..)`: under /Ob1 cl places an
+    inlined call's temporaries below its own spill temporaries, so the slots move: Spore 0043ffa0, 00449420).
+    The padding block above shrinks by the slots the frame gives back, which the layout does not say: variants
+    with it 1..4 ints smaller. -> [(name, text)] or []"""
+    m_cls = re.search(r"(?m)^struct (D_[0-9a-f]{8}) \{ ", text)
+    if not m_cls:
+        return []
+    asg = re.compile(r"(?m)^(\s+)(v_l\d+(?:_\d+)?) = \(int\)\(int\)\*\(int\*\)\(\(char\*\)\(int\)this \+ (\d+)\);\n")
+    out, ks = text, set()
+    for m in list(asg.finditer(text)):
+        v, k = m.group(2), int(m.group(3))
+        uses = re.findall(r"\b%s\b" % re.escape(v), out)
+        if len(uses) != 3 or not re.search(r"(?m)^    int %s;\n" % re.escape(v), out):
+            continue                                   # declaration, assignment, one read
+        out = out.replace(m.group(0), "", 1)
+        out = re.sub(r"(?m)^    int %s;\n" % re.escape(v), "", out, count=1)
+        out = re.sub(r"\b%s\b" % re.escape(v), "il2c_m%d()" % k, out, count=1)
+        ks.add(k)
+    if not ks:
+        return []
+    getters = " ".join("__forceinline int il2c_m%d() { return *(int*)((char*)this + %d); }" % (k, k) for k in sorted(ks))
+    out = out.replace("struct %s { " % m_cls.group(1), "struct %s { %s " % (m_cls.group(1), getters), 1)
+    res = [("inlget", out)]
+    pad = re.search(r"(?m)^    int (dead_\d+)\[(\d+)\];$", out)
+    if pad:
+        n = int(pad.group(2))
+        for d in range(1, 5):
+            if n - d > 0:
+                res.append(("inlget-%d" % d, out.replace(pad.group(0), "    int %s[%d];" % (pad.group(1), n - d), 1)))
+    return res
 
 
 _LAST_EM = None
@@ -2373,6 +2413,26 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     this = any(re.search(r"\b_this:", l) for l in il)
     nargs = max([(o - 4) // 4 + 1 for o in lf.args_read] + [lf.ret_pop // 4])
     params = ["a%d" % (4 + 4 * k) for k in range(nargs)]
+    if os.environ.get("L2C_I64PARAM", "1") == "1":
+        # a parameter read as 8 bytes (`_a8:1008`: an __int64 compared / divided, Spore 011ecfa0) is one
+        # __int64 parameter over both slots. Reads of the high slot alone that only feed dead temps are dropped;
+        # any other keeps the two ints
+        w8_ = {int(x) for l in il for x in re.findall(r"\b_a(\d+):1008\b", l)}
+        for o_ in sorted(o for o in w8_ if o % 4 == 0 and "a%d" % (o + 4) in params):
+            hi_ = "_a%d:" % (o_ + 4)
+            rest = [l for l in il if hi_ in l]
+            dead = []
+            for l in rest:
+                m_ = re.match(r"^I \S+ OPASSIGN 0 0 \| (t\d+):\d+ <- _a%d:1004$" % (o_ + 4), l)
+                if not m_ or any(re.search(r"\b%s:" % m_.group(1), x) for x in il if x is not l):
+                    dead = None
+                    break
+                dead.append(l)
+            if dead is None:
+                continue
+            il = [l for l in il if l not in dead]
+            params.remove("a%d" % (o_ + 4))
+            lf.arg_types["i64:%d" % o_] = True
     ret = "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
         "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
     lang_c = bool(flags) and "/TC" in flags.split()
@@ -2391,8 +2451,10 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     em.this_alias = this_alias
     em.partial = partial
     em.self_va = va
-    em.ptypes = {p: CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") for p in params}
-    typed0 = ["%s %s" % (CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
+    em.ptypes = {p: "__int64" if lf.arg_types.get("i64:%s" % p[1:]) else
+                 CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") for p in params}
+    typed0 = ["%s %s" % ("__int64" if lf.arg_types.get("i64:%s" % p[1:]) else
+                         CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
                          lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
     if lf.eh:
         try:
@@ -2475,7 +2537,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     pty = lambda p: CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int")
     if pty("a4") is None:
         pass
-    typed = ["%s %s" % (CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
+    typed = ["%s %s" % ("__int64" if lf.arg_types.get("i64:%s" % p[1:]) else
+                        CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
                         lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
     if this:
         conv = "__fastcall"
