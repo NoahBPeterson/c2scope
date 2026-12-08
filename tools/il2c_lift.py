@@ -90,6 +90,9 @@ class LiftEmitter(il2c.Emitter):
             self.gl.add(va)
             return "(%s)g_%08x" % (CTYPE.get(ty, "int"), va)
         va = self._gva(n)
+        if va == 0 and os.environ.get("L2C_NULLDEREF", "1") == "1":
+            # `mov edx, [0]` (a dead `if (0)` arm at /Od): a constant address, no relocation (Spore 0051aaa0)
+            return "(%s)(*(%s*)0)" % (CTYPE.get(ty, "int"), CTYPE.get(ty, "int"))
         if va is not None:
             self.gl.add(va)
             return "(%s)(*(%s*)g_%08x)" % (CTYPE.get(ty, "int"), CTYPE.get(ty, "int"), va)
