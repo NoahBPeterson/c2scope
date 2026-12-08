@@ -596,7 +596,10 @@ class LiftEmitter(il2c.Emitter):
                 if ex_ is None:
                     raise Unsupported("a returned struct argument without its call")
                 tys[q] = "il2c_sr%d" % int(n)
-                argv[q] = ex_
+                self._sret_ph = getattr(self, "_sret_ph", {})
+                ph_ = "@@SRET%d@@" % len(self._sret_ph)
+                self._sret_ph[ph_] = (tys[q], ex_)
+                argv[q] = ph_                    # put back below, without the cast the argument gets
         argv, tys = self.bi_collapse(L, argv, tys)
         c = self.calls.setdefault(va, {"sigs": set(), "this_sigs": set(), "ret": False})
         if L["notes"].get("noreturn") == "1":
@@ -625,6 +628,10 @@ class LiftEmitter(il2c.Emitter):
             e = e.replace("(%s)(*(%s*)(" % (st, st), "(*(%s*)(" % st)   # the object itself, no functional cast
         for st in set(t for t in tys if t.startswith("il2c_bi_")):
             e = e.replace("(%s)(%s(" % (st, st), "(%s(" % st)
+        for ph_, (st_, ex_) in list(getattr(self, "_sret_ph", {}).items()):
+            if ph_ in e:                         # the returned struct itself, no cast (C-style or functional)
+                e = e.replace("(%s)(%s)" % (st_, ph_), ph_).replace("%s(%s)" % (st_, ph_), ph_).replace(ph_, ex_)
+                del self._sret_ph[ph_]
         for st in set(t for t in tys if t.startswith("il2c_sr")):
             e = e.replace("(%s)(FUN_" % st, "(FUN_")           # the returned struct itself, no functional cast
         if L["notes"].get("sret"):

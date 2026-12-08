@@ -1257,6 +1257,22 @@ class Lifter:
                                     keep_ = ({o: v for o, v in self.out_args.items() if o >= a_}, top)
                                     self.out_args = {o: v for o, v in self.out_args.items() if o < a_}
                                     self.out_top = top = a_
+                        if sret_ is None and top is not None and os.environ.get("L2C_SRETPUSH", "1") == "1":
+                            # `sub esp, 0xc; push esp; mov ecx, p; call F` (no cleanup: F pops the pointer): F returns
+                            # 12 bytes by value into the slot above, the argument of the call that follows
+                            # (g(*q, p->F()): Spore 0048bdd0)
+                            q_ = k - 1
+                            while q_ >= 0 and self.ins[q_].mnemonic != "push" and \
+                                    "esp" not in self.ins[q_].op_str and not self.ins[q_].mnemonic.startswith(("j", "call")):
+                                q_ -= 1
+                            a_ = esp + 4
+                            if q_ >= 0 and self.ins[q_].mnemonic == "push" and self.ins[q_].op_str == "esp" and \
+                                    a_ < top and a_ not in self.out_args:
+                                nxt_w = min([o for o in self.out_args if o > a_] + [top])
+                                sret_ = (a_, nxt_w - a_)
+                                keep_ = ({o: v for o, v in self.out_args.items() if o >= a_}, top)
+                                self.out_args = {o: v for o, v in self.out_args.items() if o < a_}
+                                self.out_top = top = a_
                         if sret_ is None and top is not None and nx_ is not None and nx_.mnemonic == "add" and \
                                 nx_.op_str.startswith("esp, ") and nx_.operands[1].type == X.X86_OP_IMM and \
                                 0 < nx_.operands[1].imm < top - esp and nx_.operands[1].imm % 4 == 0 and \
@@ -3584,6 +3600,12 @@ class Lifter:
         if len(ds) != 1:
             return False
         d = next(iter(ds))[0]
+        if isinstance(d, int) and d not in self.esp_alias and os.environ.get("L2C_BVCOPY", "1") == "1" and \
+                self.ins[d].mnemonic == "mov" and self.ins[d].operands[1].type == X.X86_OP_REG:
+            # through a copy: `sub esp, N; mov edx, esp; push ecx; mov ecx, edx; call C` (Spore 00410dd0)
+            d2 = self.one_def(d, full(self.md.reg_name(self.ins[d].operands[1].reg)))
+            if isinstance(d2, int) and d2 in self.esp_alias:
+                d = d2
         if not (isinstance(d, int) and d in self.esp_alias and d >= 1):
             return False
         p = None
@@ -3795,6 +3817,12 @@ class Lifter:
                 while j >= 0 and self.ins[j].mnemonic in ("pop", "add", "mov", "leave"):
                     if self.ins[j].mnemonic == "add" and self.ins[j].op_str.startswith("esp, "):
                         frame_adds.add(self.ins[j].op_str[5:])
+                        o_ = self.ins[j].operands[1]
+                        if self.eh and o_.type == X.X86_OP_IMM and o_.imm > 0xc and \
+                                os.environ.get("L2C_EHFRAMEADD", "1") == "1":
+                            # an EH frame's epilogue pops its 12-byte registration with the frame (`add esp, 0x18`
+                            # after `sub esp, 0xc`: Spore 00a681e0)
+                            frame_adds.add(hex(o_.imm - 0xc))
                     j -= 1
         lead, aligned = True, False
         saved, written = set(), set()
