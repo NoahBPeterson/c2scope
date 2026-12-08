@@ -187,6 +187,21 @@ class LiftEmitter(il2c.Emitter):
             mk = re.match(r"^(-?\d+):1004$", strip_reg(L["srcs"][1]))
             if mk and re.match(r"^(t\d+|_this)$", sn) and re.match(r"^t\d+$", dn):
                 self.addk[dn] = (sn, mk.group(1))     # `lea / add r, N`: a member's address (vcall_member)
+        if L["op"] == "OPASMBLK":                # an inline-asm block in compiled code (lift2il.find_asm_blocks)
+            text = bytes.fromhex(L["notes"]["asm"]).decode()
+            names = []
+            for x in L["srcs"]:
+                nm = self.lvalue(x)
+                if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$", nm):
+                    raise Unsupported("inline asm on %s" % nm)
+                names.append(nm)
+            body = []
+            for ln in text.split(" ; "):
+                ln = re.sub(r"@(\d+)", lambda m: names[int(m.group(1))], ln)
+                if re.match(r"^(rep[a-z]* )?(movs|stos|lods|scas|cmps)[bwd]\b", ln):
+                    ln = ln.split(" ")[0] if not ln.startswith("rep") else " ".join(ln.split(" ")[:2])
+                body.append(ln)
+            return ("stmt", "__asm { %s }" % " }\n    __asm { ".join(body))
         if L["op"] == "OPASM":                   # inline asm on a named local (lift2il: fnstcw / fldcw)
             x = L["dsts"][0] if L["dsts"] else L["srcs"][0]
             nm = self.lvalue(x)

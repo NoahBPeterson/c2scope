@@ -997,6 +997,7 @@ class Lifter:
         self.divs = self.find_divs()
         self.strlens = self.find_strlens()
         self.wcscmps = self.find_wcscmps()
+        self.asm_blocks = self.find_asm_blocks()
         self.pair_end = set()
         self.pair_pieces = set()                       # instructions folded into an __int64 add / sub
         self.call64 = set()                            # calls whose edx:eax an __int64 add / sub reads
@@ -1124,6 +1125,16 @@ class Lifter:
                     if k in self.skip:
                         if k in getattr(self, "div_end", {}):
                             flags = (self.div_end[k], "0:1004")   # the quotient's last step sets the flags a jcc reads
+                        continue
+                    if k in getattr(self, "asm_blocks", {}):  # an inline-asm block (find_asm_blocks)
+                        ks_, text_, toks_, wrote_ = self.asm_blocks[k]
+                        srcs_ = ["%s:1004" % t for t in toks_]
+                        dsts_ = ["%s:1004" % t for t in toks_ if t in wrote_]
+                        self.emit(k, "OPASMBLK", dsts_, srcs_, "asm=%s" % text_.encode().hex())
+                        for t in toks_:
+                            if t.startswith("_a"):
+                                self.args_read.add(int(t[2:]))
+                        flags = None
                         continue
                     if k in getattr(self, "wcscmps", {}):     # the wcscmp intrinsic's loop (find_wcscmps)
                         k1_, k2_, kE_, y_ = self.wcscmps[k]
@@ -2832,6 +2843,90 @@ class Lifter:
                 continue
             out[ks] = (kl, p)
             self.skip.update([kl] + b)
+        return out
+
+    ASM_X87 = ("fistp", "fist", "fild", "fld", "fstp", "fnstcw", "fldcw", "fimul", "fmul", "fadd", "fsub")
+
+    def find_asm_blocks(self):
+        """/Od: a basic block that is an inline-asm block inside compiled code (`if (1) __asm { .. } else __asm
+        { .. }`, Spore 004f8f70). cl's /Od code reloads every value from its home per statement; a block that
+        keeps a register across a store, or whose x87 work is not cl's (`fld; fld; fld; fistp x3`, a control word
+        set by hand), is asm. Its frame operands become the slots' C names. -> {index of its first instruction:
+        (indices, text with @n placeholders, operand tokens, written tokens)}; the rest go in self.skip. A trailing
+        jmp is cl's (the else's skip) and stays."""
+        out = {}
+        if not self.od_ret or os.environ.get("L2C_ASMBLK", "1") != "1":
+            return out
+        ins = self.ins
+        cand = []
+        for b in self.bl:
+            ks = list(b)
+            if ks and ins[ks[-1]].mnemonic.startswith("j"):
+                ks = ks[:-1]
+            if len(ks) < 3:
+                continue
+            body = [ins[q] for q in ks]
+            x87 = [i for i in body if i.mnemonic in self.ASM_X87]
+            hand = len([i for i in x87 if i.mnemonic in ("fistp", "fist")]) >= 2 or \
+                any(i.mnemonic in ("fnstcw", "fldcw") for i in x87) and not any(
+                    self.trunc_cw(q) for q in ks if ins[q].mnemonic == "fnstcw")
+            kept = False                              # a register read again after a store, without a reload
+            for n, i in enumerate(body):
+                if i.mnemonic != "mov" or i.operands[0].type != X.X86_OP_REG or \
+                        i.operands[1].type != X.X86_OP_MEM:
+                    continue
+                r = full(self.md.reg_name(i.operands[0].reg))
+                stored = False
+                for j in body[n + 1:]:
+                    rd, wr = j.regs_access()
+                    rd = {full(self.md.reg_name(x)) for x in rd}
+                    wr = {full(self.md.reg_name(x)) for x in wr}
+                    if j.operands and j.operands[0].type == X.X86_OP_MEM and j.mnemonic.startswith("mov"):
+                        if stored is False and r in rd:
+                            pass
+                        stored = True if stored is not None else stored
+                    if r in rd and stored is True and j.mnemonic not in ("mov",) or \
+                            (r in rd and stored is True and j.operands and j.operands[1].type == X.X86_OP_MEM):
+                        kept = True
+                        break
+                    if r in wr and not (r in rd):
+                        break
+                if kept:
+                    break
+            if not hand and not (kept and any(i.mnemonic.startswith("cvt") for i in body)):
+                continue
+            cand.append((ks, body, hand))
+        # a register kept across a store is proof only next to a hand-written block (the other arm of `if (1)
+        # __asm {..} else __asm {..}`): alone it is cl keeping an xmm value within one expression (Spore 004e5960)
+        if not any(h for _ks, _b, h in cand):
+            cand = []
+        for ks, body, hand in cand:
+            toks, wrote, lines = [], set(), []
+            ok = True
+            for q, i in zip(ks, body):
+                o = i.op_str
+                for op_n, op in enumerate(i.operands):
+                    if op.type != X.X86_OP_MEM:
+                        continue
+                    mm = op.mem
+                    base = self.md.reg_name(mm.base) if mm.base else None
+                    if base == "ebp" and not mm.index:
+                        esp_, ebp_ = self.at.get(q, (None, None)) if hasattr(self, "at") else (None, None)
+                        t = ("_a%d" % (mm.disp - 4)) if mm.disp >= 8 else ("_l%d" % -mm.disp)
+                        if t not in toks:
+                            toks.append(t)
+                        if op_n == 0 and i.mnemonic in ("mov", "fnstcw", "fistp", "fist", "fstp"):
+                            wrote.add(t)
+                        o = re.sub(r"\[ebp [+-] (0x[0-9a-f]+|\d+)\]", "@%d" % toks.index(t), o, count=1)
+                    elif base in ("esp",) or (not base and not mm.index):
+                        ok = False                    # stack or absolute memory: not handled
+                if i.mnemonic.startswith(("j", "call", "push", "pop")):
+                    ok = False
+                lines.append("%s %s" % (i.mnemonic, o) if o else i.mnemonic)
+            if not ok:
+                continue
+            out[ks[0]] = (ks, " ; ".join(lines), toks, wrote)
+            self.skip.update(ks[1:])
         return out
 
     def find_wcscmps(self):
