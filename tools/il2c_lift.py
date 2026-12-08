@@ -830,6 +830,32 @@ def pure(rhs):
     return not PURE_CALL.search(r) and not re.search(r"\)\s*\(", r)
 
 
+def dec_test(body):
+    """`t = x + K; *p = t; if (t == 0)` with t read nowhere else is `*p = x + K; if (x + K == 0)`: cl CSEs the
+    expression written twice into one `add r, K` (an inlined `if (--rc == 0)`, spelled `rc = m - 1; if (m - 1 ==
+    0)`), where a named local is `sub r, -K` (Spore 008138e0, 00813ca0, 00d2d3d0, 00ed0400: EA's refcount release)."""
+    pat = re.compile(r"(?m)^( +)(t\d+) = \(int\)\(((?:t|a|v_l)\d+) \+ \(int\)\((-?\d+)\)\);\n"
+                     r"\1(\*\(int\*\)\([^;\n]*\)) = \(int\)\(\2\);\n"
+                     r"\1if \(\2 == \(int\)0\) \{\n")
+    def rep(m):
+        ind, t, x, k, lv = m.groups()
+        # t's value reaches nothing else: its next mention after the if is a write, and no loop encloses the def
+        # (a back edge would carry it to an earlier read); t may be a shared web's variable read elsewhere
+        nxt = re.search(r"\b%s\b" % t, body[m.end():])
+        if nxt and not re.match(r" = (?!=)", body[m.end() + nxt.end():m.end() + nxt.end() + 4]):
+            return m.group(0)
+        lvl = len(ind)
+        for ln in reversed(body[:m.start()].split("\n")):
+            li = len(ln) - len(ln.lstrip(" "))
+            if ln.strip() and li < lvl:
+                if re.match(r"(?:for|while) \(|do \{", ln.strip()):
+                    return m.group(0)
+                lvl = li
+        e = "%s + (int)(%s)" % (x, k)
+        return "%s%s = (int)(%s);\n%sif (%s == (int)0) {\n" % (ind, lv, e, ind, e)
+    return pat.sub(rep, body)
+
+
 def drop_unused_decls(body):
     """A declared local nothing reads or writes (a call's dropped result): at /Od every declared local gets a
     frame slot (`push ecx`, an `mov esp, ebp` epilogue: Spore 012538b0), so leave none behind."""
@@ -1945,6 +1971,10 @@ def _float_lit(v, single):
         return None
     for n in range(1, 18):
         t = "%.*g" % (n, v)
+        # near FLT_MAX a short decimal can lie past it: cl refuses that float literal (C2177) even where it would
+        # round down, so a single's literal must itself be within FLT_MAX (3.402823466e38f)
+        if single and abs(float(t)) > 3.4028234663852886e38:
+            continue
         if (struct.unpack("<f", struct.pack("<f", float(t)))[0] if single else float(t)) == v:
             break
     t = repr(float(t))                                      # 1000.0, not 1e+03 (same digits, fixed when short)
@@ -2277,6 +2307,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         body = re.sub(r"\bself\b", "this", body)
         head.append("")
     body = inline_x87(body)
+    if not od and os.environ.get("L2C_DECTEST", "1") == "1":
+        body = drop_unused_decls(dec_test(body))
     if lang_c:
         body = body.replace("(bool)", "(unsigned char)")
     elif ret == "bool":

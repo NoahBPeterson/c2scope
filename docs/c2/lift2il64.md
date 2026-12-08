@@ -420,6 +420,9 @@ reached through a pointer in a slot ("framep"). tidy64 takes the result: a bare 
 as units of their own (no typed globals; the body leaves globals they use untyped).
 
 ## Not yet handled
+
+Every instruction the lifter refuses or has not met on a lifted path: [lift2il64-unsupported.md](lift2il64-unsupported.md).
+
 - Re-rolling loops. cl rotated and duplicated the loop tests, so the goto-shaped lift gets re-optimised
   differently. This is the main cause of misses above 128 bytes.
 - x64 C++ EH beyond try / catch (...) and ehobj64's constructors: other objects with destructors.

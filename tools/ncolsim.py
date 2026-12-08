@@ -2520,7 +2520,7 @@ _IL_CTX = {}
 def predict_il(g, edits):
     """predict() on the IL model g (il_ctx): the preferences recomputed from the registers given so far (il_prefs_of),
     so an order change that takes a preference's source away is seen (the traced preference lists are fixed
-    registers: v1009 of fo4 0x141b96700 "prefers" r14 only because a0 got r14 first). +app / -app move the IL
+    registers: v1009 of the x64 game Ff602a7 "prefers" r14 only because a0 got r14 first). +app / -app move the IL
     model's priority by the formula's difference; bucket / before / index / live as in predict."""
     w = whatif_edits(edits)
     h = with_live(with_index(g, edits), edits)
@@ -2576,7 +2576,7 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
     side effects [(name, before, after)])]: whole answers first (fewest appearances moved, then fewest side effects);
     with none and `partial`, the edits that give the most wanted registers (then fewest side effects, fewest moved).
 
-    2026-12-05 (fo4 stepper, c2fix: 507 of 679 realize calls had no answer):
+    2026-12-05 (the x64 game stepper, c2fix: 507 of 679 realize calls had no answer):
     - the predictions run on the IL model (il_ctx: preferences follow the registers given so far) when the run has
       its IL and the model reproduces it; else on the traced snapshot (predict). On four functions the IL model
       gave the traced register of 16/16, 19/19, 16/19 and 24/26 named candidates, the snapshot 15/16, 19/19, 15/19,
@@ -2584,7 +2584,7 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
     - edits: +app / -app of every named global in every block it is live in, N in 1,2,3,4,6,8,12 (up to maxn), the
       box of a named int candidate (`bucket:V=aggr`, realize's `box` construct: the same instructions in other
       registers, ncolor.md 12.1), `before:A:B` for ties; singles, then pairs of the best 40, then triples of the
-      best 18 (within `budget` seconds). Boxes reached a whole 3-register cycle of fo4 0x141b96700 (two boxes)
+      best 18 (within `budget` seconds). Boxes reached a whole 3-register cycle of the x64 game Ff602a7 (two boxes)
       where no appearance edit did;
     - partial answers: a want set of 8-11 registers had no whole answer anywhere; the best partial ones go to
       realize, whose variants are judged by the caller (the stepper: by rows)."""
@@ -2643,7 +2643,7 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
     cost = lambda ed: sum(int(e.rsplit(":", 1)[1]) if e[:5] in ("+app:", "-app:") else 1 for e in ed)  # noqa: E731
     # a partial answer is ranked by the instructions it puts right: each candidate weighs its appearances (a wanted
     # register gained counts +, one lost -, any other named register moved -); a box that fixes three rarely used
-    # values and moves a busy one costs rows (fo4 0x140f51a80 box v1031: 3 of 11 wanted, rows 43 -> worse)
+    # values and moves a busy one costs rows (the x64 game F1634d8 box v1031: 3 of 11 wanted, rows 43 -> worse)
     wt = {}
     for c in cands:
         wt[short(c["name"])] = max(1, len(c.get("apps") or ()))
@@ -2653,7 +2653,7 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
             sum(wt.get(k, 1) for k, _b, _a in side)
     h0 = hits(base)
     boxes = []                       # every box that moves a register: a box alone rarely gives a wanted register
-    for ed in singles:               # (it shifts a whole run of callee-saved registers), two or three do (0x141b96700)
+    for ed in singles:               # (it shifts a whole run of callee-saved registers), two or three do (Ff602a7)
         r = score(ed)
         if r is None:
             continue
@@ -2677,7 +2677,7 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
                     break
                 # pairs found above join the triple pool: an entry may hold several edits. A repeated edit, or two
                 # edits of one kind on one candidate (alternatives, not a combination), is skipped; an order edit
-                # and a box of one candidate combine (0x1416a5780 gave "before:A:B bucket:C before:A:B")
+                # and a box of one candidate combine (F7953f0 gave "before:A:B bucket:C before:A:B")
                 ed = list(dict.fromkeys(e for x in xs for e in x[3]))
                 tgt = [(e.split(":")[0] == "before", e.split("=")[0].split(":")[1]) for e in ed]
                 if len(ed) < sum(len(x[3]) for x in xs) or len(set(tgt)) < len(ed):

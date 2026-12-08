@@ -4071,7 +4071,7 @@ def x64_pipeline(c, a):
                     print("FOUND (while realising answer %d, %s): %s %s; measured %s -> %s" % (
                         ai, " ".join(ed), k[0], k[1], x64_inputs(c, m), m["path"]))
                     return dict(answers=len(answers), compiled=compiled, found=m["path"], pred=(pok, pn))
-        # an edit without a construct (an order edit between statements far apart: 0x1416a5780's before:v1146:v1028,
+        # an edit without a construct (an order edit between statements far apart: F7953f0's before:v1146:v1028,
         # 213 vs 132) leaves the rest of the answer: built when its prediction still gives more wanted registers
         # than the base (12 of 12 answers there carried that edit, and none was built)
         miss = [u for u, _n in units if not real[u]]

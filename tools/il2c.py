@@ -372,6 +372,15 @@ class Emitter:
                     argv, ps_ = self.bi_collapse(L, argv, [None] + ps)
                     ps = ps_[1:]
                 cls = "il2c_vc%d" % len(self.prelude)
+                if slot == 0 and len(argv) == 2 and re.sub(r"[()\s]|\bint\b", "", argv[1]) == "1" and \
+                        os.environ.get("L2C_DELETE", "1") == "1":
+                    # slot 0 with 1: the scalar deleting destructor, `delete p` (a virtual destructor). A plain
+                    # call compiles the same instructions, but cl schedules a store before the call's vtable loads
+                    # only for the delete (Spore 008138e0: `--rc == 0 ? (rc = 1, delete p)`, EA's refcount release).
+                    # The deleting destructor returns `this`: a result read after it is p (cl drops a dead copy)
+                    self.prelude.append("struct %s {\n    virtual ~%s();\n};\n" % (cls, cls))
+                    e = "delete (%s*)(%s);" % (cls, argv[0])
+                    return e + (" %s = (%s)(%s);" % (self.lvalue(d[0]), rty, argv[0]) if d else "")
                 decl = "struct %s {\n%s    virtual %s s%d(%s);\n};\n" % (
                     cls, "".join("    virtual void s%d();\n" % k for k in range(slot)), rty, slot, ", ".join(ps))
                 self.prelude.append(decl)

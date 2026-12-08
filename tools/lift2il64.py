@@ -570,7 +570,7 @@ class Lifter:
         self.rsp_at (index -> rsp delta from the entry before it)."""
         out = set()
         # `mov r11, rsp` / `mov rax, rsp` first: that register is rsp at the entry, the saves and homes go through it
-        # (cl 17.00 x64 uses rax in big functions with many saves; f4decomp stepper 2026-12-04)
+        # (cl 17.00 x64 uses rax in big functions with many saves; a peer session, 2026-12-04)
         i0 = self.ins[0]
         self.anchor = i0.op_str.split(",")[0] if i0.mnemonic == "mov" and i0.op_str in ("r11, rsp", "rax, rsp") else None
         self.r11_frame = self.anchor is not None
@@ -738,7 +738,7 @@ class Lifter:
         if self.opts.get("overlap"):
             # slots read and written with overlapping accesses of other sizes (a 16-byte vector stored, its floats
             # read back one by one) are one object in memory: lifted as separate variables per type, the reads
-            # never saw the store (C4700, 0x1421d1d70; f4decomp stepper 2026-12-04). A variant, not the default:
+            # never saw the store (C4700; a peer session, 2026-12-04). A variant, not the default:
             # on lbench64 near (128 functions) the default reading cost 4 functions (1402fe8f0 21 -> 150 differing
             # bytes) for 1 gained
             spans = sorted(set(acc))
@@ -938,7 +938,7 @@ class Lifter:
         op0 = self.ins[k].operands[0] if self.ins[k].operands else None
         if not nstack and op0 is not None and op0.type == X.X86_OP_MEM and op0.mem.base:
             # `call [r9 + 0x18]`: the argument register holding the callee's vtable is the call's address, not an
-            # argument (cl puts the vptr in the first free one after the arguments: 0x1425004f0 passed it as a
+            # argument (cl puts the vptr in the first free one after the arguments: F0c23ef passed it as a
             # 4th argument, `mov r9, r10` the original does not have)
             b = canon(self.md.reg_name(op0.mem.base))
             if b in ARGR and ARGR.index(b) < arity and ARGR.index(b) > 0:
@@ -1143,7 +1143,7 @@ class Lifter:
                 raise Unsupported("TLS index load")
             self.tls_skip |= {q, k, j}
             self.tls_base.add(j)
-            # `mov c, [b + e*8]; mov r, SECREL(v); add c, r`: c = &v (0x140b38fb0: a thread variable saved, set and
+            # `mov c, [b + e*8]; mov r, SECREL(v); add c, r`: c = &v (F68e096: a thread variable saved, set and
             # restored through the pointer)
             c = canon(self.md.reg_name(ins[j].operands[0].reg))
             for q2 in range(j + 1, min(j + 14, len(ins))):
@@ -1421,8 +1421,10 @@ class Lifter:
                     i.operands[2].imm == 0:
                 r = self.md.reg_name(i.operands[0].reg)
                 ds = self.reach_defs.get((k, r), set())
+                # cl also converts a scalar double with the packed form (cvtpd2ps xmm6, xmm1; then
+                # shufps xmm6, xmm6, 0: _mm_set1_ps((float)d)), lifted as the scalar conversion (sse_scalar)
                 if ds and all(d[0] not in ("entry", "undef") and (self.ins[d[0]].mnemonic in SCALAR_DEF or
-                              self.ins[d[0]].mnemonic == "movss") for d in ds):
+                              self.ins[d[0]].mnemonic in ("movss", "cvtpd2ps")) for d in ds):
                     mark(self.find((k, r)), "f")             # _mm_set1_ps(x): x stays a float
                     continue
             for n in self.xmm_ops(i):
@@ -1825,6 +1827,12 @@ class Lifter:
                 self.args_read.setdefault(p, "1008" if r in ARGR else self.xmm_ty_at(k, r))
                 self.reg_params.add(p)
         self.own_arity = max(list(self.args_read) + [-1]) + 1
+        # a recursive call passes more arguments than the body reads: the source declared them (unused here);
+        # their types are the call's (unit lifts again with `selfsig`)
+        for p, t in enumerate(self.opts.get("selfsig") or ()):
+            if p >= self.own_arity:
+                self.args_read.setdefault(p, {"float": "e004", "double": "e008"}.get(t, "1008"))
+        self.own_arity = max(list(self.args_read) + [-1]) + 1
         self.decide_ret()
         self.find_divs()
         self.webs()
@@ -1834,7 +1842,7 @@ class Lifter:
             n0 = len(self.lines)
             self.call_toks[k] = self.call_args(k, tail=self.ins[k].mnemonic == "jmp")
             # what reading the arguments emitted (a float taken from a vector web: _mm_cvtss_f32) belongs at the
-            # call, not before the body, where it read values not yet set (C4700; f4decomp stepper 2026-12-04)
+            # call, not before the body, where it read values not yet set (C4700; a peer session, 2026-12-04)
             self.call_pre[k] = self.lines[n0:]
             del self.lines[n0:]
         self.lift_body()
@@ -2247,7 +2255,7 @@ class Lifter:
                         # a jmp to a block that is only a jcc: that jcc tests THIS path's flags, not those of the
                         # instruction before it in memory (`dec ebp; test ebp, ebp; jmp J` with J: `jg top` shared
                         # with `test r15d, r15d` falling into it: a loop whose two arms each test their own counter,
-                        # 0x1419e57d0). The jcc is duplicated here with these flags, then on to its fall-through.
+                        # Fcb0e59). The jcc is duplicated here with these flags, then on to its fall-through.
                         jb = self.bstart.get(tgt.imm)
                         jx = self.bl[jb][0] if jb is not None and len(self.bl[jb]) == 1 else None
                         ji = self.ins[jx] if jx is not None else None
@@ -2747,8 +2755,8 @@ class Lifter:
         if self.opts.get("leamul") and base and idx and canon(base) == canon(idx) and m.scale in (2, 4, 8):
             # `lea r, [x + x*2]` is cl's `x * 3` (x*5, x*9: an index times a 24/40/72-byte element). Lifted as a
             # shift and an add, cl compiled it back as a 32-bit add (`mov eax, ecx; add rax, rax; add eax, ecx`);
-            # fo4decomp stepper `mulfold` undid it per line (0x140ca6040). A reading, not the default: 8 functions
-            # with the lea, 7 equal, 1 worse (0x140031f30 125 -> 130) as the default. 2026-12-05
+            # a peer session's stepper `mulfold` undid it per line. A reading, not the default: 8 functions
+            # with the lea, 7 equal, 1 worse (Ff0bccb 125 -> 130) as the default. 2026-12-05
             ct = "1004" if ty == "2004" else ty
             xv = "%s:%s" % (self.var_read(k, canon(base)), ty)
             if m.disp:
@@ -3474,7 +3482,7 @@ def make_emitter(il, params, ret):
                             n = self.copies[n]
                         return n
                     if mo and mo.group(1) != a0 and root(mo.group(1)) == root(a0):
-                        a0 = mo.group(1)            # `this` passed through a copy of the vptr's base (0x1425004f0)
+                        a0 = mo.group(1)            # `this` passed through a copy of the vptr's base (F0c23ef)
                     if mo and mo.group(1) == a0 and disp % 8 == 0:
                         slot = disp // 8
                         cls = "vc%d" % len(self.prelude)
@@ -4247,6 +4255,12 @@ def unit(img, va, size, opts=None):
                 kinds.append("x" if ts and all(t in ("float", "double") for t in ts) else "r")
             fs[cva] = kinds
         return unit(img, va, size, dict(lf.opts, callsig={**have, **fs}))
+    own = em.calls.get(va)
+    if own and not lf.opts.get("selfsig"):
+        n = max((len(x) for x in own["sigs"] if "..." not in x), default=0)
+        if n > nargs:
+            longest = max((x for x in own["sigs"] if "..." not in x), key=len)
+            return unit(img, va, size, dict(lf.opts, selfsig=list(longest)))
     try:
         import il2c_lift
         body = il2c_lift.drop_dead(body)

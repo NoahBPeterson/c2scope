@@ -1284,6 +1284,10 @@ class Lifter:
                             esp = esp_after
                             continue
                         used = self.used_after((k, "eax"))
+                        # the web joins eax across a partial write: `call; ..; mov al, 1; ret` (a bool function)
+                        # reaches the ret through al's write, which reads nothing of the call's result
+                        if used and os.environ.get("L2C_EAXREAD", "1") == "1" and not self.readers((k, "eax")):
+                            used = False
                         d = ["%s:1004" % self.var_written(k, "eax")] if used else []
                         if k in self.call64:                # its edx:eax is one __int64 an add / sub reads
                             d = ["%s:1008" % self.var_written(k, "eax")]
@@ -1447,6 +1451,15 @@ class Lifter:
                         t = "%s:2001" % self.temp().rsplit(":", 1)[0]
                         self.emit(k, "OPSETCC", [t], [a, b2], "cc=%s" % CCOF["j" + m[3:]])
                         self.emit(k, "OPASSIGN", [self.dst(k, ops[0], esp, ebp)], [t])
+                    elif m.startswith("cmov") and ("j" + m[4:]) in CCOF and len(ops) == 2 and \
+                            ops[0].type == X.X86_OP_REG:
+                        # cmovcc d, s after cmp / test: d = cc ? s : d (cl's branch-free select; flags unchanged)
+                        if flags is None:
+                            raise Unsupported("%s without a compare" % m)
+                        a, b2 = flags
+                        x, y = self.opnd(k, ops[1], esp, ebp), self.opnd(k, ops[0], esp, ebp)
+                        self.emit(k, "OPSELECT", [self.dst(k, ops[0], esp, ebp)], [a, b2, x, y],
+                                  "cc=%s" % CCOF["j" + m[4:]])
                     elif m in ("cmp", "test"):
                         a, b2 = self.opnd(k, ops[0], esp, ebp), self.opnd(k, ops[1], esp, ebp)
                         if m == "test" and a == b2:

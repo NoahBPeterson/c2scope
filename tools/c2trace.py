@@ -3759,7 +3759,7 @@ _FAST_LOCK = __import__("threading").Lock()
 def _fast_cl(root):
     """(cl.exe, environment) of toolchain `root` as tools/msvc.py would run it, built once per process: a separate
     msvc module instance with TC set to `root`. None off Windows (Wine needs msvc.py's prefix handling) or when the
-    toolchain has no cl.exe. fo4decomp 2026-12-05: msvc.py's Python start per traced compile was most of a short
+    toolchain has no cl.exe. A peer session, 2026-12-05: msvc.py's Python start per traced compile was most of a short
     compile's time (the f4c.py -> msvc11.py chain: 1.03 s against 0.42 s cl.exe straight)."""
     with _FAST_LOCK:
         if root not in _FAST:
