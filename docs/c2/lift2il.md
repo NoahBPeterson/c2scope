@@ -387,7 +387,7 @@ reasons list); (6) argument-area shapes, 58; (7) EH shapes, 47; (8) `frame`, 37;
 the commonest differing hunks are one load present on one side only (`mov r, [r+K]`: 72 / 62 rows) and the
 callee-saved pushes and copies that follow from it (load CSE, loadcse.md).
 
-What this pass changed (`sp1208` -> `sp1208e`, each step measured, no MATCH lost):
+What this pass changed (`sp1208` -> `sp1208i`, each step measured, no MATCH lost):
 
 - (9) Float literals near FLT_MAX stay within it (cl 15.00 refuses `3.4028235e38f`, C2177): 27 rows lift.
 - (10) `cmovcc` (a select on the last compare), `lahf` after an SSE compare with loads scheduled between,
@@ -399,13 +399,25 @@ What this pass changed (`sp1208` -> `sp1208e`, each step measured, no MATCH lost
 - (5) 53 of the 82 rows are EH funclets (ebp live from the entry): refused as `EH funclet`, they match with their
   parent. The rest are written `static` with the registers as parameters and an extern caller: cl gives a static
   function a register convention of its own [M: Spore 008e2580 by hand, (a, b) in eax, esi]; every parameter
-  order is an `alt_variants` entry that lbench compiles. Not reached: a register pushed at the entry
-  (`push eax; call`, read as a save), and orders cl will not pick (00609e50 keeps one parameter on the stack).
-- (6) An argument indexed by a register is `(&aN)[i]` [M: probe, /Od folds it to `[ebp + r*4 + 8]`].
+  order is an `alt_variants` entry that lbench compiles; this-calls too (self an ordinary parameter, the unused
+  edx dropped). A register pushed for a call at the entry is that call's argument, `neg; sbb; inc` is `x == 0`
+  and counts toward a bool return, and a compare is returned as is: 008e2580 is a MATCH from the lifter. 28 of
+  the 29 rows lift; still refused: a recursive one (011ecfa0). Not reached: orders cl will not pick (00609e50
+  keeps one parameter on the stack).
+- (6) An argument indexed by a register is `(&aN)[i]` [M: probe, /Od folds it to `[ebp + r*4 + 8]`]. /Od
+  by-value copies whose address is spilled (`sub esp, N; mov [ebp-x], esp; push src; mov ecx, [ebp-x]; call B`)
+  are a class whose copy constructor is inline around the member's out-of-line one (`S(const S& o) : b(o.b)
+  {}` [M: probe]); a struct returned into an argument slot (`sub esp, 0x24; mov edx, esp; push ..; push edx;
+  call f; add esp, 0xc`) is `g(f(..))`, f returning a class with a copy constructor (a POD result goes through
+  a temporary); a `sub esp` after the frame followed by a copy of esp is argument room, not frame; several
+  objects built in place for one call (`f(Vector3(..), Vector3(..))`) are one argument each. Of the 58
+  argument-area rows, 3 MATCH, 13 DIFF, 10 at the goto refusal. Left: 0043ffa0 / 00449420 differ only in two
+  frame slots that look like an inlined helper's temporaries.
 - (7) One EH local constructed inside a block (`eh_local_nested`). Not done: two or more locals (their
   constructors are inline: field stores, a partly inlined release in the destructor), inline objects in nested
   scopes.
-- (8) lbench masks a lifted function's SECREL fields (a thread-local's offset is the linker's).
+- (8) lbench masks a lifted function's SECREL fields (a thread-local's offset is the linker's). A declared byte
+  of a parameter that is only read is the parameter's byte, not an uninitialised local (0053eb10).
 - (3, 4, 8) `l2c_search` on the 100 nearest copies / schedule / frame rows matched 8 (6 by an alias lever, 1 by a
   swap): work/lift_wins/spore_search_1208/.
 

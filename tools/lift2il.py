@@ -117,10 +117,13 @@ class Lifter:
         self.inplace_alias = set()         # instruction indices of reloads of such a slot
         self.inplace_written = {}          # outgoing offset -> (store order, type): stores through those reloads
         self.inplace_at = None             # esp where the in-place object starts
+        self.inplace_ats = []              # every in-place object's start for the pending call (several Vector3s)
         self.inplace_slots = set()         # every such slot (the emitted constructor's own temporaries)
         self.frame_addr = {}               # variable -> the frame offset it holds the address of (a lea)
         self.aggregates = set()            # (frame offset, bytes): one object (a block copy's source / destination)
         self.bvctor = {}                   # outgoing offset -> (copy constructor va, bytes): a by-value class
+        self.sret_block = {}               # outgoing offset -> bytes: a struct a call returned there (sret)
+        self.bvwrap = set()                # by-value class slots whose copy constructor is inline around C
         self.load_src = {}                 # temp -> (base token, disp) of the load that defined it
         self.bv_block = {}                 # outgoing offset -> bytes of a struct copied there by rep movsd
         self.bn_block = {}                 # outgoing offset -> member signature of a nested copy built in place
@@ -1193,7 +1196,30 @@ class Lifter:
                                     or "esp" in j_.op_str:
                                 break
                         keep_ = None
+                        sret_ = None
                         if top is not None and nx_ is not None and nx_.mnemonic == "add" and \
+                                nx_.op_str.startswith("esp, ") and nx_.operands[1].type == X.X86_OP_IMM and \
+                                0 < nx_.operands[1].imm < top - esp and nx_.operands[1].imm % 4 == 0 and \
+                                esp + nx_.operands[1].imm not in self.out_args and \
+                                os.environ.get("L2C_SRET", "1") == "1":
+                            # a struct returned into the outgoing area (`sub esp, 0x24; mov edx, esp; push 0; push x;
+                            # push edx; call f; add esp, 0xc; .. call g`: g(f(x, 0)), f returning 36 bytes by value,
+                            # its hidden pointer the slot of g's argument: Spore 0043ffa0)
+                            a_ = esp + nx_.operands[1].imm
+                            q_ = k - 1
+                            while q_ >= 0 and self.ins[q_].mnemonic != "push":
+                                q_ -= 1
+                            pi_ = self.ins[q_] if q_ >= 0 else None
+                            if pi_ is not None and pi_.operands and pi_.operands[0].type == X.X86_OP_REG:
+                                ds_s = self.reach_defs.get((q_, full(self.md.reg_name(pi_.operands[0].reg))), set())
+                                d_s = next(iter(ds_s))[0] if len(ds_s) == 1 else None
+                                if isinstance(d_s, int) and self.esp_alias.get(d_s) == a_:
+                                    nxt_w = min([o for o in self.out_args if o > a_] + [top])
+                                    sret_ = (a_, nxt_w - a_)
+                                    keep_ = ({o: v for o, v in self.out_args.items() if o >= a_}, top)
+                                    self.out_args = {o: v for o, v in self.out_args.items() if o < a_}
+                                    self.out_top = top = a_
+                        if sret_ is None and top is not None and nx_ is not None and nx_.mnemonic == "add" and \
                                 nx_.op_str.startswith("esp, ") and nx_.operands[1].type == X.X86_OP_IMM and \
                                 0 < nx_.operands[1].imm < top - esp and nx_.operands[1].imm % 4 == 0 and \
                                 esp + nx_.operands[1].imm in self.out_args:
@@ -1207,6 +1233,8 @@ class Lifter:
                         args = self.take_args(esp)
                         if keep_ is not None:
                             self.out_args, self.out_top = keep_
+                        if sret_ is not None:
+                            args = args[1:]                    # the hidden result pointer: the call's own business
                         nxt = self.ins[k + 1] if k + 1 < len(self.ins) else None
                         caller_pops = nxt is not None and ((nxt.mnemonic == "add" and nxt.op_str.startswith("esp, ")) or
                                                            (nxt.mnemonic == "pop" and nxt.op_str in ("ecx", "edx")))
@@ -1271,6 +1299,8 @@ class Lifter:
                         if self.byval:
                             sh = 1 if thiscall else 0
                             note = (note + " " + " ".join(("bi%d=%s" % (i + sh, _d)) if n == "bi" else
+                                                          ("bs%d=%s" % (i + sh, _d)) if n == "bs" else
+                                                          ("bw%d=%d.%x" % (i + sh, n[1], _d)) if isinstance(n, tuple) else
                                                           ("bn%d=%s" % (i + sh, _d)) if n == "bn" else
                                                           ("bv%d=%d" % (i + sh, n)) if n > 0 else
                                                           ("bc%d=%d.%x" % (i + sh, -n, _d))
@@ -1290,6 +1320,14 @@ class Lifter:
                             self.fpu.append(t)
                             flags = None
                             esp = esp_after
+                            continue
+                        if sret_ is not None:
+                            t_s = self.temp()
+                            self.emit(k, "OPCALL", [t_s], [callee] + toks, (note + " sret=%d" % sret_[1]).strip())
+                            self.out_args[sret_[0]] = (t_s, sret_[1])
+                            self.sret_block[sret_[0]] = sret_[1]
+                            esp = esp_after
+                            flags = None
                             continue
                         used = self.used_after((k, "eax"))
                         # the web joins eax across a partial write: `call; ..; mov al, 1; ret` (a bool function)
@@ -1507,6 +1545,7 @@ class Lifter:
                         self.slot_esp[ebp + ops[0].mem.disp] = esp
                         self.inplace_slots.add(ebp + ops[0].mem.disp)
                         self.inplace_at = esp
+                        self.inplace_ats.append(esp)
                     elif self.od_ret and m == "mov" and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_MEM \
                             and ops[1].mem.base and self.md.reg_name(ops[1].mem.base) == "ebp" and \
                             not ops[1].mem.index and ebp is not None and ebp + ops[1].mem.disp in self.slot_esp:
@@ -3201,11 +3240,17 @@ class Lifter:
         if not (isinstance(d, int) and d in self.esp_alias and d >= 1):
             return False
         p = None
-        for q in range(d - 1, max(-1, d - 5), -1):     # cl may schedule a `lea` / `mov` in between
+        # /Od reloads the object's address from the slot it saved esp in (`sub esp, N; mov [ebp-x], esp; mov ecx,
+        # [ebp+8]; push ecx; mov ecx, [ebp-x]; call C`: Spore 00449420): the constructor's own argument pushes
+        # come between
+        od_alias = d in getattr(self, "inplace_alias", ()) and os.environ.get("L2C_ODBVCTOR", "1") == "1"
+        for q in range(d - 1, max(-1, d - (9 if od_alias else 5)), -1):   # cl may schedule a `lea` / `mov` between
             c = self.ins[q]
             if c.mnemonic == "sub" and c.op_str.startswith("esp, ") and c.operands[1].type == X.X86_OP_IMM:
                 p = c
                 break
+            if od_alias and c.mnemonic == "push":
+                continue
             if c.mnemonic in ("push", "pop", "call") or c.mnemonic.startswith("j") or "esp" in c.op_str.split(",")[0]:
                 return False
         if p is None:
@@ -3218,6 +3263,11 @@ class Lifter:
         self.lines.append("I %x OPASSIGN 0 0 | %s <- %s" % (i.address, t, src))
         self.out_args[a] = (t, n)
         self.bvctor[a] = (i.operands[0].imm & 0xFFFFFFFF, n)
+        if od_alias:
+            # the spilled address is an inline copy constructor's `this` calling a member's out-of-line one
+            # (`S(const S& o) : b(o.b) {}` [M: probe, 15.00 /Od: sub esp, N; mov [ebp-x], esp; push src;
+            # mov ecx, [ebp-x]; call B::B])
+            self.bvwrap.add(a)
         return True
 
     def take_args(self, esp):
@@ -3241,6 +3291,12 @@ class Lifter:
                 self.byval.append((q, None, 0, self.bv_block.pop(o)))   # copied in by rep movsd: args[q] is the source
             if o in self.bn_block:
                 self.byval.append((q, None, self.bn_block.pop(o), "bn"))   # a nested copy: args[q] is the source
+            if o in self.sret_block:
+                self.byval.append((q, None, self.sret_block.pop(o), "bs"))   # a call's returned struct
+            if o in self.bvctor and o in self.bvwrap:
+                cv, n = self.bvctor.pop(o)
+                self.bvwrap.discard(o)
+                self.byval.append((q, None, cv, ("bw", n)))    # wrapped: an inline copy constructor around C
             if o in self.bvctor:
                 cv, n = self.bvctor.pop(o)
                 self.byval.append((q, None, cv, -n))        # a class with a copy constructor (FUN_<cv>)
@@ -3249,21 +3305,50 @@ class Lifter:
             # its reloads): one argument of a class with that constructor (and a copy constructor, so cl builds it
             # in place instead of copying a temporary)
             w = self.inplace_written
-            q0 = offs.index(self.inplace_at) if self.inplace_at in offs else None
-            run = []
-            q = q0
-            while q is not None and q < len(offs) and offs[q] in w:
-                run.append(q)
-                q += 1
-            order = [w[offs[q]][0] for q in run]
-            if q0 is None or len(run) != len(w) or order != sorted(order) or \
-                    any(self.out_args.get(offs[q], (0, 4))[1] != 4 for q in run) or \
-                    any(w[offs[q]][1] not in ("1004", "e004", F4) for q in run):
-                raise Unsupported("an object built in the argument area of another shape")
-            sig = "".join("f" if w[offs[q]][1] != "1004" else "i" for q in run)
-            self.byval.append((q0, None, sig, "bi"))
-            self.alias_written -= {offs[q] for q in run}
+            starts = sorted(set(a_ for a_ in self.inplace_ats if a_ in offs))
+            multi = True
+            covered = set()
+            if len(starts) > 1 and os.environ.get("L2C_MULTIINPLACE", "1") == "1":
+                # several objects built in place for one call (`f(Vector3(a, b, c), Vector3(d, e, f))`: Spore
+                # 004a0900): one argument per object, each the run of slots up to the next one's start
+                for si_, a_ in enumerate(starts):
+                    end_ = starts[si_ + 1] if si_ + 1 < len(starts) else None
+                    q0_ = offs.index(a_)
+                    run = []
+                    q = q0_
+                    while q < len(offs) and offs[q] in w and (end_ is None or offs[q] < end_):
+                        run.append(q)
+                        q += 1
+                    order = [w[offs[q]][0] for q in run]
+                    if not run or order != sorted(order) or \
+                            any(self.out_args.get(offs[q], (0, 4))[1] != 4 for q in run) or \
+                            any(w[offs[q]][1] not in ("1004", "e004", F4) for q in run):
+                        raise Unsupported("an object built in the argument area of another shape")
+                    sig = "".join("f" if w[offs[q]][1] != "1004" else "i" for q in run)
+                    self.byval.append((q0_, None, sig, "bi"))
+                    self.alias_written -= {offs[q] for q in run}
+                    covered.update(offs[q] for q in run)
+                if set(w) - covered:
+                    raise Unsupported("an object built in the argument area of another shape")
+            else:
+                multi = False
+            if not multi:
+              q0 = offs.index(self.inplace_at) if self.inplace_at in offs else None
+              run = []
+              q = q0
+              while q is not None and q < len(offs) and offs[q] in w:
+                  run.append(q)
+                  q += 1
+              order = [w[offs[q]][0] for q in run]
+              if q0 is None or len(run) != len(w) or order != sorted(order) or \
+                      any(self.out_args.get(offs[q], (0, 4))[1] != 4 for q in run) or \
+                      any(w[offs[q]][1] not in ("1004", "e004", F4) for q in run):
+                  raise Unsupported("an object built in the argument area of another shape")
+              sig = "".join("f" if w[offs[q]][1] != "1004" else "i" for q in run)
+              self.byval.append((q0, None, sig, "bi"))
+              self.alias_written -= {offs[q] for q in run}
             self.inplace_written, self.slot_esp, self.inplace_at = {}, {}, None
+            self.inplace_ats = []
         i = 0
         while i < len(args):
             j = i
@@ -3275,14 +3360,16 @@ class Lifter:
                         all(src[q][1] == src[0][1] + 4 * q for q in range(len(src))):
                     self.byval.append((i, src[0][0], src[0][1], 4 * (j - i)))
             i = max(j, i + 1)
-        if any(n not in ("bi", "bn") and n > 0 for *_r, n in self.byval):
-            for i, b, disp, n in reversed([x for x in self.byval if x[3] not in ("bi", "bn") and x[3] > 0 and
+        if any(not isinstance(n, tuple) and n not in ("bi", "bn", "bs") and n > 0 for *_r, n in self.byval):
+            for i, b, disp, n in reversed([x for x in self.byval if not isinstance(x[3], tuple) and
+                                           x[3] not in ("bi", "bn", "bs") and x[3] > 0 and
                                            x[1] is not None]):
                 t = self.temp()
                 self.lines.append("I 0 add 0 0 | %s <- %s:1004 %d:1004" % (t, b, disp))
                 args[i:i + n // 4] = [t]
         self.alias_written = set()
         self.inplace_written, self.slot_esp, self.inplace_at = {}, {}, None
+        self.inplace_ats = []
         self.out_args, self.out_top = {}, None
         return args
 
@@ -3398,7 +3485,11 @@ class Lifter:
             elif m == "mov" and o == "ebp, esp":
                 out.add(k)
             elif m == "sub" and o.startswith("esp, ") and (lead or any(
-                    self.ins[q].mnemonic == "push" for q in range(k + 1, first_flow)) or o[5:] in frame_adds):
+                    self.ins[q].mnemonic == "push" for q in range(k + 1, first_flow)) or o[5:] in frame_adds) and \
+                    not (not lead and k + 1 < len(self.ins) and self.ins[k + 1].mnemonic == "mov" and
+                         self.ins[k + 1].op_str.endswith(", esp") and os.environ.get("L2C_ARGROOM", "1") == "1"):
+                # (not when esp is copied right after: `sub esp, 0x24; mov [ebp-0x38], esp` / `mov ecx, esp` is
+                # room for an object built in the argument area, Spore 0043ffa0)
                 out.add(k)                          # also a late one: pushes follow before the first call, so
                 #                                     the room is the frame (a local passed by address), not arguments
             elif m == "and" and o.startswith("esp, "):

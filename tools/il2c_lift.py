@@ -537,6 +537,21 @@ class LiftEmitter(il2c.Emitter):
                     self.prelude.append("struct %s { int d[%d]; %s(const %s&); };\n" % (st, int(nb) // 4, st, st))
                 tys[q] = st
                 argv[q] = "*(%s*)(%s)" % (st, argv[q])
+        for key, n in L["notes"].items():        # a by-value class whose copy constructor is inline around C's
+            mb = re.match(r"^bw(\d+)$", key)
+            if mb and int(mb.group(1)) < len(argv):
+                q = int(mb.group(1))
+                nb, cv = n.split(".")
+                st, w = "FUN_%08x" % int(cv, 16), "il2c_bw_%08x" % int(cv, 16)
+                if self.lang_c:
+                    raise Unsupported("a by-value class argument in a C unit")
+                if not any(("struct %s " % w) in x for x in self.prelude):
+                    if not any(("struct %s " % st) in x for x in self.prelude):
+                        self.prelude.append("struct %s { int d[%d]; %s(const %s&); };\n" % (st, int(nb) // 4, st, st))
+                    self.prelude.append("struct %s { %s b; __forceinline %s(const %s& o) : b(o.b) {} };\n" % (
+                        w, st, w, w))
+                tys[q] = w
+                argv[q] = "*(%s*)(%s)" % (w, argv[q])
         for key, n in L["notes"].items():        # lift2il's by-value struct: its address, passed as `*(S12*)addr`
             mb = re.match(r"^bv(\d+)$", key)
             if mb and int(mb.group(1)) < len(argv):
@@ -546,6 +561,16 @@ class LiftEmitter(il2c.Emitter):
                     self.prelude.append("struct %s { int d[%d]; };\n" % (st, n // 4))
                 tys[q] = st
                 argv[q] = "*(%s*)(%s)" % (st, argv[q])
+        for key, n in L["notes"].items():        # lift2il's struct returned into this argument's slot (sret)
+            mb = re.match(r"^bs(\d+)$", key)
+            if mb and int(mb.group(1)) < len(argv):
+                q = int(mb.group(1))
+                v_ = re.search(r"\bt\d+\b", argv[q])
+                ex_ = getattr(self, "sret_expr", {}).pop(v_.group(0), None) if v_ else None
+                if ex_ is None:
+                    raise Unsupported("a returned struct argument without its call")
+                tys[q] = "il2c_sr%d" % int(n)
+                argv[q] = ex_
         argv, tys = self.bi_collapse(L, argv, tys)
         c = self.calls.setdefault(va, {"sigs": set(), "this_sigs": set(), "ret": False})
         if L["notes"].get("noreturn") == "1":
@@ -570,10 +595,27 @@ class LiftEmitter(il2c.Emitter):
                 e = "((%s (__cdecl*)(%s))&FUN_%08x)(%s)" % (CTYPE.get(self.ty(d[0]), "int") if d else "void",
                                                           ", ".join(tys), va, ", ".join(
                     "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
-        for st in set(t for t in tys if t.startswith(("il2c_bv", "FUN_"))):
+        for st in set(t for t in tys if t.startswith(("il2c_bv", "FUN_", "il2c_bw_"))):
             e = e.replace("(%s)(*(%s*)(" % (st, st), "(*(%s*)(" % st)   # the object itself, no functional cast
         for st in set(t for t in tys if t.startswith("il2c_bi_")):
             e = e.replace("(%s)(%s(" % (st, st), "(%s(" % st)
+        for st in set(t for t in tys if t.startswith("il2c_sr")):
+            e = e.replace("(%s)(FUN_" % st, "(FUN_")           # the returned struct itself, no functional cast
+        if L["notes"].get("sret"):
+            # a call returning a struct by value (its hidden pointer the outgoing slot of the argument it becomes):
+            # the expression waits for that call (`g(f(x))`: cl builds the result in g's argument area)
+            n_ = int(L["notes"]["sret"])
+            st = "il2c_sr%d" % n_
+            if not any(("struct %s " % st) in x for x in self.prelude):
+                # a copy constructor (not called): cl builds a non-POD result in place, in the argument's slot,
+                # where a POD one is returned into a temporary and copied (rep movsd)
+                self.prelude.append("struct %s { int d[%d]; %s(const %s&); };\n" % (st, n_ // 4, st, st))
+            c["ret"] = True
+            c["fret"] = st
+            if not hasattr(self, "sret_expr"):
+                self.sret_expr = {}
+            self.sret_expr[strip_reg(d[0]).rsplit(":", 1)[0]] = e
+            return None
         if d:
             rt = CTYPE.get(self.ty(d[0]), "int")
             c["ret"] = True
@@ -2160,7 +2202,14 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         # an argument slot at an offset no parameter starts at (a byte of a by-value structure, `lea eax,
         # [esp+0x25]`): the bytes of the parameter it lies in (Spore 00a0ea10)
         k_, r_ = n_ - n_ % 4, n_ % 4
-        if re.search(r"(?m)^\s+[\w ]+\*? v_a%d;$" % n_, text) or not re.search(r"\ba%d\b" % k_, text.split("\n{", 1)[0] + text):
+        decl_ = re.search(r"(?m)^\s+[\w ]+\*? v_a%d;\n" % n_, text)
+        if decl_ and not re.search(r"\bv_a%d\s*=[^=]|&v_a%d\b" % (n_, n_), text) and \
+                os.environ.get("L2C_ARGBYTES", "1") == "1":
+            # declared but only read (the /Od frame placement declared it): still the parameter's byte, not an
+            # uninitialised local (Spore 0053eb10: movzx eax, byte ptr [ebp + 0xe])
+            text = text[:decl_.start()] + text[decl_.end():]
+            decl_ = None
+        if decl_ or not re.search(r"\ba%d\b" % k_, text.split("\n{", 1)[0] + text):
             continue
         ty_ = CTYPE.get(lf.arg_types.get(n_, "2001"), "unsigned char") or "unsigned char"
         text = re.sub(r"&v_a%d\b" % n_, "((char*)&a%d + %d)" % (k_, r_), text)
