@@ -696,6 +696,7 @@ class Lifter:
         self.acc = acc
         names, self.webname = {}, {}
         self.entry_webs = set()
+        self.entry_web_regs = {}
         for key in list(parent):
             root = find(key)
             if root not in names:
@@ -709,6 +710,7 @@ class Lifter:
                     if any(e[1] in ("eax", "ebx", "esi", "edi", "ebp") for e in ent):   # (ebp: an EH funclet
                         #                                    reading its parent's frame, Spore 01211470)
                         self.entry_webs.add(names[root])   # a value in a register no standard convention passes
+                        self.entry_web_regs[names[root]] = sorted(e[1] for e in ent)
         self.names = names
 
     def var_read(self, k, r):
@@ -818,8 +820,10 @@ class Lifter:
         if op.type == X.X86_OP_IMM:
             v = op.imm & 0xFFFFFFFF
             off = i.address + i.size - 4 - self.va
-            if op.size == 4 and getattr(i, "imm_size", 4) == 4 and \
+            if op.size == 4 and getattr(i, "imm_size", 4) == 4 and i.mnemonic != "imul" and \
                     (off in self.mask if self.mask is not None else self.img.reloc_at(i.address + i.size - 4)):
+                # (imul's immediate is a multiplier: 0x1010101 splats a byte; a mask guessed for an image without
+                # .reloc can cover it, Spore 011ea8d0)
                 return "?ga_%08x@@3HA:1004" % v                        # an address constant: &global
             v = v - (1 << 32) if v & 0x80000000 else v
             return "%d:1004" % v
@@ -857,11 +861,14 @@ class Lifter:
             # address, then the index; the slots from there to the frame's top are one object (cl keeps their
             # layout only for an array)
             o = (esp if base == "esp" else ebp) + m.disp
-            if o >= 0:
+            if o >= 0 and os.environ.get("L2C_ARGINDEX", "1") != "1":
                 raise Unsupported("an indexed argument")
             t = self.temp()
+            # an argument indexed by a register (`mov edx, [ebp + ecx*4 + 8]`): `(&a8)[i]` [M: probe, 15.00 /Od:
+            # cl folds the address of the slot and the index into one operand]; a local array is sized later
             self.emit(k, "OPASSIGN", [t], [self.frame_name(o, "1004")], "s0=&")
-            self.indexed.setdefault(o, m.scale)        # sized after the walk (size_indexed)
+            if o < 0:
+                self.indexed.setdefault(o, m.scale)    # sized after the walk (size_indexed)
             return "[%s+%s:1004%s]:%s" % (t, self.var_read(k, full(idx)), "*%d" % m.scale if m.scale > 1 else "", ty)
         terms = []
         if base:
@@ -1621,6 +1628,18 @@ class Lifter:
                                       ["%s:2004" % h.rsplit(":", 1)[0]])
                     elif m in ("nop", "int3") or m.startswith("npad"):
                         pass
+                    elif m in ("rol", "ror") and len(ops) == 2 and ops[0].type == X.X86_OP_REG and \
+                            ops[0].size == 4 and ops[1].type == X.X86_OP_IMM:
+                        # a rotate by a constant: _rotl / _rotr (intrinsics cl expands to rol / ror)
+                        x = self.opnd(k, ops[0], esp, ebp)
+                        f = "?__lift_rot%s@@YAXXZ" % m[2]
+                        self.emit(k, "OPCALL", [self.dst(k, ops[0], esp, ebp)], [f + ":1004", x,
+                                                                                  "%d:1004" % ops[1].imm], "s0=" + f)
+                        flags = None
+                    elif m == "cwde":
+                        # eax = (int)(short)ax
+                        self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "eax")],
+                                  ["%s:1002" % self.var_read(k, "eax")])
                     else:
                         raise Unsupported("instruction %s" % m)
                 except Exception as ex:             # partial: any failure here (an x87 stack left short by an
@@ -1698,7 +1717,11 @@ class Lifter:
             return flags
         if m in ("comiss", "ucomiss", "comisd", "ucomisd"):
             ab = (self.opnd(k, ops[0], esp, ebp), self.opnd(k, ops[1], esp, ebp))
-            if k + 1 < len(self.ins) and self.ins[k + 1].mnemonic == "lahf":
+            nx = k + 1                       # cl may schedule loads between (`ucomiss; movss xmm1, [m]; lahf`:
+            while nx < len(self.ins) and nx < k + 4 and self.ins[nx].mnemonic in (   # Spore 006577a0); they keep
+                    "mov", "movss", "movsd", "movaps", "movups", "lea", "movzx", "movsx"):   # the flags
+                nx += 1
+            if nx < len(self.ins) and self.ins[nx].mnemonic == "lahf":
                 # `ucomiss; lahf; test ah, MASK; jcc`: ZF / PF / CF land where fnstsw puts C3 / C2 / C0, with the
                 # same meaning (unordered sets all three), so the x87 table (FCC) reads it
                 self.fcmp = ab
@@ -2298,11 +2321,12 @@ class Lifter:
             return
         if idx and (base == "esp" or (base == "ebp" and ebp is not None)):
             o = (esp if base == "esp" else ebp) + m.disp     # `lea eax, [esp + esi*4 + 0x2c]`: &types[i]
-            if o >= 0:
+            if o >= 0 and os.environ.get("L2C_ARGINDEX", "1") != "1":
                 raise Unsupported("an indexed argument")
             t = self.temp()
             self.emit(k, "OPASSIGN", [t], [self.frame_name(o, "1004")], "s0=&")
-            self.indexed.setdefault(o, m.scale)
+            if o < 0:
+                self.indexed.setdefault(o, m.scale)
             iv = "%s:1004" % self.var_read(k, full(idx))
             if m.scale > 1:
                 t2 = self.temp()

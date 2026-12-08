@@ -488,6 +488,13 @@ class LiftEmitter(il2c.Emitter):
             argv = [self.rvalue(a, L) for a in srcs[1:]]
             self.needs_string = True
             return "memcpy((void*)(%s), (const void*)(%s), (unsigned int)(%s));" % tuple(argv)
+        mr = re.match(r"^\?__lift_rot([lr])@@YAXXZ$", tgt)
+        if mr:                                   # lift2il's rol / ror by a constant: the rotate intrinsics
+            fn = "_rot" + mr.group(1)
+            self.intrin.add(fn)
+            x, n = [self.rvalue(a, L) for a in srcs[1:3]]
+            e = "%s((unsigned int)(%s), (int)(%s))" % (fn, x, n)
+            return ("%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)) if d else e + ";"
         mi = re.match(r"^\?__lift_(xadd|xchg|rdtsc|inc|dec)@@YAXXZ$", tgt)
         if mi:                                   # lift2il's lock xadd / xchg / rdtsc: the compiler intrinsics
             argv = [self.rvalue(a, L) for a in srcs[1:]]
@@ -854,6 +861,57 @@ def dec_test(body):
         e = "%s + (int)(%s)" % (x, k)
         return "%s%s = (int)(%s);\n%sif (%s == (int)0) {\n" % (ind, lv, e, ind, e)
     return pat.sub(rep, body)
+
+
+def merge_returns(body):
+    """`if (c) { S; tA = V; return tA; } tB = V; return tB;` (the if has no else) is `if (c) { S } tB = V; return
+    tB;`: cl tail-duplicates the one epilogue, and on the fall-through path a separate return lets it fold what it
+    knows of V there (`xor al, al` for retail's `mov al, bl`: Spore 005995d0, `bool r = f(); if (r) {..} return r;`)."""
+    pat = re.compile(r"(?m)^(?P<i> +)(?P<a>t\d+) = (?P<v>[^;\n]+);\n(?P=i)return (?P=a);\n(?P<o> +)\}\n"
+                     r"(?P=o)(?P<b>t\d+) = (?P=v);\n(?P=o)return (?P=b);\n")
+    def rep(m):
+        if len(m.group("i")) != len(m.group("o")) + 4:
+            return m.group(0)
+        # the block must be an if / else arm (falling out of it reaches the return), not a loop or a switch: the
+        # nearest line above at the brace's indentation opens it
+        o = m.group("o")
+        for ln in reversed(m.string[:m.start()].split("\n")):
+            if ln.strip() and len(ln) - len(ln.lstrip(" ")) <= len(o):
+                if len(ln) - len(ln.lstrip(" ")) < len(o) or not re.match(r"(?:if \(|\} else)", ln.strip()):
+                    return m.group(0)
+                break
+        return "%s}\n%s%s = %s;\n%sreturn %s;\n" % (m.group("o"), m.group("o"), m.group("b"), m.group("v"),
+                                                     m.group("o"), m.group("b"))
+    out = pat.sub(rep, body)
+    return out
+
+
+def static_conv(text, va, regs, first=True):
+    """A function reading registers no standard convention passes (`regs`: its webs, in parameter order) as a
+    `static` function taking them as parameters, with an extern caller in the unit: cl 15.00 gives a static
+    function whose callers it sees a register convention of its own (without /GL), the parameters in the registers
+    it picks [M: probes, 15.00; Spore 008e2580: (a, b) in eax, esi, a MATCH]. `first`: the register webs before the
+    stack parameters. None when the shape does not fit (a this-call, a recursive call, a forward declaration)."""
+    m = re.search(r'(?m)^(extern "C" )?(.+?) (__cdecl|__stdcall) FUN_%08x\((.*)\)$' % va, text)
+    if not m or text.count("FUN_%08x(" % va) != 1:
+        return None
+    ret, conv, old = m.group(2), m.group(3), m.group(4)
+    old = [] if old.strip() in ("", "void") else [p.strip() for p in old.split(",")]
+    body = text[m.end():]
+    new = []
+    for t in regs:
+        d = re.search(r"(?m)^    ([\w ]+\*?) %s;\n" % t, body)
+        if not d:
+            return None
+        new.append("%s %s" % (d.group(1).strip(), t))
+        body = body[:d.start()] + body[d.end():]
+    params = new + old if first else old + new
+    names = [p.rsplit(" ", 1)[1].lstrip("*") for p in params]
+    sig = "static %s %sFUN_%08x(%s)" % (ret, "__stdcall " if conv == "__stdcall" else "", va, ", ".join(params))
+    caller = '\nextern "C" %s __cdecl il2c_caller_%08x(%s)\n{\n    %sFUN_%08x(%s);\n}\n' % (
+        ret if ret != "bool" else "int", va, ", ".join(params), "" if ret == "void" else "return ", va,
+        ", ".join(names))
+    return text[:m.start()] + sig + body.rstrip("\n") + "\n" + caller
 
 
 def drop_unused_decls(body):
@@ -1232,6 +1290,60 @@ def eh_unit(lf, em, va, params, typed, head):
     return "\n".join(head(em) + sub + [cdecl]) + "\n\n" + fn + "\n"
 
 
+def eh_local_nested(lf, em, va, typed, head, stmts, decls, name, off):
+    """eh_local's object inside a block (`if (c) { L v(args); ..; }`: Spore 00719c60): both state marks at one
+    indentation, the constructor the last call before state 0 (cl schedules arithmetic between them), its
+    result (`this`) the object's address, the destructor right after state -1 and the block's last statement, so
+    the block's end is the object's scope. None when the shape differs."""
+    mk = [(k, re.match(r"^(\s+)__EH\((-?\d+)\);$", l)) for k, l in enumerate(stmts)]
+    mk = [(k, m) for k, m in mk if m]
+    if [m.group(2) for _k, m in mk] != ["0", "-1"] or mk[0][1].group(1) != mk[1][1].group(1):
+        return None
+    ind = mk[0][1].group(1)
+    (k0, _m0), (k1, _m1) = mk
+    CALL = r"^%s(?:(t\d+) = \(int\))?\(\(C_([0-9a-f]{8})\*\)\(\(int\)\(&%s\)\)\)->FUN_\2\((.*)\);$" % (ind, name)
+    c = None
+    for q in range(k0 - 1, -1, -1):
+        l = stmts[q]
+        if len(l) - len(l.lstrip(" ")) != len(ind):
+            return None                                # left the block (or entered a nested one)
+        if re.match(CALL, l):
+            c = q
+            break
+        if not pure(l):
+            return None                                # another call between: not the object's construction
+    if c is None:
+        return None
+    ctor = re.match(CALL, stmts[c])
+    if re.search(r"\b(t\d+|v_l\d+)\b", ctor.group(3)):
+        return None
+    dtor = re.match(CALL, stmts[k1 + 1]) if k1 + 1 < len(stmts) else None
+    if not dtor or dtor.group(3).strip() or dtor.group(1):
+        return None
+    nxt = stmts[k1 + 2] if k1 + 2 < len(stmts) else ""
+    if len(ind) == 4:
+        if any(not re.match(r"^    return[^;]*;$", l) for l in stmts[k1 + 2:] if l.strip()):
+            return None
+    elif not (nxt.strip().startswith("}") and len(nxt) - len(nxt.lstrip(" ")) < len(ind)):
+        return None                                    # the destructor ends its block: the object's scope
+    above = sorted(o for o in lf.frame_offsets() if o > off) + [lf.eh["node"]]
+    size = min(o for o in above if o > off) - off
+    args = ctor.group(3)
+    nargs = len([a for a in re.split(r",\s*(?![^()]*\))", args) if a.strip()]) if args.strip() else 0
+    cls = "L_%08x" % va
+    pad = "int pad[%d];" % (size // 4) if size % 4 == 0 else "short pad[%d];" % (size // 2) if size % 2 == 0 else \
+        "struct { int a; } pad[%d]; char pb[%d];" % (size // 4, size % 4)
+    sub = "struct %s { %s %s(%s); ~%s(); };" % (cls, pad, cls, ", ".join(["unsigned int"] * nargs), cls)
+    decl = "%s%s %s%s;" % (ind, cls, name, "(%s)" % args if nargs else "")
+    out = stmts[:c] + [decl] + stmts[c + 1:k0] + stmts[k0 + 1:k1] + stmts[k1 + 2:]
+    if ctor.group(1):                                  # the constructor's result is `this`: the object's address
+        out = [re.sub(r"\b%s\b" % ctor.group(1), "(int)(&%s)" % name, l) for l in out]
+        decls = [d for d in decls if DECL.match(d).group(1) != ctor.group(1)]
+    decls = [d for d in decls if DECL.match(d).group(1) != name]
+    sig = _eh_sig(lf, va, typed)
+    return "\n".join(head(em) + [sub]) + "\n\n" + sig + "{\n" + "\n".join(decls + out) + "\n}\n"
+
+
 def eh_local(lf, em, va, params, typed, head):
     """One state on a local object: `((C_x*)&v_lN)->ctor(args); [state 0] ... [state -1] ((C_y*)&v_lN)->dtor();
     return;` is `{ L v_lN(args); ... }` with L's constructor and destructor out of line (stand-ins whose calls
@@ -1258,6 +1370,9 @@ def eh_local(lf, em, va, params, typed, head):
             not re.match(r"^    (?:(t\d+) = \(int\))?\(\(C_", stmts[marks[1] + 1] if marks[1] + 1 < len(stmts) else "")):
         return eh_local_inline(lf, em, va, params, typed, head, stmts, decls, marks, off)
     if [stmts[k].strip() for k in marks] != ["__EH(0);", "__EH(-1);"]:
+        nested = eh_local_nested(lf, em, va, typed, head, stmts, decls, name, off)
+        if nested:
+            return nested
         raise Unsupported("EH: local state sequence")
     k0, k1 = marks
     CALL = r"^    (?:(t\d+) = \(int\))?\(\(C_([0-9a-f]{8})\*\)\(\(int\)\(&%s\)\)\)->FUN_\2\((.*)\);$" % name
@@ -2064,6 +2179,30 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         dec_ = re.findall(r"(?m)^    [\w ]+\*? (t\d+);$", text)
         ndec_ = collections.Counter(dec_)
         undef = [t for t in dec_ if occ_[t] > ndec_[t] and t not in set_ and t in getattr(lf, "entry_webs", ())]
+        regs_ = getattr(lf, "entry_web_regs", {})
+        if undef and os.environ.get("L2C_STATICCONV", "1") == "1" and \
+                not any("ebp" in regs_.get(t, ()) for t in undef) and len(undef) <= 3:
+            # an LTCG-style register convention: the static form, every parameter order tried by the caller
+            # (lbench compiles lf.alt_variants and keeps the closest)
+            import itertools
+            alts = []
+            for first in (True, False):
+                for perm in itertools.permutations(undef):
+                    t2 = static_conv(text, va, list(perm), first)
+                    if t2 and t2 not in [a for _n, a in alts]:
+                        alts.append(("conv-%s-%s" % ("".join(regs_.get(t, ["?"])[0][1:] for t in perm),
+                                                     "first" if first else "last"), t2))
+            if alts:
+                text = alts[0][1]
+                lf.alt_variants = alts
+                if getattr(lf, "goto_variants", None):   # goto rewrites: each takes the first order
+                    lf.goto_variants = [(n_, static_conv(t_, va, list(undef), True) or t_)
+                                        for n_, t_ in lf.goto_variants]
+                undef = []
+        if undef and any("ebp" in regs_.get(t, ()) for t in undef):
+            # ebp live from the entry: an EH unwind funclet (or the handler stub after it) running in its parent's
+            # frame; cl emits it with the parent, so it matches when the parent does (not a function of its own)
+            raise Unsupported("EH funclet: runs in its parent's frame (ebp from the entry); compiled with its parent")
         if undef:
             # read, never written, and live from the entry in eax, ebx, esi or edi: an argument no standard
             # convention passes (LTCG's custom conventions). (A register a call leaves beside its modelled result,
@@ -2309,6 +2448,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     body = inline_x87(body)
     if not od and os.environ.get("L2C_DECTEST", "1") == "1":
         body = drop_unused_decls(dec_test(body))
+    if not od and os.environ.get("L2C_MERGERET", "1") == "1":
+        body = drop_unused_decls(merge_returns(body))
     if lang_c:
         body = body.replace("(bool)", "(unsigned char)")
     elif ret == "bool":
@@ -2319,6 +2460,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     text = "\n".join(head) + ("\n\n" if head else "") + sig + body + "\n"
     if ret == "bool" and not lang_c and not od and os.environ.get("L2C_BOOLVARS", "1") != "0":
         text = bool_vars(text)
+        if os.environ.get("L2C_MERGERET", "1") == "1":
+            text = drop_unused_decls(merge_returns(text))     # (bool_vars writes the returns it merges)
     return text, lf
 
 
@@ -2390,6 +2533,11 @@ def od_bool_returns(body, ret):
         body = re.sub(r"(?m)^(\s*)return \(bool\)\(unsigned char\)\*\(unsigned char\*\)(.+);$",
                       r"\1return *(bool*)\2;", body)
         body = re.sub(r"(?m)^(\s*)return \(bool\)\(unsigned char\)([A-Za-z_][\w.]*);$", r"\1return *(bool*)&\2;", body)
+        # an unsigned char local returned as is (`return (unsigned char)v_l5_c;`: Spore 004bc6d0)
+        body = re.sub(r"(?m)^(\s*)return \(unsigned char\)([A-Za-z_]\w*);$", r"\1return *(bool*)&\2;", body)
+        # a member of the packed /Od frame structure (`(*((unsigned char*)((char*)&fb + 119)))`: Spore 0049dd20)
+        body = re.sub(r"(?m)^(\s*)return \(bool\)\(unsigned char\)\(\*\(\(unsigned char\*\)(.+)\)\);$",
+                      r"\1return *((bool*)\2);", body)
     elif ret == "int":
         body = re.sub(r"(?m)^(\s*)return \(int\)\(unsigned char\)\((.+) == 0\);$", r"\1return !(\2);", body)
     return body
@@ -2500,6 +2648,8 @@ INTRIN = {
     "_InterlockedExchange": 'extern "C" long __cdecl _InterlockedExchange(long volatile*, long);\n'
                             "#pragma intrinsic(_InterlockedExchange)",
     "__rdtsc": 'extern "C" unsigned __int64 __rdtsc(void);\n#pragma intrinsic(__rdtsc)',
+    "_rotl": 'extern "C" unsigned int __cdecl _rotl(unsigned int, int);\n#pragma intrinsic(_rotl)',
+    "_rotr": 'extern "C" unsigned int __cdecl _rotr(unsigned int, int);\n#pragma intrinsic(_rotr)',
     "_InterlockedIncrement": 'extern "C" long __cdecl _InterlockedIncrement(long volatile*);\n'
                              "#pragma intrinsic(_InterlockedIncrement)",
     "_InterlockedDecrement": 'extern "C" long __cdecl _InterlockedDecrement(long volatile*);\n'

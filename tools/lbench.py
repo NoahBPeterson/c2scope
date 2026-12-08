@@ -96,6 +96,8 @@ def score(obj, row, img, sym=None):
         w8_diff.SIZE_HINT[va] = size
     try:
         mine, rels, secrel, span = obj_function(obj, sym) if sym else w8_diff.ours_bytes(obj, va) + ([], None)
+        if not sym:     # a thread-local's section offset is the linker's: masked as obj_function does
+            secrel = w8_diff.SECREL.get(va, [])
     except RuntimeError:
         return dict(status="NO-SYMBOL")
     mine = bytes(mine).rstrip(b"\xcc")         # fingerprint.py drops our trailing int3 whatever path found the bytes
@@ -341,6 +343,8 @@ def run_group(a, corp, rows, outdir):
                 text, _lf = il2c_lift.unit(eimg, va, r["size"], corpusmod.unpack(r["mask"]), flags=r["flags"])
                 if getattr(_lf, "goto_shapes", None):
                     gvar[r["va"]] = (_lf.goto_shapes, _lf.goto_variants)
+                elif getattr(_lf, "alt_variants", None):
+                    gvar[r["va"]] = ([], _lf.alt_variants)
             else:
                 text, _fn = w8_emit.emit_one(eimg, va, r["size"])
         except EmitTimeout:
@@ -398,7 +402,7 @@ def run_group(a, corp, rows, outdir):
             with open(os.path.join(srcdir, r["va"] + ".cpp"), "w") as f:
                 f.write(text + "\n")
             x = dict(sc, goto=shapes, variant=name, nvariants=len(gvar[r["va"]][1]))
-            if sc.get("status") != "MATCH":
+            if sc.get("status") != "MATCH" and shapes:
                 x["result"] = x.get("status")
                 x["status"] = "UNSUPPORTED"
                 x["err"] = "goto (%s): no goto-free form matches" % ", ".join(sorted(set(shapes)))

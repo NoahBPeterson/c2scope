@@ -18,6 +18,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIZE_HINT = {}      # va -> the retail size: keep the catch blocks when the corpus row counts them too
 
 
+SECREL = {}       # va -> the SECREL / SECTION relocation offsets of our function (set by ours_bytes)
+
+
 def ours_bytes(obj, va):
     """Our function's bytes in the object, and the start offsets of its relocations (for masking)."""
     secs, syms, _ = parse_coff(obj, sizes=True)
@@ -47,6 +50,7 @@ def ours_bytes(obj, va):
                 if hint and len(mine) > hint and any(n2.startswith("__catch$" + nm) for n2 in syms):
                     mine = mine[:hint]             # the row counts the catch blocks (15.00: `__catch$` symbols)
             rel = sorted({v - off for v, _s, _t in sec["relocs"] if off <= v < off + len(mine)})
+            SECREL[va] = sorted({v - off for v, _s, t in sec["relocs"] if off <= v < off + len(mine) and t in (10, 11)})
             return mine, rel
     raise RuntimeError("no symbol FUN_%08x in %s" % (va, obj))
 
