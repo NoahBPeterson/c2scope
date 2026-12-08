@@ -1386,6 +1386,22 @@ class Lifter:
                             for j in range(arity):
                                 self.args_read.add(4 + 4 * j)
                             thiscall = self.thiscall(k)
+                            q_ = k - 1                         # the slot write must be for this call: after the
+                            while q_ >= 0 and self.ins[q_].mnemonic != "call":   # last call before the jmp
+                                q_ -= 1
+                            slot_w = any(self.ins[q].operands and self.ins[q].operands[0].type == X.X86_OP_MEM and
+                                         self.ins[q].operands[0].mem.base and
+                                         self.md.reg_name(self.ins[q].operands[0].mem.base) == "esp" and
+                                         self.ins[q].operands[0].mem.disp > 0 and
+                                         self.ins[q].mnemonic.startswith("mov")
+                                         for q in range(q_ + 1, k))
+                            if thiscall and tgt.type == X.X86_OP_IMM and arity and slot_w and \
+                                    self.callee_pop(tgt.imm & 0xFFFFFFFF) == 0 and \
+                                    os.environ.get("L2C_TAILCDECL", "1") == "1":
+                                # the callee pops nothing (`ret`) and this function rewrote its own argument slots
+                                # for it: a cdecl callee reading them; ecx only a leftover (`mov ecx, [esp+4]; mov
+                                # edx, [ecx+0xf0]; mov [esp+4], edx; jmp f`: f(o->m240), Spore 0117bb30)
+                                thiscall = False
                             if thiscall and tgt.type == X.X86_OP_IMM:
                                 # a __thiscall callee pops its own stack arguments, so it takes exactly what its
                                 # `ret N` pops: the slots this function read (ecx's own source among them, as in

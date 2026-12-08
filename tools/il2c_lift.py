@@ -107,6 +107,15 @@ class LiftEmitter(il2c.Emitter):
             # declared dword widened (lift2il makes such a slot a 2-dword aggregate, so the halves stay adjacent)
             self.decl.setdefault(nm, "int")      # (a slot only ever read so: still declared)
             return "(*(%s*)&%s)" % (CTYPE[ty], nm)
+        if n.startswith("_l") and ty in CTYPE and nm in self.decl and os.environ.get("L2C_SLOTBITS", "1") == "1" and \
+                ((self.decl[nm] == "float" and CTYPE[ty] in ("int", "unsigned int")) or
+                 (self.decl[nm] in ("int", "unsigned int") and CTYPE[ty] == "float")):
+            # a frame slot stored as one 4-byte type and read as the other: its bits (`movss [esp+8], xmm0; mov
+            # eax, [esp+8]`), not a conversion (cvttss2si / cvtsi2ss are their own instructions; Spore 00e8d0e0:
+            # 1.0f stored as 0x3f800000). Both readings are compiled (unit: alt_variants), the closer kept: where
+            # the slot's declared type came from a read, the address taken costs more than the cast
+            self.slotbits_used = True
+            return "(*(%s*)&%s)" % (CTYPE[ty], nm)
         return super().var(n, ty)
 
     def lvalue(self, tok):
@@ -2193,6 +2202,19 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     global _LAST_EM
     _LAST_EM = None
     text, lf = _unit(img, va, size, mask, flags, partial, od)
+    if getattr(_LAST_EM, "slotbits_used", False) and os.environ.get("L2C_SLOTBITS", "1") == "1":
+        # a frame slot read as the other 4-byte type: the cast reading as the alternative (lbench keeps the closer)
+        em_keep = _LAST_EM
+        os.environ["L2C_SLOTBITS"] = "0"
+        try:
+            alt, _lf2 = unit(img, va, size, mask, flags, partial, od)
+        except Exception:
+            alt = None
+        finally:
+            os.environ["L2C_SLOTBITS"] = "1"
+        _LAST_EM = em_keep
+        if alt:
+            lf._slotalt, lf._slotalt_lf = alt, _lf2
     if re.search(r"\bv_[la]-\d", text) and not partial and \
             any(i.mnemonic == "and" and i.op_str.startswith("esp,") for i in lf.ins[:12]):
         # a frame slot above a realigned frame's assumed top: no source places a local there
@@ -2310,6 +2332,12 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         # Xbox build: 927 matched sources carry the pragma). Under /Oy cl would drop `push ebp; mov ebp, esp`;
         # a unit already built with a frame (/Oy-, EH, a realigned or alloca frame) compiles the same with it
         text = '#pragma optimize("y", off)\n' + text
+    if getattr(lf, "_slotalt", None) and lf.goto_shapes:
+        # goto rows: the cast reading's goto-free rewrites join the list lbench compiles
+        lf.goto_variants = list(lf.goto_variants) + [(n_ + "+slotcast", t_) for n_, t_ in
+                                                     (getattr(lf._slotalt_lf, "goto_variants", None) or [])]
+    elif getattr(lf, "_slotalt", None) and lf._slotalt != text:
+        lf.alt_variants = (getattr(lf, "alt_variants", None) or [("slotbits", text)]) + [("slotcast", lf._slotalt)]
     return text, lf
 
 
