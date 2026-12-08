@@ -1823,8 +1823,14 @@ class Lifter:
         if m in ("comiss", "ucomiss", "comisd", "ucomisd"):
             ab = (self.opnd(k, ops[0], esp, ebp), self.opnd(k, ops[1], esp, ebp))
             nx = k + 1                       # cl may schedule loads between (`ucomiss; movss xmm1, [m]; lahf`:
-            while nx < len(self.ins) and nx < k + 4 and self.ins[nx].mnemonic in (   # Spore 006577a0); they keep
-                    "mov", "movss", "movsd", "movaps", "movups", "lea", "movzx", "movsx"):   # the flags
+            keep_ = ("mov", "movss", "movsd", "movaps", "movups", "lea", "movzx", "movsx")
+            if os.environ.get("L2C_LAHFWIN", "1") == "1":   # SSE arithmetic leaves EFLAGS too (`ucomiss; subss
+                keep_ += ("addss", "subss", "mulss", "divss", "sqrtss", "addsd", "subsd", "mulsd", "divsd",  # x3;
+                          "andps", "xorps", "orps", "andnps", "cvtss2sd", "cvtsd2ss", "cvtsi2ss",           # lahf`:
+                          "cvttss2si", "unpcklps", "shufps")                                           # Spore)
+            win_ = 20 if os.environ.get("L2C_LAHFWIN", "1") == "1" else 4
+            while nx < len(self.ins) and nx < k + win_ and self.ins[nx].mnemonic in keep_ and \
+                    not self.ins[nx].mnemonic.startswith("j"):   # Spore 006577a0); they keep the flags
                 nx += 1
             if nx < len(self.ins) and self.ins[nx].mnemonic == "lahf":
                 # `ucomiss; lahf; test ah, MASK; jcc`: ZF / PF / CF land where fnstsw puts C3 / C2 / C0, with the
@@ -1972,6 +1978,36 @@ class Lifter:
         """`rep stosd` (edi, eax, ecx dwords): memset when eax is 0 or one byte repeated (cl's zeroing of a struct
         or array, the memset intrinsic); another fill value is no memset."""
         v = self.consts.get(self.var_read(k, "eax"))
+        v32 = v & 0xFFFFFFFF if v is not None else None
+        notbyte = v32 is not None and v32 not in (0, 0xFFFFFFFF) and \
+            len({(v32 >> s_) & 0xFF for s_ in (0, 8, 16, 24)}) != 1     # (no memset of one byte)
+        if (v is None or notbyte) and i.mnemonic == "rep stosd" and os.environ.get("L2C_FILLN", "1") == "1":
+            # a fill of n dwords with a value (cl's loop idiom: `for (; n; --n, ++p) *p = v;`), or of n words:
+            # `shr ecx, 1; rep stosd (v | v << 16); adc ecx, ecx; rep stosw` (std::fill_n of shorts)
+            nx1 = self.ins[k + 1] if k + 1 < len(self.ins) else None
+            nx2 = self.ins[k + 2] if k + 2 < len(self.ins) else None
+            ds = self.one_def(k, "ecx")
+            w16 = nx1 is not None and nx2 is not None and nx1.mnemonic == "adc" and nx1.op_str == "ecx, ecx" and \
+                nx2.mnemonic == "rep stosw" and ds is not None and self.ins[ds].mnemonic == "shr" and \
+                self.ins[ds].op_str == "ecx, 1"
+            p_ = "%s:1004" % self.var_read(k, "edi")
+            n_ = "%s:1004" % (self.var_read(ds, "ecx") if w16 else self.var_read(k, "ecx"))
+            v_ = "%s:1004" % self.var_read(k, "eax")
+            a = [self.temp(), self.temp(), self.temp()]
+            for t_, x_ in zip(a, (p_, v_, n_)):
+                self.emit(k, "OPARG", [t_], [x_])
+            f_ = "?__lift_fill%d@@YAXXZ" % (16 if w16 else 32)
+            self.emit(k, "OPCALL", [], [f_ + ":1004"] + a, "s0=" + f_)
+            ke = k + 2 if w16 else k
+            if w16:
+                self.skip.update({k + 1, k + 2})
+            if self.readers((ke, "edi")):             # the end pointer: p + n units
+                t_ = self.temp()
+                self.emit(k, "shl", [t_], [n_, "%d:1004" % (1 if w16 else 2)])
+                self.emit(k, "add", ["%s:1004" % self.var_written(ke, "edi")], [p_, t_])
+            if self.readers((ke, "ecx")):
+                self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(ke, "ecx")], ["0:1004"])
+            return
         if v is None:
             raise Unsupported("rep stos of a non-constant")
         v &= 0xFFFFFFFF

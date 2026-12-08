@@ -524,6 +524,12 @@ class LiftEmitter(il2c.Emitter):
             e = "%s(%s)" % (fn, "(long volatile*)(%s), (long)(%s)" % tuple(argv) if len(argv) == 2 else
                             "(long volatile*)(%s)" % argv[0] if argv else "")
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)) if d else e + ";"
+        mfl = re.match(r"^\?__lift_fill(16|32)@@YAXXZ$", tgt)
+        if mfl:                                  # a variable-count rep stos: the fill loop cl turns back into it
+            ty = "short" if mfl.group(1) == "16" else "int"
+            p, v, n = [self.rvalue(a, L) for a in srcs[1:]]
+            return "{ %s* il2c_p = (%s*)(%s); for (unsigned int il2c_n = (unsigned int)(%s); il2c_n; --il2c_n, " \
+                   "++il2c_p) *il2c_p = (%s)(%s); }" % (ty, ty, p, n, ty, v)
         if tgt == "?__lift_memset@@YAXXZ":       # rep stos: the memset intrinsic
             argv = [self.rvalue(a, L) for a in srcs[1:]]
             self.needs_string = True
