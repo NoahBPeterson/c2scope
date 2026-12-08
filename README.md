@@ -12,7 +12,7 @@ of `c2.dll` (setup checks its SHA-256):
 | Visual Studio 2005 SP1 | VC8, MSVC 2005 | 14.00.50727.762 | the same | default | Fallout 3 |
 | Visual Studio 2008 SP1 | VC9, MSVC 2008 | 15.00.30729.1 | the same | `--c2 15.00` | Spore |
 | Visual Studio 2012 Update 4, x86_amd64 (64-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same | `--c2 17.00` | x64 targets |
-| Xbox 360 XDK 2.0.9328 (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
+| [Xbox 360 XDK 2.0.9328](docs/c2/xbox360.md) (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
 
 **Looking for "VC7"?** Both are supported: VC7.1 (Visual Studio .NET 2003) is `--c2 13.10` and VC7.0 (Visual Studio
 .NET 2002) is `--c2 9466`. VC7.0's version also starts with 13.00, like the VC6 Processor Pack back end, but it is a
@@ -149,60 +149,33 @@ tools/c2rs/README.md lists what each crate covers.
 
 ## Lift a function from a binary
 
-`lift2il` reads a function's machine code from a 32-bit PE built by MSVC 7.1 / 8 / 9 (c2 13.10, 14.00, 15.00)
-and writes C++ for it; compile that at the binary's flags and it should give the same bytes back.
+`lift2il` turns a function's machine code back into C++ that should recompile to the same bytes. It reads 32-bit
+PEs built by MSVC 7.1, 8 or 9 (c2 13.10, 14.00, 15.00):
 
 ```
 uv run python tools/il2c_lift.py lift game.exe 4d5940 --size 54 --c2 13.10.3052 > FUN_004d5940.cpp
-uv run python tools/il2c_lift.py lift game.exe 448eb0 --size 11648 --c2 13.10.3052 --partial   # a draft of a big one
+uv run python tools/il2c_lift.py lift game.exe 448eb0 --size 11648 --c2 13.10.3052 --partial   # draft of a big one
 uv run python tools/il2c_lift.py lift game.exe 531800 --size 3277 --c2 13.10.3052 --outline    # its shape per block
 ```
 
-The output is a matching draft, not readable source: names are addresses (`FUN_<va>`, `g_<va>`), types are what the
-instructions show (int, float, double, pointers as char*), and the control flow is what cl's code implies. Hit rate
-on three games' functions (lbench, a fixed sample of 300-400 functions per game): 30% of
-Fallout 3's, 22% of Mount & Blade's and 23% of Spore's recompile byte-identical (the largest so far: 5,237 bytes,
-1,778 instructions with 312 branches), most of them under 256 bytes; many
-more lift and compile but differ in register allocation, scheduling or frame layout, which the tools above explain.
-What it does and does not lift: docs/c2/lift2il.md. For a lift that compiles close but not byte-identical,
-`l2c_search.py` tries the rewrites that steer cl without changing what the code does (statement order, operand
-order, declarations, reference aliases) and keeps the closest; it needs a corpus file describing the binary
-(`corpus.py`, format in its docstring).
+The output is a draft for matching, not readable source: names are addresses (`FUN_<va>`, `g_<va>`) and types are
+what the instructions show. On fixed samples of 300-400 functions per game, 30% of Fallout 3's, 22% of Mount &
+Blade's and 23% of Spore's recompile byte-identical, mostly functions under 256 bytes (the largest: 5,237 bytes).
+Many more compile but differ in register allocation, scheduling or frame layout, which the tools above explain.
 
-For x64, `lift2il64.py` does the same for code built by Visual Studio 2012 (cl 17.00). It writes the C++, then
-compiles it and checks it against the executable in one step:
+For a near miss, `l2c_search.py` tries rewrites that keep the meaning (statement and operand order, declarations,
+reference aliases) and keeps the closest. It needs a corpus file for the binary (`corpus.py`; format in its
+docstring). Details and limits: docs/c2/lift2il.md.
+
+**x64:** `lift2il64.py` does the same for Visual Studio 2012 (cl 17.00) code, and compiles and compares in one step:
 
 ```
 export C2_CL64="wine /path/to/VC/bin/x86_amd64/cl.exe"      # Windows: C2_CL64=C:/path/to/VC/bin/x86_amd64/cl.exe
 uv run python tools/lift2il64.py check 1401234560 --binary game.exe --flags /O2,/GS-
 ```
 
-On 1,000 functions of a retail x64 game, 51% recompile byte-identical: 82% of the ones up to 32 bytes and 14% of
-those between 129 and 256 bytes. docs/c2/lift2il64.md has the details.
-
-## Xbox 360 (PowerPC): setting up the XDK 9328 compiler
-
-The tracer also runs inside the Xbox 360 cross compiler of XDK 2.0.9328 (cl 15.00.8153, the VS2008 compiler with a
-PowerPC back end; build `xbox360`). Extract the XDK installer (`7z x XDKSetupXenon9328.exe`, nothing is run), then:
-
-```
-uv run python tools/x360img.py stage /path/to/XDK work/xdk-stage            # bin, include, lib of the XDK
-uv run python tools/c2build.py setup --c2 xbox360 --from work/xdk-stage
-C2_BUILD=xbox360 uv run python tools/c2trace.py regs f.cpp --func F -- /O2   # also: il, c2sched.py, rasim check
-```
-
-`il` (every pass, PowerPC opcode and register names), `regs` and `rasim check` (the allocator's priorities and
-colouring order, 0 mismatches on 14 zlib functions), `c2sched.py` (Xenon's dual-issue list scheduler) and
-`symkeys.py` (every symbol key replayed; the commutative operand sorts) work;
-docs/c2/port-x360.md has what was measured and what is not ported. For a game:
-
-```
-uv run python tools/x360img.py info default.xex          # which XDK and compiler build made it (Rich header)
-uv run python tools/x360img.py pe default.xex game.pe    # the PE image inside a decrypted XEX (also: stfs, iso)
-uv run python tools/x360check.py game.pe 82123450 16 f.cpp   # one function, word by word with relocations
-```
-
-A game matches this compiler only if `info` reports build 8153 (Left 4 Dead 2 does; Xbox Live Indie Games are .NET).
+On 1,000 functions of a retail x64 game, 51% recompile byte-identical (82% of those up to 32 bytes, 14% of those of
+129-256 bytes). Details: docs/c2/lift2il64.md.
 
 ## License
 
