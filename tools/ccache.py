@@ -88,6 +88,12 @@ def key(src, args, extra=()):
     h = hashlib.sha256()
     h.update(b"v2\0")
     srcabs = os.path.abspath(src)
+    ext = os.path.splitext(src)[1].lower()
+    if ext != ".cpp":
+        # the source's extension picks C or C++ (cl: .c is C, decorated names otherwise) and the path below is keyed
+        # as "<src>": without it the same text compiled as x.cpp was replayed for x.c (c2fcheap's copies, 2026-12-08:
+        # `?three@@YAHH@Z` where `_three` was due). .cpp keys are unchanged, so existing entries stay valid
+        h.update(("ext\0%s\0" % ext).encode())
     for p in include_closure(src, incdirs):
         rel = "<src>" if p == srcabs else p
         h.update(("%s\0%s\0" % (rel, file_sha(p))).encode())

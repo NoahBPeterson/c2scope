@@ -3799,6 +3799,21 @@ def run_tool(args, trace=True, extra_env=None):
     return p.returncode, p.stdout + p.stderr
 
 
+def run_pch(args, remote=True):
+    """A /Yc compile (rwsweep's and c2force's precompiled header): on the compile server when `remote` and it takes it
+    (the client ships the headers and brings the .pch back, stamped as the server's, so the /Yu compiles that follow
+    go there too: docs/c2/remote.md "Precompiled headers"), else here under wine. A /Yu compile that is forced
+    (c2force) always runs here, so its header is made with remote=False. -> (rc, text)."""
+    # opt-in (C2TRACE_PCH_REMOTE=1): a header made on the server records the stage's header paths, so a /Yu compile
+    # that then falls back to wine (server busy, a header missed) cannot use it; with the server taking every job it works
+    if remote and os.environ.get("C2TRACE_PCH_REMOTE") == "1" and os.environ.get("MSVC_REMOTE") != "0" and \
+            os.environ.get("C2TRACE_REMOTE") != "0":
+        r = msvc.run_remote(args) if hasattr(msvc, "run_remote") else None     # (not in a release copy)
+        if r is not None and r[0] == 0:
+            return r
+    return run_tool(args)
+
+
 # Compile servers on a Windows machine, used for every traced compile when one is reachable. The clients come from
 # C2TRACE_REMOTE (one path; "0" turns remote compiles off) or from the local file ~/.config/c2trace-remote: one client
 # per line, tried in order, each optionally followed by the build prefixes it serves (`/path/client.py 13.10`).
@@ -3868,7 +3883,7 @@ def _run_remote_client(client, args, cfg, log):
             continue                                   # only /Zi writes a PDB, and /Zi compiles stay here
         if a[:2] in ("/I", "-I") and len(a) > 2 and a[2] != "{":
             a = "/I" + wp(a[2:])
-        elif a[:3] in ("/Fa", "/Fo") and len(a) > 3:
+        elif a[:3] in ("/Fa", "/Fo", "/Fp") and len(a) > 3:
             a = a[:3] + wp(a[3:])
         elif a[:1] not in "/-" or os.path.isfile(a):   # a source: an absolute path here starts with "/" like an option
             a = wp(a)

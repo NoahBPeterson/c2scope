@@ -1143,6 +1143,46 @@ options:
 
 Tests: tests/probes/c2force_derive.py (99 checks on 14.00, offline and compiled on tests/data/c2force/sched.c).
 
+## Big functions: cheap units, parallel searches, region scoring, follow-ups (2026-12-08)
+
+Mount & Blade Agent::move_step (5,758 bytes, 1,794 instructions, 200 basic blocks) took 55 minutes and 155 compiles to end
+STUCK at bdiff 1,244 with nothing to act on. Four changes, each behind an option; small functions behave as before.
+
+**Cheap units (`--cheap auto|full|pch|trim|pch+trim`, tools/c2fcheap.py).** Trial compiles of a derive use a cheapunit
+unit (the one rwsweep's `--cheap` uses): a precompiled header of the text before the function and / or the definitions
+it does not reach removed. A unit is taken only after its compile of the base matches the full unit's: the function's
+code bytes, the offsets of its relocations, the registered values' names, and the frame elements' and temporaries'
+names. Names matter because a directive names them: `_var$119076` is a scope counter the precompiled header keeps, but
+`$T185919` counts the code generated for the functions before this one, which a cheap unit does not generate. When every
+`$T` differs by one constant the unit is taken with that **delta** (`# unit: ... its $T temporaries are the full unit's
++1912`); the run works in the cheap names, directive files it is given are translated to them, and what it leaves
+(the written file, KEEP/forced) is translated back. `trim` units shift scope numbers and are refused. KEEP/base and
+KEEP/forced are always the full unit. `# unit trial:` lines report each candidate, `--json` `cheap`. Replays of a
+file (no derive) and `--run` use the full unit.
+
+**`--jobs N`.** The pair trials (the next N pairs compile together; one made stale by a kept pair is discarded) and the
+reg-web, fpreg, spill, prio, colour-membership and riscify searches (`spec_scan`: the next N moves are evaluated on the
+same state and taken in order; after a keep the rest of the batch is evaluated again) run in parallel with the serial
+result. Each parallel worker has its own trial directory.
+
+**Region scoring (`--score auto|whole|regions`, tools/c2fregions.py).** Whole-function bdiff lets a few dozen missing
+instructions decide every search. Regions are the original's basic blocks, aligned once against ours (masked shapes).
+At the unforced compile a block is *shape-equal* (the same mnemonics in the same order), *order-only* (the same
+multiset) or *structural*. A trial's score is the sum over blocks of bdiff and rdiff of the block's instructions;
+a block worse than unforced counts double (a directive that fixes one block and breaks another is not kept for the
+first); a structural block counts its unforced score (frozen) unless a choice (a spill, an x87 choice) makes it
+shape-equal. `auto`: regions from 500 original instructions when there are both kinds of block. The verdict stays the
+whole function's. The report: `# regions: N of M regions shape-equal when forced (K at the unforced compile) ... L of
+those exact; S structural`, the structural spans with the original's address ranges and instruction counts, and the
+STUCK verdict says `forced-equal except structure: ... of ... regions exact`. Classification of the report is made on the
+forced listing (a spill can make a block shape-equal), the searches' on the base.
+
+**Follow-ups (`--follow auto|on|off`, tools/c2ffollow.py).** On a STUCK end under a derive: slotwant `--want with:A,B` for
+the slot moves skipped as a `cjoin` conflict (at most `--follow-cap` 3, its levers printed), and, when the residual has
+`icount`, icount with its runs sorted into the structural spans (extra by our offset, missing by original address,
+with source lines). `--follow-time` (600 s) bounds both; a failure is a printed line. Later rounds and the prio guard's
+no-prio twin skip it.
+
 ## Return values: the void / eax review (audit R1, 2026-12-01)
 
 A forced choice also decides things our source leaves open. **In a function our source declares `void`, a

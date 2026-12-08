@@ -1681,8 +1681,8 @@ def build_pch(u, d, cl):
         open(src, "w").write(source)
         if os.path.exists(u.pch):
             os.remove(u.pch)
-        rc, out = c2trace.run_tool(["/nologo", "/c", "/O2"] + cl + ["/Yc", "/Fp" + u.pch] + cheapunit.ZM +
-                                   ["/Fo" + os.path.join(d, "pch.obj"), src])
+        rc, out = c2trace.run_pch(["/nologo", "/c", "/O2"] + cl + ["/Yc", "/Fp" + u.pch] + cheapunit.ZM +
+                                  ["/Fo" + os.path.join(d, "pch.obj"), src])
         if rc or not os.path.exists(u.pch):
             raise RuntimeError("the precompiled header did not build (rc %d): %s" % (rc, tsweep.cl_errors(out)))
     cheapunit.build_pch(u, yc, log=lambda m: print("unit trial: %-8s %s" % (u.kind, m), flush=True))

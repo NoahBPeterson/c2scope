@@ -65,6 +65,25 @@ prio guard          a derive with prio (a default kind) that keeps a prio line a
                     lines apply (`# pair kept: ...`). A kept reg line refused `interferes` is tried with the move of
                     the value holding its register (a swap). --json `pairs`: {n, tried, kept, stages}
 
+--cheap MODE        a derive's trial compiles use a cheaper unit (tools/c2fcheap.py; cheapunit.py as rwsweep's --cheap): a
+                    precompiled header of the text before the function (pch) and / or the definitions it does not
+                    reach removed (trim). MODE: auto (default), full, pch, trim, pch+trim. A unit is used only when its
+                    base compile has the full unit's code bytes, relocations and element names (`$T` numbers may move
+                    by one constant, translated at the run's edges); else the full unit. KEEP/base and KEEP/forced are
+                    always the full unit. `# unit trial:` lines say what each candidate did; --json `cheap`.
+--jobs N            traced compiles at once (default 2): the first unforced traces, drop_worse's trials, the pair
+                    trials and every per-kind search (reg web, fpreg, spill, prio, colour membership, riscify), whose
+                    next N trials compile together and are taken in the serial order
+--score MODE        auto (default), whole, regions: what a trial is judged on. regions (tools/c2fregions.py): the
+                    original's basic blocks, each scored on its own; a block with other mnemonics than ours (structural)
+                    keeps its unforced score, one worse than unforced counts double. auto: regions from 500 original
+                    instructions when the base compile has both kinds of block. The verdict stays the whole function's.
+                    The report gets `# regions:` lines (N of M regions shape-equal, K exact, the structural ones with
+                    the original's address ranges) and the STUCK verdict says how much is forced-equal except structure.
+--follow MODE       auto (default: on under a derive), on, off: on a STUCK end, slotwant for the slot moves skipped as a
+                    cjoin conflict (--follow-cap N wants, 3) and icount when the residual has icount, its runs sorted
+                    into the structural regions (--follow-time SEC in all, 600). tools/c2ffollow.py; --json `follow`.
+
 --json FILE         the run's record as JSON (verdict, exit status, bdiff / rdiff, eligibility counts, residual class,
                     kinds that ran, compiles, seconds, one entry per round, source_levers), written however the run
                     ends
@@ -91,7 +110,7 @@ missing return value or argument. An x64 run (cl 17.00) ends 0, or 7 for the sam
 Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
 source exists for them. Do not submit or land it as a match.
 """
-import argparse, bisect, collections, difflib, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, bisect, collections, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2regs, tsweep, msvc
 
@@ -134,6 +153,42 @@ def pmap(fn, items):
     import concurrent.futures as cf
     with cf.ThreadPoolExecutor(max_workers=min(JOBS[0], len(items))) as ex:
         return list(ex.map(fn, items))
+
+
+_TRIAL_NO = iter(range(1, 10 ** 9))
+
+
+def pmap_trials(fn, items):
+    """pmap for trial compiles whose searches name a directory by a counter they bump themselves (`t%d` % cnt[0],
+    not safe from two threads): each parallel worker compiles in a directory of its own under that name (TLS.sub)."""
+    items = list(items)
+    if JOBS[0] <= 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+
+    def run(x):
+        TLS.sub = "p%d" % next(_TRIAL_NO)
+        try:
+            return fn(x)
+        finally:
+            TLS.sub = None
+    return pmap(run, items)
+
+
+def spec_scan(items, evaluate, take):
+    """A greedy search's loop with up to --jobs trials compiled at once. Serially: for each item, r = evaluate(item),
+    then take(item, r), which keeps the item (and says so: True) when it improves on what is kept. Here the next
+    JOBS items are evaluated together, all against the state as it is; they are then taken in order, and after one is
+    kept (True: the state moved) the rest of that batch is evaluated again against the new state, so the result is the
+    serial one: only the waiting is shared, and a kept move costs the batch's other compiles. evaluate(item) must
+    read the kept state when it runs (not before) and return what take needs (None: nothing to take)."""
+    items = list(items)
+    i = 0
+    while i < len(items):
+        batch = items[i:i + max(1, JOBS[0])]
+        for it, r in zip(batch, pmap_trials(evaluate, batch)):
+            i += 1
+            if take(it, r):
+                break
 
 
 def out_of_time():
@@ -183,7 +238,7 @@ def pair_stage(what, cands, best, trial, say=print, partners=(), text=None, comp
     if not pairs:
         return [], best
     PAIRSTAT["stages"] += 1
-    added, tried, stop, memo = [], [0], None, {}
+    added, tried, stop, memo, pre = [], [0], None, {}, {}
 
     def run(units):
         k = repr(list(units))              # (an order unit holds its chain as a list)
@@ -194,11 +249,35 @@ def pair_stage(what, cands, best, trial, say=print, partners=(), text=None, comp
                 return "budget"
             tried[0] += 1
             progress("pair trial %d (%s): %s" % (tried[0], what, " + ".join(text(u) for u in units[len(added):])))
-            memo[k] = trial(list(units))
+            memo[k] = pre.pop(k) if k in pre else trial(list(units))
         return memo[k]
-    for a_, b_ in pairs:
-        if a_ in added or b_ in added or (compat and any(not compat(x, y) for x in added for y in (a_, b_))):
+
+    def skip(p):
+        a_, b_ = p
+        return a_ in added or b_ in added or bool(compat and any(not compat(x, y) for x in added for y in (a_, b_)))
+
+    def prefetch(at):
+        """--jobs > 1: the pair trials the loop will reach next (pairs[at:], on top of what is kept now) compiled
+        together. They are the serial ones; one that a kept pair makes stale (its `added` differs) is not used."""
+        if JOBS[0] <= 1:
+            return
+        todo, seen = [], set()
+        for p in pairs[at:]:
+            if len(todo) >= JOBS[0] or tried[0] + len(todo) >= cap:
+                break
+            k = repr(list(added + list(p)))
+            if skip(p) or k in memo or k in pre or k in seen:
+                continue
+            seen.add(k)
+            todo.append((k, added + list(p)))
+        if len(todo) > 1 and not out_of_time():
+            for (k, _u), r in zip(todo, pmap_trials(lambda t: trial(list(t[1])), todo)):
+                pre[k] = r
+    for at, (a_, b_) in enumerate(pairs):
+        if skip((a_, b_)):
             continue
+        if repr(list(added + [a_, b_])) not in pre and repr(list(added + [a_, b_])) not in memo:
+            prefetch(at)
         r = run(added + [a_, b_])
         if r in ("cap", "budget") or r is None:
             stop = r or "cap"
@@ -218,6 +297,7 @@ def pair_stage(what, cands, best, trial, say=print, partners=(), text=None, comp
                                                   fmt_score(sc), alone_))
         PAIRSTAT["kept"].extend(text(u) for u in keep_)
         added += keep_
+        pre.clear()                                 # (trials made on the old `added` are stale)
         best = sc
     PAIRSTAT["tried"] += tried[0]
     pairs_json()
@@ -317,9 +397,21 @@ def parse_force(text):
     return m.group(1), m.group(2)
 
 
+def cheap_names(text):
+    """A given file's text in the names of the cheap unit in use (c2fcheap.to_cheap); as it is when there is none."""
+    m = sys.modules.get("c2fcheap")
+    return m.to_cheap(text) if m else text
+
+
+def file_text_lines(path):
+    """open(path)'s lines, in the cheap unit's names when one is in use."""
+    with open(path) as f:
+        return cheap_names(f.read()).splitlines(True)
+
+
 def read_directives(path):
     out = []
-    for ln in open(path):
+    for ln in file_text_lines(path):
         ln = re.sub(r"\s#.*", "", ln).strip()
         if not ln or ln.startswith("#"):
             continue
@@ -597,7 +689,7 @@ def reg_cascade(src, cl, keep, func, fname, asm_vs, fn0, asm0, dirs, mine, other
         progress("reg cascade %d: %s" % (n[0], what))
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "regcascade%d" % n[0]), func, list(ds), list(other))
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), pick_func(rows_of(log, func), func), L
+        return pscore(L, orig), pick_func(rows_of(log, func), func), L
     sc, fn1, L1 = run(dirs, "the derived reg lines")
     if fn1 is None:
         return dirs, []
@@ -702,7 +794,7 @@ def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, 
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "k%s%d" % (re.sub(r"\W", "_", var), cnt[0])), func, dirs,
                                   [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+        return pscore(L, orig), log
 
     def score(lines):
         return score_log(lines)[0]
@@ -710,25 +802,40 @@ def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, 
     say("# %s web search: %d colouring(s) (%s), %s want %s; with the other lines bdiff %d rdiff %d" % (
         var, len(cols), " ".join(r["out"] for r in cols), "stretches" if var in KSEG else "the differing votes",
         " ".join("%s:%d" % x for x in want.most_common()), best[0], best[1]))
-    for k in range(1, len(cols) + 1):
-        for reg, _n in want.most_common():
-            if len(tried) >= cap:
-                break
-            if reg == cols[k - 1]["out"]:
-                continue
-            if out_of_time():
-                skip_for_budget("the rest of the %s web search" % var)
-                return kept
-            tried.append((k, reg))
-            nm = var if len(cols) == 1 else "%s#%d" % (var, k)
-            line = "reg %s %s %s" % (fname, nm, reg)
-            sc = score(list(given) + ["reg %s %s %s" % d for d in kept] + [line])
-            if sc < best:
-                kept.append((fname, nm, reg))
-                best = sc
-                say("#   reg %s %s %s   (bdiff %d rdiff %d)" % (fname, nm, reg, sc[0], sc[1]))
-                break
-            alone.append((sc, line))
+    items = [(k, reg) for k in range(1, len(cols) + 1) for reg, _n in want.most_common()
+             if reg != cols[k - 1]["out"]][:cap]
+    done_k, stop = set(), []
+
+    def ev_kw(c):
+        k, reg = c
+        if k in done_k:                         # a line for this colouring kept: its other registers are not tried
+            return None
+        if out_of_time():
+            stop.append(1)
+            return None
+        nm = var if len(cols) == 1 else "%s#%d" % (var, k)
+        line = "reg %s %s %s" % (fname, nm, reg)
+        return nm, line, score(list(given) + ["reg %s %s %s" % d for d in kept] + [line])
+
+    def take_kw(c, r):
+        nonlocal best
+        if r is None:
+            return False
+        k, reg = c
+        nm, line, sc = r
+        tried.append(c)
+        if sc < best:
+            kept.append((fname, nm, reg))
+            best = sc
+            done_k.add(k)
+            say("#   reg %s %s %s   (bdiff %d rdiff %d)" % (fname, nm, reg, sc[0], sc[1]))
+            return True
+        alone.append((sc, line))
+        return False
+    spec_scan(items, ev_kw, take_kw)
+    if stop:
+        skip_for_budget("the rest of the %s web search" % var)
+        return kept
     # two colourings that only move together (each refused or worse alone: they trade registers): pairs of the lines
     # not kept, the closest alone first, two different colourings each, on top of the lines kept
     kd = {d[1].partition("#")[2] for d in kept}
@@ -1702,10 +1809,18 @@ def trial_crash(out, rc, keep, path, func, stem):
     return "", asm, os.path.join(keep, stem + ".obj")
 
 
-def compile_one(src, cl, keep, func, directives=None, more=()):
+TLS = threading.local()             # .sub: a parallel trial's own directory under the caller's keep (pmap_trials)
+
+
+def compile_one(src, cl, keep, func, directives=None, more=(), full=False):
     """A traced regs compile; with directives (reg tuples, then `more`: whole slot / order lines), forced.
+    full: the whole unit even when a cheap unit is in use (c2fcheap; the result's own compile).
     -> (log, asm path, obj path)."""
+    if getattr(TLS, "sub", None):       # a trial running beside others: its own directory, whatever the search names
+        keep = os.path.join(keep, TLS.sub)
     os.makedirs(keep, exist_ok=True)
+    if full and sys.modules.get("c2fcheap"):     # the lines are in the cheap unit's names: the full unit's are its own
+        more = [sys.modules["c2fcheap"].to_full(x) for x in more]
     path = False                    # the directive file goes to run_trace, not through the environment: compile_one
     if directives is not None:      # runs from threads (pmap: drop_worse's and trim_partly's trials)
         path = os.path.join(keep, "c2force.txt")
@@ -1713,7 +1828,12 @@ def compile_one(src, cl, keep, func, directives=None, more=()):
             f.write("# c2force directives (docs/c2/c2force.md): reg FUNC VAR REG\n")
             f.writelines("reg %s %s %s\n" % d for d in directives)
             f.writelines(dll_line(x) + "\n" for x in more)
-    _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=keep, quiet=True, force=path)
+    if full:
+        import c2fcheap
+        with c2fcheap.full():
+            _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=keep, quiet=True, force=path)
+    else:
+        _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=keep, quiet=True, force=path)
     if rc:
         if "# log cap reached" in log[-300:]:
             out += "\n# log cap reached (C2TRACE_MAXLOG_MB): c2 wrote more trace than the cap allows\n"
@@ -1817,7 +1937,7 @@ def parse_slot(text):
 def read_more(path):
     """The slot / order / scratch directives of a C2FORCE file: {kind: [fields after the kind]}."""
     out = collections.defaultdict(list)
-    for ln in open(path):
+    for ln in file_text_lines(path):
         ln = re.sub(r"\s#.*", "", ln).strip()
         f = ln.split()
         if not f or f[0] not in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin",
@@ -1981,6 +2101,8 @@ def derive_slots(s, res, asm, asm_vs, model=True):
                 why = ("the original has it at %d with %s (%d bytes at %d), which ours keeps live at the same time (the "
                        "original shares that slot: one variable or a scope there, a source lever; `cjoin` is refused "
                        "conflict; slotwant --want with:%s,%s)" % (o, hn, hs, hit[1], nm, hn))
+                import c2ffollow
+                c2ffollow.note_conflict(nm, hn, o)
             else:
                 # A partial overlap is no colouring at all: a colour's members share its base, so two elements at
                 # different offsets whose bytes meet are in different colours that overlap. The original's element
@@ -1991,6 +2113,10 @@ def derive_slots(s, res, asm, asm_vs, model=True):
                 mates = [c2slots_ename(s, j) for j, v in om.items() if v[0] == lo_o and c2slots_ename(s, j) != lo]
                 wants = " ".join((["--want frame=%d" % oi["frames"][1]] if (oi.get("frames") or (0, 0))[1] else []) +
                                  (["--want with:%s,%s" % (lo, mates[0])] if mates else [])) or "--diag"
+                import c2ffollow
+                if mates:
+                    c2ffollow.note_conflict(lo, mates[0], lo_o, ["frame=%d" % oi["frames"][1]]
+                                            if (oi.get("frames") or (0, 0))[1] else [])
                 why = ("the original has it at %d and %s (%d bytes) at %d: their bytes overlap at different offsets, "
                        "which no colouring makes (a colour's members share its base; not a `cjoin`, and ours keeps "
                        "them live at the same time); the original's %s is at most %d bytes (ours %d): its type or "
@@ -2287,26 +2413,39 @@ def derive_member_search(src, cl, keep, func, fname, asm_vs, cands, given, say=p
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "m%d" % cnt[0]), func, dirs,
                                   [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+        return pscore(L, orig), log
 
     def score(lines):
         return score_log(lines)[0]
     best = score(list(given))
     say("# colour membership search: %d candidate(s); with the other lines bdiff %d rdiff %d" % (len(cands), best[0],
                                                                                                  best[1]))
-    for kind, rest, note in cands[:cap]:
+    stop = []
+
+    def ev_mb(c):
+        kind, rest, note = c
         if out_of_time():
-            skip_for_budget("the rest of the colour membership search")
-            break
+            stop.append(1)
+            return None
+        return score(list(given) + colour_lines(kept) + ["%s %s %s" % (kind, fname, rest)])
+
+    def take_mb(c, sc):
+        nonlocal best
+        kind, rest, note = c
+        if sc is None:
+            return False
         tried.append(rest)
-        sc = score(list(given) + colour_lines(kept) + ["%s %s %s" % (kind, fname, rest)])
         if sc < best:
             kept.append((fname, kind, rest))
             best = sc
             say("#   %s %s %s   (%s; bdiff %d rdiff %d)" % (kind, fname, rest, note, sc[0], sc[1]))
-        else:
-            say("#   not kept: %s %s   (%s; bdiff %d rdiff %d)" % (kind, rest, note, sc[0], sc[1]))
-            alone.append((sc, "%s %s %s" % (kind, fname, rest)))
+            return True
+        say("#   not kept: %s %s   (%s; bdiff %d rdiff %d)" % (kind, rest, note, sc[0], sc[1]))
+        alone.append((sc, "%s %s %s" % (kind, fname, rest)))
+        return False
+    spec_scan(cands[:cap], ev_mb, take_mb)
+    if stop:
+        skip_for_budget("the rest of the colour membership search")
     more, best = search_pairs("colour membership search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])],
                               lambda: list(given) + colour_lines(kept), best, score_log, say=say)
     return kept + [(fname, x.split()[0], x.split(None, 2)[2]) for x in more]
@@ -2683,8 +2822,20 @@ def forced_score(src, cl, keep, func, fname, orig, dirs, sdirs, cdirs, odirs, kd
         colour_lines(kdirs) + swap_lines(xdirs)
     log, asm, _ = compile_one(src, cl, keep, func, list(dirs), more)
     L = tsweep.listing_instrs(asm, fname)
-    sc = tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)
+    sc = pscore(L, orig)
     return (sc, log) if with_log else sc
+
+
+SCORER = [None]         # c2fregions.Regions when --score regions is in use (tools/c2fregions.py)
+
+
+def pscore(L, orig):
+    """(bdiff, rdiff) a search judges one trial's listing by: the whole function's (tsweep), or region by region
+    (--score regions). The searches compare these; the verdict is always the whole function's bdiff."""
+    r = SCORER[0]
+    if r is not None and len(orig) == len(r.orig):
+        return r.score(L)
+    return tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)
 
 
 KINDS = ("reg", "slot", "scratch", "order", "colour", "swap")     # the order compile_one / forced_score number them in
@@ -3651,7 +3802,7 @@ def derive_flow(src, cl, keep, func, fname, asm_vs, ldirs, given, keep_root, cap
         set_flow(lines, keep_root)
         lg, asm_, _ = compile_one(src, cl, os.path.join(keep, sub or "t%d" % n[0]), func, regs, rest + order_lines(od))
         L = tsweep.listing_instrs(asm_, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), lg
+        return pscore(L, orig), lg
 
     def regions(lines, sub):
         set_flow(lines, keep_root)
@@ -3662,7 +3813,7 @@ def derive_flow(src, cl, keep, func, fname, asm_vs, ldirs, given, keep_root, cap
 
     # the flowlog compile forces nothing more than the given lines: its listing is theirs
     L0 = tsweep.listing_instrs(asm, fname)
-    best, blog = (tsweep.bdiff(L0, orig), tsweep.rdiff(L0, orig)), log
+    best, blog = pscore(L0, orig), log
     say("#   with the given lines: bdiff %d rdiff %d" % best)
     tried, left, stop, before = 0, [], None, None
     for c, why, dist in ranked:
@@ -4380,7 +4531,7 @@ def derive_spill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, say=pr
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "s%d" % cnt[0]), func, dirs,
                                   [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+        return pscore(L, orig), log
 
     def score(lines):
         return score_log(lines)[0]
@@ -4392,18 +4543,29 @@ def derive_spill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, say=pr
     say("# spill search: %d value(s) the original keeps in memory where we have a register (memory/register votes: %s); with the other "
         "kinds bdiff %d rdiff %d" % (len(cand), " ".join("%s:%d/%d" % (x, v[x][0], v[x][1]) for x in cand[:cap]) or "-",
                                      best[0], best[1]))
-    for x in cand[:cap]:
+    stop = []
+
+    def ev_sp(x):
         if out_of_time():
-            skip_for_budget("the rest of the spill search")
-            break
+            stop.append(1)
+            return None
+        return score(list(given) + ["spill %s %s" % (fname, y) for y in kept] + ["spill %s %s" % (fname, x)])
+
+    def take_sp(x, sc):
+        nonlocal best
+        if sc is None:
+            return False
         tried.append(x)
-        sc = score(list(given) + ["spill %s %s" % (fname, y) for y in kept] + ["spill %s %s" % (fname, x)])
         if sc < best:
             kept.append(x)
             best = sc
             say("#   spill %s %s   (bdiff %d rdiff %d)" % (fname, x, sc[0], sc[1]))
-        else:
-            alone.append((sc, "spill %s %s" % (fname, x)))
+            return True
+        alone.append((sc, "spill %s %s" % (fname, x)))
+        return False
+    spec_scan(cand[:cap], ev_sp, take_sp)
+    if stop:
+        skip_for_budget("the rest of the spill search")
     more, best = search_pairs("spill search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])],
                               lambda: list(given) + ["spill %s %s" % (fname, y) for y in kept], best, score_log, say=say)
     return [(fname, x, "spill") for x in kept + [m.split()[2] for m in more]]
@@ -4465,7 +4627,7 @@ def derive_unspill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, asm0
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "u%d" % cnt[0]), func, dirs,
                                   [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+        return pscore(L, orig), log
 
     def score(lines):
         return score_log(lines)
@@ -4771,7 +4933,7 @@ def derive_fpreg(src, cl, keep, func, fname, asm_vs, fn, given, say=print, cap=1
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % cnt[0]), func, dirs,
                                   [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+        return pscore(L, orig), log
 
     def score(lines):
         return score_log(lines)[0]
@@ -4784,20 +4946,33 @@ def derive_fpreg(src, cl, keep, func, fname, asm_vs, fn, given, say=print, cap=1
     say("# fpreg search: %d x87 value(s) c2 left off the stack or cut (st: %s), %d it kept there (mem: %s); with the other "
         "kinds bdiff %d rdiff %d" % (nst, " ".join(v for v, w in cand if w == "st") or "-", len(cands) - nst,
                                      " ".join(v for v, w in cand if w == "mem") or "-", best[0], best[1]))
-    for v, w in cand:
+    stop = []
+
+    def ev_fp(c):
+        v, w = c
         if any(x == v.partition("#")[0] for x, _ in kept):     # the plain name kept: it covers VAR#k already
-            continue
+            return None
         if out_of_time():
-            skip_for_budget("the rest of the fpreg search")
-            break
+            stop.append(1)
+            return None
+        return score(list(given) + ["fpreg %s %s %s" % (fname, x, y) for x, y in kept] + ["fpreg %s %s %s" % (fname, v, w)])
+
+    def take_fp(c, sc):
+        nonlocal best
+        v, w = c
+        if sc is None:
+            return False
         tried.append(v)
-        sc = score(list(given) + ["fpreg %s %s %s" % (fname, x, y) for x, y in kept] + ["fpreg %s %s %s" % (fname, v, w)])
         if sc < best:
             kept.append((v, w))
             best = sc
             say("#   fpreg %s %s %s   (bdiff %d rdiff %d)" % (fname, v, w, sc[0], sc[1]))
-        else:
-            alone.append((sc, "fpreg %s %s %s" % (fname, v, w)))
+            return True
+        alone.append((sc, "fpreg %s %s %s" % (fname, v, w)))
+        return False
+    spec_scan(cand, ev_fp, take_fp)
+    if stop:
+        skip_for_budget("the rest of the fpreg search")
     # two values that only go on the stack (or into memory) together; one value's two lines never pair
     more, best = search_pairs("fpreg search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])
                                                if not any(x.split()[2].partition("#")[0] == y.partition("#")[0]
@@ -5083,7 +5258,7 @@ def derive_prio(src, cl, keep, func, fname, asm_vs, fn, dirs, mine, other, say=p
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % cnt[0]), func, rl,
                                   [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+        return pscore(L, orig), log
 
     cur, kept, alone = list(dirs), [], []
 
@@ -5092,13 +5267,24 @@ def derive_prio(src, cl, keep, func, fname, asm_vs, fn, dirs, mine, other, say=p
     best = score_log(lines(cur, []))[0]
     say("# prio search: %d register line(s) a pop order may explain (%s); with the other lines bdiff %d rdiff %d" % (
         len(cands), "; ".join(p.split(None, 2)[2] for _, p in cands), best[0], best[1]))
-    for d, p in cands:
+    stop = []
+
+    def ev_pr(c):
+        d, p = c
         if out_of_time():
-            skip_for_budget("the rest of the prio search")
-            break
+            stop.append(1)
+            return None
         trial = [x for x in cur if x != d]
         ls = lines(trial, kept + [p])
         sc, log = score_log(ls)
+        return trial, ls, sc, log
+
+    def take_pr(c, r):
+        nonlocal cur, best
+        if r is None:
+            return False
+        d, p = c
+        trial, ls, sc, log = r
         held = did_apply(log, dll_order(ls).index(p))
         if held and sc <= best:
             say("#   %s   (in place of `reg %s %s %s`: bdiff %d rdiff %d)" % (p, d[0], d[1], d[2], sc[0], sc[1]))
@@ -5110,8 +5296,12 @@ def derive_prio(src, cl, keep, func, fname, asm_vs, fn, dirs, mine, other, say=p
             if same:
                 say("#     (now c2's own choice, left out: %s)" % "; ".join("reg %s %s %s" % x for x in same))
                 cur = [x for x in cur if x not in same]
-        else:
-            alone.append((sc, p))
+            return True
+        alone.append((sc, p))
+        return False
+    spec_scan(cands, ev_pr, take_pr)
+    if stop:
+        skip_for_budget("the rest of the prio search")
     more, best = search_pairs("prio search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])],
                               lambda: lines(cur, kept), best, score_log, say=say,
                               compat=lambda a_, b_: a_[0].split()[2] != b_[0].split()[2])
@@ -5241,23 +5431,35 @@ def derive_riscify(src, cl, keep, func, fname, asm_vs, given, say=print, cap=6):
         log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % cnt[0]), func, rl,
                                   [x for x in lines if not x.startswith("reg ")])
         L = tsweep.listing_instrs(asm, fname)
-        return (tsweep.bdiff(L, orig), tsweep.rdiff(L, orig)), log
+        return pscore(L, orig), log
     best = score_log(list(given))[0]
     say("# riscify search: %d GetReg call(s) whose split has another register than the original's (%s); with the "
         "other lines bdiff %d rdiff %d" % (len(cand), "; ".join(x.split(None, 2)[2] for x in cand), best[0], best[1]))
     kept, alone = [], []
-    for x in cand:
+    stop = []
+
+    def ev_ri(x):
         if out_of_time():
-            skip_for_budget("the rest of the riscify search")
-            break
+            stop.append(1)
+            return None
         ls = list(given) + kept + [x]
-        sc, log = score_log(ls)
+        return score_log(ls) + (ls,)
+
+    def take_ri(x, r):
+        nonlocal best
+        if r is None:
+            return False
+        sc, log, ls = r
         if sc < best and did_apply(log, dll_order(ls).index(x)):
             kept.append(x)
             best = sc
             say("#   %s   (bdiff %d rdiff %d)" % (x, sc[0], sc[1]))
-        else:
-            alone.append((sc, x))
+            return True
+        alone.append((sc, x))
+        return False
+    spec_scan(cand, ev_ri, take_ri)
+    if stop:
+        skip_for_budget("the rest of the riscify search")
     more, best = search_pairs("riscify search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])],
                               lambda: list(given) + kept, best, score_log, say=say,
                               compat=lambda a_, b_: a_[0].split()[2] != b_[0].split()[2])
@@ -7221,8 +7423,7 @@ def directive_text(line):
 
 def file_lines(path):
     """The directive lines of a C2FORCE file (directive_text), in order."""
-    with open(path) as f:
-        return [x for x in map(directive_text, f) if x]
+    return [x for x in map(directive_text, file_text_lines(path)) if x]
 
 
 # --target upstream4: what spore-decomp's replay reads (tools/c2force/c2force.py and its vendored c2trace.c). Under it
@@ -7294,17 +7495,16 @@ def dropped_lines(path):
     lines and how the file left it out first. A derive given the file does not derive them again (audit C5, C6: a
     round re-derived the slot lines the previous round had refused)."""
     out, cur = [], None
-    with open(path) as f:
-        for ln in f:
-            m = DROPPED_RE.match(ln.rstrip("\n"))
-            if m:
-                how = ln[2:ln.index(": " + m.group(1))]
-                cur = (directive_text(m.group(1)), ["%s in %s" % (how, os.path.basename(path))])
-                out.append(cur)
-            elif cur is not None and ln.startswith("#   "):
-                cur[1].append(ln[4:].rstrip("\n"))
-            else:
-                cur = None
+    for ln in file_text_lines(path):
+        m = DROPPED_RE.match(ln.rstrip("\n"))
+        if m:
+            how = ln[2:ln.index(": " + m.group(1))]
+            cur = (directive_text(m.group(1)), ["%s in %s" % (how, os.path.basename(path))])
+            out.append(cur)
+        elif cur is not None and ln.startswith("#   "):
+            cur[1].append(ln[4:].rstrip("\n"))
+        else:
+            cur = None
     return [(x, w) for x, w in out if x]
 
 
@@ -7625,8 +7825,9 @@ def run_prio_guard(a, tool, cl, ap, asked):
             sys.stdout.flush()
             with open(os.path.join(g, "noprio.txt"), "w") as out:
                 rB = subprocess.run(me + argsB + ["--derive", ",".join(kinds), "--keep", kB, "--json", jB,
-                                                  "--write-directives", wB, "--"] + cl, env=env, stdout=out,
-                                    stderr=subprocess.STDOUT)
+                                                  "--write-directives", wB, "--"] + cl,
+                                    env=dict(env, C2FORCE_NO_FOLLOW="1"),     # (the prio run's follow-ups stand)
+                                    stdout=out, stderr=subprocess.STDOUT)
             recB, _ = _guard_rec(jB, wB)
             scB = (recB.get("bdiff"), recB.get("rdiff") or 0)
             guard["twin"] = dict(bdiff=scB[0], rdiff=scB[1], verdict=recB.get("verdict"), exit=rB.returncode)
@@ -7819,6 +8020,116 @@ class HintBuild:
         return getattr(self.out, name)
 
 
+REGION_MIN = 500        # --score auto: regions from this many instructions of the original (tools/c2fregions.py)
+
+
+def cheap_unit(a, src, cl, keep, inl_on, t_base, base_rows):
+    """--cheap: choose a verified cheap unit for the derive's trial compiles (tools/c2fcheap.py) and route every
+    compile of `src` through it. The base compile (full, just made) is what a unit must reproduce."""
+    JSON["cheap"] = dict(mode=a.cheap, unit="full")
+    c2fcheap_off()
+    if a.cheap == "full" or a.run or not (a.asm_vs and (a.derive or not (a.directives or a.force))):
+        return                  # (a replay of a file is one compile: nothing to save)
+    if a.cheap not in ("auto", "pch", "trim", "pch+trim"):
+        sys.exit("c2force: --cheap %s: auto, full, pch, trim or pch+trim" % a.cheap)
+    import c2fcheap
+    fname = a.func
+    base_asm = os.path.join(keep, "base", os.path.splitext(os.path.basename(src))[0] + ".asm")
+
+    def compile_fn(path, extra, d):
+        r = compile_one(path, cl + list(extra), d, a.func, [] if inl_on else None, ["inlinelog *"] if inl_on else ())
+        return r[0], r[1]
+
+    def rows_fn(log):
+        f = pick_func(rows_of(log, a.func), a.func)
+        return [r["name"] for r in (f or {}).get("rows", [])]
+    progress("cheap unit (--cheap %s)" % a.cheap)
+    chosen, rep = c2fcheap.choose(a.cheap, src, fname, cl, os.path.join(keep, "cheap"), base_asm, base_rows, compile_fn,
+                                  rows_fn, full_secs=t_base, jobs=JOBS[0])
+    for x in rep:
+        print("# " + x)
+    JSON["cheap"] = dict(mode=a.cheap, unit=chosen.unit.kind if chosen else "full", trials=rep,
+                         delta=list(chosen.delta) if chosen else [0, 0],
+                         secs=round(chosen.secs, 1) if chosen and chosen.secs else None,
+                         full_secs=round(t_base, 1) if t_base else None)
+    if chosen is not None:
+        if t_base and chosen.secs and a.cheap == "auto" and chosen.secs >= 0.8 * t_base:
+            print("# unit: full (the cheapest, %s at %.1f s a compile, is not clearly faster than the full unit's "
+                  "%.1f s)" % (chosen.unit.kind, chosen.secs, t_base))
+            JSON["cheap"]["unit"] = "full"
+            return
+        c2fcheap.install()
+        c2fcheap.ACTIVE[0] = chosen
+
+
+def score_mode(a, asm0, fname, deriving):
+    """--score: whole (tsweep's bdiff / rdiff of the function) or regions (c2fregions: the original's basic blocks
+    scored one by one, structural ones frozen). auto: regions for an original of REGION_MIN or more instructions
+    when the base compile has both shape-equal and structural regions; whole otherwise (small functions, where the
+    whole figure works)."""
+    SCORER[0] = None
+    JSON["score"] = dict(mode="whole", asked=a.score)
+    if not (a.asm_vs and deriving) or a.score == "whole":
+        return
+    orig = tsweep.orig_instrs(a.asm_vs)
+    if a.score == "auto" and len(orig) < REGION_MIN:
+        print("# score: whole function (%d instructions in the original; --score regions scores its basic blocks one "
+              "by one)" % len(orig))
+        return
+    import c2fregions
+    R = c2fregions.Regions(tsweep.listing_instrs(asm0, fname), orig)
+    nstruct = R.kind.count("structural")
+    if a.score == "auto" and (not nstruct or nstruct == len(R.kind)):
+        print("# score: whole function (%d of %d regions structural: nothing to separate)" % (nstruct, len(R.kind)))
+        return
+    SCORER[0] = R
+    JSON["score"] = dict(mode="regions", asked=a.score, regions=len(R.kind), structural=nstruct,
+                         base_score=list(R.score(tsweep.listing_instrs(asm0, fname))))
+    print("# score: regions: the original's %d basic blocks, %d structural at the unforced compile (their score frozen), "
+          "%d scored one by one; a search compares the region score (a block worse than unforced counts double)" % (
+              len(R.kind), nstruct, len(R.kind) - nstruct))
+
+
+def region_report(a, L0, L1, orig):
+    """The per-region summary (tools/c2fregions.py): N of M regions shape-equal, K of those exact when forced, the
+    structural regions with the original's address ranges. Printed for a function of REGION_MIN or more instructions
+    (or whenever --score regions is on); -> the summary dict or None."""
+    R = SCORER[0]
+    if R is None:
+        if a.score == "whole" or len(orig) < REGION_MIN:
+            return None
+        import c2fregions
+        R = c2fregions.Regions(L0, orig)
+    lines, sm = R.lines(L1)
+    for x in lines:
+        print(x)
+    JSON["regions"] = dict(sm, scored_by_searches=bool(SCORER[0]))
+    return sm
+
+
+def written_in_full_names(path):
+    """A run in a cheap unit worked in its `$T` numbers: the file it leaves is in the full unit's (c2fcheap.to_full)."""
+    m = sys.modules.get("c2fcheap")
+    if not (m and m.ACTIVE[0] is not None and any(m.ACTIVE[0].delta)):
+        return
+    with open(path) as f:
+        text = f.read()
+    new = m.to_full(text)
+    if new != text:
+        with open(path, "w") as f:
+            f.write(new)
+        print("# %s: the `$T` temporaries and scope numbers renumbered to the full unit's (the run's lines above carry "
+              "the cheap unit's: $T %+d, scopes %+d)" % ((path,) + tuple(m.ACTIVE[0].delta)))
+
+
+def c2fcheap_off():
+    try:
+        import c2fcheap
+        c2fcheap.ACTIVE[0] = None
+    except ImportError:
+        pass
+
+
 def _main(argv):
     try:                        # one line at a time even into a file or pipe: a derive runs 3..25 minutes (M&B 0x5213d0)
         sys.stdout.reconfigure(line_buffering=True)
@@ -7866,6 +8177,22 @@ def _main(argv):
     ap.add_argument("--jobs", type=int, default=2, help="traced compiles at once (default 2): the derive's first "
                     "unforced traces, and the checks' and trims' independent trials (speculative: a trial made stale "
                     "by an earlier drop is compiled again). --jobs 1 on a host whose cores are all busy")
+    ap.add_argument("--cheap", default="auto", metavar="MODE", help="how the derive's trial compiles are made "
+                    "(tools/c2fcheap.py, cheapunit.py): auto (default: the fastest cheap unit that reproduces the base "
+                    "compile's code bytes, relocations and element names, else the full unit), full, pch (a precompiled "
+                    "header of the text before the function), trim (definitions the function does not reach removed), "
+                    "pch+trim. The result's own compile (KEEP/forced) is always the full unit")
+    ap.add_argument("--score", default="auto", choices=("auto", "whole", "regions"), help="what a derive trial is "
+                    "judged on: whole (the whole function's bdiff, rdiff), regions (only the regions whose instructions "
+                    "are the original's up to registers, slots and order; the others are reported: tools/c2fregions.py) "
+                    "or auto (default: regions for a function of %d or more instructions that has such regions and "
+                    "others, else whole)" % REGION_MIN)
+    ap.add_argument("--follow", default="auto", choices=("auto", "on", "off"), help="what to run on a dead end "
+                    "(tools/c2ffollow.py): slotwant on the slot moves skipped as a cjoin conflict, icount on the "
+                    "structural regions. auto (default): on under a derive")
+    ap.add_argument("--follow-cap", type=int, default=3, metavar="N", help="--follow: at most N slotwant wants (default 3)")
+    ap.add_argument("--follow-time", type=int, default=600, metavar="SEC", help="--follow: stop starting follow-ups "
+                    "after SEC seconds in all (default 600)")
     ap.add_argument("--json", metavar="FILE", help="write the run's record to FILE (JSON): the verdict and exit "
                     "status, bdiff / rdiff, the eligibility counts, the residual class, the kinds that ran, compiles, "
                     "seconds and one entry per round; written however the run ends")
@@ -7889,6 +8216,8 @@ def _main(argv):
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
     SEARCH[0] = False
+    import c2ffollow
+    c2ffollow.reset()
     asked = derive_kinds(a.derive)                 # checked before any compile: a typo stops here
     if a.derive and not a.asm_vs:
         sys.exit("c2force: --derive needs --asm-vs (the original's listing to derive from)")
@@ -7943,11 +8272,15 @@ def _main(argv):
     INLINE_MORE[:] = []
     os.environ.pop("C2FORCE_MORE", None)
     progress("base compile (unforced, regs hooks%s)" % (", every inline site logged" if inl_on else ""))
+    t_base, c_base = time.time(), c2trace.STATS["compiles"]
     log0, asm0, obj0 = compile_one(src, cl, os.path.join(keep, "base"), a.func, [] if inl_on else None,
-                                   ["inlinelog *"] if inl_on else ())
+                                   ["inlinelog *"] if inl_on else (), full=True)
+    t_base = (time.time() - t_base) if c2trace.STATS["compiles"] > c_base else None   # (None: a cache hit)
     fn0 = pick_func(rows_of(log0, a.func), a.func, asm0, a.asm_vs)
     if fn0 is None:
         sys.exit("c2force: no function matching %r was register-allocated" % a.func)
+    cheap_unit(a, src, cl, keep, inl_on, t_base, [r["name"] for r in fn0.get("rows", [])])
+    a.force = [cheap_names(x) for x in a.force]            # (names in the cheap unit's `$T` numbers, when one is in use)
     SEARCH[0] = True                                # from here to the final forced compile: trials (trial_crash)
     del CRASHES[:]
     fname = fn0["name"]
@@ -8079,6 +8412,7 @@ def _main(argv):
             print("# WARNING: the instruction counts differ (the original %d, ours %d): deriving anyway, since a "
                   "forced register can add or drop a save or a copy; still stuck on the count, it is a source or "
                   "pre-allocation difference (`icount.py`, `realize.py`)" % (elig["n_orig"], elig["n_ours"]))
+    score_mode(a, asm0, fname, deriving)
     wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "hold:", "scratch:", "corder:", "cwidth:",
                                                                   "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:", "prio:", "riscify:",
                                                                   "csplit:", "cjoin:", "flowlog:", "inline:", "inlinelog:") +
@@ -8625,7 +8959,7 @@ def _main(argv):
         print("# %d trial(s) crashed c2 and were scored as failed (their directive files above; --json "
               "trial_crashes)" % len(CRASHES))
     log1, asm1, obj1 = compile_one(src, cl, os.path.join(keep, "forced"), a.func, dirs,
-                                   slines + clines + order_lines(odirs) + klines)
+                                   slines + clines + order_lines(odirs) + klines, full=True)
     if "# c2force point -1" in log1 or "# c2force point" not in log1:
         sys.exit("c2force: the traced c2trace.dll did not set up the decision point (old DLL? run `c2trace.py install`)")
     ev, echo = force_log(log1)
@@ -8770,7 +9104,7 @@ def _main(argv):
             progress("verify the written set")
             lv, av, _ = compile_one(src, cl, os.path.join(keep, "verify"), a.func,
                                     [tuple(x.split()[1:4]) for x in final if x.startswith("reg ")],
-                                    [x for x in final if not x.startswith("reg ")])
+                                    [x for x in final if not x.startswith("reg ")], full=True)   # (the forced compile's unit)
             Lv = tsweep.listing_instrs(av, fname)
             if list(Lv) != list(L1_) or tsweep.bdiff(Lv, L1_):
                 print("# WARNING: without the refused / unreached lines the forced code differs (bdiff %d against the "
@@ -8887,6 +9221,9 @@ def _main(argv):
                       "; ".join(SKIPPED))
             print("# where the forced listing differs:")
             show_diff(L1, orig)
+    reg_sum = None
+    if a.asm_vs and not padded and b1_ and deriving:
+        reg_sum = region_report(a, L0, L1, orig)
     if a.run:
         res = run_check(a.run, [obj0, obj1], keep, cl)
         same = res[0] == res[1]
@@ -8924,6 +9261,7 @@ def _main(argv):
     wd = a.write_directives if a.write_directives and os.path.exists(a.write_directives) else None
     if wd:
         review_comments(wd, rr["review"] + cr["review"])
+        written_in_full_names(wd)
     if a.target:
         # the file as the target's replay reads it: long comment lines wrapped, then its limits checked (audit C4)
         if wd:
@@ -8960,9 +9298,18 @@ def _main(argv):
                 report_levers(lv)
                 JSON["source_levers"] = lv if isinstance(lv, str) else [
                     dict(region=r, lever=x, meaning=lever_meaning(x)) for r in sorted(lv) for x in lv[r]]
+    if verdict == "STUCK" and deriving and a.follow != "off" and not a.revise and not os.environ.get("C2FORCE_NO_FOLLOW"):
+        import c2ffollow
+        if c2ffollow.WANTS or "icount" in rc_["classes"]:
+            progress("follow-ups (slotwant on skipped slot moves, icount on the structure left)")
+            JSON["follow"] = c2ffollow.follow(a, src, cl, fname, a.asm_vs, c2trace.c2build.cli_name(), keep,
+                                              rc_["classes"], reg_sum, time.time())
     if verdict:
-        print("# verdict: %s (exit %d)%s" % (verdict, EXIT[verdict], ": bdiff %d, left: %s" % (
-            b1_, ", ".join(rc_["classes"]) or rc_["class"]) if verdict == "STUCK" else ""))
+        print("# verdict: %s (exit %d)%s" % (verdict, EXIT[verdict], ": bdiff %d, left: %s%s" % (
+            b1_, ", ".join(rc_["classes"]) or rc_["class"], "; forced-equal except structure: %d of %d regions exact "
+            "(%d shape-equal, %d structural: %d of %d instructions in the scored regions)" % (
+                reg_sum["exact"], reg_sum["scored"], reg_sum["scored"], reg_sum["structural"], reg_sum["instrs_scored"],
+                reg_sum["instrs"]) if reg_sum else "") if verdict == "STUCK" else ""))
     JSON["verdict"] = verdict or "DONE"
     progress("done")
     print("# kept %s (base/, forced/: logs, listings, objects; forced/c2force.txt: the directives)" % keep)

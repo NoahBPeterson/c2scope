@@ -10,8 +10,12 @@ body's instructions as written, with C names where the block named C variables:
   [ebp+8+4k] -> the parameter a(4+4k)     [ebp-4] -> this (a member function)
   [0xADDR]   -> the global g_ADDR          jumps inside -> labels L_<addr>     call ADDR -> call FUN_<addr>
 
-Used by il2c_lift.unit only when the normal lift refuses an instruction it does not model, in an /Od unit, and the
-body shows no sign of cl's own code (no stack homes other than the parameters and this). Refused otherwise."""
+Used by il2c_lift.unit only when the normal lift refuses an instruction it does not model, and the body shows no sign
+of cl's own code (frame memory and register shares, below). Refused otherwise.
+
+Whether such a source counts is the project's call: spore-decomp takes __asm / _emit / naked only with a
+maintainer's asm-approved label (its AGENTS.md, docs/matching.md). staticbench reports inline-asm matches apart; set
+L2C_ASMBLOCK=0 (whole functions) and L2C_ASMBLK=0 (blocks inside /Od code) to lift without them."""
 import re
 
 import capstone.x86 as X

@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""What c2force runs when a derive ends on a dead end (--follow, on under a derive).
+
+A derive leaves two kinds of dead end that used to end in a hint:
+
+  slot moves skipped as a conflict. The original has two elements in one slot that ours keeps live at the same time
+  (derive_slots' `cjoin is refused conflict; slotwant --want with:A,B`). slotwant answers it: why our packer keeps them
+  apart and which source edits (narrow, share, widen, size) make the original's sharing. The wants are collected as the
+  derive meets them (note_conflict), and slotwant runs on the first few.
+
+  a residual that includes icount: instructions only one side has. No forced choice adds or removes one. icount names,
+  for each extra and missing instruction, the c2 pass that made or dropped it, with the source line. With region
+  scoring (tools/c2fregions.py) the report lists the structural regions with the original's address ranges; the
+  icount runs are sorted into them, so each structural region says what is extra and what is missing there.
+
+Both are bounded: at most --follow-cap slotwant wants (3), --follow-time seconds in all (600), each tool a subprocess
+killed at the time that is left, and a failure of either is a printed line, never the run's failure.
+"""
+import json, os, re, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WANTS = []            # [dict(want, a, b, why)]: slotwant wants from skipped slot moves, in the order met
+
+
+def reset():
+    del WANTS[:]
+
+
+def note_conflict(a, b, offset=None, extra=None):
+    """A slot move skipped as a conflict: the original has `a` and `b` in one slot (offset), ours keeps them live at
+    the same time. extra: other --want arguments to give slotwant with it (`frame=N`)."""
+    key = (a, b)
+    if any((w["a"], w["b"]) == key or (w["b"], w["a"]) == key for w in WANTS):
+        return
+    WANTS.append(dict(a=a, b=b, offset=offset, wants=["with:%s,%s" % (a, b)] + list(extra or ())))
+
+
+def _run(cmd, timeout, env=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=max(5, int(timeout)), env=env or os.environ.copy(),
+                           stdin=subprocess.DEVNULL, errors="replace")
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return -9, "", "did not finish in %d s" % timeout
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if k not in ("C2FORCE", "C2FORCE_MORE")}
+
+
+def slotwant_levers(text, cap=14):
+    """The `## levers` and `## verified` sections of slotwant's output (the source edits and what each did), at most
+    `cap` lines."""
+    out, on = [], False
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            on = ln.startswith(("## levers", "## verified", "## wants"))
+        if on and ln.strip():
+            out.append(ln.rstrip())
+    return out[:cap]
+
+
+def run_slotwant(want, src, cl, func, asm_vs, c2name, keep, timeout, jobs):
+    """slotwant for one want -> (lines to print, record)."""
+    cmd = [sys.executable, os.path.join(HERE, "slotwant.py"), "--c2", c2name, src, "--func", func, "--asm-vs", asm_vs]
+    for w in want["wants"]:
+        cmd += ["--want", w]
+    cmd += ["--max-compiles", "8", "--jobs", str(max(1, jobs)), "--keep", keep, "--"] + list(cl)
+    t0 = time.time()
+    rc, out, err = _run(cmd, timeout, clean_env())
+    rec = dict(want=" ".join("--want " + w for w in want["wants"]), rc=rc, secs=round(time.time() - t0, 1))
+    if rc != 0:
+        why = (err or out).strip().splitlines()[-1:] or ["no output"]
+        return ["#   slotwant --want %s: not run to the end (exit %s: %s)" % (want["wants"][0], rc, why[0][:160])], rec
+    lv = slotwant_levers(out)
+    rec["lines"] = lv
+    return ["#   slotwant %s (%.0f s):" % (" ".join("--want " + w for w in want["wants"]), time.time() - t0)] + \
+        ["#     " + x for x in lv] if lv else ["#   slotwant %s: no lever printed" % want["wants"][0]], rec
+
+
+def run_icount(src, cl, func, asm_vs, c2name, keep, timeout):
+    """icount's report as a dict (its --json), or a string saying why there is none."""
+    jf = os.path.join(keep, "icount.json")
+    os.makedirs(keep, exist_ok=True)
+    if os.path.exists(jf):
+        os.remove(jf)
+    cmd = [sys.executable, os.path.join(HERE, "icount.py"), "--c2", c2name, src, "--func", func, "--asm-vs", asm_vs,
+           "--json", jf, "--allow-local", "--keep", os.path.join(keep, "icount")] + ["--"] + list(cl)
+    rc, out, err = _run(cmd, timeout, clean_env())
+    if rc != 0 or not os.path.exists(jf):
+        return "icount failed (exit %s): %s" % (rc, ((err or out).strip().splitlines() or ["no output"])[-1][:160])
+    try:
+        return json.load(open(jf))
+    except (OSError, ValueError) as e:
+        return "icount's report is unreadable: %s" % e
+
+
+def runs_in_spans(rep, spans):
+    """{span index: [icount run]}: an extra run sits in the span whose our-offset range holds its listing offset, a
+    missing run in the span whose original address range holds its address. -> (dict, [runs in no structural span])."""
+    out, rest = {}, []
+    for r in rep.get("runs", []):
+        hit = None
+        for k, sp in enumerate(spans):
+            if r["kind"] == "extra" and r.get("off") is not None and sp.get("olo") is not None and \
+                    sp["olo"] <= r["off"] <= sp["ohi"]:
+                hit = k
+            elif r["kind"] == "missing" and r.get("va") is not None and sp["lo"] <= r["va"] <= sp["hi"]:
+                hit = k
+            if hit is not None:
+                break
+        if hit is None:
+            rest.append(r)
+        else:
+            out.setdefault(hit, []).append(r)
+    return out, rest
+
+
+def describe(r):
+    ins = "; ".join(it["ins"][:40] for it in r["items"][:3]) + (" ..." if len(r["items"]) > 3 else "")
+    where = ("ours @%x" % r["off"]) if r["kind"] == "extra" and r.get("off") is not None else \
+        ("orig %08x" % r["va"]) if r.get("va") is not None else ""
+    return "%s %s `%s` -> %s%s%s" % (
+        "extra  " if r["kind"] == "extra" else "missing", where, ins, r["verdict"],
+        " (line %s: `%s`)" % (r["line"], r["src"][:60]) if r.get("line") is not None and r.get("src") else "",
+        "; lever: " + r["lever"][:90] if r.get("lever") else "")
+
+
+def icount_lines(rep, spans, cap_spans=10, cap_runs=4):
+    """The report's lines: the icount runs per structural span (original address range), then the runs in none."""
+    if isinstance(rep, str):
+        return ["# icount: not read (%s)" % rep]
+    lines = ["# icount (%d extra, %d missing instruction(s) in %d + %d run(s); classes: %s):" % (
+        sum(len(r["items"]) for r in rep["runs"] if r["kind"] == "extra"),
+        sum(len(r["items"]) for r in rep["runs"] if r["kind"] == "missing"),
+        sum(1 for r in rep["runs"] if r["kind"] == "extra"), sum(1 for r in rep["runs"] if r["kind"] == "missing"),
+        ", ".join("%s %d" % kv for kv in sorted(rep.get("classes", {}).items(), key=lambda kv: -kv[1])[:6]) or "-")]
+    if spans:
+        by, rest = runs_in_spans(rep, spans)
+        shown = 0
+        for k, sp in enumerate(spans):
+            rs = by.get(k)
+            if not rs:
+                continue
+            if shown == cap_spans:
+                lines.append("#   ... %d more structural span(s) with icount runs" % (sum(1 for q in by if q >= k)))
+                break
+            shown += 1
+            lines.append("#   structural %s-%s (the original %d instruction(s), ours %d): %d extra, %d missing" % (
+                hex(sp["lo"]), hex(sp["hi"]), sp["orig"], sp["ours"], sum(1 for r in rs if r["kind"] == "extra"),
+                sum(1 for r in rs if r["kind"] == "missing")))
+            for r in rs[:cap_runs]:
+                lines.append("#     " + describe(r))
+            if len(rs) > cap_runs:
+                lines.append("#     (%d more run(s) there)" % (len(rs) - cap_runs))
+        if rest:
+            lines.append("#   %d run(s) in no structural span (in a scored region: an instruction the shape test "
+                         "counts as the same, or one the alignment placed elsewhere); first: %s" % (
+                             len(rest), describe(rest[0])))
+    else:
+        for r in rep["runs"][:cap_spans * 2]:
+            lines.append("#   " + describe(r))
+    return lines
+
+
+def follow(a, src, cl, fname, asm_vs, c2name, keep, residual, summary, t0, say=print):
+    """Run the follow-ups within the caps; -> the record for --json. `residual`: the classes left (c2force's
+    residual_class), `summary`: c2fregions' summary of the forced listing, or None (whole-function scoring)."""
+    left = lambda: a.follow_time - (time.time() - t0)
+    rec = dict(slotwant=[], icount=None, wants=[dict(a=w["a"], b=w["b"]) for w in WANTS])
+    done = []
+    if WANTS:
+        say("# follow: %d slot move(s) skipped as a conflict (the original shares a slot that ours keeps live at the "
+            "same time); slotwant on the first %d:" % (len(WANTS), min(len(WANTS), a.follow_cap)))
+    for w in WANTS[:a.follow_cap]:
+        if left() < 20:
+            say("# follow: no time left (--follow-time %d s) for slotwant --want %s" % (a.follow_time, w["wants"][0]))
+            break
+        lines, r = run_slotwant(w, src, cl, fname, asm_vs, c2name, os.path.join(keep, "follow-slotwant-%d" % len(done)),
+                                left(), getattr(a, "jobs", 2))
+        for ln in lines:
+            say(ln)
+        rec["slotwant"].append(r)
+        done.append(w)
+    if len(WANTS) > len(done):
+        say("# follow: %d more skipped slot move(s) not run (--follow-cap %d): %s" % (
+            len(WANTS) - len(done), a.follow_cap, "; ".join("--want %s" % w["wants"][0] for w in WANTS[len(done):][:6])))
+    if "icount" in (residual or ()):
+        if left() < 60:
+            say("# follow: no time left (--follow-time %d s) for icount" % a.follow_time)
+        else:
+            rep = run_icount(src, cl, fname, asm_vs, c2name, os.path.join(keep, "follow-icount"), left())
+            for ln in icount_lines(rep, (summary or {}).get("spans") or []):
+                say(ln)
+            rec["icount"] = rep if isinstance(rep, str) else dict(
+                ours=rep.get("ours"), orig=rep.get("orig"), classes=rep.get("classes"), runs=len(rep.get("runs", [])))
+    return rec
