@@ -892,11 +892,18 @@ def static_conv(text, va, regs, first=True):
     function whose callers it sees a register convention of its own (without /GL), the parameters in the registers
     it picks [M: probes, 15.00; Spore 008e2580: (a, b) in eax, esi, a MATCH]. `first`: the register webs before the
     stack parameters. None when the shape does not fit (a this-call, a recursive call, a forward declaration)."""
-    m = re.search(r'(?m)^(extern "C" )?(.+?) (__cdecl|__stdcall) FUN_%08x\((.*)\)$' % va, text)
+    m = re.search(r'(?m)^(extern "C" )?(.+?) (__cdecl|__stdcall|__fastcall) FUN_%08x\((.*)\)$' % va, text)
     if not m or text.count("FUN_%08x(" % va) != 1:
         return None
     ret, conv, old = m.group(2), m.group(3), m.group(4)
     old = [] if old.strip() in ("", "void") else [p.strip() for p in old.split(",")]
+    if conv == "__fastcall":
+        # a this-call written __fastcall (self in ecx, edx unused): static, self an ordinary parameter (cl picks
+        # its register with the others'), the unused edx dropped
+        if re.search(r"\bedx_unused\b", text[m.end():]):
+            return None
+        old = [p for p in old if not p.endswith(" edx_unused")]
+        conv = "__cdecl"
     body = text[m.end():]
     new = []
     for t in regs:
@@ -2462,6 +2469,15 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         text = bool_vars(text)
         if os.environ.get("L2C_MERGERET", "1") == "1":
             text = drop_unused_decls(merge_returns(text))     # (bool_vars writes the returns it merges)
+        # `t = (unsigned char)(a == b); return (bool)(t);` with t read nowhere else is `return a == b;`: through the
+        # byte cl tests it again (`test; sete`), returned as is it keeps the 0 / 1 it computed (`neg; sbb; inc`,
+        # Spore 008e2580)
+        def _ret_cmp(m):
+            if len(re.findall(r"\b%s\b" % m.group(2), text)) != 3:       # declaration, assignment, return
+                return m.group(0)
+            return "%sreturn %s;" % (m.group(1), m.group(3))
+        text = drop_unused_decls(re.sub(r"(?m)^( +)(t\d+) = \(unsigned char\)\(([^;\n]+ (?:==|!=|<|>|<=|>=) [^;\n]+)\);\n"
+                                        r"\1return \(bool\)\(\2\);", _ret_cmp, text))
     return text, lf
 
 

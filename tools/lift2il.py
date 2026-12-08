@@ -157,6 +157,7 @@ class Lifter:
         self.fmask = None                  # the `test ah, MASK` after fnstsw
         self.float_ret = False             # some ret returns st0
         self.byte_rets = self.value_rets = 0     # rets whose eax came from byte writes (al): a bool function
+        self.bool01 = set()                      # `neg; sbb; inc` (x == 0 as 0 / 1): a bool return's value too
         self.ret_pop = 0                   # `ret N`
         self.value_ret = False             # some OPRET returns eax
         self.od_ret = False                # /Od mode: a return value is computed right before the epilogue (od_tail);
@@ -1321,8 +1322,9 @@ class Lifter:
                             # (`call f; ret` in a function other paths return a value from: `return f(..);`)
                             self.value_ret = True
                             w = self.ret_width(k)
-                            if w == 1:
-                                self.byte_rets += 1
+                            if w == 1 or (self.reach_defs.get((k, "eax")) and all(
+                                    d[0] in self.bool01 for d in self.reach_defs[(k, "eax")])):
+                                self.byte_rets += 1         # (a 0 / 1 of `neg; sbb; inc` returned with al ones)
                             self.value_rets += 1
                             self.emit(k, "OPRET", [], ["%s:%s" % (self.var_read(k, "eax"), "2001" if w == 1 else "1004")])
                         else:
@@ -1575,6 +1577,16 @@ class Lifter:
                         if len(ops) == 2:
                             srcs = [self.opnd(k, ops[0], esp, ebp)] + srcs
                         self.emit(k, "OPMUL", [d], srcs[:2])
+                    elif m == "inc" and self.bform.get(self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0], ("",))[0] \
+                            == "mask" and os.environ.get("L2C_INCMASK", "1") == "1":
+                        # `neg x; sbb r, r; inc r`: -(x != 0) + 1 = (x == 0), as `add r, 1` reads it
+                        d = self.dst(k, ops[0], esp, ebp)
+                        c = self.bform[self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0]][1]
+                        nc = (c[0], c[1], INVCC[c[2]])
+                        self.emit(k, "OPSETCC", [d], [nc[0], nc[1]], "cc=%s" % nc[2])
+                        self.bform[d.rsplit(":", 1)[0]] = ("bool", nc)
+                        self.bool01.add(k)
+                        flags, self.carry = (d, "0:1004"), None
                     elif m in ("inc", "dec"):
                         d = self.dst(k, ops[0], esp, ebp)
                         self.emit(k, "add" if m == "inc" else "sub", [d], [self.opnd(k, ops[0], esp, ebp), "1:1004"])
@@ -3377,8 +3389,12 @@ class Lifter:
                 written.add(full(self.md.reg_name(i.operands[0].reg)))
             if False:
                 pass
-            elif m == "push" and o in ("ecx", "eax", "edx") and lead:
-                out.add(k)                          # `push ecx` at entry: a local slot reserved, not an argument
+            elif m == "push" and o in ("ecx", "eax", "edx") and lead and not (
+                    o != "ecx" and k + 1 < len(self.ins) and self.ins[k + 1].mnemonic == "call" and
+                    os.environ.get("L2C_ENTRYARG", "1") == "1"):
+                # `push ecx` at entry: a local slot reserved, not an argument. (`push eax; call f` at the entry is
+                # f's argument, eax a register parameter of a custom convention: Spore 008e2580)
+                out.add(k)
             elif m == "mov" and o == "ebp, esp":
                 out.add(k)
             elif m == "sub" and o.startswith("esp, ") and (lead or any(
