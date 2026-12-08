@@ -3691,6 +3691,11 @@ class Lifter:
         i = self.ins[k]
         if not i.operands or i.operands[0].type != X.X86_OP_IMM:
             return False
+        if os.environ.get("L2C_BVPOP", "1") == "1":
+            pop_ = self.callee_pop(i.operands[0].imm & 0xFFFFFFFF)
+            if pop_ is not None and pop_ != 4:
+                return False                          # a copy constructor pops its one argument: a cdecl call
+                #                                       with ecx left over from an in-place copy is none (0040ac70)
         ds = self.reach_defs.get((k, "ecx"), set())
         if len(ds) != 1:
             return False
@@ -3769,7 +3774,9 @@ class Lifter:
             # its reloads): one argument of a class with that constructor (and a copy constructor, so cl builds it
             # in place instead of copying a temporary)
             w = self.inplace_written
-            starts = sorted(set(a_ for a_ in self.inplace_ats if a_ in offs))
+            starts = sorted(set(a_ for a_ in self.inplace_ats if a_ in offs and
+                                (a_ in w or os.environ.get("L2C_INPLACEW", "1") != "1")))
+            # (a start whose slot was not written is an object built otherwise: a copy constructor's, bv_ctor)
             multi = True
             covered = set()
             if len(starts) > 1 and os.environ.get("L2C_MULTIINPLACE", "1") == "1":
