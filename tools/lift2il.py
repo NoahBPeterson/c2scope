@@ -725,6 +725,27 @@ class Lifter:
         return self.names.get(self.find((k, r)), "_w_%s" % r)
 
     # ---- stack and operands
+    def ecx_first(self, k):
+        """A virtual call whose `this` is loaded before the vtable pointer from the same memory (`mov ecx, [M];
+        mov eax, [M]; mov edx, [eax]; call [edx+D]`): cl /Od's order for a call made inside an inline method of an
+        object whose first member is the pointer (a smart pointer's AddRef / Release: Spore 004e5960), where a
+        plain `p->f()` loads the vtable first."""
+        i = self.ins[k]
+        if not i.op_str or i.operands[0].type == X.X86_OP_IMM:
+            return False
+        t = ["%s %s" % (q.mnemonic, q.op_str) for q in self.ins[max(0, k - 8):k]]
+        ie = iv = None
+        for n, x in enumerate(t):
+            me = re.match(r"mov ecx, (dword ptr \[[^\]]+\])$", x)
+            if me:
+                ie, mem = n, me.group(1)                 # the last load of ecx before the vtable's
+            elif ie is not None:
+                mv = re.match(r"mov (e[abds][xi]), (dword ptr \[[^\]]+\])$", x)
+                if mv and mv.group(2) == mem and mv.group(1) != "ecx":
+                    iv = n
+                    break
+        return ie is not None and iv is not None
+
     def nested_inplace(self, k, ebp):
         """/Od `sub esp, N; mov [ebp-A], esp` followed by an inline copy constructor whose member at +K has its own
         inline copy constructor (Spore 005240e0 / 00524150): the outer members' dword copies from [ebp+S+i], then
@@ -1374,6 +1395,8 @@ class Lifter:
                             note = (note + " nested=1").strip()   # its result is the outer call's argument
                         if thiscall:
                             note = (note + " thiscall=1").strip()
+                            if os.environ.get("L2C_ECXFIRST", "1") == "1" and self.ecx_first(k):
+                                note = (note + " ecxfirst=1").strip()
                         elif args and not self.caller_cleans(k):
                             note = (note + " stdcall=1").strip()   # no `add esp` / `pop` for its arguments before the
                             #                                     next call or branch: the callee popped them

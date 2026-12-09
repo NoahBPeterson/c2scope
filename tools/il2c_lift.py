@@ -2401,6 +2401,8 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         v = void_alt(text, va)
         if v:
             lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("void", v)]
+    if "il2c_ecxfirst" in text and ((not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())):
+        text = ecx_first_calls(text)                   # (without /Ob the wrapper is a call: 0055de60)
     if getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_INLMETH", "1") == "1":
         try:
             v = inline_methods(text)
@@ -2491,6 +2493,27 @@ def void_alt(text, va):
     s0 = m.group(0)
     return out.replace(s0, s0.replace("int ", "void ", 1) if not s0.startswith("extern") else
                        s0.replace('extern "C" int ', 'extern "C" void ', 1), 1)
+
+
+def ecx_first_calls(text):
+    """il2c's ecx-first virtual calls (a class marked `enum { il2c_ecxfirst = 1 }`: retail loads `this` before the
+    vtable) on a variable x: through an inline method of an object holding the pointer, `((il2c_wN*)&x)->c()`,
+    which cl /Od compiles in that order (Spore 004e5960, 004afbf0: a smart pointer's AddRef / Release)."""
+    for d in list(re.finditer(r"(?m)^struct (il2c_vc\d+) \{\n    enum \{ il2c_ecxfirst = 1 \};\n((?:    [^\n]*\n)*)\};\n", text)):
+        cls = d.group(1)
+        mv = re.search(r"virtual (\w[\w ]*?\*?) s(\d+)\(\);\n$", d.group(2))
+        if not mv:
+            continue
+        rty, slot = mv.group(1), int(mv.group(2))
+        pat = re.compile(r"\(\(%s\*\)(?:\(int\))?(\()?(v_l\w+|a\d+)(?(1)\))\)->s%d\(\)" % (re.escape(cls), slot))
+        if not pat.search(text):
+            continue
+        w = cls.replace("il2c_vc", "il2c_w")
+        text = pat.sub(lambda m: "((%s*)&%s)->c()" % (w, m.group(2)), text)
+        d2 = re.search(r"(?m)^struct %s \{\n(?:    [^\n]*\n)*\};\n" % re.escape(cls), text)
+        text = text[:d2.end()] + "struct %s { %s* p; __forceinline %s c() { %sp->s%d(); } };\n" % (
+            w, cls, rty, "" if rty == "void" else "return ", slot) + text[d2.end():]
+    return text
 
 
 _AT = re.compile(r"(?m)^(\s+)(v_l\d+\w*) = \(int\)\(int\)\(\(int\)\*\(int\*\)\(\(char\*\)([^;\n]+?)\) \+ "

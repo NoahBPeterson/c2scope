@@ -386,6 +386,13 @@ class Emitter:
                 self.prelude.append(decl)
                 e = "((%s*)(%s))->s%d(%s)" % (cls, argv[0], slot, ", ".join(
                     a if p.startswith(("il2c_bi_", "il2c_bvn_")) else "(%s)(%s)" % (p, a) for p, a in zip(ps, argv[1:])))
+                if L["notes"].get("ecxfirst") == "1" and len(argv) == 1 and os.environ.get("L2C_ECXFIRST", "1") == "1":
+                    # retail loads `this` before the vtable: a call made in an inline method of an object holding
+                    # the pointer (lift2il ecx_first); il2c_lift writes it so once the object is a variable. The
+                    # mark lives in the class (its number changes when il2c_lift renumbers the prelude)
+                    self.prelude[-1] = self.prelude[-1].replace("struct %s {\n" % cls,
+                                                                "struct %s {\n    enum { il2c_ecxfirst = 1 };\n" % cls, 1)
+                    self.ecx_first = True
                 if d:
                     return "%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)
                 return e + ";"
