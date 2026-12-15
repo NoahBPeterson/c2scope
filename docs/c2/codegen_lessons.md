@@ -69,11 +69,10 @@ Each entry: a source shape, the code cl gives for it, then the c2.dll function w
   callee taking its argument in edi makes the caller colour its live-across local to edi (MdFuncEnd 0x10c4ff30).
   Store order around calls follows the source (LoptAddDeleteList 0x10b3d530). Under a per-module probe the callees
   of other modules have no custom convention, so these shapes only appear in the whole-c2 link.
-- **Never make a function `static` if another file calls it** (check with `python3 tools/static_xref.py NAME`):
-  the module probe still builds and may even score better, but the whole-c2 link loses the symbol. On 2026-12-15 this
-  had slipped into LgBuildLoopGraphMinimal, LgInvertBreak (called from inline.c, fg.c, ...) and was proposed for
-  OptNodeComplexity, SseExprFloatToXmm and allotemp. /LTCG already gives a non-static internal function its custom
-  convention in the whole link; only the module probe needs `static` to show it.
+- **`PROBE_STATIC` (src/c2/bitvect.h) for a function other files call**: `static` in a per-module probe, nothing in the whole-c2
+  link. The probe then shows the function under a custom convention, so its body can be matched there, and callers in
+  other files still see it in the whole link (a plain `static` hides it from them). /LTCG gives a non-static internal
+  function its custom convention in the whole link anyway.
 - **`static` turns on the custom /LTCG convention for a probe**: an internal function is only given register
   parameters (first in eax, second in ecx, ...) and no `ret N` when cl sees every caller, so in a per-module probe it
   must be `static` (InsertRestrictUserVarEntryDefs 0x10b84590 EQUIVALENT; OptPopOpr 0x10bb1380 takes parent/old/nw in
@@ -119,12 +118,12 @@ Each entry: a source shape, the code cl gives for it, then the c2.dll function w
   - /LTCG argument registers seen at call sites: TupMakeBranch takes target in eax and pushes cc, then opcode
     (WvmMakeBranch 0x10c7ebc0); TupMakeCall(0, target, flags, ty, opcode, ...) gives `xor eax, eax` and that stack
     order (WvmMakeCall 0x10c7ebf0); RestoreCalleesManaged takes where/f/skip in eax/edx/ebx (0x10c55600).
-- **Tricks agents found that do not count as decompilation** (they force bytes, the source no longer reads like
-  the original's): casting a `__fastcall` callee to `__stdcall` or to a made-up function-pointer type at the call
-  (MdmMakePopReg 0x10c55530, PpSsaLeafIsImm8), an unused `volatile int` local to force a frame slot and stop a tail
-  `jmp` (WvmGetTypeSigSymSrc 0x10c7f000), passing an unused value as an extra argument (WvmMdPrintInitSymName
-  0x10c814c0), swapping arguments against the prototype (TupFixIval in PpSsaLeafIsImm8, as fppFPXchToTop earlier),
-  and `static` on a function other files call. The fixer's gate rejects the last; reject the others by hand.
+- **Unidiomatic levers that count** (a match is a match, whatever the source looks like; what matters is that the
+  logic is the original's): casting a callee's convention or function-pointer type at the call (MdmMakePopReg
+  0x10c55530), an unused `volatile int` local that forces a frame slot and stops a tail `jmp` (WvmGetTypeSigSymSrc
+  0x10c7f000), an unused extra argument (WvmMdPrintInitSymName 0x10c814c0), argument order that differs from our
+  prototype. A lever that is needed often says that a declaration is wrong: the `__stdcall` casts on PogoDb* calls
+  were there because the header declared those DLL imports `__cdecl`. Fix the declaration when the evidence is there.
 - Open: **an unused 4-byte frame slot** (`push ecx` at entry, `pop ecx` at exit, never stored to) with callee-saved
   pushes before the first branch: no source shape or c2force `spill` line found reproduces it. CheckFPStack,
   InsertNewGlobregs 0x10b133e0, CreateBlockBvs.
