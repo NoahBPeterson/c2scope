@@ -101,6 +101,39 @@ of the equivalent rows: 5 of 425 survive, the same five as above. Of the triage'
 0x0091c2d0 (now proven equivalent) and 0x0106eb40, and its own checker found the differences in 0x008027a0,
 0x008300e0, 0x008e2b90 and 0x0054def0; Mount & Blade fixed 0x4db660 with `|= 1`.
 
+## 3b. Inputs for /LTCG binaries (2026-12-15)
+
+Environment variables, all optional:
+
+- `JUDGE_SYMBOLS`: path(s) (os.pathsep-separated) of a public-symbol map, `VA name` per line. A global paired
+  through the map is anchored. The original's store address counts for the store-order tie-break only if the map
+  names it. Without the map, pairing is by consistency alone, which once paired one global with another.
+- `JUDGE_CONV`: tools/ltcgconv.py's table of the original's custom /LTCG conventions (`{va: {args, clobbers,
+  keeps, pops, sym}}`). The function's own entry registers are paired with our parameters one to one. At a call,
+  the original's register arguments are some of our parameters, the stack arguments the rest, in order.
+- `JUDGE_ARGMAP` (tools/argmap.py): the table lists a callee's argument registers but not which parameter each
+  carries. Without this file a call's register arguments pair in any order that fits, and the verdict says
+  "argument order unproven at N call(s)". With it, a register pairs with the parameter that the callee's own
+  EQUIVALENT proof gave it. Any pairing that proves the callee equivalent will do (two parameters it treats alike
+  give the same result either way). Build it in rounds:
+  1. Judge the callees with `JUDGE_ARGMAP_OUT=pairings.jsonl`.
+  2. Run `argmap.py pairings.jsonl`. It skips proofs that themselves rest on an unproven order.
+  3. Judge the callees again with `JUDGE_ARGMAP` set, and repeat.
+
+  On c2.dll (1,286 callees with 2+ register arguments) two rounds mapped 285 callees. 64 of 119 order-unproven
+  EQUIVALENTs became proven, and one became MISMATCH: a real swapped `(src, dst)` pair in the decompiled source.
+  Mutants that swap two register arguments before a mapped call are MISMATCH; the order-free pairing called them
+  EQUIVALENT.
+
+Also since 2026-11-20:
+- An instruction with two relocations (an immediate symbol and a memory symbol) evaluates each one.
+- `cmp x, k` / `test x, x` branches record `x == k` on their taken / not-taken edge.
+- `x - k == 0` reads as `x == k`.
+- A register argument whose low part alone was written pairs with a value no wider than that part (a 16-bit
+  load).
+- At a loop head, the original's merge of an entry register's undefined upper bits is accepted when the low parts
+  agree. The verdict says it assumed this.
+
 ## 4. Hints for another prover
 
 `hints` writes what the judge paired, per row: `regs` and `slots` (our register / stack slot, offset from esp at

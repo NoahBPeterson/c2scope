@@ -31,7 +31,7 @@ Verdicts:
               structure that does not pair, a construct outside the instruction subset.
 docs/c2/judge.md has the model and the measurements.
 """
-import argparse, collections, json, os, re, sys
+import argparse, collections, itertools, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 M32 = 0xffffffff
@@ -109,7 +109,35 @@ def neg(e):
 COMMUTATIVE = {"and", "or", "xor", "mul", "fadd", "fmul"}
 
 
+def width(x):
+    """Bits the value can occupy at most (its higher bits are 0), or 32 when not known."""
+    if x[0] == "c":
+        return x[1].bit_length()
+    if x[0] == "ld" and x[1] < 32:
+        return x[1]
+    if x[0] == "op":
+        if x[1] == "zext":
+            return min(x[2], width(x[3]))
+        if x[1] == "trunc":
+            return min(x[2], width(x[3]))
+        if x[1] == "shr" and is_c(x[3]):
+            return max(0, width(x[2]) - (x[3][1] & 31))
+        if x[1] == "and":
+            return min(width(a) for a in x[2:])
+    return 32
+
+
 def op(name, *args):
+    if name == "bool" and args[0][0] == "cond" and args[0][1] in ("ne", "e") and args[0][2] == "test":
+        a, b = args[0][3], args[0][4]                      # setne after test x, 2^k is bit k of x
+        if is_c(a):
+            a, b = b, a
+        if is_c(b) and b[1] and b[1] & (b[1] - 1) == 0:
+            k = b[1].bit_length() - 1
+            bit = op("and", op("shr", a, C(k)), C(1)) if k else op("and", a, C(1))
+            return bit if args[0][1] == "ne" else op("xor", bit, C(1))
+    if name in ("zext", "trunc") and not is_c(args[1]) and width(args[1]) <= args[0]:
+        return args[1]                                     # its bits above `bits` are already 0
     if name in ("and", "or", "xor", "mul"):
         flat = []
         for a in args:
@@ -135,6 +163,8 @@ def op(name, *args):
                 return C(0)
             else:
                 rest.append(C(k))
+        if name == "and" and consts and k < M32:            # a mask within the low bits: a trunc/zext under it
+            rest = [a[3] if a[0] == "op" and a[1] in ("trunc", "zext") and k < (1 << a[2]) else a for a in rest]
         if name == "xor":                                   # x ^ x = 0
             cnt = collections.Counter(rest)
             rest = [a for a, n in cnt.items() for _ in range(n % 2)]
@@ -325,13 +355,30 @@ def ours_instrs(lst):
         mn, ops, imm_sym, mem_sym = lst.decoded[k][:4]
         if mn in ("npad",):
             continue
-        if mn == "db":
-            raise Unknown("data in our procedure (a jump table)")
-        sym = _listing_symbol(lst[k][1]) if (imm_sym or mem_sym or mn == "call") else None
+        if mn in ("db", "dd"):
+            break                                          # the jump tables after the code (load_our_tables)
+        sym = _listing_symbol(lst[k][1]) if (imm_sym or mem_sym or mn in ("call", "jmp")) else None
+        if mn == "jmp" and sym and sym[0].startswith("$"):
+            sym = None                                     # a label of ours, not a tail call's callee
         if mn == "call" and sym is None and re.match(r"^\s*(?:0x)?[0-9a-f]+\s*$", ops):
             sym = "?unnamed@" + ops.strip()
-        out.append(Ins(lst.addrs[k], mn, ops, sym=(sym, imm_sym, mem_sym) if sym else None,
-                       text=lst[k][0] + " " + lst[k][1]))
+        tref = None
+        m = re.search(r"PTR\s+(\$\w+@\S*?)\[", lst[k][1])
+        if m and mn == "jmp":
+            tref = ("jt", m.group(1))
+        elif m and mn == "movzx":
+            tref = ("bt", m.group(1))
+        isym = None
+        if imm_sym and mem_sym:                            # two relocations (`mov DWORD PTR _a, OFFSET _b`): the
+            m2 = re.search(r"OFFSET\s+(?:FLAT:)?([?@$_A-Za-z][\w?@$.]*)", lst[k][1])   # immediate is the OFFSET one
+            if m2:
+                isym = m2.group(1)
+                ms = [x for x in re.findall(r"(?<!OFFSET )(?<!FLAT:)\b(_[\w?@$.]+|[?@][\w?@$.]+)", lst[k][1])
+                      if x != isym]
+                if ms:
+                    sym = ms[0]
+        out.append(Ins(lst.addrs[k], mn, ops, sym=(sym, imm_sym, mem_sym, isym) if sym and not tref else None,
+                       target=tref, text=lst[k][0] + " " + lst[k][1]))
     return out
 
 
@@ -353,6 +400,81 @@ def is_jcc(mn):
     return mn.startswith("j") and mn != "jmp" and not mn.startswith("jecxz")
 
 
+TABLES = {"o": {"jt": {}, "bt": {}}, "r": {"jt": {}, "bt": {}}}   # jump / byte index tables per side (judge_files)
+JT_ORIG = re.compile(r"\[(e\w\w)\*4 \+ 0x([0-9a-f]+)\]")
+BT_ORIG = re.compile(r"byte ptr \[(e\w\w) \+ 0x([0-9a-f]+)\]")
+
+
+def table_ref(i):
+    """(side, kind, key, index register) of an instruction that reads a jump table (jmp) or a byte index table
+    (movzx), or None. Ours carry the listing label in i.target; the original's address is in its operand."""
+    if isinstance(i.target, tuple) and i.target and i.target[0] in ("jt", "bt"):
+        m = re.search(r"\[(e\w\w)", i.ops)
+        return ("o", i.target[0], i.target[1], m.group(1) if m else None)
+    if i.mn == "jmp":
+        m = JT_ORIG.search(i.ops)
+        if m and int(m.group(2), 16) in TABLES["r"]["jt"]:
+            return ("r", "jt", int(m.group(2), 16), m.group(1))
+    if i.mn == "movzx":
+        m = BT_ORIG.search(i.ops)
+        if m and int(m.group(2), 16) in TABLES["r"]["bt"]:
+            return ("r", "bt", int(m.group(2), 16), m.group(1))
+    return None
+
+
+def load_orig_tables(path):
+    t = {"jt": {}, "bt": {}}
+    for ln in open(path):
+        p = ln.split()
+        if p and p[0] == "#table":
+            t["jt"][int(p[1], 16)] = [int(x, 16) for x in p[2:]]
+        elif p and p[0] == "#btable":
+            t["bt"][int(p[1], 16)] = [int(x) for x in p[2:]]
+    return t
+
+
+def load_our_tables(asm, func):
+    """{jt: {label: [our offsets]}, bt: {label: [bytes]}} from the listing's DD / DB runs under their labels."""
+    import c2trace
+    text = open(asm, errors="replace").read()
+    i, j = c2trace.listing_proc(text, func)
+    labels, pending, cur, t = {}, [], None, {"jt": {}, "bt": {}}
+    rows = []
+    for ln in text[i:j].splitlines():
+        m = re.match(r"^(\$\w+@\S*):", ln)
+        if m:
+            pending.append(m.group(1))
+            cur = m.group(1)
+            continue
+        m = re.match(r"\s+([0-9a-f]{5})\t[0-9a-f ]+\t+ (\w+)\s*(.*)$", ln)
+        if not m:
+            continue
+        off, mn, ops = int(m.group(1), 16), m.group(2), re.sub(r"\s*;.*", "", m.group(3)).strip()
+        for l in pending:
+            labels[l] = off
+        pending = []
+        if mn == "DD" and cur:
+            rows.append(("jt", cur, ops))
+        elif mn == "DB" and cur:
+            rows.append(("bt", cur, ops))
+        else:
+            cur = None
+    for kind, lab, ops in rows:
+        if kind == "jt":
+            t["jt"].setdefault(lab, []).append(ops)
+        else:
+            t["bt"].setdefault(lab, []).append(int(ops.rstrip("Hh"), 16 if ops.endswith(("H", "h")) else 10))
+    t["jt"] = {k: [labels.get(x) for x in v] for k, v in t["jt"].items()}
+    return t
+
+
+def switch_targets(i):
+    r = table_ref(i)
+    if r and r[1] == "jt":
+        return [x for x in TABLES[r[0]]["jt"].get(r[2], []) if x is not None]
+    return None
+
+
 def blocks_of(ins):
     """{start address: [Ins]} and the entry address. Leaders: the entry, jump targets, the instruction after a
     jump or a ret. A block that is only `jmp X` is folded away by succ()."""
@@ -362,12 +484,24 @@ def blocks_of(ins):
     at = {a: k for k, a in enumerate(addrs)}
     lead = {addrs[0]}
     for k, i in enumerate(ins):
+        if i.mn == "jmp" and target(i) is None and switch_targets(i):
+            for t in switch_targets(i):
+                if t not in at:
+                    raise Unknown("a jump table entry outside the function: %#x" % t)
+                lead.add(t)
+            if k + 1 < len(ins):
+                lead.add(addrs[k + 1])
+            continue
         if is_jcc(i.mn) or i.mn == "jmp":
             t = target(i)
             if t is None:
                 raise Unknown("indirect jump (a jump table): %s" % i.text)
-            if t not in at:
-                raise Unknown("jump outside the function: %s" % i.text)
+            if t not in at or (i.mn == "jmp" and i.sym):  # our relocated jmp decodes to the next address
+                if i.mn != "jmp":
+                    raise Unknown("jump outside the function: %s" % i.text)
+                if k + 1 < len(ins):                       # a tail call: `call t; ret` (Exec.run)
+                    lead.add(addrs[k + 1])
+                continue
             lead.add(t)
             if k + 1 < len(ins):
                 lead.add(addrs[k + 1])
@@ -397,6 +531,7 @@ class Side:
         self.listing = listing
                              # our listing's text: symbols, a frame form with no bytes
         self.blocks, self.entry = blocks_of(ins)
+        self.addrs = {i.addr for i in ins}
         self.order = sorted(self.blocks)
         self.image = image                                 # (lo, hi) image range: constants there are addresses
         self.escaped = self._escaped(ins)
@@ -409,6 +544,12 @@ class Side:
             for t in self.static_succ(a):
                 self.npred[t] += 1
         self.cuts = self._loop_heads()
+        self.alloc_pushes = set()                          # `push ecx` at entry: a frame slot, not an argument
+        k = 0                                              # (unless the run of pushes ends in a call)
+        while k < len(ins) and ins[k].mn == "push":
+            k += 1
+        if k < len(ins) and ins[k].mn != "call":
+            self.alloc_pushes = {ins[j].addr for j in range(k) if ins[j].ops.strip() in ("eax", "ecx", "edx")}
 
     def _loop_heads(self):
         """Targets of back edges (a DFS from the entry): every cycle passes one. Execution is cut there only; any
@@ -431,11 +572,19 @@ class Side:
                 stack.pop()
         return heads
 
+    def tail(self, i):
+        """A jmp to another function (the original's target outside it, ours a relocated symbol): a tail call."""
+        return i.mn == "jmp" and target(i) is not None and (target(i) not in self.addrs or bool(i.sym))
+
     def static_succ(self, a):
         last = self.blocks[a][-1]
         nxt = self.next_addr(a)
         if is_jcc(last.mn):
             return [self.succ(target(last)), self.succ(nxt)]
+        if self.tail(last):
+            return []
+        if last.mn == "jmp" and target(last) is None and switch_targets(last):
+            return [self.succ(t) for t in switch_targets(last)]
         if last.mn == "jmp":
             return [self.succ(target(last))]
         if last.mn.startswith("ret"):
@@ -463,7 +612,8 @@ class Side:
     def succ(self, a):
         """The block a control transfer to address a really reaches (a block that is only `jmp X` folded)."""
         seen = set()
-        while a in self.blocks and len(self.blocks[a]) == 1 and self.blocks[a][0].mn == "jmp" and a not in seen:
+        while a in self.blocks and len(self.blocks[a]) == 1 and self.blocks[a][0].mn == "jmp" and a not in seen \
+                and not self.tail(self.blocks[a][0]) and target(self.blocks[a][0]) is not None:
             seen.add(a)
             a = target(self.blocks[a][0])
         return a
@@ -529,6 +679,30 @@ class State:
         return self.slots.setdefault(key, self.phi(("s", key)))
 
 
+ALLOC = set(x for x in os.environ.get("JUDGE_ALLOC", "getmem,malloc,calloc,operator new").replace(" ", "").split(",")
+            if x) if "JUDGE_ALLOC" in os.environ else {"getmem", "malloc", "calloc", "??2@YAPAXI@Z"}
+FRESH = set()       # ret atoms of calls to an allocator (ALLOC; env JUDGE_ALLOC=name,name): memory no global's own
+ALLOC_USED = []     # storage and no other allocation overlaps; a verdict that relied on it says so
+GLOBALS_USED = set()  # globals assumed not reached through a pointer (JUDGE_GLOBALS_PRIVATE=0: off)
+_NAMES = None
+
+
+def callee_name(tgt):
+    """Base name of a direct call's target: ours by symbol, the original's by address (JUDGE_CONV's table)."""
+    global _NAMES
+    if not (isinstance(tgt, tuple) and tgt[:2] == ("a", "sym")):
+        return None
+    x = tgt[2]
+    if isinstance(x, int):
+        if _NAMES is None:
+            _NAMES = {}
+            if os.environ.get("JUDGE_CONV"):
+                for k, e in json.load(open(os.environ["JUDGE_CONV"])).items():
+                    _NAMES[int(k, 16)] = e.get("sym", "")
+        x = _NAMES.get(x, "")
+    return re.sub(r"^[@_]|@\d+$", "", str(x))
+
+
 def mem_alias(a1, s1, a2, s2):
     """May the accesses [a1, s1 bits) and [a2, s2 bits) overlap? Same linear base, disjoint ranges: no. Frame
     addresses of the original layout against heap addresses: no."""
@@ -544,6 +718,16 @@ def mem_alias(a1, s1, a2, s2):
     s2_ = any(t[0] == "a" and t[1] == "sym" for t in t2) and len(t2) == 1
     if s1_ and s2_ and t1 != t2:
         return False                                       # two different globals
+    if os.environ.get("JUDGE_GLOBALS_PRIVATE", "1") != "0" and (s1_ or s2_) and not (s1_ and s2_) and \
+            not (f1 or f2):                                # a global's own storage against an address through a
+        g = next(iter(t1 if s1_ else t2))                  # pointer: not the same (the compiler reorders such stores
+        GLOBALS_USED.add(g[2])                             # only when the global's address is not taken; stated)
+        return False
+    n1 = len(t1) == 1 and next(iter(t1)) in FRESH
+    n2 = len(t2) == 1 and next(iter(t2)) in FRESH
+    if (n1 and (s2_ or n2)) or (n2 and s1_):
+        ALLOC_USED.append(1)
+        return False                                       # an allocator's fresh block against a global or another
     if f1 and f2 and t1 != t2:
         return False                                       # two different escaped frame objects
     return True
@@ -662,6 +846,15 @@ class Exec:
         f = FAM[r]
         if f == "esp":
             off = self.frame_off(v)
+            if off is None and v[0] == "op" and v[1] == "and":   # `and esp, -8`: an aligned frame. Offsets are taken
+                ks = [x for x in v[2:] if is_c(x)]                  # as if the entry esp were aligned already: both
+                rest = [x for x in v[2:] if not is_c(x)]            # sides assume it, and slots are state compared by
+                if len(ks) == 1 and len(rest) == 1:                 # content, so the layouts still pair
+                    m = ks[0][1] - (1 << 32) if ks[0][1] & 0x80000000 else ks[0][1]
+                    o = self.frame_off(rest[0])
+                    if o is not None and m < 0 and (-m) & (-m - 1) == 0:
+                        off = o & m
+                        v = add(("a", "init", "esp"), C(off & M32))
             if off is None:
                 raise Unknown("esp set to %s" % show(v))
             self.st.depth = -off
@@ -687,14 +880,24 @@ class Exec:
             return self.st.slot(off)
         if fm is not None:
             a = fm
-        chain = ("chain",) + tuple(t for e, t in self.st.inh + list(zip(self.st.effects, self.st.eff_atoms))
-                                   if self._may_alias(e, a, bits))
-        return ("ld", bits, a, ("mem", self.st.phi("mem"), chain))
+        phi, ch = self.st.phi("mem"), []
+        for e, t in self.st.inh + list(zip(self.st.effects, self.st.eff_atoms)):
+            if not self._may_alias(e, a, bits):
+                continue
+            v = e[2] if e[0] == "st" and e[3] == bits else None
+            if v is not None and v[0] == "ld" and v[1] == bits and v[2] == a and \
+                    v[3] == ("mem", phi, ("chain",) + tuple(ch)):
+                continue                                   # a store of what this address held: whether it is this
+            ch.append(t)                                   # address or not, the load reads the same value
+        return ("ld", bits, a, ("mem", phi, ("chain",) + tuple(ch)))
 
     def effect(self, e):
         st = self.st
         st.effects.append(e)
-        st.eff_atoms.append(("a", "eff", (self.side.name, st.blk, len(st.effects))))
+        # named by the product node too: a block run on two paths (two nodes) has two sets of effects, and one name
+        # for both let one path's pairing (its own order of independent stores) contradict the other's
+        st.eff_atoms.append(("a", "eff", (self.side.name, st.node, st.blk, len(st.effects))))
+        EFFECT_OF[st.eff_atoms[-1]] = e
 
     def _may_alias(self, e, a, bits):
         if e[0] == "st":
@@ -726,7 +929,7 @@ class Exec:
         if re.fullmatch(r"-?(0x[0-9a-f]+|\d+)", o):
             v = _num(o)
             if ins.sym and ins.sym[1]:
-                return mk_sum(v, {("a", "sym", ins.sym[0]): 1})
+                return mk_sum(v, {("a", "sym", (ins.sym[3] if len(ins.sym) > 3 and ins.sym[3] else ins.sym[0])): 1})
             if self.side.image and self.side.image[0] <= v < self.side.image[1]:
                 return ("a", "sym", v)
             return C(v)
@@ -798,6 +1001,10 @@ class Exec:
                 return
             self.write(ops[0], self.frame_value(v) if ops[0] not in ("ebp",) else v, i)
             return
+        r = table_ref(i) if mn == "movzx" else None
+        if r and r[1] == "bt":                             # a byte index table: the case number, kept symbolic
+            self.write(ops[0], ("op", "btab", (r[0], r[2]), self.reg(r[3])), i)
+            return
         if mn in ("movzx", "movsx"):
             b = self.bits(ops[1])
             v = self.val(ops[1], i, b)
@@ -811,6 +1018,8 @@ class Exec:
             st.depth += 4
             st.slots[-st.depth] = v
             st.pushed.add(-st.depth)
+            if i.addr in self.side.alloc_pushes:
+                return
             if not (v[0] == "a" and any(v[1] == k for k in ("init", "phi", "clob")) and
                     (v[2] in CALLEE_SAVED or (isinstance(v[2], tuple) and v[2][0] == "reg" and v[2][1] in CALLEE_SAVED))):
                 st.pushes.append(v)                        # a save of a callee-saved register is no argument
@@ -965,6 +1174,49 @@ class Exec:
             else:
                 conv, pop = self.cleanups[k]
         args = ("args",) + tuple(reversed(st.pushes))
+        cc = None
+        if tgt[0] == "a" and tgt[1] == "sym" and not own:
+            if self.cleanups is None:                      # ours: the decoration's convention, every parameter
+                e = custom_conv(name=name)
+                d = declared_params(name) if e else None
+                if e and name in OUR_PROCS:                # built /LTCG with the callee: the same custom convention
+                    cc = ("cargs", ("rv",) + tuple(self.reg(r) for r in e["args"]), args)
+                    pop = e["pops"]
+                elif d:
+                    vals = list(args[1:])
+                    if d[0] == "fastcall":
+                        vals = [self.reg("ecx"), self.reg("edx")][:d[1]] + vals
+                    cc = ("pargs",) + tuple(vals[:d[1]])
+            else:                                          # the original's: the table's registers and stack bytes
+                e = custom_conv(va=tgt[2]) if isinstance(tgt[2], int) else None
+                if e:
+                    pop = e["pops"]
+                    rvt = ("rv",) + tuple(self.reg(r) for r in e["args"])
+                    RV_CALLEE[id(rvt)] = (rvt, tgt[2], tuple(e["args"]))
+                    cc = ("cargs", rvt, args)
+        if cc is not None:
+            eff = ("call", tgt, cc, ("regs",))
+            self.effect(eff)
+            st.calls.append((conv, pop))
+            n = len(st.effects)
+            ltcg_ours = self.cleanups is None and name in OUR_PROCS
+            keep = set(e.get("keeps", [])) if self.cleanups is not None or ltcg_ours else set()
+            st.regs["eax"] = ("a", "ret", (self.side.name, st.blk, n))
+            if callee_name(tgt) in ALLOC:
+                FRESH.add(st.regs["eax"])
+            if "edx" not in keep:
+                st.regs["edx"] = ("a", "ret2", (self.side.name, st.blk, n))
+            if "ecx" not in keep:
+                st.regs["ecx"] = ("a", "clob", (self.side.name, st.blk, n))
+            if self.cleanups is not None or ltcg_ours:
+                for r in e.get("clobbers", []):
+                    if r not in ("eax", "ecx", "edx") and r != "esp":
+                        st.regs[r] = ("a", "clob", (self.side.name, st.blk, n, r))
+            st.depth -= pop
+            st.pushes = []
+            st.flags = None
+            st.fst_ret = ("a", "fret", (self.side.name, st.blk, n))
+            return
 
         regs = ("regs",)
         if conv in ("thiscall", "fastcall"):
@@ -976,6 +1228,8 @@ class Exec:
         st.calls.append((conv, pop))
         n = len(st.effects)
         st.regs["eax"] = ("a", "ret", (self.side.name, st.blk, n))
+        if callee_name(tgt) in ALLOC:
+            FRESH.add(st.regs["eax"])
         st.regs["edx"] = ("a", "ret2", (self.side.name, st.blk, n))
         st.regs["ecx"] = ("a", "clob", (self.side.name, st.blk, n))
         st.depth -= pop
@@ -1162,6 +1416,25 @@ class Exec:
                 if is_jcc(i.mn):
                     term = ("jcc", self.cond(i.mn[1:]), target(i), self.side.next_addr(blk))
                     break
+                if i.mn == "jmp" and target(i) is None and switch_targets(i):
+                    r = table_ref(i)
+                    x = self.reg(r[3])
+                    tg = switch_targets(i)
+                    if x[0] == "op" and x[1] == "btab":            # through a byte index table: compose
+                        bs = TABLES[x[2][0]]["bt"].get(x[2][1], [])
+                        comp = []
+                        for b in bs:
+                            if b >= len(tg):
+                                break
+                            comp.append(tg[b])
+                        x, tg = x[3], comp
+                    term = ("switch", x, tg)
+                    break
+                if self.side.tail(i):
+                    depth = self.st.depth                  # a tail call: the callee returns to our caller with
+                    self.call(i, split_ops(i.ops))         # our incoming arguments; nothing of ours is popped
+                    self.st.depth = depth
+                    return ("ret", 0)
                 if i.mn == "jmp":
                     term = ("jmp", target(i))
                     break
@@ -1171,8 +1444,11 @@ class Exec:
             if term is None:
                 nxt = self.side.next_addr(blk)
                 if nxt is None:
-                    if insns and insns[-1].mn == "call":
-                        return ("noret", 0)                # a call that does not return (a throw, exit)
+                    body = [x for x in insns if x.mn != "int3"]
+                    if (insns and insns[-1].mn == "call") or (insns and insns[-1].mn == "int3" and
+                                                             (not body or body[-1].mn == "call")):
+                        return ("noret", 0)                # a call that does not return (a throw, exit), the int3
+                    #                                        after it (a block of its own when our listing labels it)
                     raise Unknown("falls off the end of the function (%s's disassembly ends without ret/jmp: "
                                   "truncated?)" % ("our listing" if self.side.name == "o" else "the original"))
                 term = ("jmp", nxt)
@@ -1186,7 +1462,34 @@ class Exec:
             return term
 
 
+EDGE_FACTS = {}       # (side, product node, successor block) -> (x, constant) known equal on that edge
+EDGE_FACTS_USED = []
+
+
+def edge_equality(c):
+    """(taken?, x, constant) for a branch condition that proves x equal to a constant on one edge: `cmp x, k` with e
+    (the taken edge) or ne (the fall-through); `test x, x` with e (x == 0 taken) or ne (x == 0 fall-through)."""
+    if not (isinstance(c, tuple) and c and c[0] == "cond" and c[1] in ("e", "ne")):
+        return None
+    taken = c[1] == "e"
+    if c[2] == "cmp":
+        a, b = c[3], c[4]
+        if is_c(a) and not is_c(b):
+            a, b = b, a
+        if is_c(b) and not is_c(a):
+            return (taken, a, b)
+    if c[2] == "test" and c[3] == c[4] and not is_c(c[3]):
+        return (taken, c[3], C(0))
+    return None
+
+
 def canon_cond(cc, a, b):
+    if cc in ("e", "ne") and (is_c(a) or is_c(b)):         # equality is unchanged by adding a constant to both:
+        if is_c(b):                                        # x - k == 0 is x == k (32-bit wraparound on both sides)
+            a, b = b, a
+        k, ts = lin(b)
+        if k and ts:
+            a, b = C(a[1] - k), mk_sum(0, ts)
     if shape(a) > shape(b) and cc in CC_SWAP:
         a, b, cc = b, a, CC_SWAP[cc]
     return ("cond", cc, "cmp", a, b)
@@ -1194,6 +1497,37 @@ def canon_cond(cc, a, b):
 
 def negate(c):
     return ("cond", CC_NEG.get(c[1], "!" + c[1])) + c[2:]
+
+
+_CONV = None
+
+
+def custom_conv(name=None, va=None):
+    """The original's /LTCG convention of a callee with a custom one (tools/ltcgconv.py's table, path in the
+    environment variable JUDGE_CONV): {args, clobbers, keeps, pops, sym}; None when standard or unknown. Ours is
+    looked up by decorated name, the original's by address (its calls carry no names)."""
+    global _CONV
+    if _CONV is None:
+        _CONV = ({}, {})
+        path = os.environ.get("JUDGE_CONV")
+        if path:
+            for k, e in json.load(open(path)).items():
+                d = declared_params(e["sym"])
+                std = (["ecx", "edx"][:d[1]] if d[0] == "fastcall" else []) if d else None
+                if e.get("custom") or e.get("keeps") or (std is not None and sorted(e["args"]) != sorted(std)):
+                    _CONV[0][int(k, 16)] = e
+                    _CONV[1][e["sym"]] = e
+    if va is not None:
+        return _CONV[0].get(va)
+    return _CONV[1].get(name) if name else None
+
+
+def declared_params(name):
+    """(convention, parameter count) from a fastcall/stdcall decoration; None otherwise."""
+    m = re.fullmatch(r"([@_])\w+@(\d+)", name or "")
+    if not m or int(m.group(2)) % 4:
+        return None
+    return ("fastcall" if m.group(1) == "@" else "stdcall"), int(m.group(2)) // 4
 
 
 def convention(name, npush, indirect=False):
@@ -1226,12 +1560,12 @@ def convention(name, npush, indirect=False):
         return "stdcall", int(m.group(1))
     m = re.fullmatch(r"@\w+@(\d+)", n)
     if m:
-        return "fastcall", int(m.group(1))
+        return "fastcall", max(0, int(m.group(1)) - 8)    # the first two dwords travel in ecx and edx
     return "cdecl", 0
 
 
 def returns(name):
-    """'void', 'int', 'float', 'int64' or None (unknown) from a decorated name."""
+    """'void', 'int', 'int8', 'int16', 'float', 'int64' or None (unknown) from a decorated name."""
     if not name or not name.startswith("?"):
         return None
     k = name.find("@@")
@@ -1249,6 +1583,10 @@ def returns(name):
         return "float"
     if t[:2] in ("_J", "_K"):
         return "int64"
+    if t[:1] in "CDE" or t[:2] == "_N":
+        return "int8"                                      # char, signed/unsigned char, bool: only al is set
+    if t[:1] in "FG":
+        return "int16"
     return "int"
 
 
@@ -1298,7 +1636,10 @@ class Pairing:
             return False
         if a[1] != b[1] and not (a[1] in ("phi", "init") and b[1] in ("phi", "init")):
             return False
-        if a[1] in ("init", "fobj") or b[1] in ("init", "fobj"):
+        free = getattr(self, "free", None)                 # the function's own /LTCG convention: its parameters
+        if free and a[1] == b[1] == "init" and a[2] in free[0] and b[2] in free[1]:
+            pass                                           # arrive elsewhere; paired one to one
+        elif a[1] in ("init", "fobj") or b[1] in ("init", "fobj"):
             if a != b:
                 return False                               # entry values (the convention), our frame object k
         if a[1] in ("ret", "ret2", "clob", "fret", "strend") and False:
@@ -1325,6 +1666,12 @@ def eq(x, y, P):
 def _eq(x, y, P):
     if x is y:
         return True
+    if x[0] == "cargs" and y[0] == "cargs":              # both /LTCG, read off the same table's registers: by
+        return eq(x[1], y[1], P) and eq(x[2], y[2], P)   # register (a swapped argument pair is a difference)
+    if x[0] == "args" and y[0] == "cargs":               # ours cdecl (a probe without the callee), the original's
+        return eq_conv(("pargs",) + tuple(x[1:]), y, P)   # /LTCG custom one: the same parameters, some in registers
+    if x[0] == "pargs" or y[0] == "cargs":
+        return x[0] == "pargs" and y[0] == "cargs" and eq_conv(x, y, P)
     for p_, c_, side in ((x, y, "o"), (y, x, "r")):     # a block's entry value that is a constant on every path
         if p_[0] == "a" and p_[1] == "phi" and c_[0] == "c":
             return P.constphi(p_, c_)
@@ -1338,11 +1685,15 @@ def _eq(x, y, P):
     if t == "a":
         if x[1] == "sym" and y[1] == "sym":
             return eq_sum(x, y, P)
+        if x[1] == "eff" and y[1] == "eff" and x not in P.fw and y not in P.bw and x in EFFECT_OF and y in EFFECT_OF:
+            return eq(EFFECT_OF[x], EFFECT_OF[y], P) and P.bind(x, y)
         return P.bind(x, y)
     if t == "sum":
         return eq_sum(x, y, P)
     if len(x) != len(y):
         return False
+    if t in ("args", "regs"):                          # a call's arguments: low parts of partly written registers
+        return all(eq_arg(a, b, P) for a, b in zip(x[1:], y[1:]))
     if t == "chain":                                   # the aliasing effects, already paired in order
         return eq_bag(list(x[1:]), list(y[1:]), P)
     if t == "op" and x[1] in COMMUTATIVE:
@@ -1364,6 +1715,125 @@ def _eq(x, y, P):
         elif a != b:
             return False
     return True
+
+
+def eq_arg(x, y, P):
+    """A call argument: a register whose low byte / word was written (`mov cl, 1`) passes only those bits, the rest
+    being whatever the register held; both sides' low parts are compared (TupAlloc's byte opcode in cl or bl)."""
+    lx = x[0] == "op" and x[1] == "merge" and x[3] == "lo"
+    ly = y[0] == "op" and y[1] == "merge" and y[3] == "lo"
+    if lx and ly and x[2] == y[2]:
+        return eq(x[5], y[5], P)
+    if lx != ly:
+        m, other = (x, y) if lx else (y, x)
+        if other[0] == "op" and other[1] in ("zext", "sext") and other[2] == m[2]:   # the same low bits, widened
+            return eq(m[5], other[3], P) if lx else eq(other[3], m[5], P)
+        wo = width(other)
+        if wo is not None and wo <= m[2]:                  # a value no wider than the low part (`ld(16, ...)`)
+            m_ = P.mark()
+            if eq(m[5], other, P) if lx else eq(other, m[5], P):
+                return True
+            P.undo(m_)
+        if is_c(other):
+            lo = C(other[1] & ((1 << m[2]) - 1))
+            return eq(m[5], lo, P) if lx else eq(lo, m[5], P)
+    return eq(x, y, P)
+
+
+UNDEF_HIGH_ASSUMED = []
+
+
+def undefined_high(va, vb, P, own):
+    """The original wrote only the low part of a register whose upper part is an entry value that is not one of its
+    parameters (the caller's leftover ecx): those upper bits are undefined, so a correct original never depends on
+    them, and only the low parts need be equal. Ours may hold anything above (a parameter, `mov cl, [ecx+8]`)."""
+    if not (vb[0] == "op" and vb[1] == "merge" and vb[3] == "lo"):
+        return False
+    hi = vb[4]
+    params = set(own["args"]) if own else set()
+    if not (hi[0] == "a" and hi[1] == "init" and hi[2] in ("eax", "ecx", "edx") and hi[2] not in params):
+        return False
+    b = vb[2]
+    if va[0] == "op" and va[1] == "merge" and va[3] == "lo" and va[2] == b:
+        lo_a = va[5]
+    elif va[0] == "op" and va[1] in ("zext", "sext") and va[2] == b:
+        lo_a = va[3]
+    else:
+        return False
+    m = P.mark()
+    if eq(lo_a, vb[5], P):
+        UNDEF_HIGH_ASSUMED.append(1)
+        return True
+    P.undo(m)
+    return False
+
+
+def eq_conv(x, y, P):
+    """Our call's parameters (in declared order) against the original's under its custom convention: its stack
+    arguments are some of ours in the same order, its register arguments some of the rest in any order (which
+    register carries which parameter is not in the table), ours left over are parameters it dropped as dead."""
+    ours, rv, sv = list(x[1:]), list(y[1][1:]), list(y[2][1:])
+    if len(rv) + len(sv) > len(ours):
+        return False
+    fixed = {}                                             # register k -> our parameter, from the callee's proof
+    c = RV_CALLEE.get(id(y[1]))
+    if c is not None and c[0] is y[1]:
+        am = argmap().get(c[1]) or {}
+        fixed = {k: am[r] for k, r in enumerate(c[2]) if r in am and am[r] < len(ours)}
+        if len(set(fixed.values())) != len(fixed):
+            fixed = {}
+    free_rv = [k for k in range(len(rv)) if k not in fixed]
+    if len(free_rv) > 1:                                   # which parameter is in which register is not known:
+        REGORDER_ASSUMED.append(1)                         # the pairing below may hide swapped arguments
+    elif fixed:
+        REGORDER_PROVEN.append(1)
+    m0 = P.mark()
+    if not all(eq_arg(ours[i], rv[k], P) for k, i in fixed.items()):
+        P.undo(m0)
+        return False
+    rest = [i for i in range(len(ours)) if i not in fixed.values()]
+    for S in itertools.combinations(rest, len(sv)):
+        m = P.mark()
+        if all(eq_arg(ours[i], sv[j], P) for j, i in enumerate(S)) and \
+                eq_subbag([rv[k] for k in free_rv], [ours[i] for i in rest if i not in S], P):
+            return True
+        P.undo(m)
+    P.undo(m0)
+    return False
+
+
+_ARGMAP = None
+
+
+def argmap():
+    """JUDGE_ARGMAP (a JSON file, tools/argmap.py): {callee address: {its register: our parameter index}}, taken
+    from the pairing of the callee's own EQUIVALENT verdict. Any pairing that proves the callee equivalent is one
+    under which calling the original with that register order does what our declared order does."""
+    global _ARGMAP
+    if _ARGMAP is None:
+        _ARGMAP = {}
+        p = os.environ.get("JUDGE_ARGMAP")
+        if p and os.path.exists(p):
+            _ARGMAP = {int(k, 16): v for k, v in json.load(open(p)).items()}
+    return _ARGMAP
+
+
+def eq_subbag(ys, xs, P):
+    """Each of the original's ys paired with a different one of our xs (some xs left over)."""
+    if not ys:
+        return True
+    y = ys[0]
+    for k, x in enumerate(xs):
+        if shape_compatible(x, y) or "op" in (x[0], y[0]):
+            m = P.mark()
+            if eq_arg(x, y, P) and eq_subbag(ys[1:], xs[:k] + xs[k + 1:], P):
+                return True
+            P.undo(m)
+    return False
+
+
+EFFECT_OF = {}      # effect atom -> its effect: two atoms not paired yet pair only if their effects are equal (a memory
+#                     chain compared before compare_effects would otherwise pair independent stores by position)
 
 
 def eq_bag(xs, ys, P):
@@ -1461,20 +1931,56 @@ def _store_key(e):
     return (repr(sorted((shape(t), t[2] if t[0] == "a" and t[1] == "sym" else 0, k) for t, k in ts.items())), c, e[3])
 
 
+def _side_key(e):
+    """_store_key without the symbol itself (ours a name, the original's an address: the two sides would sort two
+    globals differently): the address's shape, its constant and the size."""
+    c, ts = lin(e[1])
+    if any(t[0] == "a" and t[1] == "sym" for t in ts):
+        c = 0                                              # ours `_g+32`, the original's the address itself
+    return (repr(sorted((shape(t), k) for t, k in ts.items())), c, e[3])
+
+
+KNOWN_ADDR = {}   # our symbol -> its original address (the project's map, set per judge run)
+KNOWN_VALS = set()
+
+
+def _known_addr(e):
+    """A store's global by its original address where both sides know it (ours through the project's map, the
+    original's directly): two stores of the same shape to different known globals sort the same way on both sides.
+    Unknown: after the known ones, in position order."""
+    c, ts = lin(e[1])
+    for t in ts:
+        if t[0] == "a" and t[1] == "sym":
+            v = t[2] if isinstance(t[2], int) else KNOWN_ADDR.get(t[2])
+            if isinstance(t[2], int) and v not in KNOWN_VALS:
+                v = None                                   # the original's address counts only where ours knows it too
+            if v is not None:
+                return (0, (v + c) & M32)
+    return (1, 0)
+
+
 def canon_effects(effs):
-    """Indices of the effects with runs of stores that cannot alias each other in a canonical order (the
-    scheduler's freedom)."""
-    out = list(range(len(effs)))
-    key = lambda k: _store_key(effs[k])
-    k = 0
-    while k < len(out):
+    """Indices of the effects, each run of stores (between calls and other effects) in a canonical order of its
+    dependence order (the scheduler's freedom): repeatedly the store with the lowest key that no store still before
+    it may alias, ties by position. Two orders of the same stores that differ only where no dependence is broken
+    give the same list."""
+    out, k = [], 0
+    while k < len(effs):
+        if effs[k][0] != "st":
+            out.append(k)
+            k += 1
+            continue
         j = k
-        while j < len(out) and effs[out[j]][0] == "st" and all(
-                not mem_alias(effs[out[j]][1], effs[out[j]][3], effs[out[q]][1], effs[out[q]][3]) for q in range(k, j)):
+        while j < len(effs) and effs[j][0] == "st":
             j += 1
-        if j - k > 1:
-            out[k:j] = sorted(out[k:j], key=key)
-        k = max(j, k + 1)
+        rest = list(range(k, j))
+        while rest:
+            free = [q for n, q in enumerate(rest) if all(
+                not mem_alias(effs[p][1], effs[p][3], effs[q][1], effs[q][3]) for p in rest[:n])]
+            pick = min(free, key=lambda q: (_side_key(effs[q]), _known_addr(effs[q]), rest.index(q)))
+            out.append(pick)
+            rest.remove(pick)
+        k = j
     return out
 
 
@@ -1510,10 +2016,10 @@ def judge_pair(ours, orig, func=None, image=None, show_pairs=False, budget=20000
     ours_regions = objs
     orig_regions = []
     for o, n, k in objs:
-        if o > 0:                                          # an incoming argument: the convention fixes it
-            orig_regions.append((o, n, k))
-            continue
         e = next((e for e in sorted(pairs_fa) if o <= e < o + n), None)   # any paired address inside it
+        if o > 0 and e is None:                            # an incoming argument: the convention fixes it (an
+            orig_regions.append((o, n, k))                 # /LTCG one may move it: then its paired address does)
+            continue
         if e is not None:
             orig_regions.append((pairs_fa[e] - (e - o), n, k))
     inside = lambda e, rs: any(b <= e < b + n for b, n, _ in rs)
@@ -1559,7 +2065,22 @@ def _judge(ours, orig, func=None, image=None, show_pairs=False, budget=2000000, 
     A.fsyms = dict(fsyms or {})
     P = Pairing(budget)
     P.known = dict(known or {})
-    ret = returns(func)
+    EDGE_FACTS.clear()
+    REGORDER_ASSUMED.clear()
+    REGORDER_PROVEN.clear()
+    RV_CALLEE.clear()
+    KNOWN_ADDR.clear()
+    KNOWN_ADDR.update(P.known)
+    KNOWN_VALS.clear()
+    KNOWN_VALS.update(P.known.values())
+    own = custom_conv(va=orig[0].addr) if orig and isinstance(orig[0].addr, int) else None
+    d = declared_params(own["sym"]) if own else None
+    if d:
+        nreg = min(2, d[1]) if d[0] == "fastcall" else 0
+        ours_p = {"ecx", "edx"} if nreg == 2 else {"ecx"} if nreg else set()
+        ours_p |= {("s", 4 * k) for k in range(1, d[1] - nreg + 1)}
+        P.free = (ours_p, set(own["args"]) | {("s", 4 * k) for k in range(1, own["pops"] // 4 + 1)})
+    ret = returns(func) or os.environ.get("JUDGE_RETURNS") or None   # a C name says nothing: the caller may know
     nodes = {}                                             # (our block, the original's) -> entry depths
     ends = {}                                              # (side, node) -> that side's State at the node's end
     edges = set()                                          # (our predecessor node, the original's, node)
@@ -1568,7 +2089,15 @@ def _judge(ours, orig, func=None, image=None, show_pairs=False, budget=2000000, 
     def new_state(side, blk, pred, node):
         if pred is not None and blk not in side.cuts and blk != side.entry:
             pe = ends[(side.name, pred)]
-            return State(side, blk, pe.depth, False, parent=pe, node=node)
+            st = State(side, blk, pe.depth, False, parent=pe, node=node)
+            fact = EDGE_FACTS.get((side.name, pred, blk))
+            if fact:                                       # a register holding exactly x is the constant on this edge
+                x, c = fact
+                for r in ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"):
+                    if st.get(r) == x:
+                        st.regs[r] = c
+                        EDGE_FACTS_USED.append(1)
+            return st
         pe = ends[(side.name, pred)] if pred is not None else None
         return State(side, blk, pe.depth if pe else 0, pred is None, node=node)
 
@@ -1646,11 +2175,16 @@ def _judge(ours, orig, func=None, image=None, show_pairs=False, budget=2000000, 
             if ta[0] == "ret":
                 if sa.depth != 0 or sb.depth != 0:
                     raise Verdict(("UNKNOWN", "stack depth at ret %d / %d" % (sa.depth, sb.depth)))
-                if ta[1] != tb[1]:
+                own = custom_conv(va=orig[0].addr) if orig and isinstance(orig[0].addr, int) else None
+                if ta[1] != tb[1] and not (own and tb[1] == own["pops"]):   # its own /LTCG convention
                     raise Verdict(("MISMATCH", "ret %d against ret %d" % (ta[1], tb[1])))
-                if ret in (None, "int", "int64"):
+                if ret in (None, "int", "int64", "int8", "int16"):
                     m = P.mark()
-                    if not eq(sa.get("eax"), sb.get("eax"), P):
+                    nb = {"int8": 8, "int16": 16}.get(ret)
+                    ra, rb = sa.get("eax"), sb.get("eax")
+                    if nb:                                 # a narrow return: its low bits only
+                        ra, rb = op("trunc", nb, ra), op("trunc", nb, rb)
+                    if not eq(ra, rb, P):
                         P.undo(m)
                         why = "returns %s; original %s" % (show(sa.get("eax")), show(sb.get("eax")))
                         raise Verdict(("MISMATCH" if ret else "UNKNOWN",
@@ -1667,9 +2201,27 @@ def _judge(ours, orig, func=None, image=None, show_pairs=False, budget=2000000, 
             if ta[0] == "jmp":
                 work.append((A.succ(ta[1]), B.succ(tb[1]), node, node))
                 continue
+            if ta[0] == "switch":
+                m = P.mark()
+                if not eq(ta[1], tb[1], P):
+                    P.undo(m)
+                    fail("block %#x / %#x switch on ours %s; original %s" % (a, b, show(ta[1]), show(tb[1])))
+                n = min(len(ta[2]), len(tb[2]))
+                if abs(len(ta[2]) - len(tb[2])) > 0 and n == 0:
+                    fail("block %#x / %#x: jump tables of %d and %d cases" % (a, b, len(ta[2]), len(tb[2])))
+                seen_ = set()
+                for x, y in zip(ta[2][:n], tb[2][:n]):        # case k against case k (a table's padding past the
+                    if (x, y) not in seen_:                    # bound check is never reached)
+                        seen_.add((x, y))
+                        work.append((A.succ(x), B.succ(y), node, node))
+                continue
             ca, cb = ta[1], tb[1]
             sa_t, sa_f = A.succ(ta[2]), A.succ(ta[3])
             sb_t, sb_f = B.succ(tb[2]), B.succ(tb[3])
+            for side_, c_, t_, f_ in (("o", ta[1], sa_t, sa_f), ("r", tb[1], sb_t, sb_f)):
+                fact = edge_equality(c_)                   # `cmp x, 4; je` proves x == 4 on the taken edge
+                if fact and t_ != f_:                      # both edges to one block: nothing is known there
+                    EDGE_FACTS[(side_, node, t_ if fact[0] else f_)] = fact[1:]
             m = P.mark()
             if eq(ca, cb, P):
                 nxt = [(sa_t, sb_t), (sa_f, sb_f)]
@@ -1683,6 +2235,8 @@ def _judge(ours, orig, func=None, image=None, show_pairs=False, budget=2000000, 
                     nxt = [(sa_t, sb_t), (sa_f, sb_f)]
             for x, y in nxt:
                 work.append((x, y, node, node))
+        if first:                                          # the walk's own first difference before the induction
+            raise Verdict(("MISMATCH", first[0]))          # (its entry values then differ as a consequence)
         # every edge into a product node: the node's entry pairings hold on it (induction over the paths)
         into = collections.defaultdict(set)
         for po, pr, node in edges:
@@ -1726,12 +2280,20 @@ def _judge(ours, orig, func=None, image=None, show_pairs=False, budget=2000000, 
                         raise Verdict(("UNKNOWN", "an entry value of the function's first block"))
                     va = end_value(ends[("o", po)], key_a)
                     vb = end_value(ends[("r", pr)], key_b)
-                    if not eq(va, vb, P):
+                    if not eq(va, vb, P) and not undefined_high(va, vb, P, own):
                         raise Verdict(("MISMATCH", "entering %#x / %#x: our %s is %s; the original's %s is %s" % (
                             node + (name_of(key_a), show(va), name_of(key_b), show(vb)))))
         if first:
             raise Verdict(("MISMATCH", first[0]))
-        res = dict(verdict="EQUIVALENT", reason="%d paths and loop heads paired" % len(pairs), blocks=len(pairs))
+        res = dict(verdict="EQUIVALENT", reason="%d paths and loop heads paired" % len(pairs) + (
+            "; assumed: an allocator's result (%s) is fresh memory" % ",".join(sorted(ALLOC)) if ALLOC_USED else "") + (
+            "; assumed: %d global(s) not reached through a pointer" % len(GLOBALS_USED) if GLOBALS_USED else "") + (
+            "; argument order unproven at %d call(s)" % len(REGORDER_ASSUMED) if REGORDER_ASSUMED else "") + (
+            "; argument order from the callee's proof at %d call(s)" % len(REGORDER_PROVEN) if REGORDER_PROVEN
+            else "") + (
+            "; assumed: the original never reads the undefined upper bits of an entry register (%d)"
+            % len(UNDEF_HIGH_ASSUMED) if UNDEF_HIGH_ASSUMED else ""),
+                   blocks=len(pairs))
     except Verdict as v:
         res = dict(verdict=v.args[0][0], reason=v.args[0][1], blocks=len(pairs))
     except Unknown as e:
@@ -1746,9 +2308,25 @@ def _judge(ours, orig, func=None, image=None, show_pairs=False, budget=2000000, 
     res["_fa"] = {x[2]: y[2] for x, y in P.fw.items() if x[1] == "fa"}
     res["_orig_escapes"] = sorted(B.escapes)
     res["_our_escapes"] = sorted(A.escapes)
-    res["_F"] = min(A.fcands) if A.fcands else None
+    res["_F"] = min(A.fcands) if A.fcands else (0 if A.listing and A.fsyms else None)   # a listing's `_n$ = -4`
+                                                       # declarations are already entry-relative
     res["hints"] = hints(P, B)
+    if res["verdict"] == "EQUIVALENT" and own and getattr(P, "free", None):
+        res["_argmap"] = own_argmap(P, d)
     return res
+
+
+def own_argmap(P, d):
+    """The function's own parameters as its proof paired them: {the original's register: our parameter index}
+    (fastcall: ecx 0, edx 1, then the stack; stdcall: the stack)."""
+    nreg = min(2, d[1]) if d[0] == "fastcall" else 0
+    idx = {"ecx": 0, "edx": 1} if nreg == 2 else {"ecx": 0} if nreg else {}
+    idx.update({("s", 4 * k): nreg + k - 1 for k in range(1, d[1] - nreg + 1)})
+    out = {}
+    for a, b in P.fw.items():
+        if a[1] == b[1] == "init" and a[2] in idx and isinstance(b[2], str) and b[2] in P.free[1]:
+            out[b[2]] = idx[a[2]]
+    return out
 
 
 def _hname(key):
@@ -1811,18 +2389,49 @@ def name_of(key):
 
 # --------------------------------------------------------------------------------------------------------- CLI
 
+REGORDER_ASSUMED = []   # calls whose register arguments were paired in any order (not proven)
+REGORDER_PROVEN = []    # calls whose register arguments were paired by the callee's own proof (JUDGE_ARGMAP)
+RV_CALLEE = {}          # id(the original's rv tuple) -> (the tuple, callee address, its registers)
+OUR_PROCS = set()   # JUDGE_LTCG: the functions our /LTCG listing defines (their calls use the original's convention)
+
+
 def judge_files(asm, func, orig_s, show_pairs=False, frame_objects=False):
     import tsweep
     lst = tsweep.listing_instrs(asm, func)
     org = tsweep.orig_instrs(orig_s)
+    TABLES["r"] = load_orig_tables(orig_s)
+    OUR_PROCS.clear()
+    if os.environ.get("JUDGE_LTCG"):                       # an /LTCG listing (c2fltcg): its own functions are called
+        for l in open(asm, encoding="latin-1", errors="replace"):   # with their /LTCG convention, as the original's
+            m = re.match(r"^(\S+)\tPROC", l)
+            if m:
+                OUR_PROCS.add(m.group(1))
+    try:
+        TABLES["o"] = load_our_tables(asm, func)
+    except Exception:
+        TABLES["o"] = {"jt": {}, "bt": {}}
     try:
         ours = ours_instrs(lst)
     except Unknown as e:
         return dict(verdict="UNKNOWN", reason=str(e))
     lo, hi = tsweep._addr_range(org.va0)
     org_ins = orig_instrs(_trim_orig(org))
+    known = None
+    if os.environ.get("JUDGE_SYMBOLS"):                    # the project's map (`VA name` lines): our names with their
+        syms = _symbols_cached(os.environ["JUDGE_SYMBOLS"])   # original addresses anchor pairings, not assumed
+        names = {i.sym[0] for i in ours if i.sym} | {i.sym[3] for i in ours if i.sym and len(i.sym) > 3 and i.sym[3]}
+        known = {n: syms[n] for n in names if n in syms}
     return judge_pair(ours, org_ins, func, image=(lo, max(hi, lo + 0x10000000)), show_pairs=show_pairs,
-                 frame=globals()["frame_objects"](asm, func), frame_objects=frame_objects)
+                 frame=globals()["frame_objects"](asm, func), frame_objects=frame_objects, known=known)
+
+
+_SYMS = {}
+
+
+def _symbols_cached(paths):
+    if paths not in _SYMS:
+        _SYMS[paths] = load_symbols([p for p in paths.split(os.pathsep) if p])
+    return _SYMS[paths]
 
 
 def _trim_orig(org):
@@ -1867,7 +2476,7 @@ def export_row(r, symbols=None):
         job["frame"] = frame_objects(r["asm"], r["func"])
         job["orig"] = [[i.addr, i.mn, i.ops] for i in orig_instrs(org)]
         if symbols:                                        # the project's addresses of the names our code uses
-            names = {x[3][0] for x in job["ours"] if x[3]}
+            names = {x[3][0] for x in job["ours"] if x[3]} | {x[3][3] for x in job["ours"] if x[3] and len(x[3]) > 3 and x[3][3]}
             job["known"] = {n: symbols[n] for n in names if n in symbols}
     except Unknown as e:
         job["verdict"], job["reason"] = "UNKNOWN", str(e)
@@ -2074,6 +2683,11 @@ def main(argv):
     if a.show and isinstance(res.get("symbols"), dict):
         for k, v in sorted(res["symbols"].items()):
             print("  %s = %s" % (k, v))
+    m = re.fullmatch(r"([0-9a-f]{8})\.s", os.path.basename(a.asm_vs))
+    if os.environ.get("JUDGE_ARGMAP_OUT") and m and res.get("_argmap") is not None:
+        with open(os.environ["JUDGE_ARGMAP_OUT"], "a") as f:          # one line, one write (parallel judges)
+            f.write(json.dumps(dict(va=m.group(1), sym=a.func, regs=res["_argmap"],
+                                    verdict="%s: %s" % (res["verdict"], res["reason"]))) + "\n")
     return 0 if res["verdict"] == "EQUIVALENT" else 1
 
 
