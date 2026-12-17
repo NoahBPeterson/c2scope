@@ -16,7 +16,8 @@ The order is read off the original: the project's own comparison walks both vers
 instructions, so each of our blocks has a place there. It is forced in c2 (`layout FUNC ORDER`, docs/c2/c2force.md
 "cl 17.00"), nothing else is changed, and the result has to be byte-exact by the project's own check. A block that is only
 a jump has no place of its own: every place for it is tried (at most --tries compiles, 200).
-A function marked `forced` is checked with the order and lines its marker gives, and only those. Exit status 1: a `forced` marker
+A function marked `forced` is checked with the order and lines its marker gives, and only those. A `// build: ltcg` file is
+built as the project builds it, its /LTCG link run by the traced toolchain's link.exe (c2 works in the link). Exit status 1: a `forced` marker
 is not true. Needs the 17.00-x86 compiler set up (docs/c2/c2force.md "cl 17.00", "Setup").
 """
 import argparse
@@ -26,6 +27,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,8 +49,46 @@ def cl_flags(repo, path):
 
 
 def compile_(repo, path, lines, keep):
+    if build.settings(open(os.path.join(repo, path)).read())[0]:
+        return compile_ltcg(repo, path, lines, keep)
     log, obj = c2force17.compile17(os.path.join(repo, path), cl_flags(repo, path), keep, lines)
     return log, coff.Object(obj)
+
+
+def compile_ltcg(repo, path, lines, keep):
+    """A `// build: ltcg` file: the project's own build (cl /GL, then link /LTCG with its stand-ins), the link run by
+    the traced toolchain's link.exe, in which c2 does its work; the lines go to the tracing DLL as in a compile."""
+    import hashlib
+    import c2trace, msvc
+    os.makedirs(keep, exist_ok=True)
+    ff = None
+    if lines:
+        ff = os.path.join(keep, "c2force.txt")
+        with open(ff, "w") as f:
+            f.write("# c2force directives (docs/c2/c2force.md \"cl 17.00\")\n" + "".join(x + "\n" for x in lines))
+    cfg, log = os.path.join(keep, "c2trace.cfg"), os.path.join(keep, "c2trace.log")
+    img = c2trace.Image("c2")
+    c2trace.write_cfg(cfg, img, c2trace.force_hooks(img, [], [], ff) if ff else [], forced=bool(ff))
+    if os.path.exists(log):
+        os.remove(log)
+    env = {"C2TRACE_CFG": msvc.winpath(cfg), "C2TRACE_LOG": msvc.winpath(log)}
+    if ff:
+        env["C2FORCE"] = msvc.winpath(ff)
+    saved = build.LINK, {k: os.environ.get(k) for k in list(env) + ["C2FORCE"]}
+    os.environ.pop("C2FORCE", None)
+    os.environ.update(env)
+    build.LINK = os.path.join(c2trace.TBIN, "link.exe")
+    try:                     # an unused macro unique to this run: the project's build cache must not skip the link (no log)
+        tag = hashlib.sha256(("\n".join(lines) + keep + repr(time.time())).encode()).hexdigest()[:12]
+        image = build.build(path, ltcg=True, extra=("/DC2FORCE_LINES_%s" % tag,))
+    finally:
+        build.LINK = saved[0]
+        for k, v in saved[1].items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return (open(log, errors="replace").read() if os.path.exists(log) else ""), image
 
 
 def lineups(code, rows):
