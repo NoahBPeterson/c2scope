@@ -58,6 +58,7 @@ ALIASES = {"14.00": DEFAULT, "14.00.50727.762": DEFAULT, "vs2005": DEFAULT,
            "vs2008sp1": "15.00.30729.1", "30729": "15.00.30729.1",
            "17.00": "17.00.61030-x64", "17.00-x64": "17.00.61030-x64", "vs2012": "17.00.61030-x64",
            "vc11": "17.00.61030-x64", "61030": "17.00.61030-x64",
+           "17.00-x86": "17.00.61030-x86", "vs2012-x86": "17.00.61030-x86", "vc11-x86": "17.00.61030-x86",
            "9044": "13.00.9044", "13.00": "13.00.9044", "vc6pp": "13.00.9044",
            "9466": "13.00.9466", "vc70": "13.00.9466", "vs2002": "13.00.9466",
            "8153": "15.00.8153-xbox360", "xbox360": "15.00.8153-xbox360", "xenon": "15.00.8153-xbox360"}
@@ -488,6 +489,9 @@ def setup(argv):
     # every c2 function a shipped tool hooks must come from the table itself: a fresh setup has no full index
     # (2026-12: 13.10.3052's regmap / icount failed with "no c2 function @RewriteAsReal@4" without it)
     bad = names_report()
+    if bad and t.get("partial"):                 # 17.00-x86: c2force only (docs/c2/c2force.md "cl 17.00")
+        print("c2 %s: set up for c2force; the other tools are not ported to it" % name())
+        return
     if bad:
         sys.exit("setup: " + "\n".join(bad) + "\nthe tools that hook these fail with \"no c2 function ...\"; "
                  "this is a bug in the release (report it), not in the setup")

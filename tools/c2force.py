@@ -3,6 +3,7 @@
 
 usage: c2force.py --hookchk [BUILD..]     offline: check each build's decision point in its pristine c2.dll
        c2force.py SRC --func F [--force reg:VAR=REG ...] [--directives FILE] [--asm-vs ORIG.s [--asm-func DEC]]
+                  [--ltcg [--ltcg-conv FILE]]
                   [--run DRIVER.c] [--keep DIR] [--c2 BUILD] [-- <cl args>]
 
 Compiles SRC twice with the traced c2 (tools/c2trace.py): as it is, and with directives that make ChoosePhysReg
@@ -3584,12 +3585,16 @@ def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
 # FgCodeMotion's copy of a small join (codemotion on|off) and block move (blockmove off), head merges (headmerge off),
 # FgTryTailMerge (ftail off), FgCrossJumpRemove (crossjump off). The lines go to every compile of the run through
 # C2FORCE_MORE (c2trace.force_file joins them to the run's directive file), after the other kinds.
-FLOW_KINDS = ("tailmerge", "codemotion", "blockmove", "headmerge", "ftail", "crossjump")
+FLOW_KINDS = ("tailmerge", "codemotion", "blockmove", "headmerge", "ftail", "crossjump", "copyprop", "cse")
 FLOW_SITE = re.compile(r"L?\d+(?:,L?\d+)?(?:#\d+)?")
 # `on` exists only where c2 weighs bytes (the tail merge's and the copy's size rules). These four make no size or
 # profitability test: a site where they did nothing is one whose code differs, so `on` would make code c2 cannot
 # (M&B F18, 2026-11-30; read in 14.00 and 13.10.3052, docs/c2/c2force.md "Flow": `crossjump on`, `headmerge on`)
 FLOW_NO_ON = {
+    "copyprop": "only `off` is built (T40 M1): not propagating a copy is always correct; propagating where c2 did not "
+                "needs GoptCopyPropagation's own legality tests, which no hook calls yet",
+    "cse": "only `off` is built (T40 M1): recomputing instead of reusing an available temp is always correct; "
+           "reusing where c2 did not needs availability (GoptIsSymAvail) on every path, which no hook decides",
     "crossjump": "FgCrossJumpRemove has no size or profitability rule. It returns 0 when the code is not `jcc L1; d = "
                  "s1; jmp L2; L1: d = s2; L2:` (one assignment to the same destination in each arm, the jcc's target "
                  "right after the jmp) or when the arms interfere; putting an assignment above the branch anywhere "
@@ -3940,6 +3945,9 @@ def flow_candidates(sites):
         elif k == "codemotion":
             out.append((["codemotion %s %s" % (nm, "off" if info["size"] <= info["limit"] else "on")],
                         "size %d, limit %d" % (info["size"], info["limit"])))
+        elif k == "cse":                      # GoptCantCse said 0: the recomputation was deleted (T40)
+            if any(i.get("ret") == 0 for kk, ss, i in sites if kk == k and ss == site):
+                late.append((["cse %s off" % nm], "CSE'd: recomputed instead"))
         elif any(i.get("ret") for kk, ss, i in sites if kk == k and ss == site):
             late.append((["%s %s off" % (k, nm)], "it returned nonzero"))
     return out + late
@@ -6061,7 +6069,8 @@ def inline_shape(kind, fp, at, md, img, base):
 
 
 FLOW_ENTRY = {"tail": "FgDoCommonTailMerge", "move": "FgCanMoveCode", "jcchead": "FgTryHeadMerge",
-              "dohead": "FgDoCommonHeadMerge", "ftail": "FgTryTailMerge", "cross": "FgCrossJumpRemove"}
+              "dohead": "FgDoCommonHeadMerge", "ftail": "FgTryTailMerge", "cross": "FgCrossJumpRemove",
+              "cv": "GoptFindCopyValue", "cantcse": "GoptCantCse"}
 
 
 def flow_shape(kind, v, at, ins, md, img, base):
@@ -6263,9 +6272,10 @@ def master64(name):
 
 def parse_force64(text):
     m = re.fullmatch(r"reg:([^=\s]+)=(\w+)", text)
-    if not m or m.group(2) not in GPR64 + XMM64:
-        sys.exit("c2force: --force %r: want reg:VAR=REG (REG rax..r15 or xmm0..xmm15)" % text)
-    return m.group(1), m.group(2)
+    reg = m and (m.group(2) if m.group(2) in GPR64 + XMM64 else master64(m.group(2)))   # esi, r12d: as c2 logs them
+    if reg not in GPR64 + XMM64:
+        sys.exit("c2force: --force %r: want reg:VAR=REG (REG rax..r15, a narrower name of one, or xmm0..xmm15)" % text)
+    return m.group(1), reg
 
 
 def force_log64(log):
@@ -8139,11 +8149,21 @@ def _main(argv):
         sys.stdout = HintBuild(sys.stdout, c2trace.c2build.cli_name())     # (main puts the old one back)
     if argv[:1] == ["--hookchk"]:
         bad = 0
-        for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "13.00.9466"]:
-            p = hookchk(b) + hookchk_more(b)          # (T32 M2/M4: the slot and schedule points)
+        for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "17.00-x86", "13.00.9466"]:
+            if b in ("17.00", "17.00-x86"):           # every point of both 2012 compilers
+                import c2force17
+                p = c2force17.hookchk(b) + (hookchk(b) + hookchk_more(b) if b == "17.00" else [])
+            else:
+                p = hookchk(b) + hookchk_more(b)      # (T32 M2/M4: the slot and schedule points)
             print("%-12s %s" % (b, "ok" if not p else "; ".join(p)))
             bad += bool(p)
         return int(bad > 0)
+    if c2trace.c2build.get("gen17"):                  # cl 17.00: the x86 compiler, and the kinds main64 does not have
+        import c2force17
+        if c2force17.wanted(argv, c2trace.c2build.get("arch")):
+            rc = c2force17.main(argv)
+            JSON.update(c2force17.RESULT)             # (the record is written when the run ends, with the verdict)
+            return rc
     if c2trace.c2build.get("arch") == "x64":          # cl 17.00: NColor (T32 M3)
         return main64(argv)
     ap = argparse.ArgumentParser(prog="c2force.py", usage=__doc__)
@@ -8177,6 +8197,11 @@ def _main(argv):
     ap.add_argument("--jobs", type=int, default=2, help="traced compiles at once (default 2): the derive's first "
                     "unforced traces, and the checks' and trims' independent trials (speculative: a trial made stale "
                     "by an earlier drop is compiled again). --jobs 1 on a host whose cores are all busy")
+    ap.add_argument("--ltcg", action="store_true", help="compile as /LTCG does (tools/c2fltcg.py: the source's /GL "
+                    "object linked /LTCG with the traced c2, the way tools/ltcg.py --all-internal builds it; c2.dll's "
+                    "custom conventions). Implies --cheap full")
+    ap.add_argument("--ltcg-conv", metavar="FILE", help="with --ltcg: `conv` lines (tools/convsearch.py's "
+                    "work/conv/<module>.force) added to every compile's directives")
     ap.add_argument("--cheap", default="auto", metavar="MODE", help="how the derive's trial compiles are made "
                     "(tools/c2fcheap.py, cheapunit.py): auto (default: the fastest cheap unit that reproduces the base "
                     "compile's code bytes, relocations and element names, else the full unit), full, pch (a precompiled "
@@ -8191,6 +8216,8 @@ def _main(argv):
                     "(tools/c2ffollow.py): slotwant on the slot moves skipped as a cjoin conflict, icount on the "
                     "structural regions. auto (default): on under a derive")
     ap.add_argument("--follow-cap", type=int, default=3, metavar="N", help="--follow: at most N slotwant wants (default 3)")
+    ap.add_argument("--follow-suggest", type=int, default=0, metavar="N", help="--follow: icount --suggest on its N "
+                    "largest runs (source edits compiled and judged; slow: a compile each; default 0 = off)")
     ap.add_argument("--follow-time", type=int, default=600, metavar="SEC", help="--follow: stop starting follow-ups "
                     "after SEC seconds in all (default 600)")
     ap.add_argument("--json", metavar="FILE", help="write the run's record to FILE (JSON): the verdict and exit "
@@ -8215,6 +8242,14 @@ def _main(argv):
                     "replaced")
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
+    if a.ltcg or a.ltcg_conv:
+        if not all(os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), f))
+                   for f in ("c2fltcg.py", "ltcg.py")):
+            sys.exit("c2force: --ltcg needs tools/c2fltcg.py and tools/ltcg.py (not in this release)")
+        os.environ["C2TRACE_LTCG"] = "1"
+        a.cheap = "full"
+        if a.ltcg_conv:
+            os.environ["C2TRACE_LTCG_CONV"] = os.path.abspath(a.ltcg_conv)
     SEARCH[0] = False
     import c2ffollow
     c2ffollow.reset()

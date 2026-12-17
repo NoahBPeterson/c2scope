@@ -1454,6 +1454,7 @@
   "MscAvoidStoreForwardStalls",
   "MscBuildQuestion",
   "MscCollectUsedRegs",
+  "MscConvertVolatileOps",
   "MscGSMakeProtectedCopy",
   "MscProcessParams",
   "MscRVO",

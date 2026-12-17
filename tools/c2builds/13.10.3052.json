@@ -2065,6 +2065,7 @@
   "LateGlobalOptimize",
   "LoFinishFinalLower",
   "MscAvoidStoreForwardStalls",
+  "MscConvertVolatileOps",
   "MscGSMakeProtectedCopy",
   "MscRVO",
   "MscRVOProcessFunc",

@@ -2437,6 +2437,100 @@ merges with copies off) were renamed and scored again; the round ends at 31 / 11
 when another line was dropped as dead (the rewrite wrote only the other kinds): M&B's round-2 input of 0x494e40 had
 no `headmerge L35 off`.
 
+## Copy propagation and CSE: `copyprop FUNC L<a>[#k] off`, `cse FUNC L<a>[#k] off` (T40 M1, 2026-12-14)
+
+```sh
+# every copy-propagation and CSE site GlobalOptimize met in F (with the flow sites), nothing forced
+uv run tools/c2force.py SRC --func F --force flowlog: -- FLAGS
+# recompute the expression on line 3 instead of reusing the available temp; check the program
+uv run tools/c2force.py tests/data/c2force/opt.c --func cse --force cse:L3=off --run tests/data/c2force/optdrv.c -- /O2 /MD /Gy
+# keep the copy the instruction on line 4 would read through (no copy value there)
+uv run tools/c2force.py tests/data/c2force/opt.c --func copy --force copyprop:L4#1=off -- /O2 /MD /Gy
+```
+
+Two GlobalOptimize decisions (opt.md 4), read in the decompiled c2 (src/c2/globopt.c), as skippable function entries
+of the flow kind (the same mechanism, site names and `flowlog` lines as "Flow" below):
+
+| kind | point (14.00) | `off` | always legal because |
+|---|---|---|---|
+| `cse` | GoptCantCse 10b518f0 (tuple in esi: LTCG's convention; `ret`) | GoptCantCse says 1: GoptCommonSubExpression keeps the recomputation instead of deleting it | it is c2's own path for a tuple with side effects: the expression is computed again, with the same operands, where it already was in the source. GoptCantCse is only asked after GoptIsSymAvail said the temp is available, so every logged site is a real CSE candidate (`call 0` = CSE'd) |
+| `copyprop` | GoptFindCopyValue 10b526e0 (the use instruction and the leaf on the stack; `ret 8`) | no copy value: GoptCopyPropagation leaves the leaf as it is | the leaf still holds the copied value; not substituting it is what c2 does wherever it finds no value. A site is the use instruction's line; `call X` nonzero = a value was found |
+
+Only `off` exists: `on` (CSE or propagate where c2 did not) needs c2's availability and legality tests and is refused.
+The derive (`--derive ...,flow`) tries `cse SITE off` where GoptCantCse returned 0 and `copyprop SITE off` where
+GoptFindCopyValue returned a value, one trial compile each, with the other flow candidates.
+
+Validation (14.00, tests/data/c2force/opt.c, optdrv.c): `cse:L3=off` gives 11 -> 15 instructions (the second
+`a * b` recomputed), outputs EQUAL over 20 lines. `copyprop` off at each of the three sites that found a value: bdiff
+0, outputs EQUAL. In small functions Color coalesces the copy anyway; the knob shows where keeping the copy changes
+register pressure (T35's M&B rows 0x4bba90, 0x4bd4d0: not yet re-run). Only 14.00 has the points so far
+(15.00, 13.10: T40).
+
+## Callee conventions under /LTCG: `conv CALLEE [pK=REG ...] [dead=K[,K...]]` (T41, 2026-12-14)
+
+Under /LTCG c2 gives a function nothing outside the program reaches its own convention, decided when the callee is
+compiled and recorded in the callee's SSR: `MdmFlexParams` / `MdmAllocateFlexParam` write +0xb4 (bit 0 valid, then
+3 bits per parameter: an index into `MdmFlexParamMap` = eax ecx edx esi edi ebp ebx), `MscSetDeadParamMap` writes
++0xbc (bit 0 valid, bit k+1 set = parameter k used). Callers read them behind attr & 0x4000 ("has a body"):
+`MscRemoveDeadArguments` deletes dead arguments, `MdmAlloRegParams` loads register arguments into their registers
+(docs/c2/ltcg.md 2.2, 2.3). In a one-module `tools/ltcg.py` build a callee from another module has no body there,
+so every call to it is standard, and its caller differs from the original however right its C is.
+
+`conv` writes the original's convention for CALLEE at every call in the function being compiled: pK=REG puts the
+K-th parameter (counted after the dead ones are removed: c2's numbering) in REG; dead=K (declared numbering) marks
+parameter K unused, so callers drop the argument. tools/ltcgconv.py reads which registers a callee takes off the
+original; which parameter is which comes from the call sites (or the callee's 15.00 signature, tools/c2sigs.py).
+
+How: a hook at `MscRemoveDeadArguments`' entry (10b98da0, 14.00) points each matching call's target leaf at a
+private full-size copy of the callee's record with the fields set and attr | 0x4000; a hook at `EncProcessSymbols`'
+entry (10b23a50) points them back and frees the copies before the function's symbols are encoded. The record itself
+is not written: an external callee's record is short (+0xb4 and +0xbc are past its end; writing them broke c2's heap),
+and left with 0x4000 the callee is emitted as defined here (LNK1000).
+
+Run on an LTCG build (the traced toolchain, locally):
+
+    uv run tools/c2trace.py ltcgcfg /tmp/conv.cfg
+    VS8_ROOT=$PWD/work/toolchain/vs2005-trace C2_BOX=0 MSVC_REMOTE=0 CCACHE=refresh \
+      C2TRACE_CFG='Z:\tmp\conv.cfg' C2FORCE='Z:\path\to\directives' C2TRACE_LOG='Z:\tmp\trace.log' \
+      python3 tools/ltcg.py c2.dll src/c2/color.c --all-internal --tag conv
+
+The log says `# c2force N applied conv CALLEE b4=.. bc=..` once per directive.
+
+First result (2026-12-14): c2's SpillOrDefer (color.c) was 10 bytes off in every build, all of it at two calls:
+`InsertByBenefit` (same module) ignores its first parameter, so the original passes nothing for it; `SbvGetOrAddNode`
+(bitvect.c) takes its arguments in eax and ecx. With `conv @InsertByBenefit@8 dead=0 p0=edx` the extra
+`xor ecx, ecx` went (4 bytes left); with `conv @SbvGetOrAddNode@8 p0=eax p1=ecx` the registers were right but loaded
+in the other order, which showed the draft's prototype had its parameters swapped: 15.00's PDB has
+`SbvGetOrAddNode(SBV*, unsigned long)`. With the prototype fixed and `p0=ecx p1=eax`, SpillOrDefer MATCHes (the
+module 11 of 59, from 10; none lost). A match through `conv` is a match with callee conventions forced: it shows the
+function's C is right and puts what is left in the callees.
+
+## Deriving under /LTCG: `--ltcg` (T41, 2026-12-14)
+
+c2.dll was built with /LTCG: most of its functions have custom conventions (parameters in registers, dead
+parameters dropped, other callee-saved sets), and so do the calls into them. A plain /c compile of our source has
+the standard conventions, so its code is shaped differently and a derive against the original stalls on that
+difference (NoOverlappingEnregisterableSyms: STUCK). `--ltcg` derives against the code /LTCG makes:
+
+```
+uv run tools/c2force.py src/c2/fppeeps.c --func @CheckFPStack@4 --asm-vs ORIG.s --ltcg [--ltcg-conv work/conv/fppeeps.force] -- /MD /Gy /Gr /TC
+uv run tools/c2fltcg.py derive ROWS.tsv [--max-aligned 30] [--jobs 2]     # many functions (c2judge.py rows)
+```
+
+Every traced compile (c2trace.run_trace with C2TRACE_LTCG=1, tools/c2fltcg.py) is then a link: the source's /GL
+object, wrapped with its stand-in callers the way `tools/ltcg.py --all-internal` builds it, is compiled once and
+cached (work/ltcg/c2f_<key>/, keyed by the source, its headers and the flags), and each trial relinks it /LTCG with
+the traced c2 and the trial's directives (C2TRACE_* and C2FORCE reach c2.dll inside link.exe as inside cl.exe). A
+link writes no listing, so c2fltcg writes one from the probe DLL and its map: /FAsc lines, branch targets as `$LN`
+labels, a relocated field or a call as the symbol's name (so tsweep masks it as a relocation, as in a real listing),
+a jmp over alignment padding as one `npad`. Checked against tools/ltcg.py's own byte compare: bdiff is 0 exactly for
+its MATCH rows (lur 141 of 141, tuple 203 of 203). `--ltcg` implies `--cheap full` (a cheap unit is not built the
+/LTCG way). `--ltcg-conv FILE` adds `conv` lines (convsearch.py's) to every compile. Functions that only call
+custom-convention functions need nothing more: the whole module is built the /LTCG way.
+
+tools/c2fltcg.py is the c2force mode; tools/c2ltcg.py is the older wrapper for the report tools (its listing keeps
+addresses as numbers).
+
 ## Inline decisions: `inline FUNC PATH yes|no` (Mount & Blade request, 2026-12-02)
 
 ```sh
@@ -3054,3 +3148,92 @@ callee-saved register is saved, shape), not the colour order or width.
   after the packer) stay where c2 puts them.
 - A frame change refuses every colour line of the function together.
 
+## cl 17.00 (Visual C++ 2012): both compilers, every kind (2026-12-17)
+
+`--c2 17.00` is the compiler that makes x64 code, `--c2 17.00-x86` the one that makes x86 code (both 17.00.61030, the
+same source built twice). `tools/c2force17.py` drives them: c2force.py hands it every `17.00-x86` run, and a `17.00`
+run with a kind the older x64 driver (reg, slot, corder, cwidth, inline, and its derives) does not have. It applies
+given lines in one forced compile; it derives nothing from an original yet.
+
+```
+tools/c2force.py --c2 17.00-x86 SRC.cpp --func F --force blocks: -- /O2            # list F's blocks
+tools/c2force.py --c2 17.00 SRC.cpp --func F --force 'layout:0,2,4,3/1,5' --run DRIVER.cpp -- /O2
+tools/c2force.py --c2 17.00-x86 SRC.cpp --func F --directives F.txt --asm-vs ORIG.txt --write-directives OUT.txt -- /O2
+```
+
+**Setup.** After the repository's own setup (README.md; the tracing DLL is built with the 2005 compiler):
+
+```
+uv run tools/c2stage_vs2012.py ROOT         && uv run tools/c2build.py setup --c2 17.00        # makes x64 code
+uv run tools/c2stage_vs2012.py --x86 ROOT   && uv run tools/c2build.py setup --c2 17.00-x86    # makes x86 code
+```
+
+ROOT is an unpacked Visual C++ 2012 Update 4 or 5; for `--x86` also MSVC-2012-Decomp's `work/vc11`.
+
+`--run -` links the source alone (it has its own main). Exit status 0: every line applied and the outputs are equal.
+
+### What a profile decides
+
+The free 2012 tools have no profile-guided optimisation, and an original built with it cannot be matched by source. A
+profile acts on c2 in a few places; each is set directly, in an ordinary compile:
+
+| a profile's effect | line |
+|---|---|
+| block order, hot and cold sections | `layout FUNC ORDER` (`blocks FUNC` lists the blocks) |
+| a function compiled for size or for speed | `speed FUNC on|off` |
+| calls inlined or not | `inline FUNC CALLEE[#k] yes|no` |
+| registers, spills, pop order | the ordinary kinds |
+
+**Layout.** ORDER names the blocks in their new order, separated by commas; `*` is every block not named, in its own
+order; what follows a `/` goes to the cold section. Block 0 stays first. The point is dop2_FinalFlowOpts after
+FgDoLateFlowOpts, where c2's own PogoOptCodeMotion runs in a profiled build. Moving a block never changes what the code
+does: one that fell through gets a jump to its old successor, or its conditional jump is inverted. FgCodeMotion's own
+block moves are off in a laid-out function (they undid an order once, tests: `cm`). Checked against a real
+profile-guided build of tests/data/c2f17/p.c by 17.00.50727 x86 tools: the same blocks, inverted
+branches and cold pieces in both functions compared. Not compared with a profiled x64 build.
+
+**Proving a function of MSVC-2012-Decomp** (`tools/prove_layout.py [VA ..]`). That project's `layout` functions have the
+original's instructions in another block order (`--record` writes a proven order into the marker, `forced 0,3,1,4,2`); the order is the profile's (c2.dll itself is a profile-guided build). The
+tool reads the order off the original (each block's place, from the project's own pairing of the two versions), forces
+it, and asks the project's own check for byte-exactness. 2026-12-17: 9 of 10 proven, one to a dozen blocks each, all 5 of
+c2's own functions among them. Not proven: `_Tidy` (0x101018d0), which needs `/LTCG` (the tool compiles without it) and
+has a cold piece (the check cannot compare those yet). Several orders can give the same bytes when c2 drops a block
+(`xor eax, eax` where eax is already 0); the tool reports the one nearest to the unforced order.
+
+**Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
+`on` in an `/O1` compile is checked to apply and to keep the program's output.
+
+### Calling conventions: `conv CALLEE dead=K[,K] | sse`
+
+2012 has no register conventions of its own (`pK=REG`, `flex`: refused). What `/LTCG` still does to a call of a function
+in the same link: an argument the callee never reads is dropped (`dead=K`, K from 0), and on x86 floating arguments go
+in xmm0 to xmm3 and the result comes back in xmm0 (`sse`). The line is for every call to CALLEE in the compile. A
+callee that really ignores the argument runs the same with `dead=` (test `cv`). After `sse` the caller disagrees with a
+callee compiled on its own, so `--run` is only meaningful when the callee takes that convention too.
+
+MscRemoveDeadArgument's first argument is the function, not the call: it names the placeholder symbol it creates from
+it. Given the call it read garbage there and c2 crashed later, in unrelated code, in some files only (fixed 2026-12-17).
+
+### Every kind on the two compilers
+
+"run" = in `tests/probes/c2force17.py`: the line applies, the code changes and the forced program prints what the
+unforced one prints.
+
+| kind | x86 | x64 |
+|---|---|---|
+| layout, speed, order, hold, swap, spill, unspill, prio, reg, corder, csplit, cjoin, sswap | run | run |
+| cse, copyprop, ftail, tailmerge, codemotion, inline yes / no, conv dead= | run | run |
+| slot | run (through sswap) | run (through sswap) |
+| cwidth | run | applies and changes the code (colours64.cpp), not run |
+| conv sse | applies; by hand against a callee written for xmm0: same output | no such convention |
+| fpreg | run, `/arch:IA32` | no x87 code |
+| headmerge | run | run |
+| crossjump | no site c2 itself takes in our test sources (0 of 647) | run |
+| blockmove | run | no site c2 itself takes in our test sources (0 of 324) |
+| scratch | no scratch registers on 17.00: temporaries are allocated as variables are, `reg:tN=REG` | the same |
+| riscify, conv pK= / flex, pad | 13.10 only; none on 17.00; a test line | the same |
+
+Names: on x86 `s` and `_s` are the same variable; a C++ callee of an `inline` line needs its decorated name
+(`?sq@@YAHH@Z`); on x64 a register can be given by any width's name (`esi` is rsi). `--force 'reg:*=REG'` logs every
+value's name, temporaries included. A region that asks for a register again after `spill` took it away keeps it (its
+instruction cannot do without one; denying it twice crashed c2).

@@ -4591,6 +4591,7 @@
   "LurUnrollModuloDoLoop",
   "MainCont",
   "MscAvoidStoreForwardStalls",
+  "MscConvertVolatileOps",
   "MscGSMakeProtectedCopy",
   "MscRVO",
   "MscRVOProcessFunc",

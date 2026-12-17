@@ -2,6 +2,7 @@
 """Trace c2.dll's own functions during a real compile.  Doc: docs/c2/tracer.md
 
 usage: c2trace.py install                      build c2trace.dll and patch the traced toolchain copy's c2.dll
+       c2trace.py ltcgcfg OUT                   a trace config with only the c2force `conv` hook (T41), for /LTCG links
        c2trace.py il <src> --func S [--at P,P] [--grep RE | --count RE] [-- <cl args>]   IL dump at passes (c2il.py)
        c2trace.py il <src> --func S --diff PASS_A,PASS_B [-- <cl args>]   what the passes between A and B changed
        c2trace.py merges <src> --func S [--pairs] [-- <cl args>]   every tail/head merge and why each pair stopped
@@ -42,7 +43,7 @@ patched (entry point -> 45-byte cave that LoadLibraryA's c2trace.dll) and VC/Bin
 DLL reads %C2TRACE_CFG% and writes 5-byte JMP detours into c2's .text in memory; without C2TRACE_CFG it is inert,
 so the traced copy compiles exactly like the original.
 """
-import argparse, os, re, shutil, struct, subprocess, sys, tempfile
+import argparse, hashlib, os, re, shutil, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import time
 import capstone
@@ -106,7 +107,10 @@ FORCE14["sched"] = {"pick": "10c72378", "region": "10c720f6", "ready": "10d0fb78
 # -1, three locations]: FgDoCommonTailMerge's entry (J1, J2), the walk's end (the match count), the size rule (size +
 # credit, _Speed), FgCodeMotion's copy test (size, limit, the jmp), and the entries of FgCanMoveCode (two tuples),
 # FgTryHeadMerge (the jcc), FgDoCommonHeadMerge (two jumps), FgTryTailMerge (the jmp), FgCrossJumpRemove (the jmp).
-FORCE14["flow"] = {"tail": ["10b307e0", -1, "ecx", "edx", "-"], "walk": ["10b30a1f", -1, "s9", "-", "-"], "size": ["10b30b6a", -1, "ebp", "ebx", "-"], "copy": ["10b31866", -1, "edi", "eax", "s4"], "move": ["10b319b0", 4, "eax", "edi", "-"], "jcchead": ["10b2eb00", 16, "s1", "-", "-"], "dohead": ["10b31050", 8, "s1", "s2", "-"], "ftail": ["10b2e1b0", 12, "s1", "-", "-"], "cross": ["10b2e700", 4, "s1", "-", "-"]}
+FORCE14["flow"] = {"tail": ["10b307e0", -1, "ecx", "edx", "-"], "walk": ["10b30a1f", -1, "s9", "-", "-"], "size": ["10b30b6a", -1, "ebp", "ebx", "-"], "copy": ["10b31866", -1, "edi", "eax", "s4"], "move": ["10b319b0", 4, "eax", "edi", "-"], "jcchead": ["10b2eb00", 16, "s1", "-", "-"], "dohead": ["10b31050", 8, "s1", "s2", "-"], "ftail": ["10b2e1b0", 12, "s1", "-", "-"], "cross": ["10b2e700", 4, "s1", "-", "-"], "cv": ["10b526e0", 8, "s1", "s2", "-"], "cantcse": ["10b518f0", 0, "esi", "-", "-"]}
+# T40 M1: GoptFindCopyValue (the use instruction, the leaf; 0 = no copy value: the leaf is not propagated) and
+# GoptCantCse (the tuple, in esi on 14.00's LTCG convention; 1 = not CSE'd: GoptCommonSubExpression keeps the
+# recomputation, c2's own path for a tuple with side effects) as skippable entries
 # c2force operand swaps (T35 M3a): OptLeftWeightTree after the sorted operand list is stored (node+0x28; `tup` where
 # the node is), before `call OptHashNode`; 14.00 joins the unsorted path there, so `pre` (the sort path's `push
 # comparator`) marks a sort: 10bb6637 / 10bb6628 (node in ebp).
@@ -147,7 +151,7 @@ def force_point(kind="reg"):
 
 # the flow points' numbers in c2trace.dll (force_flow)
 FLOW_POINTS = (("tail", 1), ("walk", 2), ("size", 3), ("copy", 4), ("move", 5), ("jcchead", 6), ("dohead", 7),
-               ("ftail", 8), ("cross", 9))
+               ("ftail", 8), ("cross", 9), ("cv", 10), ("cantcse", 11), ("copylim", 12), ("cseat", 13))
 # c2force inline decisions (docs/c2/c2force.md "Inline"): the points' numbers in c2trace.dll (force_inline). Table key
 # force.inline: top (Inline's entry), sict (ShouldInlineCallTuple's entry), icgd (InlCallGraphDecision's entry), cc
 # (ConsiderCandidate's entry), cand (where SICT has the CANDIDATES), node / nfl (the callee SYM's call-graph node and
@@ -159,6 +163,10 @@ FORCE14["inline"] = {"top": "10b69110", "sict": "10b69e90", "icgd": "10b6a040", 
 # nodeat (5): a probe after SICT's depth tests where nodeloc holds the call-graph node it goes on with (0: the IL-size
 # path), which classifies a `yes` refusal (c2force.md "Inline decisions", x64)
 INLINE_POINTS = (("top", 1), ("sict", 2), ("icgd", 3), ("cc", 4), ("nodeat", 5))
+# c2force callee conventions (T41, docs/c2/c2force.md "Callee conventions"): MscRemoveDeadArguments' entry (14.00,
+# misc.obj; f is its stack argument), where the knob writes the callee SSRs' register map and dead-parameter mask
+FORCE14["conv"] = {"entry": "10b98da0", "end": "10b23a50"}   # end: EncProcessSymbols' entry (records put back
+# before the function's symbols are encoded: it reads the callee records, and +0xb4 is not a register map to it)
 
 
 def force_file(force=None):
@@ -481,15 +489,29 @@ static int cdname(DWORD s) {   /* a call / tail-jump target: its symbol is the f
     if (!p || !rstr(p, c, sizeof c) || !(c[0] == '_' || c[0] == '?' || c[0] == '@' || isalpha((BYTE)c[0]))) return 0;
     out("%s", c); return 1;
 }
+static int PASDUMP = 0;
+static void symhome(DWORD v, BYTE lk) {   /* pasdump: "~<kind>.<+5 flags>.<leaf kind>.<frame loc>.<size>.<base>" of a symbol
+                                           * view: loc = home of the base (+0x28 for kind 3, else [[base]+0x18]) plus
+                                           * the view's offset minus the base's (ItfSymsPartialInterf) */
+    DWORD b = rd(v + 8), home;
+    if (!v) return;
+    home = rb(v + 4) == 3 ? rd(b + 0x28) : rd(rd(b) + 0x18);
+    out("~%x.%x.%x.%x.%x.%x", rb(v + 4), rb(v + 5), lk, home + rd(v + 0x24) - rd(b + 0x24), rd(v + 0x20), b);
+}
+static int ILVIEW = 0;         /* `set ilview 1` (env C2TRACE_ILVIEW): a register leaf whose +0x1c is another symbol (not a
+                               * physical register, not c2's candidate mark) prints as "a~b": a read as a view of b */
+static int fd_inimg(DWORD p);
 static void leaf(DWORD l) {
     BYTE k = kindof(l);
     DWORD a, b;
     switch (k) {
     case 1: a = rd(l + LPAY); b = rd(l + LPAY2);
             if (b && b != a && rb(b + SKIND) == 1) { symname(b); out("="); }
-            symname(a); break;
-    case 4: if (FENAME && cdname(rd(l + LPAY))) break;  /* fall through */
-    case 2: case 3: symname(rd(l + LPAY)); break;
+            symname(a);
+            if (ILVIEW && b && b != a && rb(b + SKIND) != 1 && !fd_inimg(b)) { out("~"); symname(b); }
+            break;
+    case 4: if (FENAME && cdname(rd(l + LPAY))) { if (PASDUMP) symhome(rd(l + LPAY), k); break; }  /* fall through */
+    case 2: case 3: symname(rd(l + LPAY)); if (PASDUMP) symhome(rd(l + LPAY), k); break;
     case 7: out("%d", rd(l + (LICON < 0 ? LPAY : LICON))); break;
     case 9: out("fconst"); break;
     case 5: case 6:
@@ -523,6 +545,58 @@ static void rawlist(DWORD l) {
             out("\n");
         }
         l = rd(l + LNEXT);
+    }
+}
+/* PASDUMP: `set pasdump 1` (env C2TRACE_PASDUMP): after each IL dump, the alias data ItfPasInterf /
+                                * ItfIsMemberOfPas read (tools/dagsim.py): "T P next <NextPasIndex> <PtrValueSensitivity>
+                                * <NumDummyIndices> <UnknownGlobMemSym> <KnownGlobMemSym>", "T P map <idx> <parent> <vn>
+                                * <size> <off>" (PASMap rows, idx >= NextPasIndex), "T P set <idx> <sym>/<kind>/<+5>:<name>.."
+                                * (PointsAtSets[idx] members; a kind-0xc member's +0x34 list follows in {}), "T P bv <idx> <words>"
+                                * (PointsAtSetBvs[idx], the sets ItfPasInterf intersects) */
+static DWORD PAS_NEXT, PAS_SENS, PAS_NDUMMY, PAS_UGM, PAS_KGM, PAS_MAP, PAS_NMAP, PAS_SETS, PAS_BVS, PAS_PSP, PAS_OVL;
+static void pasmember(DWORD s) {
+    out(" %x/%x/%x:", s, rb(s + 4), rb(s + 5)); symname(s);
+}
+static void pasdump(void) {
+    DWORD next, map, nmap, sets, i, l, m; int n, k;
+    if (!PAS_NEXT || !PAS_SETS) return;
+    next = rd(PAS_NEXT + delta); map = rd(PAS_MAP + delta); nmap = rd(PAS_NMAP + delta); sets = rd(PAS_SETS + delta);
+    out("T P next %x %x %x %x %x\n", next, rb(PAS_SENS + delta), rd(PAS_NDUMMY + delta), rd(PAS_UGM + delta),
+        rd(PAS_KGM + delta));
+    for (i = 0; map && i < nmap && i < 8192; i++)
+        out("T P map %x %x %x %x %x\n", next + i, rd(map + 16 * i), rd(map + 16 * i + 4), rd(map + 16 * i + 8),
+            rd(map + 16 * i + 12));
+    if (PAS_PSP) out("T P psp %x\n", rd(PAS_PSP + delta));
+    for (l = PAS_OVL ? rd(PAS_OVL + delta) : 0, n = 0; l && n < 4096; l = rd(l + 16), n++) {   /* _OverlayList */
+        out("T P ovl %x %x", rd(l), rd(l + 4));
+        for (m = rd(l + 8), k = 0; m && k < 256; m = rd(m), k++) { pasmember(rd(m + 4)); symhome(rd(m + 4), 0); }
+        out("\n");
+        if (blen > (int)sizeof buf - 1024) flush();
+    }
+    for (i = 0; PAS_BVS && i < next && i < 8192; i++) {    /* PointsAtSetBvs[i] (FbvAnyCommon: +0 words, +4 >> 8 bits) */
+        DWORD bv = rd(rd(PAS_BVS + delta) + 4 * i), w, nw;
+        if (!bv || !(w = rd(bv))) continue;
+        nw = ((rd(bv + 4) >> 8) + 31) >> 5;
+        out("T P bv %x", i);
+        for (m = 0; m < nw && m < 512; m++) out(" %x", rd(w + 4 * m));
+        out("\n");
+        if (blen > (int)sizeof buf - 1024) flush();
+    }
+    for (i = 0; sets && i < next && i < 8192; i++) {
+        l = rd(sets + 4 * i);
+        if (!l) continue;
+        out("T P set %x", i);
+        for (n = 0; l && n < 512; n++, l = rd(l)) {
+            DWORD s = rd(l + 4);
+            pasmember(s);
+            if (s && rb(s + 4) == 0xc && s != rd(PAS_UGM + delta) && s != rd(PAS_KGM + delta)) {
+                out(" {");
+                for (m = rd(s + 0x34), k = 0; m && k < 256; k++, m = rd(m)) pasmember(rd(m + 4));
+                out(" }");
+            }
+            if (blen > (int)sizeof buf - 1024) flush();
+        }
+        out("\n");
     }
 }
 static void dumpil(DWORD t, int max) {
@@ -748,13 +822,15 @@ static void dumpfp(DWORD t) {
 /* ---- globreg view ('^' spec; split pieces, docs/c2/regalloc.md 3.6.11, tools/c2regs.py `--pieces`): v is the first
  * tuple of the function.  Every line starts "T G":
  * T G B <tuple> <bb> <loop level> <bb+0x18> p=<pred bbs> s=<succ bbs> i=<bb+0x48> o=<bb+0x4c> n=<bb+0x50>
- *   (SBVs of GLOBREG numbers; pred edge {?, next +4, bb +8}, succ edge {next, .., bb +0xc}; loop level = word at
+ *   u=<bb+0x40: physical registers busy at entry, BlockSplitsOne> (SBVs of GLOBREG numbers; pred edge {?, next +4, bb +8}, succ edge {next, .., bb +0xc}; loop level = word at
  *   bb+GLOOP: 14.00 / 15.00 0x17e, 13.10 0xa6)
  * T G I <tuple> <opcode hex> <kind> <+9 byte> <+0x1c dword> | <dst leaves> | <src leaves>
  *   leaf: g<num>[=<self num>]/<type word +0xa>/<+0x10>/<+0x14 byte>/<+0x15 byte>/<1 if (sym+0x10 ^ type) & 0xfff == 0>
- *         (a REG leaf of a GLOBREG), r<reg>/<type>/<+0x15> (a physical register), m(<base>,<index>)/<type> (memory),
+ *         (a REG leaf of a GLOBREG), r<reg>/<type>/<+0x15>/<+0x14>/<kind of the +0x18 symbol: 3 a bound temp>
+ *         (a physical register), m(<base>,<index>)/<type> (memory),
  *         (memory: m<kind>(..)/<type>/<1 if it has a symbol or displacement>),
- *         s<+0x10>/<type> (a SYM leaf, kind 2 or 3: +0x10 = the globreg number of its home), K (register set),
+ *         s<+0x10>/<type> (a SYM leaf, kind 2 or 3: +0x10 = the globreg number of its home), K:<regs> (register
+ *         set: a call's kill set, the SBV at +0x18, register numbers in hex),
  *         .<kind> (any other)
  * T G S <tuple> <+0x1c byte> <webs>        a split point (kind 0x1c): its SBV at +0x20 (or, once processed, the list
  *                                          at +0x24)
@@ -792,15 +868,16 @@ static void gleaf(DWORD l, int depth) {
             y = rd(x + 8);
             out("g%x", rd(x + 0x1c));
             if (y && y != x) out("=%x", rd(y + 0x1c));
-            out("/%x/%x/%x/%x/%d", ty, rd(l + 0x10), rb(l + 0x14), rb(l + 0x15),
-                ((rd(rd(l + 0x18) + 0x10) ^ ty) & 0xfff) == 0);
-        } else if (x && rb(x + 4) == 1) out("r%d/%x/%x", rd(x + 0x1c), ty, rb(l + 0x15));
+            out("/%x/%x/%x/%x/%d/%x", ty, rd(l + 0x10), rb(l + 0x14), rb(l + 0x15),
+                ((rd(rd(l + 0x18) + 0x10) ^ ty) & 0xfff) == 0, rd(l + 0x18));   /* last: the operand's symbol */
+        } else if (x && rb(x + 4) == 1) out("r%d/%x/%x/%x/%x", rd(x + 0x1c), ty, rb(l + 0x15), rb(l + 0x14),
+                                            rd(l + 0x18) ? rb(rd(l + 0x18) + 4) : 0);
         else out("r?/%x", ty);
     } else if ((k == 5 || k == 6) && depth < 3) {
         out("m%d(", k); gleaf(rd(l + LMEM + 8), depth + 1); out(","); gleaf(rd(l + LMEM + 12), depth + 1);
         out(")/%x/%d", ty, rd(l + LMEM) != 0 || rd(l + LMEM + 4) != 0);
     } else if (k == 2 || k == 3) out("s%x/%x", rd(l + 0x10), ty);
-    else if (k == 11) out("K");
+    else if (k == 11) { out("K"); gsbv(":", rd(l + 0x18)); }   /* a call's kill set (LoAddCallScratchRegs, ltcg.md 3) */
     else out(".%d", k);
 }
 static DWORD loops[4096]; static int nloops;
@@ -815,6 +892,7 @@ static void dumpg(DWORD t) {
             out(" s=");
             for (i = 0, l = rd(bb + 0xc); l && i < 4096; i++, l = rd(l)) out(i ? ",%x" : "%x", rd(l + 0xc));
             gsbv(" i=", rd(bb + 0x48)); gsbv(" o=", rd(bb + 0x4c)); gsbv(" n=", rd(bb + 0x50));
+            gsbv(" u=", rd(bb + 0x40));          /* registers busy at entry (BlockSplitsOne's U) */
             if ((l = rd(bb + GLOOPP)) != 0) {       /* the loop and its enclosing loops (+8), once each */
                 out(" L=%x", l);
                 for (g = l; g && nloops < 4096; g = rd(g + 8)) {
@@ -924,11 +1002,17 @@ static void prload(char *line, int n);        /* c2force prio, below */
 static void rgload(char *line, int n);        /* c2force riscify, below */
 static void feload(char *line, int n);        /* c2force colour membership (csplit, cjoin), below */
 static void flload(char *line, int n);        /* c2force cross-block placement, below */
+static void lyload(char *line, int n);        /* c2force block layout, below */
+static void spload(char *line, int n);        /* c2force size or speed, below */
 static void inload(char *line, int n);        /* c2force inline decisions, below */
+static void cvload(char *line, int n);        /* c2force callee conventions (T41), below */
 static void fload(void) {
+    static int done;                                 /* once: several points may ask for the directives */
     static char line[32768];                    /* a corder line of 256 names (M&B 0x49fa10: 111) */
     char path[MAX_PATH], fn[FNMAX], var[VNMAX], rg[16], kw[16];
     FILE *fp;
+    if (done) return;
+    done = 1;
     if (!GetEnvironmentVariableA("C2FORCE", path, sizeof path)) { out("# c2force none\n"); return; }
     fp = fopen(path, "r");
     if (!fp) { out("# c2force nofile\n"); return; }
@@ -944,6 +1028,7 @@ static void fload(void) {
         if (!strcmp(kw, "inline") || !strcmp(kw, "inlinelog")) {   /* its own limits: callee names up to FNMAX - 1 */
             inload(line, nfdir); nfdir++; continue;
         }
+        if (!strcmp(kw, "conv")) { cvload(line, nfdir); nfdir++; continue; }   /* callee conventions (T41) */
         {   /* FUNC (the second word) longer than FNMAX - 1: one bad line, not a FUNC cut short whose rest is read as
              * VAR (audit B4: a 300-character FUNC was cut at 255 and never applied, silently) */
             const char *w = line + strspn(line, " \t");
@@ -972,9 +1057,12 @@ static void fload(void) {
         if (!strcmp(kw, "prio")) { prload(line, nfdir); nfdir++; continue; }  /* Color's pop order */
         if (!strcmp(kw, "riscify")) { rgload(line, nfdir); nfdir++; continue; }  /* 13.10 Riscify's GetReg */
         if (!strcmp(kw, "tailmerge") || !strcmp(kw, "codemotion") || !strcmp(kw, "blockmove") || !strcmp(kw, "headmerge")
-            || !strcmp(kw, "ftail") || !strcmp(kw, "crossjump") || !strcmp(kw, "flowlog")) {
+            || !strcmp(kw, "ftail") || !strcmp(kw, "crossjump") || !strcmp(kw, "flowlog")
+            || !strcmp(kw, "copyprop") || !strcmp(kw, "cse")) {
             flload(line, nfdir); nfdir++; continue;          /* cross-block placement */
         }
+        if (!strcmp(kw, "layout") || !strcmp(kw, "blocks")) { lyload(line, nfdir); nfdir++; continue; }  /* block layout */
+        if (!strcmp(kw, "speed")) { spload(line, nfdir); nfdir++; continue; }  /* size or speed */
         if (strcmp(kw, "reg")) { strtok(line, "\r\n"); out("# c2force %d unsupported %s\n", nfdir, line); nfdir++; continue; }
         h = c && c > line ? c : NULL;             /* '#k' after VAR is not a comment: a comment starts after a blank */
         while (h && !(h > line && (h[-1] == ' ' || h[-1] == '\t'))) h = strchr(h + 1, '#');
@@ -1130,6 +1218,10 @@ static void force_reg(Regs *r, DWORD *stk) {
  * region). Logged "# c2force <n> applied|same|refused <func> <var> web <lifetime> gr <L> #<k> <had> (-> <reg> |want
  * <reg> )avail <useable> tup <first> <last>[: why]". */
 static int FX64;
+static int FX86;             /* `set fx86 1`: the x86 compiler of the same source (VC/bin/c2.dll): registers in families
+                              * of 8 (_RegName there: eax.. 1, ax.. 9, al cl dl bl ah ch dh bh 17, mm0.. 76, then the
+                              * SSE / AVX views from ymm0 = 85 to fxmm7s = 204) */
+static DWORD FXWEBS = 0xf640; static int FXWEBSZ = 0x5c;   /* `set fxwebs` / `fxwebsz`: the lifetime array (TLS), its stride */
 static FLoc fxl[8];          /* P, full, L, R, use, first, last, fullmem */
 static DWORD FXFFO, FXCOV, FXATTR, FXPHYS, FXINIT, FXBEST; static FLoc fxnr;   /* FXBEST: NColBestCoverage; fxnr:
                                          * where PCR keeps DPA's benefit, which BestCoverage fills with nRanges */
@@ -1138,9 +1230,22 @@ typedef DWORD (__fastcall *FxFfo)(DWORD p, DWORD first, DWORD last);
 typedef int (__fastcall *FxCov)(DWORD ranges, DWORD avail, DWORD l, DWORD p);
 static const char *fxnames[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
                                    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+static const char *fx86n[24] = { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "ax", "cx", "dx", "bx", "sp",
+                                 "bp", "si", "di", "al", "cl", "dl", "bl", "ah", "ch", "dh", "bh" };
 static int fxidx(const char *s) {   /* rax..r15 -> 0..15, xmm0..xmm15 -> 0x100 + n, else -1 */
-    int i; char *e;
+    int i; char *e;                  /* x86: eax..edi (or any view's name) -> 0..7, ah..bh -> 0x204..0x207, mmN 0x300 + N */
+    if (FX86) {
+        for (i = 0; i < 24; i++) if (!strcmp(s, fx86n[i])) return i < 20 ? i & 7 : 0x200 + (i & 7);
+        if (s[0] == 'm' && s[1] == 'm' && s[2] >= '0' && s[2] <= '7' && !s[3]) return 0x300 + s[2] - '0';
+        if (!strncmp(s, "xmm", 3) && s[3] >= '0' && s[3] <= '7' && !s[4]) return 0x100 + s[3] - '0';
+        return -1;
+    }
     for (i = 0; i < 16; i++) if (!strcmp(s, fxnames[i])) return i;
+    for (i = 0; i < 8; i++) if (s[0] == 'e' && !strcmp(s + 1, fxnames[i] + 1)) return i;   /* eax..edi, r8d..r15d: the */
+    if (s[0] == 'r' && isdigit((unsigned char)s[1])) {                                     /* names c2's own log prints */
+        i = (int)strtol(s + 1, &e, 10);
+        if (i >= 8 && i < 16 && (!strcmp(e, "d") || !strcmp(e, "w") || !strcmp(e, "b"))) return i;
+    }
     if (!strncmp(s, "xmm", 3) && isdigit((unsigned char)s[3])) {
         i = (int)strtol(s + 3, &e, 10);
         if (!*e && i < 16) return 0x100 + i;
@@ -1162,18 +1267,63 @@ static int fxsbv(DWORD bv, int n) {   /* bit n of a sparse BV {head, pool}; node
     }
     return 0;
 }
+static int fxfam(int n) {           /* the first register of n's family, 0: none c2force knows */
+    if (FX86) {
+        if (n >= 1 && n <= 24) return ((n - 1) & ~7) + 1;
+        if (n >= 76 && n <= 83) return 76;
+        return n >= 85 && n <= 204 ? 85 + ((n - 85) & ~7) : 0;
+    }
+    return n >= 1 && n <= 64 ? ((n - 1) & ~15) + 1 : n >= 112 && n <= 351 ? 112 + ((n - 112) & ~15) : 0;
+}
+static int fxcls(int fam) {         /* 0 integer, 0x100 xmm, 0x300 mm */
+    return FX86 ? (fam < 25 ? 0 : fam == 76 ? 0x300 : 0x100) : fam >= 112 ? 0x100 : 0;
+}
 static void fxavail(DWORD use, int fam, char *t, int max) {   /* the useable registers of the pick's family */
     int k, m = 0; char nm[16];
     t[0] = 0;
-    for (k = 0; fam && k < 16 && m < max - 16; k++)
+    for (k = 0; fam && k < (FX86 ? 8 : 16) && m < max - 16; k++)
         if (fxsbv(use, fam + k)) { fxrn(fam + k, nm, sizeof nm); m += sprintf(t + m, m ? ",%s" : "%s", nm); }
     if (!m) strcpy(t, "-");
 }
+/* spill / unspill / prio on NColor (17.00; the 14.00 routines below read Color's webs). NColor has no benefit that sends
+ * a value to memory: a region with no register (P = 0) takes c2's own path for that: rematerialise, fold the uses, use
+ * the home as a memory operand, or take a register for one window only (ncolor.md 3.2 step 9).
+ *     spill FUNC VAR[#k]     the register NColDeterminePhysregAvail found for the region (#k: the k-th) is taken away, as if
+ *                            every register had been busy
+ *     unspill FUNC VAR[#k]   the benefit of a region whose value c2 could recompute is raised above the cost of its
+ *                            definition, so c2 keeps the register instead of recomputing the value at each use
+ *     prio FUNC VAR first|last|same|N   the order the candidates are processed in (NColPrioritizeCandidates' array, at
+ *                            ncol_state): VAR to the front or back of its register class, or to place N in it (the class's
+ *                            own numbering; c2 counts the non-integer candidates and stops there, so a candidate never
+ *                            crosses). Any order is valid: each region tests what is free when its turn comes. */
+static int FXBEN = -1; static FLoc fxben;   /* `fpben <loc>`: where the region's benefit is at the point */
+static int FXOHOOKID = -1, FXOHOOK = -1; static FLoc fxoarr; static DWORD FXNFP;   /* `fporder <id> <array> <count tls>` */
+static void fxvar(DWORD L, char *var, char *base) {   /* a lifetime's c2ncol row name, and the stem before $N */
+    DWORD sym = rd(L + 4), x = sym ? rd(sym + 4) : 0, np = x ? rd(x + 4) : 0; int n;
+    var[0] = 0;
+    if (np) rstr(np, var, VNMAX);
+    if (!var[0] || !strcmp(var, "?")) _snprintf(var, VNMAX, rb(sym + 8) == 3 ? "t%lu" : "s%lu", rd(sym + 0x20));
+    var[VNMAX - 1] = 0;
+    strcpy(base, var);
+    n = (int)strlen(base);
+    while (n > 0 && isdigit((unsigned char)base[n - 1])) n--;
+    if (n > 0 && n < (int)strlen(base) && base[n - 1] == '$') base[n - 1] = 0;
+}
+static int fxnamed1(const char *want, const char *var, const char *base) {
+    return !strcmp(want, "*") || !strcmp(want, var) || (!strchr(want, '$') && !strcmp(want, base));   /* *: every one */
+}
+static int fxnamed(const char *want, const char *var, const char *base) {   /* x86: `s` is `_s` too, as elsewhere */
+    return fxnamed1(want, var, base) || (FX86 && var[0] == '_' && want[0] != '_' && fxnamed1(want, var + 1, base + 1));
+}
+static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn);
+static void force_norder(Regs *r, DWORD *stk);
 static void force_ncol(Regs *r, DWORD *stk) {
     char fn[1024], var[VNMAX], base[VNMAX], av[300], had[16], want[16], why[240];
     DWORD L, R, P, use, sym, x, np, tls, first, last, pf = 0, rr, web;
     int i, pick, fam, idx, fnum, n, done = 0, pass;
-    if (!nfreg || !fcurname(fn, sizeof fn)) return;
+    if (!fcurname(fn, sizeof fn)) return;
+    force_nspill(r, stk, *flocp(&fxl[2], r, stk), fn);
+    if (!nfreg) return;
     P = *flocp(&fxl[0], r, stk); L = *flocp(&fxl[2], r, stk); R = *flocp(&fxl[3], r, stk);
     use = *flocp(&fxl[4], r, stk); first = *flocp(&fxl[5], r, stk); last = *flocp(&fxl[6], r, stk);
     sym = rd(L + 4); x = sym ? rd(sym + 4) : 0; np = x ? rd(x + 4) : 0;
@@ -1186,14 +1336,14 @@ static void force_ncol(Regs *r, DWORD *stk) {
     while (n > 0 && isdigit((unsigned char)base[n - 1])) n--;
     if (n > 0 && n < (int)strlen(base) && base[n - 1] == '$') base[n - 1] = 0;
     tls = tlsblock();
-    web = tls && rd(tls + 0xf640) ? (L - rd(tls + 0xf640)) / 0x5c : 0;
+    web = tls && rd(tls + FXWEBS) ? (L - rd(tls + FXWEBS)) / FXWEBSZ : 0;
     pick = P ? (int)rd(P + 0x20) : 0;
-    fam = pick >= 1 && pick <= 64 ? ((pick - 1) & ~15) + 1 : pick >= 112 && pick <= 351 ? 112 + ((pick - 112) & ~15) : 0;
+    fam = fxfam(pick);
     for (pass = 0; pass < 2 && !done; pass++)   /* FPICKS: a line's own #k first, then a plain line */
     for (i = 0; i < nfreg; i++) {
         FDir *d = &fdir[i];
         const char *w = NULL;
-        if (!d->var[0] || (strcmp(d->var, var) && (strchr(d->var, '$') || strcmp(d->var, base)))) continue;
+        if (!d->var[0] || !fxnamed(d->var, var, base)) continue;
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
         if (!pass) d->seen++;   /* every line of the name counts each sighting (FPICKS) */
         if (done || !FPICKS(d, pass)) continue;
@@ -1203,13 +1353,17 @@ static void force_ncol(Regs *r, DWORD *stk) {
         fxavail(use, fam, av, sizeof av);
         strncpy(want, d->rgs, sizeof want - 1); want[sizeof want - 1] = 0;
         fnum = -1;
-        if (idx < 0) w = "unknown-register (want rax..r15 or xmm0..xmm15)";
+        if (idx < 0) w = FX86 ? "unknown-register (want eax..edi, ah..bh, xmm0..xmm7 or mm0..mm7)" :
+                              "unknown-register (want rax..r15 or xmm0..xmm15)";
         else if (!P) w = "noreg (NColDeterminePhysregAvail found no register for this region: nothing to replace)";
         else if (!tls || !FXPHYS || P != rd(tls + FXPHYS) + (DWORD)pick * 0x64 || !fxsbv(use, pick))
             w = "layout (c2's pick does not read as a physreg of the region's useable set: wrong build offsets?)";
         else if (!fam) w = "class (c2's pick is in no register family c2force knows)";
-        else if ((idx >= 0x100) != (fam >= 112)) w = "class (another register class than the candidate's)";
+        else if ((idx & 0x100) + (idx >= 0x300 ? 0x200 : 0) != fxcls(fam)) w = "class (another register class than the candidate's)";
+        else if (FX86 && fam == 17 && idx < 0x100 && idx > 3) w = "class (a byte candidate: esp, ebp, esi and edi have no byte registers)";
+        else if (FX86 && fam != 17 && (idx & 0x200) && idx < 0x300) w = "class (ah..bh: only a byte candidate takes them)";
         if (!w) {
+            int ig = !fxcls(fam);             /* an integer register */
             fnum = fam + (idx & 15);
             fxrn(fnum, want, sizeof want);
             if (fnum == pick) {
@@ -1217,10 +1371,11 @@ static void force_ncol(Regs *r, DWORD *stk) {
                     av, first, last);
                 continue;
             }
-            if (fam < 112 && (idx == 4 || (FXATTR && (rd(FXATTR + delta + 4 * fnum) & 2))))
-                w = "reserved (rsp: not allocatable)";
-            else if (fam < 112 && FXINIT && tls && !fxsbv(rd(tls + FXINIT), 1 + idx))
-                w = "reserved (not in this function's int registers: rbp as the frame pointer)";
+            if (ig && (idx == 4 || (FXATTR && (rd(FXATTR + delta + 4 * fnum) & 2))))
+                w = FX86 ? "reserved (esp: not allocatable)" : "reserved (rsp: not allocatable)";
+            else if (ig && FXINIT && tls && !fxsbv(rd(tls + FXINIT), 1 + (FX86 && fam == 17 ? idx & 3 : idx)))
+                w = FX86 ? "reserved (not in this function's int registers: ebp as the frame pointer, ebx as the base pointer)" :
+                    "reserved (not in this function's int registers: rbp as the frame pointer)";
             else if (!fxsbv(use, fnum))
                 w = "trimmed (not in the region's useable set: one of its instructions cannot take it, e.g. r13 in a funclet)";
             else if (!tls || !FXFFO || !FXCOV || !FXPHYS) w = "layout (no TLS block or no coverage functions)";
@@ -1295,7 +1450,20 @@ static FSDir fsdir[MAXFS]; static int nfsdir;
  * byte, a temporary's number and frame offset, the size, the alignment code, fl6 */
 static int FS_SSR = 0, FS_KIND = 4, FS_TNUM = 0x1c, FS_TOFF = 0x28, FS_SIZE = 0x20, FS_ACODE = 0x2c, FS_FL6 = 6;
 static int FSHOOKID = -1, FSHOOK = -1, FS64 = 0;
+static int FS_INDEX = 0x3c;                      /* SYM: the element's number */
+static int FS_ONEXT = 0x10;                      /* the overlay node's next (17.00: +0xc) */
+/* cl 17.00 x86 (VC/bin/c2.dll, `set fs86 1`): 14.00's frame rules (force_slot's: parameter homes and locals in one
+ * coordinate space, esp and ebp frames) over 17.00's objects: the packer's state is a StackPack in a register, FUNC and
+ * the overlay list are in the TLS block. fsctx = that StackPack, read at each hook (the hooks run under one lock). */
+static int FS86 = 0; static DWORD fsctx;
+static DWORD FS_TFUNC, FS_TOVL, FS_TNOHOME, FS_TMOD;      /* fslot64's: TLS offsets, MOD / FUNC / StackPack fields */
+static int FS_MODGS, FS_SHADOW, FS_ONEL, FS_OLOD, FS_OCOL, FS_ONCOL, FS_ONPAR, FS_ON2S, FS_NNEXT;
 static DWORD FS_NEL, FS_N2S, FS_LOD, FS_COL, FS_NCOL, FS_FUNC, FS_OVL;
+#define FSSP (FS86 || FS64)      /* 17.00: the state is a StackPack */
+#define FSG(name, glob, off) static DWORD fs##name(void) { return FSSP ? (fsctx ? rd(fsctx + off) : 0) : rd(glob + delta); }
+FSG(NEL, FS_NEL, FS_ONEL) FSG(N2S, FS_N2S, FS_ON2S) FSG(LOD, FS_LOD, FS_OLOD) FSG(COL, FS_COL, FS_OCOL) FSG(NCOL, FS_NCOL, FS_ONCOL)
+static DWORD fsFUNC(void) { return FSSP ? rd(tlsblock() + FS_TFUNC) : rd(FS_FUNC + delta); }
+static DWORD fsOVL(void) { return FSSP ? rd(tlsblock() + FS_TOVL) : rd(FS_OVL + delta); }
 static int FS_CAP, FS_FLAGS, FS_ALLOCA, FS_NOHOME, FS_COOKIE, FS_GSCOPY;
 /* the colour record (`fcol`): its size and the offset of its /GS byte (13.10: 0x1c, +0x18; 13.00.9466: 0x18, none = -1);
  * FS_COOKIE 0: the build's FUNC has no cookie field force_slot reads (13.00.9466: its packer has no /GS rule) */
@@ -1377,8 +1545,8 @@ static void fsload(char *line, int n) {           /* slot FUNC VAR OFF */
     else out("# c2force %d directive slot %s %s %ld\n", n, d->func, d->var, d->off);
 }
 static DWORD fsovl(long off, long sz, DWORD *prev) {   /* the overlay whose range holds [off, off+sz) */
-    DWORD o = rd(FS_OVL + delta); int k = 0;
-    for (; o && k++ < 100000; o = rd(o + 0x10)) {
+    DWORD o = fsOVL(); int k = 0;
+    for (; o && k++ < 100000; o = rd(o + FS_ONEXT)) {
         long b = (long)rd(o), s = (long)rd(o + 4);
         if (b <= off && off + sz <= b + s) return o;
     }
@@ -1390,8 +1558,8 @@ static int fsinlist(DWORD o, DWORD sym) { DWORD n = rd(o + 8); int k = 0;
     return 0;
 }
 static int fsunlink(DWORD sym) {                    /* take sym out of every overlay list; 1 if it was in one */
-    DWORD o = rd(FS_OVL + delta), *pp, n; int was = 0, k = 0;
-    for (; o && k++ < 100000; o = rd(o + 0x10)) {
+    DWORD o = fsOVL(), *pp, n; int was = 0, k = 0;
+    for (; o && k++ < 100000; o = rd(o + FS_ONEXT)) {
         if (!fsinlist(o, sym)) continue;
         was = 1;
         if (rd(rd(o + 8)) == 0) continue;            /* its only member stays listed: fsempty drops the range */
@@ -1408,12 +1576,12 @@ static void fsappend(DWORD o, DWORD sym) {          /* at the tail: StkUpdateOve
     *pp = (DWORD)node;
 }
 static void fsempty(void) {    /* an overlay none of whose listed members sits in it any more keeps no range */
-    DWORD o = rd(FS_OVL + delta), n; int k = 0, any, q;
-    for (; o && k++ < 100000; o = rd(o + 0x10)) {
+    DWORD o = fsOVL(), n; int k = 0, any, q;
+    for (; o && k++ < 100000; o = rd(o + FS_ONEXT)) {
         long b = (long)rd(o), sz = (long)rd(o + 4);
         if (!rd(o + 8) || !sz) continue;
         for (any = 0, q = 0, n = rd(o + 8); n && q++ < 100000; n = rd(n)) {
-            long x = fsoff(rd(n + 4)), xz = (long)rd(rd(n + 4) + 0x20);
+            long x = fsoff(rd(n + 4)), xz = (long)rd(rd(n + 4) + FS_SIZE);
             if (x < b + sz && b < x + xz) any = 1;
         }
         if (!any) *(DWORD *)(o + 4) = 0;
@@ -1424,16 +1592,17 @@ static void fsempty(void) {    /* an overlay none of whose listed members sits i
  * final offset (the other candidates moved: a swap of two slots is legal when the two never conflict with what they
  * land on), the failures dropped and the rest checked again until none fails. Then every survivor is applied. */
 #define MAXFE 2048
+static FLoc fs64this;     /* where the slot point has StackPack (17.00) */
 static void force_slot(Regs *r, DWORD *stk) {
     char fn[1024], nm[VNMAX], xn[VNMAX];
     static char why[MAXFE][300];
     int i, j, e, nel, ncol, gs = 0, hits, nc = 0, c, q, drop;
     static int ce[MAXFE], cd[MAXFE], cok[MAXFE]; static long coff[MAXFE]; static DWORD cov[MAXFE];   /* static: 10 KB */
     DWORD n2s, lod, col, func, sym, xs;
-    (void)r; (void)stk;
     if (!nfsdir || !fcurname(fn, sizeof fn)) return;
-    nel = (int)rd(FS_NEL + delta); n2s = rd(FS_N2S + delta); lod = rd(FS_LOD + delta);
-    col = rd(FS_COL + delta); ncol = (int)rd(FS_NCOL + delta); func = rd(FS_FUNC + delta);
+    if (FS86) fsctx = *flocp(&fs64this, r, stk);
+    nel = (int)fsNEL(); n2s = fsN2S(); lod = fsLOD();
+    col = fsCOL(); ncol = (int)fsNCOL(); func = fsFUNC();
     if (nel <= 0 || nel > 100000 || !n2s || !lod) return;
     for (j = 0; j < ncol && j < 100000; j++) if (FSCOLGS(col, j)) gs = 1;
     for (i = 0; i < nfsdir; i++) {                              /* 1: each directive on its own */
@@ -1461,7 +1630,7 @@ static void force_slot(Regs *r, DWORD *stk) {
         }
         sym = rd(n2s + 4 * e);
         fsname(sym, nm, sizeof nm);
-        eoff = fsoff(sym); esz = (long)rd(sym + 0x20); ek = rb(sym + 4);
+        eoff = fsoff(sym); esz = (long)rd(sym + FS_SIZE); ek = rb(sym + FS_KIND);
         for (c = 0; c < nc; c++) if (ce[c] == e) break;
         if (hits > 1) w = "ambiguous (several elements have that name: give @IDX)";
         else if (c < nc) w = "duplicate (an earlier directive moves this element)";
@@ -1474,7 +1643,7 @@ static void force_slot(Regs *r, DWORD *stk) {
         else if (!fsovl(eoff, esz, NULL)) w = "layout (the element's own slot is in no overlay as read: wrong build offsets?)";
         else if (nc >= MAXFE) w = "too many (more than 2048 slot moves in one function)";
         if (!w) {
-            code = rb(sym + 0x2c);
+            code = rb(sym + FS_ACODE);
             a = code ? 1L << (code - 1) : 1;
             cap = func ? (long)rd(func + FS_CAP) : 0;
             if (!cap) cap = 4;
@@ -1496,7 +1665,7 @@ static void force_slot(Regs *r, DWORD *stk) {
         for (c = 0; c < nc; c++) {
             long eo, ez, xo, xz; int xm, nov;
             if (!cok[c]) continue;
-            sym = rd(n2s + 4 * ce[c]); eo = coff[c]; ez = (long)rd(sym + 0x20);
+            sym = rd(n2s + 4 * ce[c]); eo = coff[c]; ez = (long)rd(sym + FS_SIZE);
             why[c][0] = 0;
             for (j = 0, nov = 0; j < nel; j++) {
                 int wl = (int)strlen(why[c]);
@@ -1504,24 +1673,24 @@ static void force_slot(Regs *r, DWORD *stk) {
                 if (why[c][0] && strncmp(why[c], "overlap", 7)) break;   /* one param-home / shared reason is enough */
                 xs = rd(n2s + 4 * j);
                 for (xm = 0, q = 0; q < nc; q++) if (cok[q] && ce[q] == j) { xm = 1; break; }
-                xo = xm ? coff[q] : fsoff(xs); xz = (long)rd(xs + 0x20);
+                xo = xm ? coff[q] : fsoff(xs); xz = (long)rd(xs + FS_SIZE);
                 if (xo >= eo + ez || eo >= xo + xz) continue;
                 fsname(xs, xn, sizeof xn);
                 if (why[c][0]) {                                     /* every other element it overlaps, named */
-                    if (fsbit(rd(lod + 4 * ce[c]), j) || fsbit(rd(lod + 4 * j), ce[c]) || (rb(sym + 6) & 4) || (rb(xs + 6) & 4)) {
+                    if (fsbit(rd(lod + 4 * ce[c]), j) || fsbit(rd(lod + 4 * j), ce[c]) || (rb(sym + FS_FL6) & 4) || (rb(xs + FS_FL6) & 4)) {
                         if (wl < 240) _snprintf(why[c] + wl - 1, 300 - wl, "; %s%s at %ld size %ld)", xn, xm ? " (moved)" : "", xo, xz);
                         else if (!nov++) _snprintf(why[c] + wl - 1, 300 - wl, "; ..)");
                     }
                 }
-                else if (rb(xs + 4) == 5 && func && ((FS_COOKIE && rd(func + FS_COOKIE)) || (rd(func + FS_FLAGS) & (DWORD)FS_GSCOPY) ||
+                else if (rb(xs + FS_KIND) == 5 && func && ((FS_COOKIE && rd(func + FS_COOKIE)) || (rd(func + FS_FLAGS) & (DWORD)FS_GSCOPY) ||
                                                 (rd(func + FS_FLAGS) & (DWORD)FS_ALLOCA) || (rb(func + FS_NOHOME) & 1)))
                     _snprintf(why[c], 300, "param-home (%s's home: c2 offers no parameter homes in this function: a /GS "
                               "cookie or GS copies, alloca, or FUNC's no-home bit)", xn);
-                else if (rb(sym + 4) == 4 && rb(xs + 4) == 4 && rd(xs) == rd(sym))
+                else if (rb(sym + FS_KIND) == 4 && rb(xs + FS_KIND) == 4 && rd(xs + FS_SSR) == rd(sym + FS_SSR))
                     _snprintf(why[c], 300, "shared (%s has the same storage record)", xn);
-                else if (fsbit(rd(lod + 4 * ce[c]), j) || fsbit(rd(lod + 4 * j), ce[c]) || (rb(sym + 6) & 4) || (rb(xs + 6) & 4))
+                else if (fsbit(rd(lod + 4 * ce[c]), j) || fsbit(rd(lod + 4 * j), ce[c]) || (rb(sym + FS_FL6) & 4) || (rb(xs + FS_FL6) & 4))
                     _snprintf(why[c], 300, "overlap (%s%s at %ld size %ld is live at the same time%s)", xn,
-                              xm ? " (moved)" : "", xo, xz, (rb(sym + 6) & 4) || (rb(xs + 6) & 4) ?
+                              xm ? " (moved)" : "", xo, xz, (rb(sym + FS_FL6) & 4) || (rb(xs + FS_FL6) & 4) ?
                               ": one of the two never shares (fl6 & 4)" : "");
                 why[c][299] = 0;
             }
@@ -1533,7 +1702,7 @@ static void force_slot(Regs *r, DWORD *stk) {
         sym = rd(n2s + 4 * ce[c]);
         fsname(sym, nm, sizeof nm);
         if (!cok[c])
-            out("# c2force %d refused %s %s elem %d size %ld %ld want %ld: %s\n", d->n, fn, nm, ce[c], (long)rd(sym + 0x20),
+            out("# c2force %d refused %s %s elem %d size %ld %ld want %ld: %s\n", d->n, fn, nm, ce[c], (long)rd(sym + FS_SIZE),
                 fsoff(sym), coff[c], why[c]);
     }
     for (c = 0; c < nc; c++) {                                   /* 3: apply */
@@ -1543,10 +1712,10 @@ static void force_slot(Regs *r, DWORD *stk) {
         fsname(sym, nm, sizeof nm);
         was = fsoff(sym);
         if (!fsinlist(cov[c], sym) && fsunlink(sym)) fsappend(cov[c], sym);   /* (13.10 lists address-taken ones only) */
-        if (rb(sym + 4) == 3) *(DWORD *)(sym + 0x28) = (DWORD)coff[c];
-        else *(DWORD *)(rd(sym) + 0x18) = (DWORD)coff[c];
+        if (rb(sym + FS_KIND) == 3) *(DWORD *)(sym + FS_TOFF) = (DWORD)coff[c];
+        else *(DWORD *)(rd(sym + FS_SSR) + 0x18) = (DWORD)coff[c];
         out("# c2force %d applied %s %s elem %d size %ld %ld -> %ld slot %ld %ld\n", d->n, fn, nm, ce[c],
-            (long)rd(sym + 0x20), was, coff[c], (long)rd(cov[c]), (long)rd(cov[c] + 4));
+            (long)rd(sym + FS_SIZE), was, coff[c], (long)rd(cov[c]), (long)rd(cov[c] + 4));
     }
     fsempty();
 }
@@ -1588,8 +1757,7 @@ static int FKHOOKID = -1, FKHOOK = -1; static DWORD FK_NPAR; static FLoc fkstep;
  * a local colour allotemp(size, align) upward from 0, so colour nparams is the lowest local slot and address order is
  * index order. The StackPack offsets are fslot64's (the slot point is set up with it). */
 static int FK64 = 0; static FLoc fk64this;
-static DWORD FS_TFUNC, FS_TOVL, FS_TNOHOME, FS_TMOD;      /* fslot64's: TLS offsets, MOD / FUNC / StackPack fields */
-static int FS_MODGS, FS_SHADOW, FS_ONEL, FS_OLOD, FS_OCOL, FS_ONCOL, FS_ONPAR, FS_ON2S, FS_NNEXT;
+static int FK86 = 0;       /* 17.00 x86 (`fcolour86 <id> <this loc> <step loc>`): StackPack's state, 14.00's loop (the step) */
 static void fkload(char *line, int n) {
     static char rest[32768];
     char kw[16], fn[FNMAX], *p, *h; FKDir *d;
@@ -1629,15 +1797,16 @@ static void force_colours(Regs *r, DWORD *stk) {
     DWORD n2s, col, func;
     long defcap = 4;
     if (!nfkdir || !fcurname(fn, sizeof fn)) return;
-    if (FK64) {                                  /* x64: StackPack's own fields, FUNC from the TLS block; rsp-upward */
+    if (FK64 || FK86) {                          /* 17.00: StackPack's own fields, FUNC from the TLS block; rsp-upward */
         DWORD th = *flocp(&fk64this, r, stk), tls = tlsblock();
         if (!th || !tls) return;
         nel = (int)rd(th + FS_ONEL); n2s = rd(th + FS_ON2S); col = rd(th + FS_OCOL); ncol = (int)rd(th + FS_ONCOL);
         npar = (int)rd(th + FS_ONPAR); func = rd(tls + FS_TFUNC);
-        ebpf = 0; defcap = 16;                   /* colour nparams lowest; the cap FUNC+0x4c, else 16 */
+        ebpf = FK86 && (long)*flocp(&fkstep, r, stk) == 1;
+        defcap = FK86 ? 4 : 16;                  /* colour nparams lowest; the cap FUNC+0x4c, else 16 */
     } else {
-    nel = (int)rd(FS_NEL + delta); n2s = rd(FS_N2S + delta); col = rd(FS_COL + delta); ncol = (int)rd(FS_NCOL + delta);
-    npar = (int)rd(FK_NPAR + delta); func = rd(FS_FUNC + delta);
+    nel = (int)fsNEL(); n2s = fsN2S(); col = fsCOL(); ncol = (int)fsNCOL();
+    npar = (int)rd(FK_NPAR + delta); func = fsFUNC();
     ebpf = (long)*flocp(&fkstep, r, stk) == 1;   /* the offset loop's step: +1 EBP frame (colour 0 nearest ebp), -1 ESP */
     }
     if (nel <= 0 || nel > 100000 || !n2s || !col || ncol <= 0 || ncol > 100000 || npar < 0 || npar > ncol) return;
@@ -1724,8 +1893,20 @@ static void force_colours(Regs *r, DWORD *stk) {
 #define MAXFEL 512          /* csplit / cjoin lines (MAXFE is the slot moves of one function) */
 typedef struct { int n; int kind; char func[FNMAX]; char a[VNMAX]; char b[VNMAX]; int seen; } FEDir;   /* kind 0 csplit, 1 cjoin */
 static FEDir fedir[MAXFEL]; static int nfedir;
-static int FEHOOKID = -1, FEHOOK = -1; static FLoc fesym, feret, fenpar; static DWORD fenparg;
-static int fepend = -1, fe_e, fe_c, fe_c0, fe_ncol, fe_npar; static DWORD fe_col, fe_sz[512];
+static int FEHOOKID = -1, FEHOOK = -1; static FLoc fesym, feret, fenpar, fethis; static DWORD fenparg;
+/* one pending call per thread (17.00 generates code on worker threads) */
+typedef struct { int pend, e, c, c0, ncol, npar; DWORD col, ctx, sz[512]; } FeSt;
+static FeSt fest[MAXTHR];
+static int thr(void);
+#define FES fest[thr()]
+#define fepend FES.pend          /* the directive + 1; 0: none */
+#define fe_e FES.e
+#define fe_c FES.c
+#define fe_c0 FES.c0
+#define fe_ncol FES.ncol
+#define fe_npar FES.npar
+#define fe_col FES.col
+#define fe_sz FES.sz
 static void feload(char *line, int n) {           /* csplit FUNC VAR / cjoin FUNC A B */
     char kw[16], fn[FNMAX], a[VNMAX], b[VNMAX], *h; int k; FEDir *d;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
@@ -1747,7 +1928,7 @@ static int feelem(const char *var, int nel, DWORD n2s) {   /* the element of tha
     return hits > 1 ? -2 : e;
 }
 static int fejoins(int e, DWORD sym, int c, int nel) {     /* colorElemental's own test of colour c: 0 ok, 1 size, 2 conflict */
-    DWORD lod = rd(FS_LOD + delta), le = rd(lod + 4 * e), mem = rd(fe_col + FS_CSZ * c);
+    DWORD lod = fsLOD(), le = rd(lod + 4 * e), mem = rd(fe_col + FS_CSZ * c);
     int j;
     if ((long)rd(sym + FS_SIZE) > 2 * (long)rd(fe_col + FS_CSZ * c + 8)) return 1;
     if (fsbit(rd(fe_col + FS_CSZ * c + 4), e)) return 2;
@@ -1757,14 +1938,15 @@ static int fejoins(int e, DWORD sym, int c, int nel) {     /* colorElemental's o
 static int force_elem(Regs *r, DWORD *stk) {      /* 1: a forced call (the exit must put the sizes back) */
     char fn[1024], nm[VNMAX], pn[VNMAX], why[200];
     DWORD sym, n2s, func; int i, e, nel, ncol, npar, c, x, xc, k, cpick;
-    fepend = -1;
+    fepend = 0;
     if (!nfedir || !fcurname(fn, sizeof fn)) return 0;
     sym = *flocp(&fesym, r, stk);
-    nel = (int)rd(FS_NEL + delta); n2s = rd(FS_N2S + delta); fe_col = rd(FS_COL + delta); ncol = (int)rd(FS_NCOL + delta);
+    if (FSSP) fsctx = *flocp(&fethis, r, stk);
+    nel = (int)fsNEL(); n2s = fsN2S(); fe_col = fsCOL(); ncol = (int)fsNCOL();
     npar = fenparg ? (int)rd(fenparg + delta) : (int)*flocp(&fenpar, r, stk);
-    func = rd(FS_FUNC + delta);
+    func = fsFUNC();
     if (!sym || nel <= 0 || nel > 100000 || !n2s || !fe_col || ncol < 0 || ncol > 500 || npar < 0 || npar > ncol) return 0;
-    e = (int)rd(sym + 0x3c);
+    e = (int)rd(sym + FS_INDEX);
     if (e < 0 || e >= nel) return 0;
     fsname(sym, nm, sizeof nm);
     for (cpick = -1, c = ncol - 1; c >= npar; c--) if (!fejoins(e, sym, c, nel)) { cpick = c; break; }   /* c2's pick */
@@ -1813,25 +1995,27 @@ static int force_elem(Regs *r, DWORD *stk) {      /* 1: a forced call (the exit 
             fe_sz[c - npar] = rd(fe_col + FS_CSZ * c + 8);
             if (c != fe_c) *(DWORD *)(fe_col + FS_CSZ * c + 8) = 0;
         }
-        fepend = i; fe_e = e; fe_c0 = cpick; fe_ncol = ncol; fe_npar = npar;
+        fepend = i + 1; FES.ctx = fsctx; fe_e = e; fe_c0 = cpick; fe_ncol = ncol; fe_npar = npar;
         return 1;
     }
     return 0;
 }
 static void force_elem_exit(void) {               /* colorElemental returned: the sizes back, and what it did */
     char fn[1024], nm[VNMAX]; FEDir *d; int c, now = -1, ncol;
-    DWORD col = rd(FS_COL + delta);
-    if (fepend < 0) return;
-    d = &fedir[fepend];
-    fepend = -1;
+    DWORD col;
+    if (fepend <= 0) return;
+    if (FSSP) fsctx = FES.ctx;
+    col = fsCOL();
+    d = &fedir[fepend - 1];
+    fepend = 0;
     if (col != fe_col) { out("# c2force %d refused ? %s: layout (the colour table moved)\n", d->n, d->a); return; }
     for (c = fe_npar; c < fe_ncol; c++)
         if (c != fe_c || rd(col + FS_CSZ * c + 8) == 0) *(DWORD *)(col + FS_CSZ * c + 8) = fe_sz[c - fe_npar];
         else if ((long)rd(col + FS_CSZ * c + 8) < (long)fe_sz[c - fe_npar]) *(DWORD *)(col + FS_CSZ * c + 8) = fe_sz[c - fe_npar];
-    ncol = (int)rd(FS_NCOL + delta);
+    ncol = (int)fsNCOL();
     for (c = 0; c < ncol; c++) if (fsbit(rd(col + FS_CSZ * c), fe_e)) { now = c; break; }
     fcurname(fn, sizeof fn);
-    fsname(rd(rd(FS_N2S + delta) + 4 * fe_e), nm, sizeof nm);
+    fsname(rd(fsN2S() + 4 * fe_e), nm, sizeof nm);
     if (d->kind ? now == fe_c : now >= fe_ncol)
         out("# c2force %d applied %s %s %s elem %d colour %d -> %d%s\n", d->n, fn, d->kind ? "cjoin" : "csplit", nm, fe_e,
             fe_c0, now, d->kind ? "" : " (new)");
@@ -1857,7 +2041,6 @@ static void force_elem_exit(void) {               /* colorElemental returned: th
  * gs, layout, align (a local colour: OFF % min(1 << (code-1), FUNC+0x4c or 16); a home: (8i) % (1 << (code-1))),
  * noslot (no colour of that space holds the range: no new bytes), param-home (c2 offers no homes: FUNC+0x9c clear or
  * TLS no-home set, a /GS cookie, GS copies), shared, overlap (LiveOnDef either way, or fl6 & 4). */
-static FLoc fs64this;     /* (the StackPack / TLS offsets are declared with force_colours, which reads them too) */
 #define MAXFC64 512
 static void fs64pos(char *t, int max, int home, long off) {
     if (home) _snprintf(t, max, "p%ld", (off - 8) / 8); else _snprintf(t, max, "%ld", off);
@@ -2072,6 +2255,18 @@ typedef struct { int n; char func[FNMAX]; int region; int nlex; int lex[96]; int
 static FODir fodir[MAXFO]; static int nfodir;
 static int FQPICKID = -1, FQREGID = -1, FQPICK = -1, FQREG = -1, FQREGION = -1;
 static DWORD FQ_READY, FQ_ENTRY, FQ_EXIT; static int FQ_LEX, FQ_UNIT, FQ_FL;
+static int FQ_TLS = 0, FQ_TUP = 0x1c;  /* `fqtls 1` (17.00): READY / ENTRY / EXIT are TLS offsets, the unit is chosen
+                                        * at the issue (so an x87 node is told by its tuple's opcode name, f..) */
+static DWORD fqg(DWORD x) { return FQ_TLS ? rd(tlsblock() + x) : rd(x + delta); }
+static int fqisx87(DWORD node) {
+    DWORD t, p = 0, op; char nm[24];
+    if (!FQ_TLS) return (rd(node + FQ_UNIT) & 0xff) == 2;
+    t = rd(node + FQ_TUP); op = t ? rd(t + LOP) & 0xffff : 0;
+    if (op <= 0 || op >= OPCOUNT || !OPNAME) return 0;
+    readd(OPNAME + delta + 4 * op, &p);
+    if (!p || !rstr(p, nm, sizeof nm)) return 0;
+    return (nm[0] == '_' ? nm[1] : nm[0]) == 'f' && strcmp(nm, "flat");
+}
 static DWORD FQ_BAD, FQ_SPEED, FQ_LAST, FQ_BUSY; static int FQ_BADKIND = -1, fqnbusy, fqhasunit;
 static FLoc fqunit, fqbusy[2];
 static char fqfunc[1024];
@@ -2112,7 +2307,7 @@ static void force_region(void) {                  /* SchSchedGraph: a new region
     FQREGION++;
 }
 static DWORD fqnode(int lex) {                    /* the region's node of that lexical index, or 0 */
-    DWORD x = rd(FQ_ENTRY + delta), ex = rd(FQ_EXIT + delta); int k = 0;
+    DWORD x = fqg(FQ_ENTRY), ex = fqg(FQ_EXIT); int k = 0;
     for (; x && k++ < 100000; x = rd(x)) {
         if ((int)(rd(x + FQ_LEX) & 0xffff) == lex) return x;
         if (x == ex) break;
@@ -2120,7 +2315,7 @@ static DWORD fqnode(int lex) {                    /* the region's node of that l
     return 0;
 }
 static int fqready(DWORD node) {
-    DWORD x = rd(FQ_READY + delta); int k = 0;
+    DWORD x = fqg(FQ_READY); int k = 0;
     for (; x && k++ < 100000; x = rd(x + 0x10)) if (x == node) return 1;
     return 0;
 }
@@ -2129,7 +2324,7 @@ static int fqbad(DWORD node, Regs *r) {           /* c2's SchmdBadForFPSch for n
     if (FQ_BADKIND < 0 || !FQ_BAD) return 0;
     if (FQ_SPEED && !rd(FQ_SPEED + delta)) return 0;   /* SchSelectInstrs calls it only under _Speed */
     if (FQ_BADKIND == 1) {
-        a1 = r->esi; a2 = rd(FQ_LAST + delta); a3 = rd(FQ_READY + delta);
+        a1 = r->esi; a2 = rd(FQ_LAST + delta); a3 = fqg(FQ_READY);
         __asm push node
         __asm mov ecx, a1
         __asm mov edx, a2
@@ -2146,10 +2341,10 @@ static int fqbad(DWORD node, Regs *r) {           /* c2's SchmdBadForFPSch for n
     return res != 0;
 }
 static int fqx87before(DWORD node) {              /* lex of an unissued x87 node of lower lex in the region, or -1 */
-    DWORD x = rd(FQ_ENTRY + delta), ex = rd(FQ_EXIT + delta); int k = 0, l = (int)(rd(node + FQ_LEX) & 0xffff), lx, best = -1;
+    DWORD x = fqg(FQ_ENTRY), ex = fqg(FQ_EXIT); int k = 0, l = (int)(rd(node + FQ_LEX) & 0xffff), lx, best = -1;
     for (; x && k++ < 100000; x = rd(x)) {
         if (x == ex) break;
-        if (x == node || (rb(x + FQ_FL) & 0x10) || (rd(x + FQ_UNIT) & 0xff) != 2) continue;
+        if (x == node || (rb(x + FQ_FL) & 0x10) || !fqisx87(x)) continue;
         lx = (int)(rd(x + FQ_LEX) & 0xffff);
         if (lx < l && (best < 0 || lx < best)) best = lx;
     }
@@ -2198,11 +2393,11 @@ static int fqwaits(DWORD x, DWORD b, int depth) {  /* x waits on b through uniss
 static DWORD fqhold(DWORD b, DWORD ex, Regs *r) {   /* the node to issue instead of a held B, or 0 */
     DWORD x; int pass, k;
     for (pass = 0; pass < 2; pass++) {             /* after B in the ready list (c2's walk order), then from the head */
-        x = pass ? rd(FQ_READY + delta) : rd(b + 0x10);
+        x = pass ? fqg(FQ_READY) : rd(b + 0x10);
         for (k = 0; x && k++ < 100000; x = rd(x + 0x10)) {
             if (pass && x == b) break;
             if (x == b || x == ex || fqheld(x, NULL)) continue;
-            if ((rd(x + FQ_UNIT) & 0xff) == 2 ? fqx87before(x) >= 0 : fqbad(x, r)) continue;
+            if (fqisx87(x) ? fqx87before(x) >= 0 : fqbad(x, r)) continue;
             return x;
         }
     }
@@ -2214,7 +2409,7 @@ static void force_pick(Regs *r, DWORD *stk) {
     if (!nfodir || FQREGION < 0) return;
     for (i = 0; i < nfodir; i++) if (fqmatch(&fodir[i])) any = 1;
     if (!any) return;
-    b = r->edi; ex = rd(FQ_EXIT + delta);
+    b = r->edi; ex = fqg(FQ_EXIT);
     lb = (int)(rd(b + FQ_LEX) & 0xffff);
     for (i = 0; i < nfodir && !a; i++) {          /* the first chain through B with an earlier node ready */
         FODir *d = &fodir[i];
@@ -2229,12 +2424,12 @@ static void force_pick(Regs *r, DWORD *stk) {
     if (a) {
         ua = (int)(rd(a + FQ_UNIT) & 0xffff); ub = (int)(rd(b + FQ_UNIT) & 0xffff);
         (void)ub;
-        if ((ua & 0xff) == 2 && (xb = fqx87before(a)) >= 0) {
+        if (fqisx87(a) && (xb = fqx87before(a)) >= 0) {
             out("# c2force %d refused %s r %d lex %d < %d: x87-order (lex %d, an x87 instruction before it, is not issued: "
                 "c2 issues x87 instructions in IL order, the FP stack order)\n",
                 fodir[da].n, fqfunc, FQREGION, (int)(rd(a + FQ_LEX) & 0xffff), lb, xb);
             a = 0;
-        } else if ((ua & 0xff) != 2 && fqbad(a, r)) {
+        } else if (!fqisx87(a) && fqbad(a, r)) {
             out("# c2force %d refused %s r %d lex %d < %d: fpsch (SchmdBadForFPSch: right after an fxch an integer "
                 "instruction waits while an x87 one is ready)\n",
                 fodir[da].n, fqfunc, FQREGION, (int)(rd(a + FQ_LEX) & 0xffff), lb);
@@ -2311,6 +2506,9 @@ typedef struct { int n; char func[FNMAX]; int k; int seen; } FWDir;
 static FWDir fwdir[MAXFW]; static int nfwdir;
 static int FWHOOKID = -1, FWHOOK = -1, fwcount = -1, FWPREID = -1, FWPRE = -1, fwmark; static DWORD FWFPCLS = 0x4000;
 static FLoc fwtup;
+static int FWLIST = 0x28, FWNEXT = 0, FWW = 0x10;   /* the node's operand list, a leaf's next and its weight word; 17.00
+                                                     * (`fwl17 1`): +0x30, +4, +0x18, the list in eax, not stored yet */
+static int FW17 = 0;
 static char fwfunc[1024];
 static void fwload(char *line, int n) {           /* swap FUNC K */
     char fn[FNMAX], *h; int k; FWDir *d;
@@ -2331,28 +2529,29 @@ static void force_swap(Regs *r, DWORD *stk) {
     if (!nfwdir || !fcurname(fn, sizeof fn)) return;
     if (strcmp(fn, fwfunc)) { strcpy(fwfunc, fn); fwcount = -1; }
     fwcount++;
-    out("# c2force sort %s %d op %x\n", fn, fwcount, rd(*flocp(&fwtup, r, stk) + 4) & 0xffff);
+    out("# c2force sort %s %d op %x\n", fn, fwcount, rd(*flocp(&fwtup, r, stk) + LOP) & 0xffff);
     for (i = 0; i < nfwdir; i++) {
         FWDir *d = &fwdir[i];
         if (d->k != fwcount || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
         tup = *flocp(&fwtup, r, stk);
-        op = rd(tup + 4) & 0xffff;
-        r->eax = rd(tup + 0x28);                  /* the sorted list, as stored */
-        fp = (rd(tup + 8) >> 16 & 0xf000) == FWFPCLS;     /* the node's type (+0xa): x87 class (13.10 0x4000, else 0x5000) */
-        for (x = r->eax; x && nops < 1000; x = rd(x)) nops++;
-        a = r->eax; b = a ? rd(a) : 0; c = b ? rd(b) : 0;
+        op = rd(tup + LOP) & 0xffff;
+        if (!FW17) r->eax = rd(tup + FWLIST);                  /* the sorted list, as stored */
+        fp = FW17 ? (rd(tup + LTYW) & 0x1f000) == FWFPCLS || (rd(tup + LTYW) & 0x1f000) >= 0xc000 : (rd(tup + 8) >> 16 & 0xf000) == FWFPCLS;     /* the node's type (+0xa): x87 class (13.10 0x4000, else 0x5000) */
+        for (x = r->eax; x && nops < 1000; x = rd(x + FWNEXT)) nops++;
+        a = r->eax; b = a ? rd(a + FWNEXT) : 0; c = b ? rd(b + FWNEXT) : 0;
         if (nops < 2) {
             out("# c2force %d refused %s swap %d op %x n %d: single (one operand)\n", d->n, fn, d->k, op, nops);
         } else if (fp && nops > 2) {
             out("# c2force %d refused %s swap %d op %x n %d: assoc (a floating-point chain of %d operands: another order is "
                 "another rounding)\n", d->n, fn, d->k, op, nops, nops);
         } else {
-            out("# c2force %d applied %s swap %d op %x n %d w %x %x%s\n", d->n, fn, d->k, op, nops, rd(a + 0x10),
-                rd(b + 0x10), fp ? " x87" : "");
-            *(DWORD *)b = a; *(DWORD *)a = c; *(DWORD *)(tup + 0x28) = b;   /* (a b c..) -> (b a c..) */
+            out("# c2force %d applied %s swap %d op %x n %d w %x %x%s\n", d->n, fn, d->k, op, nops, rd(a + FWW),
+                rd(b + FWW), fp ? " x87" : "");
+            *(DWORD *)(b + FWNEXT) = a; *(DWORD *)(a + FWNEXT) = c;
+            if (FW17) r->eax = b; else *(DWORD *)(tup + FWLIST) = b;   /* (a b c..) -> (b a c..) */
             if (nops > 2) {   /* a chain (an address `base + index + d`): the list stays sorted by weight, as c2's
                                * later passes take it (without this M&B 0x5094a0's `[esi+eax+0xa4]` lost its +0xa4) */
-                DWORD w = rd(a + 0x10); *(DWORD *)(a + 0x10) = rd(b + 0x10); *(DWORD *)(b + 0x10) = w;
+                DWORD w = rd(a + FWW); *(DWORD *)(a + FWW) = rd(b + FWW); *(DWORD *)(b + FWW) = w;
             }
         }
     }
@@ -2389,12 +2588,20 @@ static FFDir ffdir[MAXFF2]; static int nffdir;
 static int FFHOOKID = -1, FFHOOK = -1, FFCOLOR = 0;   /* FFCOLOR: 14.00 / 15.00, Color's class 1 at the spill point */
 static FLoc ffweb, ffcls;
 static DWORD FFCLSBASE;
+static int FFNCOL = 0;        /* `ffncol 1` (17.00 x86): x87 values are NColor candidates, so fpreg is spill / prio there */
+static void fbload(char *line, int n); static void prload(char *line, int n);
 static void ffload(char *line, int n) {           /* fpreg FUNC VAR st|mem */
     char fn[FNMAX], var[VNMAX], w[16], *h; FFDir *d;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
         if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
     if (nffdir >= MAXFF2 || sscanf(line, "fpreg %1023s %255s %15s", fn, var, w) != 3 || (strcmp(w, "st") && strcmp(w, "mem"))) {
         out("# c2force %d bad\n", n); return;
+    }
+    if (FFNCOL) {
+        char l[FNMAX + VNMAX + 32];
+        _snprintf(l, sizeof l, strcmp(w, "st") ? "spill %s %s" : "prio %s %s first", fn, var);
+        if (strcmp(w, "st")) fbload(l, n); else prload(l, n);
+        return;
     }
     d = &ffdir[nffdir++];
     memset(d, 0, sizeof *d);
@@ -2566,6 +2773,71 @@ static void force_prio(Regs *r, DWORD *stk) {
     }
 }
 
+static DWORD nsgone[4096]; static int nnsgone; static char nsfunc[1024];      /* the regions that lost their register */
+static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NColor's region point: spill / unspill */
+    char var[VNMAX], base[VNMAX], had[16]; int i, done = 0, pass, pick, gone; DWORD P;
+    if (!nfbdir || !L) return;
+    fxvar(L, var, base);
+    for (pass = 0; pass < 2 && !done; pass++)
+    for (i = 0; i < nfbdir; i++) {
+        FBDir *d = &fbdir[i];
+        if (!fxnamed(d->var, var, base) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        if (!pass) d->seen++;
+        if (done || !FPICKS(d, pass)) continue;
+        done = 1;
+        P = *flocp(&fxl[0], r, stk); pick = P ? (int)rd(P + 0x20) : 0;
+        fxrn(pick, had, sizeof had);
+        if (d->keep) {
+            int recalc = FXBEN >= 0 ? (int)stk[FXBEN + 4] : 0, be = FXBEN >= 0 ? (int)stk[FXBEN] : 0;
+            if (FXBEN < 0 || !recalc || !P) {
+                out("# c2force %d unspill %s %s gr %lx web 0 nrefs 0 benefit %d kept #%d %s\n", d->n, fn, var, L, be, d->seen,
+                    P ? had : "no-register");
+                continue;
+            }
+            stk[FXBEN] = 0x3fffffff;
+            out("# c2force %d unspill %s %s gr %lx web 0 nrefs 0 benefit %d -> %d #%d %s\n", d->n, fn, var, L, be, 0x3fffffff,
+                d->seen, had);
+            continue;
+        }
+        /* a region asked for again after it lost its register needs one (an x87 operand, a reload): denied twice, c2
+         * ran on with no register and crashed */
+        if (strcmp(nsfunc, fn)) { strcpy(nsfunc, fn); nnsgone = 0; }
+        for (gone = 0; gone < nnsgone && nsgone[gone] != L; gone++) ;
+        if (gone < nnsgone) { out("# c2force %d spill %s %s gr %lx web 0 nrefs 0 benefit 0 -> 0 #%d %s kept: c2 needs a register here\n", d->n, fn, var, L, d->seen, had); continue; }
+        if (nnsgone < 4096) nsgone[nnsgone++] = L;
+        if (!P) { out("# c2force %d spill %s %s gr %lx web 0 nrefs 0 benefit 0 -> 0 #%d no-register already\n", d->n, fn, var, L, d->seen); continue; }
+        *flocp(&fxl[0], r, stk) = 0; *flocp(&fxl[1], r, stk) = 0; *flocp(&fxl[7], r, stk) = 0;
+        out("# c2force %d spill %s %s gr %lx web 0 nrefs 0 benefit 0 -> 0 #%d %s taken away\n", d->n, fn, var, L, d->seen, had);
+    }
+}
+static void force_norder(Regs *r, DWORD *stk) {   /* NColor after NColPrioritizeCandidates: the processing order */
+    char fn[1024], var[VNMAX], base[VNMAX]; DWORD *a, x; int i, j, k, n, nf, lo, hi, to, hits;
+    if (!nprdir || !fcurname(fn, sizeof fn)) return;
+    a = (DWORD *)*flocp(&fxoarr, r, stk);
+    if (!a) return;
+    for (n = 0; n < 1000000 && a[n]; n++) ;
+    nf = FXNFP ? (int)rd(tlsblock() + FXNFP) : 0;
+    if (nf < 0 || nf > n) nf = 0;
+    for (i = 0; i < nprdir; i++) {
+        PRDir *d = &prdir[i];
+        if (!(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        for (hits = 0, k = -1, j = 0; j < n; j++) {
+            fxvar(a[j], var, base);
+            if (fxnamed(d->var, var, base) && ++hits && (d->nth ? hits == d->nth : k < 0)) k = j;
+        }
+        d->seen++;
+        if (k < 0) { out("# c2force %d refused %s prio %s: missing (no candidate of that name)\n", d->n, fn, d->var); continue; }
+        fxvar(a[k], var, base);
+        lo = k < nf ? 0 : nf; hi = k < nf ? nf - 1 : n - 1;
+        to = d->mode == 1 ? lo : d->mode == 2 ? hi : d->mode == 4 ? k : lo + d->val;
+        if (to < lo || to > hi) { out("# c2force %d refused %s prio %s: place %d (its class has places 0..%d)\n", d->n, fn, d->var, d->val, hi - lo); continue; }
+        x = a[k];
+        if (to < k) memmove(a + to + 1, a + to, 4 * (k - to)); else if (to > k) memmove(a + k, a + k + 1, 4 * (to - k));
+        a[to] = x;
+        out("# c2force %d prio %s %s gr %lx web 0 nrefs 0 benefit 0 prio %d -> %d #%d\n", d->n, fn, var, x, k - lo, to - lo, d->seen);
+    }
+}
+
 /* c2force riscify (docs/c2/c2force.md "Riscify"; cl 13.10 only, regalloc.md 6.6): Riscify splits a memory operand off
  * into a load to a new temp (`add eax, [m]` -> `mov R, [m]; add eax, R`) and asks GetReg for R: a rotation over
  * _IntPhysRegs from a cursor (set to the entry taken by every call that finds one; reset at every block, which Riscify
@@ -2655,25 +2927,33 @@ static void force_getreg_exit(Regs *r) {          /* GetReg's return: eax the re
  *   headmerge FUNC L<a>[,L<b>][#k] off    FgTryHeadMerge at the jcc on line a, or FgDoCommonHeadMerge of the jumps a, b
  *   ftail FUNC L<a>[#k] off               FgTryTailMerge (a jump against fall-through, no size rule) at the jmp on line a
  *   crossjump FUNC L<a>[#k] off           FgCrossJumpRemove at the jmp on line a
+ *   copyprop FUNC L<a>[#k] off            GoptFindCopyValue for the instruction on line a: no copy value (T40)
+ *   cse FUNC L<a>[#k] off                 GoptCantCse for the tuple on line a: not CSE'd, recomputed (T40)
  *   flowlog FUNC                          nothing forced: every site of FUNC is logged
  * The cfg: fflow <hook id> <point> <ret N or -1> <loc1> <loc2> <loc3> (point 1 FgDoCommonTailMerge's entry: J1 J2; 2 the
  * walk's end: the match count; 3 the size rule: size + credit, _Speed; 4 the copy test: size, limit, the jmp; 5
  * FgCanMoveCode's entry: two tuples, the branch is the one of kind 0x12; 6 FgTryHeadMerge's entry: the jcc; 7
- * FgDoCommonHeadMerge's entry: two jumps; 8 FgTryTailMerge's entry: the jmp; 9 FgCrossJumpRemove's entry: the jmp). A
+ * FgDoCommonHeadMerge's entry: two jumps; 8 FgTryTailMerge's entry: the jmp; 9 FgCrossJumpRemove's entry: the jmp;
+ * 10 GoptFindCopyValue's entry: the use instruction, the leaf (copyprop, T40); 11 GoptCantCse's entry: the tuple (cse,
+ * T40: skipped with eax 1, "cannot CSE", where the others return 0). A
  * point with ret N >= 0 is a function entry that is skipped for a site turned off: its trampoline ends in `jmp [jt]`,
  * pointed at a `ret N` stub with eax 0 (the function's "nothing done") instead of the displaced instructions. */
 #define MAXFL 512
 #define MAXSITE 4096
 typedef struct { int n; char func[FNMAX]; int kind; int a, b, nth, on, hits; } FLDir;   /* kind -1 flowlog */
 static FLDir fldir[MAXFL]; static int nfldir;
-static const char *flkn[] = { "tailmerge", "codemotion", "blockmove", "headmerge", "ftail", "crossjump" };
+static const char *flkn[] = { "tailmerge", "codemotion", "blockmove", "headmerge", "ftail", "crossjump", "copyprop", "cse" };
+#define NFLK 8
 static int flpoint[MAXHOOK], flret[MAXHOOK];
 static FLoc flloc[MAXHOOK][3];
 static DWORD fljt[MAXHOOK], flcopy[MAXHOOK], flstub[MAXHOOK];
 static DWORD fltm1, fltm2;
+static int FLIM = 0;        /* `flim 1` (17.00): the size rule's limit is read at the point, not _Speed */
+static int flcplim = -1;    /* 17.00's copy limit before copylim (point 12) opened it, so the copy test sees the size */
 static struct { int kind; DWORD t1, t2; int a, b, k; } flsite[MAXSITE];
 static int nflsite, flfull;
 static char flfunc[1024];
+static char lylaid[1024];   /* the function force_layout laid out: FgCodeMotion's block moves would undo its order */
 static void flload(char *line, int n) {           /* KIND FUNC SITE on|off | flowlog FUNC */
     char kw[16], fn[FNMAX], site[64], oo[8], *h, *p; FLDir *d; int k, na;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
@@ -2686,8 +2966,8 @@ static void flload(char *line, int n) {           /* KIND FUNC SITE on|off | flo
     memset(d, 0, sizeof *d);
     d->n = n; strcpy(d->func, fn); d->kind = -1; d->b = -1;
     if (strcmp(kw, "flowlog")) {
-        for (k = 0; k < 6 && strcmp(kw, flkn[k]); k++) ;
-        if (k == 6 || na != 4 || (strcmp(oo, "on") && strcmp(oo, "off"))) { out("# c2force %d bad\n", n); return; }
+        for (k = 0; k < NFLK && strcmp(kw, flkn[k]); k++) ;
+        if (k == NFLK || na != 4 || (strcmp(oo, "on") && strcmp(oo, "off"))) { out("# c2force %d bad\n", n); return; }
         d->kind = k; d->on = !strcmp(oo, "on");
         p = site; if (*p == 'L' || *p == 'l') p++;
         d->a = (int)strtol(p, &p, 10);
@@ -2759,6 +3039,7 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
     char fn[1024], nm[48]; int q, any = 0, pt = flpoint[h], i = -1, kind = -1; FLDir *d = NULL;
     DWORD *l1 = flocp(&flloc[h][0], r, stk), *l2 = flocp(&flloc[h][1], r, stk), *l3 = flocp(&flloc[h][2], r, stk);
     if (flret[h] >= 0) fljt[h] = flcopy[h];       /* by default the call runs */
+    if (pt == 5 && lylaid[0] && fcurname(fn, sizeof fn) && !strcmp(fn, lylaid)) { fljt[h] = flstub[h]; r->eax = 0; return; }
     if (!nfldir || !fcurname(fn, sizeof fn)) return;
     if (strcmp(fn, flfunc)) { strcpy(flfunc, fn); nflsite = 0; flfull = 0; fltm1 = fltm2 = 0; }
     for (q = 0; q < nfldir; q++) if (flmine(&fldir[q], fn)) any = 1;
@@ -2766,12 +3047,28 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
     switch (pt) {
     case 1: fltm1 = *l1; fltm2 = *l2; return;
     case 2: case 3: kind = 0; i = flsiteof(0, fltm1, fltm2); break;
-    case 4: kind = 1; i = flsiteof(1, *l3, 0); break;
+    case 4: kind = 1; if (flcplim >= 0) { *l2 = (DWORD)flcplim; flcplim = -1; } i = flsiteof(1, *l3, 0); break;
+    case 12:                                       /* 17.00 stops adding up past the limit: let it finish */
+        if ((int)*l1 > (int)*l2) { if (flcplim < 0) flcplim = (int)*l2; *l2 = 0x7ffffff0; }
+        return;
     case 5: kind = 2; i = flsiteof(2, rb(*l1 + LKIND) == 0x12 || !*l2 ? *l1 : *l2, 0); break;
     case 6: kind = 3; i = flsiteof(3, *l1, 0); break;
     case 7: kind = 3; i = flsiteof(3, *l1, *l2); break;
     case 8: kind = 4; i = flsiteof(4, *l1, 0); break;
     case 9: kind = 5; i = flsiteof(5, *l1, 0); break;
+    case 10: kind = 6; i = flsiteof(6, *l1, 0); break;     /* GoptFindCopyValue: the use instruction's line (T40) */
+    case 11: kind = 7; i = flsiteof(7, *l1, 0); break;     /* GoptCantCse: the CSE candidate's line (T40) */
+    case 13:      /* 17.00 has GoptCantCse's test inline for integer expressions: after the side-effect query (al) */
+        i = flsiteof(7, *l1, 0);
+        if (i < 0) return;
+        flname(i, nm);
+        out("# c2force flow %s cse %s call %x\n", fn, nm, (*l2 & 0xff) || rd(rd(*l1 + LDST) + LNEXT) ? 1 : 0);
+        d = flfind(7, i);
+        if (d && !d->on) {
+            *l2 |= 1;
+            out("# c2force %d applied %s cse %s off: the call returns 1\n", d->n, fn, nm);
+        }
+        return;
     default: return;
     }
     if (i < 0) return;
@@ -2785,7 +3082,7 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
             out("# c2force %d applied %s %s %s off: %d matched instruction(s) not merged\n", d->n, fn, flkn[kind], nm, m);
         } else if (d && !d->on) out("# c2force %d same %s %s %s off: nothing matched\n", d->n, fn, flkn[kind], nm);
     } else if (pt == 3 || pt == 4) {
-        int sz = (int)*l1, lim = pt == 3 ? (*l2 ? 20 : 2) : (int)*l2;
+        int sz = (int)*l1, lim = pt == 3 && !FLIM ? (*l2 ? 20 : 2) : (int)*l2;
         out("# c2force flow %s %s %s size %d limit %d\n", fn, flkn[kind], nm, sz, lim);
         /* the tail merge goes ahead when size + credit > limit; the copy when size <= limit */
         if (d && d->on && pt == 3 && sz <= lim) {
@@ -2801,11 +3098,217 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
                           sz, sz <= lim ? "<=" : ">", lim);
     } else {
         if (d && !d->on && flret[h] >= 0) {
-            fljt[h] = flstub[h]; r->eax = 0;
-            out("# c2force %d applied %s %s %s off: the call returns 0\n", d->n, fn, flkn[kind], nm);
+            fljt[h] = flstub[h]; r->eax = kind == 7;     /* cse: GoptCantCse says 1 (keep the recomputation) */
+            out("# c2force %d applied %s %s %s off: the call returns %d\n", d->n, fn, flkn[kind], nm, kind == 7);
         }
         flframe(h, i, stk);                       /* its return value is logged at the exit (flexit) */
     }
+}
+
+/* c2force block layout (cl 17.00; docs/c2/c2force.md "Layout"): the block order and the cold section a profile gives,
+ * set directly in an ordinary compile. The point is dop2_FinalFlowOpts after FgDoLateFlowOpts and before FgCodeMotion,
+ * where c2's own PogoOptCodeMotion runs in a profiled build.
+ *   blocks FUNC           every block at the point is listed: number, line, instructions, how it ends
+ *   layout FUNC ORDER     ORDER: the block numbers in their new order, ',' between them; `*` = all blocks not named, in
+ *                         their own order; what follows a '/' goes to the cold section (`.text$zy`...). Block 0 is first.
+ * A block is a run of tuples that ends at a jump or before a label. Moving one never changes what the code does: a block
+ * that fell through gets a jump to the block it fell into (a conditional jump to the new next block is inverted
+ * instead), and a jump to the new next block is deleted. FgCodeMotion's own block moves are off in a laid-out function.
+ * The cfg: flayout <hook id> <FUNC loc> <segment pragma op> <segment count tls> <HasFallThrough> <newlabel> <MakeLabel>
+ * <InsertBefore> <FgMakeGoto> <FgInvertAndSwapBranches> <Remove> <MakePragma> <extract_base_text_segm>
+ * <add_sect_completer> <newkey> <newseg> <symadd> <new_assocseg> <build_PData_seg, 0 on x86>. */
+#define MAXBL 1024
+typedef struct { int n, log, no; char func[FNMAX]; short ord[MAXBL]; int cold; } LYDir;   /* ord -1: '*'; cold: position */
+static LYDir lydir[64]; static int nlydir, lypoint[MAXHOOK];
+static FLoc lyloc; static DWORD lyop, lycnt, lyfn[15];
+typedef DWORD (__fastcall *Fc2)(DWORD a, DWORD b);
+#define LYF(i) ((Fc2)(lyfn[i] + delta))
+static struct { DWORD first, last, ins; int cnt, fall; } bl[MAXBL];
+static void lyload(char *line, int n) {
+    char kw[16], fn[FNMAX], *p; static char o[8192]; LYDir *d = &lydir[nlydir]; int na, pos = 0;
+    o[0] = 0;
+    na = sscanf(line, "%15s %1023s %8191s", kw, fn, o);
+    if (nlydir >= 64) { out("# c2force %d bad (too many layout lines: at most 64)\n", n); return; }
+    memset(d, 0, sizeof *d);
+    d->n = n; d->log = !strcmp(kw, "blocks"); d->cold = -1;
+    if (na < (d->log ? 2 : 3)) { out("# c2force %d bad\n", n); return; }
+    strcpy(d->func, fn);
+    for (p = d->log ? "" : o; *p;) {
+        if (*p == ',') { p++; continue; }
+        if (*p == '/') { if (d->cold >= 0) break; d->cold = pos; p++; continue; }
+        if (pos >= MAXBL) break;
+        if (*p == '*') { d->ord[pos++] = -1; p++; continue; }
+        if (*p < '0' || *p > '9') break;
+        d->ord[pos++] = (short)strtol(p, &p, 10);
+    }
+    if (*p) { out("# c2force %d bad (ORDER: numbers, ',', one '*', one '/')\n", n); return; }
+    d->no = pos; nlydir++;
+    out("# c2force %d directive %s %s %s\n", n, kw, fn, d->log ? "" : o);
+}
+static DWORD lytarget(DWORD t) {                  /* a jump's label tuple, 0 if it is not to a label */
+    DWORD l = rd(t + LSRC), s;
+    if (rb(t + LKIND) != 0x11 || !l || rb(l + LKIND) != 4) return 0;
+    s = rd(l + 0x24);
+    return s && rb(s + 0x34) == 3 ? rd(s + LLABT) : 0;
+}
+static int lyat(DWORD lab, int nb) {              /* the block that label is at the head of */
+    int i; DWORD t;
+    if (!lab) return -1;
+    for (i = 0; i < nb; i++)
+        for (t = bl[i].first; t; t = rd(t + LNEXT)) {
+            if (t == lab) return i;
+            if ((rb(t + LFLG) & 1) || t == bl[i].last) break;
+        }
+    return -1;
+}
+static DWORD lylabel(int i) {
+    DWORD t, l;
+    for (t = bl[i].first; t && !(rb(t + LFLG) & 1); t = rd(t + LNEXT)) {
+        if (rb(t + LKIND) == 0x1a) return t;
+        if (t == bl[i].last) break;
+    }
+    l = LYF(2)(LYF(1)(0, 0), 0);
+    LYF(3)(bl[i].first, l);                        /* InsertBefore(where, new) */
+    bl[i].first = l;
+    return l;
+}
+typedef DWORD (__fastcall *Fc3)(DWORD a, DWORD b, DWORD c);
+typedef DWORD (__fastcall *Fc5)(DWORD a, DWORD b, DWORD c, DWORD d, DWORD e);
+static DWORD lysect(DWORD sym) {                  /* the function's cold section (build_septext_segm_comdat's, made of
+                                                   * c2's general section functions: that one is for a profiled build) */
+    static struct { DWORD text, sep; } ca[64]; static int nca; static const char zy[] = "$zy", code[] = "CODE";
+    DWORD text = LYF(8)(rd(sym + 0xc), 0), sep = 0; int i;
+    for (i = 0; i < nca; i++) if (ca[i].text == text) sep = ca[i].sep;
+    if (!sep) {
+        DWORD name = LYF(9)(text, (DWORD)zy), key = LYF(10)(0, 0);
+        sep = ((Fc5)(lyfn[11] + delta))(name, (DWORD)code, key, 0x20, 0);
+        *(BYTE *)(sep + 0x4b) = 0;
+        if (lyfn[14]) {                            /* x64: its .pdata section, the text section's unwind section */
+            *(DWORD *)(sep + 0x5a) = ((Fc3)(lyfn[14] + delta))(sep, LYF(10)(0, 0), 1);
+            *(DWORD *)(sep + 0x56) = rd(text + 0x56);
+            *(DWORD *)(sep + 0x43) = 2; *(DWORD *)(sep + 0x5e) = text;
+        } else { *(DWORD *)(sep + 0x43) = 1; *(DWORD *)(sep + 0x56) = text; }
+        sep = LYF(12)(sep, 0);
+        if (nca < 64) { ca[nca].text = text; ca[nca++].sep = sep; }
+    }
+    return rb(sym + 0x20) & 0x20 ? ((Fc3)(lyfn[13] + delta))(rd(sym + 0xc), sep, 5) : sep;
+}
+#define LPREV 0x18
+static void lylink(DWORD a, DWORD b) { *(DWORD *)(a + LNEXT) = b; *(DWORD *)(b + LPREV) = a; }
+static void force_layout(int h, Regs *r, DWORD *stk) {
+    static short ord[MAXBL], used[MAXBL]; static int fnext[MAXBL];
+    char fn[1024]; DWORD f, fg, t, e, head, last, prev, tail, lab, g; LYDir *d = NULL; int q, i, j, k, nb = 0, log = 0, cold = -1;
+    const char *why = NULL;
+    (void)h;
+    if (!nlydir || !fcurname(fn, sizeof fn)) return;
+    for (q = 0; q < nlydir; q++)
+        if (!strcmp(lydir[q].func, fn) || (fn[0] == '_' && !strcmp(lydir[q].func, fn + 1))) {
+            log = 1;
+            if (!lydir[q].log) d = &lydir[q];
+        }
+    if (!log) return;
+    f = *flocp(&lyloc, r, stk); fg = rd(f + 8);
+    head = rd(rd(fg) + 0x1c); last = rd(rd(fg + 4) + 0x20);
+    for (t = rd(head + LNEXT); t && t != last; t = rd(t + LNEXT)) {
+        if (!nb || bl[nb - 1].cnt < 0 || (rb(t + LKIND) == 0x1a && bl[nb - 1].cnt)) {
+            if (nb && bl[nb - 1].cnt < 0) bl[nb - 1].cnt = -bl[nb - 1].cnt;
+            if (nb >= MAXBL) { out("# c2force layout %s: more than %d blocks\n", fn, MAXBL); return; }
+            memset(&bl[nb], 0, sizeof bl[0]);
+            bl[nb].first = t; bl[nb].fall = 1; nb++;
+        }
+        bl[nb - 1].last = t;
+        if (rb(t + LFLG) & 1) {
+            bl[nb - 1].ins = t; bl[nb - 1].cnt++;
+            bl[nb - 1].fall = LYF(0)(t, 0) != 0;
+            if (rb(t + LKIND) == 0x11 || !bl[nb - 1].fall) bl[nb - 1].cnt = -bl[nb - 1].cnt;   /* closed */
+        }
+    }
+    if (!t || !nb) { out("# c2force layout %s: the tuple list does not read as such\n", fn); return; }
+    if (bl[nb - 1].cnt < 0) bl[nb - 1].cnt = -bl[nb - 1].cnt;
+    tail = last;
+    if (!bl[nb - 1].cnt) { nb--; tail = bl[nb].first; }        /* what follows the last instruction stays there */
+    for (i = 0; i < nb; i++) {
+        int line = 0, k2 = bl[i].ins ? rb(bl[i].ins + LKIND) : 0;
+        for (e = bl[i].first; e && !line; e = rd(e + LNEXT)) { if (rb(e + LFLG) & 1) line = rd(e + LLINE) & 0xffff; if (e == bl[i].last) break; }
+        out("# c2force block %s %d line %d instrs %d ", fn, i, line, bl[i].cnt);
+        if (k2 == 0x11) { out("%s", bl[i].fall ? "jcc" : "jmp"); out(" -> %d", lyat(lytarget(bl[i].ins), nb)); }
+        else out("%s kind %x", bl[i].fall ? "falls" : "ends", k2);
+        out("\n");
+    }
+    if (!d) return;
+    memset(used, 0, sizeof used);
+    for (i = 0; i < d->no; i++)
+        if (d->ord[i] >= 0) {
+            if (d->ord[i] >= nb) why = "no such block";
+            else if (used[d->ord[i]]++) why = "a block named twice";
+        }
+    for (i = k = 0; i < d->no && !why; i++) {
+        if (i == d->cold) cold = k;
+        if (d->ord[i] >= 0) { ord[k++] = d->ord[i]; continue; }
+        for (j = 0; j < nb; j++) if (!used[j]) { used[j] = 1; ord[k++] = (short)j; }
+    }
+    if (!why && k != nb) why = "not every block is named (use *)";
+    if (!why && ord[0] != 0) why = "block 0 (the entry) is not first";
+    if (!why && cold == 0) why = "every block is cold";
+    if (!why && bl[nb - 1].fall && ord[nb - 1] != nb - 1) why = "the last block falls through to the function's end";
+    if (why) { out("# c2force %d refused %s layout: %s\n", d->n, fn, why); return; }
+    if (cold >= nb) cold = -1;
+    for (i = 0; i < nb; i++) fnext[i] = -1;
+    for (i = 0; i + 1 < nb; i++) if (i + 1 != cold) fnext[ord[i]] = ord[i + 1];     /* the next block in its section */
+    for (i = 0; i + 1 < nb; i++) if (bl[i].fall && fnext[i] != i + 1) lylabel(i + 1);
+    for (prev = head, i = 0; i < nb; i++) { lylink(prev, bl[ord[i]].first); prev = bl[ord[i]].last; }
+    lylink(prev, tail);
+    for (i = 0; i < nb; i++) {
+        int b = ord[i], nx = fnext[b]; DWORD after = rd(bl[b].last + LNEXT), tn;
+        tn = bl[b].ins ? lytarget(bl[b].ins) : 0;
+        if (bl[b].fall && b + 1 < nb && nx != b + 1) {
+            lab = lylabel(b + 1);
+            g = LYF(4)(lab, after);                /* FgMakeGoto(label, before) */
+            *(DWORD *)(g + LLINE) = (rd(g + LLINE) & 0xffff0000) | (rd(bl[b].ins + LLINE) & 0xffff);
+            if (nx >= 0 && tn && lyat(tn, nb) == nx) {
+                LYF(5)(bl[b].ins, g);              /* the jcc inverted, the two targets swapped: the jump is to next */
+                LYF(6)(g, 0);
+                out("# c2force %d layout %s: block %d's jcc inverted\n", d->n, fn, b);
+            } else { bl[b].last = g; out("# c2force %d layout %s: block %d jumps to %d\n", d->n, fn, b, b + 1); }
+        } else if (!bl[b].fall && nx >= 0 && tn && lyat(tn, nb) == nx) {
+            if (bl[b].first != bl[b].ins) {
+                if (bl[b].last == bl[b].ins) bl[b].last = rd(bl[b].ins + LPREV);
+                LYF(6)(bl[b].ins, 0);
+                out("# c2force %d layout %s: block %d's jump to %d dropped\n", d->n, fn, b, nx);
+            }
+        }
+    }
+    if (cold > 0) {
+        DWORD pr = LYF(7)(lyop, 0), tls = tlsblock();
+        *(DWORD *)(pr + 0x28) = lysect(rd(f));
+        LYF(3)(bl[ord[cold]].first, pr);
+        if (tls) ++*(DWORD *)(tls + lycnt);
+    }
+    strcpy(lylaid, fn);
+    out("# c2force %d applied %s layout: %d blocks, %d cold\n", d->n, fn, nb, cold > 0 ? nb - cold : 0);
+}
+
+/* c2force size or speed (cl 17.00; docs/c2/c2force.md "Speed"): `speed FUNC on|off`, the flag /Ot and /Os set and a
+ * profile overrides per function (PogoOverridePragStat), written where c2 does that: the end of MscProcessPragstat.
+ * The cfg: fspeed <hook id> <flag tls> <loc of MscProcessPragstat's argument: [arg] is the function's symbol>. */
+static struct { int n, on; char func[FNMAX]; } spdir[256]; static int nspdir, sppoint[MAXHOOK]; static DWORD spflag; static FLoc sploc;
+static void spload(char *line, int n) {
+    char fn[FNMAX], oo[8]; oo[0] = 0;
+    if (nspdir >= 256 || sscanf(line, "speed %1023s %7s", fn, oo) != 2 || (strcmp(oo, "on") && strcmp(oo, "off"))) {
+        out("# c2force %d bad\n", n); return;
+    }
+    spdir[nspdir].n = n; spdir[nspdir].on = !strcmp(oo, "on"); strcpy(spdir[nspdir++].func, fn);
+    out("# c2force %d directive speed %s %s\n", n, fn, oo);
+}
+static void force_speed(Regs *r, DWORD *stk) {
+    char fn[1024]; int q; DWORD tls = tlsblock(), *p = (DWORD *)(tls + spflag), sym = rd(*flocp(&sploc, r, stk));
+    if (!nspdir || !tls || !sym || !rstr(rd(sym + CFNAME), fn, sizeof fn)) return;
+    for (q = 0; q < nspdir; q++)
+        if (!strcmp(spdir[q].func, fn) || (fn[0] == '_' && !strcmp(spdir[q].func, fn + 1))) {
+            out("# c2force %d %s %s speed %s\n", spdir[q].n, (*p != 0) == spdir[q].on ? "same" : "applied", fn,
+                spdir[q].on ? "on" : "off");
+            *p = spdir[q].on;
+        }
 }
 
 /* c2force inline decisions (docs/c2/c2force.md "Inline", docs/c2/inline.md): per call site, before Globopt.
@@ -2857,6 +3360,160 @@ static InThr *inme(int alloc) {                    /* the calling thread's state
     int me = thr();
     if (!inthr[me] && alloc) inthr[me] = (InThr *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(InThr));
     return inthr[me];
+}
+/* c2force callee conventions (T41): `conv CALLEE [pK=REG ...] [flex] [dead=K[,K...]]` (flex: the
+ * register map valid with every parameter left on the stack). Under /LTCG c2 gives a callee
+ * defined in the same link its own convention and records it in the callee's SSR: +0xb4 (MdmAllocateFlexParam: bit 0
+ * valid, parameter k's register as an index into MdmFlexParamMap, 3 bits at 3k+1) and +0xbc (MscSetDeadParamMap: bit 0
+ * valid, bit k+1 set = parameter k is used). Callers read them behind attr (+0x37) & 0x4000: MscRemoveDeadArguments
+ * deletes the dead arguments, MdmAlloRegParams loads register arguments into their registers. A callee that is not in
+ * the link (another module's function in a one-module ltcg.py build) has neither, so calls to it are standard. This
+ * knob writes the original's convention (tools/ltcgconv.py reads it off the original) into the callee's SSR at
+ * MscRemoveDeadArguments' entry, for every call in the function being compiled: pK counts the parameters left after the
+ * dead ones are removed (c2's numbering), dead=K counts the declared ones. Registers: eax ecx edx esi edi ebp ebx.
+ * The cfg: fconv <hook id>. 14.00 layout: FUNC+8 the flow graph, its first block's +0x1c the first instruction,
+ * instructions chained at +0, kind byte +8 (0xf call), source leaf +0x28, leaf kind 4 (code address) with its SSR at
+ * +0x18; SSR name at +4, class byte +0x30.
+ * cl 17.00 (cfg: fconv <hook id> 3 <MscRemoveDeadArgument> <arg op> <arg op 2> <record offset>) has no register map: what
+ * is left is `dead=K` (c2's own MscRemoveDeadArgument is called for each such argument) and, on x86, `sse`: floating
+ * parameters 0..3 in xmm0..3 and the result in xmm0 (symbol +0x91 bit 4 behind attribute +0x3b bit 15, which /LTCG sets
+ * for a callee it compiles itself; MdmUseSseCallingConvention). */
+#define MAXCV 256
+typedef struct { char func[FNMAX]; DWORD b4, bc; int hasb4, hasbc, sse, n, hits; } CVDir;
+static DWORD cv17[4];
+static CVDir cvdir[MAXCV]; static int ncvdir, cvpoint[MAXHOOK];   /* 1 MscRemoveDeadArguments, 2 EncProcessSymbols */
+static const char *cvreg[8] = { "-", "eax", "ecx", "edx", "esi", "edi", "ebp", "ebx" };   /* MdmFlexParamMap order */
+static void cvload(char *line, int n) {
+    char kw[16], fn[FNMAX], w[64]; const char *c; int used; CVDir *d;
+    if (sscanf(line, "%15s %1023s%n", kw, fn, &used) != 2 || ncvdir >= MAXCV) { out("# c2force %d bad (conv)\n", n); return; }
+    d = &cvdir[ncvdir]; memset(d, 0, sizeof *d); strcpy(d->func, fn); d->n = n; d->bc = 0x7ff;
+    for (c = line + used; sscanf(c, "%63s%n", w, &used) == 1 && w[0] != '#'; c += used) {
+        int k, r; char rn[16], *q;
+        if (sscanf(w, "p%d=%15s", &k, rn) == 2 && k >= 0 && k < 10) {
+            for (r = 1; r < 8 && strcmp(cvreg[r], rn); r++) ;
+            if (r == 8) { out("# c2force %d bad (conv: register %s)\n", n, rn); return; }
+            d->b4 |= 1 | ((DWORD)r << (3 * k + 1)); d->hasb4 = 1;
+        } else if (!strcmp(w, "flex")) {           /* the map valid with no register: every parameter on the stack */
+            d->b4 |= 1; d->hasb4 = 1;
+        } else if (!strcmp(w, "sse")) { d->sse = 1;
+        } else if (!strncmp(w, "dead=", 5)) {
+            for (q = w + 5; *q; ) {
+                k = strtol(q, &q, 10);
+                if (k < 0 || k > 9) { out("# c2force %d bad (conv: dead %d)\n", n, k); return; }
+                d->bc &= ~(1u << (k + 1)); d->hasbc = 1;
+                if (*q == ',') q++; else if (*q) { out("# c2force %d bad (conv: %s)\n", n, w); return; }
+            }
+        } else { out("# c2force %d bad (conv: %s)\n", n, w); return; }
+    }
+    if (cv17[0] ? d->hasb4 : d->sse) { out("# c2force %d bad (conv: %s)\n", n, cv17[0] ? "cl 17.00 has no register "
+                                           "conventions: dead=K and sse only" : "sse is cl 17.00's"); return; }
+    if (!d->hasb4 && !d->hasbc && !d->sse) { out("# c2force %d bad (conv: nothing to force)\n", n); return; }
+    ncvdir++;
+}
+/* A callee defined in another module has a short record (the class byte says 4, but +0xb4 / +0xbc are past its end:
+ * writing them broke c2's heap, C1001 in EncProcessSymbols and libentry). So the record is not written: each forced
+ * call's target leaf is pointed at a private full-size copy (SSR_FUNC is 0xc4 bytes) with the forced fields, and at
+ * EncProcessSymbols' entry (the function lowered, its symbols not yet encoded) every leaf of the function that points
+ * at a copy gets the real record back; the copies are freed. */
+#define MAXCVS 4096
+typedef struct { DWORD real; BYTE *copy; } CVCopy;
+static CVCopy cvcopy[MAXCVS]; static int ncvcopy; static DWORD cvfunc;
+static DWORD cvreal(DWORD p) {                    /* the real record of a copy, else 0 */
+    int z;
+    for (z = 0; z < ncvcopy; z++) if ((DWORD)cvcopy[z].copy == p) return cvcopy[z].real;
+    return 0;
+}
+static void force_convend(void) {                 /* EncProcessSymbols' entry: the real records back, the copies freed */
+    DWORD t, leaf, real; int z, steps = 0, back = 0;
+    if (!ncvcopy) return;
+    for (t = cvfunc ? rd(rd(rd(cvfunc + 8)) + 0x1c) : 0; t && steps < 1000000; t = rd(t), steps++) {
+        DWORD lf[2]; int j;
+        lf[0] = rd(t + 0x28); lf[1] = rd(t + 0x24);   /* the source leaf (and, to be safe, the one before it) */
+        for (j = 0; j < 2; j++)
+            for (leaf = lf[j]; leaf && steps < 1000000; leaf = rd(leaf), steps++)
+                if (rb(leaf + 8) == 4 && (real = cvreal(rd(leaf + 0x18))) != 0) { *(DWORD*)(leaf + 0x18) = real; back++; }
+    }
+    for (z = 0; z < ncvcopy; z++) free(cvcopy[z].copy);
+    ncvcopy = 0;
+    (void)back;
+}
+static void force_convend17(void) {               /* cl 17.00: EncProcessSymbols' entry, the real symbols back */
+    DWORD t, a, real; int z, j, steps = 0;
+    if (!ncvcopy) return;
+    for (t = rd(rd(rd(cvfunc + 8)) + 0x1c); t && steps < 1000000; t = rd(t + 4), steps++)
+        for (j = 0x30; (rb(t + 0xd) & 1) && j <= 0x34; j += 4)
+            for (a = rd(t + j); a && steps < 1000000; a = rd(a + 4), steps++)
+                if (rb(a + 0xc) == 4 && (real = cvreal(rd(a + 0x24))) != 0) *(DWORD *)(a + 0x24) = real;
+    for (z = 0; z < ncvcopy; z++) free(cvcopy[z].copy);
+    ncvcopy = 0;
+}
+static void force_conv17(Regs *r) {               /* cl 17.00: MscRemoveDeadArguments' entry, FUNC in ecx */
+    DWORD t, a, sym, df; char nm[FNMAX]; int q, k, steps = 0, cut;
+    fload();
+    if (!r->ecx || !ncvdir) return;
+    if (ncvcopy) force_convend17();
+    cvfunc = r->ecx;
+    for (t = rd(rd(rd(r->ecx + 8)) + 0x1c); t && steps < 1000000; t = rd(t + 4), steps++) {
+        if (rb(t + 0xc) != 0xe || !(a = rd(t + 0x30)) || rb(a + 0xc) != 4 || !(sym = rd(a + 0x24))) continue;
+        if (rb(sym + 0x34) != 4 || !rstr(rd(sym + 4), nm, sizeof nm)) continue;
+        for (q = 0; q < ncvdir; q++) {
+            CVDir *d = &cvdir[q]; DWORD nx;
+            if (strcmp(d->func, nm) && (nm[0] != '_' || strcmp(d->func, nm + 1))) continue;
+            for (a = rd(a + 4), k = 1, cut = 0; a && k < 0x20; a = nx) {
+                nx = rd(a + 4);
+                if (!((1u << rb(a + 0xc)) & 6) || !(df = rd(rd(a + 0x24) + 0x18))) continue;
+                if (rd(df + 8) != cv17[1] && rd(df + 8) != cv17[2]) continue;
+                if (d->hasbc && k < 11 && !(d->bc & (1u << k))) { ((Fc3)(cv17[0] + delta))(cvfunc, 0, a); cut++; }
+                k++;
+            }
+            if (d->sse) {                         /* an external's record is short: a private full-size copy (as 14.00) */
+                BYTE *c; int z;
+                for (z = 0; z < ncvcopy && cvcopy[z].real != sym; z++) ;
+                if (z == ncvcopy) {
+                    if (ncvcopy >= MAXCVS || !(c = (BYTE *)calloc(1, 0x400))) break;
+                    memcpy(c, (void *)sym, cv17[3]);
+                    if (!*(DWORD *)(c + 8)) *(DWORD *)(c + 8) = rd(rd(r->ecx) + 8);       /* its module: the caller's */
+                    *(DWORD *)(c + cv17[3]) = (DWORD)(c + 0x100);
+                    *(DWORD *)(c + 0x104) = (DWORD)(c + 0x300);   /* a call-graph node no table has: nothing known */
+                    *(DWORD *)(c + 0x3b) |= 0x8000;
+                    c[0x91] |= 0x10;
+                    cvcopy[ncvcopy].real = sym; cvcopy[ncvcopy].copy = c; ncvcopy++;
+                }
+                *(DWORD *)(rd(t + 0x30) + 0x24) = (DWORD)cvcopy[z].copy;
+            }
+            if (d->hasbc && !cut && !d->sse) out("# c2force %d refused conv %s: the call has no such argument\n", d->n, nm);
+            else if (!d->hits++) out("# c2force %d applied conv %s%s dead %d\n", d->n, nm, d->sse ? " sse" : "", cut);
+        }
+    }
+}
+static void force_conv(Regs *r, DWORD *stk) {     /* MscRemoveDeadArguments' entry: f is the stack argument */
+    DWORD f = stk[1], t, leaf, ssr; char nm[FNMAX]; int q, steps = 0;
+    (void)r;
+    if (!f || !ncvdir) return;
+    if (ncvcopy) force_convend();                  /* a function that never reached encoding (an inline candidate) */
+    cvfunc = f;
+    t = rd(rd(rd(f + 8)) + 0x1c);
+    for (; t && steps < 1000000; t = rd(t), steps++) {
+        if (rb(t + 8) != 0xf || !(leaf = rd(t + 0x28)) || rb(leaf + 8) != 4 || !(ssr = rd(leaf + 0x18))) continue;
+        if (!rstr(rd(ssr + 4), nm, sizeof nm)) continue;
+        for (q = 0; q < ncvdir; q++) {
+            CVDir *d = &cvdir[q]; BYTE *c; int z;
+            if (strcmp(d->func, nm)) continue;
+            for (z = 0; z < ncvcopy && cvcopy[z].real != ssr; z++) ;
+            if (z == ncvcopy) {
+                if (ncvcopy >= MAXCVS || !(c = (BYTE*)calloc(1, 0x100))) break;
+                memcpy(c, (void*)ssr, 0x63);       /* the short record's bytes; the rest zero (no call-graph node) */
+                c[0x30] = 4;
+                *(DWORD*)(c + 0x37) |= 0x4000;
+                *(DWORD*)(c + 0xb4) = d->hasb4 ? d->b4 : 0;
+                *(DWORD*)(c + 0xbc) = d->hasbc ? d->bc : 0;
+                cvcopy[ncvcopy].real = ssr; cvcopy[ncvcopy].copy = c; ncvcopy++;
+            }
+            *(DWORD*)(leaf + 0x18) = (DWORD)cvcopy[z].copy;
+            if (!d->hits++) out("# c2force %d applied conv %s b4=%lx bc=%lx\n", d->n, nm,
+                                d->hasb4 ? d->b4 : 0, d->hasbc ? d->bc : 0);
+        }
+    }
 }
 static void inload(char *line, int n) {           /* inline FUNC PATH yes|no | inlinelog FUNC */
     char kw[16], *w[4], *p, *h; int nw = 0; INDir *d;
@@ -3144,6 +3801,590 @@ static void force_scratch(Regs *r, DWORD *stk) {
     }
 }
 
+/* ---- c2feed: replace a function's IL at Lower's entry with IL read from a file (tools/c2feed.py,
+ * docs/c2/c2feed.md). The cfg line `ipoint <hook id>` names the hook on @Lower@4; the file is %C2FEED%:
+ *     func <decorated name>        the function (exact name; others compile as usual)
+ *     mode dump | fg | feed        dump: log the stream as FIL ("# F " lines); fg: only rebuild the flow graph;
+ *                                  feed: replace the stream between ENTRY and EXIT with the FIL lines that follow
+ *     copy <what>                  feed: also take these fields from the old tuple of the same ordinal (round trip
+ *                                  checks): ext (pointer words of an instruction's tail), region
+ * FIL (one stream tuple a line; ordinals count the old stream's tuples of that class in stream order):
+ *     L <n>                        a new label n (labels are numbered in order of their L lines)
+ *     P <ord> <op>                 the old pragma <ord> (reused, not copied)
+ *     I <ord> <kind> <op> <ty> <ifl> <line> <w0c> <w18> <w1c> <w20> [ext words] | dst leaves | src leaves
+ *     R <n> <i>..                  label n's refs list: the branches (instruction index i in this FIL) in order
+ *     C <i> <j>..                  instruction i's cond-setter list (instruction indexes, list order)
+ * A leaf: K.OP.TY.W0C.W10.F14[.payload]; F14 = the word at +0x14 (lflags, lflags2, ..); payload words per kind,
+ * a symbol as hN (the Nth distinct symbol of the old stream), xRVA (inside c2.dll), LN (label N's symbol), 0; a memory
+ * leaf's base and index are nested in ( ); ^dNb / ^sNi: the same object as dst/src N's base / index. */
+static int IHOOKID = -1, IHOOK = -1;
+static DWORD FD_ALLOC = 0x10bf0a00, FD_FGB = 0x10b26b40, FD_NEWLAB = 0x10bbe280, FD_BRL = 0x10bf2c80, FD_TMP = 0x10bef6c0, FD_EQV = 0x10befa00, FD_PROM = 0;
+static DWORD FD_IMGSZ = 0x400000, FD_LABOP = 0x2f2;   /* OPLABEL (15.00: 0x33d) */
+static DWORD fd_res;
+static DWORD fd_alloc(int kind) {
+    DWORD fn = FD_ALLOC + delta; BYTE k = (BYTE)kind;
+    __asm pushad
+    __asm mov bl, k
+    __asm mov eax, fn
+    __asm call eax
+    __asm mov fd_res, eax
+    __asm popad
+    return fd_res;
+}
+static DWORD fd_newlabel(void) {
+    DWORD fn = FD_NEWLAB + delta;
+    __asm pushad
+    __asm mov eax, fn
+    __asm call eax
+    __asm mov fd_res, eax
+    __asm popad
+    return fd_res;
+}
+static void fd_fgbuild(DWORD func) {
+    DWORD fn = FD_FGB + delta;
+    __asm pushad
+    __asm mov esi, func
+    __asm mov eax, fn
+    __asm call eax
+    __asm popad
+}
+static void fd_brlist(DWORD lab, DWORD br) {   /* TupAddToBranchList(eax = label, [esp+4] = branch), ret 4 */
+    DWORD fn = FD_BRL + delta;
+    __asm pushad
+    __asm push br
+    __asm mov eax, lab
+    __asm mov ecx, fn
+    __asm call ecx
+    __asm popad
+}
+#define FDMAX 65536
+static DWORD fd_sym[FDMAX]; static int fd_nsym;          /* the old stream's distinct symbols, first-seen order */
+static DWORD fd_old[FDMAX]; static int fd_nold;          /* old instructions, stream order */
+static DWORD fd_oprag[4096]; static int fd_noprag;       /* old pragmas */
+static DWORD fd_olab[FDMAX]; static int fd_nolab;        /* old labels */
+static DWORD fd_new[FDMAX]; static int fd_nnew;          /* new instructions, FIL order */
+static DWORD fd_nlab[FDMAX]; static int fd_nnlab;        /* new label tuples */
+static DWORD fd_nsy[FDMAX]; static int fd_nnsy;          /* new temps (N lines), made by SymMakeTmpReg */
+static DWORD fd_eqv(DWORD ebase, DWORD ety, DWORD esz, DWORD eoff) {   /* SymMakeEquiv(ecx = base, edx = type, size, offset) */
+    DWORD fn = FD_EQV + delta;
+    __asm pushad
+    __asm push eoff
+    __asm push esz
+    __asm mov ecx, ebase
+    __asm mov edx, ety
+    __asm mov eax, fn
+    __asm call eax
+    __asm mov fd_res, eax
+    __asm popad
+    return fd_res;
+}
+static DWORD fd_tmp(WORD ty) {                        /* SymMakeTmpReg(di = type) */
+    DWORD fn = FD_TMP + delta, t = ty;
+    __asm pushad
+    __asm mov edi, t
+    __asm mov eax, fn
+    __asm call eax
+    __asm mov fd_res, eax
+    __asm popad
+    return fd_res;
+}
+static DWORD fd_fleaf[16];
+static void fd_prom(DWORD sym, WORD ty, DWORD flag) {           /* SymPromoteTmpvar(eax = leaf, [esp+4] = 1): the temp becomes a
+                                                       local variable (kind 4, a name), as the optimizer's own do */
+    DWORD fn = FD_PROM + delta, lf = (DWORD)fd_fleaf;
+    if (!FD_PROM) return;
+    memset(fd_fleaf, 0, sizeof fd_fleaf);
+    fd_fleaf[2] = sym; *(WORD *)((char *)fd_fleaf + 0x10) = ty;
+    __asm pushad
+    __asm push flag
+    __asm mov eax, lf
+    __asm mov ecx, fn
+    __asm call ecx
+    __asm popad
+}
+static int fd_bad; static char fd_why[256];
+static int fd_inimg(DWORD p) { return p >= imgbase + delta && p < imgbase + delta + FD_IMGSZ; }
+static int fd_isheap(DWORD p) { return p >= 0x10000 && !fd_inimg(p) && p < 0x80000000; }
+static int fd_symid(DWORD s, int add) {
+    int i;
+    for (i = 0; i < fd_nsym; i++) if (fd_sym[i] == s) return i;
+    if (!add || fd_nsym >= FDMAX) return -1;
+    fd_sym[fd_nsym] = s; return fd_nsym++;
+}
+static int fd_labidx(DWORD t) { int i; for (i = 0; i < fd_nolab; i++) if (fd_olab[i] == t) return i; return -1; }
+static int fd_oldidx(DWORD t) { int i; for (i = 0; i < fd_nold; i++) if (fd_old[i] == t) return i; return -1; }
+static void fd_noteleafsyms(DWORD l, int depth) {     /* first-seen order of every symbol a leaf names */
+    BYTE k = kindof(l);
+    if (!l || depth > 4) return;
+    if (k == 1) { fd_symid(rd(l + 0x18), 1); if (!fd_inimg(rd(l + 0x1c))) fd_symid(rd(l + 0x1c), 1); }
+    else if (k == 2 || k == 3 || k == 4) fd_symid(rd(l + 0x18), 1);
+    else if (k == 5 || k == 6) {
+        if (rd(l + 0x24)) fd_symid(rd(l + 0x24), 1);
+        fd_noteleafsyms(rd(l + 0x2c), depth + 1); fd_noteleafsyms(rd(l + 0x30), depth + 1);
+    }
+}
+static void fd_scan(DWORD first) {                    /* the old stream's tuples and symbols, in order */
+    DWORD t, l; int n = 0, side;
+    fd_nsym = fd_nold = fd_noprag = fd_nolab = 0;
+    for (t = first; t && n++ < 1000000; t = rd(t)) {
+        BYTE k = kindof(t);
+        if (k == 24) {                                 /* ENTRY: the formal parameters (unused ones are in no leaf) */
+            int q = 0;
+            for (l = rd(t + 0x24); l && q < 256; l = rd(l), q++) {
+                BYTE lk = kindof(l);
+                if (lk >= 1 && lk <= 4) fd_noteleafsyms(l, 0);
+            }
+        }
+        if (k == 27 && fd_nolab < FDMAX) fd_olab[fd_nolab++] = t;
+        else if (k == 23 && fd_noprag < 4096) fd_oprag[fd_noprag++] = t;
+        else if (k >= 13 && k <= 22 && (rb(t + 9) & 1) && fd_nold < FDMAX) {
+            fd_old[fd_nold++] = t;
+            for (side = 0; side < 2; side++)
+                for (l = rd(t + (side ? 0x28 : 0x2c)); l; l = rd(l)) fd_noteleafsyms(l, 0);
+        }
+        if (k == 25) break;                            /* EXIT */
+    }
+}
+static void fd_osym(DWORD s) {
+    int i;
+    if (!s) { out("0"); return; }
+    if (fd_inimg(s)) { out("x%x", s - delta - imgbase); return; }
+    if (labtup(s) && (i = fd_labidx(labtup(s))) >= 0) { out("L%d", i); return; }
+    i = fd_symid(s, 0);
+    if (i >= 0) out("h%d", i); else out("p%x", s);
+}
+static DWORD fd_mems[2][16][2];   /* per side and position: a memory leaf's base and index (for ^ references) */
+static int fd_mirror(DWORD l) {   /* is l the base / index of a memory leaf of this instruction? print it */
+    int s, i, j;
+    for (s = 0; s < 2; s++) for (i = 0; i < 16; i++) for (j = 0; j < 2; j++)
+        if (fd_mems[s][i][j] == l) { out("^%c%d%c", s ? 's' : 'd', i, j ? 'i' : 'b'); return 1; }
+    return 0;
+}
+static void fd_oleaf(DWORD l, int depth) {
+    BYTE k = kindof(l);
+    out("%d.%x.%x.%x.%x.%x", k, rd(l + 4), rd(l + 8) >> 16, rd(l + 0xc), rd(l + 0x10), rd(l + 0x14));
+    switch (k) {
+    case 1: out("."); fd_osym(rd(l + 0x18)); out("."); fd_osym(rd(l + 0x1c)); break;
+    case 2: case 3: case 4: out("."); fd_osym(rd(l + 0x18)); out(".%x", rd(l + 0x1c)); break;
+    case 7: out(".%x.%x", rd(l + 0x18), rd(l + 0x1c)); break;
+    case 9: out(".%x.%x.%x", rd(l + 0x18), rd(l + 0x1c), rd(l + 0x20)); break;
+    case 10: case 11: case 12: out(".%x", rd(l + 0x18)); break;
+    case 5: case 6:
+        out(".%x.%x.%x.", rd(l + 0x18), rd(l + 0x1c), rd(l + 0x20)); fd_osym(rd(l + 0x24)); out(".%x.", rd(l + 0x28));
+        if (rd(l + 0x2c) && depth < 4) { out("("); fd_oleaf(rd(l + 0x2c), depth + 1); out(")"); } else out("-");
+        out(".");
+        if (rd(l + 0x30) && depth < 4) { out("("); fd_oleaf(rd(l + 0x30), depth + 1); out(")"); } else out("-");
+        break;
+    default: fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "leaf kind %d", k);
+    }
+}
+static int fd_size(int k) {
+    static const int sz[32] = { 12, 32, 32, 32, 32, 52, 52, 32, 28, 36, 28, 28, 28, 48, 48, 64, 52, 52, 60, 64, 64,
+                                52, 56, 40, 44, 36, 44, 56, 44, 24, 32, 16 };
+    return k >= 0 && k < 32 ? sz[k] : 0;
+}
+static void fd_dump(DWORD first) {
+    DWORD t, l, x; int n = 0, i, j, side, w;
+    fd_scan(first);
+    fd_bad = 0;
+    out("# F begin\n");
+    for (i = 0; i < fd_nsym; i++) {                    /* the symbol table: kind byte, key, name */
+        char c[80]; DWORD s = fd_sym[i];
+        out("# F Y h%d %x %x ", i, rb(s + SKIND), rd(s + SNUM));
+        if (rd(s + SNAME) && rstr(rd(rd(s + SNAME) + SNSTR), c, sizeof c)) out("%s", c);
+        else if (rd(s + 4) > 0x10000 && rstr(rd(s + 4), c, sizeof c) && (c[0] == '_' || c[0] == '?' || c[0] == '@' || isalpha((BYTE)c[0]))) out("%s", c);
+        else out("-");
+        {   DWORD r0 = rd(s + 8);                         /* an alias's root symbol (equivalence), when another */
+            if (r0 && r0 != s && !fd_inimg(r0) && rd(r0 + SNAME) && rstr(rd(rd(r0 + SNAME) + SNSTR), c, sizeof c))
+                out(" root=%s off=%x", c, rd(s + 0x24) - rd(r0 + 0x24));
+            else if (getenv("C2FEED_SYMDBG") && rb(s + SKIND) == 3 && (out(" W"), 1) && fd_symwords(s))
+                ;
+            else if (getenv("C2FEED_SYMDBG") && rb(s + SKIND) == 3)
+                out(" r8=%d o24=%x s20=%x w14=%x w18=%x w1c=%x w28=%x", r0 == s ? -2 : fd_symid(r0, 0), rd(s + 0x24), rd(s + 0x20),
+                    rd(s + 0x14) ? 1 : 0, rd(s + 0x18), rd(s + 0x1c), rd(s + 0x28));
+        }
+        out("\n");
+        if (rb(s + SKIND) == 3) out("# F D h%d %d\n", i, rd(s + 0x14) ? fd_oldidx(rd(s + 0x14)) : -1);   /* a temp's def */
+    }
+    for (t = first; t && n++ < 1000000; t = rd(t)) {
+        BYTE k = kindof(t);
+        if (k == 26) continue;
+        if (k == 24) { out("# F E\n"); continue; }
+        if (k == 25) { out("# F X\n"); break; }
+        if (k == 27) {                                   /* label: its symbol's bytes +0x2c..+0x4b but the label pointer and ref count */
+            DWORD ls = rd(t + 0x24);
+            out("# F L %d", fd_labidx(t));
+            for (i = 0x2c; i <= 0x4b; i++) if ((i < 0x33 || i > 0x36) && (i < 0x3b || i > 0x3e)) out(" %x", rb(ls + i));
+            out("\n"); continue;
+        }
+        if (k == 23) {
+            for (i = 0; i < fd_noprag && fd_oprag[i] != t; i++) ;
+            out("# F P %d %x\n", i, rd(t + 4)); continue;
+        }
+        if (!(k >= 13 && k <= 22) || !(rb(t + 9) & 1)) { fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "tuple kind %d", k); continue; }
+        if (k == 21 || k == 22) { fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "instruction kind %d op %x", k, rd(t + 4)); }
+        out("# F I %d %d %x %x %x %x %x %x %x %x", fd_oldidx(t), k, rd(t + 4), rd(t + 8) >> 16, rb(t + 9), rd(t + 0x14) & 0xffff,
+            rd(t + 0xc), rd(t + 0x18), rd(t + 0x1c), rd(t + 0x20));
+        for (w = 0x30; w < fd_size(k); w += 4) {
+            x = rd(t + w);
+            if (k == 18 && w == 0x30) out(" c");                     /* cond-setter list: the C line */
+            else if (k == 20 && w == 0x30) out(" L%d", fd_labidx(x));  /* the default label */
+            else if (k == 20 && w == 0x34) out(" s");                  /* the case list: W lines */
+            else if (fd_isheap(x)) out(" p%x", x); else out(" %x", x);
+        }
+        memset(fd_mems, 0, sizeof fd_mems);
+        for (side = 0; side < 2; side++)
+            for (i = 0, l = rd(t + (side ? 0x28 : 0x2c)); l && i < 16; i++, l = rd(l)) {
+                BYTE lk = kindof(l);
+                if (lk == 5 || lk == 6) { fd_mems[side][i][0] = rd(l + 0x2c); fd_mems[side][i][1] = rd(l + 0x30); }
+            }
+        for (side = 0; side < 2; side++) {
+            out(" |");
+            for (i = 0, l = rd(t + (side ? 0x28 : 0x2c)); l && i < 64; i++, l = rd(l)) {
+                out(" ");
+                if (!fd_mirror(l)) fd_oleaf(l, 0);
+            }
+        }
+        out("\n");
+        if (k == 20) {                                   /* W <switch> <case#> <+0xc> <+0x10> <label>: its cases */
+            for (j = 0, l = rd(t + 0x34); l && j < 4096; j++, l = rd(l))
+                out("# F W %d %d %x %x %d\n", fd_oldidx(t), j, rd(l + 0xc), rd(l + 0x10), fd_labidx(rd(l + 0x14)));
+        }
+        if (k == 18 && rd(t + 0x30)) {
+            out("# F C %d", fd_oldidx(t));
+            for (j = 0, l = rd(t + 0x30); l && j < 64; j++, l = rd(l)) out(" %d", fd_oldidx(rd(l + 0xc)));
+            out("\n");
+        }
+    }
+    for (i = 0; i < fd_nolab; i++) {                   /* each label's refs, in list order */
+        out("# F R %d", i);
+        for (j = 0, l = rd(fd_olab[i] + 0x28); l && j < 4096; j++, l = rd(l)) {
+            DWORD r1 = rd(l + 0xc);
+            if (r1 && kindof(r1) == 30) {                /* a switch case: w<switch>.<case#> */
+                DWORD sw = rd(r1 + 0x18), c1; int ci = 0;
+                for (c1 = rd(sw + 0x34); c1 && c1 != r1 && ci < 4096; c1 = rd(c1)) ci++;
+                out(" w%d.%d", fd_oldidx(sw), ci);
+            } else out(" %d", fd_oldidx(r1));
+        }
+        out("\n");
+    }
+    if (fd_bad) out("# F unsupported %s\n", fd_why);
+    out("# F end\n");
+}
+
+/* ---- feed */
+static char *fd_text; static int fd_tlen;
+static char fd_fname[FNMAX], fd_mode[16];
+static int fd_cpext, fd_cpreg, fd_nofg;
+static const char *fd_sec;                             /* the current function's section of the feed file */
+static void fd_load(void) {
+    char path[MAX_PATH]; FILE *fp; long sz; char *p, *e;
+    fd_text = NULL;
+    if (!GetEnvironmentVariableA("C2FEED", path, sizeof path)) return;
+    fp = fopen(path, "rb");
+    if (!fp) return;
+    fseek(fp, 0, SEEK_END); sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+    fd_text = (char *)malloc(sz + 1);
+    fd_tlen = (int)fread(fd_text, 1, sz, fp); fd_text[fd_tlen] = 0;
+    fclose(fp);
+    for (p = fd_text; p && *p; p = e ? e + 1 : NULL) {           /* header lines */
+        e = strchr(p, '\n');
+        if (!strncmp(p, "func ", 5)) { if (!fd_fname[0]) sscanf(p, "func %1023s", fd_fname); }
+        else if (!strncmp(p, "mode ", 5)) sscanf(p, "mode %15s", fd_mode);
+        else if (!strncmp(p, "copy ext", 8)) fd_cpext = 1;
+        else if (!strncmp(p, "copy region", 11)) fd_cpreg = 1;
+        else if (!strncmp(p, "nofg", 4)) fd_nofg = 1;     /* leave the old flow graph (only its first block's tuple stays) */
+    }
+}
+static DWORD fd_xsym(const char **pp) {                /* a symbol reference */
+    const char *p = *pp; unsigned long v = 0; char *q;
+    if (*p == '0') { *pp = p + 1; return 0; }
+    if (*p == 'x') { v = strtoul(p + 1, &q, 16); *pp = q; return v + imgbase + delta; }
+    if (*p == 'h') { v = strtoul(p + 1, &q, 10); *pp = q; if ((int)v >= fd_nsym) { fd_bad = 1; strcpy(fd_why, "symbol id"); return 0; } return fd_sym[v]; }
+    if (*p == 'L') { v = strtoul(p + 1, &q, 10); *pp = q; if ((int)v >= fd_nnlab || !fd_nlab[v]) { fd_bad = 1; strcpy(fd_why, "label id"); return 0; } return rd(fd_nlab[v] + 0x24); }
+    if (*p == 'n') { v = strtoul(p + 1, &q, 10); *pp = q; if ((int)v >= fd_nnsy || !fd_nsy[v]) { fd_bad = 1; strcpy(fd_why, "new symbol id"); return 0; } return fd_nsy[v]; }
+    if (*p == 'p') { strtoul(p + 1, &q, 16); *pp = q; fd_bad = 1; strcpy(fd_why, "heap pointer in a leaf"); return 0; }
+    fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "symbol ref at '%.20s'", p); return 0;
+}
+static unsigned long fd_hex(const char **pp) { char *q; unsigned long v = strtoul(*pp, &q, 16); *pp = q; return v; }
+static int fd_dot(const char **pp) { if (**pp == '.') { (*pp)++; return 1; } fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "expected . at '%.20s'", *pp); return 0; }
+static DWORD fd_leaf(const char **pp, int depth) {
+    const char *p = *pp; DWORD l; int k; char *q;
+    k = (int)strtol(p, &q, 10); p = q;
+    if (k < 1 || k > 12 || depth > 4) { fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "leaf at '%.20s'", *pp); return 0; }
+    l = fd_alloc(k);
+    fd_dot(&p); *(DWORD *)(l + 4) = fd_hex(&p);
+    fd_dot(&p); *(WORD *)(l + 0xa) = (WORD)fd_hex(&p);
+    fd_dot(&p); *(DWORD *)(l + 0xc) = fd_hex(&p);
+    fd_dot(&p); *(DWORD *)(l + 0x10) = fd_hex(&p);
+    fd_dot(&p); *(DWORD *)(l + 0x14) = fd_hex(&p);
+    switch (k) {
+    case 1: {
+        DWORD vs, bs;
+        fd_dot(&p); vs = *(DWORD *)(l + 0x18) = fd_xsym(&p); fd_dot(&p); bs = *(DWORD *)(l + 0x1c) = fd_xsym(&p);
+        (void)vs; (void)bs;
+        break;
+    }
+    case 2: case 3: case 4: fd_dot(&p); *(DWORD *)(l + 0x18) = fd_xsym(&p); fd_dot(&p); *(DWORD *)(l + 0x1c) = fd_hex(&p); break;
+    case 7: fd_dot(&p); *(DWORD *)(l + 0x18) = fd_hex(&p); fd_dot(&p); *(DWORD *)(l + 0x1c) = fd_hex(&p); break;
+    case 9: fd_dot(&p); *(DWORD *)(l + 0x18) = fd_hex(&p); fd_dot(&p); *(DWORD *)(l + 0x1c) = fd_hex(&p);
+            fd_dot(&p); *(DWORD *)(l + 0x20) = fd_hex(&p); break;
+    case 10: case 11: case 12: fd_dot(&p); *(DWORD *)(l + 0x18) = fd_hex(&p); break;
+    case 5: case 6:
+        fd_dot(&p); *(DWORD *)(l + 0x18) = fd_hex(&p);
+        fd_dot(&p); *(DWORD *)(l + 0x1c) = fd_hex(&p);
+        fd_dot(&p); *(DWORD *)(l + 0x20) = fd_hex(&p);
+        fd_dot(&p); *(DWORD *)(l + 0x24) = fd_xsym(&p);
+        fd_dot(&p); *(DWORD *)(l + 0x28) = fd_hex(&p);
+        fd_dot(&p);
+        if (*p == '(') { p++; *(DWORD *)(l + 0x2c) = fd_leaf(&p, depth + 1); if (*p == ')') p++; } else if (*p == '-') p++;
+        fd_dot(&p);
+        if (*p == '(') { p++; *(DWORD *)(l + 0x30) = fd_leaf(&p, depth + 1); if (*p == ')') p++; } else if (*p == '-') p++;
+        break;
+    default: fd_bad = 1; strcpy(fd_why, "leaf kind");
+    }
+    *pp = p;
+    return l;
+}
+static int fd_symwords(DWORD s) { int j; for (j = 0; j < 0x40; j += 4) { DWORD v = rd(s + j); if (v == s) out(" self"); else out(" %x", v); } return 0; }
+static int fd_setbb = 1;
+static void fd_feed(DWORD func, DWORD first) {
+    const char *p, *e; DWORD entry = 0, exitt = 0, t, last, l, prevl, reg0 = 0; int n, i, j, side, nfil = 0, ncopied = 0;
+    static int newat[FDMAX];
+    fd_scan(first);
+    fd_bad = 0; fd_nnew = fd_nnlab = 0;
+    for (t = first, n = 0; t && n++ < 1000000; t = rd(t)) {
+        if (kindof(t) == 24 && !entry) entry = t;
+        if (kindof(t) == 25) { exitt = t; break; }
+    }
+    if (!entry || !exitt) { out("# c2feed error no ENTRY / EXIT\n"); return; }
+    for (i = 0; i < fd_nold && !reg0; i++) reg0 = rd(fd_old[i] + 0x18);
+    /* pass 0: refuse before anything is made (a half-made function breaks the ones compiled after it) */
+    for (p = fd_sec; p && *p && strncmp(p, "func ", 5); p = e ? e + 1 : NULL) {
+        const char *b, *q2;
+        e = strchr(p, '\n');
+        if (p[0] != 'I' || p[1] != ' ') continue;
+        q2 = strchr(p, '|'); if (e && q2 > e) q2 = e;
+        for (b = p; q2 && b < q2; b++)
+            if (b[0] == ' ' && b[1] == 'p' && isxdigit((BYTE)b[2]) && !fd_cpext) {
+                out("# c2feed error a pointer word needs `copy ext` (refused before any change)\n"); return;
+            }
+        {   int ord = atoi(p + 2), k2 = atoi(strchr(p + 2, ' ') + 1);
+            if (k2 == 15 && fd_cpext && (ord < 0 || ord >= fd_nold || kindof(fd_old[ord]) != 15)) {
+                out("# c2feed error call %d has no skeleton call to take its signature from\n", ord); return;
+            }
+        }
+    }
+    /* pass 1: labels, by their numbers; new temps */
+    fd_nnsy = 0;
+    for (p = fd_sec; p && *p && strncmp(p, "func ", 5); p = e ? e + 1 : NULL) {
+        e = strchr(p, '\n');
+        if (p[0] == 'N' && p[1] == ' ') {               /* N <id> <type>: a new temp */
+            char *q; WORD nty; i = (int)strtol(p + 2, &q, 10);
+            if (i >= 0 && i < FDMAX) {
+                while (fd_nnsy <= i) fd_nsy[fd_nnsy++] = 0;
+                nty = (WORD)strtoul(q, &q, 16);
+                fd_nsy[i] = fd_tmp(nty);
+                *(DWORD *)(fd_nsy[i] + 0x14) = 0;
+                while (*q == ' ') q++;
+                if (*q == 'v') fd_prom(fd_nsy[i], nty, q[1] == '1');  /* N <id> <type> v: a local variable */
+            }
+            continue;
+        }
+        if (p[0] == 'L' && p[1] == ' ') {
+            DWORD s, lt; i = atoi(p + 2);
+            if (i < 0 || i >= FDMAX) continue;
+            while (fd_nnlab <= i) fd_nlab[fd_nnlab++] = 0;
+            if (fd_nlab[i]) continue;
+            s = fd_newlabel(); lt = fd_alloc(27);
+            *(DWORD *)(lt + 4) = FD_LABOP; *(DWORD *)(lt + 0x24) = s; *(DWORD *)(s + 0x33) = lt; *(WORD *)(lt + 0x14) = 0;
+            fd_nlab[i] = lt;
+            {   /* the old label's symbol bytes, as dumped (the loop-head mark among them) */
+                const char *b = p + 2; char *q; int o;
+                strtol(b, &q, 10); b = q;
+                for (o = 0x2c; o <= 0x4b; o++) {
+                    if ((o >= 0x33 && o <= 0x36) || (o >= 0x3b && o <= 0x3e)) continue;
+                    while (*b == ' ') b++;
+                    if (!isxdigit((BYTE)*b)) break;
+                    *(BYTE *)(s + o) = (BYTE)strtoul(b, &q, 16); b = q;
+                }
+                *(DWORD *)(s + 0x3b) = 0;                  /* refs are counted again by TupAddToBranchList */
+            }
+        }
+    }
+    /* pass 1b: V <id> <base> [offset]: new temp <id> is a view of <base> (c2's SymMakeEquiv, as the front end makes them) */
+    for (p = fd_sec; p && *p && strncmp(p, "func ", 5); p = e ? e + 1 : NULL) {
+        e = strchr(p, '\n');
+        if (p[0] == 'V' && p[1] == ' ') {
+            char *q; const char *r; DWORD bsym, old, voff = 0; i = (int)strtol(p + 2, &q, 10);
+            r = q; while (*r == ' ') r++;
+            bsym = fd_xsym(&r);
+            while (*r == ' ') r++;
+            if (isdigit((BYTE)*r)) voff = (DWORD)strtol(r, &q, 10);     /* V <id> <base> <byte offset in base> */
+            if (i < 0 || i >= fd_nnsy || !fd_nsy[i] || !bsym) { fd_bad = 1; strcpy(fd_why, "V line"); break; }
+            old = fd_nsy[i];
+            fd_nsy[i] = fd_eqv(bsym, *(WORD *)(old + 0x10), rd(old + 0x20), voff);
+            *(DWORD *)(fd_nsy[i] + 0x14) = 0;
+        }
+    }
+    /* pass 2: the stream */
+    last = entry;
+    for (p = fd_sec; p && *p && !fd_bad && strncmp(p, "func ", 5); p = e ? e + 1 : NULL) {
+        e = strchr(p, '\n');
+        if (p[0] == 'L' && p[1] == ' ') {
+            i = atoi(p + 2);
+            if (i < 0 || i >= fd_nnlab || !fd_nlab[i]) { fd_bad = 1; strcpy(fd_why, "L line"); break; }
+            t = fd_nlab[i];
+        } else if (p[0] == 'P' && p[1] == ' ') {
+            i = atoi(p + 2);
+            if (i < 0 || i >= fd_noprag) { fd_bad = 1; strcpy(fd_why, "P line"); break; }
+            t = fd_oprag[i];
+        } else if (p[0] == 'I' && p[1] == ' ') {
+            int ord, k; unsigned long op, ty, ifl, line, w0c, w18, w1c, w20; char *q;
+            const char *s = p + 2;
+            ord = (int)strtol(s, &q, 10); s = q;
+            k = (int)strtol(s, &q, 10); s = q;
+            op = strtoul(s, &q, 16); s = q; ty = strtoul(s, &q, 16); s = q; ifl = strtoul(s, &q, 16); s = q;
+            line = strtoul(s, &q, 16); s = q; w0c = strtoul(s, &q, 16); s = q; w18 = strtoul(s, &q, 16); s = q;
+            w1c = strtoul(s, &q, 16); s = q; w20 = strtoul(s, &q, 16); s = q;
+            if (k < 13 || k > 22) { fd_bad = 1; strcpy(fd_why, "instruction kind"); break; }
+            t = fd_alloc(k);
+            *(DWORD *)(t + 4) = op; *(BYTE *)(t + 9) = (BYTE)ifl; *(WORD *)(t + 0xa) = (WORD)ty;
+            *(DWORD *)(t + 0xc) = w0c; *(WORD *)(t + 0x14) = (WORD)line; *(DWORD *)(t + 0x1c) = w1c; *(DWORD *)(t + 0x20) = w20;
+            *(DWORD *)(t + 0x18) = (fd_cpreg && ord >= 0 && ord < fd_nold) ? rd(fd_old[ord] + 0x18) : reg0;
+            for (j = 0x30; j < fd_size(k); j += 4) {
+                while (*s == ' ') s++;
+                if (*s == 'c' || (*s == 's' && (s[1] == ' ' || s[1] == '|'))) { s++; continue; }
+                if (*s == 'L') {                         /* a label tuple (a switch's default) */
+                    int li = (int)strtol(s + 1, &q, 10); s = q;
+                    if (li < 0 || li >= fd_nnlab || !fd_nlab[li]) { fd_bad = 1; strcpy(fd_why, "switch default label"); break; }
+                    *(DWORD *)(t + j) = fd_nlab[li]; continue;
+                }
+                if (*s == 'p') {
+                    s++; strtoul(s, &q, 16); s = q;
+                    if (fd_cpext && ord >= 0 && ord < fd_nold) { *(DWORD *)(t + j) = rd(fd_old[ord] + j); ncopied++; }
+                    else { fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "pointer word +%x of kind %d", j, k); }
+                } else { *(DWORD *)(t + j) = strtoul(s, &q, 16); s = q; }
+            }
+            if (fd_bad) break;
+            for (side = 0; side < 2 && !fd_bad; side++) {
+                while (*s == ' ') s++;
+                if (*s != '|') { fd_bad = 1; _snprintf(fd_why, sizeof fd_why, "expected | at '%.20s'", s); break; }
+                s++;
+                prevl = 0;
+                for (i = 0; !fd_bad; i++) {
+                    while (*s == ' ') s++;
+                    if (!*s || *s == '\n' || *s == '\r' || *s == '|') break;
+                    if (*s == '^') {             /* a mirrored address register: the same object */
+                        int sd = s[1] == 's', pos = atoi(s + 2), ix; DWORD m, ml;
+                        s += 2; while (isdigit((BYTE)*s)) s++;
+                        ix = *s == 'i'; s++;
+                        for (m = rd(t + (sd ? 0x28 : 0x2c)), j = 0; m && j < pos; j++) m = rd(m);
+                        if (!m) { fd_bad = 1; strcpy(fd_why, "^ ref"); break; }
+                        ml = rd(m + (ix ? 0x30 : 0x2c));
+                        l = ml;
+                    } else l = fd_leaf(&s, 0);
+                    if (fd_bad || !l) break;
+                    *(DWORD *)l = 0;
+                    if (prevl) *(DWORD *)prevl = l; else *(DWORD *)(t + (side ? 0x28 : 0x2c)) = l;
+                    prevl = l;
+                }
+            }
+            if (fd_bad) break;
+            if (fd_nnew < FDMAX) { newat[fd_nnew] = ord; fd_new[fd_nnew++] = t; }
+        } else continue;
+        *(DWORD *)last = t; *(DWORD *)(t + 0x10) = last;      /* append */
+        last = t; nfil++;
+    }
+    if (fd_bad) { out("# c2feed error %s (line %d)\n", fd_why, nfil); return; }
+    /* pass 3: cond setters and label refs */
+    for (p = fd_sec; p && *p && !fd_bad && strncmp(p, "func ", 5); p = e ? e + 1 : NULL) {
+        char *q; const char *s;
+        e = strchr(p, '\n');
+        if (p[0] == 'C' && p[1] == ' ') {
+            s = p + 2; i = (int)strtol(s, &q, 10); s = q;
+            if (i < 0 || i >= fd_nnew) { fd_bad = 1; strcpy(fd_why, "C line"); break; }
+            prevl = 0;
+            while (1) {
+                while (*s == ' ') s++;
+                if (!isdigit((BYTE)*s) && *s != '-') break;
+                j = (int)strtol(s, &q, 10); s = q;
+                l = fd_alloc(31);
+                *(DWORD *)(l + 0xc) = (j >= 0 && j < fd_nnew) ? fd_new[j] : 0;
+                if (prevl) *(DWORD *)prevl = l; else *(DWORD *)(fd_new[i] + 0x30) = l;
+                prevl = l;
+            }
+        } else if (p[0] == 'D' && p[1] == ' ') {        /* D <sym ref> <instruction index | -1>: a temp's def */
+            DWORD sy; s = p + 2; sy = fd_xsym(&s); j = (int)strtol(s, &q, 10);
+            if (!sy || fd_bad) { fd_bad = 1; strcpy(fd_why, "D line"); break; }
+            *(DWORD *)(sy + 0x14) = (j >= 0 && j < fd_nnew) ? fd_new[j] : 0;
+        } else if (p[0] == 'W' && p[1] == ' ') {        /* W <switch> <case#> <v0c> <v10> <label> */
+            int ci, li; unsigned long v0, v1; DWORD sw, nd2, last2;
+            s = p + 2; i = (int)strtol(s, &q, 10); s = q; ci = (int)strtol(s, &q, 10); s = q;
+            v0 = strtoul(s, &q, 16); s = q; v1 = strtoul(s, &q, 16); s = q; li = (int)strtol(s, &q, 10);
+            if (i < 0 || i >= fd_nnew || li < 0 || li >= fd_nnlab || !fd_nlab[li]) { fd_bad = 1; strcpy(fd_why, "W line"); break; }
+            sw = fd_new[i]; nd2 = fd_alloc(30);
+            *(DWORD *)(nd2 + 0xc) = v0; *(DWORD *)(nd2 + 0x10) = v1; *(DWORD *)(nd2 + 0x14) = fd_nlab[li]; *(DWORD *)(nd2 + 0x18) = sw;
+            if (!rd(sw + 0x34)) *(DWORD *)(sw + 0x34) = nd2;
+            else { for (last2 = rd(sw + 0x34); rd(last2); last2 = rd(last2)) ; *(DWORD *)last2 = nd2; }
+            (void)ci;
+        } else if (p[0] == 'R' && p[1] == ' ') {
+            s = p + 2; i = (int)strtol(s, &q, 10); s = q;
+            if (i < 0 || i >= fd_nnlab || !fd_nlab[i]) { fd_bad = 1; strcpy(fd_why, "R line"); break; }
+            while (1) {
+                while (*s == ' ') s++;
+                if (*s == 'w') {                         /* w<switch>.<case#>: that case node */
+                    int si = (int)strtol(s + 1, &q, 10), ci = 0; DWORD c1;
+                    s = q; if (*s == '.') { ci = (int)strtol(s + 1, &q, 10); s = q; }
+                    if (si < 0 || si >= fd_nnew) { fd_bad = 1; strcpy(fd_why, "R case ref"); break; }
+                    for (c1 = rd(fd_new[si] + 0x34); c1 && ci > 0; c1 = rd(c1)) ci--;
+                    if (!c1) { fd_bad = 1; strcpy(fd_why, "R case ref"); break; }
+                    fd_brlist(fd_nlab[i], c1); continue;
+                }
+                if (!isdigit((BYTE)*s)) break;
+                j = (int)strtol(s, &q, 10); s = q;
+                if (j < 0 || j >= fd_nnew) { fd_bad = 1; strcpy(fd_why, "R ref"); break; }
+                fd_brlist(fd_nlab[i], fd_new[j]);
+            }
+        }
+    }
+    if (fd_bad) { out("# c2feed error %s\n", fd_why); return; }
+    *(DWORD *)last = exitt; *(DWORD *)(exitt + 0x10) = last;  /* splice: ENTRY .. new .. EXIT */
+    {   /* +0x24 is the instruction's block at Lower; in the global optimizer it is a symbol (CSE's condition) */
+        const char *at = getenv("C2FEED_AT");
+        fd_setbb = !at || !*at || strstr(at, "Lower") != NULL;
+    }
+    if (!fd_nofg) fd_fgbuild(func);
+    for (t = first, n = 0, l = 0; t && n++ < 1000000; t = rd(t)) {   /* each new instruction's block */
+        BYTE k = kindof(t);
+        if (k == 26) l = rd(t + 0x20);
+        else if (k >= 13 && k <= 22 && !rd(t + 0x24) && fd_setbb) *(DWORD *)(t + 0x24) = l;
+        if (k == 25) break;
+    }
+    out("# c2feed fed %d tuples (%d labels, %d copied words)\n", nfil, fd_nnlab, ncopied);
+    if (getenv("C2FEED_SYMDBG")) { for (i = 0; i < FDMAX && fd_nsy[i]; i++) { out("# NW n%d", i); fd_symwords(fd_nsy[i]); out("\n"); } }
+}
+static void feed_point(Regs *r, DWORD *stk) {
+    char nm[FNMAX]; DWORD f, g, b, first;
+    const char *p, *e; int n;
+    if (!fd_text || !fcurname(nm, sizeof nm)) return;
+    fd_sec = NULL;
+    for (p = fd_text; p && *p && !fd_sec; p = e ? e + 1 : NULL) {      /* this function's section, or `func *` */
+        e = strchr(p, '\n');
+        if (strncmp(p, "func ", 5)) continue;
+        n = e ? (int)(e - p - 5) : (int)strlen(p + 5);
+        while (n > 0 && (p[5 + n - 1] == '\r' || p[5 + n - 1] == ' ')) n--;
+        if ((n == 1 && p[5] == '*') || (n == (int)strlen(nm) && !strncmp(p + 5, nm, n))) fd_sec = e ? e + 1 : p + strlen(p);
+    }
+    if (!fd_sec) return;
+    if (!strcmp(fd_mode, "dump")) out("# F func %s\n", nm);
+    f = rd(CURFUNC + delta); g = f ? rd(f + 8) : 0; b = g ? rd(g) : 0; first = b ? rd(b + 0x1c) : 0;
+    if (!first) { out("# c2feed error no stream\n"); return; }
+    if (!strcmp(fd_mode, "dump")) fd_dump(first);
+    else if (!strcmp(fd_mode, "fg")) { fd_fgbuild(f); out("# c2feed fg rebuilt\n"); }
+    else if (!strcmp(fd_mode, "feed")) { out("# c2feed func %s\n", nm); fd_feed(f, first); }
+}
+
 /* called from the entry trampoline: pushfd; pushad; push esp; push i; call */
 static void __cdecl on_entry_(int i, Regs *r);
 static void __cdecl on_entry(int i, Regs *r) {
@@ -3158,7 +4399,9 @@ static void __cdecl on_entry_(int i, Regs *r) {
     Frame *f = NULL;
     int k, me = thr(), depth;
     if (i == FHOOK) { if (FX64) force_ncol(r, stk); else force_reg(r, stk); return; }   /* c2force: no event line */
-    if (i == FSHOOK) { if (FS64) force_slot64(r, stk); else force_slot(r, stk); return; }  /* c2force slots: no event line */
+    if (i == IHOOK) { feed_point(r, stk); return; }   /* c2feed: no event line */
+    if (i == FSHOOK) { if (FS64 && !FS86) force_slot64(r, stk); else force_slot(r, stk); return; }  /* c2force slots: no event line */
+    if (i == FXOHOOK) { force_norder(r, stk); if (!h->ne && !h->exitp) return; }  /* c2force prio on NColor */
     if (i == FKHOOK) { force_colours(r, stk); return; }  /* c2force colour order / width */
     if (i == FEHOOK) {                                 /* c2force colour membership: colorElemental, then its return */
         DWORD *rp = flocp(&feret, r, stk);
@@ -3186,9 +4429,16 @@ static void __cdecl on_entry_(int i, Regs *r) {
     }
     if (i == FQREG) { force_region(); return; }        /* c2force schedule (T32 M4) */
     if (i == FCHOOK) { force_scratch(r, stk); return; }  /* c2force scratch picks */
-    if (i == FQPICK) { force_pick(r, stk); return; }
+    if (i == FQPICK) {                                 /* 17.00 keeps the node in [ebp-0x14] too ("last issued" after) */
+        force_pick(r, stk);
+        if (FQ_TLS) *(DWORD *)(r->ebp - 0x14) = r->edi;
+        return;
+    }
     if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
     if (i == FWPRE) { fwmark = 1; return; }
+    if (cvpoint[i]) { if (cvpoint[i] == 4) force_convend17(); else if (cvpoint[i] == 3) force_conv17(r); else if (cvpoint[i] == 2) force_convend(); else force_conv(r, stk); return; }   /* T41 */
+    if (sppoint[i]) { force_speed(r, stk); return; }             /* c2force size or speed */
+    if (lypoint[i]) { force_layout(i, r, stk); return; }   /* c2force block layout */
     if (flpoint[i]) { force_flow(i, r, stk); return; }   /* c2force cross-block placement */
     if (inpt[i]) { force_inline(i, r, stk); return; }   /* c2force inline decisions */
     if (i == FFHOOK) { force_fpreg(r, stk); if (i != FBHOOK) return; }  /* c2force x87 stack or memory (T35 M3b; on
@@ -3217,7 +4467,8 @@ static void __cdecl on_entry_(int i, Regs *r) {
             r->eax, r->ecx, r->edx, r->ebx, r->ebp, r->esi, r->edi, esp0);
         emit(h->e, h->ne, r, stk, f);
         out("\n");
-        if (pend_il) { if (pend_x) dumpilx(pend_il, pend_max, "T "); else dumpil(pend_il, pend_max); pend_il = 0; }
+        if (pend_il) { if (pend_x) dumpilx(pend_il, pend_max, "T "); else dumpil(pend_il, pend_max); pend_il = 0;
+                       if (PASDUMP) pasdump(); }
         if (pend_fp) { dumpfp(pend_fp); pend_fp = 0; }
         if (pend_g) { dumpg(pend_g); pend_g = 0; }
         if (eachflush) flush();
@@ -3317,6 +4568,15 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "gloopp")) GLOOPP = (int)v;
     else if (!strcmp(nm, "gsps")) GSPS = (int)v;
     else if (!strcmp(nm, "gspl")) GSPL = (int)v;
+    else if (!strcmp(nm, "fdalloc")) FD_ALLOC = v;           /* c2feed: TupAlloc, FgBuildFlowGraph, newlabel, .. */
+    else if (!strcmp(nm, "fdfgb")) FD_FGB = v;
+    else if (!strcmp(nm, "fdnewlab")) FD_NEWLAB = v;
+    else if (!strcmp(nm, "fdbrl")) FD_BRL = v;
+    else if (!strcmp(nm, "fdtmp")) FD_TMP = v;
+    else if (!strcmp(nm, "fdeqv")) FD_EQV = v;
+    else if (!strcmp(nm, "fdprom")) FD_PROM = v;
+    else if (!strcmp(nm, "fdlabop")) FD_LABOP = v;
+    else if (!strcmp(nm, "ilview")) ILVIEW = (int)v;
     else if (!strcmp(nm, "curfunc")) CURFUNC = v;
     else if (!strcmp(nm, "curfunctls")) CURFUNCTLS = v;
     else if (!strcmp(nm, "cfname")) CFNAME = (int)v;
@@ -3343,8 +4603,27 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "lmi")) LMI = (int)v;
     else if (!strcmp(nm, "lms")) LMS = (int)v;
     else if (!strcmp(nm, "tlsidx")) TLSIDX = v;
+    else if (!strcmp(nm, "fwl17")) { FW17 = (int)v; FWLIST = 0x30; FWNEXT = 4; FWW = 0x18; }   /* operand swaps on 17.00 */
+    else if (!strcmp(nm, "ffncol")) FFNCOL = (int)v;
+    else if (!strcmp(nm, "flim")) FLIM = (int)v;
+    else if (!strcmp(nm, "fqtls")) FQ_TLS = (int)v;       /* c2force schedule on 17.00 */
+    else if (!strcmp(nm, "fx86")) FX86 = (int)v;          /* c2force on 17.00 x86: force_ncol's register families */
+    else if (!strcmp(nm, "fxwebs")) FXWEBS = v;
+    else if (!strcmp(nm, "fxwebsz")) FXWEBSZ = (int)v;
     else if (!strcmp(nm, "regavail")) REGAVAIL = v;      /* c2force: _regAvail[9] */
     else if (!strcmp(nm, "ilpas")) { ILPAS = (int)v; out("# ilpas %x\n", ILPAS); }   /* marker: this DLL knows it */
+    else if (!strcmp(nm, "pasdump")) { PASDUMP = (int)v; out("# pasdump %x\n", PASDUMP); }
+    else if (!strcmp(nm, "pas_next")) PAS_NEXT = v;
+    else if (!strcmp(nm, "pas_sens")) PAS_SENS = v;
+    else if (!strcmp(nm, "pas_ndummy")) PAS_NDUMMY = v;
+    else if (!strcmp(nm, "pas_ugm")) PAS_UGM = v;
+    else if (!strcmp(nm, "pas_kgm")) PAS_KGM = v;
+    else if (!strcmp(nm, "pas_map")) PAS_MAP = v;
+    else if (!strcmp(nm, "pas_nmap")) PAS_NMAP = v;
+    else if (!strcmp(nm, "pas_sets")) PAS_SETS = v;
+    else if (!strcmp(nm, "pas_bvs")) PAS_BVS = v;
+    else if (!strcmp(nm, "pas_psp")) PAS_PSP = v;
+    else if (!strcmp(nm, "pas_ovl")) PAS_OVL = v;
 }
 
 static void install(BYTE *base) {
@@ -3384,6 +4663,17 @@ static void install(BYTE *base) {
         } else if (!strcmp(a, "op")) {
             char nm[20]; unsigned long v;
             if (sscanf(line, "op %lx %19s", &v, nm) == 2 && v >= OPCOUNT && v - OPCOUNT < 1024) strcpy(opx[v - OPCOUNT], nm);
+        } else if (!strcmp(a, "poke32")) {         /* poke32 <va> <value>: a word of c2 set before it runs (17.00, forced
+                                                    * compiles: FinalizeWorkerThreadCount reads 1, so one function is
+                                                    * compiled at a time and the per-function counters hold) */
+            unsigned long va, v; DWORD o2;
+            if (sscanf(line, "poke32 %lx %lx", &va, &v) == 2 &&
+                VirtualProtect(base + (va - imgbase), 4, PAGE_EXECUTE_READWRITE, &o2)) {
+                *(DWORD *)(base + (va - imgbase)) = v;
+                VirtualProtect(base + (va - imgbase), 4, o2, &o2);
+            }
+        } else if (!strcmp(a, "ipoint")) {         /* ipoint <hook id>: c2feed at Lower's entry */
+            sscanf(line, "ipoint %d", &IHOOKID);
         } else if (!strcmp(a, "fpoint")) {         /* fpoint <hook id> <gr loc> <best loc>..: c2force */
             char g[32], b[4][32]; int q, nb = sscanf(line, "fpoint %d %31s %31s %31s %31s %31s", &FHOOKID, g, b[0], b[1], b[2], b[3]) - 2;
             if (nb >= 1 && floc(g, &fgr)) for (q = 0; q < nb; q++) if (floc(b[q], &fbest[nfbest])) nfbest++;
@@ -3397,6 +4687,12 @@ static void install(BYTE *base) {
                 FXFFO = f1; FXCOV = f2; FXATTR = f3; FXPHYS = f4; FXINIT = f5; FX64 = 1;
                 if (nf == 16 && floc(ln, &fxnr)) FXBEST = f6;   /* partial covers (NColBestCoverage, nRanges' loc) */
             } else FHOOKID = -1;
+        } else if (!strcmp(a, "fpben")) {          /* NColor: the stack word of the region's benefit (unspill); the number
+                                                    * of recomputable uses is 4 words above it */
+            sscanf(line, "fpben %d", &FXBEN);
+        } else if (!strcmp(a, "fporder")) {        /* NColor's candidate order (prio): the hook, the array, TLS count */
+            char l1[32]; unsigned long v;
+            if (sscanf(line, "fporder %d %31s %lx", &FXOHOOKID, l1, &v) == 3 && floc(l1, &fxoarr)) FXNFP = v; else FXOHOOKID = -1;
         } else if (!strcmp(a, "fscratch")) {       /* c2force scratch picks: force_scratch's locations and globals */
             char l1[32], l2[32]; unsigned long v[6];
             if (sscanf(line, "fscratch %d %31s %31s %lx %lx %lx %lx %lx %lx", &FCHOOKID, l1, l2, &v[0], &v[1], &v[2], &v[3],
@@ -3419,6 +4715,23 @@ static void install(BYTE *base) {
             else if (nf == 4) {                     /* 14.00 / 15.00: Color's class 1, the class read at the point */
                 if (floc(l2, &ffcls)) { FFCOLOR = 1; FFCLSBASE = cb; } else FFHOOKID = -1;
             }
+        } else if (!strcmp(a, "fconv")) {          /* c2force callee conventions (T41) */
+            int id, q, pt = 1; DWORD x[4] = {0};
+            if (sscanf(line, "fconv %d %d %lx %lx %lx %lx", &id, &pt, x, x + 1, x + 2, x + 3) >= 1) {
+                if (pt == 3) memcpy(cv17, x, sizeof cv17);
+                for (q = 0; q < nhooks; q++)
+                    if (hooks[q].id == id) cvpoint[q] = pt;
+            }
+        } else if (!strcmp(a, "fspeed")) {         /* c2force size or speed (cl 17.00) */
+            char l1[32]; int id, q;
+            if (sscanf(line, "fspeed %d %lx %31s", &id, &spflag, l1) == 3 && floc(l1, &sploc))
+                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) sppoint[q] = 1;
+        } else if (!strcmp(a, "flayout")) {        /* c2force block layout (cl 17.00) */
+            char l1[32]; int id, q; DWORD *y = lyfn;
+            if (sscanf(line, "flayout %d %31s %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx", &id, l1, &lyop,
+                       &lycnt, y, y + 1, y + 2, y + 3, y + 4, y + 5, y + 6, y + 7, y + 8, y + 9, y + 10, y + 11, y + 12,
+                       y + 13, y + 14) == 19 && floc(l1, &lyloc))
+                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) lypoint[q] = 1;
         } else if (!strcmp(a, "fflow")) {          /* c2force cross-block placement: one point */
             char l1[32], l2[32], l3[32]; int id, pt, rn, q;
             if (sscanf(line, "fflow %d %d %d %31s %31s %31s", &id, &pt, &rn, l1, l2, l3) == 6)
@@ -3477,14 +4790,26 @@ static void install(BYTE *base) {
             if (sscanf(line, "fcolour %d %lx %31s", &FKHOOKID, &v[0], l1) == 3 && floc(l1, &fkstep)) FK_NPAR = v[0];
             else FKHOOKID = -1;
         } else if (!strcmp(a, "fcelem")) {         /* c2force colour membership: colorElemental's element, return, npar */
-            char l1[32], l2[32], l3[32];
-            if (sscanf(line, "fcelem %d %31s %31s %31s", &FEHOOKID, l1, l2, l3) == 4 && floc(l1, &fesym) && floc(l2, &feret) &&
+            char l1[32], l2[32], l3[32], l4[32]; int nf, ix;
+            nf = sscanf(line, "fcelem %d %31s %31s %31s %31s %x", &FEHOOKID, l1, l2, l3, l4, &ix);
+            if (nf == 6 && floc(l4, &fethis)) FS_INDEX = ix;      /* 17.00 x64: the StackPack, SYM's element number */
+            if (nf >= 4 && floc(l1, &fesym) && floc(l2, &feret) &&
                 (l3[0] == 'g' ? (fenparg = strtoul(l3 + 1, NULL, 16)) != 0 : floc(l3, &fenpar))) ;
             else FEHOOKID = -1;
         } else if (!strcmp(a, "fcolour64")) {      /* c2force colour order / width on x64: the hook, StackPack's loc */
             char l1[32];
             if (sscanf(line, "fcolour64 %d %31s", &FKHOOKID, l1) == 2 && floc(l1, &fk64this)) FK64 = 1;
             else FKHOOKID = -1;
+        } else if (!strcmp(a, "fcolour86")) {      /* the same on 17.00 x86: StackPack's loc and the loop's step */
+            char l1[32], l2[32];
+            if (sscanf(line, "fcolour86 %d %31s %31s", &FKHOOKID, l1, l2) == 3 && floc(l1, &fk64this) && floc(l2, &fkstep)) FK86 = 1;
+            else FKHOOKID = -1;
+        } else if (!strcmp(a, "fslot86")) {        /* 17.00 x86 (after fslot64): FUNC's alloca mask and no-home byte, SYM's
+                                                    * element number, colorElemental's StackPack */
+            unsigned long v[3]; char l1[32];
+            if (sscanf(line, "fslot86 %lx %lx %lx %31s", &v[0], &v[1], &v[2], l1) == 4 && floc(l1, &fethis)) {
+                FS_ALLOCA = (int)v[0]; FS_NOHOME = (int)v[1]; FS_INDEX = (int)v[2]; FS_ONEXT = FS_NNEXT; FS86 = 1; FS64 = 0;
+            } else FSHOOKID = -1;
         } else if (!strcmp(a, "fslot64")) {        /* c2force slots on x64 (17.00 StackPack): force_slot64's layout */
             char l1[32]; unsigned long v[25];
             if (sscanf(line, "fslot64 %d %31s %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx "
@@ -3511,10 +4836,21 @@ static void install(BYTE *base) {
     delta = (DWORD)base - imgbase;
     out("# c2trace base %x hooks %d\n", (DWORD)base, nhooks);
     if (nffilt) out("# func %d\n", nffilt);             /* marker: this DLL filters by function (`func`) */
+    if (IHOOKID >= 0) {                                 /* c2feed */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == IHOOKID) IHOOK = i;
+        fd_load();
+        out("# c2feed point %d %s %s\n", IHOOK, fd_text ? fd_mode : "-", fd_fname);
+    }
+    for (i = 0; i < nhooks; i++)                        /* c2force callee conventions (T41): a cfg with only */
+        if (cvpoint[i] == 1) { out("# c2force convpoint %d\n", i); fload(); break; }   /* that point reads them too */
     if (FHOOKID >= 0) {                                 /* c2force: the decision hook, then the directives */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FHOOKID) FHOOK = i;
         out("# c2force point %d\n", FHOOK);
         if (FHOOK >= 0) fload();
+    }
+    if (FXOHOOKID >= 0) {                               /* c2force prio on NColor */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FXOHOOKID) FXOHOOK = i;
+        out("# c2force orderpoint %d\n", FXOHOOK);
     }
     if (FCHOOKID >= 0) {                                /* c2force scratch picks */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FCHOOKID) FCHOOK = i;
@@ -4099,15 +5435,20 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
         if ff:
             f.write("set curfunc %s\n" % curfunc_va())
             f.writelines("func %s\n" % x for x in ff)
-        elif (force_file() if forced is None else forced) and c2build.get("arch") != "x64":   # c2force (T32)
+        elif ((force_file() if forced is None else forced) or os.environ.get("C2FEED")) and not c2build.get("gen17"):
+            # c2force (T32), c2feed: the DLL reads _CurFunc
             f.write("set curfunc %s\n" % curfunc_va())
         if os.environ.get("C2TRACE_ILMAX"):
             f.write("ilmax %d\n" % int(os.environ["C2TRACE_ILMAX"]))
         if os.environ.get("C2TRACE_ILPAS"):          # memory leaves print their PAS index (tools/loadcse.py)
             f.write("set ilpas %s\n" % (os.environ["C2TRACE_ILPAS"] if os.environ["C2TRACE_ILPAS"] != "1" else
                                         c2build.get("dll", {}).get("ilpas_off", "1c")))
+        if os.environ.get("C2TRACE_ILVIEW"):         # register leaves read as a view of another symbol: "a~b" (c2feed)
+            f.write("set ilview 1\n")
         if os.environ.get("C2TRACE_ILRAW"):          # "T R" raw words after each tuple and leaf (c2ncol.py --il)
             f.write("set ilraw %x\n" % int(os.environ["C2TRACE_ILRAW"]))
+        if os.environ.get("C2TRACE_PASDUMP"):        # alias data after each IL dump (tools/dagsim.py)
+            f.write("set pasdump 1\n")
         if os.environ.get("C2TRACE_ILSYMW"):         # with ilraw: "T S" the words of each leaf's symbol
             f.write("set ilsymw %x\n" % int(os.environ["C2TRACE_ILSYMW"]))
         if os.environ.get("C2TRACE_ILNUM"):          # tuple numbers after each instruction (tools/c2ncol.py)
@@ -4118,6 +5459,10 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             f.writelines("set %s %s\n" % kv for kv in sorted(c2build.get("dll", {}).items()))
             f.writelines("op %s %s\n" % kv for kv in sorted(c2build.get("opnames", {}).items()))
             f.writelines("kind %s %s\n" % kv for kv in sorted(c2build.get("kinds", {}).items()))
+        if (force_file() if forced is None else forced) and (c2build.get("force") or {}).get("onethread"):
+            pk = c2build.get("force")["onethread"]
+            for q in range(0, len(pk), 2):
+                f.write("poke32 %s %s\n" % (pk[q], pk[q + 1]))
         for k, h in enumerate(hooks):
             n, ins = steal_len(img, h["va"])
             f.write("# %s\nhook %d %x %d %d\n" % (h["name"], k, h["va"] - img.base, n, int(h["entry"] and (exit_all or bool(h["x"])))))
@@ -4127,25 +5472,37 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             f.writelines("x %s\n" % s for s in h["x"])
             if h.get("fslot") and h["fslot"].get("kind") == "stackpack":   # x64 (17.00): force_slot64's layout
                 f.write("fslot64 %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT64_KEYS)))
+                if h["fslot"].get("x86"):       # 17.00 x86: 14.00's frame rules on StackPack (force_slot)
+                    f.write("fslot86 %s\n" % " ".join(h["fslot"]["x86"]))
             elif h.get("fslot"):                # c2force slots (T32 M2): force_slot's globals
                 f.write("fslot %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT_KEYS)))
             if h.get("fslot") and h["fslot"].get("csize"):   # the colour record (13.00.9466: 0x18 bytes, no /GS byte)
                 f.write("fcol %s %d\n" % (h["fslot"]["csize"], int(h["fslot"].get("cgs", "18"), 16)
                                           if h["fslot"].get("cgs", "18") != "-" else -1))
             if h.get("fcolour") and h["fcolour"].get("kind") == "stackpack":   # x64 (17.00): StackPack in a register
-                f.write("fcolour64 %d %s\n" % (k, h["fcolour"]["cthis"]))
+                f.write("fcolour86 %d %s %s\n" % (k, h["fcolour"]["cthis"], h["fcolour"]["step"]) if h["fcolour"].get("x86")
+                        else "fcolour64 %d %s\n" % (k, h["fcolour"]["cthis"]))
             elif h.get("fcolour"):              # c2force colour order / width: after the colour sort
                 f.write("fcolour %d %s %s\n" % (k, h["fcolour"]["nparams"], h["fcolour"]["step"]))
             if h.get("fcelem"):                 # c2force colour membership: colorElemental's element, return, npar
-                f.write("fcelem %d %s %s %s\n" % (k, h["fcelem"]["sym"], h["fcelem"]["ret"], h["fcelem"]["npar"]))
+                f.write("fcelem %d %s %s %s%s\n" % (k, h["fcelem"]["sym"], h["fcelem"]["ret"], h["fcelem"]["npar"],
+                                                        " %s 40" % h["fcelem"]["this"] if h["fcelem"].get("this") else ""))
             if h.get("ffp"):                    # c2force x87 stack or memory (T35 M3b): where the web is (14.00 /
                 f.write("ffp %d %s%s\n" % (k, h["ffp"]["web"], " %s %s" % (h["ffp"]["cls"], h["ffp"].get("clsbase", "0"))
                                           if h["ffp"].get("cls") else ""))   # 15.00: and where Color's class is)
+            if h.get("fconv"):                  # c2force callee conventions (T41): 1 MscRemoveDeadArguments' entry,
+                f.write("fconv %d %s\n" % (k, h["fconv"]))   # 2 EncProcessSymbols' (the callee records put back)
             if h.get("fflow"):                  # c2force cross-block placement: the point, ret N, its locations
                 pt, rn, locs = h["fflow"]
                 f.write("fflow %d %d %d %s\n" % (k, pt, rn, " ".join(locs)))
+            if h.get("fspeed"):                 # c2force size or speed: the flag's TLS offset
+                f.write("fspeed %d %s\n" % (k, " ".join(h["fspeed"])))
+            if h.get("flayout"):                # c2force block layout: FUNC's location, the pragma, c2's functions
+                f.write("flayout %d %s\n" % (k, " ".join(h["flayout"][1:])))
             if h.get("finl"):                   # c2force inline decisions: the point, the CANDIDATES' loc, node / flags
                 f.write("finl %d %s\n" % (k, " ".join(str(x) for x in h["finl"])))
+            if h.get("fxorder"):                # c2force prio on NColor: its candidate array, the non-integer count
+                f.write("fporder %d %s %s\n" % (k, h["fxorder"]["array"], h["fxorder"]["nfp"]))
             if h.get("fsp"):                    # c2force spill: where SpillObvious holds the web
                 f.write("fsp %d %s\n" % (k, h["fsp"]["web"]))
             if h.get("fgr"):                    # c2force riscify (13.10): GetReg's cursor, register list, count
@@ -4159,12 +5516,16 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                 f.write("fsched %d %d %s\n" % (k, k + 1, " ".join(h["fsched"][x] for x in SCHED_KEYS)))
                 if h["fsched"].get("bad"):      # x87 picks (T35 M3c): SchmdBadForFPSch and where the unit / busy are
                     f.write("fsched2 %s\n" % " ".join(h["fsched"][x] for x in SCHED2_KEYS))
+            if h.get("feed"):                   # c2feed: the IL replacement point (Lower's entry)
+                f.write("ipoint %d\n# feed %s\n" % (k, h["feed"]))
             if h.get("force"):                  # c2force's decision point (force_point): no events of its own
                 fp = h["force"]
                 if fp.get("kind") == "ncol":    # x64 NColor (17.00, T32 M3): force_ncol's locations and functions
                     f.write("fpoint64 %d %s %s%s\n" % (k, " ".join(fp["locs"]), " ".join(
                         fp[x] for x in ("ffo", "covered", "regattrib", "phys", "init")),
                         " %s %s" % (fp["best"], fp["nranges"]) if fp.get("best") and fp.get("nranges") else ""))
+                    if fp.get("benefit"):       # unspill: the stack word of the region's benefit
+                        f.write("fpben %s\n" % fp["benefit"])
                     continue
                 f.write("fpoint %d %s %s\n" % (k, fp["gr"], " ".join(fp["best"])))
                 if fp.get("regavail"):
@@ -4265,6 +5626,145 @@ def keep_path(keep):
 _KEEP_SAID = []
 
 
+def force_hooks(img, hooks, fhooks, ff):
+    """c2force's hooks for the directive file ff, appended to fhooks (hooks: the traced ones, for the overlap
+    checks). run_trace for a compile; ltcgcfg for an /LTCG link (T41)."""
+    fp = force_point("reg")
+    if not fp:
+        sys.exit("c2force: no register decision point for c2 %s (build table key \"force\"; docs/c2/c2force.md)"
+                 % c2build.name())
+    fh = parse_hook(img, fp["at"])
+    fh["force"] = fp
+    fhooks = fhooks + [fh]
+    sp = force_point("slot")        # T32 M2: the slot decision point, where the build has one
+    if sp:
+        sh = parse_hook(img, sp["at"])
+        sh["fslot"] = sp
+        fhooks = fhooks + [sh]
+        if sp.get("colour"):        # the colour order / width point (after the sort, before the offset loop)
+            kh = parse_hook(img, sp["colour"])
+            kh["fcolour"] = sp
+            fhooks = fhooks + [kh]
+        ep = sp.get("elem")           # colour membership (csplit / cjoin): colorElemental, after its first instructions
+        if ep and not [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(ep["at"], 16)) < 5]:
+            eh = parse_hook(img, ep["at"])
+            eh["fcelem"] = ep
+            fhooks = fhooks + [eh]
+        elif ep:
+            print("c2force: the colour-membership point %s overlaps a traced hook; csplit / cjoin are off in this "
+                  "compile" % ep["at"], file=sys.stderr)
+    cp = force_point("scratch")     # the scratch-pick point (RegAssign's preference test)
+    if cp:
+        ch = parse_hook(img, cp["at"])
+        ch["fscratch"] = cp
+        fhooks = fhooks + [ch]
+    xp = force_point("fpreg")       # T35 M3b: FPAddToPriorityList's insertion of one web (13.10); on 14.00 /
+    if xp and xp.get("cls"):        # 15.00 (`cls`: Color's class 1) the spill point, shared with spill below
+        pass
+    elif xp and not [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(xp["at"], 16)) < 7]:
+        xh = parse_hook(img, xp["at"])
+        xh["ffp"] = xp
+        fhooks = fhooks + [xh]
+    bp = force_point("spill")       # spill: SpillObvious' look at one web, after Spillcosts gave its benefit
+    if bp:
+        same = [h for h in hooks if h.get("va") == int(bp["at"], 16)]
+        if same:                    # a traced probe at the point itself (regs' SpillObvious event): it does both
+            same[0]["fsp"] = bp     # (the DLL forces first, then logs the event)
+        elif [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(bp["at"], 16)) < 7]:
+            print("c2force: the spill point %s overlaps a traced hook; spill directives are off in this compile"
+                  % bp["at"], file=sys.stderr)
+            same = None
+        else:
+            same = [parse_hook(img, bp["at"])]
+            same[0]["fsp"] = bp
+            fhooks = fhooks + same
+        if same and xp and xp.get("cls") and int(xp["at"], 16) == int(bp["at"], 16):
+            same[0]["ffp"] = xp     # 14.00 / 15.00: fpreg at the same look (the DLL: fpreg, then spill)
+    gp = force_point("riscify")     # 13.10: Riscify's GetReg, its entry and return; only with a riscify line
+    if gp and re.search(r"(?m)^\s*riscify\s", open(ff, errors="replace").read()):
+        same = [h for h in hooks if h.get("va") == int(gp["getreg"], 16)]
+        if same:                    # a traced GetReg (scratch's origin event): its exit forces first, then logs
+            same[0]["fgr"] = gp
+        else:
+            gh = parse_hook(img, gp["getreg"])
+            gh["fgr"] = gp
+            fhooks = fhooks + [gh]
+    wp = force_point("swap")        # T35 M3a: the operand sort's return (OptLeftWeightTree)
+    if wp:
+        lo = int(wp["at"], 16)
+        clash = [h for h in hooks if h.get("va") is not None and any(
+            abs(h["va"] - int(x, 16)) < 5 for x in (wp["at"], wp.get("pre") or wp["at"]))]
+        if clash:                   # a probe in its displaced bytes (symkeys' sort3 on 14.00 / 15.00): no swaps
+            print("c2force: the swap point %s overlaps a traced hook; operand swaps are off in this compile"
+                  % wp["at"], file=sys.stderr)
+        else:
+            wh = parse_hook(img, wp["at"])
+            wh["fswap"] = wp
+            fhooks = fhooks + [wh] + ([parse_hook(img, wp["pre"])] if wp.get("pre") else [])
+    lp = force_point("flow")        # cross-block placement: the flow optimiser's points (docs/c2/c2force.md "Flow")
+    if lp:
+        for nm, pt in FLOW_POINTS:
+            at = lp.get(nm)
+            if not at:
+                continue
+            if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(at[0], 16)) < 7]:
+                print("c2force: the flow point %s (%s) overlaps a traced hook; it is off in this compile" % (nm, at[0]),
+                      file=sys.stderr)
+                continue
+            lh = parse_hook(img, at[0])
+            lh["fflow"] = (pt, at[1], at[2:5])
+            fhooks = fhooks + [lh]
+    sp = force_point("speed")       # size or speed per function (cl 17.00): only with a speed line
+    if sp and re.search(r"(?m)^\s*speed\s", open(ff, errors="replace").read()):
+        fhooks = fhooks + [dict(parse_hook(img, sp[0]), fspeed=sp[1:])]
+    yp = force_point("layout")      # block layout (cl 17.00): only with a layout / blocks line
+    if yp and re.search(r"(?m)^\s*(?:layout|blocks)\s", open(ff, errors="replace").read()):
+        yh = parse_hook(img, yp[0])
+        yh["flayout"] = yp
+        fhooks = fhooks + [yh]
+    ip = force_point("inline")      # inline decisions (docs/c2/c2force.md "Inline"): only with an inline line
+    if ip and re.search(r"(?m)^\s*inline(?:log)?\s", open(ff, errors="replace").read()):
+        ats = [(nm, pt, ip[nm]) for nm, pt in INLINE_POINTS if ip.get(nm)]
+        clash = [nm for nm, _pt, at in ats if [h for h in hooks if h.get("va") is not None and
+                                                abs(h["va"] - int(at, 16)) < 7]]
+        if clash:                   # c2inline's own hooks sit on these entries: all four or none
+            print("c2force: the inline point(s) %s overlap a traced hook; inline lines are off in this compile" %
+                  ", ".join(clash), file=sys.stderr)
+        else:
+            for nm, pt, at in ats:
+                ih = parse_hook(img, at)
+                ih["finl"] = (pt, ip.get("cand", "-") if nm == "sict" else ip.get("nodeloc", "-") if nm == "nodeat"
+                              else "-", ip.get("node", "0"), ip.get("nfl", "0")) + \
+                    (tuple(ip["layout"]) if nm == "sict" and ip.get("layout") else ())
+                fhooks = fhooks + [ih]
+    op = force_point("order")       # 17.00: NColor's candidate order (prio)
+    if op and re.search(r"(?m)^\s*(?:prio|fpreg)\s", open(ff, errors="replace").read()):
+        same = [h for h in hooks if h.get("va") == int(op["at"], 16)]
+        oh = same[0] if same else parse_hook(img, op["at"])     # c2ncol's state probe may sit on it: the DLL forces
+        oh["fxorder"] = op                                      # first, then logs the event
+        if not same:
+            if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(op["at"], 16)) < 6]:
+                print("c2force: the order point %s overlaps a traced hook; prio lines are off in this compile" % op["at"],
+                      file=sys.stderr)
+            else:
+                fhooks = fhooks + [oh]
+    cp = force_point("conv")        # callee conventions (T41): only with a conv line
+    if cp and re.search(r"(?m)^\s*conv\s", open(ff, errors="replace").read()):
+        if isinstance(cp, list):            # cl 17.00: MscRemoveDeadArguments' entry alone
+            fhooks = fhooks + [dict(parse_hook(img, cp[0]), fconv="3 " + " ".join(cp[1:5]))] + [
+                dict(parse_hook(img, x), fconv=4) for x in cp[5:]]          # x86: EncProcessSymbols (`sse` put back)
+        else:
+            ch, eh = parse_hook(img, cp["entry"]), parse_hook(img, cp["end"])
+            ch["fconv"], eh["fconv"] = 1, 2
+            fhooks = fhooks + [ch, eh]
+    qp = force_point("sched")       # T32 M4: the scheduler's pick and region points
+    if qp:
+        qh, rh = parse_hook(img, qp["pick"]), parse_hook(img, qp["region"])
+        qh["fsched"] = qp
+        fhooks = fhooks + [qh, rh]
+    return fhooks
+
+
 def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None, force=None):
     """Compile src with the traced c2; returns (img, hooks, rc, cl output, raw log text).
     Relative `src` and `keep` paths are taken against the caller's cwd (resolved here, before anything runs elsewhere).
@@ -4284,112 +5784,12 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
     hooks = [parse_hook(img, h) for h in hook_texts]
     ff = force_file(force)
     fhooks = hooks
+    if os.environ.get("C2FEED"):        # c2feed (tools/c2feed.py): replace one function's IL at Lower's entry
+        fd = parse_hook(img, os.environ.get("C2FEED_AT") or "@Lower@4")   # or an earlier pass (c2feed.md "Early")
+        fd["feed"] = hashlib.sha1(open(os.environ["C2FEED"], "rb").read()).hexdigest()   # in the cfg: the cache key
+        fhooks = hooks + [fd]
     if ff:               # c2force: the decision point goes last (it logs only `# c2force` lines); callers get `hooks`
-        fp = force_point("reg")
-        if not fp:
-            sys.exit("c2force: no register decision point for c2 %s (build table key \"force\"; docs/c2/c2force.md)"
-                     % c2build.name())
-        fh = parse_hook(img, fp["at"])
-        fh["force"] = fp
-        fhooks = hooks + [fh]
-        sp = force_point("slot")        # T32 M2: the slot decision point, where the build has one
-        if sp:
-            sh = parse_hook(img, sp["at"])
-            sh["fslot"] = sp
-            fhooks = fhooks + [sh]
-            if sp.get("colour"):        # the colour order / width point (after the sort, before the offset loop)
-                kh = parse_hook(img, sp["colour"])
-                kh["fcolour"] = sp
-                fhooks = fhooks + [kh]
-            ep = sp.get("elem")           # colour membership (csplit / cjoin): colorElemental, after its first instructions
-            if ep and not [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(ep["at"], 16)) < 5]:
-                eh = parse_hook(img, ep["at"])
-                eh["fcelem"] = ep
-                fhooks = fhooks + [eh]
-            elif ep:
-                print("c2force: the colour-membership point %s overlaps a traced hook; csplit / cjoin are off in this "
-                      "compile" % ep["at"], file=sys.stderr)
-        cp = force_point("scratch")     # the scratch-pick point (RegAssign's preference test)
-        if cp:
-            ch = parse_hook(img, cp["at"])
-            ch["fscratch"] = cp
-            fhooks = fhooks + [ch]
-        xp = force_point("fpreg")       # T35 M3b: FPAddToPriorityList's insertion of one web (13.10); on 14.00 /
-        if xp and xp.get("cls"):        # 15.00 (`cls`: Color's class 1) the spill point, shared with spill below
-            pass
-        elif xp and not [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(xp["at"], 16)) < 7]:
-            xh = parse_hook(img, xp["at"])
-            xh["ffp"] = xp
-            fhooks = fhooks + [xh]
-        bp = force_point("spill")       # spill: SpillObvious' look at one web, after Spillcosts gave its benefit
-        if bp:
-            same = [h for h in hooks if h.get("va") == int(bp["at"], 16)]
-            if same:                    # a traced probe at the point itself (regs' SpillObvious event): it does both
-                same[0]["fsp"] = bp     # (the DLL forces first, then logs the event)
-            elif [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(bp["at"], 16)) < 7]:
-                print("c2force: the spill point %s overlaps a traced hook; spill directives are off in this compile"
-                      % bp["at"], file=sys.stderr)
-                same = None
-            else:
-                same = [parse_hook(img, bp["at"])]
-                same[0]["fsp"] = bp
-                fhooks = fhooks + same
-            if same and xp and xp.get("cls") and int(xp["at"], 16) == int(bp["at"], 16):
-                same[0]["ffp"] = xp     # 14.00 / 15.00: fpreg at the same look (the DLL: fpreg, then spill)
-        gp = force_point("riscify")     # 13.10: Riscify's GetReg, its entry and return; only with a riscify line
-        if gp and re.search(r"(?m)^\s*riscify\s", open(ff, errors="replace").read()):
-            same = [h for h in hooks if h.get("va") == int(gp["getreg"], 16)]
-            if same:                    # a traced GetReg (scratch's origin event): its exit forces first, then logs
-                same[0]["fgr"] = gp
-            else:
-                gh = parse_hook(img, gp["getreg"])
-                gh["fgr"] = gp
-                fhooks = fhooks + [gh]
-        wp = force_point("swap")        # T35 M3a: the operand sort's return (OptLeftWeightTree)
-        if wp:
-            lo = int(wp["at"], 16)
-            clash = [h for h in hooks if h.get("va") is not None and any(
-                abs(h["va"] - int(x, 16)) < 5 for x in (wp["at"], wp.get("pre") or wp["at"]))]
-            if clash:                   # a probe in its displaced bytes (symkeys' sort3 on 14.00 / 15.00): no swaps
-                print("c2force: the swap point %s overlaps a traced hook; operand swaps are off in this compile"
-                      % wp["at"], file=sys.stderr)
-            else:
-                wh = parse_hook(img, wp["at"])
-                wh["fswap"] = wp
-                fhooks = fhooks + [wh] + ([parse_hook(img, wp["pre"])] if wp.get("pre") else [])
-        lp = force_point("flow")        # cross-block placement: the flow optimiser's points (docs/c2/c2force.md "Flow")
-        if lp:
-            for nm, pt in FLOW_POINTS:
-                at = lp.get(nm)
-                if not at:
-                    continue
-                if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(at[0], 16)) < 7]:
-                    print("c2force: the flow point %s (%s) overlaps a traced hook; it is off in this compile" % (nm, at[0]),
-                          file=sys.stderr)
-                    continue
-                lh = parse_hook(img, at[0])
-                lh["fflow"] = (pt, at[1], at[2:5])
-                fhooks = fhooks + [lh]
-        ip = force_point("inline")      # inline decisions (docs/c2/c2force.md "Inline"): only with an inline line
-        if ip and re.search(r"(?m)^\s*inline(?:log)?\s", open(ff, errors="replace").read()):
-            ats = [(nm, pt, ip[nm]) for nm, pt in INLINE_POINTS if ip.get(nm)]
-            clash = [nm for nm, _pt, at in ats if [h for h in hooks if h.get("va") is not None and
-                                                    abs(h["va"] - int(at, 16)) < 7]]
-            if clash:                   # c2inline's own hooks sit on these entries: all four or none
-                print("c2force: the inline point(s) %s overlap a traced hook; inline lines are off in this compile" %
-                      ", ".join(clash), file=sys.stderr)
-            else:
-                for nm, pt, at in ats:
-                    ih = parse_hook(img, at)
-                    ih["finl"] = (pt, ip.get("cand", "-") if nm == "sict" else ip.get("nodeloc", "-") if nm == "nodeat"
-                                  else "-", ip.get("node", "0"), ip.get("nfl", "0")) + \
-                        (tuple(ip["layout"]) if nm == "sict" and ip.get("layout") else ())
-                    fhooks = fhooks + [ih]
-        qp = force_point("sched")       # T32 M4: the scheduler's pick and region points
-        if qp:
-            qh, rh = parse_hook(img, qp["pick"]), parse_hook(img, qp["region"])
-            qh["fsched"] = qp
-            fhooks = fhooks + [qh, rh]
+        fhooks = force_hooks(img, hooks, fhooks, ff)
     d = keep or tempfile.mkdtemp(prefix="c2trace_")
     os.makedirs(d, exist_ok=True)
     cfg, log = os.path.join(d, "c2trace.cfg"), os.path.join(d, "c2trace.log")
@@ -4401,6 +5801,11 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
     pdb = [] if any(a[:3] in ("/Fd", "-Fd") for a in cl) else ["/Fd" + os.path.join(d, stem + ".pdb")]
     # ^ with /Zi every compile would otherwise share vcNN.pdb in the cwd: parallel sweeps then fail with C1033
     args = ["/nologo", "/c", "/O2"] + cl + pdb + ["/FAsc", "/Fa" + asm, "/Fo" + obj, os.path.abspath(src)]
+    ltcg_mode = os.environ.get("C2TRACE_LTCG", "") not in ("", "0")   # the code /LTCG generates (c2fltcg.py)
+    if ltcg_mode:
+        import c2fltcg
+        args = ["LTCG", c2fltcg.prepare(src, cl)["dir"]] + args + [open(os.environ["C2TRACE_LTCG_CONV"]).read()
+                                                                   if os.environ.get("C2TRACE_LTCG_CONV") else ""]
     k = ccache.key(src, args, [open(cfg).read(), ccache.file_sha(os.path.join(TBIN, "c2.dll")),
                                ccache.file_sha(os.path.join(TBIN, "c2trace.dll")), "trace"] +
                    (["force", open(ff, errors="replace").read()] if ff else []))
@@ -4415,7 +5820,9 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                 shutil.copy(os.path.join(hit, name), dst)
         rc, out = info["rc"], info["out"]
     else:
-        r = None if ff else run_remote(args, cfg, log)    # c2force: this checkout's c2trace.dll (a server's may predate it)
+        r = None if ff or ltcg_mode else run_remote(args, cfg, log)    # c2force: this checkout's c2trace.dll (a server's may predate it)
+        if ltcg_mode:
+            r = c2fltcg.link_traced(src, cl, d, cfg, log, ff)
         if r and os.path.exists(log) and any(x.startswith("set fpdump 1") for x in open(cfg)) and \
                 "# fpdump 1" not in open(log, errors="replace").read(4096):
             # the compile server's c2trace.dll predates the x87 view ('&', `set fpdump`): compile here instead
@@ -4512,9 +5919,29 @@ def _stdout_closed():
         return os.name != "nt"               # Windows has no poll: stdout just flushed fine, so it is not closed
 
 
+def ltcgcfg(out, ff=None):
+    """Write a trace config for an /LTCG link run with the traced toolchain (T41): VS8_ROOT=work/toolchain/vs2005-trace
+    C2_BOX=0 C2TRACE_CFG=<Z: path> C2FORCE=<Z: path> tools/ltcg.py ... With the directive file ff, every c2force hook
+    its lines need (as a compile's); without, only the callee-convention hook (`conv`)."""
+    img = Image("c2.dll")
+    if ff:
+        hooks = force_hooks(img, [], [], ff)
+    else:
+        cp = force_point("conv")
+        if not cp:
+            sys.exit("c2trace ltcgcfg: no conv point for this build")
+        h, e = parse_hook(img, cp["entry"]), parse_hook(img, cp["end"])
+        h["fconv"], e["fconv"] = 1, 2
+        hooks = [h, e]
+    write_cfg(out, img, hooks, forced=True)
+    print(out)
+
+
 def main():
     if sys.argv[1:2] == ["install"]:
         return install()
+    if sys.argv[1:2] == ["ltcgcfg"]:
+        return ltcgcfg(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
     if sys.argv[1:2] == ["scratch"]:
         import c2scratch
         return c2scratch.main(sys.argv[2:])

@@ -12,6 +12,7 @@ of `c2.dll` (setup checks its SHA-256):
 | Visual Studio 2005 SP1 | VC8, MSVC 2005 | 14.00.50727.762 | the same | default | Fallout 3 |
 | Visual Studio 2008 SP1 | VC9, MSVC 2008 | 15.00.30729.1 | the same | `--c2 15.00` | Spore |
 | Visual Studio 2012 Update 4, x86_amd64 (64-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same | `--c2 17.00` | x64 targets |
+| Visual Studio 2012 Update 4, the x86 compiler (32-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same release | `--c2 17.00-x86` | `c2force` only: every kind of line, and the block order, cold section and size / speed choices a profile makes (`docs/c2/c2force.md` "cl 17.00") |
 | [Xbox 360 XDK 2.0.9328](docs/c2/xbox360.md) (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
 
 **Looking for "VC7"?** Both are supported: VC7.1 (Visual Studio .NET 2003) is `--c2 13.10` and VC7.0 (Visual Studio
@@ -61,7 +62,7 @@ to fix it; run the same command again and it continues where it stopped.
 
 For the other compilers, after the setup above: `uv run tools/c2build.py setup --c2 13.10` (or `--c2 15.00`),
 then add the same `--c2` option to any tool command. For 17.00, stage an unpacked VS2012 first with
-`uv run tools/c2stage_vs2012.py ROOT`; the x64 back end is a different allocator (NColor), scheduler and frame
+`uv run tools/c2stage_vs2012.py ROOT` (`--x86 ROOT` for `--c2 17.00-x86`); the x64 back end is a different allocator (NColor), scheduler and frame
 packer, and docs/c2/port-1700.md lists which tools run there. For 9044, docs/c2/port-1300.md says where its headers come from
 (VC6 SP6's Include/Lib) and which tools run. For 9466, stage VC7.0's `bin/` with `include/` and `lib/` (VC7.1's
 work) and VC7.1's link.exe in `extra/`, then `uv run tools/c2build.py setup --c2 9466 --from STAGE`

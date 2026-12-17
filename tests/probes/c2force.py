@@ -888,7 +888,7 @@ c2force_hold_tests()
 def _flow(out):
     """{KIND SITE ONOFF: 'applied' / 'same' / 'not reached' / 'BAD'} from c2force's flow lines."""
     return {"%s %s %s" % (m.group(1), m.group(2), m.group(3)): m.group(4) for m in _re.finditer(
-        r"^  (tailmerge|codemotion|blockmove|headmerge|ftail|crossjump) +(\S+) +(on|off) +(applied|same|not reached|BAD)",
+        r"^  (tailmerge|codemotion|blockmove|headmerge|ftail|crossjump|copyprop|cse) +(\S+) +(on|off) +(applied|same|not reached|BAD)",
         out, _re.M)}
 
 
@@ -1109,4 +1109,39 @@ def _keep_obj(src, site, keep):
     return os.path.join(keep, "forced", "flow.obj")
 
 
+def c2force_opt_tests():
+    """T40 M1 (docs/c2/c2force.md "Copy propagation and CSE"; tests/data/c2force/opt.c, optdrv.c): GlobalOptimize's
+    CSE and copy-propagation sites in a flowlog compile, `cse off` recomputing the second a * b, `copyprop off` at a
+    site that found a value; every forced build run against the unforced one; `on` refused."""
+    pts = _c2b.get("force", {}).get("flow", {}) if _c2b.table() is not None else {"cv": 1, "cantcse": 1}
+    if lacking("regs") or X64 or ARCH or not (pts.get("cv") and pts.get("cantcse")):
+        skip("c2force copyprop / cse (4 checks)", lacking("regs") or "no cv / cantcse points in this build's table")
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "opt.c")
+    drv = os.path.join(HERE, "tests", "data", "c2force", "optdrv.c")
+    import tempfile as _tf
+    kp = _tf.mkdtemp(prefix="c2force_opt_")
+    _c2force(src, "--func", "cse", "--force", "flowlog:", "--keep", os.path.join(kp, "cse"))
+    log = open(os.path.join(kp, "cse", "forced", "c2trace.log"), errors="replace").read()
+    cs = _re.findall(r"^# c2force flow \S+ cse (L\d+)#\d+ call 0$", log, _re.M)
+    check("c2force cse: flowlog lists the CSE'd second a * b (GoptCantCse said 0) and copy-propagation sites",
+          (len(cs) >= 1, "copyprop" in log), (True, True))
+    out = _c2force(src, "--func", "cse", "--force", "cse:%s=off" % (cs[0] if cs else "L0"), "--run", drv)
+    m = _re.search(r"forced listing against the unforced one: bdiff \d+ \((\d+) -> (\d+)", out)
+    check("c2force cse off: the product recomputed (more instructions), run equal",
+          (_flow(out).get("cse %s off" % (cs[0] if cs else "L0")), bool(m and int(m.group(2)) > int(m.group(1))),
+           bool(_re.search(r"outputs EQUAL", out))), ("applied", True, True))
+    _c2force(src, "--func", "copy", "--force", "flowlog:", "--keep", os.path.join(kp, "copy"))
+    log = open(os.path.join(kp, "copy", "forced", "c2trace.log"), errors="replace").read()
+    cp = _re.findall(r"^# c2force flow \S+ copyprop (L\d+#\d+) call (?!0$)[0-9a-f]+$", log, _re.M)
+    out = _c2force(src, "--func", "copy", "--force", "copyprop:%s=off" % (cp[0] if cp else "L0"), "--run", drv)
+    check("c2force copyprop off at a site that found a value: applied, run equal",
+          (bool(cp), _flow(out).get("copyprop %s off" % (cp[0] if cp else "L0")), bool(_re.search(r"outputs EQUAL", out))),
+          (True, "applied", True))
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "cse", "--force",
+                 "cse:L3=on"], capture_output=True, text=True, cwd=HERE)
+    check("c2force cse on / copyprop on: refused (only `off` is built)", "refused" in r.stdout + r.stderr, True)
+
+
 c2force_flow_tests()
+c2force_opt_tests()

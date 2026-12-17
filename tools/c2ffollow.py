@@ -78,14 +78,17 @@ def run_slotwant(want, src, cl, func, asm_vs, c2name, keep, timeout, jobs):
         ["#     " + x for x in lv] if lv else ["#   slotwant %s: no lever printed" % want["wants"][0]], rec
 
 
-def run_icount(src, cl, func, asm_vs, c2name, keep, timeout):
+def run_icount(src, cl, func, asm_vs, c2name, keep, timeout, suggest=0):
     """icount's report as a dict (its --json), or a string saying why there is none."""
     jf = os.path.join(keep, "icount.json")
     os.makedirs(keep, exist_ok=True)
     if os.path.exists(jf):
         os.remove(jf)
     cmd = [sys.executable, os.path.join(HERE, "icount.py"), "--c2", c2name, src, "--func", func, "--asm-vs", asm_vs,
-           "--json", jf, "--allow-local", "--keep", os.path.join(keep, "icount")] + ["--"] + list(cl)
+           "--json", jf, "--allow-local", "--keep", os.path.join(keep, "icount")]
+    if suggest:
+        cmd += ["--suggest", "--suggest-cap", str(suggest), "--suggest-compiles", str(max(6, 3 * suggest))]
+    cmd += ["--"] + list(cl)
     rc, out, err = _run(cmd, timeout, clean_env())
     if rc != 0 or not os.path.exists(jf):
         return "icount failed (exit %s): %s" % (rc, ((err or out).strip().splitlines() or ["no output"])[-1][:160])
@@ -127,7 +130,8 @@ def describe(r):
 
 
 def icount_lines(rep, spans, cap_spans=10, cap_runs=4):
-    """The report's lines: the icount runs per structural span (original address range), then the runs in none."""
+    """The report's lines: the icount runs per structural span (original address range), largest span first (the
+    original's instruction count), then the runs in none. cap_spans=None: every span, every run (the full file)."""
     if isinstance(rep, str):
         return ["# icount: not read (%s)" % rep]
     lines = ["# icount (%d extra, %d missing instruction(s) in %d + %d run(s); classes: %s):" % (
@@ -137,13 +141,17 @@ def icount_lines(rep, spans, cap_spans=10, cap_runs=4):
         ", ".join("%s %d" % kv for kv in sorted(rep.get("classes", {}).items(), key=lambda kv: -kv[1])[:6]) or "-")]
     if spans:
         by, rest = runs_in_spans(rep, spans)
+        order = sorted(by, key=lambda k: (-max(spans[k]["orig"], spans[k]["ours"]), spans[k]["lo"]))
+        if cap_runs is None:
+            cap_runs = 10 ** 9
         shown = 0
-        for k, sp in enumerate(spans):
-            rs = by.get(k)
-            if not rs:
-                continue
-            if shown == cap_spans:
-                lines.append("#   ... %d more structural span(s) with icount runs" % (sum(1 for q in by if q >= k)))
+        for k in order:
+            sp, rs = spans[k], by[k]
+            if cap_spans is not None and shown == cap_spans:
+                left_ = order[shown:]
+                lines.append("#   ... %d more structural span(s) with icount runs (smaller: %s); all of them: %s" % (
+                    len(left_), ", ".join("%s %d" % (hex(spans[q]["lo"]), spans[q]["orig"]) for q in left_[:8]),
+                    "{full}"))
                 break
             shown += 1
             lines.append("#   structural %s-%s (the original %d instruction(s), ours %d): %d extra, %d missing" % (
@@ -158,9 +166,22 @@ def icount_lines(rep, spans, cap_spans=10, cap_runs=4):
                          "counts as the same, or one the alignment placed elsewhere); first: %s" % (
                              len(rest), describe(rest[0])))
     else:
-        for r in rep["runs"][:cap_spans * 2]:
+        for r in rep["runs"][:cap_spans and cap_spans * 2]:
             lines.append("#   " + describe(r))
     return lines
+
+
+def suggest_lines(rep):
+    """icount --suggest's edits that helped (YES / BETTER / PARTLY), one line each"""
+    sg = rep.get("suggest") or {}
+    out = []
+    for r in sg.get("runs", []):
+        for c in r.get("candidates", []):
+            if c.get("verdict") in ("yes", "better", "partly") and c.get("what"):
+                out.append("#   suggest run %d (line %s, %s): %s %s L%s: insns %s, bdiff %s, runs fixed %s" % (
+                    r["run"], r["line"], r["verdict"], c["verdict"].upper(), c["name"], c["line"], c.get("ours"),
+                    c.get("bdiff"), len(c.get("fixed_runs", []))))
+    return (["# icount --suggest (edits compiled and judged; the full text is in follow-icount/icount.json):"] + out) if out else []
 
 
 def follow(a, src, cl, fname, asm_vs, c2name, keep, residual, summary, t0, say=print):
@@ -189,9 +210,22 @@ def follow(a, src, cl, fname, asm_vs, c2name, keep, residual, summary, t0, say=p
         if left() < 60:
             say("# follow: no time left (--follow-time %d s) for icount" % a.follow_time)
         else:
-            rep = run_icount(src, cl, fname, asm_vs, c2name, os.path.join(keep, "follow-icount"), left())
-            for ln in icount_lines(rep, (summary or {}).get("spans") or []):
-                say(ln)
+            rep = run_icount(src, cl, fname, asm_vs, c2name, os.path.join(keep, "follow-icount"), left(),
+                             getattr(a, "follow_suggest", 0))
+            spans_ = (summary or {}).get("spans") or []
+            full = os.path.join(keep, "follow-icount", "spans.txt")
+            if not isinstance(rep, str):
+                try:
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    with open(full, "w") as f:
+                        f.write("\n".join(icount_lines(rep, spans_, cap_spans=None, cap_runs=None)) + "\n")
+                except OSError:
+                    full = "(not written)"
+            for ln in icount_lines(rep, spans_):
+                say(ln.replace("{full}", full))
+            if not isinstance(rep, str):
+                for ln in suggest_lines(rep):
+                    say(ln)
             rec["icount"] = rep if isinstance(rep, str) else dict(
                 ours=rep.get("ours"), orig=rep.get("orig"), classes=rep.get("classes"), runs=len(rep.get("runs", [])))
     return rec

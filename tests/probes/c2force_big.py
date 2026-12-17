@@ -166,6 +166,17 @@ def c2force_big_offline_tests():
         check("c2ffollow: icount runs are sorted into the structural spans by original address (missing) and our offset "
               "(extra), the others reported apart (offline)",
               (sorted(by), len(rest), "structural 0x401010-0x401016" in text and "x87:Schedule" in text), ([0], 1, True))
+        spans2 = [dict(lo=0x10, hi=0x1f, orig=3, ours=3), dict(lo=0x20, hi=0x2f, orig=80, ours=70),
+                  dict(lo=0x30, hi=0x3f, orig=9, ours=12)]
+        rep2 = dict(runs=[dict(kind="missing", va=v, items=[dict(ins="nop", verdict="v")], verdict="v")
+                          for v in (0x11, 0x21, 0x31)], classes={})
+        capped = c2ffollow.icount_lines(rep2, spans2, cap_spans=1)
+        full = c2ffollow.icount_lines(rep2, spans2, cap_spans=None, cap_runs=None)
+        heads = lambda ls: [l.split()[2] for l in ls if l.startswith("#   structural")]
+        check("c2ffollow: structural spans are listed largest first; past the cap the rest are named and the full "
+              "list (cap_spans=None) has every span (offline)",
+              (heads(capped), "2 more structural span(s)" in capped[-1], heads(full)),
+              (["0x20-0x2f"], True, ["0x20-0x2f", "0x30-0x3f", "0x10-0x1f"]))
 
     finally:
         C.PAIRS[:] = saved[0]
@@ -177,3 +188,18 @@ def c2force_big_offline_tests():
 
 
 c2force_big_offline_tests()
+
+
+def c2ffollow_suggest_tests():
+    _sys.path.insert(0, _os.path.join(HERE, "tools"))
+    import c2ffollow
+    rep = {"suggest": {"runs": [{"run": 2, "line": 5, "verdict": "x87:Schedule", "candidates": [
+        {"verdict": "yes", "what": "w", "name": "name2", "line": 5, "ours": 13, "bdiff": 0, "fixed_runs": [1, 2]},
+        {"verdict": "no", "what": "w", "name": "swap:+", "line": 5, "ours": 12, "bdiff": 5, "fixed_runs": []}]}]}}
+    got = c2ffollow.suggest_lines(rep)
+    check("c2ffollow: icount --suggest edits that helped are listed, the ones that did not are not (offline)",
+          (len(got), "YES name2 L5: insns 13, bdiff 0, runs fixed 2" in got[-1]), (2, True))
+    check("c2ffollow: no suggest data, no lines (offline)", c2ffollow.suggest_lines({}), [])
+
+
+c2ffollow_suggest_tests()

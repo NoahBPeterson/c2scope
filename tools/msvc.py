@@ -147,7 +147,9 @@ def ensure_wine(e):
     rc 0 with no output at all (9 parallel compiles from cold: about one in three rounds; this was the "parallel
     traces come back empty" bug). A bare `wineserver` cannot start on this install ("failed to load l_intl.nls"),
     so the server is started through wine itself. With the server up, `start_keeper` keeps it up. Windows: nothing."""
-    if NATIVE:
+    if NATIVE or os.environ.get("MSVC_ENSURE_WINE") == "0":
+        # (0: a wine wrapper gives each call its own prefix from a pool; a start here would wait for a busy slot
+        # while holding this lock)
         return
     import fcntl
     quiet = dict(env=e, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -158,7 +160,12 @@ def ensure_wine(e):
             PREFIX.mkdir(parents=True)
             subprocess.run(["wineboot", "-i"], start_new_session=True, **quiet)
         if not server_alive():
-            subprocess.run(["wine", "cmd", "/c", "exit"], start_new_session=True, **quiet)
+            # bounded: a start that hangs (a server half-killed under it) held this lock for every later compile
+            # (2026-12-12: 26 parallel feeds stuck 12 minutes behind one `wine cmd /c exit`)
+            try:
+                subprocess.run(["wine", "cmd", "/c", "exit"], start_new_session=True, timeout=120, **quiet)
+            except subprocess.TimeoutExpired:
+                pass
             if KEEP:
                 start_keeper(e)
         elif KEEP and not keeper_pid():
@@ -179,7 +186,7 @@ def run(tool, args, capture=False, timeout=None):
             rc = -9
             out.write(b"\nTIMEOUT: %s ran over %d s\n" % (tool.encode(), timeout))
         out.seek(0)
-        text = out.read().decode("latin-1")
+        text = out.read(1 << 20).decode("latin-1")     # (cl can print gigabytes: Spore 0070aed0, 16 GB in memory)
     if capture:
         return rc, text
     sys.stdout.write(text)

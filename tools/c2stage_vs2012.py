@@ -2,6 +2,10 @@
 """Stage an unpacked Visual C++ 2012 (Update 4/5) for `c2build.py setup --c2 17.00` (docs/c2/port-1700.md).
 
 usage: c2stage_vs2012.py ROOT [--out work/vs2012/stage]
+       c2stage_vs2012.py --x86 ROOT [--out work/vs2012/stage-x86]     for `c2build.py setup --c2 17.00-x86`
+
+--x86 stages the compiler that makes 32-bit code. ROOT is then the same unpacked folder, or any folder with bin/ (cl.exe,
+c2.dll 17.00.61030) and include/: MSVC-2012-Decomp's work/vc11, which its tools/setup.py fetches, will do.
 
 ROOT is the folder Microsoft's ISOs were unpacked into (it holds "Program Files/Microsoft Visual Studio 11.0" and
 "Windows Kits/8.0"). The stage is symbolic links only, in the layout setup
@@ -14,11 +18,48 @@ import argparse, os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def stage_x86(root, out):
+    vs = os.path.join(root, "Program Files", "Microsoft Visual Studio 11.0", "VC")
+    vs = vs if os.path.isdir(vs) else root
+    miss = [p for p in (os.path.join(vs, "bin", "c2.dll"), os.path.join(vs, "include")) if not os.path.exists(p)]
+    if miss:
+        sys.exit("c2stage_vs2012: missing %s" % ", ".join(miss))
+    if os.path.exists(out):
+        sys.exit("c2stage_vs2012: %s exists (remove it to restage)" % out)
+    kit = os.path.join(root, "Windows Kits", "8.0")
+    os.makedirs(os.path.join(out, "vc"))
+    os.makedirs(os.path.join(out, "sdk", "Include"))
+    for d in ("bin", "include", "lib"):
+        if os.path.isdir(os.path.join(vs, d)):
+            os.symlink(os.path.abspath(os.path.join(vs, d)), os.path.join(out, "vc", d))
+        else:
+            os.makedirs(os.path.join(out, "vc", d))                 # no libraries: compiling works, --run does not
+    for sub in ("shared", "um"):
+        d = os.path.join(kit, "Include", sub)
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else ():
+            if not os.path.lexists(os.path.join(out, "sdk", "Include", f)):
+                os.symlink(os.path.abspath(os.path.join(d, f)), os.path.join(out, "sdk", "Include", f))
+    lib = os.path.join(kit, "Lib", "win8", "um", "x86")
+    if os.path.isdir(lib):
+        os.symlink(os.path.abspath(lib), os.path.join(out, "sdk", "Lib"))
+    else:
+        os.makedirs(os.path.join(out, "sdk", "Lib"))
+    ide = os.path.join(root, "Program Files", "Microsoft Visual Studio 11.0", "Common7", "IDE", "msobj110.dll")
+    if os.path.isfile(ide):
+        os.makedirs(os.path.join(out, "vc", "extra"))
+        os.symlink(os.path.abspath(ide), os.path.join(out, "vc", "extra", "msobj110.dll"))
+    print("staged %s; next: uv run tools/c2build.py setup --c2 17.00-x86" % out)
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="c2stage_vs2012.py")
     ap.add_argument("root")
-    ap.add_argument("--out", default=os.path.join(ROOT, "work", "vs2012", "stage"))
+    ap.add_argument("--x86", action="store_true")
+    ap.add_argument("--out")
     a = ap.parse_args(argv)
+    a.out = a.out or os.path.join(ROOT, "work", "vs2012", "stage-x86" if a.x86 else "stage")
+    if a.x86:
+        return stage_x86(a.root, a.out)
     vs = os.path.join(a.root, "Program Files", "Microsoft Visual Studio 11.0", "VC")
     kit = os.path.join(a.root, "Windows Kits", "8.0")
     need = [os.path.join(vs, "bin", "x86_amd64", "c2.dll"), os.path.join(vs, "include"),

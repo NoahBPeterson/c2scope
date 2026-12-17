@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""c2force on cl 17.00 (Visual C++ 2012), both compilers (--c2 17.00: x64 code, --c2 17.00-x86: x86 code): given
+directives of every kind, in one forced compile (docs/c2/c2force.md "cl 17.00"). c2force.py sends a run here when the
+compiler is the x86 one or a line is of a kind its x64 driver (registers, slots, colours, inlining) does not have.
+
+usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--line "KIND FUNC ..."] [--directives FILE]
+                  [--asm-vs ORIG.txt] [--run DRIVER.c[pp]] [--write-directives FILE] [--keep DIR] [--json FILE] [-- <cl args>]
+  --force reg:VAR=REG slot:VAR=OFF corder:A<B cwidth:VAR=N csplit:VAR cjoin:A=B prio:VAR=first|last|N spill:VAR
+          unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
+          ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse
+          what a profile decides: layout:ORDER speed:on|off; lists only: blocks: flowlog: inlinelog:
+  --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
+import argparse
+import collections
+import difflib
+import glob
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import c2trace  # noqa: E402
+import msvc  # noqa: E402
+
+ONE = ("csplit", "spill", "unspill", "swap")                              # KIND:ARG -> KIND FUNC ARG
+TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge", "codemotion", "blockmove", "headmerge",
+       "ftail", "crossjump", "copyprop", "cse")                           # KIND:A=B -> KIND FUNC A B
+LISTS = ("blocks", "flowlog", "inlinelog")                                # nothing forced
+PROFILE = ("layout", "speed")
+KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap")
+X64_DRIVER = {"reg", "slot", "corder", "cwidth", "inline", "inlinelog"}   # c2force.main64's own kinds
+
+
+RESULT = {}     # the run's record for --json (c2force.main writes it)
+
+
+def wanted(argv, arch):
+    """Whether this run is for this driver: the x86 compiler, or a line kind the x64 driver does not have."""
+    if arch != "x64":
+        return True
+    import c2force
+    tool, _ = c2trace.split_cl(argv)
+    kinds = set()
+    for k, x in enumerate(tool):
+        v = tool[k + 1] if k + 1 < len(tool) else ""
+        if x == "--line":
+            return True
+        if x == "--force" or x.startswith("--force="):
+            kinds.add((v if x == "--force" else x[8:]).split(":")[0])
+        if x == "--directives" and os.path.exists(v):
+            kinds |= {ln.split()[0] for ln in c2force.file_lines(v) if ln.split()}
+    return bool(kinds - X64_DRIVER)
+
+
+def line_of(text, f):
+    """--force KIND:ARGS -> the C2FORCE line for function f."""
+    kind, _, arg = text.partition(":")
+    if kind == "scratch":
+        sys.exit("c2force: cl 17.00 has no scratch registers: its temporaries are allocated like variables, so force "
+                 "reg:tN=REG (--force 'reg:*=REG' lists every name)")
+    if kind in LISTS and not arg:
+        return "%s %s" % (kind, f)
+    if kind in PROFILE + ONE and arg:
+        return "%s %s %s" % (kind, f, arg)
+    if kind in TWO:
+        a, eq, b = arg.rpartition("=")
+        if eq and a and b:
+            return "%s %s %s %s" % (kind, f, a, b)
+    if kind == "conv" and "=" in arg:                  # conv:CALLEE=dead=K[,K..] | conv:CALLEE=sse (every call to it)
+        return "conv %s %s" % tuple(arg.split("=", 1))
+    if kind == "sswap" and "=" in arg:
+        return "sswap %s %s %s" % ((f,) + tuple(arg.split("=", 1)))
+    if kind == "corder" and "<" in arg:
+        return "corder %s %s" % (f, " < ".join(x.strip() for x in arg.split("<")))
+    if kind in ("order", "hold"):
+        m = re.fullmatch(r"(\d+):(\d+(?:<\d+)+)", arg)
+        if m:
+            return "%s %s %s %s" % (kind, f, m.group(1), " < ".join(m.group(2).split("<")))
+    sys.exit("c2force: --force %r: want one of\n%s" % (text, __doc__.split("--force ", 1)[1]))
+
+
+def functions(obj):
+    """{name: [(offset, text)]} of a COFF object, operands at relocations replaced by the symbol."""
+    import capstone
+    import pefile  # noqa: F401  (the environment check: the tools' own dependency)
+    import struct
+    b = open(obj, "rb").read()
+    mach, nsec, _, st, ns, oh = struct.unpack_from("<HHIIIH", b, 0)
+    strs = st + 18 * ns
+
+    def text(o):
+        if b[o:o + 4] == b"\0\0\0\0":
+            p = strs + struct.unpack_from("<I", b, o + 4)[0]
+            return b[p:b.index(b"\0", p)].decode("latin-1")
+        return b[o:o + 8].rstrip(b"\0").decode("latin-1")
+    syms, i = {}, 0
+    while i < ns:
+        o = st + 18 * i
+        v, sec, ty, cl, aux = struct.unpack_from("<IhHBB", b, o + 8)
+        syms[i] = (text(o), v, sec, ty, cl)
+        i += 1 + aux
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if mach == 0x8664 else capstone.CS_MODE_32)
+    out = {}
+    for name, val, sec, ty, _cl in syms.values():
+        if sec <= 0 or ty != 0x20:
+            continue
+        h = 20 + oh + 40 * (sec - 1)
+        size, ptr, rp = struct.unpack_from("<III", b, h + 16)
+        nr, = struct.unpack_from("<H", b, h + 32)
+        rel = {}
+        for k in range(nr):
+            a, s, _t = struct.unpack_from("<IIH", b, rp + 10 * k)
+            rel[a] = syms[s][0]
+        end = min([x[1] for x in syms.values() if x[2] == sec and x[3] == 0x20 and x[1] > val] or [size])
+        rows = []
+        for ins in md.disasm(b[ptr + val:ptr + end], 0):
+            r = [n for a, n in rel.items() if ins.address <= a - val < ins.address + ins.size]
+            rows.append((ins.address, ("%s %s" % (ins.mnemonic, ins.op_str)).strip() + ("  ; " + r[0] if r else "")))
+        out[name] = rows
+    return out
+
+
+def compile17(src, cl, keep, lines):
+    """One traced compile with the lines forced (none: stock code) -> (log, object)."""
+    import c2force
+    os.makedirs(keep, exist_ok=True)
+    path = False
+    if lines:
+        path = os.path.join(keep, "c2force.txt")
+        with open(path, "w") as f:
+            f.write("# c2force directives (docs/c2/c2force.md \"cl 17.00\")\n")
+            f.writelines(x + "\n" for x in lines)
+    _, _, rc, out, log = c2trace.run_trace(src, [], cl, keep=keep, quiet=True, func=False, force=path)
+    obj = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".obj")
+    if rc or not os.path.exists(obj) or not os.path.getsize(obj):
+        if path:
+            os.environ["C2FORCE"] = path
+        c2force.compile_failed(out, rc or 1, keep)
+    return log, obj
+
+
+def events(log):
+    """({line index: [(status, text)]}, [the lists' rows])."""
+    ev, rows = collections.defaultdict(list), []
+    for ln in log.splitlines():
+        m = re.match(r"# c2force (\d+) (\S+) ?(.*)$", ln)
+        if m and m.group(2) != "directive":
+            ev[int(m.group(1))].append((m.group(2), m.group(3)))
+        elif re.match(r"# c2force (?:block|flow|inline-\w+) ", ln):
+            rows.append(ln[len("# c2force "):])
+    return ev, rows
+
+
+def expand_sswaps(lines, src, cl, keep, fn):
+    """`sswap FUNC A B` -> two slot lines: each variable at the other's offset in the frame the other lines give. The
+    offsets are the DLL's own list, in its refusal of a slot line that names no element."""
+    log, _ = compile17(src, cl, keep, [x for x in lines if x.split()[0] != "sswap"] + ["slot %s no!such!element 0" % fn])
+    m = re.search(r"missing \(no frame element of that name; the \d+ elements: (.*)\)$", log, re.M)
+    at = [x.rpartition("@")[::2] for x in (m.group(1).split() if m else [])]
+
+    def find(v):
+        hit = [(n, o) for n, o in at if n == v or n.lstrip("_").split("$")[0] == v.lstrip("_").rstrip("$")]
+        if len(hit) != 1:
+            sys.exit("c2force: sswap %s: %s" % (v, "several elements of that name" if hit else "no such frame element (%s)" %
+                                                 " ".join(n for n, _ in at)))
+        return hit[0]
+    out = []
+    for x in lines:
+        f = x.split()
+        if f[0] == "sswap":
+            (a, oa), (b, ob) = find(f[2]), find(f[3])
+            out += ["slot %s %s %s" % (fn, a, ob), "slot %s %s %s" % (fn, b, oa)]
+        else:
+            out.append(x)
+    return out
+
+
+def status(kind, es):
+    """applied / same / refused / bad / not reached, from the DLL's events for one line (the DLL names the kind instead
+    of `applied` for prio, spill and unspill lines: a changed word is an application)."""
+    got = [w for w, _ in es]
+    if not es:
+        return "not reached"
+    if "bad" in got or "unsupported" in got:
+        return "BAD"
+    if "applied" in got or {"prio", "spill", "unspill", "issued"} & set(got):
+        return "applied"
+    return "refused" if "refused" in got else "same" if "same" in got else got[0]
+
+
+def diff_rows(a, b, exact=False):
+    """Rows only on one side, without their offsets; jump targets are ignored unless exact (then symbols are)."""
+    strip = [[re.sub(r"  ; .*", "", t) if exact else re.sub(r"^(j\w+|loop) 0x[0-9a-f]+", r"\1", t) for _, t in x]
+             for x in (a, b)]
+    return [x for x in difflib.unified_diff(strip[0], strip[1], lineterm="", n=0) if x[:1] in "+-" and x[:3] not in
+            ("+++", "---")]
+
+
+def run_both(driver, objs, keep, arch):
+    """Link each object (and DRIVER, unless it is '-': the source has its own main) and run it: [(rc, output)]."""
+    import c2force
+    if arch == "x64":
+        if driver != "-":
+            return c2force.run_check64(driver, objs, keep)
+        libs = ["/LIBPATH:" + c2force.K32, "/NODEFAULTLIB:uuid.lib"]
+    else:                                             # (the 2012 tree has no Windows SDK of its own: the 2005 one's)
+        libs = ["/LIBPATH:" + p for p in glob.glob(os.path.join(c2trace.ROOT, "work", "toolchain", "vs2005*", "SDK", "Lib"))[:1]]
+    d = os.path.join(keep, "run")
+    os.makedirs(d, exist_ok=True)
+    extra = []
+    if driver != "-":
+        extra = [os.path.join(d, "driver.obj")]
+        rc, out = msvc.run("cl", ["/nologo", "/c", "/O2", "/EHsc", "/Fo" + extra[0], os.path.abspath(driver)], capture=True)
+        if rc:
+            sys.exit("c2force: driver compile failed\n" + out[-1500:])
+    res = []
+    for k, o in enumerate(objs):
+        exe = os.path.join(d, "p%d.exe" % k)
+        rc, out = msvc.run("link", ["/nologo", "/OUT:" + exe] + libs + extra + [o], capture=True)
+        if rc:
+            sys.exit("c2force: link failed\n" + out[-1500:])
+        e = msvc.env()
+        msvc.ensure_wine(e)
+        with tempfile.TemporaryFile() as f:
+            p = subprocess.run(([] if msvc.NATIVE else ["wine"]) + [exe], env=e, stdin=subprocess.DEVNULL, stdout=f,
+                               stderr=subprocess.STDOUT, timeout=300)
+            f.seek(0)
+            res.append((p.returncode, f.read().decode("latin-1").replace("\r\n", "\n")))
+    return res
+
+
+def points():
+    """{name: VA} of every place the current build's force table hooks."""
+    f = c2trace.c2build.table()["force"]
+    out = {"reg": f["reg"]["at"], "slot": f["slot"]["at"], "colour": f["slot"]["colour"], "elem": f["slot"]["elem"]["at"],
+           "layout": f["layout"][0], "speed": f["speed"][0], "conv": f["conv"][0], "order": f["order"]["at"],
+           "swap": f["swap"]["at"], "pick": f["sched"]["pick"], "region": f["sched"]["region"]}
+    for k in ("spill", "fpreg"):
+        if f.get(k):
+            out[k] = f[k]["at"]
+    if len(f["conv"]) > 5:
+        out["convend"] = f["conv"][5]
+    out.update({"flow_" + k: v[0] for k, v in f["flow"].items()})
+    out.update({"inline_" + k: f["inline"][k] for k in ("top", "sict", "icgd", "cc", "nodeat") if f["inline"].get(k)})
+    return {k: int(v, 16) for k, v in out.items()}
+
+
+def hookchk(build):
+    """Every force point of a 17.00 build in its pristine c2.dll: whole instructions over the 5 displaced bytes, none of
+    them a call (its return address would be in the stub), and no branch into them. -> problems."""
+    import capstone
+    import pefile
+    import struct
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = build
+    try:
+        from image import Image
+        pe = pefile.PE(Image("c2.dll").path, fast_load=True)
+        pts = points()
+    finally:
+        os.environ.pop("C2_BUILD")
+        if old is not None:
+            os.environ["C2_BUILD"] = old
+    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    probs, inner = [], {}
+    for nm, va in pts.items():
+        n = 0
+        for i in md.disasm(img[va - base:va - base + 32], va):
+            n += i.size
+            if n >= 5:
+                break
+        if n < 5:
+            probs.append("%s: %x does not decode" % (nm, va))
+        inner.update({x: nm for x in range(va + 1, va + n)})
+    sec = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    lo, hi = sec.VirtualAddress, sec.VirtualAddress + sec.Misc_VirtualSize - 6
+    for o in range(lo, hi):
+        b, tg = img[o], None
+        if b in (0xe8, 0xe9):
+            tg = base + o + 5 + struct.unpack_from("<i", img, o + 1)[0]
+        elif b == 0x0f and 0x80 <= img[o + 1] <= 0x8f:
+            tg = base + o + 6 + struct.unpack_from("<i", img, o + 2)[0]
+        if tg in inner:
+            probs.append("%x may branch into %s's displaced bytes (%x)" % (base + o, inner[tg], tg))
+    for nm, va in pts.items():                        # short branches: from whole instructions near the point
+        for back in range(160, 0, -1):
+            seq = list(md.disasm(img[va - back - base:va + 160 - base], va - back))
+            if any(i.address == va for i in seq):
+                break
+        for i in seq:
+            if i.size == 2 and (i.mnemonic[0] == "j" or i.mnemonic.startswith("loop")) and i.op_str.startswith("0x") and \
+                    inner.get(int(i.op_str, 16)) == nm:
+                probs.append("%x branches into %s's displaced bytes" % (i.address, nm))
+    return probs
+
+
+def main(argv):
+    import c2force
+    ap = argparse.ArgumentParser(prog="c2force.py", usage=__doc__.split("usage: ", 1)[1])
+    ap.add_argument("src")
+    ap.add_argument("--func", required=True)
+    ap.add_argument("--force", action="append", default=[])
+    ap.add_argument("--line", action="append", default=[])
+    ap.add_argument("--directives")
+    ap.add_argument("--asm-vs")
+    ap.add_argument("--run")
+    ap.add_argument("--write-directives")
+    ap.add_argument("--keep")
+    ap.add_argument("--json", metavar="FILE")
+    tool, cl = c2trace.split_cl(argv)
+    a = ap.parse_args(tool)
+    arch = c2trace.c2build.get("arch")
+    keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force17_")
+    src = os.path.abspath(a.src)
+    _, obj0 = compile17(src, cl, os.path.join(keep, "base"), [])
+    f0 = functions(obj0)
+    hit = [n for n in f0 if n == a.func or n.lstrip("_") == a.func] or [n for n in f0 if a.func in n]
+    if len(hit) != 1:
+        sys.exit("c2force: --func %r: %s" % (a.func, "several functions: " + " ".join(hit[:8]) if hit else
+                                             "no such function in the object"))
+    fn = hit[0]
+    lines = [line_of(x, fn) for x in a.force] + [re.sub(r"^(\S+) \.(?= |$)", r"\1 " + fn.replace("\\", r"\\"), x)
+                                                 for x in a.line]
+    if a.directives:
+        lines += [re.sub(r"\s#.*", "", x).strip() for x in c2force.file_lines(a.directives)]
+    lines = [x for x in lines if x]
+    if not lines:
+        sys.exit("c2force: nothing to force on cl 17.00 (--force, --line or --directives; --force blocks: lists a "
+                 "function's blocks)")
+    if any(x.split()[0] == "sswap" for x in lines):
+        lines = expand_sswaps(lines, src, cl, os.path.join(keep, "frame"), fn)
+    for x in lines:
+        if x.split()[0] not in KINDS:
+            sys.exit("c2force: %r: no such kind on cl 17.00 (%s)" % (x, " ".join(KINDS)))
+    log, obj1 = compile17(src, cl, os.path.join(keep, "forced"), lines)
+    f1 = functions(obj1)
+    ev, rows = events(log)
+    print("%s  c2 %s (%s code)  %d directive(s)" % (fn, c2trace.c2build.name(), arch, len(lines)))
+    counts, rec = collections.Counter(), []
+    for k, x in enumerate(lines):
+        kind = x.split()[0]
+        st = "list" if kind in LISTS else status(kind, ev.get(k, []))
+        counts[st] += 1
+        rec.append(dict(line=x, status=st, events=[" ".join(e) for e in ev.get(k, [])]))
+        print("  %-12s %s" % (st, x))
+        for w, t in ev.get(k, []):
+            if w != "same" or st == "same":
+                print("      %s %s" % (w, t))
+    for r in rows:
+        if any(x.split()[0] in LISTS for x in lines):
+            print("  " + r)
+    d = diff_rows(f0.get(fn, []), f1.get(fn, []))
+    print("# %s: %d rows changed by the directives; %d other function(s) changed" % (fn, len(d), sum(
+        bool(diff_rows(f0[n], f1.get(n, []))) for n in f0 if n != fn)))
+    orig = None
+    if a.asm_vs:
+        orig = c2force.orig_rows64(a.asm_vs)
+        for tag, f in (("unforced", f0), ("forced", f1)):
+            e = diff_rows(f.get(fn, []), orig, exact=True)
+            print("# %s against the original: %d row(s) differ%s" % (tag, len(e), "" if e else ": MATCH"))
+            for x in e[:20] if tag == "forced" else ():
+                print("#   " + x)
+    ok = not (set(counts) & {"BAD", "refused", "not reached"})
+    if a.run:
+        r = run_both(a.run, [obj0, obj1], keep, arch)
+        same = r[0] == r[1]
+        print("# run: %s (exit %s, %d bytes of output)" % ("the forced program does what the unforced one does" if same else
+                                                         "THE OUTPUTS DIFFER", r[1][0], len(r[1][1])))
+        ok = ok and same
+    if a.write_directives:
+        with open(a.write_directives, "w") as f:
+            f.write("# c2force directives (docs/c2/c2force.md, cl 17.00) for %s\n" % os.path.basename(src))
+            f.writelines(r["line"] + "\n" for r in rec if r["status"] == "applied")
+        print("# directives written to %s" % a.write_directives)
+    RESULT.update(func=fn, c2=c2trace.c2build.name(), lines=rec, changed=len(d), keep=keep,
+                  equal=None if not a.run else same)
+    print(c2force.NOTE)
+    return 0 if ok else 1

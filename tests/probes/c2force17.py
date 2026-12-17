@@ -1,0 +1,82 @@
+# c2force on cl 17.00.61030 (Visual C++ 2012), both compilers: every kind of line applied once (docs/c2/c2force.md
+# "cl 17.00"), the code changed, and the forced program printing what the unforced one prints. tests/data/c2f17: f.cpp,
+# t.cpp, s.cpp, p.c and their drivers. Runs once, whatever C2_BUILD is, when the two traced toolchains are set up.
+import concurrent.futures as _cf, json as _json, re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
+
+# (source, function, --force lines, the status each must have, cl flags more, compilers: 86 / 64 / both)
+_F17 = [
+    ("p.c", "classify", ["layout:0,2,4,6,7,3/1,5"], "applied", "", 0),
+    ("p.c", "classify", ["speed:off"], "applied", "", 0),
+    ("p.c", "classify", ["speed:on"], "applied", "/O1", 0),
+    ("f.cpp", "tm", ["layout:0,2,3,1"], "applied", "", 0),
+    ("f.cpp", "tm", ["layout:*/1"], "applied", "", 0),
+    ("f.cpp", "cm", ["layout:0,4,5,6,1,2,3,7,8,9"], "applied", "", 86),
+    ("f.cpp", "cm", ["layout:0,3,4,5,1,2,6,7,8"], "applied", "", 64),
+    ("f.cpp", "cm", ["layout:*/4,7"], "applied", "", 0),
+    ("t.cpp", "tj", ["layout:*/2,3,5"], "applied", "", 0),
+    ("f.cpp", "tm", ["codemotion:L2=off"], "applied", "", 86),
+    ("f.cpp", "tm", ["codemotion:L2=on"], "applied", "", 64),
+    ("t.cpp", "tj", ["tailmerge:L3,L4=off"], "applied", "", 86),
+    ("t.cpp", "tj", ["tailmerge:L5,L6=on"], "applied", "", 64),
+    ("f.cpp", "in", ["inline:?sq@@YAHH@Z=no"], "applied", "", 0),
+    ("f.cpp", "in", ["inline:?tw@@YAHH@Z=no"], "applied", "", 0),
+    ("t.cpp", "ad", ["swap:3"], "applied", "", 0),
+    ("f.cpp", "sw", ["order:0:13<11"], "applied", "", 64),
+    ("f.cpp", "sw", ["hold:0:2<1"], "applied", "", 64),
+    ("f.cpp", "sw", ["order:0:14<11"], "applied", "", 86),
+    ("f.cpp", "sw", ["hold:0:11<9"], "applied", "", 86),
+    ("f.cpp", "cm", ["spill:s"], "applied", "", 0),
+    ("f.cpp", "cm", ["reg:s=ebp"], "applied", "", 0),
+    ("f.cpp", "cm", ["reg:s=r12d"], "applied", "", 64),
+    ("f.cpp", "cm", ["reg:t173=edx"], "applied", "", 86),
+    ("f.cpp", "cm", ["reg:t220=edx"], "applied", "", 64),
+    ("s.cpp", "cv", ["conv:two=dead=1"], "applied", "", 0),
+    ("s.cpp", "oc", ["cwidth:c1=4"], "applied", "", 86),
+    ("f.cpp", "fp", ["fpreg:s=mem"], "applied", "/O2 /arch:IA32", 86),
+    ("f.cpp", "fp", ["fpreg:b=st"], "applied", "/O2 /arch:IA32", 86),
+    ("i.cpp", "cp", ["cse:L4#2=off"], "applied", "", 0),
+    ("f.cpp", "cm", ["copyprop:L3#2=off"], "applied", "", 0),
+    ("f.cpp", "cm", ["ftail:L9#1=off"], "applied", "", 0),
+    ("i.cpp", "ca", ["inline:big=yes"], "applied", "", 0),
+    ("i.cpp", "ca", ["unspill:b"], "applied", "", 86),
+    ("t.cpp", "un", ["unspill:t140"], "applied", "", 64),
+    ("m.cpp", "sk", ["headmerge:L3#1=off"], "applied", "", 0),
+    ("m.cpp", "sk", ["crossjump:L13#1=off"], "applied", "", 64),
+    ("m.cpp", "fi", ["blockmove:L0#1=off"], "applied", "", 86),
+    ("f.cpp", "cm", ["prio:s=last"], "applied", "", 0),
+    ("s.cpp", "fr", ["corder:v<u"], "applied", "", 0),
+    ("s.cpp", "fr", ["sswap:u=v"], "applied applied", "", 0),
+    ("s.cpp", "sh", ["csplit:d"], "applied", "", 0),
+    ("s.cpp", "sh", ["cjoin:d=a"], "applied", "", 0),
+]
+
+
+def _f17(job):
+    c2, (src, fn, force, want, flags, only) = job
+    D = os.path.join(HERE, "tests", "data", "c2f17")
+    k = _tf.mkdtemp(prefix="c2f17_")
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp") else os.path.join(D, "drv%s.cpp" % src[0])
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
+                 fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
+                ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +
+                (flags or "/O2").split(), capture_output=True, text=True, cwd=HERE,
+                env={x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")})
+    j = _json.load(open(os.path.join(k, "j"))) if os.path.exists(os.path.join(k, "j")) else {}
+    if not j.get("lines"):
+        return "no result: " + (r.stdout + r.stderr)[-300:], 0, False
+    return " ".join(x["status"] for x in j["lines"] if x["status"] != "list"), j["changed"], j["equal"]
+
+
+def c2force17_tests():
+    need = [os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x) for x in ("x86", "x64")]
+    if not all(os.path.isdir(x) for x in need):
+        skip("c2force17", "the traced 17.00 toolchains are not set up (c2build.py setup --c2 17.00-x86 / 17.00)")
+        return
+    jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
+    with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
+        for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):
+            check("c2force17 %s %s %s: applied, code changed, same output" % (c, t[1], " ".join(t[2])),
+                  (got, n > 0, same), (t[3], True, True))
+
+
+c2force17_tests()

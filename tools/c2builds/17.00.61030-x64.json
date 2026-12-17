@@ -13,6 +13,7 @@
  },
  "dll_build": "14.00",
  "arch": "x64",
+ "gen17": true,
  "partial": true,
  "setup": {
   "from": "work/vs2012/stage/vc",
@@ -57,7 +58,10 @@
   "fcoff": "24",
   "fc64": "1",
   "ehop": "579",
-  "ulabop": "59e"
+  "ulabop": "59e",
+  "fqtls": "1",
+  "fwl17": "1",
+  "flim": "1"
  },
  "functions": {
   "@HandleCurrUncolorable@8": [
@@ -1547,6 +1551,12 @@
    682,
    "pdb",
    "?SchmdThroughputCallbacks@@YIHPAVTuple@@@Z"
+  ],
+  "@MscConvertVolatileOps@4": [
+   "974a0",
+   335,
+   "pdb",
+   "?MscConvertVolatileOps@@YIXPAUtagFUNC@@@Z"
   ]
  },
  "probes": {},
@@ -1858,7 +1868,8 @@
    "phys": "113f4",
    "init": "11970",
    "best": "1006a030",
-   "nranges": "s8"
+   "nranges": "s8",
+   "benefit": "7"
   },
   "slot": {
    "kind": "stackpack",
@@ -1890,7 +1901,14 @@
    "sfl6": "a",
    "nnext": "c",
    "colour": "100e1da4",
-   "cthis": "edi"
+   "cthis": "edi",
+   "elem": {
+    "at": "10052ecc",
+    "sym": "ebx",
+    "ret": "ebp+4",
+    "npar": "ebp+10",
+    "this": "esi"
+   }
   },
   "inline": {
    "top": "100969c0",
@@ -1911,7 +1929,159 @@
    ],
    "nodeat": "1010bd2a",
    "nodeloc": "ebx"
-  }
+  },
+  "onethread": [
+   "100f2d3b",
+   "1b8",
+   "100f2d3c",
+   "1"
+  ],
+  "order": {
+   "at": "1006650f",
+   "array": "eax",
+   "nfp": "f6e0"
+  },
+  "sched": {
+   "pick": "100e56eb",
+   "region": "100e5480",
+   "ready": "11420",
+   "entry": "1143c",
+   "exit": "11440",
+   "lex": "3a",
+   "unit": "3e",
+   "fl": "40"
+  },
+  "swap": {
+   "at": "100ac148",
+   "tup": "edi",
+   "fpcls": "5000"
+  },
+  "flow": {
+   "tail": [
+    "100b4e10",
+    -1,
+    "edx",
+    "s1",
+    "-"
+   ],
+   "walk": [
+    "100b4fd8",
+    -1,
+    "ecx",
+    "-",
+    "-"
+   ],
+   "size": [
+    "100b5155",
+    -1,
+    "ebx",
+    "eax",
+    "-"
+   ],
+   "copylim": [
+    "10049331",
+    -1,
+    "ecx",
+    "esi",
+    "-"
+   ],
+   "copy": [
+    "10049345",
+    -1,
+    "edi",
+    "esi",
+    "ebp-14"
+   ],
+   "move": [
+    "10049530",
+    4,
+    "ecx",
+    "edx",
+    "-"
+   ],
+   "jcchead": [
+    "100b4540",
+    8,
+    "ecx",
+    "-",
+    "-"
+   ],
+   "dohead": [
+    "10177ff0",
+    4,
+    "edx",
+    "s1",
+    "-"
+   ],
+   "ftail": [
+    "100b6d60",
+    8,
+    "ecx",
+    "-",
+    "-"
+   ],
+   "cross": [
+    "100b58e0",
+    0,
+    "ecx",
+    "-",
+    "-"
+   ],
+   "cv": [
+    "1005b2e0",
+    0,
+    "ecx",
+    "edx",
+    "-"
+   ],
+   "cantcse": [
+    "10155b20",
+    0,
+    "ecx",
+    "-",
+    "-"
+   ],
+   "cseat": [
+    "10156779",
+    -1,
+    "esi",
+    "eax",
+    "-"
+   ]
+  },
+  "layout": [
+   "1004872a",
+   "edi",
+   "59f",
+   "107fc",
+   "10106390",
+   "101231f0",
+   "10113930",
+   "10111510",
+   "10048440",
+   "1018eaa0",
+   "100a9fd0",
+   "10097a00",
+   "10116930",
+   "100ee420",
+   "10116780",
+   "10101710",
+   "10101770",
+   "101233a0",
+   "10100da0"
+  ],
+  "speed": [
+   "10189c36",
+   "dd08",
+   "ebp-8"
+  ],
+  "conv": [
+   "100e15b0",
+   "1019a320",
+   "50d",
+   "524",
+   "58"
+  ]
  },
  "regnames": {
   "1": "rax",

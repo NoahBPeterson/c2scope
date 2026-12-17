@@ -31,7 +31,26 @@
   "opname": "5103eb78",
   "ehop": "326",
   "ulabop": "34b",
-  "fename": "1"
+  "fename": "1",
+  "fdalloc": "5113f7b0",
+  "fdfgb": "510731e0",
+  "fdnewlab": "5110b9e0",
+  "fdbrl": "51141be0",
+  "fdtmp": "5113e3e0",
+  "fdeqv": "5113e790",
+  "fdprom": "5113eff0",
+  "fdlabop": "33d",
+  "pas_next": "512576cc",
+  "pas_sens": "5124f893",
+  "pas_ndummy": "512576b4",
+  "pas_ugm": "51253ea8",
+  "pas_kgm": "51253eac",
+  "pas_map": "512576e8",
+  "pas_nmap": "512576e4",
+  "pas_sets": "51257704",
+  "pas_bvs": "51257700",
+  "pas_psp": "51253e8c",
+  "pas_ovl": "51254334"
  },
  "functions": {
   "@HandleCurrUncolorable@8": [
@@ -1551,6 +1570,12 @@
    4027,
    "pdb",
    "?WvmFinLowerExcept@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@MscConvertVolatileOps@4": [
+   "be4e0",
+   370,
+   "pdb",
+   "?MscConvertVolatileOps@@YIXPAUtagFUNC@@@Z"
   ]
  },
  "probes": {
@@ -1700,6 +1725,7 @@
    "510637ca=ebx,ebx>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,ebx>0x10"
   ],
   "il_spec": "=g51258400>0>0>4$,g51258400>0>8>0>0x1c%+",
+  "il_func": {"curfunc": "51258400", "flags": "b0", "ebp": "51255a54", "ebx": "51255a4c"},
   "il_default": [
    "@dop2_PreLowerGlobalOpts@4",
    "@dop2_Codegen@4",
