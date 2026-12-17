@@ -4,6 +4,9 @@
   tools/prove_layout.py                    every function marked `layout` or `forced` there
   tools/prove_layout.py 0x1004cd00 ...     these
   tools/prove_layout.py --record ...       write the order into the marker: `// @ 0x1004cd00 forced 0,3,1,4,2`
+  tools/prove_layout.py 0xVA --force layout:ORDER --force reg:*=ecx --record
+                                           byte-exact with these lines: write them all into the marker,
+                                           `forced 0,3,1,5,7,2/4,6; reg * ecx` (not fpreg or conv: docs/acceptance.md)
   tools/prove_layout.py 0x1009cbb0 --force KIND:ARGS [--force ...]      force anything in one function, open ones too,
                                            and say how the result compares with the original (kinds: c2force.py's, see
                                            docs/c2/c2force.md "cl 17.00"; blocks:, flowlog: and inlinelog: only list)
@@ -13,7 +16,7 @@ The order is read off the original: the project's own comparison walks both vers
 instructions, so each of our blocks has a place there. It is forced in c2 (`layout FUNC ORDER`, docs/c2/c2force.md
 "cl 17.00"), nothing else is changed, and the result has to be byte-exact by the project's own check. A block that is only
 a jump has no place of its own: every place for it is tried (at most --tries compiles, 200).
-A function marked `forced` is checked with the order its marker gives, and only that one. Exit status 1: a `forced` marker
+A function marked `forced` is checked with the order and lines its marker gives, and only those. Exit status 1: a `forced` marker
 is not true. Needs the 17.00-x86 compiler set up (docs/c2/c2force.md "cl 17.00", "Setup").
 """
 import argparse
@@ -152,14 +155,16 @@ def prove(image, repo, va, path, keep, tries, given):
             return dict(r, result="no such function without /LTCG")
         state, why = check.judge(image, f, code)
         r.update(symbol=code.name, unforced=state)
-        if state != "layout":
+        order, extra = markers.forced_parts(given) if given else ("", [])
+        if state != "layout" and not extra:
             return dict(r, result="not a layout function in this build: %s" % "; ".join(why[:2]))
         if given:
-            line = "layout %s %s" % (code.name, given)
-            _, o = compile_(repo, path, [line], os.path.join(keep, "forced"))
+            lines = (["layout %s %s" % (code.name, order)] if order else []) + [
+                "%s %s %s" % (x.split()[0], code.name, x.split(None, 1)[1] if " " in x else "") for x in extra]
+            _, o = compile_(repo, path, lines, os.path.join(keep, "forced"))
             c = check.pick(image, o, f)
             e = compare.exact(image, f, c) if c else ["the function is gone"]
-            return dict(r, result="proven" if not e else "NOT TRUE", line=line, order=given, first=e[:2])
+            return dict(r, result="proven" if not e else "NOT TRUE", line="; ".join(lines), order=given, first=e[:2])
         log, _ = compile_(repo, path, ["blocks " + code.name], os.path.join(keep, "blocks"))
         rows = [x.split() for x in c2force17.events(log)[1] if x.startswith("block ")]
         rows = [(int(x[x.index("instrs") + 1]), x[x.index("instrs") + 2]) for x in rows]
@@ -199,7 +204,7 @@ def prove(image, repo, va, path, keep, tries, given):
         return dict(r, result="error: %s %s" % (type(e).__name__, str(e)[-200:]))
 
 
-def force(image, repo, va, path, keep, texts):
+def force(image, repo, va, path, keep, texts, record=False):
     """Any c2force lines in one function: what c2 said to each, and the project's verdict before and after."""
     f = image.by_va[va]
     _, o = compile_(repo, path, [], os.path.join(keep, "base"))
@@ -225,6 +230,23 @@ def force(image, repo, va, path, keep, texts):
         print("%-9s %s%s" % (tag, state.upper(), "" if state == "exact" else ": " + "; ".join(why[:3])))
     if check.judge(image, f, forced)[0] == "differs":
         check.show(image, f, forced)
+    if record:
+        if check.judge(image, f, forced)[0] != "exact":
+            sys.exit("--record: not byte-exact with these lines; the marker is unchanged")
+        order, rest = "", []
+        for x in lines:
+            k, _fn, args = (x.split(None, 2) + [""])[:3]
+            if k == "layout":
+                order = args
+            elif k in c2force17.LISTS:
+                continue
+            elif k not in markers.KINDS:
+                sys.exit("--record: %s changes what the code does or how it is called (docs/acceptance.md); not recorded" % k)
+            else:
+                rest.append((k + " " + args).strip())
+        note = "; ".join(([order] if order else []) + rest)
+        markers.set_state(os.path.join(repo, path), va, "forced", note)
+        print("recorded: // @ 0x%08x forced %s" % (va, note))
     return 0
 
 
@@ -247,7 +269,7 @@ def main():
     if a.force:
         if len(want) != 1 or want[0] not in marks:
             sys.exit("prove_layout: --force takes one address that has a marker in src/")
-        return force(image, repo, want[0], marks[want[0]][2], keep, a.force)
+        return force(image, repo, want[0], marks[want[0]][2], keep, a.force, a.record)
     out = []
     # places() swaps a function of the compare module: one process per function
     with cf.ProcessPoolExecutor(a.jobs, initializer=load, initargs=(repo,)) as ex:
