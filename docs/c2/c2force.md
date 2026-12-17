@@ -3161,14 +3161,19 @@ tools/c2force.py --c2 17.00 SRC.cpp --func F --force 'layout:0,2,4,3/1,5' --run 
 tools/c2force.py --c2 17.00-x86 SRC.cpp --func F --directives F.txt --asm-vs ORIG.txt --write-directives OUT.txt -- /O2
 ```
 
-**Setup.** After the repository's own setup (README.md; the tracing DLL is built with the 2005 compiler):
+**Setup.** Visual C++ 2012 alone will do: neither the 2005 compiler (the repository's `setup.py --vs2005` is for the
+2005 tools) nor a Windows SDK. The tracing DLL is compiled by the x86 cl 17.00; without an SDK it declares the
+Windows functions it uses itself and makes its own kernel32 import library (`c2trace.kernel32_lib`).
 
 ```
-uv run tools/c2stage_vs2012.py ROOT         && uv run tools/c2build.py setup --c2 17.00        # makes x64 code
+uv sync
 uv run tools/c2stage_vs2012.py --x86 ROOT   && uv run tools/c2build.py setup --c2 17.00-x86    # makes x86 code
+uv run tools/c2stage_vs2012.py ROOT         && uv run tools/c2build.py setup --c2 17.00        # makes x64 code
 ```
 
-ROOT is an unpacked Visual C++ 2012 Update 4 or 5; for `--x86` also MSVC-2012-Decomp's `work/vc11`.
+ROOT for `--x86`: MSVC-2012-Decomp's `work/vc11` (its `tools/setup.py` downloads it from Microsoft) or an unpacked
+Visual C++ 2012 Update 4 or 5. For x64: an unpacked Visual C++ 2012, set up after `--x86`, whose cl builds the DLL
+(else the 2005 one, if it is set up). `--run` links programs, which needs the Windows 8 SDK's libraries.
 
 `--run -` links the source alone (it has its own main). Exit status 0: every line applied and the outputs are equal.
 

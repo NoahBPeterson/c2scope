@@ -11,7 +11,7 @@
   "nsec": 6,
   "loadlib": "w"
  },
- "dll_build": "14.00",
+ "dll_build": ["17.00-x86", "14.00"],
  "arch": "x86",
  "gen17": true,
  "partial": true,
@@ -1537,6 +1537,36 @@
    "pdb",
    "?MscConvertVolatileOps@@YIXPAUtagFUNC@@@Z"
   ],
+  "?GoptCantCse@@YIHPAVTuple@@@Z": [
+   "1bebb0",
+   32,
+   "pdb",
+   "?GoptCantCse@@YIHPAVTuple@@@Z"
+  ],
+  "?GoptFindCopyValue@@YIPAVTuple@@PAV1@0@Z": [
+   "9e620",
+   497,
+   "pdb",
+   "?GoptFindCopyValue@@YIPAVTuple@@PAV1@0@Z"
+  ],
+  "?LoptOptimizeLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z": [
+   "bcf00",
+   417,
+   "pdb",
+   "?LoptOptimizeLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "?MscUpdateSeenDynInitializers@@YIXPAUtagFUNC@@@Z": [
+   "1b1a40",
+   24,
+   "pdb",
+   "?MscUpdateSeenDynInitializers@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?SbvGetOrAddNode@@YIPAUtagSBV@@PAUtagBV@@K@Z": [
+   "a2b50",
+   206,
+   "pdb",
+   "?SbvGetOrAddNode@@YIPAUtagSBV@@PAUtagBV@@K@Z"
+  ],
   "@CmdSetNextPos@8": [
    "11ba20",
    48,
@@ -1878,6 +1908,29 @@
    2412,
    "pdb-name",
    "?WvmFinLowerExcept@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?CheckFPStack@@YIXPAUtagTUPLE@@@Z": [
+   "267190",
+   96,
+   "pdb-name",
+   "?CheckFPStack@@YIXPAVTuple@@@Z"
+  ],
+  "?GoptCantCse@@YIHPAUtagTUPLE@@@Z": [
+   "1bebb0",
+   32,
+   "pdb-name",
+   "?GoptCantCse@@YIHPAVTuple@@@Z"
+  ],
+  "?GoptFindCopyValue@@YIPAUtagTUPLE@@PAU1@0@Z": [
+   "9e620",
+   497,
+   "pdb-name",
+   "?GoptFindCopyValue@@YIPAVTuple@@PAV1@0@Z"
+  ],
+  "?RegSimpleAssign@@YIXPAUtagFUNC@@@Z": [
+   "1f4610",
+   23,
+   "contrib"
   ]
  },
  "probes": {},
@@ -2577,5 +2630,30 @@
   "214": "cc_cf",
   "215": "fcw",
   "216": "fcc"
- }
+ },
+ "absent_functions": [
+  "BvBitCount",
+  "FgDFOReorderLoopRecog",
+  "GetReg",
+  "GrgFreeUnusedImmeds",
+  "Half",
+  "LoptSimpleCopyPropagate",
+  "MdmAvoidMOBStalls",
+  "MdmFlexParams",
+  "MscGSMakeProtectedCopy",
+  "MscMergeSort",
+  "MscRVO",
+  "Riscify",
+  "StkColorCmp",
+  "TupAlloc",
+  "TupFindBlock",
+  "TupFree",
+  "TupMakeBranch",
+  "TupMakeCall",
+  "TupMakePragma",
+  "TupMakeQuestion",
+  "TupMakeTmpReg",
+  "TupMakeTmpVar",
+  "TupRemoveLabel"
+ ]
 }

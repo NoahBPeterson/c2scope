@@ -239,7 +239,59 @@ DLL_SRC = r'''/* c2trace.dll: in-process function-entry/exit tracer for c2.dll (
  * Log lines:  E <seq> <depth> <id> eax ecx edx ebx ebp esi edi esp | specs...
  *             X <seq> <depth> <id> eax edx | specs...
  */
+#ifdef C2T_NOSDK      /* no Windows SDK (Visual C++ 2012 from Microsoft's ISO alone): what this file uses of it, x86 */
+#include <stdarg.h>
+typedef unsigned long DWORD; typedef unsigned short WORD; typedef unsigned char BYTE; typedef int BOOL; typedef long LONG;
+typedef void *LPVOID, *PVOID, *HANDLE, *HMODULE, *HINSTANCE; typedef unsigned long ULONG_PTR, SIZE_T;
+#define WINAPI __stdcall
+#define TRUE 1
+#define MAX_PATH 260
+#define DLL_PROCESS_DETACH 0
+#define DLL_PROCESS_ATTACH 1
+#define GENERIC_WRITE 0x40000000
+#define FILE_SHARE_READ 1
+#define CREATE_ALWAYS 2
+#define INVALID_HANDLE_VALUE ((HANDLE)(long)-1)
+#define HEAP_ZERO_MEMORY 8
+#define MEM_COMMIT 0x1000
+#define PAGE_EXECUTE_READWRITE 0x40
+#define EXCEPTION_EXECUTE_HANDLER 1
+#define EXCEPTION_CONTINUE_SEARCH 0
+typedef struct { DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+                 BYTE RegisterArea[80]; DWORD Cr0NpxState; } FLOATING_SAVE_AREA;
+typedef struct { DWORD ContextFlags, Dr0, Dr1, Dr2, Dr3, Dr6, Dr7; FLOATING_SAVE_AREA FloatSave;
+                 DWORD SegGs, SegFs, SegEs, SegDs, Edi, Esi, Ebx, Edx, Ecx, Eax, Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+                 BYTE ExtendedRegisters[512]; } CONTEXT;
+typedef struct _EXCEPTION_RECORD { DWORD ExceptionCode, ExceptionFlags; struct _EXCEPTION_RECORD *ExceptionRecord;
+                 PVOID ExceptionAddress; DWORD NumberParameters; ULONG_PTR ExceptionInformation[15]; } EXCEPTION_RECORD;
+typedef struct { EXCEPTION_RECORD *ExceptionRecord; CONTEXT *ContextRecord; } EXCEPTION_POINTERS;
+typedef struct { PVOID DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore;
+                 ULONG_PTR SpinCount; } CRITICAL_SECTION;
+typedef char c2t_ctx_size[sizeof(CONTEXT) == 716 && sizeof(CRITICAL_SECTION) == 24 ? 1 : -1];
+__declspec(dllimport) PVOID WINAPI AddVectoredExceptionHandler(DWORD, LONG (WINAPI *)(EXCEPTION_POINTERS *));
+__declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE);
+__declspec(dllimport) HANDLE WINAPI CreateFileA(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+__declspec(dllimport) BOOL WINAPI DisableThreadLibraryCalls(HMODULE);
+__declspec(dllimport) void WINAPI InitializeCriticalSection(CRITICAL_SECTION *);
+__declspec(dllimport) void WINAPI EnterCriticalSection(CRITICAL_SECTION *);
+__declspec(dllimport) void WINAPI LeaveCriticalSection(CRITICAL_SECTION *);
+__declspec(dllimport) BOOL WINAPI FlushInstructionCache(HANDLE, const void *, SIZE_T);
+__declspec(dllimport) HANDLE WINAPI GetCurrentProcess(void);
+__declspec(dllimport) DWORD WINAPI GetCurrentThreadId(void);
+__declspec(dllimport) DWORD WINAPI GetEnvironmentVariableA(const char *, char *, DWORD);
+__declspec(dllimport) HMODULE WINAPI GetModuleHandleA(const char *);
+__declspec(dllimport) HANDLE WINAPI GetProcessHeap(void);
+__declspec(dllimport) LPVOID WINAPI HeapAlloc(HANDLE, DWORD, SIZE_T);
+__declspec(dllimport) BOOL WINAPI TerminateProcess(HANDLE, unsigned int);
+__declspec(dllimport) LPVOID WINAPI VirtualAlloc(LPVOID, SIZE_T, DWORD, DWORD);
+__declspec(dllimport) BOOL WINAPI VirtualProtect(LPVOID, SIZE_T, DWORD, DWORD *);
+__declspec(dllimport) BOOL WINAPI WriteFile(HANDLE, const void *, DWORD, DWORD *, void *);
+long __cdecl _InterlockedIncrement(long volatile *);
+#pragma intrinsic(_InterlockedIncrement)
+#define InterlockedIncrement _InterlockedIncrement
+#else
 #include <windows.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5059,6 +5111,58 @@ def _replace(path, data):
     os.replace(tmp, path)
 
 
+def dll_builder():
+    """(build, toolchain root) whose cl compiles c2trace.dll. The table's dll_build is a build or a list of them in
+    order of preference: the first one set up here is used (17.00: its own x86 cl, else 14.00's); none: this build."""
+    db = c2build.get("dll_build")
+    def root(b):
+        r = c2build.ALIASES.get(b, b)
+        return os.path.join(ROOT, "work", "toolchain", "vs2005") if r == c2build.DEFAULT else c2build.toolchain(False, r)
+    if not db:
+        return None, root(c2build.name())
+    for b in ([db] if isinstance(db, str) else db):
+        if os.path.isfile(c2build.tcpath(root(b), "VC", "Bin", "cl.exe")):
+            return b, root(b)
+    sys.exit("c2trace.dll is compiled by cl %s, and none is set up here (tools/c2build.py setup --c2 BUILD)" %
+             " or ".join([db] if isinstance(db, str) else db))
+
+
+def kernel32_lib(root, cl, env, d):
+    """None when the toolchain has kernel32.lib. Else (Visual C++ 2012 from the ISO, no Windows SDK) an import
+    library made here, kept as <root>/c2trace-kernel32.lib: link once without it, take every stdcall symbol the
+    linker misses (DLL_SRC's and the static CRT's kernel32 functions), `lib /DEF` them, then mark each import
+    record "undecorate" (lib names a DEF's `Sleep@4` import "Sleep@4"; Windows exports "Sleep")."""
+    lib = c2build.tcpath(root, "SDK", "Lib")
+    if os.path.isdir(lib) and any(f.lower() == "kernel32.lib" for f in os.listdir(lib)):
+        return None
+    out_lib = os.path.join(root, "c2trace-kernel32.lib")
+    if os.path.isfile(out_lib):
+        return out_lib
+    rc, out = run_tool(cl + ["/link", "/NODEFAULTLIB:kernel32.lib"], trace=False, extra_env=env)
+    syms = sorted(set(re.findall(r"unresolved external symbol (?:__imp_)?_(\w+@\d+)", out)))
+    if not syms:
+        sys.exit("no kernel32.lib in %s, and the linker names no missing function:\n%s" % (lib, out))
+    dfile = os.path.join(d, "kernel32.def")
+    open(dfile, "w").write("LIBRARY kernel32.dll\nEXPORTS\n" + "".join("  %s\n" % x for x in syms))
+    tmp = os.path.join(d, "kernel32.lib")
+    # link /LIB: the x86 bin/ that MSVC-2012-Decomp's setup unpacks has no lib.exe
+    rc, out = run_tool(["--tool", "link", "/LIB", "/nologo", "/MACHINE:X86", "/DEF:" + dfile, "/OUT:" + tmp], trace=False,
+                       extra_env=env)
+    if rc or not os.path.isfile(tmp):
+        sys.exit("lib /DEF for kernel32.lib failed:\n" + out)
+    b = bytearray(open(tmp, "rb").read())
+    i = 8                                      # "!<arch>\n", then 60-byte member headers
+    while i + 60 <= len(b):
+        size, m = int(b[i + 48:i + 58].decode().strip()), i + 60
+        if b[m:m + 4] == b"\0\0\xff\xff":          # a short import record: name type in bits 2-4 of the word at +18
+            w = int.from_bytes(b[m + 18:m + 20], "little")
+            b[m + 18:m + 20] = ((w & ~(7 << 2)) | (3 << 2)).to_bytes(2, "little")
+        i = m + size + (size & 1)
+    _replace(out_lib, bytes(b))
+    print("made %s: %d kernel32 functions (no Windows SDK here)" % (os.path.relpath(out_lib, ROOT), len(syms)))
+    return out_lib
+
+
 def install():
     if not os.path.isdir(TRACE):
         sys.exit("missing %s: cp -RL work/toolchain/vs2005 work/toolchain/vs2005-trace" % TRACE)
@@ -5069,10 +5173,17 @@ def install():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         src = os.path.join(d, "c2trace.c")
         open(src, "w").write(DLL_SRC)
-        db = c2build.get("dll_build")         # a cross compiler (17.00 x64) builds c2trace.dll with an x86 cl
-        rc, out = run_tool(["/nologo", "/O2", "/MT", "/LD", "/W2", src, "/Fo" + os.path.join(d, "c2trace.obj"),
-                            "/Fe" + os.path.join(d, "c2trace.dll")], trace=False,
-                           extra_env={"C2_BUILD": db} if db else None)
+        db, root = dll_builder()              # a cross compiler (17.00 x64) builds c2trace.dll with an x86 cl
+        env = {"C2_BUILD": db} if db else None
+        cl = ["/nologo", "/O2", "/MT", "/LD", "/W2", src, "/Fo" + os.path.join(d, "c2trace.obj"),
+              "/Fe" + os.path.join(d, "c2trace.dll")]
+        inc = c2build.tcpath(root, "SDK", "Include")
+        if not any(os.path.isfile(c2build.tcpath(inc, *w)) for w in (("windows.h",), ("um", "windows.h"))):
+            cl.insert(1, "/DC2T_NOSDK")       # VC++ 2012 from the ISO alone: DLL_SRC declares what it uses
+        k32 = kernel32_lib(root, cl, env, d)
+        if k32:
+            cl += ["/link", "/NODEFAULTLIB:kernel32.lib", k32]
+        rc, out = run_tool(cl, trace=False, extra_env=env)
         if rc:
             sys.exit(out)
         _replace(os.path.join(TBIN, "c2trace.dll"), open(os.path.join(d, "c2trace.dll"), "rb").read())

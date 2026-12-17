@@ -318,6 +318,42 @@
    0,
    "near",
    "loose 0.77; node in ebp, the operand-list sort at 0x899fb (return 0x89a00), returns the node"
+  ],
+  "@MscConvertVolatileOps@4": [
+   "7de19",
+   360,
+   "near",
+   "index row (explored), not traced"
+  ],
+  "BvBitCount": [
+   "20830",
+   152,
+   "explored",
+   "BvBitCount"
+  ],
+  "GoptCantCse": [
+   "45f12",
+   38,
+   "explored",
+   "GoptCantCse"
+  ],
+  "GoptFindCopyValue": [
+   "4959b",
+   1648,
+   "explored",
+   "GoptFindCopyValue"
+  ],
+  "MscUpdateSeenDynInitializers": [
+   "79c7b",
+   77,
+   "explored",
+   "MscUpdateSeenDynInitializers"
+  ],
+  "SbvGetOrAddNode": [
+   "20ea2",
+   54,
+   "explored",
+   "SbvGetOrAddNode"
   ]
  },
  "partial": true,
@@ -662,6 +698,7 @@
   "BuildLiveOnEntryAndExitSets",
   "CanExtendLifetime",
   "CgiFinalLowerHardIntrin",
+  "CheckFPStack",
   "CmdProcessBytePressure",
   "CmdSetNextPos",
   "CmdSubstDef",
@@ -769,6 +806,7 @@
   "LoptInitFunc",
   "LoptLinearFunctionTestReplace",
   "LoptOptimizeLandingPadPhase1",
+  "LoptOptimizeLoop",
   "LoptRemoveEmptyLoop",
   "LoptSimpleCopyPropagate",
   "LoptStrengthReduce",

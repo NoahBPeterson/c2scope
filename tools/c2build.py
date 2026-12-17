@@ -16,7 +16,8 @@ A non-default build is described by tools/c2builds/<build>.json:
                           section-aligned on disk), nsec (number of sections, default 5), loadlib "w" (the IAT slot
                           is LoadLibraryW: the cave passes a UTF-16 name; cl 17.00 imports no LoadLibraryA)
   dll_build               optional: the build whose cl compiles c2trace.dll (a cross compiler's own cl makes a DLL
-                          for its target, which its 32-bit c2.dll cannot load: 17.00 x64 uses "14.00")
+                          for its target, which its 32-bit c2.dll cannot load), or a list: the first one set up here
+                          (17.00 and 17.00-x86: ["17.00-x86", "14.00"], so VS2012 alone will do)
   setup                   optional defaults of `setup`: {"from", "sdk", "sal"} directories relative to the repository
   dll                     c2trace.dll settings written to the trace config: regname, opname (hex VAs) and tuple /
                           symbol layout overrides (see DLL_SRC in c2trace.py, directive `set`)
@@ -489,9 +490,6 @@ def setup(argv):
     # every c2 function a shipped tool hooks must come from the table itself: a fresh setup has no full index
     # (2026-12: 13.10.3052's regmap / icount failed with "no c2 function @RewriteAsReal@4" without it)
     bad = names_report()
-    if bad and t.get("partial"):                 # 17.00-x86: c2force only (docs/c2/c2force.md "cl 17.00")
-        print("c2 %s: set up for c2force; the other tools are not ported to it" % name())
-        return
     if bad:
         sys.exit("setup: " + "\n".join(bad) + "\nthe tools that hook these fail with \"no c2 function ...\"; "
                  "this is a bug in the release (report it), not in the setup")

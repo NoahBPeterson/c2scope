@@ -1455,6 +1455,36 @@
    370,
    "high",
    "sig 1.00 from 6030 rva 155b0e"
+  ],
+  "@BvBitCount@4": [
+   "b380c",
+   85,
+   "sig",
+   "@BvBitCount@4"
+  ],
+  "@CheckFPStack@4": [
+   "122289",
+   697,
+   "sig",
+   "@CheckFPStack@4"
+  ],
+  "@GoptCantCse@4": [
+   "95d1f",
+   17,
+   "calls",
+   "@GoptCantCse@4"
+  ],
+  "@GoptFindCopyValue@8": [
+   "61e41",
+   208,
+   "calls",
+   "@GoptFindCopyValue@8"
+  ],
+  "@SbvGetOrAddNode@8": [
+   "59f2c",
+   61,
+   "sig",
+   "@SbvGetOrAddNode@8"
   ]
  },
  "probes": {
@@ -2058,11 +2088,13 @@
   "GrgFreeUnusedImmeds",
   "LateGlobalOptimize",
   "LoFinishFinalLower",
+  "LoptOptimizeLoop",
   "MscAvoidStoreForwardStalls",
   "MscConvertVolatileOps",
   "MscGSMakeProtectedCopy",
   "MscRVO",
   "MscRVOProcessFunc",
+  "MscUpdateSeenDynInitializers",
   "NColFoldTooCheap",
   "NColor",
   "RegSimpleAssignBody",

@@ -11,7 +11,7 @@
   "nsec": 6,
   "loadlib": "w"
  },
- "dll_build": "14.00",
+ "dll_build": ["17.00-x86", "14.00"],
  "arch": "x64",
  "gen17": true,
  "partial": true,
@@ -1557,6 +1557,36 @@
    335,
    "pdb",
    "?MscConvertVolatileOps@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?GoptCantCse@@YIHPAVTuple@@@Z": [
+   "155b20",
+   32,
+   "contrib",
+   "?GoptCantCse@@YIHPAVTuple@@@Z"
+  ],
+  "?GoptFindCopyValue@@YIPAVTuple@@PAV1@0@Z": [
+   "5b2e0",
+   497,
+   "contrib",
+   "?GoptFindCopyValue@@YIPAVTuple@@PAV1@0@Z"
+  ],
+  "?LoptOptimizeLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z": [
+   "15d8c0",
+   417,
+   "contrib",
+   "?LoptOptimizeLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "?MscUpdateSeenDynInitializers@@YIXPAUtagFUNC@@@Z": [
+   "4dad0",
+   24,
+   "contrib",
+   "?MscUpdateSeenDynInitializers@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?SbvGetOrAddNode@@YIPAUtagSBV@@PAUtagBV@@K@Z": [
+   "55a30",
+   196,
+   "contrib",
+   "?SbvGetOrAddNode@@YIPAUtagSBV@@PAUtagBV@@K@Z"
   ]
  },
  "probes": {},
@@ -2451,8 +2481,10 @@
  "absent_functions": [
   "AddStackElement",
   "BuildLiveOnEntryAndExitSets",
+  "BvBitCount",
   "CanExtendLifetime",
   "CgiFinalLowerHardIntrin",
+  "CheckFPStack",
   "CmdProcessBytePressure",
   "CmdSetNextPos",
   "CmdSubstDef",

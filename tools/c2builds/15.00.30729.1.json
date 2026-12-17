@@ -1576,6 +1576,48 @@
    370,
    "pdb",
    "?MscConvertVolatileOps@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?BvBitCount@@YIK_K@Z": [
+   "265b0",
+   181,
+   "contrib",
+   "?BvBitCount@@YIK_K@Z"
+  ],
+  "?CheckFPStack@@YIXPAUtagTUPLE@@@Z": [
+   "1d2890",
+   98,
+   "contrib",
+   "?CheckFPStack@@YIXPAUtagTUPLE@@@Z"
+  ],
+  "?GoptCantCse@@YIHPAUtagTUPLE@@@Z": [
+   "6fd50",
+   32,
+   "contrib",
+   "?GoptCantCse@@YIHPAUtagTUPLE@@@Z"
+  ],
+  "?GoptFindCopyValue@@YIPAUtagTUPLE@@PAU1@0@Z": [
+   "70b40",
+   1923,
+   "contrib",
+   "?GoptFindCopyValue@@YIPAUtagTUPLE@@PAU1@0@Z"
+  ],
+  "?LoptOptimizeLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z": [
+   "56b50",
+   420,
+   "contrib",
+   "?LoptOptimizeLoop@@YIXPAUtagLOOP@@PAUtagFUNC@@@Z"
+  ],
+  "?MscUpdateSeenDynInitializers@@YIXPAUtagFUNC@@@Z": [
+   "bfe60",
+   74,
+   "contrib",
+   "?MscUpdateSeenDynInitializers@@YIXPAUtagFUNC@@@Z"
+  ],
+  "?SbvGetOrAddNode@@YIPAUtagSBV@@PAUtagBV@@K@Z": [
+   "26bf0",
+   73,
+   "contrib",
+   "?SbvGetOrAddNode@@YIPAUtagSBV@@PAUtagBV@@K@Z"
   ]
  },
  "probes": {
@@ -1725,7 +1767,12 @@
    "510637ca=ebx,ebx>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,ebx>0x10"
   ],
   "il_spec": "=g51258400>0>0>4$,g51258400>0>8>0>0x1c%+",
-  "il_func": {"curfunc": "51258400", "flags": "b0", "ebp": "51255a54", "ebx": "51255a4c"},
+  "il_func": {
+   "curfunc": "51258400",
+   "flags": "b0",
+   "ebp": "51255a54",
+   "ebx": "51255a4c"
+  },
   "il_default": [
    "@dop2_PreLowerGlobalOpts@4",
    "@dop2_Codegen@4",
