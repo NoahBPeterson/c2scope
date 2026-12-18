@@ -18,6 +18,21 @@ import argparse, os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _link(src, dst):
+    """symlink; without the symlink right (Windows, no Developer Mode): a junction for a directory, a copy for a file."""
+    try:
+        os.symlink(src, dst, target_is_directory=os.path.isdir(src))
+    except OSError:
+        if os.name != "nt":
+            raise
+        if os.path.isdir(src):
+            import _winapi
+            _winapi.CreateJunction(os.path.abspath(src), dst)
+        else:
+            import shutil
+            shutil.copyfile(src, dst)
+
+
 def stage_x86(root, out):
     vs = os.path.join(root, "Program Files", "Microsoft Visual Studio 11.0", "VC")
     vs = vs if os.path.isdir(vs) else root
@@ -31,23 +46,23 @@ def stage_x86(root, out):
     os.makedirs(os.path.join(out, "sdk", "Include"))
     for d in ("bin", "include", "lib"):
         if os.path.isdir(os.path.join(vs, d)):
-            os.symlink(os.path.abspath(os.path.join(vs, d)), os.path.join(out, "vc", d))
+            _link(os.path.abspath(os.path.join(vs, d)), os.path.join(out, "vc", d))
         else:
             os.makedirs(os.path.join(out, "vc", d))                 # no libraries: compiling works, --run does not
     for sub in ("shared", "um"):
         d = os.path.join(kit, "Include", sub)
         for f in sorted(os.listdir(d)) if os.path.isdir(d) else ():
             if not os.path.lexists(os.path.join(out, "sdk", "Include", f)):
-                os.symlink(os.path.abspath(os.path.join(d, f)), os.path.join(out, "sdk", "Include", f))
+                _link(os.path.abspath(os.path.join(d, f)), os.path.join(out, "sdk", "Include", f))
     lib = os.path.join(kit, "Lib", "win8", "um", "x86")
     if os.path.isdir(lib):
-        os.symlink(os.path.abspath(lib), os.path.join(out, "sdk", "Lib"))
+        _link(os.path.abspath(lib), os.path.join(out, "sdk", "Lib"))
     else:
         os.makedirs(os.path.join(out, "sdk", "Lib"))
     ide = os.path.join(root, "Program Files", "Microsoft Visual Studio 11.0", "Common7", "IDE", "msobj110.dll")
     if os.path.isfile(ide):
         os.makedirs(os.path.join(out, "vc", "extra"))
-        os.symlink(os.path.abspath(ide), os.path.join(out, "vc", "extra", "msobj110.dll"))
+        _link(os.path.abspath(ide), os.path.join(out, "vc", "extra", "msobj110.dll"))
     print("staged %s; next: uv run tools/c2build.py setup --c2 17.00-x86" % out)
 
 
@@ -73,22 +88,22 @@ def main(argv):
     os.makedirs(os.path.join(a.out, "sdk", "Include"))
     for name, src in (("bin", os.path.join(vs, "bin", "x86_amd64")), ("include", os.path.join(vs, "include")),
                       ("lib", os.path.join(vs, "lib", "amd64"))):
-        os.symlink(os.path.abspath(src), os.path.join(a.out, "vc", name))
+        _link(os.path.abspath(src), os.path.join(a.out, "vc", name))
     n = 0
     for sub in ("shared", "um"):
         d = os.path.join(kit, "Include", sub)
         for f in sorted(os.listdir(d)):
             dst = os.path.join(a.out, "sdk", "Include", f)
             if not os.path.lexists(dst):
-                os.symlink(os.path.abspath(os.path.join(d, f)), dst)
+                _link(os.path.abspath(os.path.join(d, f)), dst)
                 n += 1
-    os.symlink(os.path.abspath(os.path.join(kit, "Lib", "win8", "um", "x64")), os.path.join(a.out, "sdk", "Lib"))
+    _link(os.path.abspath(os.path.join(kit, "Lib", "win8", "um", "x64")), os.path.join(a.out, "sdk", "Lib"))
     ide = os.path.join(a.root, "Program Files", "Microsoft Visual Studio 11.0", "Common7", "IDE")
     extra = [f for f in ("msobj110.dll",) if os.path.isfile(os.path.join(ide, f))]   # link /LTCG loads it
     if extra:
         os.makedirs(os.path.join(a.out, "vc", "extra"))
         for f in extra:
-            os.symlink(os.path.abspath(os.path.join(ide, f)), os.path.join(a.out, "vc", "extra", f))
+            _link(os.path.abspath(os.path.join(ide, f)), os.path.join(a.out, "vc", "extra", f))
     print("staged %s (%d SDK headers); next: uv run tools/c2build.py setup --c2 17.00" % (a.out, n))
 
 

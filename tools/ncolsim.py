@@ -2474,12 +2474,27 @@ def _pw_relist(f, g):
     return g
 
 
+def _fpflag(f, edits):
+    """`fpflag:on` / `fpflag:off`: FUNC+0xe4 & 0x80 set / cleared (a float-typed leaf anywhere in the function; the
+    f4decomp 0x141f79da0 lever, 2026-12-18): NColMdAdjustPriority then does not / does move the hottest int global
+    to the head of the int locals (order_of's no_adjust)."""
+    for e in edits:
+        if e == "fpflag:on":
+            return dict(f, no_adjust=True)
+        if e == "fpflag:off":
+            return dict(f, no_adjust=False)
+    return f
+
+
 def predict(f, edits, watch=None):
     """{short name: register} the model gives after the edits: +app / -app / prio (whatif's priorities) and index /
     before (lifetime-index order, the tie-break), from the traced start of `f` (simulate)."""
     w = whatif_edits(edits)
     g = with_live(with_index(f, edits), edits)
+    g = _fpflag(g, edits)
     lists, lp = lists_after(g, w)
+    if lists is None and any(e.startswith("fpflag:") for e in edits):
+        lists = traced_lists(g)
     pm = edited_prio(g, w) if w else None
     if lp:
         pm = dict(pm or {}, **lp)
@@ -2524,6 +2539,7 @@ def predict_il(g, edits):
     model's priority by the formula's difference; bucket / before / index / live as in predict."""
     w = whatif_edits(edits)
     h = with_live(with_index(g, edits), edits)
+    h = _fpflag(h, edits)
     lists, lp = lists_after(h, w)
     pm = dict(h.get("prio_of") or {})
     if w:
@@ -2614,6 +2630,29 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
                     singles.append(["-app:%s:%d:%d" % (v, b, n)])
         if klass(c) == "int":
             singles.append(["bucket:%s=aggr" % v])
+    # a named LOCAL candidate's priority is nTuples - its length (no appearance term): the source lever is its live
+    # range (declared / first used later or earlier, a copy nearer its uses). prio:V=N just past each neighbour of
+    # the same register class within 8 (f4decomp 0x1401f4e50: fX / fY at 288 / 291 around s991 at 290, 2026-12-18)
+    try:
+        lp = [(short(c["name"]), traced_prio(f, short(c["name"])), klass(c)) for c in cands
+              if named(short(c["name"])) and c.get("ranges") and blockof(stg, c["first"]) == blockof(stg, c["last"])]
+        allp = [(short(c["name"]), traced_prio(f, short(c["name"])), klass(c)) for c in cands]
+        seen_p = set()
+        for v, pv, kv in lp:
+            if pv is None:
+                continue
+            for w, pw_, kw in allp:
+                if w == v or pw_ is None or kw != kv or abs(pw_ - pv) > 8:
+                    continue
+                for q in (pw_ + 1, pw_ - 1):
+                    e = "prio:%s=%d" % (v, q)
+                    if q != pv and e not in seen_p:
+                        seen_p.add(e)
+                        singles.append([e])
+    except Exception:                                    # noqa: BLE001
+        pass
+    # the float flag (no hoist of the hottest int global): one edit for the whole function
+    singles.append(["fpflag:off" if (g or f).get("no_adjust") else "fpflag:on"])
     # equal priorities: the lifetime index decides (first reference earlier: a statement or declaration moved up);
     # two lifetimes tied to one register with preference windows: the index orders that register's window list
     # (_pw_relist: which windows the order walk sees)
