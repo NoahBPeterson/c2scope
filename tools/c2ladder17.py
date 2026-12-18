@@ -16,7 +16,10 @@ and compares each compile with the original:
 
 Each region (N bytes of the original, default 256: R0 = +0x0..+0xff, ..) gets the class of the first rung at which it
 has no edit left. A region still different on the last rung is **schedule** when it holds the same instructions as the
-original in another order (same multiset after the forcing: an `order` / `hold` matter, or c2's own scheduler), and
+original in another order (same multiset after the forcing: an `order` / `hold` matter, or c2's own scheduler);
+**register / slot (not forced)** when only registers or stack offsets differ; **regalloc-open** (from Michael
+Schwarz's c2ladder) when the same mnemonics come in the same order and only operands differ beyond that (a constant,
+an immediate where the original has a register: often a value the allocator rematerialised); and
 **structural** otherwise (inlining shape, a branch or block, a frame or an instruction that is not there: a source
 change). The edit counts per rung are printed so a region that gets better but not exact shows too.
 
@@ -238,7 +241,9 @@ def main(argv):
                 cls = "slot (not forced)"
             elif list(map(lambda t: mask_disp(mask_regs(t)), mine)) == list(map(lambda t: mask_disp(mask_regs(t)), theirs)):
                 cls = "register+slot (not forced)"
-            else:
+            elif list(map(kind, mine)) == list(map(kind, theirs)):
+                cls = "regalloc-open"            # the same mnemonics in the same order: constants or operand kinds
+            else:                                # differ too (an immediate where the original has a register, ..)
                 cls = "structural"
         print("R%-5d +0x%04x-0x%04x " % (rg, rg * a.region, (rg + 1) * a.region - 1) +
               " ".join("%8d" % c for c in counts) + "  " + cls)
@@ -247,7 +252,8 @@ def main(argv):
     print("class = the first rung with no edit left in the region. Still different on the last rung: schedule = the "
           "same instructions in another order; register / slot (not forced) = the same instructions but for registers "
           "/ stack offsets, which the oracle did not derive (often the knock-on of a structural change elsewhere: fix "
-          "that first); structural = a source change (shape, branch, frame, instruction). Oracle only: forced "
+          "that first); regalloc-open = the same mnemonics in the same order, operands differing in more than registers "
+          "and slots (a constant, or an immediate where the original has a register); structural = a source change (shape, branch, frame, instruction). Oracle only: forced "
           "compiles are never a match.")
     if a.json:
         json.dump(dict(func=a.func, directives=lines, rungs=dict(rungs), regions=out), open(a.json, "w"), indent=1)

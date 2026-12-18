@@ -66,7 +66,7 @@ def match_brace(text, i):
 
 
 DEF = re.compile(r"(?:(\w+)\s*::\s*)?(~?\w+|operator\s*(?:\(\)|\[\]|new\b|delete\b|[-+*/%^&|~!=<>,]+))\s*"
-                 r"\(([^;{}()]*(?:\([^()]*\)[^;{}()]*)*)\)\s*(?:const\s*)?(?::[^{;]*)?\{")
+                 r"\(([^;{}()]*(?:\([^()]*\)[^;{}()]*)*)\)\s*(?:const\s*)?(?:(?:throw\s*\(\s*\)|noexcept)\s*)?(?::[^{;]*)?\{")
 # MSVC's operator codes (`??4Class@@` is Class::operator=), the name as functions() spells it (spaces removed)
 OPCODES = {"2": "new", "3": "delete", "4": "=", "5": ">>", "6": "<<", "7": "!", "8": "==", "9": "!=", "A": "[]",
            "C": "->", "D": "*", "E": "++", "F": "--", "G": "-", "H": "+", "I": "&", "J": "->*", "K": "/", "L": "%",
@@ -102,6 +102,9 @@ def body_of(text, func_decorated):
     t = re.match(r"\?(\w+)@\?\$(\w+)@", func_decorated)            # ?Name@?$Class@<args>@@: a class template's member
     if t:
         name, cls = t.group(1), t.group(2)
+    a = re.match(r"\?(\w+)@\?A0x[0-9a-fA-F]+@", func_decorated)  # ?Name@?A0x1234abcd@@..: anonymous namespace
+    if a:
+        name, cls = a.group(1), None
     o = re.match(r"\?\?(_[0-6]|[2-9A-Z])(?:\?\$)?(\w+)@", func_decorated)  # ??4Class@@ / ??4?$Tmpl@..: operator=
     if o and o.group(1) in OPCODES:
         name, cls = "operator" + OPCODES[o.group(1)], o.group(2)

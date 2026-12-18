@@ -693,6 +693,13 @@ def gen_pad(c):
                    [(open_, open_, " " + " ".join("int em_u%d = 0;" % q for q in range(n)))], "", dict(i=0, n=n))
         yield ("pad.noinit.top", "unused `int em_u;` at the function's start", [(open_, open_, " int em_u0;")], "",
                dict(i=0, n=1))
+        # a scalar float leaf anywhere disables NColMdAdjustPriority's hoist of the top int global (ncolor.md
+        # 12.4; one x64 near-miss matched with it), and a one-member struct local is coloured before the int
+        # candidates (ncolor.md 12.1); the int pads above can produce neither
+        yield ("pad.float.top", "unused `float em_f = 0.0f;` at the function's start",
+               [(open_, open_, " float em_f0 = 0.0f; (void)em_f0;")], "", dict(i=0, n=1))
+        yield ("pad.struct1.top", "unused one-member struct `struct { int v; } em_s;` at the function's start",
+               [(open_, open_, " struct em_S1 { int v; } em_s0; em_s0.v = 0; (void)em_s0;")], "", dict(i=0, n=1))
     for k, st in enumerate(B.starts):
         if B.paren[st] or B.toks[st][0] in ("case", "default", "else", "}"):
             continue
