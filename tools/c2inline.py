@@ -108,7 +108,7 @@ def main(argv):
     bh = BUILD_HOOKS.get(c2build.name())
     if not c2build.name().startswith("13.10") and not bh:
         sys.exit("c2inline: 13.10 and 13.00.9466 builds only (C2_BUILD=13.10.3052 / 13.10.3077 / 13.00.9466); 14.00: "
-                 "work/scratch/inline/hooks.sh")
+                 "work/scratch/inline/hooks.sh"; 17.00 x64: c2inline17.py)
     cf = c2trace.curfunc_va()
     pr = bh["probes"] if bh else find_probes(os.path.join(c2trace.TBIN, "c2.dll"))
     hooks = ["@Inline@4=g%s>0>0>4$" % cf,          # hook order is the log's hook index (parsed below)

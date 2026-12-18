@@ -597,6 +597,43 @@ order of decisions, read in the code and traced on tests/data/c2force/inline64.c
 
 ---
 
+## cl 17.00 x64: `tools/c2inline17.py` (2026-12-18)
+
+`C2_BUILD=17.00.61030-x64 uv run tools/c2inline17.py SRC [--func F] [--callee C] -- /O2 ..` prints one row per call
+site c2 weighed, with the numbers that decided it and a **flips if** line: how far the deciding input is from the other
+verdict. Read from the code of the x86-hosted x64 `c2.dll` 17.00.61030 (`ShouldInlineCallTuple` 0x1010bc30,
+`InlCallGraphDecision` 0x1010af70); the limits are logged from the compile's own constants block (thread block
++0xeadc..), so `/Ob`, `/Os` or LTCG settings show up as different limits rather than wrong answers. **[C]** on the probes
+below; the order of the tests:
+
+1. `__forceinline` (callee SYMBOL+0x5c bit 0x2000): inline, nothing else is asked.
+2. Depth above the limit (ShouldInlineCallTuple's first two stack arguments): a call.
+3. The callee has no call-graph node yet (SYMBOL+0x58 is 0: its body is compiled later): a call if the caller's size
+   so far (+0xeadc) is above 35000, else inline iff c1xx's IL size (SYMBOL+0x60) is at most max(IL limit, 40).
+4. The caller's size so far above 70000: a call.
+5. The cost model (InlCallGraphDecision). `size` (InlExtractFuncSize); above SizeLimit (32) the caller's and callee's
+   growth are added when together they pass 9000 (bloat). `c` = size minus InlBenefit's savings; **c > 900** (13.10: 450)
+   is a call. `d` = c minus weighted benefit terms; **d < SizeLimit + 5 (37)** inlines at once. `d'` = d plus
+   size·loop/254 over a constant (the callee's loop share, FUNC node byte +0xf0). `w` = the call block's weight (1e8 is
+   straight line). `v = (d'·1e8/w + (D-1)·d') / D` with **D = 10 when w ≤ 1e8, 3 when hotter**; **v < SpeedLimit (100)**
+   inlines (13.10: 74).
+6. **The hot-site rule** (0x1010b278..0x1010b304, new against 13.10): when v ≥ 100 but the block is hotter than
+   straight line (w > 1e8), the site is in the function being compiled (not nested in an inlinee), the caller's growth
+   so far (+0xeae0) is under 80, and no other caller of the callee grew by more than 5, v is set to SpeedLimit - 1: inline.
+
+**Why one of two identical calls inlines and the other not** (the usual question): the inputs that differ between two
+sites of the same callee are the block weight `w`, the caller's growth (it rises with every site already inlined, in
+the order c2 visits them) and the depth. Probe (`/O2`): a 228-byte constructor called three times, in straight-line
+code (w 1), in a loop (w 5) and in an `if` arm after the loop (w 2.5): v = 155 / 113 / 124, all ≥ 100. The loop site
+inlines by the hot-site rule (growth 0); that raises the caller's growth to 120, so the `if`-arm site, hot as well, no
+longer qualifies and stays a call; the straight-line site is a call. The same callee at 141 bytes (v 68 / 49 / 54)
+inlines everywhere. Source levers that follow: move a site into or out of a loop (w), change which sites come first (the
+growth), or the callee's cost (d'). The weights c2 used are printed as they are (the `if` arm after the loop got 2.5,
+not 0.5: weights are FgWeightFlowGraph's, not the 13.10 rules of thumb).
+
+Not covered: a PGO build decides in `PogoInlineDecisions` / `PogoInlineDecisionsFunc` from the profile's counts; this
+tool shows only the static model. The EH-state and `InlBadCandidate` tests after a yes appear as "kept by".
+
 ## Probes
 
 | probe | what | prediction | result |
