@@ -134,6 +134,9 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
     let jcc: HashSet<i64> = keys.iter().cloned().filter(|n| by[n].op == "_jcc").collect();
     let can_pair = |port: &HashMap<i64, i64>, a: i64, b: i64| atom_can_pair(port[&a], port[&b]);
     let mut guard = 0;
+    // a ready list that issues nothing for 1000 cycles never will (every latency is far shorter): a held flag setter
+    // waiting on a node that waits on it. Same output as running on to the 100000 guard, much sooner
+    let mut idle = 0;
     while !ready.is_empty() && guard < 100000 {
         guard += 1;
         let mut issued: Vec<i64> = vec![];
@@ -246,8 +249,10 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
                 if full {
                     continue;
                 }
-                // held(n)
-                if !atom && FUSIBLE.contains(&s.op.as_str()) && s.succ.len() == 1 {
+                // held(n): SchmdShouldDelayForMacroFusion wants src1 in a register; inc / dec / add / sub / and write
+                // src1, so one that writes memory (flag 0x08) never fuses and is not held for the branch
+                // (not checked yet: cmp / test operand forms, kind-2 symbols of kind byte 7 or 8, the branch cc range)
+                if !atom && FUSIBLE.contains(&s.op.as_str()) && s.flags & 8 == 0 && s.succ.len() == 1 {
                     let to = s.succ[0].0;
                     if jcc.contains(&to) && *npred.get(&to).unwrap_or(&0) != 1 {
                         continue;
@@ -289,7 +294,10 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
                         *nlive.get_mut(&p).unwrap() -= 1;
                         if nlive[&p] == 0 {
                             let lp = by[&p].lex;
-                            let cp = lexorder.iter().cloned().find(|m| by[m].lex > lp && by[m].flags & 0x20 != 0);
+                            // never the node issuing now (or one issued): its own predecessor list would grow while
+                            // this loop walks it (a jcc issued before such a producer looped forever)
+                            let cp = lexorder.iter().cloned().find(|m| by[m].lex > lp && by[m].flags & 0x20 != 0)
+                                .filter(|m| *m != n && !issued_set.contains(m));
                             if let Some(cp) = cp {
                                 extra.get_mut(&p).unwrap().push((cp, 0));
                                 *npred.get_mut(&cp).unwrap() += 1;
@@ -340,10 +348,38 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
             let b = (*busy.get(&u).unwrap_or(&0)).max(0) + s.lat;
             busy.insert(u, b);
         }
+        idle = if issued.is_empty() { idle + 1 } else { 0 };
+        if idle > 1000 {
+            break;
+        }
         cycle += 1;
         for v in busy.values_mut() {
             *v -= 1;
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(lex: i64, op: &str, stat: i64, flags: i64, succ: Vec<(i64, i64)>) -> Sel {
+        Sel { node: Some(lex), lex, stat, dyn_: Some(stat), succ, op: op.into(), u: Some(0), lat: 1, opc: None, flags, dec: Some(Some(1)), port: None, thr: None }
+    }
+
+    /// An anti edge broken at issue leaves the store without successors, so it gets a control edge to the jcc; a
+    /// register dec is then held for the branch, a memory dec (`dec qword ptr [rsp+..]`) never fuses and is not held.
+    #[test]
+    fn memory_dec_is_not_held_for_the_branch() {
+        let region = |dec_flags| vec![
+            sel(1, "mov", 0x900, 4, vec![(2, 6)]),            // load feeding the store, latency 6
+            sel(2, "movss", 0x100, 8, vec![(3, 0x10 << 16)]), // store through rbx; anti edge to `add rbx, 4`, breakable (kind 0x10)
+            sel(3, "add", 0x800, 0, vec![(4, 0)]),
+            sel(4, "dec", 0x800000, dec_flags, vec![(5, 1)]),
+            sel(5, "_jcc", 0x10, 0x20, vec![]),
+        ];
+        assert_eq!(simulate(&region(0), 3, false, true, "k8"), Some(vec![1, 3, 2, 4, 5]));
+        assert_eq!(simulate(&region(0xc), 3, false, true, "k8"), Some(vec![1, 3, 4, 2, 5]));
+    }
 }

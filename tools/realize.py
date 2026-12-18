@@ -1011,6 +1011,12 @@ CONSTRUCTS = {
     "helperlocal": "an expression of the window through a by-value inline helper with a local: +1 frame key per use",
     "resultlocal": "an inline helper that returns an expression, with the result named first: +1 frame key per "
                    "expansion, no code (two locals: +2)",
+    "condsplit": "`if (f(..) op E)` -> `auto rz_r = f(..); if (rz_r op E)`: a call in a condition named first (the "
+                 "named result of an intrinsic or helper)",
+    "ordercalls": "two calls of one statement named, in the source's order and exchanged (exchanged: only when "
+                  "they are independent)",
+    "scopeend": "a local's declaration through its last use wrapped in `{ }`: its scope ends at the last use",
+    "singleexit": "every return through one result variable and one exit (goto, the body in an inner block)",
 }
 
 
@@ -2592,6 +2598,162 @@ def keep_verdict(c, want, f, d):
         more, want["var"], "; ".join(new[:3]))
 
 
+def _close(B, i):
+    """The index of the token that closes the bracket opened at token i."""
+    o, cl = B.toks[i][0], {"(": ")", "{": "}", "[": "]"}[B.toks[i][0]]
+    d = 0
+    for q in range(i, len(B.toks)):
+        if B.toks[q][0] == o:
+            d += 1
+        elif B.toks[q][0] == cl:
+            d -= 1
+            if d == 0:
+                return q
+    return None
+
+
+def _calls_at(B, i, j):
+    """The calls whose name is at the outermost paren level of tokens i..j-1: [(name index, close-paren index)]."""
+    out, q = [], i
+    base = B.paren[i]
+    while q < j - 1:
+        t = B.toks[q][0]
+        if re.match(r"[A-Za-z_]\w*$", t) and t not in c_KEYWORDS(B) and B.toks[q + 1][0] == "(" and B.paren[q] == base:
+            k = q
+            while k - 2 >= i and B.toks[k - 1][0] in (".", "->", "::") and re.match(r"[A-Za-z_]\w*$", B.toks[k - 2][0]):
+                k -= 2
+            z = _close(B, q + 1)
+            if z is None or z >= j:
+                break
+            out.append((k, z))
+            q = z + 1
+            continue
+        q += 1
+    return out
+
+
+def g_condsplit(c, sts):
+    """`if (f(..) op E)` -> `auto rz_r = f(..); if (rz_r op E)`: the call's result gets a web of its own (the named
+    result of an intrinsic or helper, e.g. a reference count's decrement). Only a call that the condition evaluates
+    first and always (nothing short-circuits before it)."""
+    B = c.B
+    for st in sts:
+        if B.toks[st][0] not in ("if", "while") or B.toks[st + 1][0] != "(" or B.paren[st]:
+            continue
+        z = _close(B, st + 1)
+        if z is None:
+            continue
+        for k, e in _calls_at(B, st + 2, z):
+            if any(B.toks[q][0] in ("&&", "||", "?") for q in range(st + 2, k)):
+                break
+            call = B.src(k, e + 1)
+            if B.toks[st][0] == "while":
+                continue                     # the condition runs every iteration: naming it once changes the code
+            yield ("condsplit", "`auto rz_r = %s;` before the if at line +%d, the condition reads rz_r" % (
+                call[:30], c.lineoff(st)),
+                [(B.toks[st][1], B.toks[st][1], "auto rz_r = %s; " % call), (B.toks[k][1], B.toks[e][2], "rz_r")], "")
+            break
+
+
+def g_ordercalls(c, sts):
+    """A statement with two calls at its top level: both results named, in the source's order and exchanged
+    (`auto rz_a = g(..); auto rz_b = f(..);`). Exchanging is a change of evaluation order: the same program only
+    when the two calls do not depend on each other (the tool cannot know; check)."""
+    B = c.B
+    for st in sts:
+        s = _stmt_span(c, st)
+        if not s or B.paren[st] or B.toks[st][0] in ("if", "while", "for", "switch", "return", "do"):
+            continue
+        i, j = s
+        if any(B.toks[q][0] in ("&&", "||", "?", ",") and B.paren[q] == B.paren[st] for q in range(i, j)):
+            continue
+        eq = next((q for q in range(i, j) if B.toks[q][0] in ("=", "+=", "-=", "*=", "|=", "&=", "^=")
+                   and B.paren[q] == B.paren[st]), None)
+        calls = _calls_at(B, eq + 1 if eq is not None else i, j)
+        if len(calls) != 2:
+            continue
+        (k1, e1), (k2, e2) = calls
+        c1, c2 = B.src(k1, e1 + 1), B.src(k2, e2 + 1)
+        rest = [(B.toks[k1][1], B.toks[e1][2], "rz_a"), (B.toks[k2][1], B.toks[e2][2], "rz_b")]
+        pos = B.toks[i][1]
+        yield ("ordercalls", "both calls of line +%d named, in the source's order" % c.lineoff(i),
+               [(pos, pos, "auto rz_a = %s; auto rz_b = %s; " % (c1, c2))] + rest, "")
+        yield ("ordercalls", "both calls of line +%d named, exchanged (%s first; only if they are independent)" % (
+            c.lineoff(i), c2[:24]), [(pos, pos, "auto rz_b = %s; auto rz_a = %s; " % (c2, c1))] + rest, "")
+
+
+def g_scopeend(c, V=None):
+    """A local's declaration through the statement of its last use wrapped in `{ }`: the scope ends at the last use
+    (a destructible local is destroyed there; a scalar's range is the same, so this mostly matters with an EH frame
+    or a destructor). Only when declaration and last use are statements of the same block and nothing declared in
+    between is used after it."""
+    B = c.B
+    depth, d = [0] * len(B.toks), 0
+    for q, t in enumerate(B.toks):
+        depth[q] = d
+        if t[0] == "{":
+            d += 1
+        elif t[0] == "}":
+            d -= 1
+    for v, (ty, di) in B.vars.items():
+        if di is None or di < 0 or (V and v != V):
+            continue
+        uses = B.uses.get(v, [])
+        if not uses:
+            continue
+        st0 = max((x for x in B.starts if x <= di), default=None)
+        st1 = max((x for x in B.starts if x <= uses[-1]), default=None)
+        if st0 is None or st1 is None or depth[st0] != depth[st1] or st0 == st1 and False:
+            continue
+        s1 = _stmt_span(c, st1)
+        if not s1:
+            continue
+        end = s1[1]
+        if B.toks[st1][0] in ("if", "for", "while", "switch"):
+            continue                             # a compound statement: its end is not the span's
+        if any(depth[q] < depth[st0] for q in range(st0, end)):
+            continue
+        inner = [w for w, (_t, k) in B.vars.items() if k is not None and st0 <= k < end and w != v]
+        if any(u >= end for w in inner for u in B.uses.get(w, [])):
+            continue
+        nxt = next((q for q in range(end, len(B.toks)) if depth[q] == depth[st0]), None)
+        if nxt is None or B.toks[nxt][0] == "}":
+            continue                             # the block ends there anyway
+        yield ("scopeend", "`{ %s %s ... }`: the scope from line +%d ends after %s's last use at line +%d" % (
+            ty, v, c.lineoff(st0), v, c.lineoff(st1)),
+            [(B.toks[st0][1], B.toks[st0][1], "{ "), (B.toks[end - 1][2], B.toks[end - 1][2], " }")], "")
+
+
+def g_singleexit(c):
+    """Every `return E;` through one result variable and one exit: `T rz_ret; { ..rz_ret = E; goto rz_exit;.. }
+    rz_exit: return rz_ret;` (a void function: `goto rz_exit;`). The original body sits in an inner block so the jump
+    crosses no initialisation. Uses goto: say so where goto is not allowed."""
+    B = c.B
+    rets = [q for q, t in enumerate(B.toks) if t[0] == "return"]
+    if len(rets) < 2:
+        return
+    rt = re.search(r"\b((?:const\s+)?(?:unsigned\s+|signed\s+)?(?:float|double|int|long|short|char|bool|__int64|"
+                   r"void|[A-Za-z_]\w*\s*\*+|DWORD|UINT|BOOL)(?:\s*\*)*)\s*(?:__\w+\s+)?(?:\w+::)*$",
+                   c.text[max(0, c.fn[4] - 100):c.fn[4]])
+    if not rt:
+        return
+    T = rt.group(1).strip()
+    edits = []
+    for q in rets:
+        z = next((x for x in range(q, len(B.toks)) if B.toks[x][0] == ";" and B.paren[x] == B.paren[q]), None)
+        if z is None:
+            return
+        if T == "void":
+            edits.append((B.toks[q][1], B.toks[z][2], "goto rz_exit;"))
+        else:
+            edits.append((B.toks[q][1], B.toks[z][2], "{ rz_ret = %s; goto rz_exit; }" % B.src(q + 1, z)))
+    o, e = c.fn[2], c.fn[3]
+    head = "{ " + ("" if T == "void" else "%s rz_ret; " % T) + "{"
+    tail = "} rz_exit: " + ("; }" if T == "void" else "return rz_ret; }")
+    yield ("singleexit", "%d returns through one result variable and one exit (goto)" % len(rets),
+           [(o, o + 1, head)] + edits + [(e - 1, e, tail)], "")
+
+
 def generate(c, w):
     """Candidate rewrites for one parsed edit, most specific construct first."""
     k = w["kind"]
@@ -2631,11 +2793,13 @@ def generate(c, w):
                 out += list(g_rw(c, "wrap", lines, lambda d: d.startswith("arg hs_cp") or d.startswith("hs_bind")))
             if V:
                 out += list(g_store(c, V, sts or c.stmts(blk, 1)))
+            out += list(g_condsplit(c, sts)) + list(g_ordercalls(c, sts)) + list(g_singleexit(c))
         else:
             out += list(g_uncopy(c, V, sts or c.stmts(blk, 1)))
             out += list(g_uneqif(c, V, lines))
             out += list(g_headdup(c, V, sts, lines)) + list(g_headhoist(c, V, sts, lines))
             out += list(g_tailhoist(c, V, lines))
+            out += list(g_scopeend(c, V)) + list(g_ordercalls(c, sts))
             if not V or k == "P":
                 out += list(g_rw(c, "const", lines)) + list(g_guard(c, lines))
     elif k == "key":
@@ -3658,8 +3822,26 @@ class X64Ctx:
             if "store" in fams or (not self.a.constructs and (self.a.cmd == "edit" and not (self.a.from_ncol or
                                                                 self.a.from_rasim) or self.a.with_store)):
                 out += list(self.store())
+            out += self.shape_levers(fams)
             self._cons = out
         return self._cons
+
+    def shape_levers(self, fams):
+        """The statement-shape levers (condsplit, ordercalls, scopeend, singleexit; realize.md "Statement-shape
+        levers"), from the same generators as x86, as (family, description, edits)."""
+        import rwsweep
+        sh = type("C", (), {})()
+        sh.B, sh.text, sh.fn, sh.cls, sh.rw = self.B, self.text, self.fn, self.cls, rwsweep
+        line0 = self.text.count("\n", 0, self.fn[4])
+        sh.lineoff = lambda tok: self.text.count("\n", 0, self.B.toks[tok][1]) - line0
+        want = lambda f: f in fams or not self.a.constructs
+        out = []
+        sts = list(self.B.starts)
+        for fam, gen in (("condsplit", lambda: g_condsplit(sh, sts)), ("ordercalls", lambda: g_ordercalls(sh, sts)),
+                         ("scopeend", lambda: g_scopeend(sh)), ("singleexit", lambda: g_singleexit(sh))):
+            if want(fam):
+                out += [(n, d, e) for n, d, e, _x in gen()]
+        return out
 
     def eqif(self):
         """`if ((__int64)(V) & 1) { S } else { S }` around a simple statement S of the body, for a scalar or pointer
@@ -3749,6 +3931,10 @@ class X64Ctx:
 
     def mentions(self, c, names):
         pat = re.compile(r"\b(%s)\b" % "|".join(map(re.escape, names)))
+        if c[0] in ("condsplit", "ordercalls", "scopeend"):
+            # a statement-shape lever changes the statement around a value: the whole source line counts
+            line = lambda q: self.text[self.text.rfind("\n", 0, q) + 1:self.text.find("\n", q)]
+            return any(pat.search(r) or pat.search(line(s_)) for s_, e_, r in c[2])
         return any(pat.search(r) or pat.search(self.text[s_:e_]) for s_, e_, r in c[2])
 
     def select(self, edit):
@@ -3774,7 +3960,7 @@ class X64Ctx:
         if f[0] == "before":
             # the statement / declaration order first: it moves the first references (the lifetime index) and is
             # code-neutral more often than the wrappers
-            fam = ("swap", "split", "alias", "eqif", "wrap")
+            fam = ("swap", "ordercalls", "split", "alias", "condsplit", "eqif", "wrap", "scopeend", "singleexit")
             return sorted([c for c in self.constructs() if c[0] in fam and self.mentions(c, f[1:3])],
                           key=lambda c: fam.index(c[0]))
         if f[0] == "bucket":                     # bucket:V=..: the box of V
