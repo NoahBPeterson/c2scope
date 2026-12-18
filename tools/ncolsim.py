@@ -2476,7 +2476,7 @@ def _pw_relist(f, g):
 
 def _fpflag(f, edits):
     """`fpflag:on` / `fpflag:off`: FUNC+0xe4 & 0x80 set / cleared (a float-typed leaf anywhere in the function; the
-    f4decomp 0x141f79da0 lever, 2026-12-18): NColMdAdjustPriority then does not / does move the hottest int global
+    lever that matched one x64 near-miss): NColMdAdjustPriority then does not / does move the hottest int global
     to the head of the int locals (order_of's no_adjust)."""
     for e in edits:
         if e == "fpflag:on":
@@ -2632,7 +2632,7 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
             singles.append(["bucket:%s=aggr" % v])
     # a named LOCAL candidate's priority is nTuples - its length (no appearance term): the source lever is its live
     # range (declared / first used later or earlier, a copy nearer its uses). prio:V=N just past each neighbour of
-    # the same register class within 8 (f4decomp 0x1401f4e50: fX / fY at 288 / 291 around s991 at 290, 2026-12-18)
+    # the same register class within 8 (two float locals at 288 / 291 around a candidate at 290)
     try:
         lp = [(short(c["name"]), traced_prio(f, short(c["name"])), klass(c)) for c in cands
               if named(short(c["name"])) and c.get("ranges") and blockof(stg, c["first"]) == blockof(stg, c["last"])]

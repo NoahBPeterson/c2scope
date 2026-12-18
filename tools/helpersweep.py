@@ -103,7 +103,7 @@ def body_of(text, func_decorated):
     if t:
         name, cls = t.group(1), t.group(2)
     a = re.match(r"\?(\w+)@\?A0x[0-9a-fA-F]+@", func_decorated)  # ?Name@?A0x1234abcd@@..: anonymous namespace
-    if a:                                                         # (f4decomp 2026-12-18: 0x140e86810 DoGetUp)
+    if a:
         name, cls = a.group(1), None
     o = re.match(r"\?\?(_[0-6]|[2-9A-Z])(?:\?\$)?(\w+)@", func_decorated)  # ??4Class@@ / ??4?$Tmpl@..: operator=
     if o and o.group(1) in OPCODES:

@@ -693,8 +693,8 @@ def gen_pad(c):
                    [(open_, open_, " " + " ".join("int em_u%d = 0;" % q for q in range(n)))], "", dict(i=0, n=n))
         yield ("pad.noinit.top", "unused `int em_u;` at the function's start", [(open_, open_, " int em_u0;")], "",
                dict(i=0, n=1))
-        # f4decomp 2026-12-18: a scalar float leaf anywhere disables NColMdAdjustPriority's hoist of the top int
-        # global (ncolor.md 12.4; matched 0x141f79da0), and a one-member struct local is coloured before the int
+        # a scalar float leaf anywhere disables NColMdAdjustPriority's hoist of the top int global (ncolor.md
+        # 12.4; one x64 near-miss matched with it), and a one-member struct local is coloured before the int
         # candidates (ncolor.md 12.1); the int pads above can produce neither
         yield ("pad.float.top", "unused `float em_f = 0.0f;` at the function's start",
                [(open_, open_, " float em_f0 = 0.0f; (void)em_f0;")], "", dict(i=0, n=1))
