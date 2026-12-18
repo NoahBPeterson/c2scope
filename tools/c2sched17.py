@@ -479,7 +479,8 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8")
         if atom:
             return False
         s = by[n]
-        if s["op"] not in FUSIBLE or len(s["succ"]) != 1:
+        # inc / dec / add / sub / and write src1: one that writes memory (flag 0x08) never macro-fuses, so it is not held
+        if s["op"] not in FUSIBLE or (s.get("flags") or 0) & 8 or len(s["succ"]) != 1:
             return False
         to = s["succ"][0][0]
         return to in jcc and npred.get(to, 0) != 1
@@ -488,6 +489,8 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8")
         return breaks and any(live and kb >= 0x10 and p not in issued_set and npred[p] == nbreak[p] and
                               est[p] <= cycle + 1 for p, kb, live in preds[n])
     guard = 0
+    idle = 0           # cycles in a row that issued nothing: past 1000 the list never will (a held node waiting on a node
+                       # that waits on it); the same output as running on to the guard, much sooner
     while ready and guard < 100000:
         guard += 1
         issued = []
@@ -528,6 +531,8 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8")
                             # to the next control point
                             cp = next((m for m in lexorder if by[m]["lex"] > by[p]["lex"] and
                                        (by[m].get("flags") or 0) & 0x20), None)
+                            if cp is not None and (cp == n or cp in issued_set):
+                                cp = None        # never the issuing node: its predecessor list would grow under this loop
                             if cp is not None:
                                 extra[p].append((cp, 0))
                                 npred[cp] += 1
@@ -553,6 +558,9 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8")
                     busy[u] = max(busy.get(u, 0), thr[n])
                 continue
             busy[u] = max(busy.get(u, 0), 0) + by[n]["lat"]
+        idle = 0 if issued else idle + 1
+        if idle > 1000:
+            break
         cycle += 1
         for u in busy:
             busy[u] -= 1

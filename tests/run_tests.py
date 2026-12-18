@@ -1962,10 +1962,10 @@ def sched17_predict_tests():
     check("sched17 predict: node latency, unit, height, static priority from the IL and OpSchedInfoK8",
           (c["lat"], c["unit"], c["height"], c["static"], c["nodes"]), (565, 565, 565, 565, 565))
     check("sched17 predict: DAG exact / issue order with the predicted DAG / with the traced DAG",
-          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (91, 89, 89, 92))
+          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (91, 90, 90, 92))
     c, _ = S.compare_dag(fns, alias=False)
     check("sched17 predict, IL only (PAS guess): edges, static priorities, issue order",
-          (c["edges both"], c["static"], c["order predicted dag"]), (1235, 557, 88))
+          (c["edges both"], c["static"], c["order predicted dag"]), (1235, 557, 89))
     # the IL leaf parser: register families, a memory leaf with base / index / PAS
     r = S._c2_1700()["regs"]
     check("sched17 predict: register families (eax in rax, ah at 8, cc_zf in cc)",
@@ -2070,7 +2070,7 @@ def sched17_alias_il_tests():
         c, _ = S.compare_dag(fns, alias="il")
         got.append((tuple(right), (c["edges both"], c["static"], c["order predicted dag"], c["dag exact"])))
     check("sched17 alias il: answers right / wrong (pas, member) and predict (edges, static, order, DAG exact), K8",
-          got[0], ((43, 6, 40, 1), (1241, 563, 89, 89)))
+          got[0], ((43, 6, 40, 1), (1241, 563, 90, 89)))
     check("sched17 alias il: the same on the Atom exports",
           got[1], ((84, 6, 43, 1), (1836, 875, 132, 125)))
     # the rules on a hand-made region: s->a / s->b through one pointer, q[0] through another argument, a local
