@@ -10,7 +10,7 @@ removed, and any extra strings the caller adds (a trace config, the traced c2.dl
 Entries live in work/cache/<key>/ and hold the files the caller stored plus meta.json. Set CCACHE=0 to bypass,
 CCACHE=refresh to recompute and overwrite. `uv run tools/ccache.py stats|clear|prune`.
 
-Size cap: CCACHE_MAX_GB (default 20). At most once a minute (across processes) a store checks the total and, when it
+Size cap: CCACHE_MAX_GB (default 20). At most once every 30 minutes (across processes) a store checks the total and, when it
 is over the cap, removes the least recently used entries (a hit refreshes an entry's time) down to 80% of the cap.
 Trace logs are large (up to hundreds of MB), so an uncapped cache filled the disk within a day.
 
@@ -257,11 +257,13 @@ def prune(limit=None):
 
 
 def maybe_prune():
-    """prune() at most once a minute across processes (the mtime of work/cache/.prune)."""
+    """prune() at most once every 30 minutes across processes (the mtime of work/cache/.prune). A prune walks every
+    entry (a 14k-entry cache: ~3 s), and once a minute put that into most tool runs of a busy caller; the 20 GB
+    default cap leaves room for half an hour of stores."""
     import time
     mark = os.path.join(DIR, ".prune")
     try:
-        if time.time() - os.path.getmtime(mark) < 60:
+        if time.time() - os.path.getmtime(mark) < 1800:
             return
     except OSError:
         pass

@@ -312,24 +312,52 @@ def run(src, func, cl, fine=False, keep=None):
     return passes, snaps, os.path.join(kd, stem + ".asm"), rc, out, merges
 
 
+_IDICT = {}             # (IL line text, position) -> the instruction dict Snap() hands out
+_IPARSE = {}            # IL line text -> its parsed fields (or None): one line recurs in up to ~2,000 pass snapshots
+
+
+def _iparse(ln):
+    """The fields of one "I ..." line, parsed once per distinct text (on a 10 KB x64 function Snap() parsed 6.3M
+    lines, 12.6M split_ops calls: 84 of icount's 121 s)."""
+    r = _IPARSE.get(ln, False)
+    if r is not False:
+        return r
+    head, _, rest = ln.partition(" | ")
+    hp = head.split()
+    if len(hp) < 5:
+        r = None
+    else:
+        notes = ""
+        if " ; " in rest:
+            rest, _, notes = rest.partition(" ; ")
+        d, _, s = rest.partition("<-")
+        r = (hp[1], hp[2], int(hp[3]) if hp[3].lstrip("-").isdigit() else 0, int(hp[4]) if hp[4].isdigit() else 0,
+             tuple(loadcse.split_ops(d)), tuple(loadcse.split_ops(s)), notes)
+    if len(_IPARSE) > 2000000:
+        _IPARSE.clear()
+    _IPARSE[ln] = r
+    return r
+
+
 class Snap:
     def __init__(self, idx, name, occ, lines, fn):
         self.idx, self.name, self.occ, self.lines, self.fn = idx, name, occ, lines, fn
         self._stage = None
         self.ins = []
+        ins = self.ins
         for ln in lines:
             if ln.startswith("I "):
-                head, _, rest = ln.partition(" | ")
-                hp = head.split()
-                if len(hp) < 5:
-                    continue
-                notes = ""
-                if " ; " in rest:
-                    rest, _, notes = rest.partition(" ; ")
-                d, _, s = rest.partition("<-")
-                self.ins.append(dict(tup=hp[1], op=hp[2], line=int(hp[3]) if hp[3].lstrip("-").isdigit() else 0,
-                                     len=int(hp[4]) if hp[4].isdigit() else 0, dsts=loadcse.split_ops(d),
-                                     srcs=loadcse.split_ops(s), notes=notes, text=ln, pos=len(self.ins)))
+                k = (ln, len(ins))
+                i = _IDICT.get(k)
+                if i is None:
+                    r = _iparse(ln)
+                    if r is None:
+                        continue
+                    # one dict per (text, position), shared by the snapshots that hold that line there: nothing in
+                    # icount writes to these (6.3M dicts were built per 10 KB function)
+                    i = _IDICT[k] = dict(tup=r[0], op=r[1], line=r[2], len=r[3], dsts=list(r[4]), srcs=list(r[5]),
+                                         notes=r[6], text=ln, pos=k[1])
+                ins.append(i)
         self.by_tup = {i["tup"]: i for i in self.ins}
 
     @property
