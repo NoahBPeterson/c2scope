@@ -865,6 +865,28 @@ tool (00bc9980), 1 benchmark improvement reproduced without the hand step (0x00a
      depth goes to pairs of realisable edits instead of pairs with `before:`.
 
 
+## Statement-shape levers (2026-12-18)
+
+Four constructs that decomp sessions tried by hand, now generated and measured like the rest (`--constructs
+condsplit,ordercalls,scopeend,singleexit` to try only them). They change the shape of a statement, so the measure's
+`code` / `bag` columns say whether the instructions stayed the same:
+
+| construct | rewrite | for edits | note |
+|---|---|---|---|
+| `condsplit` | `if (f(..) op E)` -> `auto rz_r = f(..); if (rz_r op E)` | ref / extend / var (up) | a named result of an intrinsic or helper (a reference count's decrement); only a call the condition always evaluates first; not in a `while` condition |
+| `ordercalls` | `x = f(..) op g(..)` -> `auto rz_a = f(..); auto rz_b = g(..); x = rz_a op rz_b;`, and with the two exchanged | both | the exchanged form changes the evaluation order: the same program only when the calls are independent |
+| `scopeend` | a local's declaration through the statement of its last use wrapped in `{ }` | unref / drop (down) | the same range for a scalar; it matters with a destructor or an EH frame |
+| `singleexit` | every `return E;` -> `{ rz_ret = E; goto rz_exit; }`, the body in an inner block, `rz_exit: return rz_ret;` | up | uses goto (projects that bar it: write the if/else form by hand) |
+
+Not generated: a shared operation against its components (`a.Dot(a)` against `a.x*a.x + ...`), which needs the
+types' meaning; write it by hand and use `realize.py measure`.
+
+On cl 17.00 x64 (`--c2 17.00 edit`) the same four come from `X64Ctx.shape_levers` and are selected per NColor edit like
+the other families: for `+app`/`-app V B` when V is on the source line they rewrite, for `before:A:B` in the statement
+order list (ordercalls after swap, condsplit after alias, scopeend and singleexit last). Measured on
+`tests/data/levers17/rel.cpp` (probe `levers17`): `before:s:t` offers both ordercalls, scopeend and singleexit;
+scopeend compiled `exact` (code and registers unchanged), singleexit moved two lifetimes (`live:4:+1 live:5:+1`).
+
 ## cl 17.00 x64
 
 On a build table with `"arch": "x64"` (cl 17.00 x86_amd64) the allocator is NColor, and realize.py, rwsweep.py and

@@ -2731,6 +2731,38 @@ iterator `operator-` that lowered bdiff to 82 with two calls more: the reasons f
   past its budget while keeping its dllimport test.
 - A line changes only the function it names; a callee's out-of-line body changes the size its callers weigh (above).
 
+## x64: the oracle ladder (`tools/c2ladder17.py`, 2026-12-18)
+
+Which kind of decision explains each remaining difference of a near-miss, per 256-byte region of the original (R0 =
++0x0..+0xff, ..; `--region N`). It takes the oracle's directives (derived here from `--image`/`--va` or `--asm-vs`, or
+`--directives FILE`) and compiles the source again with them added one class at a time:
+
+```text
+uv run tools/c2ladder17.py lifted.cpp --func FUN_<va> --image GAME.exe --va 0x<va> --size N -- /O2 /GS- /Gy
+```
+
+Measured on `tests/data/c2force/force64.cpp` against an original made by forcing `s` into rbx
+(`tests/data/ladder17/sum64_rbx.s`):
+
+```text
+directives: 3 (reg 3)
+edits per rung: stock 12  inline -  register 0  slot -
+
+region offsets            stock register  class
+R0     +0x0000-0x00ff       12        0  register
+```
+
+and on a 0x103-byte function whose original has one more statement in its second loop (`--region 128`, no directive
+derived): R0 `register (not forced)` (12 rows differ in registers only, the knock-on), R1 `structural` (the loop:
+`lea r, [r + r*4]` against `[r + r*2]` and the extra `xor`), R2 `exact`. Rows are aligned with registers and stack
+offsets masked, so a register difference does not misalign the rows around it.
+
+Rungs: `stock`, `inline` (+ inline lines), `register` (+ reg, colours, prio, spill, unspill, swap, scratch, sswap),
+`slot` (+ slot). A region's class is the first rung with no edit left in it; still different on the last rung it is
+`schedule` when it holds the same instructions as the original in another order, else `structural` (a source change:
+shape, branch, block, frame). Between those two: `register (not forced)` / `slot (not forced)` when the region is the same but for registers / stack offsets that the oracle did not derive, often the knock-on of a structural change elsewhere (fix that first). Calls and jump targets are compared masked (an object's calls are unrelocated; an inserted instruction moves every later label). A rung with no directive of its class is shown as `-`. The x64 oracle derives no
+`order` / `hold` lines yet, so a `schedule` region is named, not forced. Forced compiles are an oracle, never a match.
+
 ## x64: cl 17.00 NColor (milestone 3)
 
 `c2force.py --c2 17.00` forces the register **NColor** (ncolor.md; ncolsim is the model) gives a candidate's region.
