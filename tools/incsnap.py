@@ -176,7 +176,7 @@ class Snapshot:
         live file (a variant kept for a reader, or compiled again after the run, when the snapshot is gone)."""
         back_abs = {os.path.normpath(v): k for k, v in self.map.items()}
         back_rel = {}
-        for k, rel in self.rel_map.items():
+        for k, rel in (self.rel_map.items() if self.remote else ()):   # local mode: only absolute snapshot paths
             back_rel[rel] = k
             back_rel[rel.replace("/", "\\")] = k
             norm_rel = os.path.normpath(rel).replace("\\", "/")
@@ -191,7 +191,7 @@ class Snapshot:
                 norm_rel = os.path.normpath(raw.replace("\\", "/")).replace("\\", "/")
                 to = back_rel.get(raw) or back_rel.get(norm_rel)
             return m.group(0) if to is None else m.group(1) + to + m.group(3)
-        return QINC.sub(sub, t)
+        return (QINC if self.remote else ABSINC).sub(sub, t)
 
     def summary(self):
         return "%d headers snapshotted under %s" % (len(self.files), self.dest)
