@@ -71,6 +71,11 @@ work) and VC7.1's link.exe in `extra/`, then `uv run tools/c2build.py setup --c2
 
 Coding agents: read `AGENTS.md` first (which tool for which symptom, and the rules that avoid wrong answers).
 
+The decompiled VS2005 toolchain that `chk.py`, `ltcg.py`, `c2judge.py` and `c2fltcg.py` build is a separate
+repository, [MSVC-2005-Decomp](https://github.com/NoahBPeterson/MSVC-2005-Decomp): clone it as `src/` here
+(`git clone https://github.com/NoahBPeterson/MSVC-2005-Decomp src`). The VS2012 c2.dll decompilation,
+[MSVC-2012-Decomp](https://github.com/NoahBPeterson/MSVC-2012-Decomp), uses these tools from its own CI.
+
 ## Quick start
 
 ```sh
