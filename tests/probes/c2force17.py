@@ -18,6 +18,10 @@ _F17 = [
     ("f.cpp", "tm", ["layout:0,2,3,1"], "applied", "", 0),
     ("f.cpp", "tm", ["layout:*/1"], "applied", "", 0),
     ("f.cpp", "cm", ["layout:0,4,5,6,1,2,3,7,8,9"], "applied", "", 86),
+    # `B~`: blocks 0 and 6 end `jcc T; jmp B+1` in this order (neither successor follows); `~` swaps the two
+    ("f.cpp", "cm", ["layout:0~,4,5,6~,1,2,3,7,8,9"], "applied", "", 86),
+    ("f.cpp", "cm", ["layout:0,4,5,6,1~,2,3,7,8,9"], "refused", "", 86, False),     # block 1 has no jcc
+    ("f.cpp", "cm", ["layout:0,1,2~,3,4,5,6,7,8,9"], "refused", "", 86, False),     # block 3 follows block 2
     ("f.cpp", "cm", ["layout:0,3,4,5,1,2,6,7,8"], "applied", "", 64),
     ("f.cpp", "cm", ["layout:*/4,7"], "applied", "", 0),
     ("t.cpp", "tj", ["layout:*/2,3,5"], "applied", "", 0),
@@ -83,8 +87,8 @@ def c2force17_tests():
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):
             moves = t[6] if len(t) > 6 else True
-            check("c2force17 %s %s %s: applied, code %s, same output" % (c, t[1], " ".join(t[2]),
-                                                                       "changed" if moves else "unchanged"),
+            check("c2force17 %s %s %s: %s, code %s, same output" % (c, t[1], " ".join(t[2]), t[3],
+                                                                  "changed" if moves else "unchanged"),
                   (got, n > 0, same), (t[3], moves, True))
 
 

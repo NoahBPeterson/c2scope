@@ -3174,6 +3174,9 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
  *   blocks FUNC           every block at the point is listed: number, line, instructions, how it ends
  *   layout FUNC ORDER     ORDER: the block numbers in their new order, ',' between them; `*` = all blocks not named, in
  *                         their own order; what follows a '/' goes to the cold section (`.text$zy`...). Block 0 is first.
+ *                         `B~`: block B ends with a conditional jump and neither of its successors follows it, so it
+ *                         ends `jcc T; jmp B+1`; `~` swaps the two (`jncc B+1; jmp T`), as FgInvertAndSwapBranches does
+ *                         in a profiled build's PogoOptBranchPairPeep. Refused where either successor follows B.
  * A block is a run of tuples that ends at a jump or before a label. Moving one never changes what the code does: a block
  * that fell through gets a jump to the block it fell into (a conditional jump to the new next block is inverted
  * instead), and a jump to the new next block is deleted. FgCodeMotion's own block moves are off in a laid-out function.
@@ -3181,7 +3184,8 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
  * <InsertBefore> <FgMakeGoto> <FgInvertAndSwapBranches> <Remove> <MakePragma> <extract_base_text_segm>
  * <add_sect_completer> <newkey> <newseg> <symadd> <new_assocseg> <build_PData_seg, 0 on x86>. */
 #define MAXBL 1024
-typedef struct { int n, log, no; char func[FNMAX]; short ord[MAXBL]; int cold; } LYDir;   /* ord -1: '*'; cold: position */
+typedef struct { int n, log, no; char func[FNMAX]; short ord[MAXBL]; char inv[MAXBL]; int cold; } LYDir;   /* ord -1: '*';
+                                                   * cold: position; inv: `~` after it */
 static LYDir lydir[64]; static int nlydir, lypoint[MAXHOOK];
 static FLoc lyloc; static DWORD lyop, lycnt, lyfn[15];
 typedef DWORD (__fastcall *Fc2)(DWORD a, DWORD b);
@@ -3203,8 +3207,9 @@ static void lyload(char *line, int n) {
         if (*p == '*') { d->ord[pos++] = -1; p++; continue; }
         if (*p < '0' || *p > '9') break;
         d->ord[pos++] = (short)strtol(p, &p, 10);
+        if (*p == '~') { d->inv[pos - 1] = 1; p++; }
     }
-    if (*p) { out("# c2force %d bad (ORDER: numbers, ',', one '*', one '/')\n", n); return; }
+    if (*p) { out("# c2force %d bad (ORDER: numbers, each with an optional '~', ',', one '*', one '/')\n", n); return; }
     d->no = pos; nlydir++;
     out("# c2force %d directive %s %s %s\n", n, kw, fn, d->log ? "" : o);
 }
@@ -3259,7 +3264,7 @@ static DWORD lysect(DWORD sym) {                  /* the function's cold section
 #define LPREV 0x18
 static void lylink(DWORD a, DWORD b) { *(DWORD *)(a + LNEXT) = b; *(DWORD *)(b + LPREV) = a; }
 static void force_layout(int h, Regs *r, DWORD *stk) {
-    static short ord[MAXBL], used[MAXBL]; static int fnext[MAXBL];
+    static short ord[MAXBL], used[MAXBL]; static int fnext[MAXBL]; static char swp[MAXBL]; static char whyb[128];
     char fn[1024]; DWORD f, fg, t, e, head, last, prev, tail, lab, g; LYDir *d = NULL; int q, i, j, k, nb = 0, log = 0, cold = -1;
     const char *why = NULL;
     (void)h;
@@ -3299,9 +3304,10 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
         out("\n");
     }
     if (!d) return;
-    memset(used, 0, sizeof used);
+    memset(used, 0, sizeof used); memset(swp, 0, sizeof swp);
     for (i = 0; i < d->no; i++)
         if (d->ord[i] >= 0) {
+            if (d->inv[i] && d->ord[i] < nb) swp[d->ord[i]] = 1;
             if (d->ord[i] >= nb) why = "no such block";
             else if (used[d->ord[i]]++) why = "a block named twice";
         }
@@ -3318,6 +3324,20 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
     if (cold >= nb) cold = -1;
     for (i = 0; i < nb; i++) fnext[i] = -1;
     for (i = 0; i + 1 < nb; i++) if (i + 1 != cold) fnext[ord[i]] = ord[i + 1];     /* the next block in its section */
+    for (i = 0; i < nb && !why; i++) {             /* `B~`: only where B gets a jcc and a jmp (neither successor next) */
+        DWORD tj = bl[i].ins ? lytarget(bl[i].ins) : 0;
+        if (!swp[i]) continue;
+        why = whyb;
+        if (!bl[i].ins || rb(bl[i].ins + LKIND) != 0x11 || !bl[i].fall)
+            sprintf(whyb, "%d~: the block does not end with a conditional jump", i);
+        else if (!tj || lyat(tj, nb) < 0) sprintf(whyb, "%d~: its conditional jump is not to a block's label", i);
+        else if (i + 1 >= nb) sprintf(whyb, "%d~: it falls through to the function's end", i);
+        else if (fnext[i] == i + 1) sprintf(whyb, "%d~: block %d, its fall-through successor, follows it", i, i + 1);
+        else if (fnext[i] >= 0 && fnext[i] == lyat(tj, nb))
+            sprintf(whyb, "%d~: block %d, its jump target, follows it (the jcc is inverted anyway)", i, fnext[i]);
+        else why = NULL;
+    }
+    if (why) { out("# c2force %d refused %s layout: %s\n", d->n, fn, why); return; }
     for (i = 0; i + 1 < nb; i++) if (bl[i].fall && fnext[i] != i + 1) lylabel(i + 1);
     for (prev = head, i = 0; i < nb; i++) { lylink(prev, bl[ord[i]].first); prev = bl[ord[i]].last; }
     lylink(prev, tail);
@@ -3332,6 +3352,11 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
                 LYF(5)(bl[b].ins, g);              /* the jcc inverted, the two targets swapped: the jump is to next */
                 LYF(6)(g, 0);
                 out("# c2force %d layout %s: block %d's jcc inverted\n", d->n, fn, b);
+            } else if (swp[b]) {
+                LYF(5)(bl[b].ins, g);              /* `~`: jcc inverted to b + 1, the jmp to its old target */
+                bl[b].last = g;
+                out("# c2force %d layout %s: block %d's jcc inverted to %d, its jmp to %d (~)\n", d->n, fn, b, b + 1,
+                    lyat(tn, nb));
             } else { bl[b].last = g; out("# c2force %d layout %s: block %d jumps to %d\n", d->n, fn, b, b + 1); }
         } else if (!bl[b].fall && nx >= 0 && tn && lyat(tn, nb) == nx) {
             if (bl[b].first != bl[b].ins) {

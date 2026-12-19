@@ -16,6 +16,9 @@ The order is read off the original: the project's own comparison walks both vers
 instructions, so each of our blocks has a place there. It is forced in c2 (`layout FUNC ORDER`, docs/c2/c2force.md
 "cl 17.00"), nothing else is changed, and the result has to be byte-exact by the project's own check. A block that is only
 a jump has no place of its own: every place for it is tried (at most --tries compiles, 200).
+A block whose conditional jump the original has the other way round (`je 8; jmp 4` where ours would be `jne 4; jmp 8`:
+neither successor follows it, and c2 decides which one gets the jcc) is written `B~` in the order (c2force.md "cl 17.00",
+"Layout"): the pairing says which of our jcc the original inverts.
 A function marked `forced` is checked with the order and lines its marker gives, and only those. A `// build: ltcg` file is
 built as the project builds it, its /LTCG link run by the traced toolchain's link.exe (c2 works in the link). Exit status 1: a `forced` marker
 is not true. Needs the 17.00-x86 compiler set up (docs/c2/c2force.md "cl 17.00", "Setup").
@@ -30,6 +33,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+UNREADABLE = "a block order with a `~` needs markers.ORDER to allow one after each number"
 
 
 def load(repo):
@@ -121,10 +125,81 @@ def lineups(code, rows):
     return list(itertools.islice(walk(0, 0), 50))
 
 
-def places(image, f, code, starts, gone=()):
-    """Where the original has each of our blocks: [address or None]; starts: their offsets in our code (lineups). gone:
-    blocks of one instruction the original may lack (c2 drops an `xor eax, eax` where eax is already 0, which depends on
-    the block before it): they are passed over and have no place."""
+def lineups_by_jumps(code, rows, tg):
+    """lineups() when the counts do not add up: c2 counts a tuple where the code may have two instructions (`mov eax, 1`
+    is `xor eax, eax; inc eax` at /O1), and a jump to the return block may come out as a copy of that block (`pop esi;
+    ret`). Here a block ends at its own kind of jump (jcc; jmp, or a ret: the copied return; ends: ret) and a block that
+    falls through ends near its count; every jump must reach the start of the block c2 says it does (a jcc: or have it next). tg: {block: the
+    block its jump goes to}."""
+    m, ins, a = compare.Mine(code, compare.Names(None)), [], 0
+    while a < len(code.bytes):
+        i = m.insn(a)
+        if i is None:
+            break
+        if i[2] not in compare.NOPS and i[2] != b"\xcc":
+            to = None
+            if i[3].startswith("j") and not code.rel.get(a + 1) and not m.rels(a, i[1]):
+                try:
+                    to = int(i[4], 16)
+                except ValueError:
+                    pass
+            ins.append((a, i[3], to))
+        a += i[1]
+    kind = ["jcc" if x[1].startswith("j") and x[1] != "jmp" else x[1] if x[1] in ("jmp", "ret") else "" for x in ins]
+    at = {x[0]: k for k, x in enumerate(ins)}
+    start, out = [None] * len(rows), []
+
+    def reach(k, e):                   # block k's jump at index e goes where c2 says, as far as that is known yet
+        t = tg.get(k)
+        if t is None or t < 0 or ins[e][2] is None or kind[e] == "ret":
+            return True
+        if t >= len(rows) or start[t] is None and t > k:
+            return True
+        # (a jcc c2 inverted later: its target follows it, and it goes where the block after it went)
+        return start[t] is not None and (ins[start[t]][0] == ins[e][2] or kind[e] == "jcc" and start[t] == e + 1)
+
+    def walk(k, i):
+        if len(out) >= 50:
+            return
+        if k == len(rows):
+            if i == len(ins) and all(reach(b, e) for b, e in ends.items()):
+                out.append([ins[x][0] if x is not None else None for x in start])
+            return
+        if any(tg.get(b) == k and ins[e][2] is not None and kind[e] != "ret" and (i >= len(ins) or ins[i][0] != ins[e][2])
+               and not (kind[e] == "jcc" and i == e + 1) for b, e in ends.items()):
+            return
+        n, end = rows[k]
+        br = next((j for j in range(i, len(ins)) if kind[j]), None)
+        cands = []
+        if end in ("jcc", "jmp", "ends") and br is not None:
+            if end == "jcc" and kind[br] == "jcc" or end == "jmp" and kind[br] in ("jmp", "ret") or \
+                    end == "ends" and kind[br] == "ret":
+                cands.append(br)
+        if end == "falls" or end == "jmp":           # (a jmp c2 dropped: its block ends without one)
+            hi = br if br is not None else len(ins)
+            want = i + n - (1 if end == "falls" else 2)
+            cands += sorted((e for e in range(i - 1 if end == "jmp" else i, hi) if abs(e - want) <= 2),
+                            key=lambda e: (abs(e - want), e))
+        for e in cands:
+            start[k] = i if e >= i else None
+            if e >= i and kind[e] in ("jcc", "jmp"):
+                ends[k] = e
+                if reach(k, e):
+                    walk(k + 1, e + 1)
+                del ends[k]
+            else:
+                walk(k + 1, e + 1)
+            start[k] = None
+    ends = {}
+    walk(0, 0)
+    return out
+
+
+def places(image, f, code, starts, gone=(), rows=()):
+    """Where the original has each of our blocks: ([address or None], the blocks whose conditional jump the original
+    has inverted); starts: their offsets in our code (lineups). gone: blocks of one instruction the original may lack
+    (c2 drops an `xor eax, eax` where eax is already 0, which depends on the block before it): they are passed over and
+    have no place. rows: (instructions, how it ends) per block, to find each block's last instruction."""
     m, t = compare.Mine(code, compare.Names(image)), compare.Theirs(image, f)
     pairs, real, over = [], compare._skip, {starts[k] for k in gone}
 
@@ -149,11 +224,29 @@ def places(image, f, code, starts, gone=()):
         hi = next((x for x in starts[k + 1:] if x is not None), len(code.bytes))
         hit = [min(at[x]) for x in sorted(at) if lo is not None and lo <= x < hi]
         out.append(hit[0] if hit else None)
-    return out
+    inv = set()
+    for k, lo in enumerate(starts):              # a block's jcc paired with the original's inverse: `k~` may be needed
+        if lo is None or k >= len(rows) or rows[k][1] != "jcc":
+            continue
+        a = lo                                   # its jcc: the first jump from its start (counts can be off)
+        while m.inside(a):
+            i = m.insn(a)
+            if i is None or compare._jcc(i[2]) is not None or i[3] in ("jmp", "ret"):
+                break
+            a += i[1]
+        y = min(at.get(a, [None]), key=lambda v: v or 0)
+        if not m.inside(a) or i is None or y is None:
+            continue
+        cx, cy = compare._jcc(m.insn(a)[2]), compare._jcc(t.insn(y)[2])
+        if cx is not None and cy is not None and cx != cy and compare.INVERSE.get(cx) == cy:
+            inv.add(k)
+    return out, inv
 
 
-def orders(f, at):
-    """Candidate ORDER texts: the blocks by their place in the original, blocks without one tried everywhere."""
+def orders(f, at, inv=(), jcc=None):
+    """Candidate ORDER texts: the blocks by their place in the original, blocks without one tried everywhere. inv: the
+    blocks whose conditional jump the original has inverted, jcc: {block: its jump target}; such a block gets a `~`
+    where neither successor follows it (the original's jcc goes to the block it fell into, its jmp to the target)."""
     cold = [(a, a + n) for a, n in f.cold]
     main = [(a, k) for k, a in enumerate(at) if a is not None and f.va <= a < f.va + f.size]
     away = sorted((a, k) for k, a in enumerate(at) if a is not None and any(lo <= a < hi for lo, hi in cold))
@@ -172,8 +265,14 @@ def orders(f, at):
         spots = sorted(range(1, len(seq) + 1), key=lambda i: (abs(i - near), i))
         for i in spots:
             yield from put(seq[:i] + [k] + seq[i:], rest[1:])
+    def mark(seq):
+        out = []
+        for i, k in enumerate(seq):
+            nx = seq[i + 1] if i + 1 < len(seq) else None
+            out.append("%d~" % k if k in inv and nx not in (k + 1, (jcc or {}).get(k)) else str(k))
+        return ",".join(out)
     for s in put(base, free):
-        yield ",".join(map(str, s)) + ("/" + ",".join(str(k) for _a, k in away) if away else "")
+        yield mark(s) + ("/" + mark([k for _a, k in away]) if away else "")
 
 
 def round_robin(its):
@@ -201,7 +300,10 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
             code = check.pick(image, o, f) or code
         state, why = check.judge(image, f, code)
         r.update(symbol=code.name, unforced=state)
-        order, extra = markers.forced_parts(given) if given else ("", [])
+        parts = markers.forced_parts(given) if given else ("", [])
+        if parts is None:
+            return dict(r, result="NOT TRUE: the project's markers.py cannot read this marker (%s)" % given)
+        order, extra = parts
         if state != "layout" and not extra:
             return dict(r, result="not a layout function in this build: %s" % "; ".join(why[:2]))
         if given:
@@ -213,6 +315,8 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
             return dict(r, result="proven" if not e else "NOT TRUE", line="; ".join(lines), order=given, first=e[:2])
         log, _ = compile_(repo, path, pre + ["blocks " + code.name], os.path.join(keep, "blocks"))
         rows = [x.split() for x in c2force17.events(log)[1] if x.startswith("block ")]
+        tg = {k: int(x[-1]) for k, x in enumerate(rows) if x[-2] == "->"}
+        jcc = {k: t for k, t in tg.items() if rows[k][rows[k].index("instrs") + 2] == "jcc"}
         rows = [(int(x[x.index("instrs") + 1]), x[x.index("instrs") + 2]) for x in rows]
         r.update(blocks=len(rows))
         # our own order pinned: without a line c2 may still move or merge a block after it counted them
@@ -221,19 +325,20 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
         mine = check.pick(image, o, f)
         cands = []
         ones = [k for k, (n, end) in enumerate(rows) if k and n == 1 and end == "falls"]
+        ups = lineups(mine, rows) or lineups_by_jumps(mine, rows, tg)
         for many in range(3):
-            for st in lineups(mine, rows):
+            for st in ups:
                 for gone in itertools.combinations([k for k in ones if st[k] is not None], many):
-                    at = places(image, f, mine, st, gone)
+                    at = places(image, f, mine, st, gone, rows)
                     if at and at not in cands:
                         cands.append(at)
             if cands:
                 break
         if not cands:
             return dict(r, result="our blocks do not line up with our code")
-        r.update(places=[["%x" % a if a else None for a in at] for at in cands])
+        r.update(places=[["%x" % a if a else None for a in at] for at, _inv in cands])
         seen = []
-        for order in itertools.islice(round_robin([orders(f, at) for at in cands]), tries):
+        for order in itertools.islice(round_robin([orders(f, at, inv, jcc) for at, inv in cands]), tries):
             if order in seen:
                 continue
             seen.append(order)
@@ -296,6 +401,9 @@ def force(image, repo, va, path, keep, texts, record=False):
             else:
                 rest.append((k + " " + args).strip())
         note = "; ".join(([order] if order else []) + rest)
+        if markers.forced_parts(note) is None:
+            sys.exit("--record: the project's markers.py cannot read `forced %s` (%s); the marker is unchanged" % (
+                note, UNREADABLE))
         markers.set_state(os.path.join(repo, path), va, "forced", note)
         print("recorded: // @ 0x%08x forced %s" % (va, note))
     return 0
@@ -334,7 +442,10 @@ def main():
     print("%d of %d proven" % (sum(r["result"] == "proven" for r in out), len(out)))
     if a.record:
         for r in out:
-            if r["result"] == "proven":
+            if r["result"] == "proven" and markers.forced_parts(r["order"]) is None:
+                print("not recorded: %s forced %s: the project's markers.py cannot read it (%s)" % (r["va"], r["order"],
+                                                                                                 UNREADABLE))
+            elif r["result"] == "proven":
                 markers.set_state(os.path.join(repo, r["file"]), int(r["va"], 16), "forced", r["order"])
     if a.json:
         json.dump(out, open(a.json, "w"), indent=1)

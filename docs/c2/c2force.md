@@ -3396,6 +3396,33 @@ block moves are off in a laid-out function (they undid an order once, tests: `cm
 profile-guided build of tests/data/c2f17/p.c by 17.00.50727 x86 tools: the same blocks, inverted
 branches and cold pieces in both functions compared. Not compared with a profiled x64 build.
 
+**Which successor gets the jcc: `B~`** (x86, 2026-12-19). A block that ends with a conditional jump and has neither
+of its successors after it in the new order ends with two jumps. By default the layout keeps c2's own conditional
+jump and adds a jump to the block it fell into: `jcc T; jmp B+1`. A `~` after the block's number swaps the two, with
+the condition inverted: `jncc B+1; jmp T` (`layout F 0,1,3,4,2~,5,6`). It is refused, and the whole line with it, when
+the block does not end with a conditional jump, when its jump is not to a block, or when either successor follows it
+(then there is one jump, and the layout already chooses it). `blocks F` shows which blocks end `jcc`; the layout's
+events say what was done (`block 2's jcc inverted to 3, its jmp to 1 (~)`).
+
+c2's own choice, in a profiled build, is PogoOptBranchPairPeep (0x50f85760 in the x86 compiler 17.00.61030, image
+base 0x50d60000; called from PogoOptCodeMotion, 0x50f85db0, after the blocks are placed), which runs only when the
+profile is in use. It numbers the labels in their final order and looks for a conditional jump followed directly by
+an unconditional one (no label between them, both plain jumps to labels). A target is *forward* when its
+label comes after the block's own label. With the branch's counts from its PROBEINFO (taken at +0x20, not taken at
++0x28), it calls the swap (InvertCBranch and ReplaceBranchTarget on both, what FgInvertAndSwapBranches does) when:
+
+| jcc target | jmp target | swapped when |
+|---|---|---|
+| forward | forward | not taken <= taken (the jcc ends on the colder successor; equal counts: swapped) |
+| forward | backward | not taken > taken (the jcc takes the backward edge if it is the hotter one) |
+| backward | forward | never |
+| backward | backward | not taken > taken (the jcc ends on the hotter one) |
+
+So the jcc gets a backward target when that is the frequent way and a forward one only when it is the rare way:
+static prediction (backward taken, forward not taken). The same function also reorders two conditional jumps in a
+row on the same flags so that the hotter one comes first, which `~` does not cover. Without a profile the function
+does not run, so the sense of a forced layout is the layout's default unless a `~` says otherwise.
+
 **Proving a function of MSVC-2012-Decomp** (`tools/prove_layout.py [VA ..]`). That project's `layout` functions have the
 original's instructions in another block order (`--record` writes a proven order into the marker, `forced 0,3,1,4,2`); the order is the profile's (c2.dll itself is a profile-guided build). The
 tool reads the order off the original (each block's place, from the project's own pairing of the two versions), forces
@@ -3403,6 +3430,19 @@ it, and asks the project's own check for byte-exactness. 2026-12-17: 9 of 10 pro
 c2's own functions among them. Not proven: `_Tidy` (0x101018d0), which needs `/LTCG` (the tool compiles without it) and
 has a cold piece (the check cannot compare those yet). Several orders can give the same bytes when c2 drops a block
 (`xor eax, eax` where eax is already 0); the tool reports the one nearest to the unforced order.
+
+2026-12-19: the jcc sense and a sturdier pairing. For each of our blocks that ends with a conditional jump, the
+project's pairing says whether the original's jcc there is ours or its inverse; an inverse where neither successor
+follows the block in the order is written `B~` (section "Which successor gets the jcc"). And when c2's instruction
+counts do not add up to our code (a tuple that is two instructions, `mov eax, 1` as `xor eax, eax; inc eax`; a jump to
+the return block that comes out as a copy of it, `pop esi; ret`), our blocks are lined up by their jumps instead:
+each block ends at its own kind of jump and every jump must reach the block c2 says. On the 57 functions the project
+marked `layout` that day: 42 proven, from 0. Of the 24 whose only difference was one jcc's sense, 20 are proven (2 had
+become other markers; one, 0x100bfeb0, gets the right sense but c2 then pulls the jmp's new target, a two-instruction
+return block, up behind it). Of the 24 the tool could not line up, 19 are proven, 2 differ elsewhere, and 3 still do not line up:
+two end in a call that does not return followed by c2's `int 3` (which the pairing passes over as padding), and in
+0x100fecb0 c2 pulls a block up behind the jmp that reaches it even in our own order, as in 0x100bfeb0. Not proven, and not for the jcc sense: sizes that differ (9: an instruction one side has), cold pieces of
+another size (2), and two functions whose jumps reach another copy of the same `pop esi; ret` return.
 
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.
