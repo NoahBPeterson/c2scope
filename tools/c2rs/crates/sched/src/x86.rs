@@ -31,6 +31,8 @@ pub struct Region {
     pub brk: HashSet<(i64, i64)>,
     pub ekind: Vec<((i64, i64), i64)>,
     pub p5: bool,
+    pub p5_paren: i64,
+    pub p5_opmax: i64,
     pub cycles: bool,
     /// OpSchedInfo rows (latency, cost, unit) of the ops in the region; a missing op is (0, 0, 0x300)
     pub cost: HashMap<i64, (i64, i64, i64)>,
@@ -295,7 +297,7 @@ impl<'a> Rp<'a> {
                         Some(l) => {
                             let ln = n[l];
                             let lx2 = ln.x.as_ref().map(|v| v[2]).unwrap_or(0);
-                            if !(ln.op == 0x5f || (ln.op == 0x263 && lx2 == 0x5f)) {
+                            if !(ln.op == 0x5f || (ln.op == self.r.p5_paren && lx2 == 0x5f)) {
                                 false
                             } else {
                                 let s = xs(x)?[0] >> 28;
@@ -333,7 +335,7 @@ impl<'a> Rp<'a> {
             }
             for &(x, u) in &units {
                 let op = n[x].op;
-                if 0 < op && op < 0x246 {
+                if 0 < op && op < self.r.p5_opmax {
                     let b = bget(&busy, u)?.max(0) + self.cost1[x];
                     busy[u as usize] = b;
                     if op == 0x46 {

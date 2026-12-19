@@ -46,8 +46,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 ROLES = ["start", "pnew", "pnew_lod", "ptry", "pjoin", "pjoin_lod", "elem", "ctry", "cjoin", "cjoin_lod",
          "cnew_lod", "gs_join", "gs_new", "done", "redo", "sorted", "col", "mem"]
-ROLES_EXTRA = ["frame", "fend"]   # optional: the frame decision (name, argument area A, F, pushed bytes, B, ..) and
-                                  # F at encoding (name, FUNC+0x70: 0 once TryRemoveArgumentAreaFromStackFrame ran)
+ROLES_EXTRA = ["frame", "fend", "col2", "mem2"]   # optional: the frame decision (name, argument area A, F, pushed bytes, B, ..),
+                                  # F at encoding (name, FUNC+0x70: 0 once TryRemoveArgumentAreaFromStackFrame ran),
+                                  # and a second offset-loop hook pair (col2/mem2) for builds with split EBP/ESP loops (12.00.8966)
 # {SYM:x}: sym, index, size, uses, kind|fl5|fl6|fl7, key, name, alignCode, ty, SSR+0x28 ($T number)     {LOD:x}: 12 nodes of the SBV at x
 SYM9 = "{x},{x}>0x3c,{x}>0x20,{x}>0x38,{x}>4,{x}>0x1c,{x}>0>4$,{x}>0x2c,{x}>0x10,{x}>0>0x28"
 # 14.00.50727.762 (addresses: docs/c2/slots.md section 2; frame.md section 4)
@@ -82,7 +83,7 @@ BUILD = {"14.00": dict(sbv=SBV_14, gs3=True, cap_note="FUNC+0x48")}
 # argarea the final frame offset is packed + the outgoing-argument area (role `frame`, x64)
 # sym     the SYM field template (SYM9)   sorted  field names of the `sorted` role   gsbit  /GS bit in its gsopt
 # gs_join_probe  the gs_join hook is a probe whose first spec is the level (x86: StkGSBufferLevel's exit eax)
-RULES = dict(tround=4, undo=True, up=False, palign=False, capdef=4, argarea=False)
+RULES = dict(tround=4, undo=True, up=False, palign=False, capdef=4, argarea=False, malign_def=False)
 
 
 # TryEbpAdjust's inputs (frame.md 4.9; ebp_adjust below), appended to the `sorted` hook (after TryEbpAdjust, before
@@ -137,7 +138,7 @@ def build_info():
     hooks = _add_adj_hooks(c2build.name(), hooks, roles)
     return dict(name=c2build.name(), hooks=hooks, roles=roles, sbv=s["sbv"], v13=s.get("v13", False),
                 sym=s.get("sym", SYM9), sorted=s.get("sorted"), gsbit=s.get("gsbit"), gs_join_probe=s.get("gs_join_probe"),
-                rules={k: s.get(k, v) for k, v in RULES.items()})
+                besp=s.get("besp", False), rules={k: s.get(k, v) for k, v in RULES.items()})
 
 
 def expand(h, sbv, sym=SYM9):
@@ -287,7 +288,8 @@ def parse(log, info):
                 cur["gs"] = lvl if not info["v13"] else 1
         elif role == "done":
             v = v + [None] * 4
-            F["done"] = dict(T=v[0], npc=v[1], ebp=v[2], joins=v[3])
+            ebp = (0 if v[2] else 1) if info.get("besp") else v[2]
+            F["done"] = dict(T=v[0], npc=v[1], ebp=ebp, joins=v[3])
             cur = None
         elif role == "redo":
             F["redo"] = dict(T=v[0])
@@ -296,7 +298,8 @@ def parse(log, info):
         elif role == "sorted":
             if info.get("sorted"):                    # named fields (x64: no EBP frame, no EbpAdj)
                 d = dict(zip(info["sorted"], v))
-                F["sorted"] = dict(ncol=d.get("ncol"), T=d.get("T"), ebp=d.get("ebp") or 0, nparams=d.get("nparams"),
+                ebp = (0 if d["besp"] else 1) if "besp" in d else (d.get("ebp") or 0)
+                F["sorted"] = dict(ncol=d.get("ncol"), T=d.get("T"), ebp=ebp, nparams=d.get("nparams"),
                                    arraypad=d.get("pad"), fflags=d.get("fflags"), ebpadj=s32(d.get("ebpadj") or 0),
                                    gs=bool((d.get("gsopt") or 0) & (info.get("gsbit") or 0) and d.get("pad")),
                                    gscopies=bool((d.get("fflags") or 0) & 1), alloc=s32(d.get("alloc")),
@@ -315,10 +318,10 @@ def parse(log, info):
                     F["sorted"]["adjin"] = dict(zip(ADJ_FIELDS, [s32(x) for x in v[10:10 + len(ADJ_FIELDS)]]),
                                                 gsopt=gsopt, fflags=fflags)
             cur = None
-        elif role == "col":
+        elif role in ("col", "col2"):
             col = dict(c=v[0], base=s32(v[1]), members=[])
             F["cols"].append(col)
-        elif role == "mem":
+        elif role in ("mem", "mem2"):
             if col is not None:
                 col["members"].append((v[1], s32(v[2])))
     return funcs
@@ -553,6 +556,8 @@ class Model:
         else:
             cap = fn.get("cap") or 4
             a = a0 if a0 < cap else cap
+        if a == 0 and fn.get("malign_def"):
+            a = fn.get("dalign") or 4
         t = m["size"] - C["size"] - base
         if fn.get("v13"):
             if m["size"] == 2:

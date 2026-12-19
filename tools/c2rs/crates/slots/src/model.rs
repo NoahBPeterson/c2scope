@@ -641,6 +641,7 @@ impl<'a> Model<'a> {
             let cap = sn.fint("cap").filter(|&c| c != 0).unwrap_or(4);
             if a0 < cap { a0 } else { cap }
         };
+        let a = if a == 0 && sn.ftrue("malign_def") { sn.fint("dalign").filter(|&d| d != 0).unwrap_or(4) } else { a };
         let mut t = m.size - c.size - base;
         if sn.ftrue("v13") {
             if m.size == 2 {

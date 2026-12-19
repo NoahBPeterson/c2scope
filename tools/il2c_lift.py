@@ -6795,8 +6795,8 @@ def heads(em, lang_c, cxx=False):
                 if len(sigs) != 1:
                     raise Unsupported("__stdcall callee FUN_%08x with two signatures" % cva)
                 cc, plist_c = "__stdcall", ", ".join(sigs[0])
-            elif len(sigs) == 1 and any(t != "unsigned int" for t in sigs[0]):
-                plist_c = ", ".join(sigs[0])         # fixed: a float argument must not be promoted
+            elif len(sigs) == 1 and (any(t != "unsigned int" for t in sigs[0]) or os.environ.get("C2_BUILD", "").startswith("12")):
+                plist_c = ", ".join(sigs[0]) or "void"  # fixed: float args (and VC6 12.x deferred add esp)
             else:
                 plist_c = "..." if not lang_c else ""
             if c.get("fast"):                        # a C callee with its one argument in ecx
