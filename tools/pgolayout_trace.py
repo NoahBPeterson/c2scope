@@ -6,6 +6,11 @@ link traced (docs/c2/layout.md "Profile-guided block order").
                                                           its main takes PROFILE ITERS and changes every branch's odds
   tools/pgolayout_trace.py run SRC.c OUTDIR [ARGS ...]     cl /O2 /GL, link /LTCG:PGI, run once per ARGS (one quoted
                                                           string each), link /LTCG:PGO traced -> OUTDIR/c2trace.log
+                                                          (with c2force `countslog *`: every function's profile)
+  tools/pgolayout_trace.py replay OUTDIR                   the profile of a `run` replayed: link the same objects with
+                                                          plain /LTCG and one c2force `counts` + `speed` line per
+                                                          function, compare each function with the /LTCG:PGO build
+                                                          -> OUTDIR/replay.json (REPLAY_ZTRIP=0: no zero-trip extras)
   tools/pgolayout_trace.py pack OUT.json OUTDIR ...         the traced functions of these runs in one file
   tools/pgolayout_trace.py check OUTDIR|PACK.json ...      the model's order against c2's, per function
              --oracle   take c2's own cold-split choices (PogoOptShouldSeparateDeadTrace needs byte sizes)
@@ -21,9 +26,11 @@ work/toolchain/c2-17.00.61030-x86-trace and VS 2012's pgodb110 / pgort110 (work/
 pgort.lib comes from work/vs2012premium/vc/lib, kernel32.lib from work/toolchain/vs2005-trace/SDK/Lib.
 Every link runs /CGTHREADS:1; c2 still compiles on two threads, and the log's `# thread N` lines keep them apart."""
 import concurrent.futures as cf
+import difflib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -42,9 +49,13 @@ NUM, CNT, FL = 0x17c, 0x190, 0x18
 
 
 def toolchain():
-    if os.path.exists(os.path.join(TC, "VC", "Bin", "pgodb110.dll")):
-        return
     src = os.path.join(W, "toolchain", "c2-17.00.61030-x86-trace")
+    if os.path.exists(os.path.join(TC, "VC", "Bin", "pgodb110.dll")):
+        for f in ("c2.dll", "c2trace.dll"):     # a reinstalled traced c2 (tools/c2trace.py install) is taken over
+            a, b = os.path.join(src, "VC", "Bin", f), os.path.join(TC, "VC", "Bin", f)
+            if open(a, "rb").read() != open(b, "rb").read():
+                shutil.copy(a, b)
+        return
     os.makedirs(os.path.join(TC, "VC"), exist_ok=True)
     shutil.copytree(os.path.join(src, "VC", "Bin"), os.path.join(TC, "VC", "Bin"), dirs_exist_ok=True)
     for d in ("LIB", "INCLUDE"):
@@ -69,11 +80,17 @@ def wenv():
 
 
 def tool(name, *args, env=None):
-    r = subprocess.run(["wine", os.path.join(TC, "VC", "Bin", name)] + list(args), env=env or wenv(),
-                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
+    # the output goes through a file, not a pipe: a link that starts mspdbsrv.exe hands it the pipe, which then stays
+    # open after the link exits and the call waits for the server's timeout
+    import tempfile
+    with tempfile.TemporaryFile("w+", errors="replace") as f:
+        r = subprocess.run(["wine", os.path.join(TC, "VC", "Bin", name)] + list(args), env=env or wenv(),
+                           stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=600)
+        f.seek(0)
+        out = f.read()
     if r.returncode:
-        sys.exit("%s failed (%d):\n%s" % (name, r.returncode, (r.stdout + r.stderr)[-2000:]))
-    return r.stdout
+        sys.exit("%s failed (%d):\n%s" % (name, r.returncode, out[-2000:]))
+    return out
 
 
 # ---- gen ----
@@ -193,14 +210,162 @@ def run(src, out, runs):
     tool("link.exe", "/nologo", "/LTCG:PGI", "/CGTHREADS:1", "/OUT:i.exe", "/PGD:p.pgd", stem + ".obj")
     e = dict(os.environ, WINEPREFIX=PREFIX, WINEDEBUG="-all")
     for a in runs or [""]:
-        subprocess.run(["wine", "i.exe"] + a.split(), env=e, capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
+        with open("run.out", "a") as fo:      # a file, not a pipe: a wineserver started here holds the pipe open
+            subprocess.run(["wine", "i.exe"] + a.split(), env=e, stdout=fo, stderr=subprocess.STDOUT, timeout=600,
+                           stdin=subprocess.DEVNULL)
+    traced_link(out, "c2trace", ["countslog *"], "/LTCG:PGO", "o", stem)
+    print(out + "/c2trace.log")
+
+
+def traced_link(out, name, lines, mode, exe, stem):
+    """link /LTCG[:PGO] of OUT/STEM.obj with the trace hooks and the c2force lines -> OUT/NAME.log, OUT/EXE.exe/.map."""
+    import c2trace
     img = c2trace.Image("c2")
     hs = [c2trace.parse_hook(img, h) for h in hook_texts()]
-    c2trace.write_cfg("c2trace.cfg", img, hs, func=False)
-    e = dict(wenv(), C2TRACE_CFG="Z:" + out + "/c2trace.cfg", C2TRACE_LOG="Z:" + out + "/c2trace.log")
-    e.pop("C2FORCE", None)
-    tool("link.exe", "/nologo", "/LTCG:PGO", "/CGTHREADS:1", "/OUT:o.exe", "/PGD:p.pgd", "/MAP", stem + ".obj", env=e)
-    print(out + "/c2trace.log")
+    ff = os.path.join(out, name + ".force.txt")
+    with open(ff, "w") as f:
+        f.writelines(x + "\n" for x in lines)
+    hs = c2trace.force_hooks(img, hs, hs, ff)
+    cfg = os.path.join(out, name + ".cfg")
+    c2trace.write_cfg(cfg, img, hs, func=False, forced=True)
+    log = os.path.join(out, name + ".log")
+    if os.path.exists(log):
+        os.remove(log)
+    e = dict(wenv(), C2TRACE_CFG="Z:" + cfg, C2TRACE_LOG="Z:" + log, C2FORCE="Z:" + ff)
+    tool("link.exe", "/nologo", mode, "/CGTHREADS:1", "/OUT:%s.exe" % exe, "/MAP:%s.map" % exe, stem + ".obj",
+         *(["/PGD:p.pgd"] if "PG" in mode else []), env=e)
+    return log
+
+
+# ---- replay ----
+
+def counts_lines(log, ztrip=True):
+    """{function: [c2force lines]} that replay a real profiled link's counters (its `countslog *` listing):
+    `counts FUNC entry=N total=N @ID=N .. status@ID=S ..` and `speed FUNC on|off`."""
+    keys, speed = {}, {}
+    for ln in open(log, errors="replace"):
+        m = re.match(r"# c2force counter (\S+) branch L\d+#\d+ @(\d+),@(\d+) status (-?\d+) \S+ \S+ (\S+)/(\S+)", ln)
+        if m:
+            fn, a, b, st, va, vb = m.groups()
+            k = keys.setdefault(fn, [])
+            k += ["@%s=%s" % (i, v) for i, v in ((a, va), (b, vb)) if v != "-"]
+            if st not in ("0", "-1"):
+                k.append("status@%s=%s" % (a, st))
+            continue
+        m = re.match(r"# c2force countsall (\S+)(.*)", ln)
+        if m:
+            keys.setdefault(m.group(1), []).extend(w for w in m.group(2).split() if not w.startswith("@0="))
+            continue
+        m = re.match(r"# c2force branchinfo (\S+) (.*)", ln)
+        if m:                             # every branch record, the duplicates' (SUB > 0) too: the status@ keys are
+            k = keys.setdefault(m.group(1), [])   # then only the readable form of sub 0's
+            for w in m.group(2).split():
+                if not ztrip:             # the zero-trip mark (EXTRA 1: the instrumented build rotated the loop)
+                    w = re.sub(r":1$", ":0", w)
+                if not re.fullmatch(r"bi@\d+\.0=-?\d+:0:0", w):
+                    k.append(w)
+            continue
+        m = re.match(r"# c2force value (\S+) \S+ L\d+ v@(\d+) flags (\S+):((?: \S+)*)", ln)
+        if m:
+            fn, vid, fl, pairs = m.groups()
+            k = keys.setdefault(fn, [])
+            k.append("vflags@%s=%d" % (vid, int(fl, 16)))
+            if pairs.split():
+                k.append("v@%s=%s" % (vid, ",".join(pairs.split())))
+            continue
+        m = re.match(r"# c2force counter (\S+) probe type \S+ op \S+ kind \S+ L\d+ @(\d+)((?: \S+)*)", ln)
+        if m:
+            fn, base = m.group(1), int(m.group(2))
+            for i, w in enumerate(m.group(3).split()):
+                if not w.startswith("-"):
+                    keys.setdefault(fn, []).append("@%d=%s" % (base + i, w.split(":")[0]))
+            continue
+        m = re.match(r"# c2force counts (\S+): \d+ counters, speed (\d+)", ln)
+        if m:
+            speed[m.group(1)] = m.group(2) == "1"
+        m = re.match(r"# c2force counts (\S+) (entry|database total) (\d+)", ln)
+        if m:
+            keys.setdefault(m.group(1), []).insert(0, "%s=%s" % ("entry" if m.group(2) == "entry" else "total", m.group(3)))
+    out = {}
+    for fn, k in keys.items():
+        seen, ks = set(), []
+        for x in k:                       # a switch's probe repeats a branch's counters: the first value
+            if x.split("=")[0] not in seen:
+                seen.add(x.split("=")[0])
+                ks.append(x)
+        out[fn] = ["counts %s %s" % (fn, " ".join(ks))] + (["speed %s %s" % (fn, "on" if speed[fn] else "off")]
+                                                         if fn in speed else [])
+    return out
+
+
+def mapfuncs(exe):
+    """{function: [instruction text]} of an image, by its .map: jump targets as offsets in the function, calls by name."""
+    import capstone
+    import pefile
+    pe = pefile.PE(exe + ".exe")
+    base = pe.OPTIONAL_HEADER.ImageBase
+    syms = []
+    for ln in open(exe + ".map", errors="replace"):
+        w = ln.split()
+        if len(w) >= 4 and re.fullmatch(r"0001:[0-9a-f]{8}", w[0]) and re.fullmatch(r"[0-9a-f]{8}", w[2]):
+            syms.append((int(w[2], 16), w[1]))
+    syms.sort()
+    name = dict(syms)
+    text = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    end = base + text.VirtualAddress + text.Misc_VirtualSize
+    data = [(base + x.VirtualAddress, base + x.VirtualAddress + x.Misc_VirtualSize) for x in pe.sections
+            if x.Name.rstrip(b"\0") != b".text"]
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    out = {}
+    for k, (va, nm) in enumerate(syms):
+        hi = syms[k + 1][0] if k + 1 < len(syms) else end
+        rows = []
+        for i in md.disasm(pe.get_data(va - base, hi - va), va):
+            t = (i.mnemonic + " " + i.op_str).strip()
+            if (i.mnemonic.startswith("j") or i.mnemonic == "call") and i.op_str.startswith("0x"):
+                tg = int(i.op_str, 16)
+                t = i.mnemonic + " " + (name.get(tg) or ("+%x" % (tg - va) if va <= tg < hi else "far"))
+            elif i.mnemonic == "jmp" and "*4 + 0x" in i.op_str:     # a switch's jump table: where the linker put it
+                t = re.sub(r"\+ 0x[0-9a-f]+\]", "+ table]", t)
+            else:                         # an address in the image's data (a string, a global): where the linker put it
+                t = re.sub(r"0x[0-9a-f]{6,8}", lambda m: "data" if any(lo <= int(m.group(0), 16) < hi for lo, hi in data)
+                           else m.group(0), t)
+            rows.append(t)
+        while rows and rows[-1] == "int3":            # the padding to the next function
+            rows.pop()
+        out[nm] = rows
+    return out
+
+
+def replay(out, funcs=None):
+    """Replay a profiled run's counters (OUT/c2trace.log, `run`'s countslog) in a plain /LTCG link of the same object
+    and compare each function's code with the profiled link's (o.exe): the replay (r.exe) and, for scale, the link
+    without counts (b.exe)."""
+    os.environ["C2_BUILD"] = "17.00.61030-x86"
+    sys.path.insert(0, HERE)
+    toolchain()
+    out = os.path.abspath(out)
+    os.chdir(out)
+    stem = [f[:-4] for f in os.listdir(".") if f.endswith(".obj")][0]
+    cl = counts_lines("c2trace.log", ztrip=os.environ.get("REPLAY_ZTRIP", "1") != "0")
+    lines = [x for fn, xs in sorted(cl.items()) if not funcs or fn.lstrip("_") in funcs for x in xs]
+    rlog = traced_link(out, "replay", lines + ["countslog *"], "/LTCG", "r", stem)
+    traced_link(out, "base", [], "/LTCG", "b", stem)
+    o, r, b = mapfuncs("o"), mapfuncs("r"), mapfuncs("b")
+    ev = open(rlog, errors="replace").read()
+    res = []
+    for fn in sorted(cl):
+        if funcs and fn.lstrip("_") not in funcs or fn not in o:
+            continue
+        drop = re.search(r"refused %s counts: (.*)" % re.escape(fn), ev)
+        same, base = o[fn] == r.get(fn), o[fn] == b.get(fn)
+        nd = sum(1 for x in difflib.ndiff(o[fn], r.get(fn, [])) if x[:1] in "+-")
+        res.append(dict(func=fn, same=same, base_same=base, diff=nd, n=len(o[fn]), refused=drop.group(1) if drop else None))
+        print("%-8s %-5s %s (%d instructions, %d rows differ; without counts: %s)%s" % (
+            fn, "SAME" if same else "DIFF", "replay = profiled build" if same else "replay != profiled build", len(o[fn]),
+            nd, "same" if base else "differs", " refused: " + drop.group(1) if drop else ""))
+    json.dump(res, open(os.path.join(out, "replay.json"), "w"), indent=0)
+    return res
 
 
 # ---- check ----
@@ -368,6 +533,8 @@ def main():
         sys.stdout.write(gen(int(a[1]), int(a[2])))
     elif a[0] == "run":
         run(a[1], a[2], a[3:])
+    elif a[0] == "replay":
+        replay(a[1], a[2:])
     elif a[0] == "pack":
         pack(a[1], a[2:])
     elif a[0] == "check":

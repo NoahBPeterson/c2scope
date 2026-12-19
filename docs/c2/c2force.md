@@ -2272,8 +2272,10 @@ the size test, EH labels and POGO probes, still apply); `off` of a call is the c
 reports with 0 and no change. Nothing is refused; a directive whose site c2 never met is `not reached`, one whose
 site already went that way `same` (both are left out of `--write-directives`). At most 512 flow lines a compile: a
 line past that is reported `bad (too many flow lines: at most 512)`, never cut; a function with more than 4096 sites
-logs `# c2force flow FUNC: more than 4096 sites, the rest not named` once, and a directive for an unnamed site is not
-reached. Every forced probe below runs equal
+of one kind logs `# c2force flow FUNC: more than 4096 KIND sites, the rest not named` once for that kind, and a
+directive for an unnamed site is not reached. The cap was 4096 sites of all kinds together until 2026-12-18: copyprop
+and cse are met long before the late flow passes, so in a large function (LgoEvaluateZero: 14,102 copyprop sites) they
+used up the table and no tailmerge, headmerge, ftail or crossjump site was ever logged or reached. Every forced probe below runs equal
 to the unforced build.
 
 **How [C].** The walk's end, the size rule and the copy test are probes inside the functions (the register or stack
@@ -2436,6 +2438,169 @@ kept: un-hoists the first loop's `fild`, which the original hoists); 4 more tria
 merges with copies off) were renamed and scored again; the round ends at 31 / 11 with its own chains applied. Also fixed: `--write-directives` lost every flow line
 when another line was dropped as dead (the rewrite wrote only the other kinds): M&B's round-2 input of 0x494e40 had
 no `headmerge L35 off`.
+
+### FgDoCommonTailMerge on 17.00: what decides a tail merge (2026-12-18)
+
+Read from the decompiled function (MSVC-2012-Decomp `src/fgopt/commonTail.cpp`, the x64-target c2 at 0x100b4e10, open
+88%) and checked against the x86-target c2 that `--c2 17.00-x86` runs (0x50e4f300, the same source with the x86
+opcodes and a 5-argument length routine where x64 calls `csize`) **[C: code read]**. il_fg.md 7.2 has the 14.00 /
+15.00 reading; 17.00 is the same algorithm with the differences marked below. The caller is
+`FgTryCommonTailMerge(FUNC, label)` (x64 0x100b4d10), run by FgDoLateFlowOpts mode 2 over the final machine code,
+after register allocation.
+
+**Which blocks.** Only code ending in an unconditional jump to a label: for one label, FgTryCommonTailMerge marks each
+reference that is a BRANCH tuple with no condition setters and an unconditional opcode (pass 0 at ref +0x18, credit
++0x24 of the jump cleared); every other reference (jcc, switch table) gets -1 and takes no part. Nothing runs while
+the profile is being collected (TLS +0x1073c == 1). Then: A = the first live reference in the label's list, B = each
+later one not yet tried against this A, `FgDoCommonTailMerge(f, J1 = B, J2 = A, pass, &swapped)`. After a merge that
+swapped the roles the scan starts again from the list's head; when A's round ends, A is marked -1 and the next live
+reference becomes A. The reference list is in the order the jumps were made or retargeted (il_fg.md 7.2).
+
+Checked against the decompiled source (MSVC-2012-Decomp PR #122, `src/fgopt/tailtry.cpp`: FgTryCommonTailMerge
+0x100b4d10, open 91%; FgTailMergeWithoutCheck 0x10197990, open 87%; x86-target c2 0x50e4f1d0 and 0x50e4f080, the same
+code) **[C: source]**. All of the above holds. Details the account left out:
+- "Unconditional" is: kind 0x11, no condition setters (+0x3c x64, +0x38 x86), opcode not 0x54d and not in 0x5bc ..
+  0x71c except 0x627, 0x63f, 0x6ae, 0x6af (x86: not 0x57e and not in 0x5ee .. 0x74e except 0x659, 0x671, 0x6e0,
+  0x6e1). FgTailMergeWithoutCheck uses the same test.
+- `pass` is a counter: it goes up by one for each A, a swap restart included, and B is tried when its mark is below
+  it (unsigned, so -1 never is). A B tried against an earlier A is therefore tried again against each new A.
+- After a merge without a swap the B scan starts again at A's successor, not at the next B: the merged B has left the
+  list (retargeted to the new label in front of A's copy) and the Bs already tried carry this pass, so in effect the
+  scan goes on. After every merge `FgRemoveDeadRelocatedLabels()` runs if the label still has references.
+- The result is 1 when any pair merged.
+- The list really is in creation order: `Tuple::AddToBranchList` (0x10048b60) appends at the tail (the head's +0x14
+  holds the tail), and `ReplaceBranchTarget` removes the jump from the old label's list and appends it to the new one.
+- x86 only: after each pair, merged or not, two TLS words (+0x112a4, +0x112a8) are cleared: 14.00's
+  `FCantMergeStackRef = 0`. The x64-target DLL has no such reset.
+
+**The credit seeds the whole round.** With credit 0 a pair merges by the size rule only when its own bytes exceed
+the limit (with FgTailMergeWithoutCheck's exits aside). Since A's credit becomes the limit after the first such merge
+and is never lowered, a round against one A has one or two *seed* pairs whose own bytes are over 20, and every later
+pair of one instruction or more rides on it. In LgoEvaluateZero against L400 the seeds are L395,L400 (the first pair
+visited, 21 bytes) and L84,L400 (21); L149, L159, L258 have exactly 20 bytes of their own (`size 20 limit 20` when the
+seeds are off) and the two-instruction ones 12. `tailmerge ... L395,L400 off` and `L84,L400 off` alone take out every
+merge into L400 (the same code as all twelve lines off), so the twelve L400 sites are one decision, not twelve.
+
+**Refused before the walk.** Either jump with flag 8 (tuple +0xd, x64: a stack reference that cannot move; x86 only
+logs it and refuses when both jumps are opcode 0x579), or an opcode outside 1 .. 0x4f4 (x64; 1 .. 0x525 on x86). An exit
+goto is opcode 0x54e (x64) and takes part.
+
+**What "same tail" means.** Walk back from both jumps together through `prev` (+0x18). Labels and OPUSERLABEL
+pseudo-ops are skipped on each side, except an EH label (label symbol +0x47 bit 3), which stops the walk there and
+refuses the pair after it. On J1's side, skipping the jumps' own label sets `swapped = 1`; on J2's side the code tests
+J1's tuple against the label (a slip in c2's source, kept by the decompile) and sets `swapped = 2`. The walk stops at
+the first of:
+1. J1's walk reaching J2, or J2's reaching J1;
+2. after at least one match, an unconditional transfer on J1's side (RETURN, an unconditional BRANCH, a SWITCH): that
+   point is remembered as the **whole-block point**;
+3. (x64) an exit goto on either side in a function with FUNC +0xe4 bit 0x800000;
+4. `FgMdInstrsMatch(t1, t2)` false: same opcode, same operands, same physical registers, same call target symbol.
+   Conditional branches are compared like any instruction (same condition, same target) and do not stop the walk.
+Each match counts one (x86: opcode 0x575 is matched but not counted). The first call or conditional branch on J1's
+side, met after labels were crossed on both sides, makes it relocate those labels at once
+(`FgRelocateLabelsForMerge(..., 0)`). x64 only: under the speed flag, outside the various EH / unwind function kinds
+(FUNC +0xe4, +0xe8, +0x5c, +0xac) a matched opcode 0x7e, 0x141 or 0x80 .. 0x82 marks the tail, and a marked tail is
+refused unless `sub_10178a20(J1, J2, matches)` (both prev chains end within `matches` steps), which in practice
+refuses it.
+
+**Limits, in order.**
+1. 0 matches: no merge (`*out = 0`).
+2. Speed (TLS +0xdd08 x64, +0xdcfc x86) and exactly one match: refused when the instruction before J1 (that one match)
+   is a conditional branch.
+3. Accepted without a size test when `swapped != 1` and the function is compiled for size (/O1), or when
+   `FgTailMergeWithoutCheck(t1, J1)` accepts; else, when `swapped != 2` and `FgTailMergeWithoutCheck(t2, J2)` accepts,
+   accepted with the roles swapped (J2's copy goes). FgTailMergeWithoutCheck(t, J) accepts when t, the instruction
+   where that side's walk stopped, is a RETURN or an unconditional branch (the tail is a whole block), or when t is an
+   unflagged conditional branch to the label right after J and the code from J reaches OPEPILOGSTART (0x597 x64,
+   0x5c8 x86) following at most 7 unconditional jumps with a label target (J itself included) and meeting no
+   conditional branch or switch (source-checked: the walk follows each jump's target label and goes on with the
+   tuple after it; a jump whose target is not a label, an eighth jump, a jcc or a switch refuses; the end of the list
+   refuses).
+4. The size rule otherwise: `size` = encoded lengths (`csize`; x86 its 5-argument length routine, opcode 0x409 counts
+   8) of the instructions from t1's next up to and including J1 itself, stopping once the running sum reaches the limit
+   (Speed ? 20 : 2); plus `credit = max(J1 +0x24, J2 +0x24)` (unsigned short). **`size + credit > limit` merges the
+   whole matched tail.** Otherwise it merges only from the whole-block point, if the walk met one, or not at all. On
+   this path (and only on it) J2's credit becomes `min(size + credit + J2.credit, limit)`.
+5. No profile limit inside the function: under the profile-use build (TLS +0x1073c == 2) it only calls `PogoFgFixMerge`
+   before merging. Counts do not enter the decision.
+
+**The credit makes later merges into the same A almost free.** Once one pair merged by the size rule, A's credit is the
+limit, so every later B that matches A in a single instruction of one byte or more merges (size + 20 > 20). In
+LgoEvaluateZero (/O2) the first pair against the loop's continue label matched 5 instructions (21 bytes); after it, 33
+more jumps merged into that label with `walk 1, size 30` (the shared `call FbvSetBit` alone, its argument setup
+differing). Those leave no trace in the final code: FgCodeMotion pass 2 copies the 10-byte join (`call FbvSetBit;
+jmp`) straight back over each jump (`codemotion L<a> size 10 limit 20`). Turning all 33 off changed no byte. So for
+the final code only the merges whose shared part is over 20 bytes count, and those are the ones to force.
+
+**Which copy is kept.** J2 (A, the earlier reference) keeps its code; J1 (B) is retargeted to a label in front of A's
+copy (`FindOrMakeAnAdjacentLabel(t2)`, `ReplaceBranchTarget(J1, ...)`) and B's copy is removed
+(`RemoveRange(t1->next, J1)`). The roles swap (`*out = 1`, J2's copy removed) when J1's walk crossed the label
+(`swapped == 1`) on the size-rule path, or when only the J2-side FgTailMergeWithoutCheck accepted. An exit goto that
+was retargeted becomes a plain jmp (`MapOpcode(0x547)`) unless A's copy ends in a RETURN. Then dead code after the new
+jump is removed when the stopping point t1 is an unconditional branch or a switch.
+
+**What a force line should key a site by.** The pair of jumps, as `tailmerge FUNC L<a>,L<b>[#k]` already does (the
+two jumps' source lines, tuple +0x20, ascending; `#k` the k-th pair of those lines in c2's order). The label is implied
+(both jumps go to it) and need not be in the key. Two cautions for a derive or a hand-written line: a flip changes the
+credit of A for every later pair of the same round (an `off` on a size-rule merge leaves A's credit at 0, so later
+one-instruction pairs are then refused too), so flip in c2's order and re-log after each kept flip; and a `walk 1`
+site whose `size` is 30 merges by credit, not by its own bytes.
+
+**Where the hooks sit** (x64-target c2 0x100b4e10 / x86-target c2 0x50e4f300):
+- `off` for one site: the walk's end, where every stop joins and the match count is read (0x100b4fb0, `[ebp-8]` /
+  0x50e4f412, ecx; `force.flow.walk` uses 0x50e4f42c, `test ecx, ecx`): match count 0 returns with no merge.
+- `on` for a site the size rule refused: the size compare (0x100b5155 `cmp ebx, eax; jg` / 0x50e4f5a4): total set to
+  limit + 1 (`force.flow.size`). It cannot override steps 1 and 2, an EH label, or the x64 marked tail; a merge
+  that FgTailMergeWithoutCheck accepts never reaches it.
+- Finer points if they are needed: the two FgTailMergeWithoutCheck calls (0x100b50c8, 0x100b50e0 / 0x50e4f4f8,
+  0x50e4f513) decide a merge with no size test and the swap; the credit store (0x100b52f7 / 0x50e4f5f3,
+  `mov word ptr [ecx+0x24], ax`) is where a `credit` directive would go to cut a cascade without touching the pair
+  itself.
+
+- The pair order is FgTryCommonTailMerge's (x64-target 0x100b4d10 / x86-target 0x50e4f1d0) and needs no hook of its
+  own: the `tail` entry hook at 0x50e4f300 sees every pair in visit order (flowlog order is visit order). Its points,
+  should a directive ever need them: the call (0x100b4dc3 / 0x50e4f283; ecx FUNC, edx J1 = B, stack J2 = A, pass,
+  &swapped), the result test (0x100b4dc8 / 0x50e4f288), the candidate mark and credit clear (0x100b4d9b /
+  0x50e4f258, a jump left out of every pair of the label: store -1 instead, as at 0x100b4d57 / 0x50e4f214), A's round
+  end (0x100b4dd7 / 0x50e4f2a8) and the restart after a swap (0x100b4e00 / 0x50e4f2e5).
+
+These points were already hooked on 17.00-x86 (`tail`, `walk`, `size` in tools/c2builds/17.00.61030-x86.json). On
+LgoEvaluateZero `flowlog:` printed no tail site only because the site table was full of copyprop sites (see the cap
+above); with the cap per kind it lists 355 tailmerge pairs, 39 merged by the size rule (34 of them into the loop's
+continue label).
+
+**LgoEvaluateZero, ours against the original.** FbvSetBit calls: 246 in the original, 238 in our /O2 compile. Runs
+of FbvSetBit calls with only argument setup between them (KILL4 is four calls): original 91 single, 42 pairs, 5
+triples, 14 quadruples; ours 87, 39, 11, 10. With the flowlog of the fixed DLL, the merges that survive FgCodeMotion
+are the 15 size-rule merges whose shared part is more than one call: L149,L400 and L159,L400 (11 instructions each),
+L258,L400 (10), L84,L400 and L395,L400 (5), L183, L243, L251, L264, L270, L393 and L88 against L400 (2 each),
+L165,L170 (23), L211,L231 (19); L205,L225 was not reached once the others were off. Forced off together
+(`tailmerge ?LgoEvaluateZero@@YIXPAUtagBLOCK@@PAUtagBlkInfo@@PAUtagBV@@@Z L<a>,L<b> off`, through prove_layout
+`--force`), our build has **246** FbvSetBit calls, the original's number; runs 88 / 42 / 10 / 11. Lines are the jumps'
+source lines relative to the function's first line in the lgo-evaluatezero branch's evaluatezero.cpp.
+
+**Which of them the original performs (2026-12-18).** Because of the seeds (above), the 14 lines are four decisions:
+the L400 round (on when L395,L400 or L84,L400 merges), L165,L170 and L211,L231 (L205,L225 is never reached as a
+size-rule merge). All 16 combinations were compiled (`tailmerge ... off` through c2force17, /O2, nothing else forced):
+
+| L400 round | L165,L170 | L211,L231 | calls | runs 1/2/3/4 | runs following jmps 1/2/3/4/5 |
+|---|---|---|---|---|---|
+| on (stock) | on | on | 238 | 87 / 39 / 11 / 10 | 50 / 27 / 11 / 23 / 2 |
+| on | off | off | 239 | 87 / 39 / 10 / 11 | 50 / 27 / 11 / 23 / 2 |
+| one seed only | any | any | 240-241 | 87 / 40 / 10-11 / 10-11 | 50 / 28 / 11 / 23 / 2 |
+| off | on | on or off | 245 | 88 / 42 / 11 / 10 | 51 / 27 / 11 / 25 / 2 |
+| off | off | on or off | **246** | 88 / 42 / 10 / 11 | 51 / 27 / 11 / 25 / 2 |
+| original | | | **246** | 91 / 42 / 5 / 14 | 50 / 27 / 10 / 26 / 2 |
+
+Only the L400 round off with L165,L170 off gives the original's 246 calls, and it is also the nearest by every
+count. So the original most likely performs **none** of the twelve L400 merges (neither seed's own tail is over 20
+bytes there, or it does not match) and not L165,L170; L211,L231 changes no FbvSetBit count, so these measures cannot
+tell. The run counts that still differ are not tail merges: counted along unconditional jumps (a run goes on through
+a `jmp` to the next call) ours and the original are 51/27/11/25/2 against 50/27/10/26/2, so most of the
+91/42/5/14 against 88/42/10/11 difference is block order (the profile's layout puts jumps between calls of one KILL4),
+and the one quadruple the original has where ours has a triple and a single is a different cause, not one of these
+sites. Next: compare the two seed tails (L395, L84: 5 instructions, 21 bytes) with the original's code at the same
+place; a one-byte-shorter encoding there would explain the whole round.
 
 ## Copy propagation and CSE: `copyprop FUNC L<a>[#k] off`, `cse FUNC L<a>[#k] off` (T40 M1, 2026-12-14)
 
@@ -3378,3 +3543,120 @@ Names: on x86 `s` and `_s` are the same variable; a C++ callee of an `inline` li
 (`?sq@@YAHH@Z`); on x64 a register can be given by any width's name (`esi` is rsi). `--force 'reg:*=REG'` logs every
 value's name, temporaries included. A region that asks for a register again after `spill` took it away keeps it (its
 instruction cannot do without one; denying it twice crashed c2).
+
+## Profile counts: `counts FUNC KEY ...` on cl 17.00 (2026-12-18)
+
+```
+# give f a profile in a compile that has none: 1000 calls, the first branch on line 3 taken 999 times in 1000,
+# every other counter filled in from the flow graph; list what c2 kept
+counts f entry=1000 fill L3=999/1
+countslog f
+# replay a real profile: the profiled link's listing gives one counts line per function
+uv run python tools/pgolayout_trace.py run g.c out "0 3000"      # /LTCG:PGI, a run, /LTCG:PGO (traced)
+uv run python tools/pgolayout_trace.py replay out                # /LTCG with the counts lines, compared per function
+```
+
+`counts` makes c2 compile one function as if `/LTCG:PGOptimize` had read a profile for it: the inliner aside (it
+runs before c2 reads the function), everything that tests the profile sees one, so block order, dead-trace
+separation, loop rotation, `speed`, switch expansion and register allocation's weights all follow the counts given.
+It needs no `.pgd` and no profiled link; any `/GL` or plain `/c` compile works. Both 17.00.61030 compilers (x86 code
+and x64 code) have it.
+
+### Keys
+
+| key | meaning |
+|---|---|
+| `entry=N` | the function's call count (counter 0). Required: without it the line is refused |
+| `total=N` | the database total that c2 scales hot/cold thresholds by (default entry x 1000) |
+| `@ID=N` | counter ID set to N (the IDs `countslog` prints) |
+| `L<line>[#k]=T/F` | the k-th probed branch on that source line taken T and not taken F times; `-` leaves one side unknown |
+| `status@ID=S` | the branch record's status (the instrumented build's branch state; 0 = never seen) |
+| `bi@ID.SUB=TYPE:STATUS[:EXTRA]` | a branch record as the database holds it; EXTRA 1 says the instrumented build had a zero-trip probe on this loop (it was rotated), which LgZtripTest1 needs to rotate again |
+| `v@VID=VAL:CNT,...` | a value histogram (switch, indirect call or operator value probe) |
+| `vflags@VID=F` | that histogram's record flags |
+| `fill` | every branch counter no key gave, from the flow graph (below) |
+
+A key is accepted only if the function has the counter; `countslog FUNC` (or `countslog *`) lists every counter with
+its branch line, targets, values and flags, every branch record and value table, then what c2 ended with.
+
+c2 checks the counts the way it checks a real profile (PogoFgCheckCountsAux: every block's count equals what enters
+and what leaves it). A profile that does not add up is dropped and the line reports `refused ... inconsistent`.
+A real instrumented build counts only a spanning set of arcs and c2 derives the rest, so a hand-written line has to
+give either both arcs of every branch or none; `fill` does that: it sends the entry count through the flow graph as
+whole executions, splitting at each branch by its keyed T/F as weights (1:1 without a key; a loop ends because the
+split keeps an exact remainder) and evenly at other multi-way blocks, then writes both counters of every probed branch.
+Keys given with `fill` are weights, not counts.
+
+### Status lines
+
+```
+# c2force 0 applied f counts: 29 counters, 5 value(s) set
+# c2force 0 applied f counts: fill gave 8 counter(s)
+# c2force 0 applied f counts: the profile is on at the layout
+# c2force 0 refused f counts: inconsistent (the counts do not add up: c2 dropped the profile)
+```
+
+The last line is printed at dop2_FinalFlowOpts; only "the profile is on at the layout" means the counts reached
+block ordering.
+
+### Where it hooks, and why setting the profile flag is not enough **[C]**
+
+A profiled function differs from an unprofiled one long before the counts are copied, so the directive starts at the
+reader. Hook points (x86-code c2 VA / x64-code c2 VA; tools/c2builds/17.00.61030-*.json `force.counts`):
+
+| point | x86 code | x64 code | what the hook does |
+|---|---|---|---|
+| ReadFunction, before dop2_GetInitialTuples | 50e549d7 | 10094860 | TLS profile flag 2 and the master flag 2, so the reader builds switches as value probes (PogoSwMakeSwitch) and keeps the probe tuples a profiled read keeps |
+| dop2_InitialOptsAndSetup entry | 50e9ba70 | 100961b0 | master 0 for this function, so c2's own PogoDecorateFG (no database) is skipped |
+| after its master test | 50e9ba8e | 100961ce | PogoDecorateFG done by hand: AnnotateTuples, the counter and record-word arrays, a branch record per branch (AddBranchStatus), the keys, value tables (AnnotateValueOpFromPool) and their histograms, ExpandValueProbes, RemoveIllegalTuples, the annotated/decorated TLS words, a database header (machine, total) if there is none |
+| PogoFgAnnotateFlowGraph entry | 50f7be20 | 1020a210 | `fill`, once, on the first flow graph |
+| PogoExpandValueProbes entry | 50f8dae0 | 1021b270 | `countslog` in a real profiled link: the value tables before the expansion consumes them |
+| end of a real PogoDecorateFG | 50f75748 | 10203956 | in a real profiled link: the keys over the real counts, and `countslog` |
+| dop2_FinalFlowOpts | 50f06df5 | 10048715 | the status line |
+| EmitFunction after encode | 50e5518e | 1009386d | master flag, database pointer and the profile flag put back |
+
+Fields (x86-code c2; the x64-code c2's TLS words are mostly 0x38 or 0x3c higher, listed in the json):
+
+- TLS +0x10700: the per-function profile flag, 2 = optimizing, 1 = instrumenting. About 200 functions test it.
+- global PogoMasterFlag (5117f978): the link's mode; the reader (RdrGetTuples, RdrQuestionOp, RdrEntry, RdrFunction),
+  the whole-program passes, the inliner, NColMdDoFastRA, the epilog generator and PogoCgExamineCallGraph read it.
+- the profile context (TLS +0x10788): +0x18 the branch-record hash table (bucket count at +0x34), +0x1c the int64
+  counter array, +0x20 the record words (counter number + 1, bit 29 on a call probe's two counters), +0x24 the
+  counter count. A branch record (0x18 bytes): +4 counter ID, +8 type, +0xc status, +0x10 sub, +0x14 extra.
+- TLS +0x10708 "annotated": set by PogoDecorateFG only when the function has no loops to find (TLS +0xdce8 == 0);
+  otherwise PogoLoopRecogDone (from LgBuildLoopGraph) sets it after the zero-trip tests. Setting it early is the
+  classic way to get `inconsistent` on any function with a rotated loop.
+- the database header (5117fa18): +0xc machine, +0x48 the total; 5117fa14 holds its flaky-counts bits.
+- value tables (PROBEINFO type 0x15, at tuple +0x28 for a switch or operator, at the call's PROBEINFO +0x18):
+  +0x10 pair count per slot, +0x14 values, +0x18 counts, +0x1c the slot's total, +0x20 record flags.
+
+The counts reach blocks in PogoFgAnnotateFlowGraph: GatherCounts (branch, call and switch counters onto arcs),
+PropagateCounts, PogoAnnotateBranches (taken/not-taken onto the branch's PROBEINFO), ScaleCounts, CheckCountsAux;
+BLOCK +0x190 (x64-code c2 +0xd0) and ARC +0x18 hold the 64-bit counts that block ordering, dead-trace separation and
+the hot/cold decisions read.
+
+So flag 2 plus counts is not enough; a compile also needs: the master flag from read time (the reader's shapes), the
+value tables, a branch record per branch (with the zero-trip extra where the instrumented build rotated a loop: the
+LgZtripTest1 reads only that, and refuses to rotate while a record says the branch is live), every counter the database would have (including the ones no tuple
+holds), nonzero record words, a database header, annotation deferred to loop recognition, and `speed`.
+
+### Replaying a real profile
+
+`tools/pgolayout_trace.py run` links with `countslog *` and keeps the listing; `replay DIR` turns it into one
+`counts` line (every counter, every branch record, the value histograms) and one `speed` line per function, links
+the same objects with plain `/LTCG` and those lines, and compares each function's code with the `/LTCG:PGO` build
+(jump-table and data addresses and padding normalised). Result on 2026-12-18 with the x86-code c2: **29 of 29
+functions give the profiled build's code** (5 hand-written, 24 from `gen` seeds 2 to 5); without the lines most of
+them differ. `REPLAY_ZTRIP=0` drops the zero-trip extras, to see what loop rotation owes to them.
+
+tests/probes/counts17.py checks both: `counts ... fill` lines on both compilers (applied, the profile on at the layout,
+the code changed, the program's output unchanged; a line with no entry count refused) and one generated program's
+replay.
+
+### Limits
+
+- The inliner runs before c2 reads the function: profile-driven inlining is not replayed (give `inline` lines).
+- Function order across the image belongs to the linker's profile pass and is not replayed; `replay` compares each
+  function on its own, and a cold piece placed outside the function only as the jump that reaches it.
+- `fill` invents the counts it is not given. Real profiles count call sites and indirect calls too; those counters are
+  kept at -1 (unknown) unless keyed.

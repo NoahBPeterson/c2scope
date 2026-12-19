@@ -198,6 +198,58 @@ to a different loop than the header, or when an entering branch (`OPBRANCH` or a
 header directly; with `param_4` set (a split already happened) it does it for every header. **[R]** Not probed:
 the common shapes (d4, d5, d8, z1-z7) need no split.
 
+### 5.2 LgZtripTest1 on cl 17.00 (100496c0), and the profile
+
+Read from the 17.00 disassembly (MSVC-2012-Decomp src/lg/ztrip.cpp, an open first attempt at 91%; the helpers are
+not in that project yet) **[D]**. LgZtripTest1(loop, func) returns 1 when it rotated the loop:
+
+1. 0 when there is no loop or `_Globopt_flag` (TLS +0xdcf4) is off.
+2. Loop flag +0x4c bit 0 (irreducible): no rotation. With a profile (flag 2) the head's jcc is still
+   probed (`PogoProbeZeroTripTest(func, jcc, 0)`).
+3. **New in 17.00:** 0 when the head holds an instruction with opcode 0x583.
+4. The tail must end in an unconditional jmp with a flow edge to the head (GrFindEdge).
+5. `LgHasZtripTest` 1004a810: the head ends in a conditional branch (not flagged 8) whose target is not inside the
+   loop. Its target must be in the parent loop or at function level. With a profile, a jcc the profile calls
+   unconditional (PogoBranchStatusIsUncond) fails, and one PogoZTripBranchIsDead calls dead passes. On failure with
+   a profile the jcc is probed and 0 returned.
+6. `LgUsefulZtripTest` 10102a90: worth it when the tail does more than jump. A one-block loop (head->next == tail) is
+   inverted with FgJumpInvert instead, and returns 0. It also returns 0 when the blocks between hold only jumps, or
+   when the block before the tail ends in a jcc whose taken arc leaves for the parent loop.
+7. `LgDontDupLoopTest` 100483b0 refuses: with any profile flag, a head jcc whose probe +0x10 is set; a tuple of kind
+   0x12 with +0x48 == 0xde; kind 0x15 opcode 0x555; with any profile flag, a tuple PogoAllowZeroTripTest refuses. No
+   size limit, as on 14.00.
+8. **New in 17.00:** when code sits between the compare and the jcc and the exit block is in a loop's body
+   (LgIsLoopBody), 0. If the exit block is not in a loop body, that code is moved to the exit and its copy goes
+   into a block split off at the exit label.
+9. **Profile flag 1 (/LTCG:PGI, instrumenting):** PogoPreProbeZeroTripTest(head) and PogoProbeZeroTripTest(func, jcc,
+   0), then **0: an instrumented build never rotates.**
+10. **Profile flag 2 (/LTCG:PGO):** when the head jcc's probe has no record by callsite (PogoLookupBranchInfoFromData)
+    but PogoLookupBranchInfo finds one with +0x14 == 0 whose status is live (PogoBranchStatusIsLive), 0. Otherwise
+    the 0x58f probe tuples (kind 0x14) are removed from the head and the loop is rotated.
+11. The rotation: the head's test moves to the end of the block before the head; a copy goes before the tail's jmp,
+    which is removed, with its target set to the head and its condition inverted (InvertCBranch, then
+    `set_wasZeroTripTested(1)`, which shares its address with `set_isGcPtrRef`). The arcs are moved over
+    (FgChangeSource/FgChangeSink, LgTransferDest), LgUpdateTails runs, and a goto to the exit label gets its own
+    block (FgMakeGoto + FgSplitBlock). With any profile flag, PogoProbeZeroTripTest(func, jcc, copy) links the two
+    tests' probes. The loop gets flag +0x4c bit 1.
+
+**What it reads.** No block or arc counts at all. Without a profile (flag 0) the decision is purely structural:
+the loop flags, the head's and tail's last tuples, the loop tree, the opcodes in the head, and LgIsLoopBody. With a profile, it reads only the branch records of the head's jcc: their status (live,
+unconditional, zero-trip dead) and whether a record exists. A loop's rotation can therefore differ between a
+profiled and a plain build, whatever the counts. With a profile it can also be refused because the head's branch
+went both ways.
+
+**Can a c2force line force it?** Not today; c2force (docs/c2/c2force.md) has no kind for it. It would fit the flow
+kinds' pattern: `ztrip FUNC L<a> off`, the site named by the head jcc's line. `off` is always legal: the loop stays
+as written, which is correct code. The point should be the decision, not the entry, so that the refusal keeps the
+profile probes the real refusals make. LgDontDupLoopTest returning 1 does that: it is a skippable call, and every
+path after it either refuses or rotates. `on` would be legal only past the structural checks (steps 1-5 and 8).
+Forcing LgUsefulZtripTest or LgDontDupLoopTest is a heuristic choice; forcing LgHasZtripTest is not, because the
+copy is only right when the head's branch leaves the loop. Before adding the kind, check that a rotation
+difference is really LgZtripTest1's. In PogoOptShouldSeparateDeadTrace's build the guard vanished because the guard
+and the bottom test were identical and a later tail merge joined them: LgZtripTest1 had returned 1 for all four
+loops (c2trace). That merge is a `tailmerge` / `ftail` site, which c2force can already force.
+
 ## 6. Tail merging of two jumps: the exact size rule (the t5 `t17` anomaly)
 
 il_fg.md §7.2 has the outline. The size check in `FgDoCommonTailMerge` 10b307e0, traced (`c2trace.py -H
@@ -399,14 +451,18 @@ are marked used and never move. Counts: BLOCK +0xd0 (x86-code c2 +0x190), ARC +0
 3. **PogoOptFindBestSuccessorFull 10214590** of b (FindBestPredecessorFull 10214310 is its mirror):
    - an arc to s is a **back arc** when s <= b and s is loop-closing or dominates b; seeing one sets `sawBack`;
    - a candidate s is unused, in range, not loop-closing, and both the arc and s have a positive count;
-   - s must be **mutual**: no other unused predecessor p of s has a larger arc into s, unless p -> s is itself a back
-     arc (the predecessor search asks the same of p's other successors);
+   - s must be **mutual**: no other unused predecessor p of s has a larger arc into s, unless s <= p and s dominates p
+     (no loop-closing exemption here). The predecessor search asks the same of p's other successors, and there a
+     loop-closing successor is exempt too;
    - the heaviest such arc wins, ties to the first in the successor list (c2 lists the latest target first);
    - it is taken outright when `sawBack` or b does not have exactly two successors; otherwise only when
      arc * 100 / count(b) >= 51. So a two-way branch extends the trace only through an arm of 51% or more.
-   - b with count 0: the first successor (in list order) that has count 0, one predecessor, is unused and not behind
-     a back arc; the fall-through block if it qualifies.
+   - b with count 0: a successor that has count 0 and one predecessor, is unused, in range and not behind a back
+     arc. The fall-through block wins at once when it qualifies; otherwise the **last** one in list order.
    - The predecessor search returns at once a qualifying predecessor that is loop-closing.
+   - Read from MSVC-2012-Decomp's source (src/pogoopt/best.cpp, 98% each, register allocation only) **[S]**: block
+     and arc counts as signed 64-bit values, the used and loop-closing flags, block numbers, the dominator bit vectors.
+     tools/pgolayout.py's best_succ / best_pred agree with it on every point above.
 4. **PogoOptSplitTraces 102161a0 / PogoOptTraceIsDead 10216310.** A trace is dead when its first block's count is 0
    (with flaky counts or EH flags in FUNC +0xe4 & 0x4a00000: when all its blocks are 0). Both lists keep seed order.
 5. **PogoOptReorderTracesImpactAffinityMod 102158d0** (through g_1001d518). First the trace holding the entry's
@@ -417,20 +473,37 @@ are marked used and never move. Counts: BLOCK +0xd0 (x86-code c2 +0x190), ARC +0
    0x595 tuple when the entry trace has none; the x86-code c2 (which built c2.dll's x86 code) has no such rule.
 6. **Moves.** PogoOptReorderTrace 102158a0 / PogoOptMoveBlock 10214ef0 put the live traces after block 0 in that
    order, dropping a jump to the new next block or inverting a jcc around it.
-7. **Dead traces, PogoOptSeparateDeadTraces 10215d00.** The exit's count is set to 0; PogoOptInitSeparation 10214c00
-   numbers every label, branch and switch with an estimated byte offset (branches 5 / 6 bytes long, a switch 10 or
-   8 per case, else `csize`), zeroes it in the trailing zero-count blocks, and returns the offset where that dead
-   region starts. Each dead trace, in seed order: a one-block trace whose first instruction is a jmp or a return
-   **stays**; otherwise PogoOptShouldSeparateDeadTrace 10215e90 decides. Its score is the trace's bytes (a jump
-   out of the trace into live code 2 bytes when within 128 of the dead region, else 5 for a jmp / 6 for a jcc; a jmp
-   to a return-ending tail counts that tail's size; a jump to the next block of the trace 0), minus 3 (jmp) or 4
-   (jcc, switch table) for each live branch into the trace that is within 128 bytes now, minus 5 when the block before
-   the trace is live and falls into it. A trace with a switch, or with no live reference, is separated outright;
-   otherwise **separated when the score is over 10**. The dead traces then follow the live ones: those that stay,
-   then the separated ones, which PogoOptSeparateDeadCode 10215c00 moves to the cold section from the first of them.
+7. **Dead traces, PogoOptSeparateDeadTraces 10215d00** (MSVC-2012-Decomp src/pogoopt/deadtrace.cpp, 95% and 96%,
+   register allocation only **[S]**). It runs **after the moves of step 6**: the code is now the entry, the live
+   traces, then every other block in lexical order. The exit's count is set to 0, and so is the block before it
+   when the exit starts with a label. PogoOptInitSeparation 10214c00 walks the code with a running byte offset from
+   1 (a jcc 6, a jmp 5, a switch 8 per case with a table or 10, else `csize`) and stores it on every label, branch
+   and switch. Walking back from the last block, it clears the offsets of the trailing blocks that have no count,
+   which here are the dead region, and returns where that region starts (`deadStart`). With flaky counts the labels
+   in the dead traces are cleared as well. Each dead trace, in seed order: a one-block trace whose first instruction
+   is a jmp or a return, or that has no instruction, **stays**; otherwise PogoOptShouldSeparateDeadTrace 10215e90
+   decides:
+   - a trace holding a switch is separated;
+   - a trace that no numbered (that is, live) branch or table case refers to is separated. Falling into it from
+     the block before is not a reference;
+   - otherwise the score is the trace's bytes in the cold section: each instruction's `csize`; a branch out of it to
+     live code 2 bytes when the target is within 128 bytes of `deadStart`, else 5 for a jmp and 6 for a jcc, and a
+     jmp to a live block that ends in a return the size of that block's code instead (it would be copied); a branch
+     to a dead block other than the trace's next one 5 / 6; less 3 for each live jmp into the trace and 4 for each
+     live jcc, when that branch is within 128 bytes of `deadStart`; less 4 for each case of a live table switch; less
+     5 when the block before the trace in the code has a count and does not end in a jmp or a return. That block is
+     the last live block for the trace whose first block comes first among the unmoved blocks; for any other trace
+     it is a dead block, so the 5 never applies to it. **Separated when the score is over 10.**
+
+   The dead traces then follow the live ones: those that stay, then the separated ones, which PogoOptSeparateDeadCode
+   10215c00 moves to the cold section from the first of them. tools/pgolayout.py `separate_dead` / `should_separate`
+   implement this with instruction counts times 3 bytes in place of `csize` (a listing has no byte sizes).
 
 On 2,896 dead traces of the test links (§8.4): traces of two or more blocks were separated 99.5% of the time (681
-of 684); one-block traces 1,787 of 2,212.
+of 684); one-block traces 1,787 of 2,212. The no-reference rule checks out on the same traces: of the 1,577 that no
+live branch enters (a fall-through from the block before does not count), 1,565 were separated. All 12 that stayed
+were one-block traces with no predecessor at all. The traces live branches do enter need the byte score, and the
+pack holds no sizes.
 
 ### 8.3 Can the order be predicted?
 
@@ -460,7 +533,7 @@ under three profiles each: **453 functions** of 3 to 164 blocks, kept in tests/d
 | model input | c2's whole order | live part |
 |---|---|---|
 | traced counts, c2's predecessor order, c2's own cold-split choices (`check --oracle`) | **453 of 453** | 453 |
-| traced counts, cold split never taken (`check`) | 366 | **453** |
+| traced counts, cold split never taken (`check`; the pack has no byte sizes, so the score cannot run) | 366 | **453** |
 | traced counts, ascending predecessor order | 452 | 452 |
 | counts guessed (every successor equally likely, `check --guess`) | 93 | 93 |
 
@@ -470,14 +543,20 @@ Input: `tools/pgolayout_trace.py forced ../MSVC-2012-Decomp b12.json` compiles e
 order (its extra lines plus c2force `blocks`) with prove_layout's settings and keeps the listing; `tools/pgolayout.py
 search b12.json` maps the listing to a flow graph (listing block k = flow-graph block k + 1; the entry and exit
 blocks added), derives counts from branch odds by solving the flow equations, runs the model, and tries odds from
-{0, 2, 20, 50, 80, 98, 100%} at each jcc (every combination up to 3,000, else 3,000 random ones). The cold split uses
-instruction counts in place of PogoOptShouldSeparateDeadTrace's byte score (several blocks, or one of 3 or more
-instructions, go cold). 573 forced functions on 2026-12-18 (listings in tests/data/pgolayout/forced573.json):
+{0, 2, 20, 50, 80, 98, 100%} at each jcc (every combination up to 3,000, else 3,000 random ones). The cold split is
+PogoOptShouldSeparateDeadTrace's byte score (§8.2 step 7) with 3 bytes per instruction, since the listing has no
+sizes; until 2026-12-18 it was a guess: several blocks, or one block of 3 or more instructions, go cold. 573 forced
+functions on 2026-12-18 (listings in tests/data/pgolayout/forced573.json):
 
 | | exact order, cold split included | loose: no cold split, one-instruction blocks dropped |
 |---|---|---|
 | every branch 50/50 | 104 (18%) | 230 (40%) |
-| some odds from the grid give it | **462 (81%)** | **561 (98%)** |
+| some odds from the grid give it | **465 (81%)**; 462 with the old guess | **561 (98%)** |
+
+With every branch 50/50 no block has count 0, so there are no dead traces and the cold rule does not change the
+first row. In the search, the byte score beats the old guess by 3. With 2 or 4 bytes per instruction it scores
+1 to 2 fewer; treating any one-instruction block as a jmp also scores fewer. The rest of the cold-split misses need
+real sizes.
 
 "Loose" leaves out what the listing cannot pin down: where c2 puts a block that holds only a jump or a single
 instruction (prove_layout's orders place them by convention) and the cold split. Of the 12 functions no odds
@@ -498,14 +577,14 @@ size in bytes, status on 2026-12-18). Order: what decides the live order first, 
 
 | # | function | VA | size | status |
 |---|---|---|---|---|
-| 1 | PogoOptFindBestSuccessorFull | 10214590 | 598 | open |
-| 2 | PogoOptFindBestPredecessorFull | 10214310 | 640 | open |
+| 1 | PogoOptFindBestSuccessorFull | 10214590 | 598 | open 98% (regalloc) |
+| 2 | PogoOptFindBestPredecessorFull | 10214310 | 640 | open 98% (regalloc) |
 | 3 | PogoOptFormTracesCoreImpact | 10214950 | 409 | open |
 | 4 | PogoOptReorderTracesImpactAffinityMod | 102158d0 | 467 | open |
 | 5 | PogoOptPrepTraceFormation | 10215480 | 425 | open |
 | 6 | PogoQuickSortBlocks | 10216390 | 241 | open |
-| 7 | PogoOptShouldSeparateDeadTrace | 10215e90 | 781 | open |
-| 8 | PogoOptSeparateDeadTraces | 10215d00 | 400 | open |
+| 7 | PogoOptShouldSeparateDeadTrace | 10215e90 | 781 | open 96% (regalloc) |
+| 8 | PogoOptSeparateDeadTraces | 10215d00 | 400 | open 95% (regalloc, TLS split) |
 | 9 | PogoOptInitSeparation | 10214c00 | 412 | open |
 | 10 | PogoOptBuildRuns | 10213cb0 | 270 | open |
 | 11 | PogoOptMoveBlock | 10214ef0 | 396 | open |
@@ -533,3 +612,25 @@ Without a profile (§8.1), the order-deciding functions, largest gaps first:
 
 Not modelled: PogoOptPeeps / BranchPairPeep, EH meta-blocks (PogoOptFormTracesAndMetaBlock; the probe programs have no
 EH), the x64-code c2's 0x595 rule, and switch arcs in c2force listings (`ends` rows are taken as returns).
+
+### 8.7 Giving a compile the counts (c2force `counts`, 2026-12-18)
+
+The order needs counts, and the counts are not in the binary; c2force's `counts` line (docs/c2/c2force.md "Profile
+counts") gives c2 a profile in a compile that has none, so a decompiled function can be built under the counts §8.5's
+`search` proposes, with no `.pgd` and no profiled link. Replaying 29 traced functions' real profiles this way gives the
+`/LTCG:PGO` build's code for all 29 (`tools/pgolayout_trace.py replay`).
+
+What c2 needs before the counts are used, beyond the profile flag (TLS +0x10700 = 2): the master flag from read time
+(the reader turns switches into value probes), the counters in the profile context (+0x1c) with their record words
+(+0x20), a branch record per branch (context +0x18; LgZtripTest1 rotates a loop only when its record says the
+instrumented build did, or the branch is not live), the value tables, a database header (its total scales hot and
+cold), and annotation left to PogoLoopRecogDone when the function has loops. PogoFgAnnotateFlowGraph then copies the
+counters onto arcs (ARC +0x18) and blocks (BLOCK +0x190; x64-code c2 +0xd0), propagates, and drops the profile when a
+block's in and out counts differ. `counts ... fill` derives a consistent set from a few branch odds.
+
+On three tail-merge functions of the x64-code c2 the profile stays on and the code changes. FgTailMergeWithoutCheck
+(0x10197990) with `counts entry=1000 fill L2#4=1/0 L5#4=1/0 L8#4=1/0` (the opcode-range test always true) and
+`reg t esi` moves the opcode-range tails out of line as the original's cold pieces do: 226 bytes in the function's
+range against the original's 223 (352 without counts); what is left is the constant 0x54d, which the original keeps in
+ebx, and the hot part's order. FgTryCommonTailMerge (0x100b4d10) goes from 294 to 283 bytes (original 252) and
+FgDoCommonTailMerge (0x100b4e10) does not get closer with `fill` alone; neither has been searched.

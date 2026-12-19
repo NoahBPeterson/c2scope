@@ -246,9 +246,99 @@ def reorder(g, live, branch_ends=None):
     return [live[k] for k in out]
 
 
-def layout(g, minpct=MINPCT, flaky=False, separate=None):
+# ---- the cold split: PogoOptSeparateDeadTraces 10215d00, PogoOptInitSeparation 10214c00 and
+# ---- PogoOptShouldSeparateDeadTrace 10215e90 (MSVC-2012-Decomp src/pogoopt/deadtrace.cpp). They run after
+# ---- PogoOptReorderTrace has moved the live traces: the code is the entry, the live traces, then every other block
+# ---- in lexical order.
+
+BYTES = 3        # bytes of one instruction that is not a branch, when only instruction counts are known
+
+
+class Code:
+    """What the cold split reads of each flow-graph block: code[b] = (instructions, bytes of those other than the
+    closing branch, how it ends: 'jcc' / 'jmp' / 'falls' / 'ends' (a return), the branch target)."""
+
+    def __init__(self, code):
+        self.code = code
+
+    @classmethod
+    def from_rows(cls, n, rows):
+        """From a c2force `blocks` listing (instruction counts only: BYTES each)."""
+        code = [(0, 0, "falls", None)] * n
+        for i, r in enumerate(rows):
+            end = r["end"]
+            tgt = r["to"] + 1 if r.get("to") is not None and r["to"] >= 0 else n - 1
+            br = end in ("jcc", "jmp")
+            code[i + 1] = (r["n"], (r["n"] - br) * BYTES, end, tgt if br else None)
+        return cls(code)
+
+
+def separate_dead(g, code, placed):
+    """-> separate(trace) for the dead traces, given the blocks placed so far (entry and live traces, in order).
+
+    PogoOptInitSeparation: a running byte offset from 1 over the code (a jcc 6, a jmp 5) is kept on each label and
+    branch; the trailing blocks with no count (the exit block's count is zeroed first), here every block not placed,
+    lose theirs, and deadStart is where they start. PogoOptSeparateDeadTraces: a one-block trace that starts with a
+    jmp or a return, or holds no instruction, stays; each other trace is separated when should_separate says so."""
+    pset = set(placed)
+    rest = [b for b in range(g.n) if b not in pset]
+    lab, br, off = {}, {}, 1
+    for b in placed:
+        n, body, end, _t = code.code[b]
+        lab[b] = off
+        off += body
+        if end in ("jcc", "jmp"):
+            br[b] = off
+            off += 6 if end == "jcc" else 5
+    dead_start = off
+    prev = {b: (placed[-1] if k == 0 else rest[k - 1]) for k, b in enumerate(rest)}
+
+    def sep(t):
+        n, body, end, _t = code.code[t[0]]
+        if len(t) == 1 and (n == 0 or (n == 1 and end in ("jmp", "ends"))):
+            return False
+        return should_separate(g, code, t, lab, br, dead_start, prev[t[0]])
+    return sep
+
+
+def should_separate(g, code, t, lab, br, dead_start, prev):
+    """PogoOptShouldSeparateDeadTrace: separated when nothing numbered branches into the trace, or when the bytes it
+    would cost in the cold section are over 10: its own code; a branch out of it to live code 2 bytes when the target
+    is within 128 bytes of deadStart, else 5 (jmp) / 6 (jcc), and a jmp to a live return block that block's code; a
+    branch to a dead block other than the trace's next one 5 / 6; less 3 (jmp) / 4 (jcc) for each live branch into it
+    within 128 bytes of deadStart; less 5 when the block before it in the code has a count and does not end in a jmp
+    or a return."""
+    near = lambda off: abs(dead_start - off) < 0x80   # noqa: E731
+    total, saw = 0, False
+    for k, b in enumerate(t):
+        for p, _c in g.pred[b]:                        # the label's references: numbered branches into b
+            n, body, end, tgt = code.code[p]
+            if tgt == b and p in br:
+                saw = True
+                if near(br[p]):
+                    total -= 3 if end == "jmp" else 4
+        n, body, end, tgt = code.code[b]
+        total += body
+        if end in ("jcc", "jmp"):
+            if tgt in lab:
+                sz = 2 if near(lab[tgt]) else (5 if end == "jmp" else 6)
+                tn, tbody, tend, _tt = code.code[tgt]
+                if end == "jmp" and tend == "ends":
+                    sz = tbody                         # a jmp to a return: the return's code is copied
+                total += sz
+            elif k + 1 >= len(t) or tgt != t[k + 1]:
+                total += 5 if end == "jmp" else 6
+    if not saw:
+        return True
+    if g.count[prev] != 0 and code.code[prev][2] in ("jcc", "falls"):
+        total -= 5
+    return total > 10
+
+
+def layout(g, minpct=MINPCT, flaky=False, separate=None, code=None):
     """The order PogoOptBuildRuns gives: (blocks in order, the first cold block or None, traces). separate(trace) ->
-    True when a dead trace goes to the cold section (PogoOptShouldSeparateDeadTrace); default: never."""
+    True when a dead trace goes to the cold section (PogoOptShouldSeparateDeadTrace); with `code` (a Code), c2's own
+    byte score decides; with neither, no trace is separated."""
     used = set(g.used0)
     traces = form_traces(g, used, 0, g.n - 1, minpct)
     live, dead = [], []
@@ -258,6 +348,8 @@ def layout(g, minpct=MINPCT, flaky=False, separate=None):
     order = [0]
     for t in reorder(g, live):
         order += t
+    if code is not None:
+        separate = separate_dead(g, code, order)
     stay, sep = [], []
     for t in dead:
         (sep if separate and separate(t) else stay).append(t)
@@ -331,18 +423,14 @@ def counts(n, succ, prob, total=10000):
 
 def predict(rows, prob=None):
     """The ORDER text (listing numbers, '/' before the cold part) for branch odds prob {block: p of its jump}
-    (default 0.5), or None. The cold split is guessed from instruction counts (no byte sizes): a dead trace of
-    several blocks, or of one block of 3 or more instructions, is separated."""
+    (default 0.5), or None. The cold split is c2's byte score (should_separate) with BYTES per instruction."""
     prob = prob or {}
     n, succ, jcc = cfg(rows)
     c = counts(n, succ, {b: (prob.get(b, 0.5), t, f) for b, t, f in jcc})
     if c is None:
         return None
     g = Graph(n, c[0], c[1])
-
-    def separate(t):
-        return len(t) > 1 or (1 <= t[0] <= len(rows) and rows[t[0] - 1]["n"] >= 3)
-    order, cold, _ = layout(g, separate=separate)
+    order, cold, _ = layout(g, code=Code.from_rows(n, rows))
     out, cut = [], None
     for b in order:
         if b == cold:
