@@ -2,16 +2,16 @@
 """Call census by dispatch form, original against draft: is a byte gap a missing block?
 Doc: docs/c2/callform.md  (the triage `docs/c2/icount.py` cannot do without a compile)
 
-usage: callform.py FIRST.s SECOND.s [--targets] [--syms FILE]
-       callform.py ONE.s                        (census only, no diff)
+usage: callform.py FIRST.s SECOND.s [--targets] [--syms FILE] [--ptr-size 4|8]
+       callform.py ONE.s [--ptr-size 4|8]       (census only, no diff)
 
 Both listings are one instruction per line, `VA mnemonic operands` (what orig.s / my_va.s are;
 an offset-keyed `+0xN` form is accepted too). Every call is grouped by its dispatch form, the register
 names and the callee spelling normalised away, because those are the two things the allocator and
 the symbol resolution change while the call's *kind* stays:
 
-  call [reg] (slot N)     memory-indirect through a register: the vtable slot (displacement / 8)
-  call [reg+d] (other)    displacement that is not a vtable slot (base+index, not 8-aligned)
+  call [reg] (slot N)     memory-indirect through a register: the vtable slot (displacement / ptr_size)
+  call [reg+d] (other)    displacement that is not a vtable slot (base+index, not ptr_size-aligned)
   call [rip] (thunk)      rip-relative indirect: IAT thunks (__imp_) and function-pointer globals
   direct                  a direct call (named ?sym / X@@... or an unresolved FUN_<addr>)
   call reg                register-indirect
@@ -80,11 +80,20 @@ class Registry(dict):
         return target, names[0] if names else None
 
 
-def form_of(ops):
-    """A call's operands -> (form, slot, target). Slot = vtable entry index (disp/8) or None."""
+def form_of(ops, ptr_size=None):
+    """A call's operands -> (form, slot, target). Slot = vtable entry index (disp/ptr_size) or None.
+
+    When ptr_size is None, infer 4 from `dword ptr` and 8 from `qword ptr`, defaulting to 8."""
     o = ops.strip()
-    if o.startswith(("qword ptr", "dword ptr", "word ptr", "byte ptr")):
-        o = o[o.index("ptr") + 3:].strip()
+    o_low = o.lower()
+    inferred = None
+    if o_low.startswith(("qword ptr", "dword ptr", "word ptr", "byte ptr")):
+        if o_low.startswith("dword ptr"):
+            inferred = 4
+        elif o_low.startswith("qword ptr"):
+            inferred = 8
+        o = o[o_low.index("ptr") + 3:].strip()
+    step = ptr_size if ptr_size is not None else (inferred if inferred is not None else 8)
     m = RIP.match(o)
     if m:
         t = (m.group(1) or "").strip()
@@ -93,9 +102,9 @@ def form_of(ops):
     if m:
         disp = m.group(2).replace(" ", "").replace("+", "")
         d = int(disp, 16) if disp else 0
-        if d % 8 == 0:
-            return "call [reg] (slot %d)" % (d // 8), d // 8, m.group(1)
-        return "call [reg+d] (other)", None, "+%s" % disp
+        if d >= 0 and d % step == 0:
+            return "call [reg] (slot %d)" % (d // step), d // step, m.group(1)
+        return "call [reg+d] (other)", None, disp if disp.startswith("-") else "+%s" % disp
     if re.match(r"^%s$" % REG, o):
         return "call reg", None, o
     if o.startswith(("?", "FUN_", "DAT_", "off_", "0x")) or re.match(r"^0x[0-9a-f]+$", o, re.I) \
@@ -104,7 +113,7 @@ def form_of(ops):
     return "other", None, o
 
 
-def census(path):
+def census(path, ptr_size=None):
     """{form: {target: n}}, plus total calls; misses no-call lines (push/jmp/lea do not call)."""
     out = collections.OrderedDict()
     total = 0
@@ -112,7 +121,7 @@ def census(path):
         m = LINE.match(line.rstrip())
         if not m or m.group(1).lower() != "call":
             continue
-        f, _, t = form_of(m.group(2))
+        f, _, t = form_of(m.group(2), ptr_size=ptr_size)
         total += 1
         out.setdefault(f, collections.Counter())[t] += 1
     return out, total
@@ -154,6 +163,9 @@ def main(argv):
     ap.add_argument("--targets", action="store_true", help="diff the callees of every form too")
     ap.add_argument("--syms", metavar="FILE", help="a symbol registry to resolve FUN_<addr> callees in "
                     "--targets: a pack.json (callee_names/data_names) or a {'name': '0xVA'} map")
+    ap.add_argument("--ptr-size", type=int, choices=(4, 8), default=None,
+                    help="vtable slot stride in bytes (4 for x86, 8 for x64; default: infer from "
+                         "dword/qword ptr, falling back to 8)")
     a = ap.parse_args(argv)
     reg = Registry.load(a.syms) if a.syms else None
     for p in a.listings:
@@ -161,7 +173,7 @@ def main(argv):
             sys.exit("callform: no such listing %s" % p)
     cs, ts = [], []
     for p in a.listings:
-        c, total = census(p)
+        c, total = census(p, ptr_size=a.ptr_size)
         forms = collections.OrderedDict((f, sum(t.values())) for f, t in c.items())
         cs.append((c, forms, total))
         ts.append(p)
