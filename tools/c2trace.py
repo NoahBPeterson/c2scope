@@ -270,7 +270,7 @@ typedef struct { EXCEPTION_RECORD *ExceptionRecord; CONTEXT *ContextRecord; } EX
 typedef struct { PVOID DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore;
                  ULONG_PTR SpinCount; } CRITICAL_SECTION;
 typedef char c2t_ctx_size[sizeof(CONTEXT) == 716 && sizeof(CRITICAL_SECTION) == 24 ? 1 : -1];
-__declspec(dllimport) PVOID WINAPI AddVectoredExceptionHandler(DWORD, LONG (WINAPI *)(EXCEPTION_POINTERS *));
+__declspec(dllimport) PVOID WINAPI GetProcAddress(HMODULE, const char *);
 __declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE);
 __declspec(dllimport) HANDLE WINAPI CreateFileA(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
 __declspec(dllimport) BOOL WINAPI DisableThreadLibraryCalls(HMODULE);
@@ -5599,7 +5599,11 @@ BOOL WINAPI DllMain(HINSTANCE hi, DWORD reason, LPVOID res) {
         HMODULE c2 = GetModuleHandleA("c2.dll");
         DisableThreadLibraryCalls(hi);
         if (c2) install((BYTE *)c2);
-        if (c2 && logf != INVALID_HANDLE_VALUE) AddVectoredExceptionHandler(1, fault_log);
+        if (c2 && logf != INVALID_HANDLE_VALUE) {
+            typedef PVOID (WINAPI *aveh_fn)(DWORD, LONG (WINAPI *)(EXCEPTION_POINTERS *));
+            aveh_fn aveh = (aveh_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler");
+            if (aveh) aveh(1, fault_log);
+        }
     } else if (reason == DLL_PROCESS_DETACH) {
         if (logf != INVALID_HANDLE_VALUE) {
             LONG k;
