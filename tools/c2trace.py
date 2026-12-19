@@ -4031,7 +4031,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
     if (pt == 11) {                                  /* PogoReadSimpleProbes' entry, for an inlined copy's context
                                                       * (PogoCreateCallSite): its counters, unknown until `fill`, its
                                                       * branch records; -1, so PogoReadCounts reads nothing more */
-        DWORD cx = rd(tls + cntls[CT_CTX]), g, u, lt, pb; __int64 *ca; DWORD *cw; int n; char hn[FNMAX];
+        DWORD cx = rd(tls + cntls[CT_CTX]), g, u, lt, pb; __int64 *ca; DWORD *cw; int n; char hn[FNMAX]; CNDir *d2 = NULL;
         fljt[h] = flcopy[h];
         if (!cnlive[0] || cndb || strcmp(fn, cnlive) || !cx || cx == tls + cntls[CT_ICTX]) return;
         for (i = 0; i < ncnnode; i++) *(DWORD *)(cnnode[i] + CNNODEFL) &= ~0x2000u;   /* the tests are passed */
@@ -4055,7 +4055,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         }
         if ((g = rd(cx + 4)) && rstr(rd(rd(g) + CFNAME), hn, sizeof hn)) {   /* `counts HELPER ...`: its profile, as
                                                       * a real one would have it: the keys over its own counters */
-            CNDir *d2 = NULL; int sv;
+            int sv;
             for (q = 0; q < ncndir; q++) if (!cndir[q].log && cnmine(&cndir[q], hn)) d2 = &cndir[q];
             if (d2) {                               /* an L key no copy has is refused at the caller's point 4 */
                 sv = cnapply(d2, hn, g, tls, ca, n, 1);
@@ -4069,6 +4069,10 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
                     break;
                 }
         }
+        cnvalues(tls, d2);                           /* the copy's value probes (a division, an indirect call):
+                                                      * their tables, as PogoReadCounts' PogoValReadValueCounts would
+                                                      * make them; without them PogoExpandValueProbes, next in
+                                                      * PogoCreateCallSite, reads a table that is not there (C1001) */
         if (ncnictx < CNMAXI) { cnictxf[ncnictx] = 0; cnictx[ncnictx++] = cx; }
         cninl++;
         fljt[h] = flstub[h]; r->eax = (DWORD)-1;

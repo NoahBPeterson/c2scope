@@ -3698,6 +3698,20 @@ profile ("c2 dropped the profile"). Three more points make the copy look as a pr
 - point 8 again, on each copy's own flow graph: `fill`, with the copy's context, so its branch, switch and entry
   probes add up (c2's first flow graph is built before Inline, so the function's own `fill` cannot see the copies).
 
+Point 11 also gives the copy's value probes their tables. PogoReadCounts runs PogoReadSimpleProbes, then
+PogoValReadValueCounts (a table per value probe, filled from the database), then PogoReadPBI; point 11 makes the first
+return -1, so the other two do not run, and PogoExpandValueProbes, next in PogoCreateCallSite, met a value probe with
+no table. Before 2026-12-19 that made any `counts` line (with or without `fill`) fail on a function with a
+`__forceinline` helper that divides: c2 value-probes every division, even `(a + b) / 2` (OPDIV, before the constant
+divisor is turned into a shift), and PogoAnalyzeValueProbe (50f8d8b0, x86-code c2) read the missing table's pair
+counts at +0x10: an access violation, reported as C1001 at p2\main.c line 211. A helper with an indirect call
+compiled, but c2 dropped the profile as inconsistent. The MSVC-2012-Decomp session found it on NColBestCoverage
+(~1,120 instructions, 25 inlined copies; its only division is the `/ 2` in the inlined FirstOverlapping). Now point 11
+makes each copy's table as the function's own are made at point 1 (empty: no value seen, so nothing is promoted or
+peeled). tests/data/c2f17/cn.c's usediv
+and usecall check both shapes on both compilers; NColBestCoverage with `counts:entry=1000 fill` now has 25 inlined
+copies filled, 28 loop tests marked and the profile on at the layout.
+
 The status line counts them: `applied useh counts: 2 inlined helper cop(ies) filled: 10 counter(s), 0 switch(es)`.
 
 A helper's own line, `counts HELPER KEY ...` (as a `--line`: the helper is not in the object), gives every inlined
@@ -3753,7 +3767,7 @@ reader. Hook points (x86-code c2 VA / x64-code c2 VA; tools/c2builds/17.00.61030
 | EmitFunction after encode | 50e5518e | 1009386d | master flag, database pointer and the profile flag put back |
 | 9: PogoLocateFunction entry | 50f897b0 | 10216f90 | in a counts replay with no database: returns 0 (no record), so pgodb110.dll is not loaded |
 | 10: PogoCreateCallSite's node test | 50f751c9 | 102033a9 | an inlined copy: the node's 0x2000 bit and a current PGD record, for this call only |
-| 11: PogoReadSimpleProbes entry | 50f78bf0 | 10206f70 | an inlined copy's context: counters, record words, branch records, a `counts HELPER` line; the read skipped |
+| 11: PogoReadSimpleProbes entry | 50f78bf0 | 10206f70 | an inlined copy's context: counters, record words, branch records, value tables, a `counts HELPER` line; the read skipped |
 
 Fields (x86-code c2; the x64-code c2's TLS words are mostly 0x38 or 0x3c higher, listed in the json):
 
@@ -3798,6 +3812,8 @@ the code changed, the program's output unchanged; a line with no entry count ref
 filled; a `counts HELPER` line), its ordinary inline candidate (point 9) and its loops (wsum rotated, with no `jmp`
 left, and kept as written with `bi@1.0=0:0:0`; zfill's `rep stosd`), one generated program's replay, and that
 program's loop tests: the records with EXTRA 1 in its real profile are the ones `fill` marks in a plain compile.
+It also checks value probes in inlined copies (cn.c usediv, a division in a `__forceinline` helper, and usecall, an
+indirect call in one): applied, the profile on at the layout.
 
 `c2force17.functions` (the code diffs c2force prints and these checks count) and pgolayout_trace's image listing read
 jump tables as data: an instruction never starts on a relocation (an object's DIR32 / ADDR32NB, an image's base

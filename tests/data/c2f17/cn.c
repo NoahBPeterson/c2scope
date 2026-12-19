@@ -50,12 +50,31 @@ __declspec(noinline) void zfill(int *p, int n) {   /* a zero fill: rep stosd onc
     int i;
     for (i = 0; i < n; i++) p[i] = 0;
 }
+static int add3(int v) { return v + 3; }
+static int sub3(int v) { return v - 3; }
+static __forceinline int halfsum(int a, int b, int d) {   /* an inlined helper with a value probe: a division */
+    return (a + b) / 2 + a / d;
+}
+static __forceinline int apply(int (*op)(int), int v) {   /* one with an indirect call (a value probe too) */
+    return op(v) * 2;
+}
+__declspec(noinline) int usediv(int a, int b, int d) {   /* the copies' value tables (point 11) */
+    int r = halfsum(a, b, d);
+    if (r > 40) r -= 7;
+    return r;
+}
+__declspec(noinline) int usecall(int k, int v) {
+    int r = apply(k & 1 ? add3 : sub3, v);
+    if (r > 40) r -= 7;
+    return r;
+}
 int main(int c, char **v) {
     int a[64], z[64], i, e = 0, s = 0;
     for (i = 0; i < 64; i++) a[i] = (i * 37) & 63;
     for (i = 0; i < c * 40; i++) s += sw(i % 13, &e) + useh(a, 64, i) + usetw(i, &e);
     for (i = 0; i < 64; i++) z[i] = i;
     zfill(z, c * 9);
+    for (i = 0; i < 64; i++) s += usediv(i * 7, i, (i & 7) + 1) + usecall(i, i * 3);
     for (i = 0; i < 64; i++) s += z[i] + wsum(a, (i * c) & 63);
     printf("%d %d\n", s, e); return 0;
 }

@@ -6,7 +6,8 @@
 #    __forceinline helper inlined twice (each copy filled; the helper's own counts line) and one with an ordinary
 #    inline candidate. Loops (cn.c wsum, zfill): `fill` gives each loop test the counts and record an instrumented build
 #    gives it, so c2 rotates the loop as a real profile has it rotated (no jmp back; a zero fill becomes rep stosd); an
-#    explicit bi@ID.0 record with EXTRA 0 keeps the loop as written.
+#    explicit bi@ID.0 record with EXTRA 0 keeps the loop as written. Value probes in inlined copies (cn.c usediv: a
+#    division in a __forceinline helper; usecall: an indirect call in one): applied, the profile on, no C1001.
 # 2. A real profile replayed (x86 code, when work/pgo17's profile toolchain can be made): a generated program's
 #    /LTCG:PGO link and a plain /LTCG link with the counts lines its `countslog *` listing gives
 #    (tools/pgolayout_trace.py replay) give the same code for every function. The real profile's loop tests (branch
@@ -47,6 +48,13 @@ _CN = [
     ("cn.c", "zfill", ["counts:entry=1000 fill"], "applied", 0, [], ["1 loop test(s) given"], [(r"rep stosd", True)]),
     # an explicit record (EXTRA 0: the instrumented build did not rotate the loop) is kept: the loop stays as written
     ("cn.c", "wsum", ["counts:entry=1000 fill bi@1.0=0:0:0"], "applied", 0, [], [], [(r"\bjmp\b", True)]),
+    # value probes in an inlined copy: a __forceinline helper with a division (even by 2) made c2 fail with C1001 in
+    # PogoAnalyzeValueProbe, and one with an indirect call had the profile dropped as inconsistent, until the copies
+    # got value tables (point 11; reported by MSVC-2012-Decomp on NColBestCoverage, 2026-12-19)
+    ("cn.c", "usediv", ["counts:entry=1000 fill"], "applied", 0, [], ["1 inlined helper cop(ies) filled"],
+     [(r"\bidiv\b", True)]),
+    ("cn.c", "usecall", ["counts:entry=1000 fill"], "applied", 0, [], ["1 inlined helper cop(ies) filled"],
+     [(r"\bcall\s+[er]ax\b", True)]),
 ]
 
 
@@ -74,7 +82,7 @@ def _cn(job):
     if asm:                                         # the forced listing of the function
         lst = open(os.path.join(k, "forced", os.path.splitext(src)[0] + ".asm"), errors="replace").read() \
             if os.path.exists(os.path.join(k, "forced", os.path.splitext(src)[0] + ".asm")) else ""
-        m = re.search(r"^%s\tPROC.*?^%s\tENDP" % (u + fn, u + fn), lst, re.S | re.M)
+        m = re.search(r"^%s\s+PROC.*?^%s\s+ENDP" % (u + fn, u + fn), lst, re.S | re.M)   # a tab, or a space after 8 characters
         body = m.group(0) if m else ""
         miss += ["listing %s %s" % ("has no" if w else "has", rx) for rx, w in asm if bool(re.search(rx, body)) != w or not body]
     return st, j["changed"], j["equal"], on, miss
