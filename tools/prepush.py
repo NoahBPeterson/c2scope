@@ -48,6 +48,17 @@ def main():
             base = git("merge-base", lsha, up or "refs/remotes/origin/HEAD").strip()
         args = ["diff", "--unified=0", "--no-color"] + ([base, lsha] if base else [git("hash-object", "-t", "tree",
                                                                                          "/dev/null").strip(), lsha])
+        # gzip bundles are binary in a diff (a test bundle once carried a local include path in its cl flags):
+        # the whole decompressed file of each one the push adds or changes
+        import gzip
+        for gz in git(*(args[:1] + ["--name-only", "--diff-filter=AM"] + args[3:])).split():
+            if gz.endswith(".gz"):
+                raw = subprocess.run(["git", "show", "%s:%s" % (lsha, gz)], capture_output=True).stdout
+                try:
+                    txt = gzip.decompress(raw).decode("utf-8", "replace")
+                except OSError:
+                    continue
+                bad += ["%s (decompressed): %r" % (gz, m.group(0)) for p in pats for m in [p.search(txt)] if m]
         f = None
         for d in git(*args).splitlines():
             if d.startswith("+++ "):
