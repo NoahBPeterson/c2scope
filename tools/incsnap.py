@@ -21,8 +21,14 @@ import os, re, shutil
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INC = re.compile(r'^[ \t]*#[ \t]*(?:include|import)[ \t]*([<"])([^>"\r\n]+)[>"]', re.M)
 ABSINC = re.compile(r'^([ \t]*#[ \t]*(?:include|import)[ \t]*")(/[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n]+)(")', re.M)   # /abs or C:\abs
+QINC = re.compile(r'^([ \t]*#[ \t]*(?:include|import)[ \t]*")([^"\r\n]+)(")', re.M)
 TOOLDIRS = (os.path.join(ROOT, "work", "toolchain") + os.sep,)
 SYSDIRS = [os.path.join(ROOT, "src", "include")]
+
+
+def _remote_enabled():
+    """True when C2TRACE_REMOTE asks for remote compilation (not unset/'0'/'local'/'off'/'false')."""
+    return os.environ.get("C2TRACE_REMOTE", "").strip().lower() not in ("", "0", "local", "off", "false")
 
 
 # Where snapshots go: not the system temp folder. Under wine every header lookup in a snapshot resolves the path's
@@ -110,12 +116,19 @@ class Snapshot:
         except ValueError:          # Windows: the paths are on different drives (no common root); path() mirrors per drive
             self.root = None
         self.dest = os.path.abspath(dest)
+        self.remote = _remote_enabled()
         self.map = {}
+        self.rel_map = {}
         for f in files:
             to = self.path(f)
             os.makedirs(os.path.dirname(to), exist_ok=True)
             shutil.copy2(f, to)
             self.map[f] = to
+            try:
+                if os.path.commonpath([to, self.dest]) == self.dest:
+                    self.rel_map[f] = os.path.relpath(to, self.dest).replace(os.sep, "/")
+            except ValueError:
+                pass
         for d in keep:
             os.makedirs(self.path(d), exist_ok=True)
         out = []
@@ -128,6 +141,10 @@ class Snapshot:
             else:
                 out.append(a)
         self.cl = out + ["/I" + self.path(d) for d in used_sys if d not in idirs]
+        if self.remote:
+            norm_dest = os.path.normpath(self.dest)
+            if not any(_idir(a) is not None and os.path.normpath(_idir(a)) == norm_dest for a in self.cl):
+                self.cl.append("/I" + self.dest)
         self.files = files
 
     def path(self, p):
@@ -144,21 +161,37 @@ class Snapshot:
         return os.path.join(self.dest, os.path.relpath(p, self.root))
 
     def text(self, t):
-        """A unit's text with each `#include "/abs/path"` of a snapshotted file pointed at its copy."""
+        """A unit's text with each `#include "/abs/path"` of a snapshotted file pointed at its copy.
+        When C2TRACE_REMOTE is enabled, emit POSIX-independent forward-slash paths relative to self.dest."""
         def sub(m):
-            to = self.map.get(os.path.normpath(m.group(2)))
+            key = os.path.normpath(m.group(2))
+            if self.remote and key in self.rel_map:
+                return m.group(1) + self.rel_map[key] + m.group(3)
+            to = self.map.get(key)
             return m.group(0) if to is None else m.group(1) + to + m.group(3)
         return ABSINC.sub(sub, t)
 
     def live(self, t):
-        """The inverse of text(): each `#include` of a snapshot copy pointed back at the live file (a variant kept
-        for a reader, or compiled again after the run, when the snapshot is gone)."""
-        back = {os.path.normpath(v): k for k, v in self.map.items()}
+        """The inverse of text(): each `#include` of a snapshot copy (absolute or relative) pointed back at the
+        live file (a variant kept for a reader, or compiled again after the run, when the snapshot is gone)."""
+        back_abs = {os.path.normpath(v): k for k, v in self.map.items()}
+        back_rel = {}
+        for k, rel in (self.rel_map.items() if self.remote else ()):   # local mode: only absolute snapshot paths
+            back_rel[rel] = k
+            back_rel[rel.replace("/", "\\")] = k
+            norm_rel = os.path.normpath(rel).replace("\\", "/")
+            back_rel[norm_rel] = k
+            back_rel[norm_rel.replace("/", "\\")] = k
 
         def sub(m):
-            to = back.get(os.path.normpath(m.group(2)))
+            raw = m.group(2).strip()
+            norm_abs = os.path.normpath(raw)
+            to = back_abs.get(norm_abs)
+            if to is None:
+                norm_rel = os.path.normpath(raw.replace("\\", "/")).replace("\\", "/")
+                to = back_rel.get(raw) or back_rel.get(norm_rel)
             return m.group(0) if to is None else m.group(1) + to + m.group(3)
-        return ABSINC.sub(sub, t)
+        return (QINC if self.remote else ABSINC).sub(sub, t)
 
     def summary(self):
         return "%d headers snapshotted under %s" % (len(self.files), self.dest)
