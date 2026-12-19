@@ -83,7 +83,9 @@ def line_of(text, f):
 
 
 def functions(obj):
-    """{name: [(offset, text)]} of a COFF object, operands at relocations replaced by the symbol."""
+    """{name: [(offset, text)]} of a COFF object, operands at relocations replaced by the symbol. A function's cold
+    pieces (the .text$zy sections its code jumps to: what `counts` and `layout` move out of line) follow its own
+    bytes, at offsets after them; jump tables are read as data (sweep)."""
     import capstone
     import pefile  # noqa: F401  (the environment check: the tools' own dependency)
     import struct
@@ -102,25 +104,84 @@ def functions(obj):
         v, sec, ty, cl, aux = struct.unpack_from("<IhHBB", b, o + 8)
         syms[i] = (text(o), v, sec, ty, cl)
         i += 1 + aux
+
+    def section(sec):
+        """(name, raw bytes, {offset: symbol}, {offset: the table entry's target in sec, None outside it})"""
+        h = 20 + oh + 40 * (sec - 1)
+        size, ptr, rp = struct.unpack_from("<III", b, h + 16)
+        nr, = struct.unpack_from("<H", b, h + 32)
+        rel, relto = {}, {}
+        for k in range(nr):
+            a, s, t = struct.unpack_from("<IIH", b, rp + 10 * k)
+            rel[a] = syms[s][0]
+            if t in ((3,) if mach == 0x8664 else (6,)):   # ADDR32NB / DIR32: the target's offset in this section
+                relto[a] = syms[s][1] + struct.unpack_from("<i", b, ptr + a)[0] if syms[s][2] == sec else None
+        return b[h:h + 8].rstrip(b"\0").decode("latin-1"), b[ptr:ptr + size], rel, relto
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if mach == 0x8664 else capstone.CS_MODE_32)
     out = {}
     for name, val, sec, ty, _cl in syms.values():
         if sec <= 0 or ty != 0x20:
             continue
+        _n, raw, rel, relto = section(sec)
+        end = min([x[1] for x in syms.values() if x[2] == sec and x[3] == 0x20 and x[1] > val] or [len(raw)])
+        rows = sweep(md, raw[val:end], val, rel, relto)
         h = 20 + oh + 40 * (sec - 1)
-        size, ptr, rp = struct.unpack_from("<III", b, h + 16)
+        rp, = struct.unpack_from("<I", b, h + 24)
         nr, = struct.unpack_from("<H", b, h + 32)
-        rel = {}
-        for k in range(nr):
+        cold = []
+        for k in range(nr):                             # the cold pieces its code reaches, in section order
             a, s, _t = struct.unpack_from("<IIH", b, rp + 10 * k)
-            rel[a] = syms[s][0]
-        end = min([x[1] for x in syms.values() if x[2] == sec and x[3] == 0x20 and x[1] > val] or [size])
-        rows = []
-        for ins in md.disasm(b[ptr + val:ptr + end], 0):
-            r = [n for a, n in rel.items() if ins.address <= a - val < ins.address + ins.size]
-            rows.append((ins.address, ("%s %s" % (ins.mnemonic, ins.op_str)).strip() + ("  ; " + r[0] if r else "")))
+            c = syms[s][2] if s in syms else 0
+            if val <= a < end and 0 < c != sec and c not in cold and section(c)[0] == ".text$zy":
+                cold.append(c)
+        base = end - val
+        for c in sorted(cold):
+            _n, raw2, rel2, relto2 = section(c)
+            rows += [(base + o, t) for o, t in sweep(md, raw2, 0, rel2, relto2)]
+            base += len(raw2)
         out[name] = rows
     return out
+
+
+def sweep(md, code, val, rel, relto, org=0):
+    """[(offset, text)] of one function's bytes, its jump tables read as data: a linear decode would run on through a
+    table (and capstone stops at the first byte it cannot decode), so the code after one (the cold piece `counts` or
+    `layout` puts there) would be lost or misread. An instruction never starts on a relocation: a DIR32 (x86) or
+    ADDR32NB (x64) relocation where an instruction would start is a table entry, written `dd 0xTARGET` (`dd SYMBOL`
+    for a case in another section: a cold piece); a byte index table (an operand's address in the function that no branch reaches) is one
+    `db` row; the decode resumes at the next branch or table target after the data. Instructions are decoded at
+    org + offset (an image's VA; 0 in an object), rel and relto keyed by val + offset."""
+    n, off, rows, targets, datas = len(code), 0, [], set(), set()
+    while off < n:
+        if off + val in relto or off in datas:          # table data: entries, then up to the next code target
+            while off + val in relto and off + 4 <= n:
+                tg = relto[off + val]
+                if tg is not None:
+                    targets.add(tg - val)
+                rows.append((off, "dd 0x%x" % (tg - val) if tg is not None else "dd " + rel[off + val]))
+                off += 4
+            if off in datas or off not in targets:
+                nxt = min([t for t in targets if t > off and t < n] or [n])
+                nxt = min([nxt] + [a - val for a in relto if off < a - val < nxt])
+                if nxt > off:
+                    rows.append((off, "db " + code[off:nxt].hex()))
+                off = nxt
+            continue
+        ins = next(md.disasm(code[off:off + 16], org + off), None)
+        if ins is None:
+            rows.append((off, "db " + code[off:off + 1].hex()))
+            off += 1
+            continue
+        here = [a for a in rel if off <= a - val < off + ins.size]
+        txt = ("%s %s" % (ins.mnemonic, ins.op_str)).strip()
+        if (ins.mnemonic.startswith("j") or ins.mnemonic == "loop") and ins.op_str.startswith("0x"):
+            targets.add(int(ins.op_str, 16) - org)
+        for a in here:                                  # a table's address in an operand: data from there
+            if relto.get(a) is not None and ins.mnemonic != "call" and off < relto[a] - val < n:
+                (targets if ins.mnemonic in ("lea", "push", "mov") and "ptr" not in ins.op_str else datas).add(relto[a] - val)
+        rows.append((off, txt + ("  ; " + rel[here[0]] if here and rel[here[0]] else "")))
+        off += ins.size
+    return rows
 
 
 def compile17(src, cl, keep, lines):
@@ -186,8 +247,10 @@ def status(kind, es):
         return "not reached"
     if "bad" in got or "unsupported" in got:
         return "BAD"
-    if kind == "counts" and "refused" in got:           # point 4: c2 dropped the profile it was given
-        return "refused"
+    if kind == "counts" and any(w == "applied" and " inlined into " in t for w, t in es):
+        got = [w for w, t in es if not (w == "refused" and t.split(": ", 1)[-1].startswith("no entry count"))]
+    if kind == "counts" and "refused" in got:           # point 4: c2 dropped the profile it was given (a helper's line:
+        return "refused"                                # its inlined copies were given theirs, its own body none)
     if kind == "frame" and set(got) == {"entered"}:      # the decision was never reached: no such frame for this function
         return "refused" if es[-1][1].endswith(" on") else "same"
     if "applied" in got or {"prio", "spill", "unspill", "issued"} & set(got):
@@ -197,7 +260,7 @@ def status(kind, es):
 
 def diff_rows(a, b, exact=False):
     """Rows only on one side, without their offsets; jump targets are ignored unless exact (then symbols are)."""
-    strip = [[re.sub(r"  ; .*", "", t) if exact else re.sub(r"^(j\w+|loop) 0x[0-9a-f]+", r"\1", t) for _, t in x]
+    strip = [[re.sub(r"  ; .*", "", t) if exact else re.sub(r"^(j\w+|loop|dd) 0x[0-9a-f]+", r"\1", t) for _, t in x]
              for x in (a, b)]
     return [x for x in difflib.unified_diff(strip[0], strip[1], lineterm="", n=0) if x[:1] in "+-" and x[:3] not in
             ("+++", "---")]
@@ -249,6 +312,7 @@ def points():
         out["convend"] = f["conv"][5]
     out.update({"flow_" + k: v[0] for k, v in f["flow"].items()})
     out.update({"inline_" + k: f["inline"][k] for k in ("top", "sict", "icgd", "cc", "nodeat") if f["inline"].get(k)})
+    out.update({"counts_%d" % p[1]: p[0] for p in f.get("counts", {}).get("points", [])})
     return {k: int(v, 16) for k, v in out.items()}
 
 

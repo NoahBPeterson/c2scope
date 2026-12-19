@@ -3574,6 +3574,7 @@ and x64 code) have it.
 | `bi@ID.SUB=TYPE:STATUS[:EXTRA]` | a branch record as the database holds it; EXTRA 1 says the instrumented build had a zero-trip probe on this loop (it was rotated), which LgZtripTest1 needs to rotate again |
 | `v@VID=VAL:CNT,...` | a value histogram (switch, indirect call or operator value probe) |
 | `vflags@VID=F` | that histogram's record flags |
+| `switch@L<line>[#k]=VAL:CNT,...,default:CNT` | the k-th switch on that line: executions per case value (a range `lo..hi` case takes the counts of every value in it). Works with or without `fill`; with `fill` they are weights |
 | `fill` | every branch counter no key gave, from the flow graph (below) |
 
 A key is accepted only if the function has the counter; `countslog FUNC` (or `countslog *`) lists every counter with
@@ -3586,6 +3587,75 @@ give either both arcs of every branch or none; `fill` does that: it sends the en
 whole executions, splitting at each branch by its keyed T/F as weights (1:1 without a key; a loop ends because the
 split keeps an exact remainder) and evenly at other multi-way blocks, then writes both counters of every probed branch.
 Keys given with `fill` are weights, not counts.
+
+### Switches and their range check
+
+A jump-table switch has two probes of its own, and `fill` writes both (the PROBEINFO offsets below were found by the
+MSVC-2012-Decomp session's c2.dll decompilation, 2026-12-18, and checked here against PogoFgGatherSwitchCounts and
+PogoFgGatherBranchCounts on both 17.00.61030 compilers):
+
+- the switch (PROBEINFO type 0x14, at the switch tuple +0x28): +0x1c points at the switch's total, +0x30 is the
+  default's count; each case (the tuple's case list at +0x3c, x64-code c2 +0x40; next +4, low/high value +0x10/+0x14)
+  points at its count from +0x20. The default label is the tuple's +0x38 (x64-code c2 +0x3c).
+- c2's range check before the table (a branch PROBEINFO, type 0x13, flag 0x10 at +0x16, counter ID 0): its taken and
+  not-taken counts live in the PROBEINFO itself, +0x20 and +0x28, not in the counter array. Writing them to counters
+  0 and 1, as an ordinary branch's, overwrites the function's entry count.
+
+Without a histogram `fill` splits a switch evenly over its cases and the default (the remainders carried from case to
+case, so a switch met 55 times gives 5 or 6 to each of 10 cases, not the first ones 6); with a `v@` histogram from a
+real profile, or a `switch@L` key, by those counts. `countslog` then lists what it wrote:
+
+```
+# c2force counts _sw filled: entry 1000
+# c2force counts _sw filled: range check L3 10/990
+# c2force counts _sw filled: switch L3 total 990 default 0 cases 0:0 1:0 2:0 3:0 4:938 5:52 6:0 7:0 8:0 9:0
+```
+
+(from `counts:entry=1000 switch@L3=4:900,5:50,default:10`: the range check takes the default's 10; the 990 that
+reach the table are split 900:50 between cases 4 and 5.)
+
+### Inlined helpers
+
+c2 inlines before it reads the function, and an inlined copy gets its own profile context from PogoCreateCallSite:
+in a real profiled link the copy's counters come from the helper's own database record. In a compile with no
+database PogoCreateCallSite finds no call-graph node bit 0x2000 ("the database has this function"), turns the
+profile flag off and calls PogoEarlyBailout, so without the points below any function with a `__forceinline` helper lost its
+profile ("c2 dropped the profile"). Three more points make the copy look as a profiled one does:
+
+- point 10, PogoCreateCallSite's node test: the bit set on the node (cleared again at point 11 and at the function's
+  end) and, for the length of the call, a current PGD record (TLS +0x107e0, x64-code c2 +0x10814), as
+  PogoQueryMDSProbes and PogoIsScaledInlinee read it (a `__forceinline` copy is a scaled inlinee: c2 adds scale probes
+  and PogoFgScaleRegion scales its counts to the call site's).
+- point 11, PogoReadSimpleProbes for the copy's context (skipped: it would read the database): the copy gets a counter
+  array (entry = the function's entry count), record words and a branch record per branch, as PogoReadPBI would give
+  it; a `counts HELPER ...` line is applied to it.
+- point 8 again, on each copy's own flow graph: `fill`, with the copy's context, so its branch, switch and entry
+  probes add up (c2's first flow graph is built before Inline, so the function's own `fill` cannot see the copies).
+
+The status line counts them: `applied useh counts: 2 inlined helper cop(ies) filled: 10 counter(s), 0 switch(es)`.
+
+A helper's own line, `counts HELPER KEY ...` (as a `--line`: the helper is not in the object), gives every inlined
+copy its keys. Its line numbers are the copies' (c2 numbers an inlined copy's lines from a different base than the
+helper's own body); `countslog HELPER` lists each copy's counters and lines. A line without `entry=` is refused for
+the helper's own body, if c2 compiles one, and still applied to the copies (the run's status is then `applied`).
+
+```
+uv run python tools/c2force.py --c2 17.00-x86 tests/data/c2f17/cn.c --func useh --force "counts:entry=1000 fill" \
+    --line "countslog _clampsum" --line "counts _clampsum L10=1/99" -- /nologo /GS- /O2
+```
+
+Ordinary inline candidates (not `__forceinline`) reach PogoAllowInline, which asks PogoLocateFunction for the callee's
+database record; that delay-loads pgodb110.dll, which a toolchain without the profile tools does not have (C1350, then
+C1001). Point 9 answers for it during a counts replay only (the function the line names, and no database loaded):
+no record, so the callee is not inlined by the profile, which is what a real profiled link says of a function the
+training run never called. With a real database (`countslog` in a /LTCG:PGO link) the point does nothing.
+
+Measured on MSVC-2012-Decomp's committed src/lglobopt/evaluatezero.cpp (LgoEvaluateZero, x86 code, its flags,
+`counts:entry=1000 fill`): 3837 counters, the switch filled, 18 inlined helper copies filled (42 counters), the profile
+on at the layout; the function, one 12,874-byte piece unforced, becomes 7,030 bytes hot and 5,987 cold (7,342 / 6,346
+with `frame:align=on`). The MSVC-2012-Decomp prototype (the profile flag patched on at PogoCreateCallSite, entry
+counts in the macros' place) gave 5,206 / 8,279 on its macro version here: it lets the switch's remainders always
+fall to the first cases, so more of the table's cases are cold.
 
 ### Status lines
 
@@ -3614,6 +3684,9 @@ reader. Hook points (x86-code c2 VA / x64-code c2 VA; tools/c2builds/17.00.61030
 | end of a real PogoDecorateFG | 50f75748 | 10203956 | in a real profiled link: the keys over the real counts, and `countslog` |
 | dop2_FinalFlowOpts | 50f06df5 | 10048715 | the status line |
 | EmitFunction after encode | 50e5518e | 1009386d | master flag, database pointer and the profile flag put back |
+| 9: PogoLocateFunction entry | 50f897b0 | 10216f90 | in a counts replay with no database: returns 0 (no record), so pgodb110.dll is not loaded |
+| 10: PogoCreateCallSite's node test | 50f751c9 | 102033a9 | an inlined copy: the node's 0x2000 bit and a current PGD record, for this call only |
+| 11: PogoReadSimpleProbes entry | 50f78bf0 | 10206f70 | an inlined copy's context: counters, record words, branch records, a `counts HELPER` line; the read skipped |
 
 Fields (x86-code c2; the x64-code c2's TLS words are mostly 0x38 or 0x3c higher, listed in the json):
 
@@ -3650,12 +3723,23 @@ functions give the profiled build's code** (5 hand-written, 24 from `gen` seeds 
 them differ. `REPLAY_ZTRIP=0` drops the zero-trip extras, to see what loop rotation owes to them.
 
 tests/probes/counts17.py checks both: `counts ... fill` lines on both compilers (applied, the profile on at the layout,
-the code changed, the program's output unchanged; a line with no entry count refused) and one generated program's
-replay.
+the code changed, the program's output unchanged; a line with no entry count refused), tests/data/c2f17/cn.c's switch
+(`fill` and `switch@L` keys, the range check's and the switch's counts as listed), its inlined helper (two copies
+filled; a `counts HELPER` line) and its ordinary inline candidate (point 9), and one generated program's replay.
+
+`c2force17.functions` (the code diffs c2force prints and these checks count) and pgolayout_trace's image listing read
+jump tables as data: an instruction never starts on a relocation (an object's DIR32 / ADDR32NB, an image's base
+relocation), so a table entry is a `dd` row and a byte index table a `db` row, and the decode resumes at the next
+branch target. A function's cold pieces (.text$zy sections) are listed after its own bytes. Before 2026-12-19 both
+decoded tables as instructions, and the code diffs left the cold pieces out.
 
 ### Limits
 
-- The inliner runs before c2 reads the function: profile-driven inlining is not replayed (give `inline` lines).
+- The inliner runs before c2 reads the function: profile-driven inlining is not replayed (give `inline` lines). An
+  ordinary inline candidate is treated as absent from the profile (point 9); `__forceinline` helpers are inlined and
+  profiled (point 11).
+- 17.00.50727 (x64 code, the RTM) has no `counts` port; its PogoLocateFunction (102178f0), PogoReadSimpleProbes
+  (102078d0) and the PGD record word (TLS +0x10814) are where 17.00.61030's are, for whoever ports the rest.
 - Function order across the image belongs to the linker's profile pass and is not replayed; `replay` compares each
   function on its own, and a cold piece placed outside the function only as the jump that reaches it.
 - `fill` invents the counts it is not given. Real profiles count call sites and indirect calls too; those counters are

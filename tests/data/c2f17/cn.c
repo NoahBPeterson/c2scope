@@ -1,0 +1,48 @@
+/* profile counts on switches and inlined helpers (docs/c2/c2force.md "Profile counts", tests/probes/counts17.py) */
+#include <stdio.h>
+__declspec(noinline) int sw(int x, int *err) {   /* a jump table: c2's range check, then the table */
+    int r;
+    switch (x) {
+    case 0: r = 11; break;
+    case 1: r = x * 7; break;
+    case 2: r = 5; *err += 1; break;
+    case 3: r = x ^ 0x33; break;
+    case 4: r = 91; break;
+    case 5: r = x + 100; break;
+    case 6: r = 7; *err += 2; break;
+    case 7: r = x * x; break;
+    case 8: r = 1234; break;
+    case 9: r = x - 50; break;
+    default: r = -1; printf("default %d\n", x); break;
+    }
+    return r;
+}
+static __forceinline int clampsum(const int *p, int n, int lim) {   /* an inlined helper: a loop and a branch */
+    int i, s = 0;
+    for (i = 0; i < n; i++) {
+        if (p[i] > lim) s += lim;
+        else s += p[i];
+    }
+    return s;
+}
+static int twice(int v) {   /* an ordinary inline candidate: the inliner asks for its profile (PogoLocateFunction) */
+    if (v < 0) return -v;
+    return v + v;
+}
+__declspec(noinline) int useh(const int *p, int n, int k) {
+    int a = clampsum(p, n, 40), b = 0;
+    if (k & 1) b = clampsum(p + 1, n - 1, k);
+    else b = twice(k);
+    return a * 3 + b;
+}
+__declspec(noinline) int usetw(int k, int *err) {   /* only an ordinary inline candidate (no helper context) */
+    int r = twice(k - 3);
+    if (r > 50) { *err += 1; r -= 50; }
+    return r + twice(k);
+}
+int main(int c, char **v) {
+    int a[64], i, e = 0, s = 0;
+    for (i = 0; i < 64; i++) a[i] = (i * 37) & 63;
+    for (i = 0; i < c * 40; i++) s += sw(i % 13, &e) + useh(a, 64, i) + usetw(i, &e);
+    printf("%d %d\n", s, e); return 0;
+}

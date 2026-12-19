@@ -316,16 +316,29 @@ def mapfuncs(exe):
     data = [(base + x.VirtualAddress, base + x.VirtualAddress + x.Misc_VirtualSize) for x in pe.sections
             if x.Name.rstrip(b"\0") != b".text"]
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]])
+    fix = sorted(base + e.rva for b in getattr(pe, "DIRECTORY_ENTRY_BASERELOC", []) for e in b.entries if e.type == 3)
+    sys.path.insert(0, HERE)
+    import bisect
+    import struct
+    from c2force17 import sweep           # jump tables read as data (a base relocation where an instruction would start)
     out = {}
     for k, (va, nm) in enumerate(syms):
         hi = syms[k + 1][0] if k + 1 < len(syms) else end
         rows = []
-        for i in md.disasm(pe.get_data(va - base, hi - va), va):
-            t = (i.mnemonic + " " + i.op_str).strip()
-            if (i.mnemonic.startswith("j") or i.mnemonic == "call") and i.op_str.startswith("0x"):
-                tg = int(i.op_str, 16)
-                t = i.mnemonic + " " + (name.get(tg) or ("+%x" % (tg - va) if va <= tg < hi else "far"))
-            elif i.mnemonic == "jmp" and "*4 + 0x" in i.op_str:     # a switch's jump table: where the linker put it
+        code = pe.get_data(va - base, hi - va)
+        rel = {a: "" for a in fix[bisect.bisect_left(fix, va):bisect.bisect_left(fix, hi)]}
+        relto = {a: (struct.unpack_from("<I", code, a - va)[0] if a + 4 <= hi else 0) for a in rel}
+        relto = {a: (v if va <= v < hi else None) for a, v in relto.items()}
+        for _o, t in sweep(md, code, va, rel, relto, va):
+            if t.startswith(("dd ", "db ")):          # table data: entries as offsets in the function
+                rows.append(t)
+                continue
+            mn, _, ops = t.partition(" ")
+            if (mn.startswith("j") or mn == "call") and ops.startswith("0x"):
+                tg = int(ops, 16)
+                t = mn + " " + (name.get(tg) or ("+%x" % (tg - va) if va <= tg < hi else "far"))
+            elif mn == "jmp" and "*4 + 0x" in ops:     # a switch's jump table: where the linker put it
                 t = re.sub(r"\+ 0x[0-9a-f]+\]", "+ table]", t)
             else:                         # an address in the image's data (a string, a global): where the linker put it
                 t = re.sub(r"0x[0-9a-f]{6,8}", lambda m: "data" if any(lo <= int(m.group(0), 16) < hi for lo, hi in data)

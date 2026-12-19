@@ -3396,14 +3396,28 @@ static void force_speed(Regs *r, DWORD *stk) {
 #define MAXCK 256
 #define MAXCV2 16384
 static __int64 cnv[MAXCV2]; static int ncnv;      /* the v@ keys' value:count pairs */
-typedef struct { int kind, id, line, nth, ha, hb; __int64 a, b; } CKey;   /* kind 0 entry, 1 @ID, 2 status@ID, 3 L, 4 total,
-                                                                          * 5 v@VID (pairs cnv[line..], nth of them), 6 vflags@VID */
-typedef struct { int n, log, fill; char func[FNMAX]; int nk; CKey k[MAXCK]; } CNDir;
+typedef struct { int kind, id, line, nth, ha, hb, used; __int64 a, b; } CKey;   /* kind 0 entry, 1 @ID, 2 status@ID, 3 L, 4 total,
+                                                                          * 5 v@VID (pairs cnv[line..], nth of them), 6 vflags@VID,
+                                                                          * 7 bi@, 8 switch@L (pairs cnv[id..], a of
+                                                                          * them; b the default's count) */
+typedef struct { int n, log, fill, inl, sw; char func[FNMAX]; int nk; CKey k[MAXCK]; } CNDir;
 static CNDir cndir[32]; static int ncndir, cnpoint[MAXHOOK];
 static FLoc cnloc[MAXHOOK];
 typedef DWORD (__fastcall *Fc4b)(DWORD a, DWORD b, DWORD c, DWORD d);
 static DWORD cnmach = 0x14c;
 static DWORD cnfn[8], cnglob[4], cntls[11], cnzero[40]; static int ncnzero;
+static int cnnoent;                                /* point 4: point 1 refused the line */
+static DWORD cnrecw, CNNODEFL = 0x104, CNSWDEF = 0x38, CNSWCASE = 0x3c, CNPROBEOP = 0x10;   /* `fcountsx`: the TLS word of
+                                  * the current PGD function record (PogoLocateFunction's), a call-graph node's flags,
+                                  * the switch tuple's default label and case list, the probe opcode (x64 code: 0xfc,
+                                  * 0x3c, 0x40, 0x103) */
+static BYTE cnrec[0x80];          /* a record for a replay with no database: no flags (PogoQueryMDSProbes reads +0x14) */
+static DWORD cnrecold; static int cnrecset;
+#define MAXCNNODE 64
+static DWORD cnnode[MAXCNNODE]; static int ncnnode;   /* inlinees' call-graph nodes given 0x2000 for one PogoCreateCallSite */
+static int cninl;                 /* inlined copies given a profile context of their own in this function */
+static int cnfilled;              /* the function's own `fill` done */
+static int cnicset, cnicsw, cnicn; /* what the inlined copies' fills gave: counters, switches, copies */
 enum { CT_FLAG, CT_CTX, CT_ICTX, CT_ANNOT, CT_DECOR, CT_INCONS, CT_DEAD, CT_VALUES, CT_SPEED, CT_TOL, CT_LOOPS };
 static char cnlive[FNMAX], cnread[FNMAX], cnfillfn[FNMAX];        /* the function whose replayed profile is on (PogoMasterFlag set for it) */
 static DWORD cnmaster, cndb;      /* PogoMasterFlag and the database pointer before point 1 set them */
@@ -3447,6 +3461,25 @@ static void cnload(char *line, int n) {           /* counts FUNC KEY=VALUE ... |
             continue;
         }
         else if (!strncmp(p, "vflags@", 7)) { p += 7; k->kind = 6; k->id = (int)strtol(p, &p, 10); if (*p++ != '=') goto bad; }
+        else if (!strncmp(p, "switch@L", 8) || !strncmp(p, "switch@l", 8)) {   /* a switch's executions per case value:
+                                              * switch@L<line>[#k]=VALUE:COUNT,...[,default:COUNT] (cnfill) */
+            p += 8; k->kind = 8; k->line = (int)strtol(p, &p, 10); k->nth = 1;
+            if (*p == '#') { p++; k->nth = (int)strtol(p, &p, 10); }
+            if (*p++ != '=') goto bad;
+            k->id = ncnv; k->a = 0;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+                if (!strncmp(p, "default:", 8)) { p += 8; k->b = _strtoi64(p, &p, 10); k->hb = 1; }
+                else {
+                    if (ncnv + 2 > MAXCV2) goto bad;
+                    cnv[ncnv++] = _strtoi64(p, &p, 10); if (*p++ != ':') goto bad;
+                    cnv[ncnv++] = _strtoi64(p, &p, 10); k->a++;
+                }
+                if (*p == ',') p++;
+                else if (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') goto bad;
+            }
+            d->nk++; d->sw = 1;
+            continue;
+        }
         else if (!strncmp(p, "v@", 2)) {           /* a value probe's histogram: v@VID=VALUE:COUNT,VALUE:COUNT,... */
             p += 2; k->kind = 5; k->id = (int)strtol(p, &p, 10); if (*p++ != '=') goto bad;
             k->line = ncnv; k->nth = 0;
@@ -3473,7 +3506,7 @@ static void cnload(char *line, int n) {           /* counts FUNC KEY=VALUE ... |
     bad:
         strtok(w, " \t\r\n");
         out("# c2force %d bad (key %s: entry=N, total=N, @ID=N, status@ID=S, L<line>[#k]=TAKEN/NOTTAKEN, '-' unknown, "
-            "v@VID=VALUE:COUNT,..., vflags@VID=F)\n", n, w);
+            "v@VID=VALUE:COUNT,..., vflags@VID=F, switch@L<line>[#k]=VALUE:COUNT,...,default:COUNT)\n", n, w);
         return;
     }
     ncndir++;
@@ -3557,7 +3590,8 @@ static void cnlist(const char *fn, DWORD f, DWORD tls, int vals) {   /* countslo
         out("# c2force counts %s database total %I64d flags %x\n", fn, *(__int64 *)(db + 0x48), rd(db + 0x10));
     }
 }
-static int cnapply(CNDir *d, const char *fn, DWORD f, DWORD tls, __int64 *arr, int nid) {   /* the keys into arr */
+static int cnapply(CNDir *d, const char *fn, DWORD f, DWORD tls, __int64 *arr, int nid, int defer) {   /* the keys into arr;
+                                * defer: an L key no branch of the function has is left for `fill` (an inlined helper's line) */
     DWORD fg = rd(f + 8), t, last = rd(rd(fg + 4) + 0x20), ctx = rd(tls + cntls[CT_CTX]), pi;
     int q, set = 0;
     for (q = 0; q < d->nk; q++) {
@@ -3566,6 +3600,7 @@ static int cnapply(CNDir *d, const char *fn, DWORD f, DWORD tls, __int64 *arr, i
         case 0: arr[0] = k->a; set++; done = 1; break;
         case 4: cntotal = k->a; done = 1; break;
         case 5: case 6: continue;                   /* cnvalues */
+        case 8: continue;                           /* cnfill */
         case 7: {                                   /* a branch record: c2's own if there is one, else a new one */
             DWORD b = ctx ? ((Fc4b)(cnfn[7] + delta))(ctx, (DWORD)k->id, (DWORD)k->nth, (DWORD)k->line) : 0;
             if (b) { *(DWORD *)(b + 0xc) = (DWORD)k->a; *(DWORD *)(b + 0x14) = (DWORD)k->b; }
@@ -3590,9 +3625,10 @@ static int cnapply(CNDir *d, const char *fn, DWORD f, DWORD tls, __int64 *arr, i
                     if (id + 1 < nid) {
                         if (k->ha) arr[id] = k->a;
                         if (k->hb) arr[id + 1] = k->b;
-                        set += k->ha + k->hb; done = 1;
+                        set += k->ha + k->hb; done = 1; k->used = 1;
                     }
                 }
+            if (!done && defer) { k->used = 0; continue; }   /* cnfill: an inlined helper's branch on that line */
             if (!done) { out("# c2force %d refused %s counts L%d#%d: no conditional branch there\n", d->n, fn, k->line, k->nth); continue; }
             break;
         }
@@ -3659,61 +3695,226 @@ static void cnvalues(DWORD tls, CNDir *d) {
 /* `fill`: the counters no key gave, from the flow graph at its first annotation (PogoFgAnnotateFlowGraph). The entry
  * count is sent through the graph as whole executions: a conditional branch splits what reaches its block by its two
  * keyed values taken as weights (1:1 without a key), with the remainder carried to the block's next visit so the split
- * stays exact and a loop ends; any other block splits evenly. Every probed branch then gets both counters from its arcs,
- * so each block's count is the sum of what enters it and of what leaves it, as c2 checks (PogoFgCheckCountsAux).
- * BLOCK +0 next, +0xc successor arcs; ARC +0 next successor, +0xc destination; a block's branch: the tuple at
- * [[BLOCK+0x20]+0x18] (as PogoAnnotateBranches finds it); the fall-through arc goes to the next block (FgTakenNotTaken). */
+ * stays exact and a loop ends; a switch splits by the case counts c2 made from its value histogram (`v@`), evenly over
+ * its cases and its default without one; any other block splits evenly. Every probed branch then gets both counters
+ * from its arcs and every switch its record, so each block's count is the sum of what enters it and of what leaves it,
+ * as c2 checks (PogoFgCheckCountsAux).
+ * BLOCK +0 next, +0xc successor arcs, +0x1c / +0x20 the first / end tuple; ARC +0 next successor, +0xc destination; a
+ * block's branch: the tuple at [[BLOCK+0x20]+0x18] (as PogoAnnotateBranches finds it); the fall-through arc goes to the
+ * next block (FgTakenNotTaken).
+ * Where the counts live (PogoFgGatherCounts; the switch and range-check offsets were found by the MSVC-2012-Decomp
+ * project, docs/c2/c2force.md "Switches"): a probe's PROBEINFO +0 is its context (the function's, or an inlined
+ * copy's: PogoCreateCallSite), whose +0x1c is the int64 counter array. A switch's PROBEINFO (type 0x14): +0x1c points
+ * at its total, +0x30 the default's count; the switch tuple's +0x38 the default label, +0x3c the case list (next +4,
+ * label +0x18, its count's pointer +0x20). A branch c2 made itself (a switch's range check: PROBEINFO +0x16 bit 0x10,
+ * counter 0) keeps its counts in its PROBEINFO, taken +0x20 and not taken +0x28.
+ * An inlined helper (an inlined copy with a context of its own, points 9 to 11) gets every counter from the same flow:
+ * its entry probe (types 0, 1, 4) the count of the block it is in, so the scale region c2 puts around the copy
+ * (PogoFgScaleRegion) has nothing to scale. Without `fill` only the inlined copies are filled. */
 #define CNMAXB 4096
-static DWORD cnblk[CNMAXB]; static __int64 cnpend[CNMAXB], cntk[CNMAXB], cnnt[CNMAXB]; static double cncarry[CNMAXB];
+#define CNMAXW 65536
+#define CNMAXI 1024
+static DWORD cnblk[CNMAXB]; static __int64 cnpend[CNMAXB], cntk[CNMAXB], cnnt[CNMAXB], cnsum[CNMAXB];
+static double cncarry[CNMAXB], cnwt[CNMAXB], cnwn[CNMAXB];
+static int cnswo[CNMAXB], cnswn[CNMAXB], cnwr[CNMAXB], ncnsw, cnswt[CNMAXW];   /* cnwr: a keyed switch or its range
+                                                                      * check (written without `fill` too) */ static double cnsww[CNMAXW], cnswr[CNMAXW]; static __int64 cnswc[CNMAXW];
+static DWORD cnctx0, cnfunc, cnictx[CNMAXI]; static int ncnictx, cnictxf[CNMAXI];   /* the function's own context and
+                                                       * FUNC; the inlined copies' contexts, and whether filled */
 static int cnbidx(DWORD b, int nb) { int i; for (i = 0; i < nb; i++) if (cnblk[i] == b) return i; return -1; }
-static DWORD cnbr(DWORD b, DWORD *tk, DWORD *nt) {  /* a block's probed two-way branch: its PROBEINFO and arcs */
+static DWORD cnbr(DWORD b, DWORD *tk, DWORD *nt, DWORD *tp) {  /* a block's probed two-way branch: PROBEINFO, arcs, tuple */
     DWORD a0 = rd(b + 0xc), a1 = a0 ? rd(a0) : 0, l = rd(b + 0x20), t = l ? rd(l + 0x18) : 0;
     if (!a1 || rd(a1) || !t) return 0;
     if (rd(a0 + 0xc) == rd(b)) { *tk = a1; *nt = a0; } else { *tk = a0; *nt = a1; }
+    if (tp) *tp = t;
     return cnbranch(t);
 }
-static int cnfill(DWORD f, __int64 *arr, int nid) {
-    DWORD fg = rd(f + 8), b, a, pi, tk, nt; int nb = 0, i, j, set = 0, any; long steps = 0;
+static DWORD cnswitch(DWORD b, DWORD *tup) {    /* a block's profiled switch: its PROBEINFO (type 0x14) and switch tuple */
+    DWORD l = rd(b + 0x20), t = l ? rd(l + 0x18) : 0, pi = t ? rd(t + CPI) : 0;
+    if (!pi || rd(pi + 4) != 0x14 || rd(pi + 0x20) == 4 || !rd(pi + 0x1c)) return 0;
+    if (rd(t + LOP) == CNPROBEOP) t = rd(pi + 0x28);       /* a probe tuple: the switch it stands for */
+    if (!t) return 0;
+    *tup = t; return pi;
+}
+static __int64 *cnarrof(DWORD pi, int *nid) {   /* a probe's counters: its context's array */
+    DWORD c = rd(pi), a = c ? rd(c + 0x1c) : 0;
+    if (!a) return NULL;
+    *nid = (int)(rd(c + 0x24) & 0xffff);
+    return (__int64 *)a;
+}
+static int cnkeyw(CNDir *d, DWORD t, double *wt, double *wn) {   /* an L key on an inlined helper's line: its weights */
+    int q, line = (int)(rd(t + LLINE) & 0xffff);
+    for (q = 0; d && q < d->nk; q++) {
+        CKey *k = &d->k[q];
+        if (k->kind == 3 && k->used != 1 && k->line == line && k->ha && k->hb && k->a + k->b > 0) {
+            k->used = 2; *wt = (double)k->a; *wn = (double)k->b; return 1;
+        }
+    }
+    return 0;
+}
+static int cnfill(DWORD f, DWORD own, CNDir *d, int *nsw) {   /* f's flow graph; own: the context whose counters are
+                                                             * written (the function's, or an inlined copy's) */
+    DWORD fg = rd(f + 8), b, a, pi, tk, nt, t, c, dl, cx; int nb = 0, i, j, k, set = 0, any, nid; long steps = 0;
+    __int64 *arr = own ? (__int64 *)rd(own + 0x1c) : NULL, *ar;
     for (b = rd(fg); b && nb < CNMAXB; b = rd(b)) cnblk[nb++] = b;
-    if (!nb || arr[0] < 0) return 0;
-    for (i = 0; i < nb; i++) { cnpend[i] = cntk[i] = cnnt[i] = 0; cncarry[i] = 0; }
+    *nsw = 0;
+    if (!nb || !arr || arr[0] < 0) return 0;
+    ncnsw = 0;
+    for (i = 0; i < nb; i++) {                         /* the weights, before anything is written */
+        cnpend[i] = cntk[i] = cnnt[i] = cnsum[i] = 0; cncarry[i] = 0; cnwt[i] = cnwn[i] = 1; cnswo[i] = -1; cnswn[i] = 0; cnwr[i] = 0;
+        if ((pi = cnbr(cnblk[i], &tk, &nt, &t))) {
+            __int64 x = -1, y = -1; int id = (int)rd(pi + 8) + 2 * rb(pi + 0x14);
+            ar = cnarrof(pi, &nid);
+            if (rb(pi + 0x16) & 0x10) { x = *(__int64 *)(pi + 0x20); y = *(__int64 *)(pi + 0x28); }   /* a range check */
+            else if (ar && id + 1 < nid) { x = ar[id]; y = ar[id + 1]; }
+            if (x >= 0 && y >= 0 && x + y > 0) { cnwt[i] = (double)x; cnwn[i] = (double)y; }
+            else if (own != cnctx0) cnkeyw(d, t, &cnwt[i], &cnwn[i]);   /* the function's L key on a helper's line */
+        } else if ((pi = cnswitch(cnblk[i], &t))) {
+            int nc = 1, bad = 0; double sum = 0;
+            for (c = rd(t + CNSWCASE); c && nc < 100000; c = rd(c + 4)) nc++;
+            if (ncnsw + nc > CNMAXW) continue;          /* no room: split evenly over the arcs, the record untouched */
+            dl = rd(t + CNSWDEF);
+            cnsww[ncnsw] = dl ? (double)*(__int64 *)(pi + 0x30) : 0;
+            cnswt[ncnsw] = dl ? cnbidx(rd(rd(dl + 0x18) + 0x28), nb) : -1;
+            for (k = 1, c = rd(t + CNSWCASE); k < nc; k++, c = rd(c + 4)) {
+                cnsww[ncnsw + k] = rd(c + 0x20) ? (double)*(__int64 *)rd(c + 0x20) : -1;
+                cnswt[ncnsw + k] = cnbidx(rd(rd(rd(c + 0x18) + 0x18) + 0x28), nb);
+            }
+            for (k = 0; k < nc; k++) {
+                if (cnsww[ncnsw + k] < 0) bad = 1; else sum += cnsww[ncnsw + k];
+                if (cnswt[ncnsw + k] < 0 && (k || dl)) bad = 2;
+                cnswc[ncnsw + k] = 0; cnswr[ncnsw + k] = 0;
+            }
+            if (bad == 2) continue;                     /* a case outside the graph: split over the arcs */
+            if (bad || sum <= 0)                        /* no histogram: every case and the default alike */
+                for (k = 0; k < nc; k++) cnsww[ncnsw + k] = k || dl ? 1 : 0;
+            if (own == cnctx0 && d && d->sw) {          /* switch@L<line>[#k]: the executions per case value */
+                int line = (int)(rd(t + LLINE) & 0xffff), nth = 1, q, m, rc = -1; DWORD t2; double tot = 0;
+                for (m = 0; m < i; m++) if (cnswitch(cnblk[m], &t2) && (int)(rd(t2 + LLINE) & 0xffff) == line) nth++;
+                for (q = 0; q < d->nk; q++) {
+                    CKey *y = &d->k[q];
+                    if (y->kind != 8 || y->line != line || y->nth != nth) continue;
+                    y->used = 1;
+                    for (k = 1, c = rd(t + CNSWCASE); k < nc; k++, c = rd(c + 4)) {
+                        int lo = (int)rd(c + 0x10), hi = (int)rd(c + 0x14), v;
+                        cnsww[ncnsw + k] = 0;
+                        for (v = 0; v < (int)y->a; v++)
+                            if (cnv[y->id + 2 * v] >= lo && cnv[y->id + 2 * v] <= hi) cnsww[ncnsw + k] += (double)cnv[y->id + 2 * v + 1];
+                        tot += cnsww[ncnsw + k];
+                    }
+                    for (m = 0; m < nb; m++) {           /* c2's range check before the table: the default's share */
+                        DWORD pr, a2, b2;
+                        if ((pr = cnbr(cnblk[m], &a2, &b2, NULL)) && (rb(pr + 0x16) & 0x10) && rd(b2 + 0xc) == cnblk[i]) rc = m;
+                    }
+                    if (rc >= 0) { cnwt[rc] = y->hb ? (double)y->b : 0; cnwn[rc] = tot; cnwr[rc] = 1; cnsww[ncnsw] = 0; }
+                    else cnsww[ncnsw] = dl && y->hb ? (double)y->b : 0;
+                    if (tot + cnsww[ncnsw] <= 0) for (k = 0; k < nc; k++) cnsww[ncnsw + k] = k || dl ? 1 : 0;
+                    if (rc >= 0 && cnwt[rc] + cnwn[rc] <= 0) cnwt[rc] = cnwn[rc] = 1;
+                    cnwr[i] = 1;
+                    break;
+                }
+            }
+            cnswo[i] = ncnsw; cnswn[i] = nc;
+            ncnsw += nc;
+        }
+    }
     cnpend[0] = arr[0];
     do {
         any = 0;
         for (i = 0; i < nb && steps < 4000000; i++) {
             __int64 n = cnpend[i];
             if (!n) continue;
-            any = 1; steps++; cnpend[i] = 0;
-            if ((pi = cnbr(cnblk[i], &tk, &nt))) {
-                int id = (int)rd(pi + 8) + 2 * rb(pi + 0x14); double wt = 1, wn = 1, x; __int64 t;
-                if (id + 1 < nid && arr[id] >= 0 && arr[id + 1] >= 0 && arr[id] + arr[id + 1] > 0) { wt = (double)arr[id]; wn = (double)arr[id + 1]; }
-                x = (double)n * wt / (wt + wn) + cncarry[i]; t = (__int64)x;
-                if (t > n) t = n;
-                cncarry[i] = x - (double)t;
-                cntk[i] += t; cnnt[i] += n - t;
-                if ((j = cnbidx(rd(tk + 0xc), nb)) >= 0) cnpend[j] += t;
-                if ((j = cnbidx(rd(nt + 0xc), nb)) >= 0) cnpend[j] += n - t;
+            any = 1; steps++; cnpend[i] = 0; cnsum[i] += n;
+            if ((pi = cnbr(cnblk[i], &tk, &nt, NULL))) {
+                double x = (double)n * cnwt[i] / (cnwt[i] + cnwn[i]) + cncarry[i]; __int64 q = (__int64)x;
+                if (q > n) q = n;
+                cncarry[i] = x - (double)q;
+                cntk[i] += q; cnnt[i] += n - q;
+                if ((j = cnbidx(rd(tk + 0xc), nb)) >= 0) cnpend[j] += q;
+                if ((j = cnbidx(rd(nt + 0xc), nb)) >= 0) cnpend[j] += n - q;
+            } else if (cnswo[i] >= 0) {                 /* a switch: whole executions by the weights, each case's
+                                                         * fraction carried to the next visit (so a loop ends) */
+                double *w = cnsww + cnswo[i], *cr = cnswr + cnswo[i], sum = 0, x; __int64 *cc = cnswc + cnswo[i], left = n, q;
+                int nc = cnswn[i], *to = cnswt + cnswo[i], best;
+                for (k = 0; k < nc; k++) sum += w[k];
+                for (k = 0; k < nc; k++) {
+                    x = (double)n * w[k] / sum + cr[k]; q = (__int64)x;
+                    if (q > left) q = left;
+                    cr[k] = x - (double)q; cc[k] += q; left -= q;
+                    if (q && to[k] >= 0) cnpend[to[k]] += q;
+                }
+                while (left > 0) {                      /* what the floors left: the largest carries */
+                    for (best = -1, k = 0; k < nc; k++) if (w[k] > 0 && (best < 0 || cr[k] > cr[best])) best = k;
+                    if (best < 0) break;
+                    cc[best]++; cr[best] -= 1; left--;
+                    if (to[best] >= 0) cnpend[to[best]]++;
+                }
             } else {
-                int ns = 0, k = 0;
+                int ns = 0, m = 0;
                 for (a = rd(cnblk[i] + 0xc); a; a = rd(a)) ns++;
-                for (a = rd(cnblk[i] + 0xc); a; a = rd(a), k++)
-                    if ((j = cnbidx(rd(a + 0xc), nb)) >= 0) cnpend[j] += n / ns + (k < n % ns);
+                for (a = rd(cnblk[i] + 0xc); a; a = rd(a), m++)
+                    if ((j = cnbidx(rd(a + 0xc), nb)) >= 0) cnpend[j] += n / ns + (m < n % ns);
             }
         }
     } while (any && steps < 4000000);
-    for (i = 0; i < nb; i++) {
-        if (!(pi = cnbr(cnblk[i], &tk, &nt))) continue;
-        {
+    for (i = 0; i < nb; i++) {                         /* the counts: where c2 reads them */
+        if ((pi = cnbr(cnblk[i], &tk, &nt, NULL))) {
             int id = (int)rd(pi + 8) + 2 * rb(pi + 0x14);
-            if (id + 1 >= nid) continue;
-            arr[id] = cntk[i]; arr[id + 1] = cnnt[i]; set += 2;
+            if (rd(pi) != own && !(rb(pi + 0x16) & 0x10)) continue;   /* another (nested) copy's: filled with its own */
+            if (own == cnctx0 && !(d && d->fill) && !cnwr[i]) continue;   /* no `fill`: a keyed switch's range check only */
+            if (rb(pi + 0x16) & 0x10) {                 /* c2's own branch (a switch's range check): in its record */
+                *(__int64 *)(pi + 0x20) = cntk[i]; *(__int64 *)(pi + 0x28) = cnnt[i]; set += 2; continue;
+            }
+            if (!(ar = cnarrof(pi, &nid)) || id + 1 >= nid) continue;
+            ar[id] = cntk[i]; ar[id + 1] = cnnt[i]; set += 2;
+        } else if (cnswo[i] >= 0 && (pi = cnswitch(cnblk[i], &t))) {
+            __int64 *cc = cnswc + cnswo[i];
+            if (rd(pi) != own || (own == cnctx0 && !(d && d->fill) && !cnwr[i])) continue;
+            *(__int64 *)rd(pi + 0x1c) = cnsum[i];
+            *(__int64 *)(pi + 0x30) = cc[0];
+            for (k = 1, c = rd(t + CNSWCASE); c && k < cnswn[i]; k++, c = rd(c + 4)) if (rd(c + 0x20)) *(__int64 *)rd(c + 0x20) = cc[k];
+            (*nsw)++;
+        }
+        for (t = rd(rd(cnblk[i] + 0x1c) + LNEXT), k = 0; t && t != rd(cnblk[i] + 0x20) && k < 100000; t = rd(t + LNEXT), k++) {
+            DWORD ty;                                   /* an inlined copy's entry (and block) probes: the block's count */
+            if (own == cnctx0 || !(rb(t + LFLG) & 1) || !(pi = rd(t + CPI)) || (cx = rd(pi)) != own) continue;
+            ty = rd(pi + 4);
+            if ((ty == 0 || ty == 1 || ty == 4) && (ar = cnarrof(pi, &nid)) && (int)rd(pi + 8) < nid) {
+                ar[rd(pi + 8)] = cnsum[i]; set++;
+            }
         }
     }
+    if (own != cnctx0) {                               /* an inlined copy: its entry count (PogoCreateCallSite's +8,
+                                                        * what PogoFgScaleRegion scales from) and record words */
+        DWORD fl = rd(own + 0x20); int n = (int)(rd(own + 0x24) & 0xffff), m;
+        if (arr[0] >= 0) *(__int64 *)(own + 8) = arr[0];
+        if (fl) for (m = 0; m < n; m++) if (arr[m] != -1 && !rd(fl + 4 * m)) *(DWORD *)(fl + 4 * m) = m + 1;
+    }
     return set;
+}
+static void cnfilllist(const char *fn, DWORD f) {   /* countslog: what `fill` gave the switches and range checks */
+    DWORD fg = rd(f + 8), b, t, pi, c, tk, nt; int k, line;
+    if (cnctx0 && rd(cnctx0 + 0x1c)) out("# c2force counts %s filled: entry %I64d\n", fn, *(__int64 *)rd(cnctx0 + 0x1c));
+    for (b = rd(fg); b; b = rd(b)) {
+        if ((pi = cnbr(b, &tk, &nt, &t)) && (rb(pi + 0x16) & 0x10))
+            out("# c2force counts %s filled: range check L%d %I64d/%I64d\n", fn, (int)(rd(t + LLINE) & 0xffff),
+                *(__int64 *)(pi + 0x20), *(__int64 *)(pi + 0x28));
+        else if ((pi = cnswitch(b, &t))) {
+            line = (int)(rd(t + LLINE) & 0xffff);
+            out("# c2force counts %s filled: switch L%d total %I64d default %I64d cases", fn, line, *(__int64 *)rd(pi + 0x1c),
+                *(__int64 *)(pi + 0x30));
+            for (c = rd(t + CNSWCASE), k = 0; c && k < 4096; c = rd(c + 4), k++) {
+                out(" %d", (int)rd(c + 0x10));
+                if (rd(c + 0x14) != rd(c + 0x10)) out("..%d", (int)rd(c + 0x14));
+                out(":%I64d", rd(c + 0x20) ? *(__int64 *)rd(c + 0x20) : (__int64)-1);
+            }
+            out("\n");
+        }
+    }
 }
 static void force_counts(int h, Regs *r, DWORD *stk) {
     char fn[FNMAX]; int q, pt = cnpoint[h], log = 0, nid, i, set = 0; CNDir *d = NULL;
     DWORD tls = tlsblock(), f, ctx, fg, t, last, pi, *m = (DWORD *)(cnglob[0] + delta);
+    if (flret[h] >= 0) fljt[h] = flcopy[h];          /* a skippable point (9, 11): the function runs unless said */
     if (!tls) return;
     if (pt == 5) {                                   /* no FUNC yet: the SYMBOL's name */
         DWORD sym = *flocp(&cnloc[h], r, stk);
@@ -3723,13 +3924,101 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         if (cnlive[0] && !strcmp(fn, cnlive)) {
             *m = cnmaster; *(DWORD *)(cnglob[2] + delta) = cndb; cnlive[0] = 0;
             *(DWORD *)(tls + cntls[CT_FLAG]) = 0;
+            if (cnrecset && cnrecw) *(DWORD *)(tls + cnrecw) = cnrecold;
+            cnrecset = 0;
+            for (i = 0; i < ncnnode; i++) *(DWORD *)(cnnode[i] + CNNODEFL) &= ~0x2000u;
+            ncnnode = 0; cnctx0 = 0; ncnictx = 0;
         }
+        return;
+    }
+    if (pt == 9) {                                   /* PogoLocateFunction's entry: a replay with no database has no
+                                                      * record for any function (the real one would load pgodb110.dll:
+                                                      * C1350 and C1001) */
+        if (cnlive[0] && !cndb && !strcmp(fn, cnlive)) { fljt[h] = flstub[h]; r->eax = 0; }
+        else fljt[h] = flcopy[h];
+        return;
+    }
+    if (pt == 10) {                                  /* PogoCreateCallSite, at its test of the inlinee's call-graph
+                                                      * node (eax: bit 0x2000, the database has the function): an
+                                                      * inlinee of a replayed function has a profile of its own */
+        DWORD nd = r->eax;
+        if (cnlive[0] && !cndb && !strcmp(fn, cnlive) && nd && !(rd(nd + CNNODEFL) & 0x2000) && ncnnode < MAXCNNODE) {
+            *(DWORD *)(nd + CNNODEFL) |= 0x2000; cnnode[ncnnode++] = nd;
+            if (cnrecw && !rd(tls + cnrecw) && !cnrecset) {   /* and, until point 11, a function record: the scaled-
+                                                      * inlinee test (PogoIsScaledInlinee) reads its flags. Only there:
+                                                      * PogoReadDoubleAlignWeight reads a record's +0x40 when there is one */
+                memset(cnrec, 0, sizeof cnrec);
+                cnrecold = 0; cnrecset = 1; *(DWORD *)(tls + cnrecw) = (DWORD)cnrec;
+            }
+        }
+        return;
+    }
+    if (pt == 11) {                                  /* PogoReadSimpleProbes' entry, for an inlined copy's context
+                                                      * (PogoCreateCallSite): its counters, unknown until `fill`, its
+                                                      * branch records; -1, so PogoReadCounts reads nothing more */
+        DWORD cx = rd(tls + cntls[CT_CTX]), g, u, lt, pb; __int64 *ca; DWORD *cw; int n; char hn[FNMAX];
+        fljt[h] = flcopy[h];
+        if (!cnlive[0] || cndb || strcmp(fn, cnlive) || !cx || cx == tls + cntls[CT_ICTX]) return;
+        for (i = 0; i < ncnnode; i++) *(DWORD *)(cnnode[i] + CNNODEFL) &= ~0x2000u;   /* the tests are passed */
+        ncnnode = 0;
+        if (cnrecset && cnrecw) *(DWORD *)(tls + cnrecw) = cnrecold;
+        cnrecset = 0;
+        n = (int)(rd(cx + 0x24) & 0xffff);
+        ca = (__int64 *)HeapAlloc(GetProcessHeap(), 0, 12 * (n + 1));
+        if (!ca) return;
+        cw = (DWORD *)(ca + n + 1);
+        for (i = 0; i <= n; i++) { ca[i] = -1; cw[i] = 0; }
+        ca[0] = rd(cnctx0 + 0x1c) ? *(__int64 *)rd(cnctx0 + 0x1c) : 1;   /* the entry: the function's, unless the
+                                                      * helper has a counts line of its own */
+        cw[0] = 1;
+        *(DWORD *)(cx + 0x1c) = (DWORD)ca; *(DWORD *)(cx + 0x20) = (DWORD)cw;
+        *(WORD *)(cx + 0x30) = (WORD)n;
+        if ((g = rd(cx + 4)) && (g = rd(g + 8))) {   /* each branch of the copy: status 0, as PogoReadPBI would */
+            lt = rd(rd(g + 4) + 0x20);
+            for (u = rd(rd(g) + 0x1c); u && u != lt; u = rd(u + LNEXT))
+                if ((pb = cnbranch(u))) ((Fc6)(cnfn[1] + delta))(cx, rd(pb + 8) & 0xffff, rb(pb + 0x14), rd(pb + 0x10), 0, 0);
+        }
+        if ((g = rd(cx + 4)) && rstr(rd(rd(g) + CFNAME), hn, sizeof hn)) {   /* `counts HELPER ...`: its profile, as
+                                                      * a real one would have it: the keys over its own counters */
+            CNDir *d2 = NULL; int sv;
+            for (q = 0; q < ncndir; q++) if (!cndir[q].log && cnmine(&cndir[q], hn)) d2 = &cndir[q];
+            if (d2) {                               /* an L key no copy has is refused at the caller's point 4 */
+                sv = cnapply(d2, hn, g, tls, ca, n, 1);
+                if (!d2->inl++) out("# c2force %d applied %s counts: inlined into %s, %d value(s) set (each inlined copy)\n",
+                                    d2->n, hn, fn, sv);
+            }
+            for (q = 0; q < ncndir; q++)            /* `countslog HELPER`: each inlined copy's counters */
+                if (cndir[q].log && cnmine(&cndir[q], hn)) {
+                    out("# c2force counts %s: an inlined copy in %s\n", hn, fn);
+                    cnlist(hn, g, tls, 0);
+                    break;
+                }
+        }
+        if (ncnictx < CNMAXI) { cnictxf[ncnictx] = 0; cnictx[ncnictx++] = cx; }
+        cninl++;
+        fljt[h] = flstub[h]; r->eax = (DWORD)-1;
         return;
     }
     for (q = 0; q < ncndir; q++)
         if (cnmine(&cndir[q], fn)) { if (cndir[q].log) log = 1; else d = &cndir[q]; }
     if (!d && !log) return;
     if (pt == 4) {                                   /* dop2_FinalFlowOpts: is the profile still on? */
+        for (i = 0; d && i < d->nk; i++)             /* an L key no branch had, the function's or an inlined copy's */
+            if (((d->k[i].kind == 3 && d->fill) || d->k[i].kind == 8) && !d->k[i].used) {
+                out("# c2force %d refused %s counts %sL%d#%d: no %s there\n", d->n, fn, d->k[i].kind == 8 ? "switch@" : "",
+                    d->k[i].line, d->k[i].nth, d->k[i].kind == 8 ? "switch" : "conditional branch");
+                d->k[i].used = 3;
+            }
+        for (q = 0; d && q < ncndir; q++)            /* a helper's line: an L key none of its copies had */
+            for (i = 0; !cndir[q].log && cndir[q].inl && i < cndir[q].nk; i++)
+                if (cndir[q].k[i].kind == 3 && !cndir[q].k[i].used) {
+                    out("# c2force %d refused %s counts L%d#%d: no conditional branch there (in its copies inlined into %s)\n",
+                        cndir[q].n, cndir[q].func, cndir[q].k[i].line, cndir[q].k[i].nth, fn);
+                    cndir[q].k[i].used = 3;
+                }
+        if (cnnoent) { cnnoent = 0; return; }        /* refused at point 1: no entry count */
+        if (d && cnicn) out("# c2force %d applied %s counts: %d inlined helper cop(ies) filled: %d counter(s), %d switch(es)\n",
+                            d->n, fn, cnicn, cnicset, cnicsw);
         out("# c2force counts %s at the layout: flag %d, inconsistent %d, entry count zero %d\n", fn,
             (int)rd(tls + cntls[CT_FLAG]), (int)rd(tls + cntls[CT_INCONS]), (int)rd(tls + cntls[CT_DEAD]));
         if (d) {
@@ -3748,15 +4037,28 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         strcpy(cnread, fn); strcpy(cnlive, fn);
         return;
     }
-    if (pt == 8) {                                   /* PogoFgAnnotateFlowGraph's entry: `fill`, once */
-        DWORD f8 = *flocp(&cnloc[h], r, stk), cx = rd(tls + cntls[CT_CTX]); int n8, k8, s8;
-        if (!cnfillfn[0] || strcmp(cnfillfn, fn) || !f8 || !cx || !rd(cx + 0x1c)) return;
-        cnfillfn[0] = 0;
-        n8 = (int)(rd(cx + 0x24) & 0xffff);
-        s8 = cnfill(f8, (__int64 *)rd(cx + 0x1c), n8);
-        if (rd(cx + 0x20)) for (k8 = 0; k8 < n8; k8++)
-            if (((__int64 *)rd(cx + 0x1c))[k8] != -1 && !rd(rd(cx + 0x20) + 4 * k8)) *(DWORD *)(rd(cx + 0x20) + 4 * k8) = k8 + 1;
-        if (d) out("# c2force %d applied %s counts: fill gave %d counter(s)\n", d->n, fn, s8);
+    if (pt == 8) {                                   /* PogoFgAnnotateFlowGraph's entry: `fill` */
+        DWORD f8 = *flocp(&cnloc[h], r, stk), cx = rd(tls + cntls[CT_CTX]); int n8, k8, s8, sw8;
+        if (!cnfillfn[0] || strcmp(cnfillfn, fn) || !f8 || !d || !cnctx0 || !rd(cnctx0 + 0x1c)) return;
+        if (f8 == cnfunc) {                          /* the function's own graph, once (c2 builds the first before
+                                                      * Inline: the inlined copies are filled on their own graphs) */
+            if (!(d->fill || d->sw) || cnfilled) return;   /* without `fill`: the keyed switches */
+            cnfilled = 1;
+            n8 = (int)(rd(cnctx0 + 0x24) & 0xffff);
+            s8 = cnfill(f8, cnctx0, d, &sw8);
+            if (rd(cnctx0 + 0x20)) for (k8 = 0; k8 < n8; k8++)
+                if (((__int64 *)rd(cnctx0 + 0x1c))[k8] != -1 && !rd(rd(cnctx0 + 0x20) + 4 * k8)) *(DWORD *)(rd(cnctx0 + 0x20) + 4 * k8) = k8 + 1;
+            out("# c2force %d applied %s counts: %s gave %d counter(s)%s\n", d->n, fn, d->fill ? "fill" : "the switch keys", s8,
+                sw8 ? ", switches" : "");
+            if (log) cnfilllist(fn, f8);
+            return;
+        }
+        for (k8 = 0; k8 < ncnictx; k8++)             /* an inlined copy's graph (PogoCreateCallSite annotates it) */
+            if (rd(cnictx[k8] + 4) == f8 && !cnictxf[k8]) break;   /* (the current context is the function's again) */
+        if (k8 == ncnictx) return;
+        cnictxf[k8] = 1; cx = cnictx[k8];
+        s8 = cnfill(f8, cx, d, &sw8);
+        cnicset += s8; cnicsw += sw8; cnicn++;
         return;
     }
     if (pt == 7) {                                   /* PogoExpandValueProbes' entry in a real profiled link */
@@ -3774,7 +4076,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         if (rd(tls + cntls[CT_FLAG]) != 2 || !ctx || !rd(ctx + 0x1c)) return;
         nid = (int)(rd(ctx + 0x24) & 0xffff);
         if (d) out("# c2force %d %s %s counts: %d value(s) over the profile's\n", d->n, "applied", fn,
-                   cnapply(d, fn, f, tls, (__int64 *)rd(ctx + 0x1c), nid));
+                   cnapply(d, fn, f, tls, (__int64 *)rd(ctx + 0x1c), nid, 0));
         cnlist(fn, f, tls, 1);
         return;
     }
@@ -3791,6 +4093,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
     }
     cnread[0] = 0;
     ctx = tls + cntls[CT_ICTX];
+    cnctx0 = ctx; cnfunc = f; ncnictx = 0; cninl = 0; ncnnode = 0; cnfilled = 0; cnicset = cnicsw = cnicn = 0;
     *(DWORD *)(tls + cntls[CT_CTX]) = ctx;
     *(DWORD *)ctx = 0; *(DWORD *)(ctx + 4) = f; *(DWORD *)(ctx + 0x10) = 0;
     *(DWORD *)(ctx + 0x1c) = 0; *(DWORD *)(ctx + 0x20) = 0; *(DWORD *)(ctx + 0x38) &= ~2u;
@@ -3818,14 +4121,18 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         if ((pi = cnbranch(t)))
             ((Fc6)(cnfn[1] + delta))(ctx, rd(pi + 8) & 0xffff, rb(pi + 0x14), rd(pi + 0x10), 0, 0);
     cntotal = 0;
-    set = cnapply(d, fn, f, tls, cnarr, nid);
-    if (d->fill) strcpy(cnfillfn, fn);              /* point 8: the flow graph is built then */
+    for (i = 0; i < d->nk && d->k[i].kind; i++) ;
+    set = i < d->nk ? cnapply(d, fn, f, tls, cnarr, nid, d->fill) : 0;   /* no entry: a helper's line (its own body is
+                                                      * refused below; its keys are for its inlined copies' numbering) */
+    strcpy(cnfillfn, fn);                           /* point 8: the flow graph is built then (`fill`, inlined helpers) */
     for (i = 0; i < nid; i++) if (cnarr[i] != -1) cnfl[i] = (DWORD)i + 1;   /* a record's word: its number (never 0), and */
     for (t = rd(rd(fg) + 0x1c); t && t != last; t = rd(t + LNEXT))       /* bit 29 for a call's two counters */
         if (rb(t + LKIND) == 0xe && (pi = rd(t + CPI)) && rd(pi + 4) == 0x12)
             for (i = (int)rd(pi + 8); i < (int)rd(pi + 8) + 2 && i < nid; i++) if (cnarr[i] != -1) cnfl[i] |= 0x20000000;
     if (cnarr[0] == -1) {
-        out("# c2force %d refused %s counts: no entry count (entry=N)\n", d->n, fn);
+        out("# c2force %d refused %s counts: no entry count (entry=N)%s\n", d->n, fn,
+            d->inl ? "; its own body is compiled without a profile (the line still gives its inlined copies theirs)" : "");
+        cnnoent = 1;
         *(DWORD *)(tls + cntls[CT_FLAG]) = 0; *(DWORD *)(ctx + 0x1c) = 0;
         return;
     }
@@ -5332,10 +5639,13 @@ static void install(BYTE *base) {
             char l1[32]; int id, q;
             if (sscanf(line, "fspeed %d %lx %31s", &id, &spflag, l1) == 3 && floc(l1, &sploc))
                 for (q = 0; q < nhooks; q++) if (hooks[q].id == id) sppoint[q] = 1;
-        } else if (!strcmp(a, "fcounts")) {        /* c2force profile counts (cl 17.00 x86) */
-            char l1[32]; int id, q, pt;
-            if (sscanf(line, "fcounts %d %d %31s", &id, &pt, l1) == 3)
-                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) { cnpoint[q] = pt; floc(l1, &cnloc[q]); }
+        } else if (!strcmp(a, "fcounts")) {        /* c2force profile counts (cl 17.00): the point, FUNC's location,
+                                                     * ret N of a skippable function entry (-1: not one) */
+            char l1[32]; int id, q, pt, rn = -1;
+            if (sscanf(line, "fcounts %d %d %31s %d", &id, &pt, l1, &rn) >= 3)
+                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) { cnpoint[q] = pt; floc(l1, &cnloc[q]); flret[q] = rn; }
+        } else if (!strcmp(a, "fcountsx")) {       /* the TLS word of the current PGD function record */
+            sscanf(line, "fcountsx %lx %lx %lx %lx %lx", &cnrecw, &CNNODEFL, &CNSWDEF, &CNSWCASE, &CNPROBEOP);
         } else if (!strcmp(a, "fcountscfg")) {
             char *p = line + 10; int k;
             for (k = 0; k < 8; k++) cnfn[k] = strtoul(p, &p, 16);
@@ -5542,7 +5852,8 @@ static void install(BYTE *base) {
         p = rel(p, 0xe8, (void *)on_entry);
         *p++ = 0x83; *p++ = 0xc4; *p++ = 0x08;      /* add esp,8 */
         *p++ = 0x61; *p++ = 0x9d;                   /* popad; popfd */
-        if (flpoint[i] && flret[i] >= 0) {          /* c2force flow: a skippable entry: jmp [jt] (the copy, or ret N) */
+        if ((flpoint[i] || cnpoint[i]) && flret[i] >= 0) {   /* c2force flow / counts: a skippable entry: jmp [jt]
+                                                              * (the copy, or ret N) */
             BYTE *st = p + 6;
             *p++ = 0xff; *p++ = 0x25; p = put32(p, (DWORD)&fljt[i]);
             if (flret[i]) { st[0] = 0xc2; st[1] = (BYTE)flret[i]; st[2] = (BYTE)(flret[i] >> 8); p += 3; }
@@ -6198,10 +6509,12 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             if h.get("fframe"):                 # c2force frame alignment: the point, the hint bit, the flags
                 f.write("fframe %d %s\n" % (k, " ".join(str(x) for x in h["fframe"])))
             if h.get("fcounts"):                # c2force profile counts: the point, FUNC's location; c2's functions
-                f.write("fcounts %d %d %s\n" % (k, h["fcounts"][0], h["fcounts"][1]))
+                f.write("fcounts %d %d %s %d\n" % (k, h["fcounts"][0], h["fcounts"][1], h["fcounts"][2]))
                 if not counts_cfg:
                     np = c2build.get("force")["counts"]
                     f.write("fcountscfg %s\n" % " ".join(np["fn"] + np["glob"] + np["tls"] + [np.get("machine", "14c")] + np["zero"]))
+                    if np.get("rec"):           # the inlined helpers' and switches' offsets (fcountsx)
+                        f.write("fcountsx %s\n" % " ".join([np["rec"]] + np["inl"]))
                     counts_cfg = True
             if h.get("fspeed"):                 # c2force size or speed: the flag's TLS offset
                 f.write("fspeed %d %s\n" % (k, " ".join(h["fspeed"])))
@@ -6427,13 +6740,14 @@ def force_hooks(img, hooks, fhooks, ff):
         fhooks = fhooks + [dict(parse_hook(img, sp[0]), fspeed=sp[1:])]
     np = force_point("counts")      # profile counts (cl 17.00): only with a counts / countslog line
     if np and re.search(r"(?m)^\s*counts(?:log)?\s", open(ff, errors="replace").read()):
-        for at, pt, loc in np["points"]:
-            if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(at, 16)) < 7]:
-                print("c2force: the counts point %s overlaps a traced hook; counts lines are off in this compile" % at,
+        for p in np["points"]:          # [at, point, FUNC's location(, ret N: a skippable function entry)]
+            if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(p[0], 16)) < 7]:
+                print("c2force: the counts point %s overlaps a traced hook; counts lines are off in this compile" % p[0],
                       file=sys.stderr)
                 break
         else:
-            fhooks = fhooks + [dict(parse_hook(img, at), fcounts=(pt, loc)) for at, pt, loc in np["points"]]
+            fhooks = fhooks + [dict(parse_hook(img, p[0]), fcounts=(p[1], p[2], p[3] if len(p) > 3 else -1))
+                               for p in np["points"]]
     ap = force_point("frame")       # frame alignment (cl 17.00 x86): only with a frame line
     if ap and re.search(r"(?m)^\s*frame\s", open(ff, errors="replace").read()):
         fhooks = fhooks + [dict(parse_hook(img, ap[0]), fframe=[1] + ap[2:]), dict(parse_hook(img, ap[1]), fframe=[2] + ap[2:])]
