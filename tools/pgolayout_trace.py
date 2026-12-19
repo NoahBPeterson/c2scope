@@ -70,9 +70,16 @@ def toolchain():
             shutil.copy(os.path.join(VS12, "1033", f), os.path.join(TC, "VC", "Bin", "1033", f))
 
 
+_ENDPOINT = "c2scope-pgo-%d" % os.getpid()
+
+
 def wenv():
+    """The profile toolchain's environment. _MSPDBSRV_ENDPOINT_: this process's own mspdbsrv.exe. A link starts the
+    server and it outlives the link; one left by an earlier run whose files were since deleted (a removed git
+    worktree) made every later /LTCG:PGO link fail with C1300 "error accessing program database p.pgd"."""
     z = lambda p: "Z:" + p  # noqa: E731
     return dict(os.environ, WINEPREFIX=PREFIX, WINEDEBUG="-all", WINEPATH=z(os.path.join(TC, "VC", "Bin")),
+                _MSPDBSRV_ENDPOINT_=_ENDPOINT,
                 INCLUDE=";".join(z(p) for p in (os.path.join(TC, "VC", "INCLUDE"), os.path.join(TC, "SDK", "Include"))),
                 LIB=";".join(z(p) for p in (os.path.join(TC, "VC", "LIB"), os.path.join(TC, "SDK", "Lib"),
                                             os.path.join(W, "vs2012premium", "vc", "lib"),
