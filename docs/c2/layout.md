@@ -24,6 +24,44 @@ merged (§6), and FgSimpleBranchPredict turns backward jumps into the conditiona
 of blocks, apply the DFS rule to c1xx's emission order, then §4 and §5. To predict which bytes repeat, apply §6
 and il_fg.md §8.
 
+### 1.1 Simulator (`tools/laysim.py`, 2026-12-13)
+
+`tools/laysim.py` applies §2 and §4 to the IL at `FgDFOReorderLoopRecog`'s entry (`work/c2model/layexport.sh`:
+`c2trace.py il --at @FgDFOReorderLoopRecog@4,@SymGarbageCollection@4,...`) and compares the block order with the IL
+at the next `SymGarbageCollection` (each block placed by its first tuple that survives). On 94 held-out 15.00 /O2
+Spore functions: 94 of 94 exact (only 4 change order). On 150 branch-heavy functions from the Spore answer key
+(`work/c2model/lay150.txt`, 6 or more branches each; c2 scored against itself, so the lifted sources need not match):
+**146 of 150 exact (97%)**; 41 change order, 37 of those exact. Two rules beyond §2 and §4 came from this set:
+
+- Blocks that no path from the entry reaches are freed (`FgThreadDFOAndFreeDeadCode`); their tuple addresses come
+  back as new tuples elsewhere, so the comparison leaves them out. **[C code]**
+- A `switch` with no range check in front of it (not alone in a block that follows a branch to its default) is
+  walked in table order, then the default (its first case comes last in the order); a switch behind a range check (a
+  jump table) follows the lexical rule like any branch. Over the three sets, every function whose order depends on
+  it fits: 12 of 12 guarded switches need the lexical order, 7 of 7 unguarded ones the table order (FUN_00d05d90
+  has one of each). An earlier cut by case count (3 or fewer: table order) gave the same on the fitted sets but
+  missed FUN_00e29da0, a guarded 3-case switch. The unguarded switch is presumably the one lowered to compares
+  later, so its arcs are added from the case list. **[M: traced orders; the arc order in code not read]**
+
+Left (after the dominator fix): 2 of 150 functions.
+Threading arcs through goto-only blocks before the walk (all arcs, fall-through arcs, or branch arcs) makes it worse:
+131 / 121 / 140 of 150 (`LAY_THREAD=1`); so the DFS sees goto-only blocks as blocks. **[M]**
+Checked afterwards on 100 other branch-heavy functions (`work/c2model/layh100.txt`, nothing fitted): **96 of 100
+exact**, 19 of the 21 that change order (the switch limit at 2, 3 or 4 gives 96 there too). With the range-check
+rule for switches (found afterwards on the three sets together, so no longer unseen): **97 of 100**; with the
+dominators computed over the reachable blocks only (an unreachable predecessor had emptied the dominator sets below
+it, so a loop like FUN_007389c0's 34 -> 12 was missed): **100 of 100**, and 148 of 150 on the fitted set.
+
+**After phase 2 the blocks of the original code never move again.** Mapping each instruction of the final IL
+(`EncEmitFunc`; identified by address, opcode and line, since freed tuple addresses are reused) to its block at the
+first `SymGarbageCollection`, the blocks come out in the same order in **150 of 150** branch-heavy functions
+(`work/c2model/laymoves2.py`). What changes later is new code and where it goes: register allocation's edge blocks
+(`FgInsertAirlockBlock` 10b28ed0 links each in **just before the block it jumps to** and retargets the branch to its
+label, **[C code + trace]**), the epilogues of `MdmInsertEntryExit`, and FgCodeMotion's moves and copies of that code
+(simulated: `laysim.py --motion`, 40 of 40 label orders exact on `work/c2model/layall40`, il_fg.md 8). Comparing
+label addresses between passes overstates the moves (58 of 150): labels are coalesced and their tuples reused, so a
+label "moves" when only its tuple was recycled.
+
 ## 2. The DFS rule, stated so it can be applied by hand
 
 `FgAddAllArcs` 10b28910 walks the blocks in lexical order and, for each label, adds an arc from every block
@@ -306,3 +344,192 @@ all four builds]**:
     shapes the bytes do not depend on it. Not tried: /O1 (limit 2, where the size test rarely fails anyway)
     and a join that `FgCodeMotion` refuses to copy for another reason.
 - The exact DFO condition that ends a moved run in LgRemoveBreakBlocks1. All probed runs were one block.
+
+## 8. Profile-guided block order (cl 17.00.61030)
+
+Scope: the block order and the hot/cold split a profile gives, which MSVC-2012-Decomp's `layout` and `forced` functions
+need (c2.dll is a profile-guided build) and which tools/prove_layout.py today only reads off the original and forces.
+Read from c2 itself, MSVC-2012-Decomp's target (the x64-code c2.dll, its VAs below) and the x86-code c2 of the same
+build (`--c2 17.00-x86`, base 50d60000, the same functions with other BLOCK offsets). **[S]** = the project's
+byte-exact source; **[D]** = read in the disassembly (`tools/task.py VA`); **[T]** = checked on traced profiled links
+(§8.4).
+
+### 8.1 Which code orders blocks
+
+- **Not layout.obj or pogolayout.obj.** LayoutCreateGraph 10212df0, LayoutEdgeCompare 10212e40, LayoutNodeCompare
+  10213090, LayoutRecordInvocationCounts 102130c0, LogGetComponent 10213460, LogMakeEdge 10213490 and
+  LogSubComponentEdge 102134c0 **[S]** build a graph of `tagCALLGRAPHNODE`s weighted by invocation counts: procedure
+  placement in the image (Pettis-Hansen style). PogoCreateFinalOrder 102035a0 **[S]** lists the entry symbols for that
+  order. PogoLookupBranchInfo 10204cc0 / PogoLookupBranchInfoFromData 10204ce0 **[S]** find a branch probe's record;
+  PogoSetBranchProb 10207330 **[S]** sets its probability, taken * 10^8 / (taken + not taken), and
+  PogoTupInvertCBranch swaps the two counts when a branch is inverted. None of them orders blocks.
+- **pogoopt.obj does**, from `dop2_FinalFlowOpts` 100486d0 **[D]**: `FgDoLateFlowOpts(mode 2)`; if PogoMasterFlag == 2,
+  PogoOptAnnotationDirectedCodeMotion 10213730; **if the function's profile flag (TLS +0x1073c) == 2,
+  PogoOptCodeMotion 10213fc0**; then FgCodeMotion (pass 1, its block moves, is off when the flag is set; pass 2, the
+  tail copies, runs with a profile branch of its own), MdmOptimizeProlog, FgCoalesceLabels,
+  FgRemoveAllDeadCodeAfterBranchOrReturn. c2force's `layout` point (docs/c2/c2force.md "cl 17.00") is right after
+  the PogoOptCodeMotion call, so a forced order replaces exactly what this pass decides.
+- **Without a profile** the flag is 0 and PogoOptCodeMotion never runs: the order is the phase-2 reorder and the loop
+  passes of §2 to §5 (17.00 names: FgDFOReorderLoopRecogEx 10107f20 -> FgThreadDFOAndFreeDeadCode 10108620,
+  FgChangeNextToDFOEx 10107f80, LgBuildLoopGraph 100b63f0; FgAddAllArcs 101099a0, FgSortFlow 10108b20, FgCaseArcs
+  101a6050; LgRemoveBreakBlocks1 1004a6b0, LgZtripTest1 100496c0, LgFindLoops 10072360) and FgCodeMotion 10048d90
+  pass 1 (FgCanMoveCode 10049530, FgSafeLocation 10049620). §2 to §5 were established on 14.00; this section did not
+  re-check them on 17.00. That order is also the lexical order the profiled pass starts from.
+
+PogoOptCodeMotion 10213fc0 **[D]**: PogoOptTotalTaken; PogoOptPeeps 10215080 (branch peepholes from the counts);
+**PogoOptBuildRuns 10213cb0**; then PogoOptTotalTaken and PogoOptBranchPairPeep 102139b0. The peepholes change
+branches, not the block order, and are not modelled. 14.00 has the same pass (src/c2/pogoopt.c, a non-matching
+draft); its functions read the same, except as noted.
+
+### 8.2 PogoOptBuildRuns, step by step **[D, T]**
+
+Blocks are the minimal flow graph's, numbered in lexical order; block 0 (the entry) and the last block (the exit)
+are marked used and never move. Counts: BLOCK +0xd0 (x86-code c2 +0x190), ARC +0x18.
+
+1. **PogoOptPrepTraceFormation 10215480.** Builds the minimal flow graph, PogoOptCanonFlowGraph 10213f60 **[S]** (every
+   fall-through becomes an explicit jump, so any order is legal), dominators. Marks used: the entry, the exit, the
+   block before the exit when the exit starts right after a label, and every block from the first one holding a
+   0x59f tuple (an existing separated-code pragma) to the end. Flags a block **loop-closing** (+0x100000) when it has
+   one predecessor P and one successor, P comes later, and the block just before it has a successor in (b, P].
+2. **PogoOptFormTracesCoreImpact 10214950** (through g_1001d510). The unused blocks, sorted by PogoQuickSortBlocks
+   10216390: **count descending, then block number** (when the range starts at block 1 the first and last entries
+   are left out of the sort: `hi = n - skip - 1`; the whole-function call starts at 0). Each unused block in that
+   order seeds a trace: grown forwards with FindBestSuccessor until it returns none, then backwards from the seed
+   with FindBestPredecessor. Both take minPct = 0x33 (51).
+3. **PogoOptFindBestSuccessorFull 10214590** of b (FindBestPredecessorFull 10214310 is its mirror):
+   - an arc to s is a **back arc** when s <= b and s is loop-closing or dominates b; seeing one sets `sawBack`;
+   - a candidate s is unused, in range, not loop-closing, and both the arc and s have a positive count;
+   - s must be **mutual**: no other unused predecessor p of s has a larger arc into s, unless p -> s is itself a back
+     arc (the predecessor search asks the same of p's other successors);
+   - the heaviest such arc wins, ties to the first in the successor list (c2 lists the latest target first);
+   - it is taken outright when `sawBack` or b does not have exactly two successors; otherwise only when
+     arc * 100 / count(b) >= 51. So a two-way branch extends the trace only through an arm of 51% or more.
+   - b with count 0: the first successor (in list order) that has count 0, one predecessor, is unused and not behind
+     a back arc; the fall-through block if it qualifies.
+   - The predecessor search returns at once a qualifying predecessor that is loop-closing.
+4. **PogoOptSplitTraces 102161a0 / PogoOptTraceIsDead 10216310.** A trace is dead when its first block's count is 0
+   (with flaky counts or EH flags in FUNC +0xe4 & 0x4a00000: when all its blocks are 0). Both lists keep seed order.
+5. **PogoOptReorderTracesImpactAffinityMod 102158d0** (through g_1001d518). First the trace holding the entry's
+   successor. Then, repeatedly, among the traces left: one that has a predecessor block 0 is taken at once; else the
+   one with the largest weight = sum of the arc counts into its blocks from blocks of placed traces (only from blocks
+   with a nonzero count), plus the arc from the last placed block to its first block when that block ends in a jump.
+   Ties go to the earlier seed. The x64-code c2 also places, right after the entry trace, the first trace holding an
+   0x595 tuple when the entry trace has none; the x86-code c2 (which built c2.dll's x86 code) has no such rule.
+6. **Moves.** PogoOptReorderTrace 102158a0 / PogoOptMoveBlock 10214ef0 put the live traces after block 0 in that
+   order, dropping a jump to the new next block or inverting a jcc around it.
+7. **Dead traces, PogoOptSeparateDeadTraces 10215d00.** The exit's count is set to 0; PogoOptInitSeparation 10214c00
+   numbers every label, branch and switch with an estimated byte offset (branches 5 / 6 bytes long, a switch 10 or
+   8 per case, else `csize`), zeroes it in the trailing zero-count blocks, and returns the offset where that dead
+   region starts. Each dead trace, in seed order: a one-block trace whose first instruction is a jmp or a return
+   **stays**; otherwise PogoOptShouldSeparateDeadTrace 10215e90 decides. Its score is the trace's bytes (a jump
+   out of the trace into live code 2 bytes when within 128 of the dead region, else 5 for a jmp / 6 for a jcc; a jmp
+   to a return-ending tail counts that tail's size; a jump to the next block of the trace 0), minus 3 (jmp) or 4
+   (jcc, switch table) for each live branch into the trace that is within 128 bytes now, minus 5 when the block before
+   the trace is live and falls into it. A trace with a switch, or with no live reference, is separated outright;
+   otherwise **separated when the score is over 10**. The dead traces then follow the live ones: those that stay,
+   then the separated ones, which PogoOptSeparateDeadCode 10215c00 moves to the cold section from the first of them.
+
+On 2,896 dead traces of the test links (§8.4): traces of two or more blocks were separated 99.5% of the time (681
+of 684); one-block traces 1,787 of 2,212.
+
+### 8.3 Can the order be predicted?
+
+**Yes, given the counts.** The pass is deterministic in (lexical block order, successor lists, block and arc counts):
+no hashing, no addresses, no state from other functions. The order of the live blocks needs only the counts and the
+CFG; the cold split needs byte sizes as well (the 10-byte rule), and ties need c2's predecessor-list order (the
+order in which jumps to a label were made, which no listing shows; with ascending source order instead, 452 of 453
+test functions come out the same).
+
+**Without the counts, no.** With every branch guessed 50/50 the model gets c2's order in 93 of the same 453
+functions, mostly small ones. The profile matters at every two-way branch whose arms are near 51%.
+
+**Backwards, partly.** An order fixes relations, not values: each block's successor in a trace was the heaviest
+mutual arc and, at a two-way branch without a back arc, at least 51% of the block's count; trace seeds are in
+falling count order; the trace placed next had the largest arc weight from the placed ones; a separated block had
+count 0. `tools/pgolayout.py search` finds branch odds that satisfy them (§8.5).
+
+### 8.4 Ground truth: traced profiled links (tools/pgolayout_trace.py)
+
+cl 17.00.61030 x86 with VS 2012's pgort110 / pgodb110 builds real PGO images under wine (`/GL`, `/LTCG:PGI`, a run,
+`/LTCG:PGO`); the optimizing link runs with c2trace.dll, which logs each block at trace formation (number, count,
+flags, successor arcs with counts, predecessor order) and c2's own PogoOptMoveBlock calls. Twenty random programs
+(`gen`: if/else nests, loops with break/continue, switches, early returns; 8 functions each, 2,000 to 3,000 calls)
+under three profiles each: **453 functions** of 3 to 164 blocks, kept in tests/data/pgolayout/traced453.json
+(`check` reads it like a run directory).
+
+| model input | c2's whole order | live part |
+|---|---|---|
+| traced counts, c2's predecessor order, c2's own cold-split choices (`check --oracle`) | **453 of 453** | 453 |
+| traced counts, cold split never taken (`check`) | 366 | **453** |
+| traced counts, ascending predecessor order | 452 | 452 |
+| counts guessed (every successor equally likely, `check --guess`) | 93 | 93 |
+
+### 8.5 MSVC-2012-Decomp's forced functions
+
+Input: `tools/pgolayout_trace.py forced ../MSVC-2012-Decomp b12.json` compiles each `forced` marker that carries an
+order (its extra lines plus c2force `blocks`) with prove_layout's settings and keeps the listing; `tools/pgolayout.py
+search b12.json` maps the listing to a flow graph (listing block k = flow-graph block k + 1; the entry and exit
+blocks added), derives counts from branch odds by solving the flow equations, runs the model, and tries odds from
+{0, 2, 20, 50, 80, 98, 100%} at each jcc (every combination up to 3,000, else 3,000 random ones). The cold split uses
+instruction counts in place of PogoOptShouldSeparateDeadTrace's byte score (several blocks, or one of 3 or more
+instructions, go cold). 573 forced functions on 2026-12-18 (listings in tests/data/pgolayout/forced573.json):
+
+| | exact order, cold split included | loose: no cold split, one-instruction blocks dropped |
+|---|---|---|
+| every branch 50/50 | 104 (18%) | 230 (40%) |
+| some odds from the grid give it | **462 (81%)** | **561 (98%)** |
+
+"Loose" leaves out what the listing cannot pin down: where c2 puts a block that holds only a jump or a single
+instruction (prove_layout's orders place them by convention) and the cold split. Of the 12 functions no odds
+reproduce even loosely, most have a loop entered by a jump to its test (`jmp L2; L1: ...; L2: jcc L1`), where the
+model puts the test block first and c2 the body. The listing comes from a build without a profile, so its lexical
+order and the loop-closing flags derived from it may not be what the profiled build started from; not resolved.
+Free counts (any arc count, not only
+consistent flow) reproduce 58 of the 100 functions the grid misses with the cold split counted.
+
+So: **the order is a function of the counts; the counts are not in the binary.** For a function to decompile, the
+practical use is the reverse: `search` says which branches must be hot or cold for the proven order, and a forced
+order that no counts explain flags a listing or marker problem.
+
+### 8.6 What to decompile next
+
+The model above comes from the disassembly; these are the functions it rests on (MSVC-2012-Decomp `data/functions.csv`,
+size in bytes, status on 2026-12-18). Order: what decides the live order first, then the cold split, then plumbing.
+
+| # | function | VA | size | status |
+|---|---|---|---|---|
+| 1 | PogoOptFindBestSuccessorFull | 10214590 | 598 | open |
+| 2 | PogoOptFindBestPredecessorFull | 10214310 | 640 | open |
+| 3 | PogoOptFormTracesCoreImpact | 10214950 | 409 | open |
+| 4 | PogoOptReorderTracesImpactAffinityMod | 102158d0 | 467 | open |
+| 5 | PogoOptPrepTraceFormation | 10215480 | 425 | open |
+| 6 | PogoQuickSortBlocks | 10216390 | 241 | open |
+| 7 | PogoOptShouldSeparateDeadTrace | 10215e90 | 781 | open |
+| 8 | PogoOptSeparateDeadTraces | 10215d00 | 400 | open |
+| 9 | PogoOptInitSeparation | 10214c00 | 412 | open |
+| 10 | PogoOptBuildRuns | 10213cb0 | 270 | open |
+| 11 | PogoOptMoveBlock | 10214ef0 | 396 | open |
+| 12 | PogoOptTraceIsDead / SplitTraces / ReorderTrace | 10216310 / 102161a0 / 102158a0 | 94 / 55 / 45 | open |
+| 13 | PogoOptCodeMotion (2 bytes off), PogoOptCanonBlock | 10213fc0 / 10213dc0 | 112 / 409 | open |
+| 14 | PogoOptPeeps, PogoOptBranchPairPeep (branch shapes, not order) | 10215080 / 102139b0 | 1013 / 768 | open |
+| 15 | PogoOptSeparateDeadCode, PogoOptRelocateSepCode, FormTracesAndMetaBlock, MergeForMetaBlock | 10215c00 / 10215630 / 102148a0 / 10214e00 | 253 / 383 / 168 / 164 | open |
+
+Done: PogoOptFormTraces 10214820 and PogoOptCanonFlowGraph 10213f60 (exact).
+
+Without a profile (§8.1), the order-deciding functions, largest gaps first:
+
+| function | VA | size | status |
+|---|---|---|---|
+| FgCodeMotion | 10048d90 | 1820 | none |
+| LgZtripTest1 | 100496c0 | 1225 | none |
+| LgFindLoops | 10072360 | 1000 | none |
+| LgBuildLoopGraph | 100b63f0 | 514 | none |
+| LgRemoveBreakBlocks1 | 1004a6b0 | 350 | none |
+| FgChangeNextToDFOEx | 10107f80 | 279 | none |
+| FgSimpleBranchPredict | 1018e9a0 | 256 | none |
+| dop2_FinalFlowOpts | 100486d0 | 307 | not started |
+| FgAddAllArcs, FgThreadDFOAndFreeDeadCode, FgSortFlow, FgCaseArcs, FgDFOReorderLoopRecogEx | 101099a0 / 10108620 / 10108b20 / 101a6050 / 10107f20 | 602 / 134 / 83 / 71 / 82 | open |
+| FgCanMoveCode, FgSafeLocation, FgMoveBlock | 10049530 / 10049620 / 1004b190 | 231 / 60 / 121 | open |
+
+Not modelled: PogoOptPeeps / BranchPairPeep, EH meta-blocks (PogoOptFormTracesAndMetaBlock; the probe programs have no
+EH), the x64-code c2's 0x595 rule, and switch arcs in c2force listings (`ends` rows are taken as returns).

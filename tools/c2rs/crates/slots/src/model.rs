@@ -786,7 +786,7 @@ impl<'a> Model<'a> {
                 alloc = self.allotemp(alloc, col.size, col.align);
                 base = Some(alloc);
             }
-            bases[k] = if ebp && v13 && k >= nfixed {
+            bases[k] = if ebp && v13 {
                 base.map(|b| b + sn.fint("ebpadj").unwrap_or(0))
             } else {
                 base

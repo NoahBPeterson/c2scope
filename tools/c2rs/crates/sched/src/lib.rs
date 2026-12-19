@@ -33,7 +33,15 @@ pub fn check17(fns: &Value, show: usize) -> Option<String> {
     for f in fns.as_array().cloned().unwrap_or_default() {
         let model = f.get("model").and_then(|v| v.as_str()).unwrap_or("k8").to_string();
         for (k, r) in f["regions"].as_array().cloned().unwrap_or_default().iter().enumerate() {
-            let sel: Vec<Sel> = r["sel"].as_array().map(|a| a.iter().map(Sel::from_value).collect()).unwrap_or_default();
+            let mut sel: Vec<Sel> = r["sel"].as_array().map(|a| a.iter().map(Sel::from_value).collect()).unwrap_or_default();
+            // c2sched17._sel_cc: a branch's condition code from the IL probe's node, when the sel entry lacks it
+            let ccs: std::collections::HashMap<i64, i64> = r["nodes"].as_array().map(|a| a.iter()
+                .filter_map(|n| Some((n.get("lex")?.as_i64()?, n.get("cc")?.as_i64()?))).collect()).unwrap_or_default();
+            for s in sel.iter_mut() {
+                if s.cc.is_none() {
+                    s.cc = ccs.get(&s.lex).cloned();
+                }
+            }
             if sel.len() < 2 {
                 continue;
             }

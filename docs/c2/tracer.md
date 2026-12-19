@@ -405,6 +405,75 @@ Things to know when reading it:
 - `--grep` matches `I`, `A`, `C` and `P` lines; `--count` counts `I` lines only (so the numbers are the same as
   before the notes existed, unless the regex matches a note).
 
+**`--symtab`** appends, after each pass's lines, one `S` line per back-end SYM the dump names (operands, the
+symbol of a memory operand) and then the bases those are views of. Without the flag the output is unchanged. It
+runs a second compile with the plain dump plus `C2TRACE_ILRAW=16` (raw tuple / leaf words; a memory leaf's SYM
+is word 9), `C2TRACE_ILSYMW=24` (`T S`: the 0x60-byte SYM of each leaf) and `C2TRACE_PASDUMP=1` (the
+`~kind.+5.leafkind.home.size.base` notes and the alias member lists), paired with the first compile by dump
+position as `--leafkind` does, so no DLL change. Fields (14.00 / 15.00 SYM layout, il_sym.md 2; full text in
+`c2il.py`'s usage):
+
+```
+S s14 d5f670 k=4 f=8.2.0 base=_t1008@d5f430 boff=0 size=1 key=14 home=-588 homed=0 ssr=0 w10=2001 w14=0 w24=0 w28=0 b36=0 src=d
+S s11 d5f550 k=4 f=2.82.0 base=_fr0@d5f490 boff=4 size=4 key=11 home=-28 homed=1 ssr=0 w10=1004 w14=0 w24=4 w28=0 b36=0 src=d
+S _fr0 d5f490 k=4 f=26 home=-32 homed=1 src=p
+```
+
+`k` kind (+4: 3 temp, 4 local, 5 param, 7/8 global; registers are left out), `f` the flag bytes +5.+6.+7
+(+5 0x20: has a frame home), `base` the equivalence base (+8; `-` = itself), `boff` the byte offset in the base
+(+0x24 minus the base's +0x24), `size` +0x20, `key` +0x1c, `home` the frame location the alias dump prints (the
+base's home + boff), `homed` the base's +5 & 0x20 (a frame slot; StkStackAlloc sets it, so it means a slot in the
+dumps after `dop2_CodegenUpdate`), then raw `ssr` (+0), `w10` (type word), `w14` (single def tuple), `w24`,
+`w28` (a temp's frame offset), `b36` (byte +0x36; GoptSingleUseCpropAliasRefIndex tests `& 8`; after
+`dop2_CodegenUpdate` +0x34 holds a pointer on 15.00, so read it in optimizer-stage dumps), and `src`: `d` words from this dump, `e`/`l` from an earlier / later dump (a base
+no operand of this dump names), `p` only kind and +5 from the alias dump's member lists (a base no operand ever
+names, such as a struct local whose fields are the `sN` views; its views' `boff` is then the home difference).
+`--symraw` (implies `--symtab`) ends each full line with `raw=<24 words>`: the whole 0x60-byte SYM, hex,
+comma-separated, word i at +4*i, for fields not decoded yet.
+Example (00587270, 15.00): `s14` is the low byte of `_t1008` (GoptFindCopyValue's overlap read), and the
+function's only frame slot is `_fr0` (0x20 bytes at -32), whose fields are `s11`, `s12`, `s161`... A
+`base=?@<addr>` is a base temp whose name never printed.
+
+**`--funcraw`** appends one `F` line per dump: the function's FUNC record, its attribute record and two
+register-allocation globals as they are when the pass is entered. It needs no second compile and no DLL change:
+the pass hooks get extra specs (`g<_CurFunc>>0#0x30`, `...>0>0x88>0xb3`, `g<flag>>0`, ...) next to the IL dump's,
+and their values are read off the event line. The addresses are the build table's `hooks.il_func` (`curfunc`,
+`flags` = the flags word's FUNC offset, `ebp`, `ebx`; 14.00: `10d123ac`, `ac`, `10d0fa08`, `10d0fa00`; 15.00:
+`51258400`, `b0`, `51255a54`, `51255a4c`). Other builds have no entry yet.
+
+```
+F e7a82c fl=828 fpo=0 al=0 fl2=181 da=1 a48=0 attr=150 a8=0 a2=0 ebp=0 ebx=1 w=e4e404,0,..,828,181,0,0 aw=..
+```
+
+- `fl` is the flags word (14.00 FUNC+0xac, 15.00 +0xb0). `fpo` is its 0x40, the frame-pointer-omission bit.
+  `al` is its 0x20000000, the must-align flag StkSetStackAlignment tests.
+- `fl2` is the next word. `da` is its 0x100: CmdSetDoubleAlignFlags (14.00 10c26430, 15.00 511fbba0) sets 0x180
+  there, clears `fpo` and the ebp flag.
+- `a48` is FUNC+0x48, the frame alignment.
+- `attr` is the dword at A+0xb3, where A = [[FUNC]+0x88] is the function's attribute record (`-` when A is 0).
+  `a8` is its 0x80000 (StkSetStackAlignment's second path: at least 8) and `a2` its 0x200000 (keep FUNC+0x48).
+- `ebp` / `ebx` are the "ebp / ebx allocatable" globals CmdSetConstraints reads.
+- `w` and `aw` are FUNC's and A's words 0..0x2f, hex, word i at +4*i.
+
+CmdAdjustIntRegAvail sets the two globals, and MdmDetermineDoubleAlignAndFpo and CmdSetDoubleAlignFlags run,
+inside Color. So at `@Color@4` the globals still hold the previous function's values. The first dump after it
+(`@dop2_CodegenUpdate@4`) holds this function's.
+
+Example (15.00, `/O2`, the Spore answer-key sources; the values at Color's entry, then at dop2_CodegenUpdate's):
+
+| function | Color: fl / fpo / al / fl2 | after: fl / fpo / fl2 / da / ebp | a48 at EncEmitFunc | attr / a8 | frame |
+|---|---|---|---|---|---|
+| 00bb1200 | 868 / 1 / 0 / 1 | 828 / 0 / 181 / 1 / 0 | 8 | 150 / 0 | `and esp,-8`, no ebp colour |
+| 00c70e20 | 868 / 1 / 0 / 1 | 828 / 0 / 181 / 1 / 0 | 8 | 110 / 0 | `and esp,-8`, no ebp colour |
+| 00785500 | 2000082a / 0 / 1 / 9 | 2000082a / 0 / 9 / 0 / 0 | 10 | 150 / 0 | `and esp,-16`, no ebp colour |
+| 00670370 | 848 / 1 / 0 / 0 | 848 / 1 / 0 / 0 / 1 | 0 | 150 / 0 | ebp a colour |
+| 00ac1dc0 | 868 / 1 / 0 / 1 | 868 / 1 / 1 / 0 / 1 | 0 | 110 / 0 | ebp a colour |
+| 00b5d540 | 848 / 1 / 0 / 0 | 848 / 1 / 0 / 0 / 1 | 0 | 150 / 0 | ebp a colour |
+
+The `and esp,-8` frames are CmdSetDoubleAlignFlags' double alignment (`da=1`), which also takes ebp away. They do
+not come from StkSetStackAlignment's second path: `al` and `a8` are 0 in both. 00785500 enters Color with the
+must-align flag and without the FPO bit, so CmdAdjustIntRegAvail clears ebp.
+
 **`--diff PASS_A,PASS_B[,PASS_C]`** (the former `work/scratch/isel/passdiff.py`) dumps at the listed passes and
 prints, per function, a unified diff between each consecutive pair with tuple addresses, line and length fields
 removed from the instruction lines (`--addr` keeps them, to see which tuple object moved):

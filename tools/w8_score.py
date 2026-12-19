@@ -57,7 +57,10 @@ def compile_one(args):
     src, flags, tag = args
     import ccache, msvc
     msvc.check_build()          # C2_BUILD set after msvc chose its toolchain: that build is not what compiles here
-    obj = os.path.join(ROOT, "work", "scratch", "w8_obj", tag + ".obj")
+    # in one of 256 directories: wine reads a file's whole directory before it creates the file (181,000 objects in one
+    # directory, 2026-12-10: 60% of a 16-core machine went to readdir)
+    import hashlib
+    obj = os.path.join(ROOT, "work", "scratch", "w8_obj", hashlib.md5(tag.encode()).hexdigest()[:2], tag + ".obj")
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     if os.path.exists(obj):
         os.remove(obj)

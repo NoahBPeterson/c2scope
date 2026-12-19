@@ -192,8 +192,10 @@ at the original's offsets.
 - The what-if keeps every other element's uses, sizes and conflicts as they were: an edit that would change the code
   (another temporary, a different register allocation) is outside the model. `uses` re-sorts by rule 2 but cannot know
   when the element reaches its new count relative to others with the same count (`^` picks the other end).
-- The EBP adjustment (`TryEbpAdjust`) is read from the trace, not modelled: an edit that changes T across 128 in an EBP
-  frame may move every offset by the adjustment.
+- The EBP adjustment (`TryEbpAdjust`) is computed (frame.md 4.9; `c2slots.py ebpadj`, 420 of 420 traced functions on
+  14.00 and on 15.00) from inputs only newer traces record; a 13.10 or older snapshot still uses the traced value, so a
+  what-if that changes T across 128 in such an EBP frame may move every offset by the adjustment. On 13.10 the shown
+  bases of the parameter-home colours are rebiased too (they were not before 2026-12-13: `RF_ebpadj` gs /O1 /GS).
 - The original's map is only as good as the alignment and the push-depth tracking; `depth conflicts` counts the
   blocks reached with two depths (a sign the callee-pop guess was wrong somewhere; pass `--image` for `ret N`).
 

@@ -273,3 +273,66 @@ go to other removed tuples, which is equally noise). The `loop (unroll)` line of
   c2 builds"), so loadcse pairs reads by dominators everywhere; before, the 15.00 `alias` probe said `kept:path`.
 - **Verdicts without a pass behind them.** `regalloc:spill` and `regalloc:callee-saved` for missing instructions
   are heuristics: a stack load or store, or a push or pop, with nothing removed at that place.
+
+## 7. `--suggest`: which source edit removes a run
+
+```sh
+uv run tools/icount.py SRC --func F --asm-vs ORIG.s --allow-local --suggest [--suggest-cap 12] [--suggest-per-run 6] \
+    [--suggest-compiles 30] [--json OUT] -- <cl flags>
+```
+
+The report names a class and a generic lever. `--suggest` goes one step further, in the way slotwant's `## levers` /
+`## verified` do: for the `--suggest-cap` largest runs (default 12) it writes concrete edits at the run's source line,
+compiles each with stock cl (the compile server, or wine under `--allow-local`; the same path icount's own compile
+takes, nothing forced), aligns the new listing against the original, and prints per run each edit with a verdict.
+
+**Edits never change the number of lines** (an inserted declaration goes on the statement's own line, a blanked
+declaration leaves an empty line), so a run is the same `(kind, source line)` before and after. A variant is judged
+by the runs it leaves:
+
+| verdict | meaning |
+|---|---|
+| `YES` | the target run is gone, no run appeared or grew, and extra + missing instructions did not go up |
+| `BETTER` | the total of extra + missing instructions went down (the target run may be gone or not) |
+| `PARTLY` | the target run lost instructions and the total did not go up |
+| `NO` / `WORSE` | nothing changed / more instructions differ |
+
+Each line prints the instruction count (and the base's), bdiff against the original (and the base's), the runs fixed
+(numbers in the report above) and the runs added. For `YES`, `BETTER` and `PARTLY` the diff follows (`L<line>: old` /
+`-> new`) and a `note:` where the edit changes rounding (a named float is a float home). After the singles, the
+edits that were `YES` or `BETTER` and do not overlap are compiled together once (`combined:`).
+Only the compile counts: an edit is not checked for the same meaning in the original's source. Read the diff.
+
+Which generators a class gets (`FAMILY` in tools/icount_suggest.py):
+
+| class | generators (tried in this order, interleaved) |
+|---|---|
+| `x87:*`, `lower:*` | `swap` (the two operands of one `+` or `*`; exact, never a re-association), `inline` (a local un-named: its declaration blanked, the uses spelled with the expression; also `inline1`, only the first use), `name2` (an expression written twice named once), `name` (a sub-expression into `float ic_t0`), `temp` (the right-hand side stored through a temporary), `opeq` (`x *= y` <-> `x = x * y`) |
+| `removed-by:GlobalOptimize/CSE`, `/LocalCopyProp`, `/Canonicalize`, `/SingleUseCopyProp`, `/sweep1`, `folded*` | `alias2` (`T& ic_r = CHAIN;` and the later reads through it: loadcse R3, realize `alias2:CHAIN`), `ptrlocal` (`T* ic_q = CHAIN;`: R2, realize `ptrlocal:CHAIN`), `index` (a repeated subscript `[a.b]` named `int ic_i`), `name2`, `inline` |
+| `kept:*` | `inline` (an alias `T& r = CHAIN;` or pointer local given up: realize's `unalias`), `ptrlocal`, `alias2` |
+| `riscify`, `riscify-undo`, `made-by:riscify*` | `zero` (`v = vector4(a,b,c)` <-> three member stores, through a named temporary; three member stores on three lines -> one constructor; a zero stored through a named `float ic_z`; `T x = T(..)` <-> `T x(..)`), `name`, `inline`, `temp` |
+| `structure`, `inline` | `inline`, `temp`, `name`, `swap`, `zero` |
+| `loop:*` | `loop` (`i++` -> `++i`, `i < n` -> `n > i`, the bound copied into a local in the init), `inline` |
+| `regalloc:*`, `merged:*`, `peephole:*`, `removed-by:GlobalOptimize/DeadStores` | none, and the report says so: the cause is a register choice, a block merge or a store the original reads, which no same-line respelling reaches (`c2trace.py regs --why`, `merges`, regmap, rasim need; opt.md section 6) |
+
+Types come from the source and the headers it includes (`/I` directories; the toolchain's are left out): a member's
+declared type must be unique by name, else the chain gets no `alias2` / `ptrlocal`; a local's from its declaration or
+the signature. An expression of unknown type gets no `name` / `temp`. Candidates sit within two lines of the run (three
+for the load classes); statements that span lines are not edited.
+
+`--json` gains `suggest`: `base`, `runs[]` (`run`, `verdict`, `line`, `none` = why no edit, `candidates[]` with `name`,
+`gen`, `line`, `what`, `verdict`, `ours`, `bdiff`, `items`, `fixed_runs`, `added`, `diff`, `note`) and `combined`.
+Tests: `tests/probes/icount_ipa.py` (offline generator checks on a snippet, and one compile of `tests/data/icount_suggest.cpp`).
+
+**Probe** (`tests/data/icount_suggest.cpp`, 13.10.3052): the original names `d = a->x - b->x`, ours writes it twice (12 against 13
+instructions, bdiff 5, three runs). `name2` gives `YES`: 13 instructions, bdiff 0, all three runs fixed. `swap`, `name`,
+`temp` change nothing; un-naming `r` is `WORSE` (16, bdiff 9).
+
+**Mount & Blade `Agent::move_step`** (0045d820, 1774 against 1793 instructions, 65 runs, `--suggest-cap 6`, 23 compiles under wine,
+2026-12-08): the six largest runs were the LocalCopyProp run at line 11193 (`float inv = 1.0f / r->subs[anim[0].sub].scale;`), the
+x87 runs at 11201, 11208 and 11252, the Riscify-undo run at 11208 and the LoFinalLower run at 11373. No edit was `YES`:
+`inline:inv` (11193) fixed runs 5 and 6 but added two (`PARTLY`, bdiff unchanged); `inline:tq` (11373) fixed 37-39 and added two
+(`PARTLY`); `alias2` on `r->subs[anim[0].sub]` moved 12 runs and added 2 without changing the count; every operand swap left
+the code and bdiff exactly as they were; `zero:members` at 11210 was `WORSE` (1766 instructions, bdiff 1212). The x87 runs of this
+function are therefore not reached by respelling one expression; they need the statement order or the value's home
+(`c2x87.py`, `x87round.py`).

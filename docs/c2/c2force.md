@@ -3185,7 +3185,8 @@ callee-saved register is saved, shape), not the colour order or width.
 `--c2 17.00` is the compiler that makes x64 code, `--c2 17.00-x86` the one that makes x86 code (both 17.00.61030, the
 same source built twice). `tools/c2force17.py` drives them: c2force.py hands it every `17.00-x86` run, and a `17.00`
 run with a kind the older x64 driver (reg, slot, corder, cwidth, inline, and its derives) does not have. It applies
-given lines in one forced compile; it derives nothing from an original yet.
+given lines in one forced compile and derives nothing itself; `tools/derive_prio.py` (pop order, "The prio derive"
+below) and `tools/derive17.py` (registers, x86) derive lines from an original.
 
 ```
 tools/c2force.py --c2 17.00-x86 SRC.cpp --func F --force blocks: -- /O2            # list F's blocks
@@ -3219,6 +3220,7 @@ profile acts on c2 in a few places; each is set directly, in an ordinary compile
 | block order, hot and cold sections | `layout FUNC ORDER` (`blocks FUNC` lists the blocks) |
 | a function compiled for size or for speed | `speed FUNC on|off` |
 | calls inlined or not | `inline FUNC CALLEE[#k] yes|no` |
+| the double-aligned frame (`and esp, -8`) in a function with no 8-byte floating locals (x86) | `frame FUNC align on|off` |
 | registers, spills, pop order | the ordinary kinds |
 
 **Layout.** ORDER names the blocks in their new order, separated by commas; `*` is every block not named, in its own
@@ -3240,6 +3242,107 @@ has a cold piece (the check cannot compare those yet). Several orders can give t
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.
 
+**Frame alignment** (x86 only; `--force frame:align=on|off`, 2026-12-18). `frame FUNC align on` gives the function
+the double-aligned frame: `push ebp / mov ebp, esp / and esp, -8`, locals addressed from esp, arguments from ebp.
+`off` takes it away. 475 functions of the x86-hosted c2.dll 17.00.61030 start that way, most of them with no `double`
+in sight. The decision is MdmDetermineDoubleAlignAndFpo (0x50e48f70 in the x86 compiler), which runs twice for a
+function, before and after register allocation:
+
+1. Nothing happens unless the function may drop its frame pointer (MdmCanUseFPO: `/Oy`, and no `_alloca`, `setjmp` or
+   `__try`) and MdmCanDoubleAlign agrees.
+2. A function with the hint bit (0x8000000 of FUNC+0xc0) is aligned at once. In a whole-program link the call graph
+   sets the hint (CgHoistForceAlign, CgFinalDoubleAlignDecision: an aligned function's callers and callees), and with
+   a profile the weights come from it (PogoReadDoubleAlignWeight). This is how a function with no doubles gets the
+   frame, and no source or option of a single compile gives it.
+3. Without the hint the function must be optimised for speed, and is scored: 3 x (conversions between floating and
+   integer) + 8-byte locals + 8-byte arguments, each weighted by its block (10 per loop level). 250 or more: aligned.
+   16 or more and no stack argument read: aligned. From 15 up with stack arguments read: the score is kept
+   (TLS +0x11330) and register allocation decides; when it does not want ebp as a register it sets the hint, and the
+   second run of the function aligns.
+
+The line sets or clears the hint at the function's entry, and after MdmCanDoubleAlign it sets the weights so that
+c2's own code takes the forced path (`off` zeroes them, so nothing is kept for register allocation either). The
+events: `entered` at the entry (twice), then `applied` or `same` with c2's own answer and the score. A function that
+only ever has `entered` never reached the decision: `on` is reported `refused` (no FPO is possible: `_alloca`,
+`setjmp`, `__try`). A frame aligned for a local's own alignment (`__declspec(align)`, bit 8 of FUNC+0xc0) is another
+decision: `off` is refused there. `on` works without `/Oy` and at `/O1` too (the hint passes those tests, as it does in
+c2). Table key `force.frame`: the entry, the point after MdmCanDoubleAlign, the hint bit, the TLS words of `/Oy`,
+optimising, speed and "stack arguments read", and the global that turns the weighing off.
+
+Checked: `tiny` (two int arrays, tests/data/c2f17/al.cpp) gets `and esp, -8` at `/O2 /Oy`, `/O2 /Oy-` and `/O1`, and
+the forced program prints the same; `dbl` (two doubles in a loop, aligned by c2 itself) loses it with `off`.
+MSVC-2012-Decomp's LgoEvaluateZero (0x1006d150), compiled `/O2 /Oy-`: the prologue matches the original's to the frame
+size, and 20% of its 3,353 instructions are the original's in order, from 6%.
+
+**Known problem: `spill` of a temporary that is an address** (17.00 x86, found 2026-12-18, not fixed). `spill`
+takes the register away from a region and c2 then uses the value's home as a memory operand or recomputes it. For a
+temporary whose value is a loaded pointer that the next instruction dereferences, c2 has no such path and the code it
+emits is wrong, with every line reported `applied`. The smallest case found: function `v1` below, `/O2 /Gr /GS-
+/arch:IA32 /Oy-`, `--force spill:t182` (t182 is `x->src->sym`, t184 the `field_20` read through it). The two loads
+`mov eax, [eax+28h]` / `mov eax, [eax+20h]` both go and the four compares test eax, which still holds `x->src`.
+`spill:t184` alone is right and is the form the original compiler chose 45 times in one function
+(`cmp dword ptr [eax+20h], 70h` four times over). Until the hook refuses it: spill the value read through the
+pointer, never the pointer, and compare the forced listing's loads with the unforced one's.
+
+```
+struct tagSYM { char pad_0[0x20]; unsigned field_20; };
+struct Tuple { void *vt; Tuple *next; unsigned opcode; unsigned char kind; char pad[0x1b]; tagSYM *sym; int f2c; Tuple *src; };
+struct tagBV;
+void __fastcall FbvSetBit(tagBV *, unsigned long);
+unsigned char __fastcall FbvTestBit(tagBV *, unsigned long);
+#define IS_XMM(x) ((x)->kind == 1 && (((x)->sym->field_20 >= 0x70 && (x)->sym->field_20 <= 0x7f) || ((x)->sym->field_20 >= 0x90 && (x)->sym->field_20 <= 0x15f)))
+void __fastcall v1(Tuple *t, tagBV *in, tagBV *gen, unsigned d, unsigned s1)
+{
+    for (Tuple *x = t; x; x = x->next) {
+        FbvSetBit(gen, d * 4 + 3);
+        if (IS_XMM(x->src) && FbvTestBit(in, s1 * 4 + 1)) FbvSetBit(gen, d * 4);
+    }
+}
+```
+
+### The prio derive (`tools/derive_prio.py`, 2026-12-18)
+
+```
+uv run tools/derive_prio.py --c2 17.00 SRC.cpp --func F --asm-vs ORIG.s [--then-reg] -- /O2       # x64 (or --image/--va)
+uv run tools/derive_prio.py --c2 17.00-x86 SRC.cpp --func F --asm-vs ORIG.s -- /O2                # x86, a listing
+uv run tools/derive_prio.py --repo ../MSVC-2012-Decomp 0x101f9720                                 # x86, that project
+```
+
+`prio FUNC VAR N` moves VAR to place N of its class in NColor's processing order (the array NColPrioritizeCandidates
+returns; non-int and int candidates are two classes the DLL never mixes). The derive finds such lines from an
+original. **The order it reasons with** is the binary's (ncolor.md 2 and its "Checked against the source"): six
+lists, each sorted by NColColPriorityCompare (MSVC-2012-Decomp's forced 0x1018e350: higher priority first, then the
+lower lifetime index), list 3's hottest int global moved into list 2 by NColMdAdjustPriority.
+
+On each compile it reads which register each candidate got (c2ncol's trace, with the state point's non-int count
+for the class split) and which one the original uses (x64metrics' register map, plus every minority pairing of the
+aligned rows, so a value the majority vote hides is still seen). It proposes only the pairs whose relative order
+decides a register: V wants W and H, processed before V, holds W over V's range: V before H, or H right after V
+(a swap is one proposal that fixes both); V wants W, nothing before it holds W, and G after V holds or wants V's
+present register: G before V. Proposals are ranked by the registers they fix, then by how near the pair is in the
+source's order (same list, smallest priority gap: the moves a source edit can reach first). Each step compiles the
+top 8 on top of the lines kept and keeps the closest (edits, mapcost, byte compare); when none is closer, the latest
+line's place is tried one to three either way (a move that went too far). `--then-reg` runs the register search
+(search64) on top. Each kept line is printed with what it overrides in the source's order, e.g. `s$1 (list 3, prio
+216, index 5) before p$1 (list 3, prio 216, index 3): tied; the lifetime index decides`, or the priority gap and the
+fewest appearances in one block that would close it, or "another list" (locality, constant definition, class: no
+priority crosses lists).
+
+**Probe** (`tests/probes/prio17.py`, both compilers): levers.cpp's swap1 against an original made by forcing s ahead
+of p (tests/data/prio17): one line, edits 0, read as an index tie; offline, the binary's priority on the 2168 traced
+priorities of tests/data/ncol (2155 equal, as ncolsim) and the comparator. Recovering forced orders on levers.cpp
+(x64; a random later candidate forced ahead of an earlier one, 15 that change the code): 13 found exactly, 2 closer.
+
+**Real cases.**
+
+| set | rows | exact by prio alone | closer | notes |
+|---|---|---|---|---|
+| x64: the 123 register-differing rows of a retail game (the table under "Validation (x64)") | 123 | **56** | 45 | 46 of the register search's 59 matches with one line in 50 of 56 (118 reg lines -> 49 prio lines on those 46), and 10 rows the register search left (9 residual, 1 where no move helped); with `--then-reg` on the 54 rows neither matched: 3 more. Exact by the prio derive or the register search: **72 of 123** (59 before) |
+| x86: MSVC-2012-Decomp's 531 open functions with a `regalloc:` note (the project's check) | 68 with shape <= 4 | **1** (0x101f9720, `prio _q$1 3`) | 13 (mapcost 0 in 7) | 463 differ in more than 4 instructions' shape (a source change first); in the 54 unchanged the order decides no wanted register |
+
+Not reached: a register that no order gives (an argument or volatile register over a call, a window c2 steals), and
+candidates whose lifetimes differ from the original's.
+
 ### Calling conventions: `conv CALLEE dead=K[,K] | sse`
 
 2012 has no register conventions of its own (`pK=REG`, `flex`: refused). What `/LTCG` still does to a call of a function
@@ -3259,6 +3362,7 @@ unforced one prints.
 | kind | x86 | x64 |
 |---|---|---|
 | layout, speed, order, hold, swap, spill, unspill, prio, reg, corder, csplit, cjoin, sswap | run | run |
+| frame align | run | no such frame |
 | cse, copyprop, ftail, tailmerge, codemotion, inline yes / no, conv dead= | run | run |
 | slot | run (through sswap) | run (through sswap) |
 | cwidth | run | applies and changes the code (colours64.cpp), not run |

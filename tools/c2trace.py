@@ -77,6 +77,7 @@ IAT_LOADLIBRARYA = 0x1D8028  # KERNEL32!LoadLibraryA IAT slot (RVA)
 FILE_DELTA, NSEC = 0, 5     # .text RVA - file offset; number of sections (build tables may override: patch)
 LOADLIB_W = False
 LOADLIB_EXW = False
+NAME_RVA = 0                # the DLL name's RVA when it is not after the cave's code (build table patch.name_rva)
 DEFAULT_HOOKS = ["@Color@4=s1,s2", "@Spillcosts@12=s1,s2,s3"]
 # c2force (docs/c2/c2force.md, ticket T32): where ChoosePhysReg's pick is final in each build. `at` is the instruction
 # after the pick loop, before `gr.color = &RegSym[best]` is written; `gr` is where the web being coloured is there,
@@ -196,6 +197,7 @@ if c2build.table():           # another c2 build: its own toolchain copies and c
     # optional: .text RVA minus file offset (0 when the file is section-aligned like 14.00), section count
     FILE_DELTA, NSEC = int(c2build.get("patch").get("file_delta", "0"), 16), int(c2build.get("patch").get("nsec", 5))
     LOADLIB_W = c2build.get("patch").get("loadlib") == "w"   # the IAT slot is LoadLibraryW (cl 17.00)
+    NAME_RVA = int(c2build.get("patch").get("name_rva", "0"), 16)
     LOADLIB_EXW = c2build.get("patch").get("loadlib") == "exw"   # LoadLibraryExW (the Xbox 360 cross c2)
     DEFAULT_HOOKS = c2build.hooks("default", DEFAULT_HOOKS)
 
@@ -1056,6 +1058,7 @@ static void feload(char *line, int n);        /* c2force colour membership (cspl
 static void flload(char *line, int n);        /* c2force cross-block placement, below */
 static void lyload(char *line, int n);        /* c2force block layout, below */
 static void spload(char *line, int n);        /* c2force size or speed, below */
+static void dalload(char *line, int n);       /* c2force frame alignment, below */
 static void inload(char *line, int n);        /* c2force inline decisions, below */
 static void cvload(char *line, int n);        /* c2force callee conventions (T41), below */
 static void fload(void) {
@@ -1115,6 +1118,7 @@ static void fload(void) {
         }
         if (!strcmp(kw, "layout") || !strcmp(kw, "blocks")) { lyload(line, nfdir); nfdir++; continue; }  /* block layout */
         if (!strcmp(kw, "speed")) { spload(line, nfdir); nfdir++; continue; }  /* size or speed */
+        if (!strcmp(kw, "frame")) { dalload(line, nfdir); nfdir++; continue; }  /* frame alignment */
         if (strcmp(kw, "reg")) { strtok(line, "\r\n"); out("# c2force %d unsupported %s\n", nfdir, line); nfdir++; continue; }
         h = c && c > line ? c : NULL;             /* '#k' after VAR is not a comment: a comment starts after a blank */
         while (h && !(h > line && (h[-1] == ' ' || h[-1] == '\t'))) h = strchr(h + 1, '#');
@@ -3363,6 +3367,69 @@ static void force_speed(Regs *r, DWORD *stk) {
         }
 }
 
+/* c2force frame alignment (cl 17.00 x86; docs/c2/c2force.md "Frame alignment"): `frame FUNC align on|off`, whether the
+ * function gets the double-aligned frame (push ebp / mov ebp, esp / and esp, -8, locals from esp), forced where c2
+ * decides it: MdmDetermineDoubleAlignAndFpo. Two points. 1, its entry (ecx: the FUNC): the hint bit of FUNC+0xc0 (the
+ * one the whole-program call graph sets for a function whose callers or callees are aligned) is set for `on` and cleared
+ * for `off`, which takes an `on` function past the tests for /Oy, speed and the rest. 2, after MdmCanDoubleAlign said
+ * yes (ebx: the flags word, ebp-4 / -8 / -c: the three weights): c2's own answer is worked out for the report, and the
+ * hint bit in ebx and the weights are set so its code takes the forced path. A function that never reaches point 2
+ * cannot have the frame (no FPO: _alloca, setjmp, __try; or MdmCanDoubleAlign's no).
+ * The cfg: fframe <hook id> <point> <hint bit> <tls: /Oy> <tls: optimising> <tls: speed> <tls: formals used> <global VA>. */
+static struct { int n, on; char func[FNMAX]; } daldir[256]; static int ndaldir, dalpoint[MAXHOOK], dalcur = -1, dalhint;
+static DWORD dalv[6];
+static void dalload(char *line, int n) {
+    char fn[FNMAX], what[16], oo[8]; oo[0] = 0;
+    if (ndaldir >= 256 || sscanf(line, "frame %1023s %15s %7s", fn, what, oo) != 3 || strcmp(what, "align")
+        || (strcmp(oo, "on") && strcmp(oo, "off"))) {
+        out("# c2force %d bad (frame FUNC align on|off)\n", n); return;
+    }
+    daldir[ndaldir].n = n; daldir[ndaldir].on = !strcmp(oo, "on"); strcpy(daldir[ndaldir++].func, fn);
+    out("# c2force %d directive frame %s align %s\n", n, fn, oo);
+}
+static void force_frame(int pt, Regs *r) {
+    char fn[1024]; int q; DWORD tls = tlsblock(), func = pt == 1 ? r->ecx : r->esi, sym, *f2;
+    if (!ndaldir || !tls || !func) return;
+    f2 = (DWORD *)(func + 0xc0);
+    if (pt == 1) {
+        dalcur = -1;
+        sym = rd(func);
+        if (!sym || !rstr(rd(sym + CFNAME), fn, sizeof fn)) return;
+        for (q = 0; q < ndaldir; q++)
+            if (!strcmp(daldir[q].func, fn) || (fn[0] == '_' && !strcmp(daldir[q].func, fn + 1))) break;
+        if (q == ndaldir) return;
+        if (*f2 & 8) {            /* the stack is aligned for a local already: c2 skips the decision */
+            out("# c2force %d %s %s frame align %s (the frame is aligned for a local's own alignment: not this decision)\n",
+                daldir[q].n, daldir[q].on ? "same" : "refused", fn, daldir[q].on ? "on" : "off");
+            return;
+        }
+        dalcur = q; dalhint = (*f2 & dalv[0]) != 0;
+        if (daldir[q].on) *f2 |= dalv[0]; else *f2 &= ~dalv[0];
+        out("# c2force %d entered %s frame align %s\n", daldir[q].n, fn, daldir[q].on ? "on" : "off");
+        return;
+    }
+    if (dalcur < 0) return;
+    q = dalcur; dalcur = -1;
+    {
+        DWORD *w = (DWORD *)r->ebp, score = 3 * w[-1] + w[-2] + w[-3], x;
+        int gates, nat, later;
+        sym = rd(func); x = sym ? rd(sym + 0x5c) : 0;
+        gates = rd(tls + dalv[1]) && rd(tls + dalv[2]) && rd(tls + dalv[3]) && !rd(dalv[5] + delta)
+                && !(x && (rd(x + 0x104) & 0x400000));
+        nat = dalhint || (gates && !(r->ebx & 0x600) && (score >= 0xfa || (score > 0xf && !rd(tls + dalv[4]))));
+        /* a score from 0xf up in a function that reads stack arguments is kept for register allocation to decide
+         * (it sets the hint and this function runs again when ebp is not wanted as a register): counted as c2's `on` */
+        later = !nat && gates && !(r->ebx & 0x600) && score >= 0xf;
+        nat |= later;
+        if (daldir[q].on) r->ebx |= dalv[0];
+        else { r->ebx &= ~dalv[0]; w[-1] = w[-2] = w[-3] = 0; }
+        out("# c2force %d %s %s frame align %s (c2's own: %s; score %lu%s)\n", daldir[q].n,
+            nat == daldir[q].on ? "same" : "applied", daldir[q].func, daldir[q].on ? "on" : "off",
+            later ? "left to register allocation" : nat ? "on" : "off", (unsigned long)score,
+            dalhint ? ", hint set" : gates ? "" : ", not weighed: no /Oy, no speed or not optimised");
+    }
+}
+
 /* c2force inline decisions (docs/c2/c2force.md "Inline", docs/c2/inline.md): per call site, before Globopt.
  *   inline FUNC PATH yes|no     FUNC: the function being compiled (as for every kind); PATH: CALLEE[#k] or
  *                               A[#i]/B[#j]/.../CALLEE[#k] (a site inside inlined copies: the chain of enclosing sites)
@@ -4490,6 +4557,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (i == FWPRE) { fwmark = 1; return; }
     if (cvpoint[i]) { if (cvpoint[i] == 4) force_convend17(); else if (cvpoint[i] == 3) force_conv17(r); else if (cvpoint[i] == 2) force_convend(); else force_conv(r, stk); return; }   /* T41 */
     if (sppoint[i]) { force_speed(r, stk); return; }             /* c2force size or speed */
+    if (dalpoint[i]) { force_frame(dalpoint[i], r); return; }      /* c2force frame alignment */
     if (lypoint[i]) { force_layout(i, r, stk); return; }   /* c2force block layout */
     if (flpoint[i]) { force_flow(i, r, stk); return; }   /* c2force cross-block placement */
     if (inpt[i]) { force_inline(i, r, stk); return; }   /* c2force inline decisions */
@@ -4774,6 +4842,10 @@ static void install(BYTE *base) {
                 for (q = 0; q < nhooks; q++)
                     if (hooks[q].id == id) cvpoint[q] = pt;
             }
+        } else if (!strcmp(a, "fframe")) {         /* c2force frame alignment (cl 17.00 x86) */
+            int id, q, pt = 0;
+            if (sscanf(line, "fframe %d %d %lx %lx %lx %lx %lx %lx", &id, &pt, dalv, dalv + 1, dalv + 2, dalv + 3, dalv + 4, dalv + 5) == 8)
+                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) dalpoint[q] = pt;
         } else if (!strcmp(a, "fspeed")) {         /* c2force size or speed (cl 17.00) */
             char l1[32]; int id, q;
             if (sscanf(line, "fspeed %d %lx %31s", &id, &spflag, l1) == 3 && floc(l1, &sploc))
@@ -5055,12 +5127,14 @@ def cave():
     code = bytes.fromhex("837c240801") + b"\x75" + bytes([n - 0xc]) + bytes.fromhex("60" "e800000000" "5b")
     if ex:
         code += bytes.fromhex("6a00" "6a00")                                # push 0 (dwFlags); push 0 (hFile)
-    code += b"\x8d\x83" + struct.pack("<i", (c + n) - (c + 0xd))            # lea eax,[ebx+str]
+    code += b"\x8d\x83" + struct.pack("<i", (NAME_RVA or c + n) - (c + 0xd))  # lea eax,[ebx+str]
     code += b"\x50"                                                         # push eax
     code += b"\xff\x93" + struct.pack("<i", IAT_LOADLIBRARYA - (c + 0xd))   # call [ebx+IAT]
     code += b"\x61"                                                         # popad
     code += b"\xe9" + struct.pack("<i", ENTRY_RVA - (c + n))                # jmp original entry
     assert len(code) == n
+    if NAME_RVA:                                           # the name lives elsewhere (patch.name_rva): code only
+        return code
     if LOADLIB_W or ex:
         out = code + "c2trace.dll\0".encode("utf-16-le")   # 0x21 + 24 / 0x25 + 24: inside the 0x40 the patch checks
         assert len(out) <= 0x40
@@ -5079,11 +5153,28 @@ def patch_c2(data):
         c2build.get("version", "50727.762"))
     assert struct.unpack_from("<I", data, shdr + 8)[0] == TEXT_HDR_VSIZE
     co = CAVE_RVA - FILE_DELTA                                             # 14.00 .text: file offset == RVA
-    assert data[co:co + 0x40] == bytes(0x40)
     cv = cave()
+    room = 0x40 if not NAME_RVA else len(cv)
+    assert data[co:co + room] == bytes(room)
     data[co:co + len(cv)] = cv
     struct.pack_into("<I", data, opt + 16, CAVE_RVA)                       # AddressOfEntryPoint
-    struct.pack_into("<I", data, shdr + 8, CAVE_RVA + 0x40 - 0x1000)       # .text VirtualSize covers the cave
+    struct.pack_into("<I", data, shdr + 8, CAVE_RVA + room - 0x1000)       # .text VirtualSize covers the cave
+    if NAME_RVA:
+        # the DLL name in another section's file-backed slack (17.00.50727 RTM: .text has 0x24 bytes past its
+        # VirtualSize, the code alone fits; a .text grown on disk made c2 fail with an internal error)
+        name = "c2trace.dll\0".encode("utf-16-le") if LOADLIB_W or LOADLIB_EXW else b"c2trace.dll\0"
+        for k in range(nsec):
+            h = shdr + 40 * k
+            vs, va, rs, rp = struct.unpack_from("<IIII", data, h + 8)
+            if va <= NAME_RVA and NAME_RVA + len(name) <= va + rs:
+                fo = rp + NAME_RVA - va
+                assert data[fo:fo + len(name)] == bytes(len(name)), "patch.name_rva is not free"
+                data[fo:fo + len(name)] = name
+                if NAME_RVA + len(name) > va + vs:
+                    struct.pack_into("<I", data, h + 8, NAME_RVA + len(name) - va)   # VirtualSize covers it
+                break
+        else:
+            raise AssertionError("patch.name_rva %x is in no section's raw data" % NAME_RVA)
     import pefile
     pe = pefile.PE(data=bytes(data), fast_load=True)
     struct.pack_into("<I", data, opt + 64, pe.generate_checksum())
@@ -5606,6 +5697,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             if h.get("fflow"):                  # c2force cross-block placement: the point, ret N, its locations
                 pt, rn, locs = h["fflow"]
                 f.write("fflow %d %d %d %s\n" % (k, pt, rn, " ".join(locs)))
+            if h.get("fframe"):                 # c2force frame alignment: the point, the hint bit, the flags
+                f.write("fframe %d %s\n" % (k, " ".join(str(x) for x in h["fframe"])))
             if h.get("fspeed"):                 # c2force size or speed: the flag's TLS offset
                 f.write("fspeed %d %s\n" % (k, " ".join(h["fspeed"])))
             if h.get("flayout"):                # c2force block layout: FUNC's location, the pragma, c2's functions
@@ -5828,6 +5921,9 @@ def force_hooks(img, hooks, fhooks, ff):
     sp = force_point("speed")       # size or speed per function (cl 17.00): only with a speed line
     if sp and re.search(r"(?m)^\s*speed\s", open(ff, errors="replace").read()):
         fhooks = fhooks + [dict(parse_hook(img, sp[0]), fspeed=sp[1:])]
+    ap = force_point("frame")       # frame alignment (cl 17.00 x86): only with a frame line
+    if ap and re.search(r"(?m)^\s*frame\s", open(ff, errors="replace").read()):
+        fhooks = fhooks + [dict(parse_hook(img, ap[0]), fframe=[1] + ap[2:]), dict(parse_hook(img, ap[1]), fframe=[2] + ap[2:])]
     yp = force_point("layout")      # block layout (cl 17.00): only with a layout / blocks line
     if yp and re.search(r"(?m)^\s*(?:layout|blocks)\s", open(ff, errors="replace").read()):
         yh = parse_hook(img, yp[0])

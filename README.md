@@ -117,6 +117,8 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 | `tools/c2inline.py` | why cl 13.10 inlined a call or not, per call site: the callee's size, the cost terms, its loop share, the block weight and the deciding test | docs/c2/inline.md rule 3 |
 | `tools/rwsweep.py` | general search over mechanical source rewrites (identity helpers, aliases, dead uses, swaps): which ones move registers without changing code | tracer.md |
 | `tools/c2sched.py` | the instruction scheduler's decisions and a model check | docs/c2/sched.md |
+| `tools/x87round.py` | where an x87 value is rounded (stored and reloaded), our code against the original's, and why cl made ours | docs/c2/x87round.md |
+| `tools/c2x87.py` | cl 14.00 / 15.00's x87 stack decisions traced: which calls kill the stack, and the callees that push no x87 value (`c2trace.py regs --export` runs it too) | docs/c2/x87.md §12 |
 | `tools/ccache.py` | content cache behind every traced compile (`stats`, `clear`; `CCACHE=0` bypasses it) | tracer.md |
 | `tools/c2force.py` | forces c2's choices (registers, eax/ecx/edx picks, stack slots, issue order; x64 registers and stack slots) from a directive file, each one checked by c2's own legality test, and derives them from the original: is the source right and only the choices different? A forced build is an *equivalent*, never a match | docs/c2/c2force.md, AGENTS.md |
 | `tools/slotwant.py` | frame-colouring inverse: a wanted slot layout (`with:A,B`, `frame=N`, ...) -> source edits (scope, share, array size), each verified by a traced compile | docs/c2/slotwant.md |

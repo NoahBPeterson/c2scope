@@ -262,7 +262,7 @@ fn list_of(s: &str) -> Vec<u32> {
 }
 
 fn leaf(t: &str) -> Lf {
-    // g<n>[=<sn>]/ty/f10/f14/f15/eq | r<n>/ty/f15 | r?/ty | m(..)/ty | s<f10>/ty | K | .<k> | -
+    // g<n>[=<sn>]/ty/f10/f14/f15/eq[/sym] | r<n>/ty/f15 | r?/ty | m(..)/ty | s<f10>/ty | K | .<k> | -
     if let Some(r) = t.strip_prefix('g') {
         let f: Vec<&str> = r.split('/').collect();
         let (n, sn) = match f[0].split_once('=') {
@@ -287,7 +287,7 @@ fn leaf(t: &str) -> Lf {
         let (a, b) = r.split_once('/').unwrap_or((r, "0"));
         return Lf::S { f10: hx(a), ty: hx(b) };
     }
-    if t == "K" {
+    if t == "K" || t.starts_with("K:") {
         return Lf::K;
     }
     Lf::O
@@ -915,9 +915,24 @@ pub fn split_round(f: &mut Fun, split: &Set, cls: usize, num: &mut dyn FnMut() -
                                     }
                                     let f10now = if let Lf::G { f10: x, .. } = l { *x } else { 0 };
                                     if f10now == 0 && ty & 0xf000 != b.x87nib && eq {
-                                        // CmdSpillSingleDef: the dead def writes memory
+                                        // CmdSpillSingleDef: the dead def writes memory (the variable's
+                                        // own slot, `s0` in the dump)
                                         ncb |= u;
-                                        *l = Lf::M { ty, k: 6, nz: true };
+                                        if tmp_reload() && dead_def_store() && s.iter().any(|x| x.is_mem()) {
+                                            // the instruction already has a memory operand: the def goes to a
+                                            // scratch register, stored after it (0087deb0 e8367c on sp40lay)
+                                            *l = Lf::R { r: 0, ty };
+                                            exits.push(It::I {
+                                                tup: 0,
+                                                op: 1,
+                                                kind: 13,
+                                                f1c: 0,
+                                                d: vec![Lf::S { f10: 0, ty }],
+                                                s: vec![Lf::R { r: 0, ty }],
+                                            });
+                                        } else {
+                                            *l = if tmp_reload() { Lf::S { f10: 0, ty } } else { Lf::M { ty, k: 6, nz: true } };
+                                        }
                                         continue;
                                     }
                                 } else {
@@ -1039,6 +1054,8 @@ pub fn split_round(f: &mut Fun, split: &Set, cls: usize, num: &mut dyn FnMut() -
                 }
                 It::I { tup, op, kind, f1c, mut d, mut s } => {
                     let mut reloads: Vec<(u32, u32)> = vec![];
+                    let mut temps: Vec<u32> = vec![];
+                    let mut drop_it = false;
                     for k2 in 0..s.len() {
                         let Lf::G { n, ty, f14, f15, .. } = s[k2].clone() else { continue };
                         if !split.contains(&n) {
@@ -1056,8 +1073,31 @@ pub fn split_round(f: &mut Fun, split: &Set, cls: usize, num: &mut dyn FnMut() -
                             None => {
                                 let q = if f15 & 0x40 == 0 {
                                     if f15 & 0x10 != 0 && ty & 0xf000 != b.x87nib && f14 & 0xf == 0 {
-                                        // GrgChangeRegToImmed / CmdSpillSingleUse: the last use reads memory
-                                        s[k2] = if f.recs[&n].imm() { Lf::O } else { Lf::M { ty, k: 6, nz: true } };
+                                        // GrgChangeRegToImmed / CmdSpillSingleUse: the last use reads memory, or
+                                        // through a scratch register (`mov r?, mem` before it) when memory cannot
+                                        // stand there: an address component (after the m() operand that holds it),
+                                        // a push (op 0xd), or a second memory operand
+                                        let imm = f.recs[&n].imm();
+                                        let addr = s[..k2].iter().any(|x| matches!(x, Lf::M { .. }));
+                                        let other = d.iter().chain(s.iter()).enumerate().any(|(j, x)| j != d.len() + k2 && x.is_mem());
+                                        if op == b.exitsave && tmp_reload() {
+                                            // the exitsave of a value no piece holds any more: the def already
+                                            // wrote memory (CmdSpillSingleDef), so the save goes
+                                            drop_it = true;
+                                            continue;
+                                        }
+                                        if !imm && tmp_reload() && (addr || op == 0xd || other) {
+                                            s[k2] = Lf::R { r: 0, ty };
+                                            temps.push(ty);
+                                        } else {
+                                            s[k2] = if imm {
+                                                Lf::O
+                                            } else if tmp_reload() {
+                                                Lf::S { f10: 0, ty }
+                                            } else {
+                                                Lf::M { ty, k: 6, nz: true }
+                                            };
+                                        }
                                         continue;
                                     }
                                     let q = f.new_rec(n, "use", num, cls);
@@ -1136,7 +1176,13 @@ pub fn split_round(f: &mut Fun, split: &Set, cls: usize, num: &mut dyn FnMut() -
                         let im = f.recs.get(&q).map_or(false, |r| r.imm());
                         out.push(enter(b, q, ty, 0, t, im));
                     }
-                    out.push(It::I { tup, op, kind, f1c, d, s });
+                    for ty in temps {
+                        let t = f.tup();
+                        out.push(It::I { tup: t, op: 1, kind: 13, f1c: 0, d: vec![Lf::R { r: 0, ty }], s: vec![Lf::S { f10: 0, ty }] });
+                    }
+                    if !drop_it {
+                        out.push(It::I { tup, op, kind, f1c, d, s });
+                    }
                 }
                 other => out.push(other),
             }
@@ -1171,6 +1217,11 @@ fn loop_refs(f: &mut Fun, l: u32, n: u32) {
     }
 }
 
+/// RASIM_TMP_RELOAD=0: a use no piece reaches always reads memory (the old model)
+fn tmp_reload() -> bool {
+    std::env::var("RASIM_TMP_RELOAD").map_or(true, |v| v != "0")
+}
+
 fn enter(b: &Bld, q: u32, ty: u32, f15: u8, tup: u32, imm: bool) -> It {
     // CmdInsertEnter 10c235c0: OPENTERLOAD piece <- the variable's memory, or for an immediate the constant (type
     // 0x1004)
@@ -1183,6 +1234,45 @@ fn enter(b: &Bld, q: u32, ty: u32, f15: u8, tup: u32, imm: bool) -> It {
         d: vec![Lf::G { n: q, sn: q, ty, f10: 0, f14: 0x10, f15, eq: true }],
         s: vec![if imm { Lf::O } else { Lf::S { f10: 0, ty } }],
     }
+}
+
+/// RASIM_AIRLOCK_JMP=0: no jump is added to a block whose fall-through an airlock block cuts (round 4 and before)
+fn airlock_jmp() -> bool {
+    std::env::var("RASIM_AIRLOCK_JMP").map_or(true, |v| v != "0")
+}
+
+/// RASIM_AIRLOCK_FALLIN=0: every airlock block ends in a jump, even one its pred falls into (round 5)
+fn airlock_fallin() -> bool {
+    std::env::var("RASIM_AIRLOCK_FALLIN").map_or(true, |v| v != "0")
+}
+
+/// RASIM_DEAD_DEF_STORE=0: a dead def always writes memory in place, even beside another memory operand (round 4)
+fn dead_def_store() -> bool {
+    std::env::var("RASIM_DEAD_DEF_STORE").map_or(true, |v| v != "0")
+}
+
+/// RASIM_AIRLOCK_JCC=0: a block ending in a conditional branch counts as not falling through (no jump added)
+fn airlock_jcc() -> bool {
+    std::env::var("RASIM_AIRLOCK_JCC").map_or(true, |v| v != "0")
+}
+
+/// RASIM_AIRLOCK_PLO=0: a pred whose edge gets an airlock block has the airlock's loads added to its live-out set
+/// (the old model); by default it keeps its own (the loads are made in the airlock: 007ff290 e956e0 on sp40lay)
+fn airlock_keep_plo() -> bool {
+    std::env::var("RASIM_AIRLOCK_PLO").map_or(true, |v| v != "0")
+}
+
+/// the block does not fall through: its last instruction (split points skipped) is a branch other than a
+/// conditional one (opcode 0xf), or a return (tuple kind 16, 18 or 20); a jcc falls through (005ed750 f01450)
+fn ends_in_branch(b: &Blk) -> bool {
+    for it in b.it.iter().rev() {
+        match it {
+            It::Sp { .. } => continue,
+            It::I { kind, op, .. } => return (*kind == 16 || *kind == 18 || *kind == 20) && !(*op == 0xf && airlock_jcc()),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// GrgAirlockEnterloads 10b59320 for block i (called with its 3rd argument 1 by RewriteSplitGlobregs): for each
@@ -1237,7 +1327,9 @@ fn airlock(f: &mut Fun, i: usize, cls: usize, b: &Bld) -> usize {
                     f.b[bi].p.retain(|x| x != p);
                     let ai = f.idx()[&abb];
                     f.b[ai].p.push(*p);
-                    f.b[j].lo.extend(need.iter().copied());
+                    if !airlock_keep_plo() {
+                        f.b[j].lo.extend(need.iter().copied());
+                    }
                     continue;
                 }
             }
@@ -1276,12 +1368,27 @@ fn airlock(f: &mut Fun, i: usize, cls: usize, b: &Bld) -> usize {
             if let Some(x) = f.b[bi].p.iter_mut().find(|x| **x == *p) {
                 *x = abb;
             }
+            // the block laid out just before the block fell through into it: the airlock now sits between them, so
+            // it gets a jump to the block (007ff290, 005ed750, 0087deb0 on sp40lay: the trace's extra `10 18`)
+            if airlock_jmp() && bi > 0 {
+                let pv = bi - 1;
+                // an airlock laid out before it already ends in the emitter's jump (007a3260 ea3420 on sp40lay;
+                // RASIM_AIRLOCK_JMP2=1: a second jump is added, round 5)
+                let synth_ok = !f.b[pv].synth || std::env::var("RASIM_AIRLOCK_JMP2").map_or(false, |v| v == "1");
+                if f.b[pv].bb != *p && f.b[pv].s.contains(&bb) && !ends_in_branch(&f.b[pv]) && synth_ok {
+                    f.next_tup += 1;
+                    let t = f.next_tup;
+                    f.b[pv].it.push(It::I { tup: t, op: 0x10, kind: 18, f1c: 0, d: vec![], s: vec![] });
+                }
+            }
             f.b.insert(bi, nb);
             inserted += 1;
             let _ = pk;
             last = Some((abb, need.clone()));
             let jj = if j >= bi { j + 1 } else { j };
-            f.b[jj].lo.extend(need.iter().copied());
+            if !airlock_keep_plo() {
+                f.b[jj].lo.extend(need.iter().copied());
+            }
         } else {
             // GetEnterInsertPoint: before P's last instruction when it is a branch, else at the end
             let mut pos = f.b[j].it.len();
@@ -1545,6 +1652,10 @@ fn frac(a: (usize, usize)) -> String {
 }
 
 pub fn main(path: &str, args: &[String]) {
+    if path == "--step" {
+        return step(args.first().map(|x| x.as_str()).unwrap_or_else(|| super::die("pieces --step IN OUT")),
+                    args.get(1).map(|x| x.as_str()).unwrap_or_else(|| super::die("pieces --step IN OUT")));
+    }
     let verbose = args.iter().any(|a| a == "-v");
     let chain = args.iter().any(|a| a == "--chain");
     let txt = std::fs::read_to_string(path).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)));
@@ -2191,4 +2302,400 @@ pub fn model_pieces(path: &str, chain: bool) -> Option<HashMap<(u32, String), Ov
         carried = Some(f);
     }
     Some(out)
+}
+
+// ------------------------------------------------------------------------------------------------ --step: one round, IL out
+
+#[derive(Deserialize)]
+struct StepIn {
+    #[serde(default)]
+    build: String,
+    lines: Vec<String>,
+    split: Vec<u32>,
+    /// _FreeGlobs, top last (GrgNewGlobreg takes the head: last in, first out)
+    #[serde(default)]
+    free: Vec<u32>,
+    /// _NextGlobregNum
+    next: u32,
+}
+
+fn hexlist<'a>(it: impl IntoIterator<Item = &'a u32>) -> String {
+    it.into_iter().map(|x| format!("{:x}", x)).collect::<Vec<_>>().join(",")
+}
+
+fn leaf_kind(t: &str) -> char {
+    t.chars().next().unwrap_or('-')
+}
+
+/// a dump token for a leaf the input did not have
+fn synth_leaf(l: &Lf, sym: &str) -> String {
+    match l {
+        Lf::G { n, sn, ty, f10, f14, f15, eq } => {
+            let head = if sn != n { format!("g{:x}={:x}", n, sn) } else { format!("g{:x}", n) };
+            format!("{}/{:x}/{:x}/{:x}/{:x}/{}/{}", head, ty, f10, f14, f15, *eq as u8, sym)
+        }
+        Lf::R { r, ty } => {
+            if *r == 0 {
+                format!("r?/{:x}", ty)
+            } else {
+                format!("r{}/{:x}/0/10/1", r, ty)
+            }
+        }
+        Lf::M { ty, k, nz } => format!("m{}(-,-)/{:x}/{}", k, ty, *nz as u8),
+        Lf::S { f10, ty } => format!("s{:x}/{:x}", f10, ty),
+        Lf::K => "K".to_string(),
+        Lf::O => ".7".to_string(),
+    }
+}
+
+fn lf_letter(l: &Lf) -> char {
+    match l {
+        Lf::G { .. } => 'g',
+        Lf::R { .. } => 'r',
+        Lf::M { .. } => 'm',
+        Lf::S { .. } => 's',
+        Lf::K => 'K',
+        Lf::O => '.',
+    }
+}
+
+/// rename the globreg numbers inside a memory operand's base / index (m6(g5/..,-)) with `ren`
+/// inside an m() operand, a globreg leaf of a web in `tmp` becomes `r?/ty`
+fn temp_inner(t: &str, tmp: &HashMap<u32, u32>) -> String {
+    if !t.starts_with('m') || tmp.is_empty() {
+        return t.to_string();
+    }
+    let mut out = String::new();
+    let b = t.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'g' && i > 0 && (b[i - 1] == b'(' || b[i - 1] == b',') {
+            let mut j = i + 1;
+            while j < b.len() && (b[j] as char).is_ascii_hexdigit() {
+                j += 1;
+            }
+            let n = hx(&t[i + 1..j]);
+            if tmp.contains_key(&n) {
+                let mut e = j;
+                while e < b.len() && b[e] != b',' && b[e] != b')' {
+                    e += 1;
+                }
+                let ty = t[j..e].split('/').nth(1).unwrap_or("1004");
+                out.push_str(&format!("r?/{}", ty));
+                i = e;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn rename_inner(t: &str, ren: &HashMap<u32, u32>) -> String {
+    if !t.starts_with('m') || ren.is_empty() {
+        return t.to_string();
+    }
+    let mut out = String::new();
+    let b = t.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'g' && i > 0 && (b[i - 1] == b'(' || b[i - 1] == b',') {
+            let mut j = i + 1;
+            while j < b.len() && (b[j] as char).is_ascii_hexdigit() {
+                j += 1;
+            }
+            let n = hx(&t[i + 1..j]);
+            match ren.get(&n) {
+                Some(m) if *m != n => out.push_str(&format!("g{:x}", m)),
+                _ => out.push_str(&t[i..j]),
+            }
+            i = j;
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// The model's IL as dump lines (the `--spilldumps` format colorin.py reads): instructions the input had keep
+/// their tokens for every leaf that is not a globreg (memory operands with the inner globregs renamed, kill sets,
+/// constants); globreg leaves, new instructions, blocks, records, the new set and the loops come from the model.
+/// A new record's pointer is 0 and its symbol is its parent's.
+pub fn emit(f: &Fun, src: &[String]) -> Vec<String> {
+    let mut raw_i: HashMap<u32, &str> = HashMap::new();
+    let mut raw_b: HashMap<u32, &str> = HashMap::new();
+    let mut raw_r: HashMap<u32, &str> = HashMap::new();
+    let mut sym: HashMap<u32, String> = HashMap::new();
+    for l in src {
+        let w: Vec<&str> = l.split(' ').collect();
+        match w[0] {
+            "I" if w.len() > 2 => {
+                raw_i.insert(hx(w[1]), l.as_str());
+                for t in &w[1..] {
+                    if let Some(r) = t.strip_prefix('g') {
+                        let p: Vec<&str> = r.split('/').collect();
+                        if p.len() > 6 {
+                            sym.entry(hx(p[0].split('=').next().unwrap_or(""))).or_insert_with(|| p[6].to_string());
+                        }
+                    }
+                }
+            }
+            "B" if w.len() > 2 => {
+                raw_b.insert(hx(w[2]), l.as_str());
+            }
+            "R" if w.len() > 2 => {
+                raw_r.insert(hx(w[1]), l.as_str());
+            }
+            _ => {}
+        }
+    }
+    let symof = |n: u32| -> String {
+        let mut k = n;
+        for _ in 0..8 {
+            if let Some(s) = sym.get(&k) {
+                return s.clone();
+            }
+            match f.recs.get(&k) {
+                Some(r) if r.parent != 0 && r.parent != k => k = r.parent,
+                _ => break,
+            }
+        }
+        "0".to_string()
+    };
+    let mut out = vec![];
+    for (bi, blk) in f.b.iter().enumerate() {
+        let mut tail = String::from("u=");
+        if let Some(rb) = raw_b.get(&blk.bb) {
+            let extra: Vec<&str> = rb.split(' ').skip(5).filter(|x| x.starts_with("u=") || x.starts_with("L=")).collect();
+            tail = extra.join(" ");
+        } else if let Some(lp) = blk.lp {
+            tail = format!("u= L={:x}", lp);
+        }
+        out.push(format!(
+            "B {:x} {:x} {} {:x} p={} s={} i={} o={} n={} {}",
+            blk.tup,
+            blk.bb,
+            blk.lv,
+            blk.fl,
+            hexlist(&blk.p),
+            hexlist(&blk.s),
+            hexlist(&blk.li),
+            hexlist(&blk.lo),
+            hexlist(&blk.pr),
+            tail
+        ));
+        if blk.synth && !raw_b.contains_key(&blk.bb) {
+            out.push(format!("L {:x}", blk.tup));
+        }
+        for it in &blk.it {
+            match it {
+                It::I { tup, op, kind, f1c: _, d, s } if raw_i.get(tup).is_none() && *op == 0x10 && *kind == 18 && d.is_empty() && s.is_empty() => {
+                    out.push(format!("I {:x} 10 18 1 0 | | .4", tup));
+                }
+                It::I { tup, op, kind, f1c, d, s } => {
+                    let raw = raw_i.get(tup).copied();
+                    let (rd, rs, f9): (Vec<&str>, Vec<&str>, &str) = match raw {
+                        Some(r) => {
+                            let w: Vec<&str> = r.split(' ').collect();
+                            let bars: Vec<usize> = w.iter().enumerate().filter(|x| *x.1 == "|").map(|x| x.0).collect();
+                            if bars.len() >= 2 {
+                                (
+                                    w[bars[0] + 1..bars[1]].iter().copied().filter(|x| !x.is_empty()).collect(),
+                                    w[bars[1] + 1..].iter().copied().filter(|x| !x.is_empty()).collect(),
+                                    w.get(4).copied().unwrap_or("1"),
+                                )
+                            } else {
+                                (vec![], vec![], "1")
+                            }
+                        }
+                        None => (vec![], vec![], "1"),
+                    };
+                    // old -> new globreg numbers, from the globreg leaves in order (both sides)
+                    let mut ren: HashMap<u32, u32> = HashMap::new();
+                    let rg: Vec<u32> = rd.iter().chain(rs.iter()).filter(|t| t.starts_with('g')).map(|t| hx(t[1..].split(['/', '=']).next().unwrap_or(""))).collect();
+                    let mg: Vec<u32> = d.iter().chain(s.iter()).filter_map(|l| if let Lf::G { n, .. } = l { Some(*n) } else { None }).collect();
+                    if rg.len() == mg.len() {
+                        for (a, b) in rg.iter().zip(&mg) {
+                            ren.insert(*a, *b);
+                        }
+                    } else if std::env::var("RASIM_REN_SIDE").map_or(true, |v| v != "0") {
+                        // a globreg leaf became a scratch register or a slot (a spilled web's def / use), so the
+                        // counts differ: pair the leaves side by side where a side kept its length, so the copies
+                        // inside an m() operand are still renamed (00cbea20 eb0404: dst g4b -> r?, m6(g68) left)
+                        for (raw, ls) in [(&rd, d), (&rs, s)] {
+                            if raw.len() == ls.len() {
+                                for (t, l) in raw.iter().zip(ls.iter()) {
+                                    if let (true, Lf::G { n, .. }) = (t.starts_with('g'), l) {
+                                        ren.insert(hx(t[1..].split(['/', '=']).next().unwrap_or("")), *n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // each globreg leaf keeps its own symbol (+0x18): a web whose defs name two symbols keeps them
+                    // apart, and CmdCanDirectSubstitute's tied-source test reads them (colorin.can_direct_substitute)
+                    let rsym = |raw: &Vec<&str>| -> Vec<Option<String>> {
+                        raw.iter().filter(|t| t.starts_with('g')).map(|t| t.split('/').nth(6).map(|x| x.to_string())).collect()
+                    };
+                    let (dsym, ssym) = (rsym(&rd), rsym(&rs));
+                    // globreg leaves that became a scratch register: their copies inside an m() operand too
+                    let mut tmpd: HashMap<u32, u32> = HashMap::new();
+                    for (raw, ls) in [(&rd, d), (&rs, s)] {
+                        if raw.len() == ls.len() {
+                            for (t, l) in raw.iter().zip(ls.iter()) {
+                                if let (true, Lf::R { r: 0, ty }) = (t.starts_with('g'), l) {
+                                    tmpd.insert(hx(t[1..].split(['/', '=']).next().unwrap_or("")), *ty);
+                                }
+                            }
+                        }
+                    }
+                    let keep_sym = rg.len() == mg.len() && std::env::var("RASIM_LEAF_SYM").map_or(true, |v| v != "0");
+                    let side = |ls: &Vec<Lf>, raw: &Vec<&str>, syms: &Vec<Option<String>>| -> String {
+                        let mut q: Vec<&str> = raw.iter().copied().filter(|t| !t.starts_with('g')).collect();
+                        q.reverse();
+                        let mut toks = vec![];
+                        let mut gi = 0;
+                        let ng = ls.iter().filter(|l| matches!(l, Lf::G { .. })).count();
+                        for l in ls {
+                            if let Lf::G { n, .. } = l {
+                                let own = if keep_sym && ng == syms.len() { syms[gi].clone() } else { None };
+                                gi += 1;
+                                toks.push(synth_leaf(l, &own.unwrap_or_else(|| symof(*n))));
+                                continue;
+                            }
+                            let want = lf_letter(l);
+                            if let Lf::R { r: 0, .. } = l {
+                                // a scratch register: only a raw `r?` stands for it
+                                if let Some(p) = q.iter().rposition(|t| t.starts_with("r?")) {
+                                    let t = q.remove(p);
+                                    q.truncate(p);
+                                    toks.push(t.to_string());
+                                } else {
+                                    toks.push(synth_leaf(l, "0"));
+                                }
+                                continue;
+                            }
+                            let pos = q.iter().rposition(|t| leaf_kind(t) == want);
+                            match pos {
+                                Some(p) => {
+                                    // tokens of other kinds before it were dropped by the model
+                                    let t = q.remove(p);
+                                    q.truncate(p);
+                                    toks.push(temp_inner(&rename_inner(t, &ren), &tmpd));
+                                }
+                                None => toks.push(synth_leaf(l, "0")),
+                            }
+                        }
+                        toks.join(" ")
+                    };
+                    let ds = side(d, &rd, &dsym);
+                    let ss = side(s, &rs, &ssym);
+                    let mut line = format!("I {:x} {:x} {} {} {:x} |", tup, op, kind, f9, f1c);
+                    for part in [ds, ss] {
+                        if !part.is_empty() {
+                            line.push(' ');
+                            line.push_str(&part);
+                        }
+                        line.push_str(" |");
+                    }
+                    line.truncate(line.len() - 2);
+                    out.push(line);
+                }
+                It::Sp { tup, webs, done, .. } => out.push(format!("S {:x} {} {}", tup, *done as u8, hexlist(webs))),
+                It::L(t) => out.push(format!("L {:x}", t)),
+                It::P(a, b, c) => out.push(format!("P {:x} {:x} {}", a, b, c)),
+            }
+        }
+        // FgInsertAirlockBlock ends the block with a jump to its successor (opcode 0x10, kind 18, as dumped), except
+        // when the block laid out before it is its pred and ends in a jcc, so falls into it (6 of 6 on sp45 / sp40lay /
+        // sp40b, against 175 with the jump; 00d2f630 e88758)
+        let fallin = airlock_fallin()
+            && bi > 0
+            && blk.p.contains(&f.b[bi - 1].bb)
+            && matches!(f.b[bi - 1].it.iter().rev().find(|x| !matches!(x, It::Sp { .. })), Some(It::I { op: 0xf, .. }));
+        if blk.synth && !raw_b.contains_key(&blk.bb) && !fallin {
+            out.push(format!("I {:x} 10 18 1 0 | | .4", blk.tup + 0x0800_0000));
+        }
+    }
+    for (n, r) in &f.recs {
+        if r.ptr != 0 {
+            if let Some(l) = raw_r.get(n) {
+                out.push(l.to_string());
+                continue;
+            }
+        }
+        let mut l = format!(
+            "R {:x} {:x} {:x} {:x} {} {} {:x} {:x} {} {} {} {} {} {} a={}",
+            n, r.ptr, r.sn, r.w4, r.col, r.nrefs, r.fb, r.lb, r.ne, r.prio, r.ben, r.def, r.sk, r.skey, hexlist(&r.avail)
+        );
+        if let Some(x) = r.xidx {
+            l.push_str(&format!(" x={:x}", x));
+        }
+        if let Some((a, b)) = r.kval {
+            l.push_str(&format!(" k={},{}", a, b));
+        }
+        out.push(l);
+    }
+    for (c, s) in f.new.iter().enumerate() {
+        out.push(format!("N {} {}", c, hexlist(s)));
+    }
+    for (id, lp) in &f.loops {
+        out.push(format!("O {:x} {:x} {:x} e={} r={}", id, lp.up, lp.head, hexlist(&lp.exits), hexlist(&lp.refs)));
+    }
+    out
+}
+
+/// `rasim pieces --step IN.json OUT.json`: one split round on the given IL (the state at ColProcessSplitGlobregs:
+/// colours in the R lines, split points as S lines), parents `split`, numbers from `free` (top last) then `next`;
+/// writes {"lines": the IL after the round, "pieces": [[num, parent, site]], "free": .., "next": ..}.  The parents
+/// are pushed on the free list after the round (ascending, 3.6.9).
+pub fn step(inp: &str, outp: &str) {
+    let txt = std::fs::read_to_string(inp).unwrap_or_else(|e| super::die(&format!("{}: {}", inp, e)));
+    let s: StepIn = serde_json::from_str(&txt).unwrap_or_else(|e| super::die(&format!("{}: {}", inp, e)));
+    let b = bld(if s.build.is_empty() { "14.00" } else { &s.build });
+    let mut f = parse(&s.lines);
+    f.new = vec![Set::new(); 7];
+    // tuples and blocks an earlier --step made carry numbers from the same synthetic ranges: start above them
+    for blk in &f.b {
+        if blk.bb >= 0xe000_0000 && blk.bb < 0xf000_0000 {
+            f.next_bb = f.next_bb.max(blk.bb);
+        }
+        let tups = std::iter::once(blk.tup).chain(blk.it.iter().filter_map(|it| match it {
+            It::I { tup, .. } | It::Sp { tup, .. } => Some(*tup),
+            _ => None,
+        }));
+        for t in tups {
+            if (0xf000_0000..0xf800_0000).contains(&t) {
+                f.next_tup = f.next_tup.max(t);
+            }
+        }
+    }
+    let split: Set = s.split.iter().copied().filter(|n| f.recs.contains_key(n)).collect();
+    let mut free = s.free.clone();
+    let mut next = s.next;
+    let mut notes = vec![];
+    let pieces = {
+        let mut take = || match free.pop() {
+            Some(n) => n,
+            None => {
+                next += 1;
+                next - 1
+            }
+        };
+        split_round(&mut f, &split, 0, &mut take, &b, &mut notes)
+    };
+    for p in &split {
+        free.push(*p);
+    }
+    let lines = emit(&f, &s.lines);
+    let v = serde_json::json!({
+        "lines": lines,
+        "pieces": pieces.iter().map(|p| serde_json::json!([p.num, p.parent, p.site])).collect::<Vec<_>>(),
+        "free": free,
+        "next": next,
+        "notes": notes,
+    });
+    std::fs::write(outp, v.to_string()).unwrap_or_else(|e| super::die(&format!("{}: {}", outp, e)));
 }

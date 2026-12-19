@@ -3,7 +3,7 @@
 
 usage: lbench.py run CORPUS [--status matched,residual] [--sample N] [--seed S] [--max-size B] [--jobs J]
                             [--tag NAME] [--same-as RUNDIR] [--vas FILE [--flag WORD]] [--c2 BUILD]
-                            [--task lift|src|il2c|lift2il]
+                            [--task lift|src|il2c|lift2il] [--search N]
        lbench.py show RUNDIR                     the summary of one run
        lbench.py compare RUNDIR_A RUNDIR_B       what changed: per status counts, new and lost matches
 
@@ -11,7 +11,8 @@ CORPUS is a corpus file (tools/corpus.py; work/corpus/<name>.jsonl) or its name 
 --vas FILE runs exactly the rows whose VAs the file lists (whitespace separated hex; --status / --max-size / --flag
 narrow them, --sample N takes N of them); --c2 BUILD keeps only that compiler build's rows. --task src compiles each
 row's own source instead of the lifter's unit (checks the corpus; rows without a symbol get one from the corpus's
-resolver, its rule in the result's "how"). For each sampled function the lifter
+resolver, its rule in the result's "how"). --search N tries up to N rewrites of each near miss after the run
+(tools/nearmiss.py; the steps taken are the result's "search", the compiles its "search_n"). For each sampled function the lifter
 (w8_emit.emit_one) writes a self-contained unit from the original's machine code; it is compiled with the
 function's own compiler build (C2_BUILD) and flags and scored under spore-decomp's CI rule, with the corpus's mask
 and fixups (tools/ci/fingerprint.py::check):
@@ -81,7 +82,8 @@ def obj_function(obj, sym):
         starts = sorted(o for s_, o, _z in syms.values() if s_ == si and o > off)
         # trailing int3 dropped even when no symbol follows, as spore-decomp's fingerprint.py does (under /Gy a
         # function is alone in its section; cl's int3 after a noreturn call: M&B 0x40f776, a bare `throw;`)
-        mine = sec["data"][off:starts[0] if starts else len(sec["data"])].rstrip(b"\xcc")
+        import w8_diff
+        mine = w8_diff.unpad(sec["data"][off:starts[0] if starts else len(sec["data"])])
     # SECREL (11) and SECTION (10) give a section-relative constant (a thread-local variable's offset in .tls) that the
     # linker assigns: retail has no fixup there, and the value is not the compiler's. Returned apart, to be masked.
     rel = sorted({v - off for v, _s, t in sec["relocs"] if off <= v < off + len(mine) and t not in (10, 11)})
@@ -89,8 +91,25 @@ def obj_function(obj, sym):
     return mine, rel, mine_secrel, (off, len(sec["data"]))
 
 
+def thunk_sym(obj):
+    """The symbol a unit's `lbench-thunk <prefix>` comment names (il2c_lift.adjustor_thunk), or None. (cl writes a
+    user comment into a section the COFF reader skips: the file's bytes are searched.)"""
+    import coff
+    raw = open(obj, "rb").read()
+    if b"lbench-thunk " not in raw:
+        return None
+    pre = raw.split(b"lbench-thunk ", 1)[1].split(b"\0", 1)[0].decode("latin-1").strip()
+    try:
+        _secs, syms, _ = coff.parse_coff(obj, sizes=True)
+    except Exception:
+        return None
+    return next((n for n in syms if n.startswith(pre)), None)
+
+
 def score(obj, row, img, sym=None):
     import w8_diff
+    if sym is None and os.path.exists(obj):
+        sym = thunk_sym(obj)
     va, size = int(row["va"], 16), row["size"]
     if hasattr(w8_diff, "SIZE_HINT"):           # the row's size decides whether a trailing catch funclet is compared
         w8_diff.SIZE_HINT[va] = size
@@ -100,7 +119,7 @@ def score(obj, row, img, sym=None):
             secrel = w8_diff.SECREL.get(va, [])
     except RuntimeError:
         return dict(status="NO-SYMBOL")
-    mine = bytes(mine).rstrip(b"\xcc")         # fingerprint.py drops our trailing int3 whatever path found the bytes
+    mine = w8_diff.unpad(bytes(mine))          # fingerprint.py drops our trailing int3 whatever path found the bytes
     theirs = bytes(img.bytes_at(va, size))
     mask = corpusmod.unpack(row["mask"]) | {o + k for o in secrel for k in range(4)}
     n = min(len(mine), size)
@@ -117,6 +136,15 @@ def score(obj, row, img, sym=None):
     relmask = {r + k for r in rels for k in range(4)}
     stray = sorted(r for r in relmask if r < len(mine) and r not in mask)       # we relocate where retail has none
     bare = [o for o in row.get("fixups", []) if o not in set(rels)]             # a number where retail has an address
+    if bare:                                    # the fixup list is a guess (Spore's .reloc is stale): numbers in it
+        import lift2il
+        ce, num = lift2il.code_end(img), set()
+        for i in w8_diff.dis(theirs, va):
+            ops = i.operands
+            if ops and ops[-1].type == 2 and getattr(i, "imm_size", 0) == 4 and \
+                    lift2il.number_imm(i.mnemonic, ops[-1].imm & 0xFFFFFFFF, ce):
+                num.add(i.address + i.size - 4 - va)
+        bare = [o for o in bare if o not in num]
     # a rel32 call or jump that leaves the function is masked, but ours must reach it through a relocation too: raw
     # bytes there (`_emit`, a transcription) are a fixed displacement, not a call to a name (2026-11-25: five _emit
     # slices scored MATCH here that spore-decomp's check.py rejects)
@@ -205,7 +233,7 @@ def pick_symbol(obj, r, img, found):
             mine, rels, _sr, _sp = obj_function(obj, s)
         except RuntimeError:
             continue
-        mine = bytes(mine).rstrip(b"\xcc")
+        mine = bytes(mine)                     # (obj_function dropped the int3)
         rm = {o + k for o in rels for k in range(4)}
         d = sum(1 for i in range(min(len(mine), size)) if i not in mask and i not in rm and theirs[i] != mine[i])
         d += abs(len(mine) - size)
@@ -302,11 +330,298 @@ def run_il2c(a, corp, rows, outdir):
         got = list(ex.map(job, rows))
     print("  c2 %s: %d functions in %.0f s" % (rows[0]["c2"] if rows else "-", len(rows), time.time() - t0),
           file=sys.stderr)
-    return [dict(va=r["va"], size=r["size"], fstatus=r["status"], c2=r["c2"], **g) for r, g in zip(rows, got)]
+    return [dict(va=r["va"], size=r["size"], fstatus=r["status"], flags=r["flags"], c2=r["c2"], **g) for r, g in zip(rows, got)]
 
 
 def r_c2(rs):
     return rs[0]["c2"]
+
+
+_LIFT = {}
+
+
+class EmitTimeout(BaseException):
+    """(Not an Exception: the rules' `except Exception: continue` took the one alarm and the lift then had no limit.)"""
+
+
+def _lift_init(head, rows, lift2il, timeout, corpus_path_):
+    """A lifting process's state (run_group): the image and every row's mask."""
+    import signal, w8_emit
+
+    def _alarm(_sig, _frm):
+        raise EmitTimeout()
+    signal.signal(signal.SIGALRM, _alarm)
+    w8_emit.MASKS = {int(r["va"], 16): corpusmod.unpack(r["mask"]) for r in rows}
+    eimg = w8_emit.Image(head["image"])
+    if lift2il and os.environ.get("L2C_INLINE") == "1":   # opt-in: measured no gain (lift2il.md)
+        import il2c_lift                          # the project's byte-exact leaf callees, re-inlined where the
+        il2c_lift.INLINE_DB = il2c_lift.inline_db_for(corpusmod.Corpus(corpus_path_), eimg)   # original inlined them
+    _LIFT.update(eimg=eimg, lift2il=lift2il, timeout=timeout)
+    if lift2il and os.environ.get("L2C_AUDIT"):   # what the lifter hides, recorded per function (liftaudit.py)
+        import liftaudit
+        liftaudit.install()
+
+
+def _lift_row(r):
+    """(a result dict when the lift failed, else None; the unit's text; (goto shapes, [(strategy, text)]) or None)."""
+    import signal, w8_emit
+    va = int(r["va"], 16)
+    gv, t0 = None, time.time()
+    if _LIFT["lift2il"]:
+        import il2c_lift
+        il2c_lift._SOFAR[0] = None
+    signal.alarm(_LIFT["timeout"])                # one function's lifting may not stall the run (2026-11-25: a quadratic pass)
+    try:
+        if _LIFT["lift2il"]:                      # bytes -> full IL at Lower's entry (lift2il) -> C++ (il2c)
+            import il2c_lift
+            text, _lf = il2c_lift.unit(_LIFT["eimg"], va, r["size"], corpusmod.unpack(r["mask"]), flags=r["flags"])
+            if getattr(_lf, "goto_shapes", None):
+                gv = (_lf.goto_shapes, _lf.goto_variants)
+            elif getattr(_lf, "alt_variants", None):
+                gv = ([], _lf.alt_variants)
+        else:
+            text, _fn = w8_emit.emit_one(_LIFT["eimg"], va, r["size"])
+    except EmitTimeout:
+        got = il2c_lift._SOFAR[0] if _LIFT["lift2il"] else None
+        if got and got[0] == va and got[1]:       # the versions there were by then count
+            return None, got[1][0][1], (got[2] or [], list(got[1]))
+        return dict(status="TIMEOUT", err="lifting took over %d s" % _LIFT["timeout"]), None, None
+    except Exception as e:                        # the lifter's own failures are a result, not a crash
+        st = "UNSUPPORTED" if type(e).__name__ == "Unsupported" else "EMIT-ERROR"
+        if st == "UNSUPPORTED" and str(e).startswith("EH funclet"):
+            st = "FRAGMENT"                       # an unwind funclet: no function, cl emits it with its parent
+        return dict(status=st, err="%s: %s" % (type(e).__name__, str(e)[:120])), None, None
+    finally:
+        signal.alarm(0)
+        if os.environ.get("L2C_AUDIT") and _LIFT["lift2il"]:
+            import liftaudit
+            liftaudit.save(r["va"], time.time() - t0, locals().get("text"), gv, repr(sys.exc_info()[1]))
+    return None, text, gv
+
+
+_BUILD = {}
+VARIANT_BUDGET = float(os.environ.get("L2C_VARIANT_BUDGET", "60"))   # seconds of variants per row
+
+
+def _ranked(vs):
+    """The variants in the order they are tried. L2C_VARIANT_RANK=FILE (JSON name -> rows it matched elsewhere, from
+    tools/vrank.py): the most-winning first, the lifter's own order among ties; L2C_VARIANT_MIN=N also leaves out the
+    variants with fewer than N wins."""
+    path = os.environ.get("L2C_VARIANT_RANK")
+    if not path:
+        return vs
+    if "rank" not in _BUILD:
+        _BUILD["rank"] = json.load(open(path))
+    rank, lo = _BUILD["rank"], int(os.environ.get("L2C_VARIANT_MIN", "0"))
+    return sorted((v for v in vs if rank.get(v[0], 0) >= lo), key=lambda v: -rank.get(v[0], 0))
+
+
+def _build_init(corpus_path):
+    _BUILD["img"] = corpusmod.Corpus(corpus_path).image()
+
+
+def _build_row(w):
+    """_build_row1, a failure of which is its row's result and not the run's end."""
+    try:
+        got = _build_row1(w)
+        return _search_row(w, *got) if os.environ.get("L2C_SEARCH", "0") != "0" else got
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return w[0]["va"], dict(status="EMIT-ERROR", err="scoring: %s: %s" % (type(e).__name__, str(e)[:100])), None
+
+
+def _build_row1(w):
+    """Compile and score one lifted row: (va, result, the text kept when it is a variant's, else None). A lift with
+    variants (goto-free rewrites, alternative readings: lift2il.md "No goto") is compiled in their order until one
+    matches, else the closest is kept; a lift with gotos and no match is UNSUPPORTED unless L2C_ALLOWGOTO=1."""
+    import w8_score
+    r, (p, fl, tag), gv, name = w
+    img = _BUILD["img"]
+    obj, log = w8_score.compile_one((p, fl, tag))
+    if obj is None:
+        lines = (log or "").strip().splitlines()
+        err = next((l.strip() for l in lines if " error " in l), lines[0] if lines else "cl failed")
+        first = dict(status="CL-ERROR", err=err[:160])
+    else:
+        first = score(obj, r, img)
+    if gv is None:
+        if os.environ.get("L2C_MATRIX") == "1":
+            _matrix(w, first, [("plain", open(p).read().rstrip("\n"))])
+        return r["va"], first, None
+    shapes, vs = gv
+    best = (first, vs[0][0], vs[0][1])
+    if os.environ.get("L2C_MATRIX") == "1":
+        _matrix(w, first, vs)
+    tried = [(first, vs[0][0], vs[0][1])] if first.get("status") == "DIFF" else []
+    ntried, t0, clerr = 1, time.time(), []
+    if obj is None:
+        clerr.append([vs[0][0], first["err"][-140:]])
+    early = float(os.environ.get("L2C_EARLY_INS", "0"))   # first form this far off (% of instructions aligned): stop
+    if os.environ.get("L2C_MATRIX") != "1" and first.get("status") != "MATCH" and \
+            not (first.get("status") == "DIFF" and (first.get("ins") or 0) < early):
+        for vname, text in _ranked(vs[1:]):
+            if time.time() - t0 > VARIANT_BUDGET:
+                break                             # (0070aed0: 30 s a variant, each an internal error of cl's)
+            vt = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
+            pv = p[:-4] + ".%s.cpp" % vname
+            with open(pv, "w") as f:
+                f.write(text + "\n")
+            obj, _log = w8_score.compile_one((pv, fl, vt))
+            os.remove(pv)
+            ntried += 1
+            if obj is None:                       # (which forms cl refuses, and why: a rewrite's bug shows nowhere else)
+                clerr.append([vname, next((l.split(": ", 1)[-1].strip()[:140] for l in (_log or "").splitlines()
+                                           if " error " in l), "cl failed")])
+                continue
+            sc = score(obj, r, img)
+            if sc["status"] == "DIFF":
+                tried.append((sc, vname, text))
+            if sc["status"] == "MATCH" or best[0].get("status") != "DIFF" or \
+                    sc.get("bdiff", 1 << 30) < best[0].get("bdiff", 1 << 30):
+                best = (sc, vname, text)
+            if sc["status"] == "MATCH":
+                break
+    if best[0].get("status") != "MATCH" and tried and float(os.environ.get("L2C_SECOND", "40")) > 0 and \
+            "/Od" not in fl.split() and r["size"] <= 4000:
+        import second                             # the readings on the closest versions (second.py)
+
+        def comp(text):
+            vt = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
+            pv = p[:-4] + ".second.cpp"
+            with open(pv, "w") as f:
+                f.write(text + "\n")
+            obj, _log = w8_score.compile_one((pv, fl, vt))
+            os.remove(pv)
+            return score(obj, r, img) if obj else None
+        got, n2, extra = None, 0, None
+        if os.environ.get("L2C_REGFIX2", "1") == "1":
+            import regfix2                        # forms for a register or a slot that is another one, on the closest
+            va_ = int(r["va"], 16)
+            got, n2 = regfix2.closest(tried, va_, comp, img.bytes_at(va_, r["size"]))
+        if not got and os.environ.get("L2C_SCHED2", "1") == "1":
+            import schedfix2
+            ins = schedfix2.disasm(bytes(img.bytes_at(int(r["va"], 16), r["size"])), int(r["va"], 16))
+            extra = lambda t: schedfix2.forms(t, ins)
+        if not got:
+            got, n3, _pool = second.climb(tried, int(r["va"], 16), comp, float(os.environ.get("L2C_SECOND", "40")), extra=extra)
+            n2 += n3
+        ntried += n2
+        if got:
+            best = got
+    x = dict(best[0], goto=shapes, variant=best[1], nvariants=len(vs), ntried=ntried, vsecs=round(time.time() - t0, 1),
+             first_ins=first.get("ins"), first_bdiff=first.get("bdiff"))     # what early stopping / ordering is chosen from
+    if clerr:
+        x["clerr"] = clerr
+    if best[0].get("status") != "MATCH" and shapes and os.environ.get("L2C_ALLOWGOTO") != "1":
+        x["result"] = x.get("status")
+        x["status"] = "UNSUPPORTED"
+        x["err"] = "goto (%s): no goto-free form matches" % ", ".join(sorted(set(shapes)))
+    return r["va"], x, best[2]
+
+
+def _matrix(w, first, vs):
+    """L2C_MATRIX=1: every variant of a row and the nested (l2c_nest) / folded (foldtmp) forms of its first ones
+    compiled, none stopping at a match -> OUT/matrix/VA.json.gz [[name, status, bytes that differ, text], ..]: what each
+    form would score as the lift's own text, for choosing the default."""
+    import gzip, foldtmp, l2c_nest, w8_score
+    r, (p, fl, _tag), _gv, name = w
+    img, va = _BUILD["img"], int(r["va"], 16)
+    todo, extra = list(vs), []
+    for n_, t_ in vs[:8]:
+        for how, fn in (("nest", l2c_nest.nest), ("nargs", lambda t: l2c_nest.nest(t, "args")),
+                        ("fold", lambda t: foldtmp.fold(t, "all")), ("tests", lambda t: foldtmp.fold(t, "call")),
+                        ("nf", lambda t: foldtmp.fold(l2c_nest.nest(t) or t, "all"))):
+            try:
+                x = fn(t_)
+            except Exception:
+                x = None
+            if x:
+                extra.append((n_ + ">" + how, x))
+    out, seen, t0 = [[vs[0][0], first.get("status"), first.get("bdiff"), vs[0][1]]], {vs[0][1].strip(): 0}, time.time()
+    for vname, text in todo[1:] + extra:
+        if text.strip() in seen:
+            k = seen[text.strip()]
+            out.append([vname, "=", k, None])
+            continue
+        if time.time() - t0 > float(os.environ.get("L2C_MATRIX_S", "120")):
+            out.append([vname, "LATE", None, None])
+            continue
+        seen[text.strip()] = len(out)
+        pv = p[:-4] + ".mx%d.cpp" % len(out)
+        with open(pv, "w") as f:
+            f.write(text + "\n")
+        vt = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
+        obj, _log = w8_score.compile_one((pv, fl, vt))
+        os.remove(pv)
+        sc = score(obj, r, img) if obj else dict(status="CL-ERROR")
+        out.append([vname, sc["status"], sc.get("bdiff"), text])
+    d = os.path.join(os.path.dirname(os.path.dirname(p)), "matrix")
+    os.makedirs(d, exist_ok=True)
+    with gzip.open(os.path.join(d, r["va"] + ".json.gz"), "wt") as f:
+        json.dump(out, f)
+
+
+def _search_row(w, va_, x, text):
+    """_build_row's result taken further (--search N): a near miss's text through nearmiss.improve."""
+    import nearmiss, w8_score
+    r, (p, fl, _tag), gv, name = w
+    if x.get("status") not in ("DIFF", "UNSUPPORTED") or "bdiff" not in x:
+        return va_, x, text
+    img, va = _BUILD["img"], int(r["va"], 16)
+
+    def comp(t):
+        tag = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + t).encode()).hexdigest()[:12]
+        pv = p[:-4] + ".nm_%s.cpp" % tag[3:]
+        with open(pv, "w") as f:
+            f.write(t + "\n")
+        obj, _log = w8_score.compile_one((pv, fl, tag))
+        os.remove(pv)
+        return obj
+    try:
+        t, sc, steps, n = nearmiss.improve(text if text is not None else open(p).read().rstrip("\n"), va, r["size"],
+                                           bytes(img.bytes_at(va, r["size"])), corpusmod.unpack(r["mask"]), comp,
+                                           lambda o: score(o, r, img), int(os.environ["L2C_SEARCH"]),
+                                           max_dist=int(os.environ.get("L2C_SEARCH_DIST", "24")),
+                                           starts=[t_ for _n, t_ in gv[1]] if gv else (), fast="/fp:fast" in fl)
+    except Exception as ex:                       # the search's own failure leaves the row as it was
+        return va_, dict(x, search_err="%s: %s" % (type(ex).__name__, str(ex)[:120])), text
+    if not steps or not sc:
+        return va_, dict(x, search_n=n), text
+    keep = {k: x[k] for k in ("goto", "variant", "nvariants", "err", "ntried", "vsecs", "first_ins", "first_bdiff") if k in x}
+    if sc["status"] == "MATCH":
+        keep.pop("err", None)
+    elif x["status"] == "UNSUPPORTED":
+        sc = dict(sc, status="UNSUPPORTED", result=sc["status"])
+    return va_, dict(keep, **dict(sc, search=steps, search_n=n)), t
+
+
+def _mem_jobs(per_gb=3.0):
+    """How many lift workers fit in memory: each loads the corpus and its image (2.7 GB for Spore's 89,000 rows)."""
+    try:
+        kb = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemAvailable:"))
+    except (OSError, StopIteration):
+        return 1 << 30                            # (macOS: no /proc; the laptop and Mac runs are small)
+    return max(1, int(kb / 1048576 / per_gb))
+
+
+def _watched(it, work, limit=600):
+    """A pool's results, until none comes for `limit` seconds: a worker the system killed (out of memory) loses its
+    row and mp.Pool then waits forever. The rows left are reported TIMEOUT."""
+    import multiprocessing as mp
+    left = {w[0]["va"] for w in work}
+    while left:
+        try:
+            r = it.next(limit)
+        except StopIteration:
+            return
+        except mp.TimeoutError:
+            break
+        left.discard(r[0])
+        yield r
+    for va in sorted(left):
+        print("  no result for %s (its worker died or hung)" % va, flush=True)
+        yield va, dict(status="TIMEOUT", err="its worker died or hung"), None
 
 
 def run_group(a, corp, rows, outdir):
@@ -315,47 +630,49 @@ def run_group(a, corp, rows, outdir):
     if getattr(a, "task", "lift") == "il2c":
         return run_il2c(a, corp, rows, outdir)
     lift2il = getattr(a, "task", "lift") == "lift2il"
-    import w8_emit, w8_score
+    import w8_score
     img = corp.image()
-    w8_emit.MASKS = {int(r["va"], 16): corpusmod.unpack(r["mask"]) for r in rows}
-    eimg = w8_emit.Image(corp.head["image"])
-    if lift2il and os.environ.get("L2C_INLINE") == "1":   # opt-in: measured no gain (lift2il.md)
-        import il2c_lift                          # the project's byte-exact leaf callees, re-inlined where the
-        il2c_lift.INLINE_DB = il2c_lift.inline_db_for(corp, eimg)   # original inlined them (inline_sites)
+    import flagfix                                # a row's flags as its own code shows them (/arch:SSE, /EHsc, /GS-)
+    for r in rows:
+        if r["status"] not in ("matching", "matched"):
+            r["flags"] = flagfix.fix(r["flags"], bytes(img.bytes_at(int(r["va"], 16), r["size"])), int(r["va"], 16),
+                                     r["c2"])
     srcdir = os.path.join(outdir, "src")
     os.makedirs(srcdir, exist_ok=True)
     tasks, res = [], {}
     gvar = {}                                     # va -> (goto shapes, [(strategy, text)]): lift2il.md "No goto"
-    import signal
-
-    class EmitTimeout(Exception):
-        pass
-
-    def _alarm(_sig, _frm):
-        raise EmitTimeout()
-    signal.signal(signal.SIGALRM, _alarm)
-    for r in rows:
-        va = int(r["va"], 16)
-        signal.alarm(a.emit_timeout)              # one function's lifting may not stall the run (2026-11-25: a quadratic pass)
-        try:
-            if lift2il:                           # bytes -> full IL at Lower's entry (lift2il) -> C++ (il2c)
-                import il2c_lift
-                text, _lf = il2c_lift.unit(eimg, va, r["size"], corpusmod.unpack(r["mask"]), flags=r["flags"])
-                if getattr(_lf, "goto_shapes", None):
-                    gvar[r["va"]] = (_lf.goto_shapes, _lf.goto_variants)
-                elif getattr(_lf, "alt_variants", None):
-                    gvar[r["va"]] = ([], _lf.alt_variants)
-            else:
-                text, _fn = w8_emit.emit_one(eimg, va, r["size"])
-        except EmitTimeout:
-            res[r["va"]] = dict(status="TIMEOUT", err="lifting took over %d s" % a.emit_timeout)
+    lj = min(a.jobs, _mem_jobs())
+    if lj > 1 and len(rows) > lj:                 # lifting is plain CPU: one process per job (it was over half a run)
+        import multiprocessing as mp
+        pool = mp.get_context("spawn").Pool(lj, _lift_init, (corp.head, rows, lift2il, a.emit_timeout, a.corpus),
+                                            maxtasksperchild=500)
+        # biggest first, one at a time: a big function's minute does not end the run alone
+        order = sorted(range(len(rows)), key=lambda k: -rows[k]["size"])
+        it, got = pool.imap(_lift_row, [rows[k] for k in order], chunksize=1), {}
+        for k in order:                           # a worker the system killed loses its row and imap waits forever
+            try:                                  # (sw1212 at 30 jobs: 30 x 2.7 GB on a 61 GB box, out of memory)
+                got[k] = it.next(max(600, 3 * a.emit_timeout))
+            except mp.TimeoutError:
+                break
+        lost = [k for k in order if k not in got]
+        for k in lost:
+            print("  no lift for %s (its worker died or hung)" % rows[k]["va"], flush=True)
+            got[k] = (dict(status="TIMEOUT", err="its lift worker died or hung"), None, None)
+        if lost:
+            pool.terminate()
+        else:
+            pool.close()
+        pool.join()
+        lifted = [got[k] for k in range(len(rows))]
+    else:
+        _lift_init(corp.head, rows, lift2il, a.emit_timeout, a.corpus)
+        lifted = map(_lift_row, rows)
+    for r, (bad, text, gv) in zip(rows, lifted):
+        if bad is not None:
+            res[r["va"]] = bad
             continue
-        except Exception as e:                    # the lifter's own failures are a result, not a crash
-            st = "UNSUPPORTED" if type(e).__name__ == "Unsupported" else "EMIT-ERROR"
-            res[r["va"]] = dict(status=st, err="%s: %s" % (type(e).__name__, str(e)[:120]))
-            continue
-        finally:
-            signal.alarm(0)
+        if gv is not None:
+            gvar[r["va"]] = gv
         p = os.path.join(srcdir, r["va"] + ".cpp")
         with open(p, "w") as f:
             f.write(text + "\n")
@@ -363,53 +680,30 @@ def run_group(a, corp, rows, outdir):
         tag = "lb_" + hashlib.md5((corp.name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
         tasks.append((r, (p, fl, tag)))
     t0 = time.time()
-    with ThreadPoolExecutor(a.jobs) as ex:
-        built = list(ex.map(lambda t: w8_score.compile_one(t[1]), tasks))
-    for (r, _t), (obj, log) in zip(tasks, built):
-        if obj is None:
-            lines = (log or "").strip().splitlines()
-            err = next((l.strip() for l in lines if " error " in l), lines[0] if lines else "cl failed")
-            res[r["va"]] = dict(status="CL-ERROR", err=err[:160])
-        else:
-            res[r["va"]] = score(obj, r, img)
-    # the lift had a goto: its first structured rewrite was compiled; the others are tried until one matches, and
-    # when none does the row is UNSUPPORTED (no goto-free form matches), its closest rewrite kept as the draft
-    retry = [(r, t_) for r, t_ in tasks if r["va"] in gvar]
-
-    def variants_of(rt):
-        r, (p, fl, _tag) = rt
-        shapes, vs = gvar[r["va"]]
-        best = (res[r["va"]], vs[0][0], vs[0][1])
-        if res[r["va"]].get("status") != "MATCH":
-            for name, text in vs[1:]:
-                tag = "lb_" + hashlib.md5((corp.name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
-                pv = p[:-4] + ".%s.cpp" % name
-                with open(pv, "w") as f:
-                    f.write(text + "\n")
-                obj, _log = w8_score.compile_one((pv, fl, tag))
-                os.remove(pv)
-                if obj is None:
-                    continue
-                sc = score(obj, r, img)
-                if sc["status"] == "MATCH" or best[0].get("status") != "DIFF" or \
-                        sc.get("bdiff", 1 << 30) < best[0].get("bdiff", 1 << 30):
-                    best = (sc, name, text)
-                if sc["status"] == "MATCH":
-                    break
-        return r, shapes, best
-    with ThreadPoolExecutor(a.jobs) as ex:
-        for r, shapes, (sc, name, text) in ex.map(variants_of, retry):
-            with open(os.path.join(srcdir, r["va"] + ".cpp"), "w") as f:
+    # one process per job compiles a row's variants and scores them: scoring is Python (disassembly, alignment), and
+    # in threads a 5,000-row run was bound by one core (2026-12-10: load 4 of 16)
+    work = [(r, t_, gvar.get(r["va"]), corp.name) for r, t_ in tasks]
+    os.environ["L2C_SEARCH"] = str(getattr(a, "search", 0) or os.environ.get("L2C_SEARCH", "0"))
+    work.sort(key=lambda w: -(w[0]["size"] * (len(w[2][1]) if w[2] else 1)))
+    if a.jobs > 1 and len(work) > a.jobs:
+        import multiprocessing as mp
+        pool = mp.get_context("spawn").Pool(a.jobs, _build_init, (a.corpus,), maxtasksperchild=400)
+        built = _watched(pool.imap_unordered(_build_row, work, chunksize=1), work)
+    else:
+        pool = None
+        _build_init(a.corpus)
+        built = map(_build_row, work)
+    for va_, x, text in built:
+        if text is not None:
+            with open(os.path.join(srcdir, va_ + ".cpp"), "w") as f:
                 f.write(text + "\n")
-            x = dict(sc, goto=shapes, variant=name, nvariants=len(gvar[r["va"]][1]))
-            if sc.get("status") != "MATCH" and shapes:
-                x["result"] = x.get("status")
-                x["status"] = "UNSUPPORTED"
-                x["err"] = "goto (%s): no goto-free form matches" % ", ".join(sorted(set(shapes)))
-            res[r["va"]] = x
+        res[va_] = x
+    if pool is not None:
+        pool.terminate()
+        pool.join()
     out = []
     for r in rows:
-        x = dict(va=r["va"], size=r["size"], fstatus=r["status"], c2=r["c2"], **res[r["va"]])
+        x = dict(va=r["va"], size=r["size"], fstatus=r["status"], flags=r["flags"], c2=r["c2"], **res[r["va"]])
         out.append(x)
     print("  c2 %s: %d functions in %.0f s" % (r["c2"], len(rows), time.time() - t0), file=sys.stderr)
     return out
@@ -449,7 +743,7 @@ def cmd_run(a):
     for b in builds:                              # msvc.py picks its toolchain at import: one process per build
         env = dict(os.environ, C2_BUILD=c2_name(b))
         argv = [sys.executable, os.path.abspath(__file__), "run", a.corpus, "--c2", b, "--out", outdir, "--task", a.task,
-                "--emit-timeout", str(a.emit_timeout),
+                "--emit-timeout", str(a.emit_timeout), "--search", str(a.search),
                 "--jobs", str(a.jobs), "--same-as-list", os.path.join(outdir, "selection.json")]
         subprocess.run(argv, env=env, check=True)
     hashes = {lifter_hash()}
@@ -479,15 +773,18 @@ def cmd_run(a):
 def emitter_state():
     """(commit of the last change to the lifters, True when they have uncommitted edits): a run of a half-edited emitter
     is not comparable with anything (2026-11-25: band1c measured a rule that was reverted before its commit)."""
-    files = ["tools/w8_emit.py", "tools/lift2il.py", "tools/il2c_lift.py", "tools/il2c_od.py", "tools/il2c.py", "tools/w8_diff.py",
-             "tools/w8_score.py"]
+    files = ["tools/nearmiss.py", "tools/w8_emit.py", "tools/lift2il.py", "tools/il2c_lift.py", "tools/il2c_od.py", "tools/il2c.py", "tools/w8_diff.py",
+             "tools/w8_score.py", "tools/degoto.py", "tools/branchform.py", "tools/structfix.py", "tools/argref.py", "tools/second.py", "tools/regfix2.py", "tools/schedfix2.py", "tools/firstpick.py", "tools/structfix2.py", "tools/regcallee.py",
+             "tools/nullout.py", "tools/c89.py", "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py"]
     head = subprocess.run(["git", "log", "-1", "--format=%h", "--"] + files, cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--"] + files, cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip())
     return head, dirty
 
 
-LIFTER_FILES = ["w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c_od.py", "il2c.py", "w8_diff.py", "w8_score.py", "lift.py"]
+LIFTER_FILES = ["nearmiss.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c_od.py", "il2c.py", "w8_diff.py", "w8_score.py", "lift.py",
+                "degoto.py", "branchform.py", "structfix.py", "argref.py", "second.py", "regfix2.py", "nullout.py", "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py",
+                "c89.py", "grown.py", "eh_scopes.py", "flagfix.py", "gotofix2.py", "copyfix2.py"]
 
 
 def lifter_hash():
@@ -522,7 +819,7 @@ def summarize(rows):
         c = collections.Counter(r["status"] for r in rs)
         d = [r for r in rs if r["status"] == "DIFF"]
         med = lambda xs: sorted(xs)[len(xs) // 2] if xs else None
-        out[st] = dict(n=len(rs), **{k: c.get(k, 0) for k in ("MATCH", "DIFF", "CL-ERROR", "EMIT-ERROR", "NO-SYMBOL", "NO-SOURCE", "UNSUPPORTED", "TIMEOUT")},
+        out[st] = dict(n=len(rs), **{k: c.get(k, 0) for k in ("MATCH", "DIFF", "CL-ERROR", "EMIT-ERROR", "NO-SYMBOL", "NO-SOURCE", "UNSUPPORTED", "FRAGMENT", "TIMEOUT")},
                        match_pct=round(100.0 * c.get("MATCH", 0) / max(1, len(rs)), 2),
                        med_ins=med([r["ins"] for r in d]), med_bdiff=med([r["bdiff"] for r in d]),
                        short=sum(1 for r in d if r["osz"] * 2 < r["size"]),
@@ -546,6 +843,8 @@ def show(summ):
             s["med_bdiff"], s["short"], s["same_size"], s["near"]))
         if s.get("cls"):
             print("  %-20s   " % "" + "  ".join("%s %d" % kv for kv in s["cls"].items()))
+        if st == "all" and s.get("FRAGMENT"):
+            print("  %d of the %d are EH cleanup fragments, not functions (FRAGMENT)" % (s["FRAGMENT"], s["n"]))
         b = s.get("biggest") or {}
         if st == "all" and b.get("any"):
             x, y = b["any"], b.get("branching")
@@ -602,6 +901,8 @@ def main():
     r.add_argument("--task", choices=["lift", "src", "il2c", "lift2il"], default="lift",
                    help="lift: the lifter's unit; src: the function's own source (checks the corpus, classifies its misses)")
     r.add_argument("--emit-timeout", type=int, default=60, help="seconds one function's lifting may take (TIMEOUT)")
+    r.add_argument("--search", type=int, default=0, metavar="N", help="lift2il: up to N more compiles on each near "
+                   "miss, the rewrites its diff suggests (tools/nearmiss.py; 0: off, 12 is a good bound)")
     r.add_argument("--bands", action="store_true", help="sample per (status, size band): <=64, 65-256, 257-1K, >1K")
     r.add_argument("--tag")
     r.add_argument("--out")

@@ -10,8 +10,9 @@
 The executable and index are --binary / --index (or LIFT64_BINARY / LIFT64_INDEX) as for lift2il64. `make` picks from
 the index (or .pdata), or from --from LIST, a JSON list of [address, size] (e.g. the functions still open in a
 project). A bench is work/lbench64/NAME.json; a run writes work/lbench64/NAME.TAG.json (one row per function), so
-two runs compare row by row, on the local checker (x64check)."""
-import argparse, collections, json, os, random, sys, time
+two runs compare row by row, on the local checker (x64check). Compile results are cached by the lifted text
+(work/lbench64/cache; LBENCH_NOCACHE=1 to skip), so a rerun compiles only the functions a change touched."""
+import argparse, collections, hashlib, json, os, random, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -31,6 +32,31 @@ def make(name, lo, hi, count, seed, src=None):
     print(len(fs[:count]), "functions")
 
 
+CACHE = os.path.join(WORK, "cache")
+
+
+def cached_check(va, size, text, work, fl, sets=None):
+    """L.check, remembered by the C++ text, flags, address, size and compiler command (work/lbench64/cache): a run
+    compiles only the functions whose lifted text changed since any earlier run. LBENCH_NOCACHE=1 skips it."""
+    if os.environ.get("LBENCH_NOCACHE") == "1":
+        return L.check(va, size, text, work, [fl])
+    h = hashlib.sha1(json.dumps([va, size, fl, os.environ.get("C2_CL64", ""), sorted((sets or {}).items()), text]).encode()).hexdigest()
+    path = os.path.join(CACHE, h[:2], h + ".json")
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        pass
+    r = L.check(va, size, text, work, [fl])
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".%d" % os.getpid()
+        json.dump(r, open(tmp, "w"))
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        pass
+    return r
+
+
 def _one(args):
     """One function: the lifter's first `vs` variants under the first two flag sets, the best result with metrics."""
     va, entry, work, binary, index, sets, vs = args
@@ -45,7 +71,7 @@ def _one(args):
     best = None
     for o, text in variants:
         for fl in L.flag_sets(va, entry)[:2]:
-            r = L.check(va, entry["size"], text, work, [fl])
+            r = cached_check(va, entry["size"], text, work, fl, sets)
             m = r.get("metrics") or {}
             r = dict(status=r["status"], edits=m.get("edits"), shape=m.get("edits_noreg"), mapcost=m.get("mapcost"),
                      n=m.get("n_orig"), ops=(m.get("ops") or [])[:20], flags=fl, opts=o,
@@ -99,7 +125,7 @@ def run(name, tag, jobs, vs, sets, laptop=False):
             setattr(L, k, v)
         rows = run_laptop(fs, idx, vs)
     else:
-        with ProcessPoolExecutor(min(jobs, 6)) as ex:
+        with ProcessPoolExecutor(min(jobs, 8)) as ex:
             for k, r in ex.map(_one, args):
                 rows[k] = r
     json.dump(rows, open(os.path.join(WORK, "%s.%s.json" % (name, tag)), "w"), indent=0)

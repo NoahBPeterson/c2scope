@@ -21,6 +21,13 @@ SIZE_HINT = {}      # va -> the retail size: keep the catch blocks when the corp
 SECREL = {}       # va -> the SECREL / SECTION relocation offsets of our function (set by ours_bytes)
 
 
+def unpad(code):
+    """`code` without its trailing int3 bytes, but with the 0xCC that is the distance of a last short jump (Spore
+    00df5e50 ends `jmp -0x34`, `EB CC`: cut off, it never matched)."""
+    out = code.rstrip(b"\xcc")
+    return code[:len(out) + 1] if out[-1:] == b"\xeb" and len(code) > len(out) else out
+
+
 def ours_bytes(obj, va):
     """Our function's bytes in the object, and the start offsets of its relocations (for masking)."""
     secs, syms, _ = parse_coff(obj, sizes=True)
@@ -45,7 +52,7 @@ def ours_bytes(obj, va):
                 starts = sorted(o for n2, (s_, o, sz2) in syms.items() if s_ == si and o > off and
                                 not (hint and n2.startswith("__catch$" + nm) and o < off + hint))
                 mine = sec["data"][off:starts[0] if starts else len(sec["data"])]
-                mine = mine.rstrip(b"\xcc")       # padding, or the int3 cl puts after a noreturn call (a row's
+                mine = unpad(mine)       # padding, or the int3 cl puts after a noreturn call (a row's
                 #                                    size ends at the call: M&B 0x40f776, `throw;`)
                 if hint and len(mine) > hint and any(n2.startswith("__catch$" + nm) for n2 in syms):
                     mine = mine[:hint]             # the row counts the catch blocks (15.00: `__catch$` symbols)
@@ -118,7 +125,7 @@ def main():
         starts = sorted(o for s_, o, sz2 in syms.values() if s_ == si and o > off)
         mine = sec["data"][off:starts[0] if starts else len(sec["data"])]
         if starts:
-            mine = mine.rstrip(b"\xcc")
+            mine = unpad(mine)
     orig = Orig()
     theirs, rmask = orig.bytes_and_mask(va, len(mine))
     cmp_mask = mask | rmask

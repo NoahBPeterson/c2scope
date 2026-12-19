@@ -1042,7 +1042,7 @@ def selfcheck(src, flags="/Od /Ob1 /MD /Gy /TP /EHsc", only=()):
             continue
         p = os.path.join(scratch, "gen_%s.cpp" % hashlib.md5(nm.encode()).hexdigest()[:8])
         # a lift that had a goto: its structured rewrites in order until one matches (lift2il.md "No goto")
-        cands = [t_ for _n, t_ in getattr(_lf, "goto_variants", [])] or [text]
+        cands = [t_ for _n, t_ in getattr(_lf, "goto_variants", None) or getattr(_lf, "alt_variants", None) or []] or [text]
         for text in cands:
             open(p, "w").write(text)
             o2, log2 = w8_score.compile_one((p, flags, "odg_" + hashlib.md5(text.encode()).hexdigest()[:10]))
@@ -1180,6 +1180,45 @@ SWTEMPS = set()
 SWIF = re.compile(r"^(\s*)if \((.*)\) (goto L\w+;|\{)$")
 
 
+def od_unnest_switch(body, temps):
+    """`T = e;` and the nested ifs on a switch's temporary T that il2c's structuring made of `cmp [T], K; je L`
+    back to `if (T == K) goto L;`, the form od_switch reads."""
+    lines = body.split("\n")
+    n = 0
+    for T in temps:
+        k = next((x for x, l in enumerate(lines) if re.match(r"^\s+%s = " % T, l)), None)
+        while k is not None and k < len(lines):
+            m = re.match(r"^(\s+)if \((\(*%s\)*) != ([^{]*)\) \{$" % T, lines[k])
+            if not m:
+                k += 1
+                continue
+            ind = m.group(1)
+            e = _close(lines, k)
+            if e is None or e < 0:
+                break
+            el = next((q for q in range(k + 1, e) if lines[q] == ind + "} else {"), None)
+            if el is None and lines[e] != ind + "}":
+                break
+            n += 1
+            L, E = "L5c%04x" % (n * 2), "L5c%04x" % (n * 2 + 1)
+            ded = lambda ls: [l[4:] if l.strip() else l for l in ls]
+            out = ["%sif (%s == %s) goto %s;" % (ind, m.group(2), m.group(3), L)]
+            x = ded(lines[k + 1:el if el is not None else e])
+            out += x
+            if el is not None:
+                if not (x and re.match(r"^%s(?:goto|return)\b" % ind, x[-1])):
+                    out.append("%sgoto %s;" % (ind, E))
+                out += ["%s%s:;" % (ind, L)] + ded(lines[el + 1:e]) + ["%s%s:;" % (ind, E)]
+            else:
+                out.append("%s%s:;" % (ind, L))
+            lines[k:e + 1] = out
+            k += 1
+    return "\n".join(lines)
+
+
+SWONE = set()         # slots known to be a switch's temporary (il2c_lift)
+
+
 def od_switch(body):
     """/Od sparse switch: `T = e;` then a compare tree on T (`cmp [T], K; jg / je ..`, lifted as ifs and gotos) whose
     leaves are the case labels and the label after the switch: `switch (e) { case K: .. }` (cl builds the same tree and
@@ -1221,7 +1260,8 @@ def od_switch(body):
                 ok = False
                 break
             j += 1
-        if not ok or j >= len(lines) or len(conds) < 2 or d != 0:
+        one = 1 if T in SWONE else 2                # (a known temporary: one case is a switch too, Spore 007fa180)
+        if not ok or j >= len(lines) or len(conds) < one or d != 0:
             i += 1
             continue
         # T only here (its assignment, the dispatch) and in plain stores before it
@@ -1275,7 +1315,7 @@ def od_switch(body):
             continue
         D = dflt.pop()
         cases = {v: t for v, t in tgt.items() if t != D}
-        if len(cases) < 2:
+        if len(cases) < one:
             i += 1
             continue
         # the labels: case targets after the dispatch, then D at the dispatch's depth; braces balanced between

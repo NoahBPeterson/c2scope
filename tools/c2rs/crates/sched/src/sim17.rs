@@ -20,6 +20,11 @@ pub struct Sel {
     pub dec: Option<Option<i64>>,
     pub port: Option<i64>,
     pub thr: Option<i64>,
+    /// source leaf kinds (None: an older export without them), symbol kind byte of a kind-2 src1 / src2
+    pub srck: Option<Vec<i64>>,
+    pub srcsk: Vec<Option<i64>>,
+    /// a branch's condition code (tuple +0xf & 0x1f), when the IL probe logged it
+    pub cc: Option<i64>,
 }
 
 fn int(v: Option<&Value>) -> Option<i64> {
@@ -43,11 +48,44 @@ impl Sel {
             dec: x.get("dec").map(|v| int(Some(v))),
             port: int(x.get("port")),
             thr: int(x.get("thr")),
+            srck: x.get("srck").and_then(|v| v.as_array()).map(|a| a.iter().map(|k| int(Some(k)).unwrap_or(-1)).collect()),
+            srcsk: x.get("srcsk").and_then(|v| v.as_array()).map(|a| a.iter().map(|k| int(Some(k))).collect())
+                .unwrap_or_default(),
+            cc: int(x.get("cc")),
         }
     }
 }
 
 const FUSIBLE: [&str; 7] = ["cmp", "test", "add", "sub", "and", "inc", "dec"];
+
+/// c2sched17.fusible: the operand and condition tests of SchmdShouldDelayForMacroFusion 0x100e5a30
+pub fn fusible(s: &Sel, cc: Option<i64>) -> bool {
+    let op = s.op.as_str();
+    if let Some(k) = s.srck.as_ref().filter(|k| !k.is_empty()) {
+        let k1 = k.first().cloned();
+        let k2 = k.get(1).cloned();
+        let sk = |i: usize| s.srcsk.get(i).cloned().flatten();
+        let bad = |i: usize, kind: Option<i64>| kind == Some(2) && matches!(sk(i), Some(7) | Some(8));
+        if matches!(op, "add" | "and" | "sub") && (k1 != Some(1) || bad(1, k2)) {
+            return false;
+        }
+        if matches!(op, "cmp" | "test") && ((k1 != Some(1) && k2 != Some(1)) || bad(0, k1) || bad(1, k2)) {
+            return false;
+        }
+        if matches!(op, "inc" | "dec") && k1 != Some(1) {
+            return false;
+        }
+    }
+    let hi = match op {
+        "inc" | "dec" => 6,
+        "add" | "cmp" | "sub" => 10,
+        _ => 16,
+    };
+    match cc {
+        None => true,
+        Some(c) => 1 <= c && c <= hi,
+    }
+}
 
 fn caps(u: i64) -> i64 {
     match u {
@@ -131,7 +169,7 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
     let mut issued_set: HashSet<i64> = HashSet::new();
     let mut out = vec![];
     let mut cycle: i64 = 0;
-    let jcc: HashSet<i64> = keys.iter().cloned().filter(|n| by[n].op == "_jcc").collect();
+    let jcc: HashSet<i64> = keys.iter().cloned().filter(|n| by[n].op == "_jcc" && matches!(by[n].opc, None | Some(0xff))).collect();
     let can_pair = |port: &HashMap<i64, i64>, a: i64, b: i64| atom_can_pair(port[&a], port[&b]);
     let mut guard = 0;
     // a ready list that issues nothing for 1000 cycles never will (every latency is far shorter): a held flag setter
@@ -249,12 +287,12 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
                 if full {
                     continue;
                 }
-                // held(n): SchmdShouldDelayForMacroFusion wants src1 in a register; inc / dec / add / sub / and write
-                // src1, so one that writes memory (flag 0x08) never fuses and is not held for the branch
-                // (not checked yet: cmp / test operand forms, kind-2 symbols of kind byte 7 or 8, the branch cc range)
+                // held(n): SchmdShouldDelayForMacroFusion; inc / dec / add / sub / and write src1, so one that writes
+                // memory (flag 0x08) never fuses and is not held for the branch; then the operand forms and the
+                // branch's condition code (fusible)
                 if !atom && FUSIBLE.contains(&s.op.as_str()) && s.flags & 8 == 0 && s.succ.len() == 1 {
                     let to = s.succ[0].0;
-                    if jcc.contains(&to) && *npred.get(&to).unwrap_or(&0) != 1 {
+                    if jcc.contains(&to) && *npred.get(&to).unwrap_or(&0) != 1 && fusible(s, by[&to].cc) {
                         continue;
                     }
                 }
@@ -365,7 +403,7 @@ mod tests {
     use super::*;
 
     fn sel(lex: i64, op: &str, stat: i64, flags: i64, succ: Vec<(i64, i64)>) -> Sel {
-        Sel { node: Some(lex), lex, stat, dyn_: Some(stat), succ, op: op.into(), u: Some(0), lat: 1, opc: None, flags, dec: Some(Some(1)), port: None, thr: None }
+        Sel { node: Some(lex), lex, stat, dyn_: Some(stat), succ, op: op.into(), u: Some(0), lat: 1, opc: None, flags, dec: Some(Some(1)), port: None, thr: None, srck: None, srcsk: vec![], cc: None }
     }
 
     /// An anti edge broken at issue leaves the store without successors, so it gets a control edge to the jcc; a

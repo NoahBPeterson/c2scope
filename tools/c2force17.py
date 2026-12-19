@@ -8,7 +8,8 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
   --force reg:VAR=REG slot:VAR=OFF corder:A<B cwidth:VAR=N csplit:VAR cjoin:A=B prio:VAR=first|last|N spill:VAR
           unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
           ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse
-          what a profile decides: layout:ORDER speed:on|off; lists only: blocks: flowlog: inlinelog:
+          what a profile decides: layout:ORDER speed:on|off; what the whole link decides (x86): frame:align=on|off;
+          lists only: blocks: flowlog: inlinelog:
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
 import collections
@@ -26,7 +27,7 @@ import msvc  # noqa: E402
 
 ONE = ("csplit", "spill", "unspill", "swap")                              # KIND:ARG -> KIND FUNC ARG
 TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge", "codemotion", "blockmove", "headmerge",
-       "ftail", "crossjump", "copyprop", "cse")                           # KIND:A=B -> KIND FUNC A B
+       "ftail", "crossjump", "copyprop", "cse", "frame")                  # KIND:A=B -> KIND FUNC A B
 LISTS = ("blocks", "flowlog", "inlinelog")                                # nothing forced
 PROFILE = ("layout", "speed")
 KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap")
@@ -185,6 +186,8 @@ def status(kind, es):
         return "not reached"
     if "bad" in got or "unsupported" in got:
         return "BAD"
+    if kind == "frame" and set(got) == {"entered"}:      # the decision was never reached: no such frame for this function
+        return "refused" if es[-1][1].endswith(" on") else "same"
     if "applied" in got or {"prio", "spill", "unspill", "issued"} & set(got):
         return "applied"
     return "refused" if "refused" in got else "same" if "same" in got else got[0]

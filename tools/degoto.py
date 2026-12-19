@@ -19,7 +19,7 @@ of preference (the caller compiles them and keeps the first that matches), `shap
 
 usage: degoto.py FILE.cpp [--all]      the first variant (--all: every variant), and the shapes
 """
-import collections, copy, re, sys
+import collections, copy, os, re, sys, time
 
 KEYWORDS = ("return", "goto", "break", "continue", "if", "else", "do", "while", "for", "switch", "case", "default", "try",
             "catch", "struct", "class", "typedef", "__EH")
@@ -27,7 +27,7 @@ KEYWORDS = ("return", "goto", "break", "continue", "if", "else", "do", "while", 
 
 class N:
     """A statement: kind in stmt, label, goto, ret, break, continue, if, do, while, for, switch, case, swgoto, blk."""
-    __slots__ = ("kind", "text", "cond", "then", "els", "body", "parts", "cases", "dflt", "lab")
+    __slots__ = ("kind", "text", "cond", "then", "els", "body", "parts", "cases", "dflt", "lab", "moved", "seq")
 
     def __init__(self, kind, **kw):
         self.kind = kind
@@ -472,9 +472,15 @@ def falls(lst):
     for n in lst:
         if n.kind in ("label", "case"):
             reach = True
-        elif reach:
+        elif reach or _entry_in(n):
             reach = node_falls(n)
     return reach
+
+
+def _entry_in(n):
+    """Can a jump or an enclosing switch land inside n (dead code before it or not)?"""
+    return _case_entry([n]) or any(x.kind == "label" for _r, sub in children(n)
+                                   for _l, _i, x, _p in walk_nodes(sub))
 
 
 def node_falls(n):
@@ -545,8 +551,10 @@ def r_cleanup(t, opts):
                 del lst[k]
                 changed = True
                 continue
-            if n.kind in ("label", "case"):
+            if n.kind in ("label", "case") or _entry_in(n):
                 reach = True
+            if n.kind in ("label", "case"):
+                pass
             elif not reach and n.kind == "goto":
                 t.refs[n.lab] -= 1
                 del lst[k]
@@ -617,6 +625,8 @@ def r_switch(t, opts):
             end = len(lst)
             implicit = False
         region = lst[first:end]
+        if _case_entry(region):
+            raise Fail("switch: an enclosing switch's case inside its body")
         if _escapes_break(region):
             raise Fail("switch: a break inside its body that belongs to an enclosing loop")
         out = []
@@ -653,6 +663,109 @@ def r_switch(t, opts):
             out.append(N("break"))                    # a case label needs a statement after it
         sw = N("switch", cond=n.cond, body=out)
         lst[i:end] = [sw]
+        t.reindex()
+        return True
+    return False
+
+
+def _gather_cases(t, lst, n):
+    """Case blocks cl laid out elsewhere (after the code that follows the switch, in an outer list, before it), each
+    reached only from switch n: moved back behind it, so the default can be the code after the switch (Spore
+    00dee890). A block runs from its label, which nothing falls into, to the first statement that does not fall on."""
+    for L in dict.fromkeys(L for _v, L in n.cases if L != n.dflt):
+        ll, q = t.label_at(L)
+        i = _idx(lst, n)
+        dl, dq = t.label_at(n.dflt)
+        if ll is lst and q > i and not (dl is lst and i < dq < q):
+            continue
+        if t.refs.get(L) != sum(1 for _v, x in n.cases if x == L) or q == 0 or node_falls(ll[q - 1]):
+            continue
+        e = q
+        while e < len(ll) and node_falls(ll[e]):
+            e += 1
+        run = ll[q:e + 1]
+        if e == len(ll) or _escapes(run) or _case_entry(run) or any(x is n for x in run) or \
+                any(x is o for x in run for o, _r, _p in t.ancestors(lst)):
+            continue
+        if any(x.kind == "label" and x.lab == n.dflt for x in run):
+            continue
+        del ll[q:e + 1]
+        i = _idx(lst, n)
+        at = i + 1
+        while at < len(lst) and lst[at].kind == "goto":
+            at += 1
+        if t.labels.get(n.dflt) is lst:           # just before the default, unless something falls into it
+            dq = next(k for k, x in enumerate(lst) if x.kind == "label" and x.lab == n.dflt)
+            if dq > i + 1 and not node_falls(lst[dq - 1]):
+                at = dq
+        lst[at:at] = run
+        t.reindex()
+
+
+def r_switch_stub(t, opts):
+    """r_switch without its limits (Spore 00deb5d0): a case whose code is outside the statements after the switch
+    (an outer list, or before it) is a stub in the body, `case K: goto L;`, which the jump rules make a break or a
+    return; a case value that goes where the default goes is left out when it lies between other values (cl's table
+    has the default's address there anyway), and the default itself when it is the code after the switch."""
+    for lst, i, n, p in walk_nodes(t.body):
+        if n.kind != "swgoto":
+            continue
+        if opts.get("gather"):
+            _gather_cases(t, lst, n)
+            i = _idx(lst, n)
+        byl = {}
+        for vs, L in n.cases:
+            byl.setdefault(L, []).extend(int(v) for v in vs)
+        dvals = byl.pop(n.dflt, [])
+        stop = next((k for k in range(i + 1, len(lst)) if lst[k].kind == "case" or _case_entry([lst[k]])),
+                    len(lst))                     # an enclosing switch's case: not in this one's body
+        here = {}
+        for L in list(byl) + [n.dflt]:
+            ll, q = t.label_at(L)
+            if ll is lst and i < q < stop:
+                here[L] = q
+        start = min(here.values()) if here else i + 1
+        while not here and start < len(lst) and lst[start].kind == "goto":
+            start += 1                            # (il2c_lift's unreachable reference gotos)
+        if any(x.kind != "goto" for x in lst[i + 1:start]):
+            raise Fail("switch: statements between the dispatch and the first case")
+        cpos = [q for L, q in here.items() if L != n.dflt]
+        dpos = here.get(n.dflt)
+        end = start if not cpos else dpos if dpos is not None and dpos > max(cpos) else stop
+        if opts.get("join") and cpos:             # the cases end where they jump to, not where the default goes
+            tg = {x[2].lab for x in gotos_in(lst[start:end])}
+            end = next((q for q in range(max(cpos) + 1, end) if lst[q].kind == "label" and lst[q].lab in tg and
+                        not any(x[2].lab in {y.lab for y in lst[start:q] if y.kind == "label"}
+                                for x in gotos_in(lst[q:end]))), end)
+        region = lst[start:end]
+        if _escapes_break(region):
+            raise Fail("switch: a break inside its body that belongs to an enclosing loop")
+        implicit = t.norm_label(n.dflt) == t.norm(lst, end)
+        vals = [v for vs in byl.values() for v in vs]
+        dvals = [v for v in dvals if not vals or v < min(vals) or v > max(vals)]
+        case = lambda v: N("case", text="case %s:" % v)
+        pre, at = [], {}
+        for L, vs in byl.items():
+            cs = [case(v) for v in sorted(vs)]
+            if L in here and here[L] < end:
+                at[L] = cs
+            else:
+                pre += cs + [N("goto", lab=L)]
+        if implicit:
+            if dvals:
+                pre += [case(v) for v in sorted(dvals)] + [N("break")]
+        elif dpos is not None and start <= dpos < end:
+            at[n.dflt] = [case(v) for v in sorted(dvals)] + [N("case", text="default:")]
+        else:
+            pre += [case(v) for v in sorted(dvals)] + [N("case", text="default:"), N("goto", lab=n.dflt)]
+        out = list(pre)
+        for x in region:
+            if x.kind == "label" and x.lab in at:
+                out += at.pop(x.lab)
+            out.append(x)
+        if out and out[-1].kind in ("case", "label"):
+            out.append(N("break"))                    # a case label needs a statement after it
+        lst[i:end] = [N("switch", cond=n.cond, body=out)]
         t.reindex()
         return True
     return False
@@ -706,10 +819,18 @@ def r_tail(t, opts):
     for lst, i, n, p in gotos(t):
         run = _tail(t, *t.label_at(n.lab), k=k)
         if run is not None:
-            lst[i:i + 1] = [copy.deepcopy(x) for x in run]
+            lst[i:i + 1] = _copies(run)
             t.reindex()
             return True
     return False
+
+
+def _copies(run):
+    """Copies of statements; N.seq negative: the place of the original."""
+    run = [copy.deepcopy(x) for x in run]
+    for _l, _i, n, _p in walk_nodes(run):
+        n.seq = -abs(n.seq) if n.seq else None
+    return run
 
 
 def _tail(t, lst, i, k):
@@ -749,6 +870,16 @@ def closed(t, region):
         elif x.kind == "label":
             labs.append(x.lab)
     return all(inside[L] == t.refs.get(L, 0) for L in labs)
+
+
+def _case_entry(lst):
+    """Does lst hold a case label of a switch around it? That switch jumps into lst past whatever precedes it."""
+    for n in lst:
+        if n.kind == "case":
+            return True
+        if n.kind != "switch" and any(_case_entry(sub) for _r, sub in children(n)):
+            return True
+    return False
 
 
 def r_ifneg(t, opts):
@@ -918,10 +1049,184 @@ def r_move(t, opts):
             continue
         del ll[j:r + 1]
         k = _idx(lst, g)
+        o = t.owner[id(lst)]
+        if k == 0 and o is not None and o[0].kind == "if" and o[1] == "then" and o[0].els is None:
+            o[0].moved = True                          # (swap_moved: the arm stood behind the rest)
         lst[k:k + 1] = region + extra
         t.reindex()
         return True
     return False
+
+
+def swap_moved(lst, void, top=True):
+    """`if (c) { A } S` where A was moved here from behind S (r_move): S stands first again, `if (!c) { S } A` (A and S
+    do not fall through), `if (!c) { S } else { A }`. cl lays the arms out in source order (docs/c2/layout.md 2)."""
+    for n in list(lst):
+        for _r, sub in children(n):
+            swap_moved(sub, void, False)
+    for k in range(len(lst) - 1, -1, -1):
+        n = lst[k]
+        if n.kind != "if" or not n.moved or n.els is not None and not n.els:
+            continue
+        n.moved = None
+        if n.els is not None:
+            n.cond, n.then, n.els = negate(n.cond), n.els, n.then
+            continue
+        rest = lst[k + 1:]
+        if not rest or any(x.kind in ("label", "case") for x in rest) or falls(n.then):
+            continue
+        if falls(rest) and top and void:
+            rest.append(N("ret", text="return;"))
+        if falls(rest):
+            lst[k:] = [N("if", cond=negate(n.cond), then=rest, els=n.then)]
+        else:
+            lst[k:] = [N("if", cond=negate(n.cond), then=rest, els=None)] + n.then
+    return lst
+
+
+def number(lst, k=0):
+    """Each statement's place in the goto text, which follows the code's addresses (N.seq; a copy keeps it)."""
+    for n in lst:
+        n.seq = k = k + 1
+        for _r, sub in children(n):
+            k = number(sub, k)
+    return k
+
+
+def _first(lst):
+    """The place of a list's first statement that is not a jump or a return (those are copied about), else None."""
+    for n in lst:
+        if n.kind in ("ret", "break", "continue", "goto"):
+            return None
+        if n.seq is not None and n.kind not in ("label", "case"):
+            return n.seq
+        for _r, sub in children(n):
+            x = _first(sub)
+            if x is not None:
+                return x
+    return None
+
+
+def _before(b, B, a, A):
+    """Does B stand before A in the code? A copied tail says so only against another tail."""
+    if a is None or b is None:
+        return False
+    if (b < 0 or _before.ends) and a > 0 and B[-1].kind == "ret" and all(y.kind == "stmt" for y in B[:-1]) and len(B) <= 5:
+        return _before.ends and abs(B[-1].seq or 0) < max(
+            [abs(n.seq or 0) for _l, _i, n, _p in walk_nodes(A) if n.kind == "ret"] or [0])
+    if a < 0 or b < 0:
+        return abs(b) < abs(a) and all(len(x) <= 5 and x[-1].kind == "ret" and all(y.kind == "stmt" for y in x[:-1])
+                                       for x in (A, B))
+    return b < a
+
+
+_before.ends = False
+
+
+def spread_end(lst):
+    """The return the function ends with, also at the end of each arm that falls to it (its order in the code then
+    says where the source had it: Spore 0100fb00 ends with the other return)."""
+    k = len(lst) - 1
+    while k and lst[k - 1].kind == "stmt":
+        k -= 1
+    run = lst[k:]
+    if k < 1 or not run or run[-1].kind != "ret" or len(run) > 4 or lst[k - 1].kind != "if":
+        return
+
+    def arm(x):
+        if not falls(x):
+            return
+        if x and x[-1].kind == "if":
+            into(x[-1])
+        if falls(x):
+            x += _copies(run)
+
+    def into(n):
+        arm(n.then)
+        if n.els:
+            arm(n.els)
+    into(lst[k - 1])
+    if not node_falls(lst[k - 1]):
+        del lst[k:]
+
+
+def _end_run(lst):
+    """(index, value) of the return that ends a list, with the constant or name it returns set just before it."""
+    if not lst or lst[-1].kind != "ret":
+        return None
+    k, v = len(lst) - 1, lst[-1].text
+    m = re.match(r"^(\w+) = ([^;]*);$", lst[k - 1].text or "") if k and lst[k - 1].kind == "stmt" else None
+    if m and re.search(r"\b%s\b" % re.escape(m.group(1)), v) and not re.search(r"\w\(", re.sub(r"\((?:unsigned |signed )?\w+\)\(", "((", m.group(2))):
+        k, v = k - 1, re.sub(r"\b%s\b" % re.escape(m.group(1)), lambda _m: m.group(2), v)
+    return k, re.sub(r"\((?:unsigned |signed )?(?:int|bool|char|short|__int64|float|double)\)|[() ]", "", v)
+
+
+def gather_end(lst):
+    """The return that both arms of the last if end with, once behind it."""
+    if not lst or lst[-1].kind != "if" or not lst[-1].els or not lst[-1].then:
+        return
+    n = lst[-1]
+    gather_end(n.then)
+    gather_end(n.els)
+    a, b = _end_run(n.then), _end_run(n.els)
+    if a and b and a[1] == b[1] and a[1] != "return;":
+        lst += n.els[b[0]:]
+        del n.then[a[0]:], n.els[b[0]:]
+        n.els = n.els or None
+
+
+def addr_order(lst, void, top=True):
+    """The arms of every if, and the cases of every switch that do not run into one another, in the order of the
+    code: cl lays them out as the source has them (docs/c2/layout.md 2), so the source had them in that order."""
+    k = 0
+    while k < len(lst):
+        n = lst[k]
+        if n.kind == "if":
+            a = _first(n.then)
+            if n.els:                              # (neither arm is a tail of the other)
+                b = _first(n.els)
+                if _before(b, n.els, a, n.then):
+                    n.cond, n.then, n.els = negate(n.cond), n.els, n.then
+            elif a is not None and n.els is None and not falls(n.then):
+                rest = lst[k + 1:]
+                b = _first(rest)
+                if _before(b, rest, a, n.then) and not any(x.kind in ("label", "case") for x in rest):
+                    if falls(rest) and top and void:
+                        rest.append(N("ret", text="return;"))
+                    then = n.then
+                    n.cond, n.then = negate(n.cond), rest
+                    if falls(rest):
+                        n.els = then
+                        del lst[k + 1:]
+                    else:
+                        lst[k + 1:] = then
+        elif n.kind == "switch":
+            _case_order(n)
+        for _r, sub in children(n):
+            addr_order(sub, void, False)
+        k += 1
+    return lst
+
+
+def _case_order(n):
+    groups, cur = [], []
+    for x in n.body:
+        if x.kind == "case" and cur and not all(y.kind == "case" for y in cur) and not falls(cur):
+            groups.append(cur)
+            cur = []
+        cur.append(x)
+    if not cur or not groups:
+        return
+    if falls(cur):
+        cur.append(N("break"))
+    groups.append(cur)
+    keys, last = [], 0
+    for g in groups:                               # (a group of jumps only stays behind the one before it)
+        f = _first([x for x in g if x.kind != "case"])
+        f = None if f is not None and f < 0 else f
+        last = last if f is None else f
+        keys.append((last, len(keys)))
+    n.body = [x for _k, g in sorted(zip(keys, groups), key=lambda q: q[0]) for x in g]
 
 
 def r_wrap(t, opts):
@@ -1153,6 +1458,72 @@ def r_rotate(t, opts):
     return False
 
 
+def r_backjoin(t, opts):
+    """A block that c2 put after a return and that ends by jumping back (`..; M: X; return; R: B; goto M;`), not
+    reached from X: B where its jump goes, `..; goto M; R: B; M: X; return;`. The jumps to R and M are then all
+    forward ones (Spore 008b8e20, 007f8d10: an else arm, a loop's found case)."""
+    for lst, i, g, p in gotos(t):
+        ll, m = t.label_at(g.lab)
+        if ll is lst:
+            k = i
+        else:
+            q = next((q for q in p if q[2] is ll), None)
+            if q is None or q[0].kind in ("while", "for", "do", "switch"):
+                continue
+            k = _idx(ll, q[0])
+        if k <= m:
+            continue
+        r = next((r for r in range(k, m, -1) if ll[r].kind == "label" and not node_falls(ll[r - 1])), None)
+        if r is None:
+            continue
+        e = k
+        while e < len(ll) and node_falls(ll[e]):
+            e += 1
+        if e >= len(ll) or _case_entry(ll[m:e + 1]):
+            continue
+        R = ll[r:e + 1]
+        own = {x.lab for x in R if x.kind == "label"} | {x.lab for _l, _i, x, _p in walk_nodes(R) if x.kind == "label"}
+        if any(x[2].lab in own for x in gotos_in(ll[m:r])):
+            continue                              # (X reaches B: a loop)
+        del ll[r:e + 1]
+        ll[m:m] = ([N("goto", lab=g.lab)] if m > 0 and node_falls(ll[m - 1]) or m == 0 else []) + R
+        t.reindex()
+        return True
+    return False
+
+
+def r_casetail(t, opts):
+    """A goto from one case into the middle of another, `case A: X; goto L; .. case B: Y; L: Z; break;`: Z written in
+    both (cl merges the cases' equal ends: Spore 00ed74f0)."""
+    for lst, i, g, p in gotos(t):
+        sw = next((q for q in reversed(p) if q[0].kind == "switch"), None)
+        ll, j = t.label_at(g.lab)
+        if sw is None or ll is not sw[0].body or p[-1][0] is not sw[0] and any(
+                q[0].kind in ("while", "for", "do") for q in p[p.index(sw) + 1:]):
+            continue
+        run, r = [], j + 1
+        while r < len(ll) and len(run) < opts.get("tail", 0):
+            n = ll[r]
+            if n.kind in ("label", "case"):       # (falls into the next case)
+                r += 1
+                continue
+            if any(x.kind in ("label", "case") for _l, _i, x, _p in walk_nodes([n])):
+                run = None
+                break
+            run.append(n)
+            if not node_falls(n):
+                break
+            r += 1
+        if not run or r < len(ll) and node_falls(run[-1]) or sum(1 for _x in walk_nodes(run)) > opts.get("tail", 0):
+            continue
+        if any(x is g for _l, _i, x, _p in walk_nodes(run)):
+            continue
+        lst[i:i + 1] = _copies(run) + ([N("break")] if node_falls(run[-1]) else [])
+        t.reindex()
+        return True
+    return False
+
+
 def r_dupblock(t, opts):
     """A goto to a run of one or two plain statements that ends at a label (`L: t = 0; M:`): the run copied to the
     goto, which goes on to M (cl merges such identical blocks: Spore 00992480's two `p = 0` of a loop's ?: )."""
@@ -1184,6 +1555,8 @@ def r_flagexit(t, opts):
             continue
         S = p[q][0]
         k = _idx(ll, S)
+        if _case_entry(ll[k:j]) or not closed(t, [S]):
+            continue
         if j <= k or node_falls(ll[j - 1]) if j > 0 else True:
             continue
         r = j + 1
@@ -1260,8 +1633,8 @@ def r_flag(t, opts):
             continue
         S = p[q][0]
         k = _idx(ll, S)
-        if k >= j or not closed(t, ll[k + 1:j]):
-            continue
+        if k >= j or not closed(t, ll[k + 1:j]) or not closed(t, [S]) or _case_entry(ll[k:j]):
+            continue                              # (entered past `f = 0;`: the flag would be read unset)
         f = "il2c_f%d" % (len(t.decls) + 1)
         t.decls.append(f)
         _flag_out(t, lst, i, list(p[q:]), f)
@@ -1283,7 +1656,7 @@ def _outer_first(t):
     return sorted(gs, key=key)
 
 
-RULES = dict(flagexit=r_flagexit, dupblock=r_dupblock, flag=r_flag, merge=r_merge, loopexit=r_loopexit, rotate=r_rotate, retarget=r_retarget, elsepush=r_else_push, cleanup=r_cleanup, switch=r_switch, jump=r_jump, tail=r_tail, ifneg=r_ifneg, sc=r_shortcircuit,
+RULES = dict(backjoin=r_backjoin, casetail=r_casetail, flagexit=r_flagexit, dupblock=r_dupblock, flag=r_flag, merge=r_merge, loopexit=r_loopexit, rotate=r_rotate, retarget=r_retarget, elsepush=r_else_push, cleanup=r_cleanup, switch=r_switch, swstub=r_switch_stub, jump=r_jump, tail=r_tail, ifneg=r_ifneg, sc=r_shortcircuit,
              whilel=r_while, dowhile=r_dowhile, move=r_move, wrap=r_wrap, loopwrap=r_loopwrap)
 
 # (name, rules in order of preference, options): each a complete rewrite or a failure
@@ -1291,6 +1664,13 @@ STRATEGIES = [
     ("natural", ["cleanup", "switch", "jump", "ifneg", "sc", "whilel", "dowhile", "retarget", "elsepush", "merge",
                  "move", "loopexit", "rotate", "tail", "loopwrap", "wrap", "dupblock", "flag"],
      dict(ret=True, move=True, tail=4)),
+    # the same with a moved block behind the code it stood behind; every goto to a short return the return itself
+    ("swapped", ["cleanup", "switch", "jump", "ifneg", "sc", "whilel", "dowhile", "retarget", "elsepush", "merge",
+                 "move", "loopexit", "rotate", "tail", "loopwrap", "wrap", "dupblock", "flag"],
+     dict(ret=True, move=True, tail=4, swap=True)),
+    ("tails", ["cleanup", "switch", "jump", "tail", "ifneg", "sc", "whilel", "dowhile", "retarget", "elsepush",
+               "merge", "move", "loopexit", "rotate", "loopwrap", "wrap", "dupblock", "flag"],
+     dict(ret=True, move=True, tail=4, swap=True)),
     ("structured", ["cleanup", "switch", "jump", "ifneg", "sc", "whilel", "dowhile", "retarget", "elsepush",
                     "loopexit", "rotate", "loopwrap", "wrap", "flag"],
      dict(ret=False)),
@@ -1313,6 +1693,11 @@ STRATEGIES = [
 ]
 
 
+# a block behind the return moved to its join, and a tail that cases share written in each of them
+JOINED = [("join-" + n, ["cleanup", "switch", "jump", "casetail", "backjoin"] + [x for x in r if x not in ("cleanup", "switch", "jump")],
+           dict(o, tail=12, tidy=True)) for n, r, o in STRATEGIES if n in ("natural", "tails", "structured-ret")]
+
+
 def tidy(lst):
     """Cosmetics on a goto-free body, leaving the jumps alone: in a loop, `X; if (c) { Y } break;` with Y not
     falling through is `X; if (!c) break; Y`; a continue that ends the loop's body goes, and `if (c) { A; continue; }
@@ -1333,6 +1718,47 @@ def tidy(lst):
                 len(b[0].then) == 1 and b[0].then[0].kind == "break":
             lst[k] = N("while", cond=negate(b[0].cond), body=b[1:])
     return lst
+
+
+def search_loops(lst, void, top=True, cont=False):
+    """`while (c) { B; if (e) { X } } Y` (X leaves) is `do { if (!c) { Y } B } while (!e); X`: a search that deals with
+    what it found in the loop and leaves (c2 puts Y, which does not come back, behind the loop: Spore 009cb460).
+    Y: the statements after the loop, to the first that leaves or to the end of a void function. -> how many."""
+    n_ = 0
+    for k, n in enumerate(lst):
+        for _role, sub in children(n):
+            if n.kind == "if":                    # (what follows the if is the function's end: its arms end there)
+                n_ += search_loops(sub, void, False, (top or cont) and all(x.kind == "ret" and x.text.strip() == "return;"
+                                                                         for x in lst[k + 1:]))
+            else:
+                n_ += search_loops(sub, void, False, False)
+    for k in range(len(lst) - 1, -1, -1):
+        n = lst[k]
+        if n.kind != "while" or n.cond in ("1", "0") or len(n.body) < 2:
+            continue
+        x = n.body[-1]
+        if x.kind == "if":                        # (nothing behind the statement that leaves)
+            q = next((q for q, y in enumerate(x.then) if y.kind == "ret"), None)
+            if q is not None and not _case_entry(x.then[q + 1:]):
+                del x.then[q + 1:]
+        if x.kind != "if" or x.els is not None or falls(x.then) or _escapes(x.then) or \
+                any(_l is n.body and q.kind in ("break", "continue") or q.kind == "continue" for _l, _i, q, _p in
+                    walk_nodes(n.body[:-1])) or _escapes_break(n.body[:-1]):
+            continue
+        e = k + 1
+        while e < len(lst) and node_falls(lst[e]):
+            e += 1
+        Y = lst[k + 1:e + 1]
+        if e >= len(lst):
+            if not (void and (top or cont)):
+                continue
+            Y = Y + [N("ret", text="return;")]
+        if _escapes(Y) or _case_entry(Y) or sum(1 for _ in walk_nodes(Y)) > 40:
+            continue
+        body = [N("if", cond=negate(n.cond), then=Y, els=None)] + n.body[:-1]
+        lst[k:e + 1] = [N("do", body=body, cond=negate(x.cond))] + x.then
+        n_ += 1
+    return n_
 
 
 def _drop_tail_continue(b):
@@ -1362,11 +1788,15 @@ def _drop_tail_continue(b):
 
 def run_strategy(body_lines, void, rules, opts, limit=400):
     t = Tree(parse(body_lines), void)
+    if opts.get("addr"):
+        number(t.body)
     steps = 0
     while has_goto(t.body):
         steps += 1
         if steps > limit:
             raise Fail("no progress")
+        if opts.get("until") and time.process_time() > opts["until"]:
+            raise Fail("took too long")
         for r in rules:
             if RULES[r](t, opts):
                 break
@@ -1374,8 +1804,20 @@ def run_strategy(body_lines, void, rules, opts, limit=400):
             raise Fail("no rule applies")
     while r_cleanup(t, opts):
         pass
+    if opts.get("swap"):
+        swap_moved(t.body, t.void)
     if opts.get("tidy"):
         tidy(t.body)
+    if opts.get("search"):
+        if not search_loops(t.body, t.void):
+            raise Fail("no search loop")
+    if opts.get("addr"):
+        _before.ends = bool(opts.get("ends"))
+        if opts.get("ends"):
+            spread_end(t.body)
+        addr_order(t.body, t.void)
+        if opts.get("ends"):
+            gather_end(t.body)
     return ["    int %s;" % f for f in t.decls] + emit(t.body)
 
 
@@ -1463,6 +1905,12 @@ def _decls_split(body):
     return body[:k], body[k:]
 
 
+SWGOTO = re.compile(r"^\s*switch \(.*\{ case .*\bgoto L", re.M)
+
+
+ADDR = [False]                    # variants(): only the forms in the code's order (addr_order)
+
+
 def variants(text, strategies=None):
     """[(strategy name, text)]: the distinct goto-free rewrites, in order of preference (the text itself when it has
     no goto); raises Fail naming the shapes when no strategy removes them all."""
@@ -1471,8 +1919,31 @@ def variants(text, strategies=None):
     if not bodies:
         return [("as-is", text)]
     out, seen, why = [], set(), []
+    given = strategies
     strategies = strategies or [(n + "+tidy", r, dict(o, tidy=True)) for n, r, o in STRATEGIES] + STRATEGIES
+    if given is None and os.environ.get("L2C_SWSTUB", "1") == "1" and SWGOTO.search(text):
+        strategies = strategies + [(pre + n + "+tidy", ["swstub" if x == "switch" else x for x in r],
+                                    dict(o, tidy=True, gather=g)) for g, pre in ((True, "swg-"), (False, "sw-"))
+                                   for n, r, o in STRATEGIES]
+    if given is None and os.environ.get("L2C_BACKJOIN", "1") == "1":
+        strategies = strategies + ([(pre + n, ["swstub" if x == "switch" else x for x in r], dict(o, gather=g, join=True))
+                                    for g, pre in ((True, "swg-"), (False, "sw-")) for n, r, o in JOINED]
+                                   if SWGOTO.search(text) else []) + JOINED
+    if given is None and os.environ.get("L2C_SEARCHLOOP", "1") == "1":
+        strategies = strategies + [("search-" + n, r, dict(o, tidy=True, search=True)) for n, r, o in STRATEGIES
+                                   if n in ("natural", "tails", "structured-ret")]
+    if given is None and ADDR[0]:                  # the code's own order of the arms, and its last return last
+        strategies = [(n + "+addr", r, dict(o, addr=True)) for n, r, o in strategies if o.get("tidy")] + [
+            ("ends-" + n, r, dict(o, addr=True, ends=True, tidy=True)) for n, r, o in STRATEGIES if n in ("natural", "tails")]
+    t0, cap = time.process_time(), float(os.environ.get("L2C_DEGOTO_SECS", "15"))
     for name, rules, opts in strategies:
+        if time.process_time() - t0 > (cap if out else 2 * cap):    # thousands of bytes: the forms found so far
+            why.append("%s: took too long" % name)
+            break
+        if opts.get("join") and time.process_time() - t0 > cap / 3:     # (the joined forms only where the others were quick:
+            why.append("%s: no time" % name)                          # they doubled the lifts lbench cut off at 60 seconds)
+            continue
+        opts = dict(opts, until=t0 + 2 * cap)
         new = list(lines)
         try:
             for s, a, e in reversed(bodies):

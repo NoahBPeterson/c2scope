@@ -208,6 +208,18 @@ def parse(text):
         elif th in reg and kind == READY:
             x = [int(t, 16) for t in v[0].strip("[]").split()] if v and v[0].startswith("[") else []
             reg[th]["ready"].append([((x[2 * k] & 0xffff), x[2 * k + 1]) for k in range(len(x) // 2)])
+    return _sel_cc(fns)
+
+
+def _sel_cc(fns):
+    """Each issued node's condition code (tuple +0xf & 0x1f, the IL probe's node `cc`) on its sel entry, for the
+    macro-fusion test (fusible); regions traced without --il have no nodes and keep none."""
+    for f in fns:
+        for r in f["regions"]:
+            cc = {n["lex"]: n.get("cc") for n in r.get("nodes") or []}
+            for x in r["sel"]:
+                if x.get("cc") is None and cc.get(x["lex"]) is not None:
+                    x["cc"] = cc[x["lex"]]
     return fns
 
 
@@ -325,7 +337,7 @@ def load_export(path):
         for r in f["regions"]:
             for x in r["sel"]:
                 x["succ"] = [tuple(e) for e in x["succ"]]
-    return fns
+    return _sel_cc(fns)
 
 
 def predict_report(fns, show=8):
@@ -357,6 +369,30 @@ def predict_report(fns, show=8):
 # ---------------------------------------------------------------------------------------------- the replay model
 FUSIBLE = {"cmp", "test", "add", "sub", "and", "inc", "dec"}
 CAPS = {0: 10, 1: 4, 2: 5, 3: 5, 4: 5}          # SchmdGetK8FuncUnit's caps per unit (sched17.md 1.6)
+FUSE_CC = {"inc": 6, "dec": 6, "add": 10, "cmp": 10, "sub": 10, "and": 16, "test": 16}
+
+
+def fusible(s, cc=None):
+    """The operand and condition tests of SchmdShouldDelayForMacroFusion 0x100e5a30 (sched17.md 1.8, read off the
+    binary) for a flag setter s (a sel entry: op, srck = its source leaf kinds, srcsk = the symbol kind byte of a
+    kind-2 src1 / src2 when known) feeding a `_jcc` 0xff of condition code cc (tuple +0xf & 0x1f; None: unknown):
+    add / and / sub need src1 in a register, cmp / test src1 or src2 in one, inc / dec src1; a kind-2 operand
+    whose symbol has kind byte 7 or 8 never fuses; cc in 1..6 (inc, dec), 1..10 (add, cmp, sub), 1..16 (and,
+    test). Without srck (an older export) the operands count as fusible."""
+    op = s["op"]
+    k = s.get("srck")
+    if k:
+        k1 = k[0] if k else None
+        k2 = k[1] if len(k) > 1 else None
+        sk = s.get("srcsk") or [None, None]
+        bad = lambda i, kind: kind == 2 and sk[i] in (7, 8)      # noqa: E731
+        if op in ("add", "and", "sub") and (k1 != 1 or bad(1, k2)):
+            return False
+        if op in ("cmp", "test") and ((k1 != 1 and k2 != 1) or bad(0, k1) or bad(1, k2)):
+            return False
+        if op in ("inc", "dec") and k1 != 1:
+            return False
+    return cc is None or 1 <= cc <= FUSE_CC[op]
 
 
 def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8"):
@@ -399,7 +435,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8")
     lexorder = sorted(by, key=lambda n: by[n]["lex"])
     issued_set = set()
     out, cycle = [], 0
-    jcc = {n for n in by if by[n]["op"] == "_jcc"}
+    jcc = {n for n in by if by[n]["op"] == "_jcc" and by[n].get("opc", 0xff) in (0xff, None)}
 
     def key(n):
         if traced_bonus:
@@ -483,7 +519,16 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8")
         if s["op"] not in FUSIBLE or (s.get("flags") or 0) & 8 or len(s["succ"]) != 1:
             return False
         to = s["succ"][0][0]
-        return to in jcc and npred.get(to, 0) != 1
+        if not (to in jcc and npred.get(to, 0) != 1):
+            return False
+        return fusible(s, cc_of(to))
+    nodeinfo = {nd["lex"]: nd for nd in region.get("nodes") or []}
+
+    def cc_of(n):
+        """The branch's condition code (tuple +0xf & 0x1f): the sel entry's, else the IL node's, else None."""
+        if by[n].get("cc") is not None:
+            return by[n]["cc"]
+        return nodeinfo.get(by[n]["lex"], {}).get("cc")
 
     def waits(n, cycle):
         return breaks and any(live and kb >= 0x10 and p not in issued_set and npred[p] == nbreak[p] and
@@ -940,6 +985,7 @@ def reginfo(r):
 
 
 CC, RSP = 353, 5
+PUSHPOP = (0x1fd, 0x1d4, 0x81, 0x80)     # push, pop, _epush, _epop: SchmdAgiStall's implicit rsp users (K8)
 
 
 def _overlap(a, b):
@@ -1486,12 +1532,18 @@ def predict_dag(region, alias=True, model="k8", info=None):
         nodes[n]["flags"] |= 0x20
         st["defs"], st["uses"], st["mdefs"], st["muses"] = [], [], [], []
 
-    def agi(cons, reg):
-        """SchmdAgiStall (K8): the consumer's first memory leaf has reg as index or base; or reg is rsp feeding a
-        push / pop from a non-push / pop."""
+    def agi(prod, cons, reg):
+        """SchmdAgiStall 0x100e46d0 (K8; MSVC-2012-Decomp schedmd/agi.cpp, checked against the binary): 1 when the
+        consumer's first memory leaf (sources: kind 5 / 6, then destinations: kind 6) has reg as index or base;
+        with no memory leaf at all, 1 when reg is rsp itself and the consumer is a push / pop / _epush / _epop and
+        the producer is none of them."""
         t = nodes[cons]["t"]
         for l in [x for x in t["src"] if x["kind"] in (5, 6)] + [x for x in t["dst"] if x["kind"] == 6]:
             return 1 if reg in (l.get("index"), l.get("base")) else 0
+        if reg == RSP:
+            pp = nodes[prod]["t"]
+            if (pp is None or pp["opc"] not in PUSHPOP) and t["opc"] in PUSHPOP:
+                return 1
         return 0
 
     def true_dep(prod, n, reg):
@@ -1502,7 +1554,7 @@ def predict_dag(region, alias=True, model="k8", info=None):
                 atom_true_lat(nodes[prod]["v"], nodes[n]["v"], nodes[prod]["lat"], reg)
             e["lat"] = max(e["lat"], lat)
             return
-        lat = 0 if pt is not None and pt["opc"] == 0x517 else nodes[prod]["lat"] + agi(n, reg)
+        lat = 0 if pt is not None and pt["opc"] == 0x517 else nodes[prod]["lat"] + agi(prod, n, reg)
         e["lat"] = max(e["lat"], lat)
 
     def reg_def(n, r, cc_free=False):
@@ -1688,10 +1740,11 @@ def predict_dag(region, alias=True, model="k8", info=None):
         for e in list(nd["succ"]):
             dep_is_breakable(nodes, e, mk, model)
         if nd["lex"] and len(nd["pred"]) == nd["nbreak"]:
-            # DagMakeBackwardControlDep: only breakable predecessors: a control edge from the nearest earlier
-            # control point
+            # DagMakeBackwardControlDep 0x100e71d0 (MSVC-2012-Decomp dag/control.cpp): only breakable predecessors:
+            # a control edge from the nearest earlier control point, made with DagMakeOrUpdateDep (an edge already
+            # there from that point only gets the 0x80000 bit)
             cp = next(m for m in range(nd["lex"] - 1, -1, -1) if nodes[m]["flags"] & 0x20)
-            mk(cp, nd["lex"], 0x80000, update=False)
+            mk(cp, nd["lex"], 0x80000)
         if nd["flags"] & 1:
             for e in nd["succ"]:
                 if nd["height"] == nodes[e["to"]]["height"] + e["lat"] + 1:
@@ -1727,6 +1780,15 @@ def _find_agi(a, b):
     s0 = b["src"][0] if b["src"] else None
     if s0 is not None and s0["kind"] == 1 and s0["reg"] and reginfo(s0["reg"])[0] == reginfo(sym)[0]:
         return None, None
+    # the second source (0x100e7118): the register's family there refuses too, unless that leaf is m's own base or
+    # index leaf. The address registers of a tuple's memory leaves are the last leaves of its source chain (the IL
+    # dump prints them after the operands), so src[1] is one of m's when it lies in that tail and names m's register.
+    s1 = b["src"][1] if len(b["src"]) > 1 else None
+    if s1 is not None and s1["kind"] == 1 and s1["reg"] and reginfo(s1["reg"])[0] == reginfo(sym)[0]:
+        naddr = sum((l.get("base") is not None) + (l.get("index") is not None)
+                    for l in b["src"] + b["dst"] if l["kind"] in (5, 6))
+        if not (1 >= len(b["src"]) - naddr and s1["reg"] in (m.get("base"), m.get("index"))):
+            return None, None
     return m, sym
 
 
@@ -1941,7 +2003,8 @@ def predicted_sel(region, nodes=None, model="k8"):
         t = nd["t"]
         out.append(dict(op=t["op"], lex=nd["lex"], node=nd["lex"], static=nd["static"], dyn=nd["static"],
                         height=nd["height"], lat=nd["lat"], u=nd["u"], flags=nd["flags"], opc=t["opc"],
-                        srck=_kinds(t, "src"), dstk=_kinds(t, "dst"), dec=nd["dec"],
+                        srck=_kinds(t, "src"), dstk=_kinds(t, "dst"), dec=nd["dec"], cc=t.get("cc"),
+                        srcsk=[l.get("symkind") for l in t["src"][:2]] + [None] * (2 - len(t["src"][:2])),
                         succ=[(e["to"], e["lat"] | e.get("brk", 0) << 16) for e in nd["succ"]],
                         etype=[e["type"] for e in nd["succ"]], late=[e.get("late", False) for e in nd["succ"]],
                         fwd=[e.get("fwd", False) for e in nd["succ"]]))

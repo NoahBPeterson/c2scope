@@ -3571,9 +3571,21 @@ def traced_lists(f):
 
 
 def max_zone_depth(f):
+    """NColPrioritizeCandidates' maxDepth, NColMdAdjustPriority's gate (0x10184f7e, read from c2.dll 2026-12-18): the
+    greatest zone depth of the blocks the ranges of the global candidates (first and last tuple in other blocks) cross,
+    recorded on the speed path only (the size path, 0x102d07f9, never updates it: no move under /O1 / /Os)."""
     st = f["state"]
-    nb = max(st["blk"][:st["ntup"]] or [0]) + 1
-    return max([depth(st, b) for b in range(nb)] or [0])
+    if not st.get("speed"):
+        return 0
+    out = 0
+    for c in f["cands"]:
+        if not c.get("ranges") or blockof(st, c["first"]) == blockof(st, c["last"]):
+            continue
+        for lo, hi in c["ranges"]:
+            if blockof(st, lo) is None or blockof(st, hi) is None:
+                continue
+            out = max([out] + [depth(st, b) for b in range(blockof(st, lo), blockof(st, hi) + 1)])
+    return out
 
 
 def order_of(f, pr, lists):

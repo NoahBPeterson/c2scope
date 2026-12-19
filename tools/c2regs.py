@@ -135,6 +135,7 @@ DEC_HOOKS = [
 # --pieces (regalloc.md 3.6.11): the globreg view ('^', DLL_SRC dumpg) of the whole function at the entry of every
 # ColProcessSplitGlobregs call; the tuple path is the Color hook's IL dump (CurFunc > FUNC+8 > first BB > first tuple).
 PC0 = None
+SD0 = None         # --spilldumps: the same view at the entry of every Spillcosts pass (docs/c2/model_status.md step 1)
 PIECE_HOOK = None if isinstance(HOOKS, c2trace.c2build.Unported) else \
     "@ColProcessSplitGlobregs@12=" + [x for x in HOOKS[0].partition("=")[2].split(",") if x.endswith("%")][0][:-1] + "^"
 # and the cost Spillcosts gives each reference (14.00 only; another build: its table's hooks.regs_pieces): the
@@ -534,8 +535,8 @@ def parse(log, funcpat):
         if ln.startswith("T ") and cur is not None and cur.get("il") is not None:
             f = ln.split()
             if f[1] == "G":                        # the globreg view (--pieces): into the dump opened last
-                if cur.get("gdumps"):
-                    cur["gdumps"][-1]["lines"].append(ln[4:])
+                if cur.get(cur.get("gkey", "gdumps")):
+                    cur[cur.get("gkey", "gdumps")][-1]["lines"].append(ln[4:])
                 continue
             if f[1] == "X":                        # the x87 view (13.10 FPColor): into the dump opened last
                 fpd = cur.get("fp")
@@ -582,7 +583,11 @@ def parse(log, funcpat):
             continue
         if PC0 is not None and hk == PC0 and ev == "E":   # --pieces: ColProcessSplitGlobregs, the globreg view
             cur.setdefault("gdumps", []).append(dict(npass=npass, cls=cls, after_pop=len(cur["rows"]), lines=[]))
+            cur["gkey"] = "gdumps"
             continue
+        if SD0 is not None and hk == SD0 and ev == "E":   # --spilldumps: Spillcosts' entry, the globreg view
+            cur.setdefault("sdumps", []).append(dict(npass=npass + 1, after_pop=len(cur["rows"]), lines=[]))
+            cur["gkey"] = "sdumps"                        # (no continue: event 7 below still counts the pass)
         if PC0 is not None and hk in (PC0 + 1, PC0 + 2) and ev == "E":   # --pieces: one reference's cost
             cur.setdefault("refcosts", []).append([npass, "%x" % v[2], v[1], s32(v[0]), "s" if hk == PC0 + 1 else "d"])
             continue
@@ -831,6 +836,10 @@ def export(fn):
         # coloured, cls = its class, after_pop = pops made before it; lines = the "T G" lines of the '^' dump
         # (format: DLL_SRC dumpg in tools/c2trace.py)
         snap["gdumps"] = [dict(d, after_pop=max(0, d["after_pop"] - nfp)) for d in fn["gdumps"]]
+    if fn.get("sdumps"):
+        # additive (--spilldumps): the same globreg view at the entry of every Spillcosts pass, npass = the pass it
+        # starts, after_pop = pops made before it: the IL each round's colourings see (work/c2model/interf.py)
+        snap["sdumps"] = [dict(d, after_pop=max(0, d["after_pop"] - nfp)) for d in fn["sdumps"]]
     if fn.get("refcosts"):
         # additive (--pieces): [npass, tuple, globreg number, cost, s|d] for every reference Spillcosts costs
         snap["refcosts"] = fn["refcosts"]
@@ -1206,6 +1215,8 @@ def main(argv):
     ap.add_argument("--export", help="write a JSON snapshot of the allocation for rasim (tools/c2rs) (of the first function "
                     "matched; a path with %%s writes one per function, %%s = its decorated name)")
     ap.add_argument("--keep")
+    ap.add_argument("--spilldumps", action="store_true", help="also export the IL as GLOBREG numbers at the entry "
+                    "of every Spillcosts pass (key sdumps)")
     ap.add_argument("--pieces", action="store_true", help="also export the IL as GLOBREG numbers at every split round "
                     "(snapshot key gdumps: the inputs of rasim's piece model, regalloc.md 3.6.11; large for big functions)")
     ap.add_argument("--log", help="read this c2trace.log (of an earlier `regs --keep DIR` with the same build and "
@@ -1228,11 +1239,15 @@ def main(argv):
         sys.stdout.flush()
         return subprocess.call([rust_engine(), "trace", "regs", a.log, "--export", a.export, "--c2", c2trace.c2build.name()]
                                + (["--func", a.func] if a.func is not None else []) + (["--pieces"] if a.pieces else []))
-    global PC0
+    global PC0, SD0
     hooks_ = HOOKS
     if a.pieces:
         PC0 = len(HOOKS)
         hooks_ = HOOKS + [PIECE_HOOK] + PIECE_COST_HOOKS
+    if a.spilldumps and PIECE_HOOK and "=" not in hooks_[7]:
+        SD0 = 7                            # the dump rides on the Spillcosts hook itself (a second hook there crashes)
+        hooks_ = list(hooks_)
+        hooks_[7] = hooks_[7] + "=" + PIECE_HOOK.partition("=")[2]
     if a.log:
         if a.raw:
             ap.error("--raw needs a compile (SRC)")

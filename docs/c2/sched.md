@@ -57,7 +57,9 @@ model 13,795/13,798 picks (section 9).
 4. **Dependencies (DAG edges)** **[C code; latencies from 13,798 edges, section 9]**. Edge types: 1 true (read
    after write), 2 anti (write after read), 4 output (write after write), 0x40 memory, 0x2000 volatile, 0x80000
    control, combined. The memory bits split by direction **[C: traced edges, Spore 0x00598db0]**: 0x20 store → later load,
-   0x40 load → later store, 0x80 store → later store. Registers (including esp and the flags) give true/anti/output edges. **Only a true edge has
+   0x40 load → later store, 0x80 store → later store. Registers (including esp and the flags) give true/anti/output edges; a named or slot operand is memory in all
+   three directions (store → load 0x20 even between two uses of one symbol, load → store 0x40) **[C: traced edges,
+   561 of 572 held-out regions]**. **Only a true edge has
    a latency**, the producer's latency:
    - the P5 table `OpSchedInfoP5` 0x10cdd328 (12-byte rows: latency, cost, unit; dump: `work/scratch/sched/optab.txt`):
      mov/push/pop/lea/add/sub/and/or/xor/cmp/inc/dec/test/shifts 1, movzx/movsx 3, imul 10, mul 11, div 17,
@@ -249,6 +251,223 @@ Registers are allocated before this pass, so only priorities and dependencies ca
 - A label (loop head, `if` join, any jump target) ends the region: code cannot move across it.
 
 ---
+
+## The DAG from the IL (tools/dagsim.py, cl 15.00)
+
+`tools/dagsim.py LOG..` builds each scheduled region's DAG from the pre-schedule IL of a kept scheduler trace
+(`c2sched.py --keep`, with `C2TRACE_ILPAS=0x1c C2TRACE_PASDUMP=1` for the alias data) and scores it against the traced
+`DagBuildGraph` edges; `-v` lists the misses. Rules (`DagBuildGraph`, 14.00 10b10000.c:10166, read in the code and
+checked against traces):
+
+- Nodes in IL order. Each source is checked against the def list (true edge, newest def first); each destination
+  against the def list (output edge) and the use list (anti edge). A def-list walk stops at a definition that
+  covers the operand entirely (`ItfTotalInterf`); memory never stops it. The use list is cleared only at control points.
+- Control points: branches (`_jcc`, `jmp`, `ret`, ..) become the control point before their own operands are checked;
+  calls (and `int`, `pushf`, `fwait`, intrinsics) check their operands first, then become the control point before
+  their destinations join the lists. Making a control point adds an edge (0x80000) from every node since the last one
+  that has no successor, then clears the lists; a node with no predecessor gets an edge from the control point.
+- A call's register set expands to eax, ecx, edx and xmm0-7 definitions.
+- `SchmdPseudoCCDef`: a flags definition that a later instruction of the region overwrites before anything reads
+  it gets no output edges. A return that defines the flags (`_eret`) counts as overwriting them: the `add esp`
+  after a call right before a return gets no output edge from the call (13 more held-out regions exact).
+  `SchmdFindCBranchDep` (the mechanism of the 17.00 code, sched17.md 1.5): it makes no edge of its own. The jcc is
+  a control point, so every node with no successor yet gets a control edge (0x80000) to it; of those, the newest
+  instruction that writes the flags (any opcode, an intrinsic too) gets |1 on that edge, latency 1. A flags def that
+  something after it already depends on (`cmp eax, esi` then `_epop esi`; `test al, al` then `mov eax, ..`; `add eax`
+  then a store of eax) gets no edge to the branch. **[C: 17.00 code; 15.00 traced edges: 111 of 113 regions on 84
+  unseen functions, where the earlier "adjacent def, else a compare" rule gave 107]**
+- An intrinsic (`OPHARDINTRIN`) is a control point with no operand edges at all, register or memory (34 of 34
+  traced edges); `OPPUSHSTATE` is a control point too.
+- `lea` reads no memory; a load that feeds an indirect call's target register is an ordinary load (an earlier
+  model dropped its memory edges; with the alias dump c2 gives them, 565 vs 561 of 572 held-out); a flags reader's
+  search for its producer stops at a compare's flags definition (`cmp` / `test` between a call and a `setcc`: no edge
+  from the call; 568 vs 565 held-out; stopping at any non-pseudo flags definition scores the same) **[M]**; a scalar XMM view (`xmm0s`, `xmm0d`) is
+  the register's low 4 / 8 bytes, so it does not cover a call's clobber of the whole register and the clobber gets an
+  output edge from every scalar load before it (570 vs 568 held-out) **[M]**; an x87 value read from another stack
+  slot than the one it was made in (a push in between: `fmul ST(0)=t69`, `fld`, `fcomip ... ST(1)=t69`) gets a true
+  edge from its maker, matched by symbol, for the first such reader only (2 instances, one held-out and one
+  training; the rule's source is not read) **[I]**; `xor r, r`
+  makes no true edge, but its sources stay on the use list (anti edges to the next write); `__real@`/`__xmm@` literals are not memory.
+- Memory (`ItfPartialInterf`): with the alias dump, two dereferences use `ItfPasInterf` (PAS 2 never, 1 or equal
+  always; two PASMap rows of one pointer value number compare byte ranges; otherwise the parents' bit vectors
+  `_PointsAtSetBvs` intersect) and a dereference against a named symbol uses `ItfIsMemberOfPas` (locals and
+  parameters only when their address is taken and they are in the set's list, even for PAS 1, which otherwise holds
+  everything: `mov fs:[0], esp` gets no edge to a never-addressed parameter, 571 vs 570 held-out; the 17.00 notes
+  sched17.md agree); globals when in the list or the list
+  holds UnknownGlobMemSym / KnownGlobMemSym). The type exception (FP against pointer) and the stack-pack overlay are
+  not modelled.
+- Edge latency: section 4 above (the producer's latency on true edges; 1 on the compare-to-jcc edge and the
+  store-to-load edge of a named symbol; 0 otherwise).
+
+Stack symbols after packing (`_PostStackPack`): two stack symbols (kinds 3-6) interfere when their frame ranges overlap
+(`ItfSymsPartialInterf`; the frame location is the base's home plus the view's offset), and a stack symbol is a member
+of a points-at set when its base is (`ItfIsMemberOfPas` reads the view's base, sym+8) or when an address-taken symbol
+packed into the same location is (`ItfStackLocIsMemberOfPas`, `_OverlayList`). The leaf kind decides memory: 2 is a
+memory symbol whatever its type word, 3 and 4 are address constants. A store-to-load edge has latency 1 when it joins
+two symbols (`DagChkSymDefs`), 0 when it comes from the memory lists.
+
+Measured (fitted on the first two sets below; 100 held-out functions, 572 regions; 60 training functions, 214): DAG exact in 572 (100%) and 214 regions,
+14,608 of 14,608 held-out edge types right (no extra edges); node latency right on 6,465 of 6,480; the replay on the
+predicted DAG and latencies gives c2's issue order in 570 of 572 held-out regions, the same as the replay on c2's own
+DAG (it agrees with that replay in 572 of 572), and 214 of 214. **Unseen check** (84 functions not looked at while fitting, `work/c2model/skh5`,
+113 regions, exported with the alias dump): DAG exact in 111 (98%), 7,674 of 7,680 edge types; the replay on the
+predicted DAG gives c2's issue order in 113 of 113. Left: a store of a global's address (its extra alias-set operand,
+`pas13`, makes the model add load / store edges c2 does not; dropping such operands everywhere is much worse, 102),
+and an x87 `fyl2x` reading a value through another slot with no push in between. (Exported without the alias dump the
+same functions give 87 of 113: the alias dump is an input, see model_status.md row 16.) On the older exports without base pointers
+(sk4 / skh3, homes only) the same model gives 204 of 214 and 551 of 572 (replay 211 and 568): the missing edges are
+stack slot against a call's points-at set, which needs the base pointer to find the slot's overlay group. Left: missing anti edges (7), a few true edges.
+
+Results: see model_status.md row 16. `tools/dagreplay.py` replays the selection (schedwant `Region.replay`) on
+the predicted edges and compares with the replay on the traced edges.
+
+## Points-at sets: what ComputePointsAtSets builds, and the IL-only prediction (`DAG_IL_ALIAS=1`)
+
+The alias answers of the memory rule above (`ItfPasInterf`, `ItfIsMemberOfPas`) read tables built once per function
+by `ItfBuildInterference` (14.00 10b73430, 15.00 510ba810), before GlobalOptimize. Read in the 14.00 decompile
+(work/decomp/c2.dll/c/10b70000.c) with the PDB names; 15.00 has the same functions (`ComputePointsAtSets` 510c0e90,
+4,519 bytes against 4,482; `MapPointsAtSets` 510c2990) and the same numbering (`lea eax, [eax + eax*2 + 6]` after
+`ComputeAddressTaken` at 510ba8ec). Tags: **[C]** read in the code, **[C: traced]** read in the code and seen in the
+skh4 / sk5 alias dumps, **[I]** inferred from the dumps only.
+
+**Order in ItfBuildInterference** [C]: `ComputeAddressTaken` returns n, the number of scopes that hold an
+address-taken symbol (`_SetSymList`, one "scope symbol" each); `_NextPasIndex = 3n + 6`; `_KnownGlobMemSymIndex =
+3n + 6`, `_GlobMemSymIndex = 3n + 7`, `_FirstArrayPasIndex = 3n + 8`; `AllocateSymAliasInfoStructs` gives each
+symbol its own address set (index at [sym] + 0x5f); reaching definitions; `ComputeReachesAndAliases` (returns
+`_NumDummyIndices`, = 3n + 6 in every dump); `ComputeDefAliasesClosure`; 16 indices for temporaries
+(`_FirstTmpvarPasIndex`); `ComputePointsAtSets`; `MapPointsAtSets`; `BuildPasTypeTables`, `BuildPASLists`.
+
+**What a set is** [C]: two arrays indexed by set number: `_PointsAtSets[i]`, a list of symbols, and
+`_PointsAtSetBvs[i]`, a bit vector over **symbol numbers** (sym + 0x38), not set numbers. Bit 0 is
+`UnknownGlobMemSym` (the tracer prints it and `KnownGlobMemSym` as `s0`, kind 0xc, like the scope symbols).
+`ItfPasInterf` intersects bit vectors; `ItfIsMemberOfPas` walks lists.
+
+**Numbering** (calls carry their set as a `pasN` operand; a memory leaf's is `]@N` in the dump):
+
+| set | what | tag |
+|---|---|---|
+| 0 | not given one: in the traces only `lea` leaves | [C: traced] |
+| 1 | everything: interferes with every set, every symbol is a member (absolute addresses, `fs:[0]`) | [C] |
+| 2 | nothing | [C] |
+| 4, 5 | empty bit vectors; 5 is the outgoing-argument stores through `esp` (`[esp+4]@5`), which meet only each other (equal numbers) | [C: traced] |
+| 6 .. 3n+5 | three per scope (6, 7, 8; 9, a, b; ...). List: `UnknownGlobMemSym` and the scope symbol, whose own list (+0x34) holds the scope's escaped locals; bits: those locals, `UnknownGlobMemSym`'s (every global the function names, DummyGlobal, DummySafeGlobal), `KnownGlobMemSym`'s when `_ItfHasGlobalBarrier`. An inner scope's sets hold the outer ones' members too (9 = 6 + `_x4`). A call carries the first set of its innermost scope: 6 in 1,330 call operands, 9 in 654, 12 in 32 | [C: traced] |
+| 3n+6, 3n+7 | KnownGlobMemSym, GlobMemSym (all globals and escaped locals, bit 0) | [C] |
+| from 3n+8 | one per symbol: list and bit = the symbol (the set a dereference of `&x` gets); the deref sets of tracked pointers (`GetDerefIndex`, members are `#k` temporaries); the constant-deref set `_ConstDerefIndex` (empty bits): every virtual-call slot load (335 of 335 loads of type 1004 that feed an indirect call's target); sets made for calls that receive a tracked pointer (a scope set plus the `#k`, e.g. pas44 = set 9 + `#24 #25`) | [C]; virtual slots, call sets [C: traced] |
+| >= `_NextPasIndex` | derived rows of `_PASMap` (16 bytes: parent set, pointer value number, size, offset), built in `MapPointsAtSets` from per-set lists of (value, size, offset); value number = `_MaxGlobalValueNum` + k + 1 | [C] |
+
+Which dereferences get a derived row **[C: traced]**: those whose base pointer is stored through somewhere in the
+function (904 of 923 derived leaves; 815 of 834 plain loads go through a base never stored through). Two rows of one
+value number compare byte ranges; anything else compares the parents' bits, so a plain load and a derived store through
+the same register interfere whatever their offsets. Which scope set a dereference through an unknown pointer gets:
+the function's (6) for a parameter (`_self`, `_aN`, an incoming register), the scope's of the code around it
+otherwise (`[t446+236]@9` inside scope 9) **[I]**.
+
+**ItfIsMemberOfPas** (10b72660) [C]: set 1: yes. Kinds 4 / 5 (locals, parameters): only with +5 & 2 (address taken);
+with +5 & 4 as well the walk looks inside scope symbols' lists (so a local is in its scope's sets and the inner ones),
+without it only sets >= `_NumDummyIndices` that list it. Kinds 7 / 8 (globals): never with +5 & 4 and not & 2 (a
+"known" global, e.g. the `sN` float literals, `~7.4`); otherwise when the list holds the symbol or
+`UnknownGlobMemSym` (`KnownGlobMemSym` when the symbol's type lacks bit 0x2000).
+
+### The prediction from the IL (`DAG_IL_ALIAS=1`, `il_alias_prepare` / `il_interf` in tools/dagsim.py)
+
+Inputs: the pre-schedule IL with symbol homes (`~kind.flags.leafkind.frameloc.size.base`) and the calls' `pasN`
+operands; no `]@N`, no `T P` lines. Per function:
+
+- **Stack objects** = home base pointers (kinds 3-6, not leaf kind 4, which is a code address); flags OR-ed over the
+  symbols with that base; frame range = their union. Escaped: kind 4 / 5 with +5 & 2; in the scope sets when & 4 as
+  well: a parameter in 6, a local in the scope of the first call after its first address use (`lea`, leaf kind 3).
+- **Scopes**: a call's destination `pasN` with N in 6, 9, 12, 15 is a scope set, others are call sets made for tracked pointers.
+  A scope set holds the escaped objects of its scope and of the outer ones (lower numbers); any other call set
+  holds all of them and the return buffer.
+- **Memory leaves**: `esp` base: set 5. A type-1004 load whose value is an indirect `call` / `jmp` target: the
+  constant-deref set (meets nothing). A base whose value comes from `___$ReturnUdt`: the return buffer's own object
+  (only other return-buffer leaves and non-scope call sets). No base register: set 1. Otherwise a pointer of unknown
+  target: global memory plus the escaped objects of scope 6 (a parameter) or of the scope whose calls' source lines
+  span the instruction (else the nearest call's). Key: the base register's symbol (`esi=_self` -> `_self`).
+- **Two leaves**: same key: byte ranges (sizes from the type word's low 12 bits); else both hold global memory:
+  interfere. **Leaf or call against a named / stack symbol**: a global unless "known" (+5 & 4 without & 2) is in
+  every set with global memory; a stack symbol when its object is in the set or, after stack packing, an object in the
+  set shares its frame bytes (`ItfStackLocIsMemberOfPas`). Stack packing is guessed on when an object has +5 & 0x20
+  (right in 230 of 231 functions). `pasN` on other instructions: a block move's sets are its `edi` / `esi` pointers'
+  objects when those come from an address constant; a stored address constant's set is that object.
+- **The dump is taken earlier than the pre-schedule IL**: by schedule time copies are propagated (`_t1002` in `edi`
+  instead of `_a4`, a call's result renamed). The origin walk follows `mov` / `lea` copies back, and when a variable has
+  no definition left it takes what its register last held. The key stands for c2's value number; where c2 saw a
+  different pointer value (a `this` adjusted by an inlined base constructor, `t = self + 4; [t+0]`, folded later to
+  `[self+4]`) the IL cannot show it.
+
+- **Tracked pointees** (added 2026-12-13, second pass): see "Tracked pointers" below. A virtual call whose `pasN`
+  is not a scope set marks the pointer it dispatches through: the `[P+0]` vptr load feeding the slot load gets that
+  call's own class (meets only that call and set 1). A `pasN` in a call's sources that is not among its destinations
+  is the try-state set (below): global memory, the scope's escaped objects, the EH frame object (`__$EHRec`, the
+  highest +5 & 0x20 object) and every other +5 & 0x20 object already stored before the call.
+- **Plain loads through a stored-through base** **[I]**: a load through P after a vtable-pointer store into `[P+k]`
+  (a `_g_` constant of type 1004) with no call between, whose result is then the base of a `[d+0]` load (a vptr read):
+  plain scope set, not P's derived row, so it meets those stores whatever the offsets (4 of 4 such loads in skh4/sk5;
+  without the vptr-read condition 4 of 5, the fifth a destructor that frees the loaded pointer).
+
+### Tracked pointers: IndirPasAux, GetDerefIndex, ComputeSymPointsAtSets (14.00 10b783e0, 10b785e0, 10b7a8e0)
+
+- **IndirPasAux** [C]: an indirection's base operand without a symbol only marks parameter dereferences
+  (`ItfMarkParamDeref`: kind 5, +5 & 8, `_BottomOpt`, type class 3 / 4 / 0xc, sets `_BvDstDeref` / `_BvSrcDeref`).
+  With a symbol, `GetSymsAliased` first: an address constant gives that symbol's own set (more than one: every
+  operand goes global through `ProcessOprGoingGlobal` and the default set is used). Otherwise `GetUserVarsAux` finds
+  the user variables the base value comes from: none / unknown (-1): the default (scope) set; several: the generic
+  temp `_GenericTmpSym` and `GetDerefIndex`; one: that variable, and **only when its +5 & 8 is set** `GetDerefIndex`,
+  else the scope set.
+- **GetDerefIndex** [C]: walks the variable's reaching definitions (`SymReachingDefs`). None: set 5 (empty). One,
+  already seen with the same value (`ItfSameValue`): its set again. Otherwise a new index (`_NextPasIndex++`, the
+  `#k` deref sets) when there are several definitions, the variable is the generic temp, its type is a by-reference
+  aggregate, `WpaSymCanBeRestrict` holds without type bit 0x800000, or `GetCopy` finds no copy source; else the
+  copied variable's set for the same value.
+- **ComputeSymPointsAtSets** [C] fills each such set from the definitions of its value: a definition below
+  `param_4` (the entry's dummy definitions, i.e. a parameter's incoming value) adds `UnknownGlobMemSym` and marks
+  the set in `_BvUnknownAliasPas`; a definition whose value is a kind-0xe symbol (the `#k` chain from
+  `NewDerefSym`) adds the chain and stops `UnknownGlobMemSym` being added; others add the symbols the definition
+  points at (not kinds 0xa / 0xb). **`WpaSymIsRestrict`** (with +5 & 8, not kind 0xc) also stops
+  `UnknownGlobMemSym`: such a set is `#k` only, met by nothing but the calls whose own set adds those `#k`.
+  `UnknownGlobMemSym` here is the true unknown (its bits are the globals) and **not** a scope symbol, so a tracked
+  parameter's deref set never holds this function's escaped locals (FUN_00c74d30: stores through `_self` vs a load
+  of `_a16`'s low byte, which is in set 6) [C: traced].
+- **What the IL cannot show** [C: traced]: the +5 & 8 flag at this point and the restrict facts. Dereferences through
+  a parameter named directly in the IL (`[esi=_self+k]`, `[eax=_a4+k]`) get their own set for 60 pointer uses in
+  skh4/sk5 and a scope set for about 1,000; the home flags the IL prints (`~5.8.`, `~5.28.`) occur on both sides
+  (231 scope-set dereferences through `~5.8` parameters), and whether the pointer is passed to a call, pushed,
+  stored or offset does not separate them either (all 20 combinations seen go both ways). `WpaSymIsRestrict` /
+  `WpaSymCanBeRestrict` are LTCG whole-program answers about the callers. Missing input: per parameter, the +5 & 8
+  flag at `ComputePointsAtSets` time and whether WPA calls it restrict (a `_rp_aN` symbol in the set dump marks the
+  restrict copy, seen in 2 functions).
+
+### Value numbers of `this`-adjusted pointers (not modelled)
+
+`MapPointsAtSets` (10b7b220) [C] gives a memory operand a derived row only when its pas field (tuple +0x1c) holds a
+value number (>= `_FirstValueNumber`) and +0x14 & 0x80 is clear, or an array index value; the row is keyed by
+(value number, shape from `GetShapeAndOffset`, offset, size). The value number is the global optimizer's, assigned
+before copy propagation folded `t = self + 4; [t+0]` into `[self+4]`. In FUN_006678f0 and FUN_00b11600 each vtable
+store `[self+k]` (k != 0) has its own value number at offset 0, so all those stores meet each other; in FUN_00d3bb10,
+FUN_00fece20 and FUN_00ade680 the same-looking stores share `self`'s value number [C: traced]. FUN_00d3bb10 even keeps
+the adjusted pointer as `_t1004 = lea [self+8]` and still shares the number. Missing input: each operand's value
+number (or the pre-copy-propagation IL); the final IL is identical in both groups. FUN_008ec170 (`[self+92]@3e` with
+its own number among `self` stores) and FUN_00b1a900 (`[self+8]@53`, a computed-value store) are the same gap.
+
+Measured (`DAG_IL_ALIAS=1 C2_BUILD=15.00.30729.1`, fitted on skh4 and sk5; skh5 not looked at while fitting):
+
+| | alias dump | IL-only before (2026-12-13) | IL-only, first pass | IL-only, tracked + plain |
+|---|---|---|---|---|
+| skh4 DAG exact (572 held-out regions) | 572 | 447 | 559 | 564 |
+| sk5 DAG exact (214 training) | 214 | 172 | 211 | 213 |
+| skh5 DAG exact (113 unseen) | 111 | 89 | 110 | 110 |
+| issue order from the predicted DAG (dagreplay `node`), skh4 / sk5 / skh5 | 570 / 214 / 113 | 554 / 208 / 111 | 564 / 211 / 112 | 569 / 213 / 112 |
+
+The second pass fixed FUN_00badf20, FUN_00d194c0, FUN_00806370, FUN_005767f0 (tracked vptr loads), FUN_007ac410
+(try-state call set) and FUN_00d3bb10, FUN_0061d240 (plain loads).
+
+Left (8 + 1 + 3 regions): value numbers (FUN_006678f0 x2, FUN_00b11600 x2, FUN_00b1a900 on skh4; FUN_008ec170 on
+sk5: 6); restrict / tracked parameters that no IL feature predicts (FUN_00a4f0b0: `[_a4+40]` in a `#k`-only set
+because WPA calls `_a4` restrict; FUN_00c74d30: `_self`'s deref set without the escaped `_a16`: 2); one local put in
+the wrong scope (FUN_00bd3c30: 1). On skh5 (unchanged): a stored global address (`pas13`, also wrong with the dump)
+with a `this` value number, a tracked pointee (FUN_0101bad0, `[_t1002+0]` vs a pas6 call), and the x87 `fyl2x` case
+(also wrong with the dump).
 
 ## Data structures
 

@@ -1509,6 +1509,14 @@ def sched17_tests():
         got = S.check(fns, 0)
     check("sched17: x64 regions issued in the replay model's order (static + dynamic priority, units, fusion)",
           got, (60, 61))
+    # SchmdShouldDelayForMacroFusion's operand / condition tests (sched17.md 1.8): cmp [m], imm never fuses (zlib's
+    # get_byte: the cmp issues first, not held for its jcc); cmp r, imm with je; inc r with jb (cc 7) does not;
+    # test r, r with js (cc 11) does; add [m], r writes memory... src1 kind 6: no
+    f = lambda op, k, cc: S.fusible(dict(op=op, srck=k), cc)     # noqa: E731
+    check("sched17: macro-fusion operand forms and condition codes (SchmdShouldDelayForMacroFusion)",
+          [f("cmp", [6, 7, 1], 1), f("cmp", [1, 7], 1), f("inc", [1], 7), f("dec", [1], 6), f("test", [1, 1], 11),
+           f("cmp", [1, 1], 11), f("add", [6, 1, 1], 1), f("and", [1, 7], 16), f("cmp", [], 3)],
+          [False, True, False, True, True, False, False, True, True])
 
 
 def ncol_levers_tests():
@@ -1962,10 +1970,10 @@ def sched17_predict_tests():
     check("sched17 predict: node latency, unit, height, static priority from the IL and OpSchedInfoK8",
           (c["lat"], c["unit"], c["height"], c["static"], c["nodes"]), (565, 565, 565, 565, 565))
     check("sched17 predict: DAG exact / issue order with the predicted DAG / with the traced DAG",
-          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (91, 90, 90, 92))
+          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (91, 92, 92, 92))
     c, _ = S.compare_dag(fns, alias=False)
     check("sched17 predict, IL only (PAS guess): edges, static priorities, issue order",
-          (c["edges both"], c["static"], c["order predicted dag"]), (1235, 557, 89))
+          (c["edges both"], c["static"], c["order predicted dag"]), (1235, 557, 91))
     # the IL leaf parser: register families, a memory leaf with base / index / PAS
     r = S._c2_1700()["regs"]
     check("sched17 predict: register families (eax in rax, ah at 8, cc_zf in cc)",
@@ -1994,7 +2002,7 @@ def sched17_atom_tests():
     order = lambda r, **kw: S.simulate(r, **kw) == [s["lex"] for s in r["sel"]]
     check("sched17 atom: regions in the traced order (Atom replay / with breakable edges / K8 rules)",
           (got, sum(order(r, model="atom", breaks=True) for r in regs), sum(order(r) for r in regs)),
-          ((127, 132), 132, 81))
+          ((127, 132), 132, 82))
     if not S.have_c2_1700():
         print("  sched17 atom predict: skipped (reads OpSchedInfoAtom from the 17.00 c2.dll, which is not set up here)")
         return
@@ -2070,7 +2078,7 @@ def sched17_alias_il_tests():
         c, _ = S.compare_dag(fns, alias="il")
         got.append((tuple(right), (c["edges both"], c["static"], c["order predicted dag"], c["dag exact"])))
     check("sched17 alias il: answers right / wrong (pas, member) and predict (edges, static, order, DAG exact), K8",
-          got[0], ((43, 6, 40, 1), (1241, 563, 90, 89)))
+          got[0], ((43, 6, 40, 1), (1241, 563, 92, 89)))
     check("sched17 alias il: the same on the Atom exports",
           got[1], ((84, 6, 43, 1), (1836, 875, 132, 125)))
     # the rules on a hand-made region: s->a / s->b through one pointer, q[0] through another argument, a local
@@ -2195,13 +2203,16 @@ def slots17_orig_tests():
     # zlib inflate_table with a `volatile char` in front: 7 of 12 moved; the original's offsets (its own trace)
     _, cols, _, out = search("inftrees_pad")
     want = {"this$": 0, "low$1$": 4, "sym$2$": 8, "used$1$": 12, "base$1$": 16, "type$1$": 24, "bits$": 40,
-            "extra$1$": 32, "work$": 48, "mask$1$": 40, "count$": 80, "offs$": 112}
-    check("slots17 --orig: zlib inflate_table padded, the original's offset of all 12 elements", cols, want)
+            "extra$1$": 32, "work$": 48, "mask$1$": 40, "count$": 80, "offs$": 112,
+            # the /GS parameter copies (capital letters: found since the lower-case fix from DovaSinS's fork), the
+            # four qwords below count$ (ours 88..112 against count$ 120)
+            "table$GSCopy$1$": 48, "work$GSCopy$1$": 56, "bits$GSCopy$1$": 64, "lens$GSCopy$1$": 72}
+    check("slots17 --orig: zlib inflate_table padded, the original's offset of all 16 elements", cols, want)
     # genframes seed 1 f76 (alloca + dynamic alignment: rbp aligned, r13, B < A) padded; gzprintf (__chkstk, va_start)
     m1, _, _, out1 = search("gf_padarr_f76")
     m2, _, _, out2 = search("gzprintf_id")
-    check("slots17 --orig: alloca + dynamic alignment (r13, aligned rbp) 5/5; gzprintf (__chkstk 0x1030) 2/2",
-          (m1, "frame registers r13 rbp" in out1, m2, "sub rsp 4144" in out2), (("5", "5"), True, ("2", "2"), True))
+    check("slots17 --orig: alloca + dynamic alignment (r13, aligned rbp) 6/6; gzprintf (__chkstk 0x1030) 2/2",
+          (m1, "frame registers r13 rbp" in out1, m2, "sub rsp 4144" in out2), (("6", "6"), True, ("2", "2"), True))
 
     def ins(lines):
         return [(4 * k, l.split(" ", 1)[0], l.split(" ", 1)[1] if " " in l else "") for k, l in enumerate(lines)]

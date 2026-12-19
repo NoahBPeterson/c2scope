@@ -114,6 +114,29 @@ Opt: for each lifetime i = 1..n (L = f640 + i*0x5c), skipped if L+0x1c (appearan
 So the processing order is: xmm locals, xmm globals, int locals (shortest first), int globals
 (by the weighted appearance score), then the constant-defined ints.
 
+**Checked against the source (2026-12-18)** [C]: MSVC-2012-Decomp has NColColPriorityCompare (0x1018e350, ncolor.obj,
+forced) and NColSortAndOrderLists (0x10185200, exact); NColPrioritizeCandidates and NColMdAdjustPriority were read
+from the disassembly (`tools/task.py 0x10184d70`, `0x10185150`). What the steps above and ncolsim leave out:
+
+- **The comparator is a 32-bit subtraction**, `y->prio - x->prio`, then `x - y` (the records' places in the f640
+  array: the lifetime index). Two priorities 2^31 or more apart compare the wrong way round, and the sort is then no
+  total order (the result is qsort's). The global sum is 32-bit too and `shl r, cl` takes the shift count mod 32 (a zone
+  depth of 16 or more). ncolsim adds Python integers; no fixture comes near it.
+- **One appearance cursor.** The walk does not filter appearances by range: a cursor into the appearance list moves
+  forward through every range and block, and a block counts the appearances at the cursor that lie in it (k), else
+  `-live`. That is ncolsim's per-range count wherever the list is sorted and every appearance lies in a range's
+  blocks (2155 of the 2168 traced priorities of tests/data/ncol, the same 2155 for both; `derive_prio.prio_src`). An
+  appearance outside every range would stop the cursor and turn every later block into `-live`.
+- **NColMdAdjustPriority's gate**, maxDepth, is the greatest zone depth of the blocks crossed by the ranges of
+  *global* candidates, and only on the speed path: the size path (cold 0x102d07f9) never records it, so under /O1 / /Os
+  no int global is moved into list 2. ncolsim's `max_zone_depth` took every block and ignored speed (fixed; the same
+  order on every fixture, all of them /O2).
+- NColMdAdjustPriority takes the **maximum** over list 2 (`top = max(1, prio)` over the whole list), then the list 3
+  candidate of greatest priority above `16 * top` whose SYM+9 bit 2 is clear, unlinks it and pushes it on list 2.
+  ncolsim does not test SYM+9 bit 2 (the export has no SYM flags). MSVC-2012-Decomp's `src/ncolormd/adjust.cpp`
+  (marked open, a layout note) is not this: its first loop stops at the first priority that does not rise, and it
+  relinks list 3's +0xc chain into list 0. The binary's code is the reading above.
+
 ---------------------------------------------------------------------------------------------------
 
 ## 3. Processing one candidate

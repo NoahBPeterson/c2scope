@@ -340,7 +340,9 @@ Reading **[I]**: these are the Sandy Bridge macro-fusion pairs (cc 1..6 = e/ne/l
 point that depends on the whole region, **a fusible flag setter is held until it is the branch's last unissued
 predecessor and comes out immediately before the `jcc`**, although it carries the B bonus (1<<23). A flag setter
 that is not fusible, or that has a second successor (a later writer of one of its registers, a setcc/cmov), is
-not held and goes as early as its inputs allow, as on x86.
+not held and goes as early as its inputs allow, as on x86. The replay applied only the "sole successor is a waiting
+`_jcc`" part until 2026-12-18; with the operand and condition tests too (`fusible`, section 9) every K8 region of
+zlib is predicted in the traced order.
 
 ---
 
@@ -1053,3 +1055,73 @@ K8 and Atom, 2.6 s against 0.26 s: interpreter start-up); schedwant.analyse on e
 region 3, did not reproduce: 400 of 400 on that export when rerun; the binary was being rebuilt by another session
 then). Timing: about equal in total (103 s against 109 s), the moves dominate; adler32's regions 11.0 s against
 3.8 s (moves 2.8 s), small regions are slower through the process start, so regions under 8 nodes stay Python.
+
+## 9. Checked against the decompiled source (MSVC-2012-Decomp, 2026-12-18)
+
+MSVC-2012-Decomp has the scheduler's functions as C++ that compiles to the original's bytes. Each rule of the model
+was compared with its function there; where the decompile is marked `open` (same logic claimed, bytes differ) the
+rule was also read off the binary (`work/port1700/t/sched/*.s`, `work/port1700/c2dis.py`), and three `open` decompiles
+turned out not to match the binary's logic (below), so an `open` file is a lead, not a reference. **[S]** below = the
+rule is now from source (an `exact` / `forced` / `layout` function), **[C]** = from the binary.
+
+### 9.1 What differed, now fixed in `c2sched17.py`
+
+| rule | model before | source / binary | effect |
+|---|---|---|---|
+| macro-fusion hold (`SchmdShouldDelayForMacroFusion` 0x100e5a30, **[C]**; 1.8 had it right, `simulate` did not) | any cmp / test / add / sub / and / inc / dec not writing memory, sole successor a waiting `_jcc` | also: add / and / sub need src1 in a register, cmp / test src1 or src2 in one, inc / dec src1; a kind-2 operand whose symbol has kind byte 7 / 8 never fuses; the `_jcc` must be opcode 0xff with cc 1..6 (inc, dec), 1..10 (add, cmp, sub), 1..16 (and, test) | **all 16 remaining K8 misses on zlib** were this: `cmp [mem], imm` (the commonest: `if (s->x == 0)`) was held behind its branch although it can never fuse. `fusible()` in Python, `fusible` in tools/c2rs sim17.rs; the branch's cc comes from the IL probe's node (`_sel_cc` copies it onto the sel entry), without it only the operand forms are tested |
+| K8 AGI stall (`SchmdAgiStall` 0x100e46d0; decompile agi.cpp `open`, **[C]**) | 1 when the consumer's first memory leaf has the register as base or index | the same, and when the consumer has **no** memory leaf: 1 for rsp itself into a push / pop / `_epush` / `_epop` from a producer that is none of them (`PUSHPOP`) | none on zlib or the test exports |
+| `DagMakeBackwardControlDep` 0x100e71d0 **[S]** (dag/control.cpp, layout) | always a new 0x80000 edge from the nearest earlier control point | `DagMakeOrUpdateDep`: an edge already there from that point only gets the 0x80000 bit (`DagBackwardDep` 0x100e4df0, first matching predecessor edge) | none seen |
+| `SchmdFindAGI` 0x100e7070 (decompile agi.cpp `open`, **[C]**) | refuses when the consumer reads the flags or names the register as its first source | also when the **second** source names the register's family and is not m's own base / index leaf (the address leaves are the tail of the source chain; `_find_agi` takes src[1] as one of them when it lies in that tail) | none seen |
+
+### 9.2 What agreed
+
+| rule | function (state) | model |
+|---|---|---|
+| Atom AGI stall: 3 through any memory leaf (kind 5 / 6, sources and destinations, base REG or index), the implicit readers (cvtsi2sd/ss, movd, movq, pinsrw for an integer register; 0x153 rsi + rdi; 0x12f, 0x130, 0x29c rdi), rsp into an implicit rsp user; 0 from a lea, 0 for rsp from an implicit rsp updater | `SchAtomAgiStall` 0x10225d80 **[S]** exact | `atom_agi` (the integer-register test is approximated by register number 1..68; rsp compared by family, the source compares the SYM: the same on x64) |
+| Atom CC stall: +1 for a flags-family register into a non-branch (kind 0x11) | `SchAtomCCFlagStall` 0x10225f70 **[S]** | `atom_true_lat` |
+| Atom load-to-use: -1 from a 32-bit `mov` 0x13b load (src kind 5, 6 or 2) when the AGI stall is 0 (it calls the `SchmdAgiStall` dispatcher, i.e. `SchAtomAgiStall` on Atom) | `SchAtomLoadToUseStall` 0x102260f0 **[S]** | the same |
+| true-edge latency: producer latency + (Atom: LTU + CC) + AGI; 0 from OPPAREN 0x517; max with the edge's | `SchmdAdjustRegTrueDepStall` 0x10253900 **[S]** | `true_dep` |
+| output-edge latency: max(lat, {0, 1}[model]) | `SchmdAdjustRegOutputDepStall` 0x100e53a0 **[S]** forced | `reg_def` |
+| implicit rsp updaters (call, `_epop`, `_epush`, `_eret`, leave, pop, push, pushf, ret, fatret, retf) | `SchAtomHasImplicitSPUpdate` 0x102260a0 **[S]** | `atom_implicit_sp` |
+| pairing relation of the ports 0x10 / 0x20 / 0x30 / 0x40 | `SchAtomCanBePaired` 0x10225fb0 **[S]** | `atom_can_pair` |
+| Atom unit test: own unit free; int needs busy[1] <= 0 and (unit 2 free or latency 1); mul needs units 0, 2; else units 0, 1; slot > 0 pairs with slot 0 | `SchAtomGetFuncUnit` 0x10226000 **[S]**, `SchmdFuncUnitAvailable` 0x10253ca0 **[S]** (busy < cap) | `atom_unit_busy` |
+| Atom pairing: the first issuable node A, partner by port (exact complement first, 0x40 -> 0x20 kept unless a better one), else a successor with npred 1, edge latency 0; both get static + `SchHeurVal(1, W[4])` | `SchAtomPairing` 0x10226160 **[S]**, `SchHeurVal` 0x100e71b0 **[S]** (shift left, or right for a negative shift) | `pairing` |
+| ready-list order: dynamic priority descending (unsigned), equal: lower lexical index first | `SchAddToReadyList` 0x100e5ea0 **[S]** layout | `key` |
+| latency: table byte 0 + 1 + byte 1 with a leaf of kind 6, 3, 4 or 2 (destinations or sources); bit 16: callback + 1; opcode >= 0x4f5: 1; no tuple: 0 | `SchmdDagLatency` 0x100e4820 **[S]** layout | `k8_latency`, `atom_latency` |
+| throughput (Atom): the same decoding of +4 | `SchmdDagThroughput` 0x10253be0 **[S]** | `atom_throughput` |
+| port callbacks: bt, rcl by 1, psll / psr by an immediate-like count (0x1e2, 0x1e4..0x1e8, 0x1ea, 0x1eb), jmp, `_imul2/3` 32-bit | `SchmdPortCallbacks` 0x10253cd0 **[S]** | `_atom_port_cb` |
+| port: memory form `(word >> 8) & 0xf0` when bits 12..15 are set, memory = destinations **or** sources | `SchmdDagIssuePort` 0x10253ab0 **[C]** | `atom_port` (the decompile issueport.cpp passes (0, 1), sources only, and drops the `& 0xf0`: wrong, the binary pushes 1, 1 and masks) |
+| memory test: destinations, then (when asked) sources | `SchmdHasMemoryAccesses` 0x100e4d10 **[C]** | `_amem` (the decompile memaccess.cpp returns 1 after a destination walk that found nothing: wrong) |
+| `SchmdFindIndir`: the first kind-6 source, else destination; the register as its index, else as its base | 0x100e7160 **[C]** | `_find_agi` (the decompile indir.cpp returns 0 when the index is another register without testing the base: wrong) |
+| lea folding at issue: the edge from the last issued node with break kind 6, 8 or 10 | `SchmdHasFoldableAGI` 0x100e5f70 **[S]** layout | `simulate` (order only) |
+| removing an edge: from.nsucc--, to.npred--, to.nbreak-- if it has a break kind | `DagRemoveDep` 0x100e64d0 **[S]** | `simulate(breaks=True)` |
+| forward control edge: `DagMakeOrUpdateDep(node, next control point)` | `DagMakeForwardControlDep` 0x100e7200 **[S]** layout | `simulate` (made only when the producer has no live successor, so never an update) |
+| register / variable lists newest first | `DagAddSymDef` 0x101966d0 / `DagAddSymRef` 0x10196710 **[S]** | `st["defs"]`, `st["uses"]` `insert(0, ..)` |
+| graph sizes (node 0x44, edge 0x18) | `DagCreateGraph` 0x1019de00 **[S]** | 2.3 |
+| schedule unless PGO-instrumenting (TLS+0x1073c != 1) | `SchmdFuncNeedSchedule` 0x101a4330 **[S]** | 1.1 |
+
+### 9.3 In the source, not in the model
+
+- **Pre-scheduling** (`SchmdBlockNeedPreSchedule` 0x10253980, `SchmdBlockTailForPreSched` 0x10253a70, both exact): a
+  block is pre-scheduled when at least one float-class (type class 5) instruction has OPSCHEDINFO +4 < +0 and float
+  instructions are more than half the block's instructions; the pre-sched block tail stops at a branch (kind 0x11), a
+  label (0x1a), after 80 tuples, or before an opcode-0x599 kind-0x16 tuple (0x597 in `SchBlockTail`). Dead in this
+  build: TLS+0x11450 is only ever set to 0 (1.1).
+- `SchRemoveDag` 0x102262d0 / `SchResolveDep` 0x10226320 (exact): removing a whole producer when a break has edge bit
+  5; never set (1.6.1).
+- `SchmdUpdateProLogList` 0x100e6460 (layout): keeps the prolog tuple array (TLS+0x11c60, count 0x11cac, at most 20)
+  in order when a broken dependence moves a consumer above its producer; it feeds `SchmdRestoreProEpi`, not the order
+  inside a region.
+- `SchmdHasFoldableAGI`'s operand rewrite and `SchmdBreakDep`'s address rewrites (operands, not order).
+
+### 9.4 Measured (zlib 1.2.1, the 12 files of 6.1, traced again 2026-12-18 with `--il --export`)
+
+| | before | after |
+|---|---|---|
+| K8: regions in the traced order, predicted DAG (`compare_dag`) | 1157 of 1173 | **1173 of 1173** |
+| K8: the same from the traced DAG (`simulate(r)`, no breaks; `c2scope sched17 check` agrees) | 1154 | 1172 (crc32: one region that needs the breakable edges) |
+| Atom: predicted DAG / traced DAG | 1162 / 1151 of 1162 | unchanged |
+| DAG (edges, static priorities, exact DAGs), both models | 20028 edges, 8450 statics, 1158 exact [Atom 20014, 8394, 1148] | unchanged |
+| test exports (`sched17_predict_tests`): order with the predicted / traced DAG; IL only | 90 / 90 of 92; 89 | 92 / 92; 91 |
+
+(6.1 printed 1155 for the predicted K8 DAG; the same exports now give 1157 before this change, from the work since.)

@@ -3,11 +3,14 @@
 Doc: docs/c2/slots.md
 
 usage: c2trace.py slots <src> --func F [--export SNAP.json] [--keep DIR] [--all] [--tried N]
-                        [--what EDIT ...] [--orig ORIG.s | --image EXE --va VA] [--search] [--top K] [-- <cl args>]
+                        [--what EDIT ...] [--orig ORIG.s | --image EXE --va VA] [--search] [--top K]
+                        [--ebpadj trace|model] [-- <cl args>]
        c2slots.py what SNAP.json EDIT [EDIT ...]          what-if on an exported snapshot (no compile)
        c2slots.py search SNAP.json --asm OUR.asm (--orig ORIG.s | --image EXE --va VA) [--top K] [--limit N]
                                                           (OUR.asm: DIR/<stem>.asm of the snapshot's compile with --keep DIR)
        c2slots.py orig (--orig ORIG.s | --image EXE --va VA)   the original's frame slots alone (push depth removed)
+       c2slots.py ebpadj [--ebpadj trace|model] SNAP.json ...   the EBP adjustment: traced against the model's
+                                                          (TryEbpAdjust, frame.md 4.9), and the listing's final offsets
 
 The traced compile hooks ColorStackElements, colorElemental and the offset loop (hooks key `slots` in the build
 table; 14.00 below). Per colour (slot) the report gives its creation number, sorted position, offset, size, summed
@@ -17,6 +20,11 @@ them next to the listing's reference count, every colour tried with the reason i
 twice the colour's size; `conf X` = conflicts with member X; `gs` = a /GS rule kept it out of a parameter home) and
 where it ended. The model (Model below) then replays the colouring from the recorded elements and conflict sets
 (LiveOnDef) and must reproduce the trace exactly; `model:` says whether it did.
+
+The EBP adjustment (`lea ebp, [esp-N]`, x86 EBP frames with T > 128) is computed by ebp_adjust from the model's
+colours and TryEbpAdjust's inputs (14.00 and 15.00: extra fields of the `sorted` and `elem` hooks, ADJ_HOOKS) and
+compared with the traced value; `--ebpadj model` makes the final offsets ([ebp+N] after FixOffsetsForEbpAdj, checked
+against the listing) use the model's value instead of the traced one.
 
 EDIT (what-if; NAME = a listing name such as _i$123 / $T456 / tv89, an element name stem, or #IDX):
   uses:NAME=N[^]   N uses; the element moves to the end of its new (size, uses) run (with ^: the front)
@@ -77,11 +85,48 @@ BUILD = {"14.00": dict(sbv=SBV_14, gs3=True, cap_note="FUNC+0x48")}
 RULES = dict(tround=4, undo=True, up=False, palign=False, capdef=4, argarea=False)
 
 
+# TryEbpAdjust's inputs (frame.md 4.9; ebp_adjust below), appended to the `sorted` hook (after TryEbpAdjust, before
+# the offset loop) as fields 10.. in ADJ_FIELDS order, and the member flag `SYM+0x37 & 0x40000` that
+# StkColorWeightForEBPAdj skips, appended to the `elem` hook (field 12). Per build: FUNC, the globals, &RegSym[ebp].
+ADJ_FIELDS = ("E", "eflags", "e60", "f52", "f60", "f64", "f4c", "cookie", "canon", "canonsz", "canonoff", "mdpad",
+              "alignpad", "pogo", "fpo", "asmebp", "globopt", "wvmsafe", "speed", "stackcheck", "threshold", "ebpsym")
+ADJ_HOOKS = {
+    "14.00": dict(F="s16", ebpsym=0x10d0a1b0, elem="s1", g=dict(
+        canon="10d0d730", mdpad="10d0f8ec", alignpad="10d0fa90", pogo="10d0ffdc", fpo="10d0d70c", asmebp="10d0f8e8",
+        globopt="10d0d708", wvmsafe="10d07a24", speed="10d0d71c", stackcheck="10d0d724", threshold="10d08cc4")),
+    "15.00.30729.1": dict(F="ebp>8", ebpsym=0x51250880, elem="s1", g=dict(
+        canon="51253d24", mdpad="51255938", alignpad="51255adc", pogo="51256028", fpo="51253d00", asmebp="51255934",
+        globopt="51253cfc", wvmsafe="5124e034", speed="51253d10", stackcheck="51253d18", threshold="512470c4")),
+}
+
+
+def adj_hook_fields(name):
+    a = ADJ_HOOKS.get(name)
+    if a is None:
+        return None, None
+    F, g = a["F"], a["g"]
+    f = ["%s>0>0x44" % F, "%s>0>0x20" % F, "%s>0>0x60" % F, "%s>0x52" % F, "%s>0x60" % F, "%s>0x64" % F,
+         "%s>0x4c" % F, "%s>0x5c>0x1c" % F, "g%s>0" % g["canon"], "g%s>0>0x1c" % g["canon"], "g%s>0>0x18" % g["canon"]]
+    f += ["g%s>0" % g[k] for k in ADJ_FIELDS[11:-1]] + ["g%x" % a["ebpsym"]]     # &RegSym[ebp], relocated
+    return ",".join(f), "%s>0>0x37" % a["elem"]
+
+
+def _add_adj_hooks(name, hooks, roles):
+    sf, ef = adj_hook_fields(name)
+    if sf is None:
+        return hooks
+    out = []
+    for h, r in zip(hooks, roles):
+        out.append(h + "," + sf if r == "sorted" else h + "," + ef if r == "elem" else h)
+    return out
+
+
 def build_info():
     import c2build
     t = c2build.table()
     if t is None:
-        return dict(name="14.00", hooks=HOOKS, roles=list(ROLES), sbv=SBV_14, v13=False, sym=SYM9, rules=dict(RULES))
+        return dict(name="14.00", hooks=_add_adj_hooks("14.00", HOOKS, ROLES), roles=list(ROLES), sbv=SBV_14,
+                    v13=False, sym=SYM9, rules=dict(RULES))
     s = t.get("slots")
     if not s or "slots" not in t.get("hooks", {}):
         sys.exit("c2 %s: the slots probes are not ported (no hooks.slots / slots in its build table)" % c2build.name())
@@ -89,6 +134,7 @@ def build_info():
     names = ROLES + ROLES_EXTRA
     hooks = [h for h in allh if h]                  # a null entry: the role does not exist on that build
     roles = [names[k] for k, h in enumerate(allh) if h]
+    hooks = _add_adj_hooks(c2build.name(), hooks, roles)
     return dict(name=c2build.name(), hooks=hooks, roles=roles, sbv=s["sbv"], v13=s.get("v13", False),
                 sym=s.get("sym", SYM9), sorted=s.get("sorted"), gsbit=s.get("gsbit"), gs_join_probe=s.get("gs_join_probe"),
                 rules={k: s.get(k, v) for k, v in RULES.items()})
@@ -223,6 +269,8 @@ def parse(log, info):
             old = F["elems"].get(e["idx"], {})
             old.update(e)
             F["elems"][e["idx"]] = old
+            if len(v) > 12 and v[12] is not None:
+                old["f37"] = v[12]                    # SYM+0x37 (& 0x40000: StkColorWeightForEBPAdj skips it)
             r = dict(idx=e["idx"], tries=F["pend"].pop(e["idx"], []), res=None, ncol=v[10], gs=0)
             run.append(r)
             cur = r
@@ -263,6 +311,9 @@ def parse(log, info):
                 F["sorted"] = dict(ncol=n, T=T, ebp=ebp, nparams=npar, arraypad=pad, fflags=fflags, ebpadj=s32(adj),
                                    gs=bool((gsopt or 0) & 0x20000 and pad), gscopies=bool((fflags or 0) & 1),
                                    alloc=s32(alloc), cap=cap, dalign=4)
+                if len(v) >= 10 + len(ADJ_FIELDS):      # TryEbpAdjust's inputs (ADJ_HOOKS)
+                    F["sorted"]["adjin"] = dict(zip(ADJ_FIELDS, [s32(x) for x in v[10:10 + len(ADJ_FIELDS)]]),
+                                                gsopt=gsopt, fflags=fflags)
             cur = None
         elif role == "col":
             col = dict(c=v[0], base=s32(v[1]), members=[])
@@ -390,7 +441,7 @@ class Model:
             else:
                 alloc = self._allotemp(alloc, C["size"], C["align"])
                 base = alloc
-            if fn.get("ebp") and fn.get("v13") and c >= nfixed:
+            if fn.get("ebp") and fn.get("v13"):              # 13.10 shows every colour, parameter homes too, rebiased
                 base_shown = base + (fn.get("ebpadj") or 0)
             else:
                 base_shown = base
@@ -512,6 +563,168 @@ class Model:
         return -roundup(t, a)
 
 
+# ---------------------------------------------------------------- the EBP adjustment
+def _idiv(a, b):
+    """C's signed division (truncates toward zero)."""
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b >= 0) else -q
+
+
+def ebp_adjust(s, res):
+    """TryEbpAdjust 0x10bebd40 (15.00 0x5113a720) with EbpAdjIsLegal, WorthitEbpAdj, StkColorWeightForEBPAdj, on the
+    model's colours in their final (sorted) order. frame.md 4.9.
+    -> dict(adj, known, why, cand=[(candidate, EbpAdj after WorthitEbpAdj's colour-boundary loop, w0, w, kept)],
+    alignpad, os15 (the /Os +15 applied), dummy (a note: the dummy colour is not modelled)).
+    known=False: the snapshot lacks the inputs (no `adjin`: older trace, or 13.x) and only the gates decided nothing."""
+    fn = s["fn"]
+    T = res["T"]
+    A = fn.get("adjin")
+    out = dict(adj=0, known=True, why="", cand=[], alignpad=None)
+    if T <= 0x80:
+        out["why"] = "T <= 128: not tried"
+        return out
+    if not fn.get("ebp"):
+        out["why"] = "ESP frame: not legal"
+        return out
+    if not A:
+        out.update(known=False, why="T > 128, EBP frame, but no TryEbpAdjust inputs in the snapshot")
+        return out
+    cols, npar, n = res["cols"], res["nfixed"], len(res["cols"])
+    alloc = fn.get("alloc") or 0
+    ebpsym = (A.get("ebpsym") or 0) & 0xffffffff
+    fflags = A.get("fflags") or 0
+    E = A["E"] or 0
+    canon = bool(A.get("canon"))
+    st = dict(adj=0, pad=A.get("mdpad") or 0)
+
+    def legal():
+        return (A["pogo"] != 1 and A["fpo"] != 0 and not A["asmebp"] and not (fflags & 0x20000000)
+                and not ((A["eflags"] or 0) & 0x400) and (A["f64"] & 0xffffffff) == ebpsym and not (fn.get("cap") or 0)
+                and (A["f60"] & 0xffffffff) == ebpsym)
+
+    def weight(c, end, adj):                       # StkColorWeightForEBPAdj(c, end, adj)
+        base = E + adj
+        hi, lo = base + 0x80, base - 0x80
+        if canon:
+            hi -= (A["canonsz"] or 0) + st["pad"]
+        C = cols[c]
+        size = C["size"]
+        start = end - size
+        if start >= hi or end <= lo:
+            return 0
+        if start < lo:
+            return _idiv((end - lo) * C["uses"], size)
+        if end > hi:
+            w = 0
+            for m in C["members"]:
+                x = s["elems"][m]
+                if (x.get("f37") or 0) & 0x40000:
+                    continue
+                w += _idiv((x["size"] - end + hi) * x["uses"], x["size"])
+            return _idiv(w * 3, 4)
+        return C["uses"]
+
+    def worthit():                                  # WorthitEbpAdj
+        st["pad"] = A.get("mdpad") or 0
+        if canon:
+            ebx, first = 0, True
+            if (A["f52"] & 1 and (A["f60"] & 0xffffffff) != ebpsym
+                    and ((A["eflags"] or 0) & 0x1000 or fflags & 0x140000)):
+                st["pad"] += 4
+            if fn.get("gs") and A.get("cookie") is not None:     # GS on and FUNC+0x5c (__$ArrayPad) set
+                ebx = A["cookie"]
+            ebp_ = -alloc
+            if fflags & 0x100000:
+                out["dummy"] = "FUNC flags & 0x100000: StkCheckIfDummyColorNeeded not modelled (assumed no dummy)"
+            for c in range(npar, n):
+                C = cols[c]
+                if C["size"] + ebx > st["adj"]:
+                    st["adj"] = ebx
+                    if not C.get("gs"):
+                        break
+                a = C["align"] or 1
+                rs = roundup(C["size"], a)
+                ebp_ = roundup(ebp_ + rs, a)
+                ebx = roundup(ebx + rs, a)
+                if ebp_ - ebx != (A["canonsz"] or 0) + st["pad"]:
+                    if not first:
+                        return False, 0, 0
+                    st["pad"] = ebp_ - (A["canonsz"] or 0) - ebx
+                    if st["pad"] < 0:
+                        return False, 0, 0
+                first = False
+            if st["adj"] % 4:
+                return False, 0, 0
+        w0 = wa = cum = 0
+        for c in range(n):
+            cum += cols[c]["size"]
+            w0 += weight(c, cum, 0)
+            wa += weight(c, cum, st["adj"])
+        if (A["globopt"] and not A["wvmsafe"] and (A["eflags"] or 0) & 0x1000 and not A["speed"] and not A["f52"] & 1
+                and not A["stackcheck"] and (A["e60"] & 0xffffffff) < (A["threshold"] & 0xffffffff)):   # and FUNC+0x4c == 0: the hook
+            # sees TryEbpAdjust's result there, not its input; it is 0 the first time a function is packed
+            w0 += 15                                # /Os, SEH-free, small stack: the unadjusted frame gets +15
+            out["os15"] = True
+        return wa >= w0 + 3, w0, wa
+
+    st["adj"] = 0x78 - E
+    if st["adj"] > 0 and legal():
+        c0 = st["adj"]
+        ok, w0, wa = worthit()
+        out["cand"].append((c0, st["adj"], w0, wa, ok))
+        if ok:
+            out.update(adj=st["adj"], why="first candidate 0x78 - %d" % E, alignpad=st["pad"])
+            return out
+    elif st["adj"] > 0:
+        out["why"] = "not legal"
+        return out
+    if not (fn.get("gs") or fflags & 1):
+        out["why"] = out["why"] or "first candidate not worth it, no GS"
+        return out
+    if not legal():
+        out["why"] = "not legal"
+        return out
+    gsb = 0
+    for c in range(npar, n):
+        gsb += roundup(cols[c]["size"], 4)
+        if not cols[c].get("gs"):
+            break
+    cand = min(gsb - alloc + 0x80, T - alloc - 0x80)
+    st["adj"] = (cand + 3) & ~3
+    if gsb:
+        c0 = st["adj"]
+        ok, w0, wa = worthit()
+        out["cand"].append((c0, st["adj"], w0, wa, ok))
+        if ok:
+            out.update(adj=st["adj"], why="GS candidate min(%d - %d + 128, %d - %d - 128)" % (gsb, alloc, T, alloc),
+                       alignpad=st["pad"])
+            return out
+    out["why"] = "no candidate worth it"
+    return out
+
+
+EBPADJ_MODE = "trace"      # --ebpadj model: final offsets use the model's EbpAdj (ebp_adjust), not the traced one
+
+
+def used_ebpadj(s, res):
+    """(EbpAdj, AlignPad) the final offsets use: traced, or with --ebpadj model the model's."""
+    A = s["fn"].get("adjin") or {}
+    if EBPADJ_MODE == "model":
+        ea = res.get("ebpadj") or ebp_adjust(s, res)
+        if ea["known"]:
+            return ea["adj"], ea["alignpad"] if ea["alignpad"] is not None else A.get("alignpad")
+    return s["fn"].get("ebpadj") or 0, A.get("alignpad")
+
+
+def fix_offset(off, adj, A, alignpad):
+    """FixOffsetsForEbpAdj 0x10bec220 for one frame offset (an auto's SSR+0x18 or a temp's SYM+0x28)."""
+    if not adj:
+        return off
+    if A and A.get("canon") and off <= 0 and adj + off >= (A["canonoff"] or 0) - (alignpad or 0):
+        return off + (A["canonsz"] or 0) + adj + (alignpad or 0)
+    return off + adj
+
+
 # ---------------------------------------------------------------- snapshot
 def snapshot(F, info, lst=None):
     """The JSON snapshot of one function: everything the model needs plus the observed result."""
@@ -519,7 +732,7 @@ def snapshot(F, info, lst=None):
     elems = {}
     for i, x in F["elems"].items():
         y = {k: x.get(k) for k in ("idx", "size", "uses", "param", "kind", "fl6", "fl7", "key", "name", "align", "ty",
-                                   "ssize", "poff", "lod", "lodtrunc", "tnum")}
+                                   "ssize", "poff", "lod", "lodtrunc", "tnum", "f37")}
         y["never"] = bool((x.get("fl6") or 0) & 4)
         y["gs"] = 0
         elems[i] = y
@@ -531,6 +744,8 @@ def snapshot(F, info, lst=None):
     fn = dict(npc=(F["done"] or {}).get("npc"), ebp=S.get("ebp"), nparams=S.get("nparams"), gs=S.get("gs"),
               gscopies=S.get("gscopies"), alloc=S.get("alloc"), cap=S.get("cap"), dalign=S.get("dalign"),
               ebpadj=S.get("ebpadj"), v13=info["v13"], T=S.get("T"), ncol=S.get("ncol"))
+    if S.get("adjin"):
+        fn["adjin"] = S["adjin"]
     rules = info.get("rules") or RULES
     if rules != RULES:                             # x64 and later: the rules of the build table (RULES)
         fn.update(rules)
@@ -658,6 +873,10 @@ def check(s, res):
         for i, off in c["members"]:
             if res["offs"].get(i) != off:
                 bad.append("element %d: offset %s in the trace, %s in the model" % (i, off, res["offs"].get(i)))
+    ea = res.get("ebpadj") or ebp_adjust(s, res)
+    res["ebpadj"] = ea
+    if ea["known"] and s["fn"].get("ebpadj") is not None and ea["adj"] != s["fn"]["ebpadj"]:
+        bad.append("EbpAdj %s in the trace, %s in the model (%s)" % (s["fn"]["ebpadj"], ea["adj"], ea["why"]))
     return bad
 
 
@@ -782,16 +1001,18 @@ def report(s, res, bad, tried_max=8, out=sys.stdout):
     w("# %d elements (%d params), %d colours, T=%d%s, %s%s%s\n" % (
         len(E), len(s["params"]), len(cols), res["T"], " sorted (%s)" % ", ".join(why) if res["sort"] else
         " (creation order: T <= 128, no GS)", kind,
-        ", EbpAdj %d" % fn["ebpadj"] if fn.get("ebpadj") else "", ", undo: param homes dropped (T >= 112)" if res["undo"] else ""))
+        adj_note(s, res), ", undo: param homes dropped (T >= 112)" if res["undo"] else ""))
     w("model: %s\n" % ("reproduces the trace exactly (decisions, colour order, offsets)" if not bad else
                        "%d differences: %s" % (len(bad), "; ".join(bad[:6]))))
     fin = final_offsets(s, res)
     if fin is not None:
         ok, n, miss = listing_agree(s, fin)
-        w("listing: %d of %d named elements at the model's final offset (packed + A; param homes + F + pushed)%s\n"
-          % (ok, n, "; differ: " + ", ".join("%s %s/%s" % m for m in miss[:6]) if miss else ""))
+        w("listing: %d of %d named elements at the model's final offset (%s)%s\n"
+          % (ok, n, "packed + EbpAdj, FixOffsetsForEbpAdj" if not fn.get("argarea") else
+             "packed + A; param homes + F + pushed", "; differ: " + ", ".join("%s %s/%s" % m for m in miss[:6]) if miss else ""))
     w("\n## colours, in final (sorted) order; offsets as the packer gave them%s\n"
-      % ("; `final` = the [rsp+N] of the listing" if fin is not None else ""))
+      % (("; `final` = the [rsp+N] of the listing" if fn.get("argarea") else "; `final` = [ebp+N] after "
+          "FixOffsetsForEbpAdj") if fin is not None else ""))
     w("%4s %4s %7s%s %5s %6s %8s  %s\n" % ("pos", "made", "offset", " %6s" % "final" if fin is not None else "", "size",
                                           "uses", "key", "members (name:packer uses/listing refs line)"))
     for k, C in enumerate(cols):
@@ -836,12 +1057,29 @@ def report(s, res, bad, tried_max=8, out=sys.stdout):
                                                      tr, ("  [LOD cut at #%d%s]" % (x["lodtrunc"], ", %d inferred" % len(x["inferred"]) if x.get("inferred") else "")) if x.get("lodtrunc") not in (None, False) else ""))
 
 
+def adj_note(s, res):
+    """', EbpAdj ...' for the report header: the traced value and the model's (frame.md 4.9)."""
+    fn = s["fn"]
+    ea = res.get("ebpadj") or ebp_adjust(s, res)
+    t = fn.get("ebpadj")
+    if not t and not ea["adj"] and (res["T"] <= 0x80 or not fn.get("ebp")):
+        return ""
+    if not ea["known"]:
+        return ", EbpAdj %s (traced; model: inputs not traced)" % t
+    return ", EbpAdj %s traced, %s model (%s%s)" % (t, ea["adj"], ea["why"], "; " + ", ".join(
+        "%d: w0 %d, w %d%s" % (c0, w0, wa, " ok" if ok else "") for c0, _, w0, wa, ok in ea["cand"]) if ea["cand"] else "")
+
+
 def final_offsets(s, res):
     """x64 (`argarea`): {element: [rsp+N] at the end}, from the model's packed offsets and the frame (role `frame`):
     MdmInsertEntryExit adds A to every local (A - B in an alloca frame, B = min(A, 0xf0)) and F + the pushed bytes to
     the parameters and whatever shares their homes. None on builds without the frame record."""
     fn = s["fn"]
     fr = fn.get("frame")
+    if not fn.get("argarea") and fn.get("ebp") and fn.get("adjin") and not fn.get("v13"):
+        adj, pad = used_ebpadj(s, res)            # x86 EBP frame (14.00, 15.00): FixOffsetsForEbpAdj
+        out = {i: fix_offset(o, adj, fn["adjin"], pad) for i, o in res["offs"].items() if o is not None}
+        return out
     if not fn.get("argarea") or not fr:
         return None
     d, dp = frame_deltas(fr)
@@ -1471,7 +1709,9 @@ def orig_map(s, asm, ins, callee_pop=None):
         pairs = regmap.align(ours, orig)
     slots, info = orig_slots(ins, callee_pop)
     okeys = dict(slots)
-    name2i = {L["lname"]: i for i, L in s["listing"].items()}
+    # lower case: `ours` went through regmap.norm, which lower-cases operands; a local with a capital letter was
+    # missed (fix from DovaSinS/c2scope-predictor, c2scope issue #9)
+    name2i = {L["lname"].lower(): i for i, L in s["listing"].items()}
     votes = collections.defaultdict(collections.Counter)
     diffs = {True: collections.Counter(), False: collections.Counter()}     # keyed by "above the return address"
     for i, j in pairs:
@@ -1518,7 +1758,9 @@ def orig_map(s, asm, ins, callee_pop=None):
                       sum(v.values()))
         # the shift the x86 fit would take, in the listing's coordinates: -(body depth) when the frames agree
         return out, dict(info, pairs=len(pairs), ours=len(ours), orig=len(orig), shift=CL, pshift=CP, region=region,
-                         absolute=-(info["body"] - fr["A"] + frame_deltas(fr)[0]) if not fr.get("dyn") else None)
+                         # no local seen: the shift is a 0 fallback, not a fit (fix from DovaSinS/c2scope-predictor)
+                         absolute=-(info["body"] - fr["A"] + frame_deltas(fr)[0]) if not fr.get("dyn") and diffs[False]
+                         else None)
     # x86: the listing's offsets are the packer's (ESP frames relative to the return-address slot)
     for e, v in votes.items():
         key, n = v.most_common(1)[0]
@@ -1686,6 +1928,8 @@ def trace(src, func, cl, keep=None):
 def main(argv):
     if argv[:1] in (["what"], ["search"], ["orig"]):
         return offline(argv)
+    if argv[:1] == ["ebpadj"]:
+        return ebpadj_cmd(argv[1:])
     ap = argparse.ArgumentParser(prog="c2trace.py slots", usage=__doc__)
     ap.add_argument("src")
     ap.add_argument("--func", required=True)
@@ -1701,11 +1945,15 @@ def main(argv):
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--limit", type=int, default=800)
     ap.add_argument("--quiet", action="store_true", help="only the summary and model lines")
+    ap.add_argument("--ebpadj", choices=("trace", "model"), default="trace",
+                    help="final offsets with the traced EbpAdj (default) or the model's (both are always compared)")
     cl = []
     if "--" in argv:
         k = argv.index("--")
         argv, cl = argv[:k], argv[k + 1:]
     a = ap.parse_args(argv)
+    global EBPADJ_MODE
+    EBPADJ_MODE = a.ebpadj
     info, funcs, asm, d = trace(a.src, a.func, cl, a.keep)
     if not funcs:
         sys.exit("no stack packing seen for %r (no frame elements, or the compile failed)" % a.func)
@@ -1757,6 +2005,41 @@ def run_one(F, info, asm, a):
         if a.search:
             search(s, om, a.top, a.limit)
     return s
+
+
+def ebpadj_cmd(argv):
+    """c2slots.py ebpadj [--ebpadj trace|model] SNAP.json ...: per snapshot the traced EbpAdj, the model's
+    (ebp_adjust), and the listing's offsets against the model's final ones; a total at the end."""
+    global EBPADJ_MODE
+    if argv[:1] == ["--ebpadj"]:
+        EBPADJ_MODE, argv = argv[1], argv[2:]
+    tot = collections.Counter()
+    for p in argv:
+        s = load(p)
+        res = model_of(s).run(base_order(s), record=True)
+        bad = [b for b in check(s, res) if not b.startswith("EbpAdj")]
+        ea = res["ebpadj"]
+        t = s["fn"].get("ebpadj")
+        same = ea["known"] and t is not None and ea["adj"] == t
+        tot["n"] += 1
+        tot["known"] += ea["known"]
+        tot["same"] += same
+        fin = final_offsets(s, res)
+        lst = ""
+        if fin is not None and s["listing"]:
+            ok, n, miss = listing_agree(s, fin)
+            tot["lok"] += ok
+            tot["ln"] += n
+            tot["lfn"] += 1
+            tot["lfnok"] += ok == n
+            lst = "  listing %d/%d%s" % (ok, n, (" (" + ", ".join("%s %s/%s" % m for m in miss[:3]) + ")") if miss else "")
+        print("%-5s T=%-5d trace %-5s model %-5s %-44s packer %s%s  %s" % (
+            "ok" if same else ("?" if not ea["known"] else "DIFF"), res["T"], t, ea["adj"] if ea["known"] else "?",
+            ea["why"][:44], "exact" if not bad else "%d diffs" % len(bad), lst, os.path.basename(p)))
+    print("# EbpAdj: model = trace in %d of %d snapshots (%d decided); listing offsets: %d of %d "
+          "elements, %d of %d functions all right (--ebpadj %s)" % (tot["same"], tot["n"], tot["known"], tot["lok"],
+                                                                  tot["ln"], tot["lfnok"], tot["lfn"], EBPADJ_MODE))
+    return 0 if tot["same"] == tot["known"] else 1
 
 
 def offline(argv):

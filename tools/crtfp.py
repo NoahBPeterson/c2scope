@@ -56,16 +56,11 @@ def build(out):
 _DB = None
 
 
-def import_thunk(img, va):
-    """The imported name an import thunk (`jmp dword ptr [IAT]`, a /MD binary's `__CIsqrt`) jumps through, else None."""
-    try:
-        i = img.insns(va, 8)[0]
-    except Exception:
-        return None
-    m = re.match(r"^dword ptr \[(0x[0-9a-f]+)\]$", i.op_str)
+def imports(img):
+    """{address of an import slot: name}"""
     pe = getattr(img, "pe", None)
-    if i.mnemonic != "jmp" or not m or pe is None:
-        return None
+    if pe is None:
+        return {}
     if not hasattr(img, "_iat"):
         import pefile
         img._iat = {}
@@ -77,7 +72,19 @@ def import_thunk(img, va):
                         img._iat[imp.address] = imp.name.decode()
         except Exception:
             pass
-    return img._iat.get(int(m.group(1), 16))
+    return img._iat
+
+
+def import_thunk(img, va):
+    """The imported name an import thunk (`jmp dword ptr [IAT]`, a /MD binary's `__CIsqrt`) jumps through, else None."""
+    try:
+        i = img.insns(va, 8)[0]
+    except Exception:
+        return None
+    m = re.match(r"^dword ptr \[(0x[0-9a-f]+)\]$", i.op_str)
+    if i.mnemonic != "jmp" or not m or getattr(img, "pe", None) is None:
+        return None
+    return imports(img).get(int(m.group(1), 16))
 
 
 def match(img, va):

@@ -239,6 +239,9 @@ class Lifter:
 
     # ---- registers read / written
     def regs(self, i):
+        if i.mnemonic == "nop":
+            return set(), set()              # `nop dword ptr [rax + rax]` (padding) reads nothing: as a read of
+                                             # rax it joined every value rax held across loops into one web
         r, w = i.regs_access()
         rn = {canon(self.md.reg_name(x)) for x in r}
         wn = {canon(self.md.reg_name(x)) for x in w}
@@ -909,11 +912,17 @@ class Lifter:
         nstack = max([j + 1 for j in stack] + [0])
         arity = 0
         kinds = []
+        far_x = set()
         for p in range(4):
             r, x = ARGR[p], ARGX[p]
+            if self.explicit(k, x) and (not self.near_write(k, x) or not self.arg_only(k, x)):
+                self.argnear_diff = True         # an xmm register set long before the call, or as scratch
+                if self.opts.get("argnear", ARGNEAR):
+                    far_x.add(x)
+            ex = (lambda r_: self.explicit(k, r_) and r_ not in far_x)
             if self.explicit(k, x) and self.explicit(k, r) and self.arg_only(k, r) and not self.arg_only(k, x):
                 self.xleft = True                # rcx set for the call alone, xmm0 also read by other work
-            if self.explicit(k, x) and not (self.opts.get("xleft") and self.explicit(k, r) and
+            if ex(x) and not (self.opts.get("xleft") and self.explicit(k, r) and
                                             self.arg_only(k, r) and not self.arg_only(k, x)):
                 kinds.append("x")
                 arity = p + 1
@@ -929,6 +938,18 @@ class Lifter:
                 arity = p + 1
             else:
                 kinds.append(None)
+        if not nstack and not tail and kinds[:arity] and self.ins[k].mnemonic == "call":
+            # trailing argument registers written long before the call (another statement's value still in the
+            # register) are not arguments: the call takes the ones its own block sets (opts argnear)
+            last = arity
+            while last > 0 and kinds[last - 1] == "r" and not self.near_write(k, ARGR[last - 1]) and \
+                    not self.entry_only(k, ARGR[last - 1]):
+                last -= 1
+            if last < arity:
+                self.argnear_diff = True
+                if self.opts.get("argnear", ARGNEAR):
+                    arity = last
+                    kinds = kinds[:last] + [None] * (4 - last)
         if not nstack and None in kinds[:arity]:
             self.holes = True
         if self.opts.get("argtrim") and not nstack and None in kinds[:arity]:
@@ -979,6 +1000,18 @@ class Lifter:
             else:
                 toks.append("%s:%s" % (self.var_read(k, r), self.width_at(k, r)))
         return toks
+
+    def near_write(self, k, r):
+        """Is r written for the call at k: by an instruction of k's own block, after its last call?"""
+        b = next((b for b in self.bl if k in b), None)
+        if b is None:
+            return False
+        for kk in range(k - 1, b[0] - 1, -1):
+            if self.ins[kk].mnemonic == "call":
+                return False
+            if r in self.acc[kk][1]:
+                return True
+        return False
 
     def arg_only(self, k, r):
         """Is every value of r reaching k read by calls alone (set for an argument, not left over from other work)?"""
@@ -2645,6 +2678,7 @@ class Lifter:
                 self.div_skip.add(k + 1)
                 self.atomic_flags = (res, "0:%s" % ty, "i")
                 self.xadd_fused = True
+                self.xadd_kept = True    # cl kept the xadd: a -1 with two definitions (join_releases)
                 return
         if m in ("lock xadd", "xchg", "lock xchg"):
             fn = "?__lift_Interlocked%s%s@@YAXXZ" % ("ExchangeAdd" if m == "lock xadd" else "Exchange", sfx)
@@ -3462,6 +3496,7 @@ def make_emitter(il, params, ret):
                     c["sigs"].add(tuple(tys[:int(L["notes"]["va"])]) + ("...",))
                 else:
                     c["sigs"].add(tuple(tys))
+                    c.setdefault("lens", []).append(len(tys))
                 if d:
                     c["ret"] = rty if c["ret"] in (None, rty) else "__int64"
                 e = "FUN_%x(%s)" % (va, ", ".join("(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
@@ -3699,6 +3734,49 @@ def frame_tailjmp(lf):
 
 
 VCALL = re.compile(r"^(\s*(?:\w+ = \([\w ]+\))?)\(\((vc\d+)\*\)\((\w+)\)\)->s(\d+)\((.*)\);$")
+
+RELDEC = re.compile(r"^\s*(\w+) = \(int\)_InterlockedDecrement(?:64)?\(\(long(?: long)?\*\)\((\w+)\)\);$")
+
+
+def _release_at(lines, n, ind):
+    """The release statements starting at line n at indent `ind`: `t = &..; c = _InterlockedDecrement(t);
+    if (c == 0) { .. }` -> the index after them, or None."""
+    if n + 2 >= len(lines) or not lines[n].startswith(ind) or lines[n].startswith(ind + " "):
+        return None
+    m = RELDEC.match(lines[n + 1])
+    if not m or not lines[n].strip().startswith(m.group(2) + " = ") or \
+            lines[n + 2] != "%sif (%s == (int)0) {" % (ind, m.group(1)):
+        return None
+    for j in range(n + 3, len(lines)):
+        if lines[j] == ind + "}":
+            return j + 1
+        if not lines[j].startswith(ind + " "):
+            return None
+    return None
+
+
+def join_releases(text):
+    """A reference-count release kept as `lock xadd [m],r; dec r; jcc` with r dead after it: cl 17.00 keeps the xadd
+    only when the -1 in r has two definitions where the fold runs (docs/c2/port-1700.md 16): the paths into the
+    preceding join each released the same way and the compiler merged those releases afterwards. A release right
+    after an if/else that is followed by another release goes back into each arm."""
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        mi = re.match(r"^(\s*)\}$", ln)
+        if not mi:
+            continue
+        ind = mi.group(1)
+        end = _release_at(lines, i + 1, ind)
+        if end is None or end + 1 >= len(lines) or _release_at(lines, end, ind) is None:
+            continue
+        k = i - 1                    # the else of this if: the nearest line at the same indent above
+        while k >= 0 and lines[k].startswith(ind + " "):
+            k -= 1
+        if k < 0 or lines[k] != ind + "} else {":
+            continue
+        rel = ["    " + x for x in lines[i + 1:end]]
+        return "\n".join(lines[:k] + rel + lines[k:i] + rel + [ln] + lines[end:])
+    return text
 
 
 def tail_blocks(text, va):
@@ -4121,6 +4199,8 @@ def variants(img, va, size):
         alts = alts + [dict(a, argtrim=1) for a in [{}] + alts]
     if dead_loads(text, va) != text:
         alts = alts + [dict(a, deadload=1) for a in [{}] + alts]   # a kept unused load as a volatile member read
+    if getattr(lf, "argnear_diff", False):     # an xmm argument register set long before the call
+        alts = alts + [dict(a, argnear=1) for a in [{}] + alts]
     if getattr(lf, "xleft", False):            # rcx and xmm0 both set before a call, xmm0 also read elsewhere
         alts = alts + [dict(a, xleft=1) for a in [{}] + alts]
     if getattr(lf, "ret_byte", False) or getattr(lf, "ret_word", False):
@@ -4147,6 +4227,8 @@ def variants(img, va, size):
         alts = alts + [dict(a, tailblock=1) for a in [{}] + alts]   # escaped locals in a block: the tail jump
     if kept_hit_tests(lf.ins):
         alts = alts + [dict(a, keeptest=1) for a in [{}] + alts]   # a lookup's kept hit-arc null test
+    if getattr(lf, "xadd_kept", False) and join_releases(text) != text:
+        alts = alts + [dict(a, joinrel=1) for a in [{}] + alts]   # a kept xadd release: the join's release per arm
     alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
     # 4 readings in 7% of 590 the x64 game near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
     if lf.eh_help is not None:                   # the game has a C++ exception frame here: only an EH body can match
@@ -4249,6 +4331,10 @@ def unit(img, va, size, opts=None):
         for cva, c in conflict.items():
             sigs = sorted(c["sigs"], key=len)
             n = max(len(x) for x in sigs)
+            if lf.opts.get("argnear", ARGNEAR) and c.get("lens") and not any("..." in x for x in sigs):
+                # the arity most call sites set (ties: the longer): the extra registers elsewhere are stale
+                cnt = collections.Counter(c["lens"])
+                n = max(cnt, key=lambda m: (cnt[m], m))
             kinds = []
             for p in range(n):
                 ts = {x[p] for x in sigs if p < len(x)}
@@ -4323,6 +4409,8 @@ def unit(img, va, size, opts=None):
         text = float_negs(text)
     if lf.opts.get("tailblock"):
         text = tail_blocks(text, va)
+    if lf.opts.get("joinrel"):
+        text = join_releases(text)
     if not lf.opts.get("nofnptr"):
         text = global_fnptrs(text)
     # INT_MIN: `-2147483648` is unary minus on an unsigned literal (C4146, refused as Q11; +2^31 in an __int64)
@@ -4367,6 +4455,7 @@ def index(img=None):
 EXTRA_SETS = []      # --extra-set: whole flag sets tried after the usual ones
 ONLY_EXTRA = [False]  # --only-extra: try those alone
 # also try /fp:fast where the bytes do not say which float model (a site that accepts /fp:fast for every function)
+ARGNEAR = False     # call arities from the argument registers each call's own block sets (opts argnear)
 FP_FALLBACK = os.environ.get("LIFT64_FPFAST") == "1"
 
 

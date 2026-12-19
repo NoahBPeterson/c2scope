@@ -130,6 +130,15 @@ class Corpus:
         for r in self.rows:
             r.setdefault("c2", self.head["c2"])
             r.setdefault("flags", self.head["flags"])
+        # a row's compiler and flags are its project's guess while nothing matches: <corpus>.build.json ({va: {"c2",
+        # "flags"}}) overrides the unmatched ones with what was measured (Spore 0112c000-01158000 mixes 13.10 and 15.00)
+        ov = path[:-6] + ".build.json" if path.endswith(".jsonl") else None
+        if ov and os.path.exists(ov) and os.environ.get("CORPUS_BUILDS", "1") == "1":
+            with open(ov) as f:
+                ov = json.load(f)
+            for r in self.rows:
+                if r["status"] != "matched" and r.get("va") in ov:
+                    r.update(ov[r["va"]])
         self._img = None
 
     def image(self):
@@ -184,6 +193,7 @@ def norm_flags(flags):
     unit (it is self-contained) and are dropped."""
     c2, keep = None, []
     for f in flags:
+        f = re.sub(r"^(/fp:(?:fast|precise|strict)).+", r"\1", f)     # (two rows of a list run together: 00bf6ee0, 00bfed50)
         if f == "/vc71":
             c2 = "13.10"
         elif f[:2] in ("/I", "-I"):

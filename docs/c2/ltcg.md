@@ -134,6 +134,29 @@ still multiplies by its stack argument and the callers push 5, and the 6030 PDB 
 "FoldCmpSpeedWeight" inliner bonus for compares against constant arguments is reported elsewhere; no symbol of
 that name is in our 14.00 index and it was not examined **[not verified]**.
 
+**Which callers count (14.00, measured 2026-12-16 with small /GL + /LTCG DLLs, `work/passwalk/cprobe.py`).**
+
+- The constant is seen through `static inline`, `__forceinline` and automatically inlined forwarders, and through a local
+  that holds it.
+- A function that nothing references does not count, whether it is static or extern, called only by other dead functions,
+  self-recursive or part of a dead cycle. A dead function whose address is in a data table does count (and is linked).
+- **A call in a branch that is removed later counts**: `int z = 0; if (z) f(a, 6);` keeps the argument of every other
+  `f(a, 5)`, although no such call is in the output. The branch may call a second function that makes the call
+  (`if (z) other();`); `other` is not linked either. A value that folds to the same constant only later (`a == a + 1 ? 6 : 5`)
+  keeps the argument too.
+- A recursive function keeps the standard convention (ecx, edx) and its callers pass the constant, though the constant is
+  folded inside it. A function whose address is taken keeps the standard convention.
+- **A global passed directly is treated like a constant**: for `f(gv, p)` as the only call, the parameter is dropped and
+  `f` reads `gv` itself. c2.dll: `IMetaSigCompressData(LocalsCount, buf)` has only `buf` (ecx) and reads `_LocalsCount`.
+  A local copy of the global keeps the argument.
+
+**Reading a binary with these rules.** In c2.dll 517 of 4,453 fastcall functions have fewer arguments than their decorated
+name says (`@name@N`): those were constant, unused or one fixed global. About 50 functions receive the same constant from
+every call and still take it as an argument (`TupMakeExit(0)`, `MscPow(n, 5)`, `GoptSingleUseCpropUse(.., 0)`): there the
+source has another call that the optimizer removed. So a constant argument in an LTCG binary is evidence of a call that is
+no longer there, and a helper that reads a global in place of a missing parameter was called with that global.
+`src/c2/hidden.c` holds these calls for our build, behind one removed branch in `InvokeCompilerPassW`.
+
 ### 2.5 Static helpers without /GL: ebx, struct parameters, entry loads (f3decomp R850, R860, R865) **[C, M on all four builds]**
 
 The private convention of 2.2 is not an LTCG feature only: in a plain /O2 compile a `static` function whose

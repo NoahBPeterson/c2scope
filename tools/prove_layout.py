@@ -185,7 +185,9 @@ def round_robin(its):
                 its.remove(x)
 
 
-def prove(image, repo, va, path, keep, tries, given):
+def prove(image, repo, va, path, keep, tries, given, withs=()):
+    """withs: --with lines (KIND:ARGS), in every compile of the search (a derived register set, derive17.py) and in
+    the marker with the order found."""
     f = image.by_va[va]
     r = dict(va="%08x" % va, file=path, name=f.name)
     try:
@@ -193,6 +195,10 @@ def prove(image, repo, va, path, keep, tries, given):
         code = check.pick(image, o, f)
         if not code:
             return dict(r, result="no such function without /LTCG")
+        pre = [c2force17.line_of(x, code.name) for x in withs]
+        if pre:
+            _, o = compile_(repo, path, pre, os.path.join(keep, "with"))
+            code = check.pick(image, o, f) or code
         state, why = check.judge(image, f, code)
         r.update(symbol=code.name, unforced=state)
         order, extra = markers.forced_parts(given) if given else ("", [])
@@ -205,12 +211,12 @@ def prove(image, repo, va, path, keep, tries, given):
             c = check.pick(image, o, f)
             e = compare.exact(image, f, c) if c else ["the function is gone"]
             return dict(r, result="proven" if not e else "NOT TRUE", line="; ".join(lines), order=given, first=e[:2])
-        log, _ = compile_(repo, path, ["blocks " + code.name], os.path.join(keep, "blocks"))
+        log, _ = compile_(repo, path, pre + ["blocks " + code.name], os.path.join(keep, "blocks"))
         rows = [x.split() for x in c2force17.events(log)[1] if x.startswith("block ")]
         rows = [(int(x[x.index("instrs") + 1]), x[x.index("instrs") + 2]) for x in rows]
         r.update(blocks=len(rows))
         # our own order pinned: without a line c2 may still move or merge a block after it counted them
-        _, o = compile_(repo, path, ["layout %s %s" % (code.name, ",".join(map(str, range(len(rows)))))],
+        _, o = compile_(repo, path, pre + ["layout %s %s" % (code.name, ",".join(map(str, range(len(rows)))))],
                         os.path.join(keep, "pinned"))
         mine = check.pick(image, o, f)
         cands = []
@@ -232,13 +238,15 @@ def prove(image, repo, va, path, keep, tries, given):
                 continue
             seen.append(order)
             line = "layout %s %s" % (code.name, order)
-            _, o = compile_(repo, path, [line], os.path.join(keep, "forced"))
+            _, o = compile_(repo, path, pre + [line], os.path.join(keep, "forced"))
             c = check.pick(image, o, f)
             e = compare.exact(image, f, c) if c else ["the function is gone"]
             if len(seen) == 1:
                 r.update(first_order=order, first=e[:2])
             if not e:
-                return dict(r, result="proven", line=line, order=order, compiles=len(seen))
+                more = ["%s %s" % (x.split()[0], x.split(None, 2)[2]) for x in pre]
+                return dict(r, result="proven", line="; ".join(pre + [line]), order="; ".join([order] + more),
+                            compiles=len(seen))
         return dict(r, result="not proven in %d orders" % len(seen))
     except (Exception, SystemExit) as e:
         return dict(r, result="error: %s %s" % (type(e).__name__, str(e)[-200:]))
@@ -297,6 +305,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--tries", type=int, default=200)
     ap.add_argument("--force", action="append", default=[], metavar="KIND:ARGS")
+    ap.add_argument("--with", dest="withs", action="append", default=[], metavar="KIND:ARGS",
+                    help="a line in every compile of the order search (e.g. derive17.py's reg lines); recorded with the order")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--json")
     ap.add_argument("--keep")
@@ -314,7 +324,7 @@ def main():
     # places() swaps a function of the compare module: one process per function
     with cf.ProcessPoolExecutor(a.jobs, initializer=load, initargs=(repo,)) as ex:
         for r in ex.map(prove, *zip(*[(image, repo, v, marks[v][2], os.path.join(keep, "%x" % v), a.tries,
-                                             marks[v][1] if marks[v][0] == "forced" else "") for v in want])):
+                                             marks[v][1] if marks[v][0] == "forced" else "", a.withs) for v in want])):
             out.append(r)
             print("%-10s %s %s%s" % (r["result"][:60], r["va"], r["name"][:60], "\n           " + (
                 r.get("line") or "%s blocks at %s; %s; %s" % (r.get("blocks"), r.get("places"), r.get("first_order"), r.get("first")))), flush=True)

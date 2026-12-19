@@ -1441,6 +1441,53 @@ def moved_pairs(an, runs, window=48):
     return out
 
 
+class Listing(Analysis):
+    """The alignment of a listing against the original, without the IL snapshots: the runs and their source lines
+    only. --suggest judges each source edit with it (a stock compile with a listing, no trace)."""
+    def __init__(self, func, asm, orig_path, asm_func=None):
+        self.func = func
+        self.ours = tsweep.listing_instrs(asm, asm_func or func)
+        if orig_path.startswith("listing:"):
+            self.orig = tsweep.listing_instrs(asm, orig_path[8:])
+        else:
+            self.orig = tsweep.orig_instrs(orig_path)
+        self.srcl = listing_lines(asm, asm_func or func)
+        self.ka, self.at_a, _ = tsweep._bside(self.ours, getattr(self.orig, "va0", None))
+        self.kb, self.at_b, _ = tsweep._bside(self.orig, getattr(self.orig, "va0", None))
+        self.off_of = {k: va for va, k in sorted(self.at_a.items(), reverse=True)}
+        self.va_of = {k: va for va, k in sorted(self.at_b.items(), reverse=True)}
+        main_end = len(self.ka)
+        if self.ours.addrs:
+            for k in range(1, len(self.ka)):
+                o0, o1 = self.off_of.get(k - 1), self.off_of.get(k)
+                if o0 is not None and o1 is not None and o1 < o0:
+                    main_end = k
+                    break
+        self.main_end = main_end
+        self.pairs = align(self.ka[:main_end], self.kb, [kind_of(*self.mn_ops_a(k)) for k in range(main_end)],
+                           [kind_of(*self.mn_ops_b(k)) for k in range(len(self.kb))])
+
+
+def run_lines(an):
+    """[dict(kind, line, n)] the runs report() lists (the moved instructions left out), in its order, with the
+    source line report() gives each"""
+    runs = an.runs()
+    mv = moved_pairs(an, runs)
+    out = []
+    for r in runs:
+        rest = [k for k in r["idx"] if (r["kind"], k) not in mv]
+        if not rest:
+            continue
+        if r["kind"] == "extra":
+            ln = next((an.line_of(k)[0] for k in rest if an.line_of(k)), None)
+        else:
+            a = an.line_of(r["prev"]) if r["prev"] >= 0 else None
+            b = an.line_of(r["next"]) if r["next"] < an.main_end else None
+            ln = (a or b or (None,))[0]
+        out.append(dict(kind=r["kind"], line=ln, n=len(rest)))
+    return out
+
+
 def report(an, show_il=False, show_all=False):
     na, nb = an.counts()
     runs = an.runs()
@@ -1632,6 +1679,11 @@ def main(argv=None):
     ap.add_argument("--show-il", action="store_true", help="list the removed / changed tuples near each missing run")
     ap.add_argument("--show-passes", action="store_true", help="print the snapshots taken")
     ap.add_argument("--allow-local", action="store_true", help="compile under wine when the server declines")
+    ap.add_argument("--suggest", action="store_true", help="candidate source edits per run, each compiled and judged "
+                                                           "(docs/c2/icount.md section 7)")
+    ap.add_argument("--suggest-cap", type=int, default=12, help="--suggest: the N largest runs (default 12)")
+    ap.add_argument("--suggest-per-run", type=int, default=6, help="--suggest: candidate edits per run (default 6)")
+    ap.add_argument("--suggest-compiles", type=int, default=30, help="--suggest: at most N compiles (default 30)")
     argv, cl = c2trace.split_cl(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(argv)
     if not a.orig and not a.vs_func:
@@ -1656,6 +1708,9 @@ def main(argv=None):
     except Exception as e:                            # a second opinion: never the reason a report fails
         rep["lift"] = dict(error=str(e)[:200])
     show(rep)
+    if a.suggest:
+        import icount_suggest
+        rep["suggest"] = icount_suggest.suggest(sys.modules[__name__], an, rep, a, cl, a.src)
     if a.json:
         json.dump(rep, open(a.json, "w"), indent=1)
     return 0

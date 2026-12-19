@@ -13,7 +13,7 @@ il2c.Emitter writes the body; this module supplies what il2c otherwise reads fro
     `__stdcall` with `ret N`, else `__cdecl`; int when some ret returns eax, else void.
 il2c.py itself is not changed.
 """
-import collections, json, os, re, struct, sys
+import collections, json, os, re, struct, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -21,16 +21,45 @@ sys.path.insert(0, HERE)
 import il2c
 import lift2il
 import degoto
+import nullout
+import foldtmp
+import callfold
+import ilshape
+import reloads
+import cursorcopy
+import structcopy
+import unspill
+import whileloop
+import swtree
+import rotnames
+import joinret
+import unsched
+import retforms
+import unfold
+import paramslots
+import scaled
+import reread
+import layout
+import taken
+import grown
+import found
+import floats
+import swaps
+import atomic
+import sassign
 from il2c import CTYPE, Unsupported, strip_reg
 
 
 class LiftEmitter(il2c.Emitter):
-    def __init__(self, il, params, ret, glob, calls):
+    signed_cc = os.environ.get("L2C_SIGNEDCC", "1") == "1"
+
+    def __init__(self, il, params, ret, glob=None, calls=None):
         super().__init__(il, params, ret, False)
         self.gl = glob                       # set of global VAs referenced
         self.fnaddr = set()                  # function addresses used as values (`&FUN_<va>`)
         self.calls = calls                   # callee va -> {"arities": set, "this": bool, "ret": bool}
         self.needs_string = False            # a memcpy: <string.h>
+        self.prelude_late = []               # helpers that use an intrinsic's declaration
         self.needs_math = False              # sqrt: <math.h>
         self.intrin = set()                  # compiler intrinsics used (declared and #pragma intrinsic)
         self.lang_c = False                  # a /TC unit: no extern "C", no member stand-ins
@@ -96,9 +125,20 @@ class LiftEmitter(il2c.Emitter):
         if va is not None:
             self.gl.add(va)
             return "(%s)(*(%s*)g_%08x)" % (CTYPE.get(ty, "int"), CTYPE.get(ty, "int"), va)
+        if n.startswith("_l") and ty in CTYPE and self.slot_at(n, ty):
+            return "(" + self.slot_at(n, ty) + ")"
         nm = self.name_of(n)
+        if n.startswith("_l") and ty in CTYPE:
+            if ty == "e016":
+                self.decl.setdefault(nm, "__m128")
+            if nm in self.decl and (self.decl[nm] == "__m128") != (ty == "e016"):
+                return "(*(%s*)&%s)" % (CTYPE[ty], nm)    # a vector's slot read by its floats, or the reverse
+            if ty == "e016":
+                return nm
         if nm == "self":
             return "(%s)(self)" % CTYPE.get(ty, "int")
+        if n.startswith("_a") and ty == "e016" and nm in self.params:
+            return "(*(__m128*)&%s)" % nm
         if n.startswith("_a") and ty in ("1004", "2004") and self.ptypes.get(nm) in ("float",):
             return "(%s)(*(%s*)&%s)" % (CTYPE[ty], CTYPE[ty], nm)     # a float argument's bits, copied as a dword
         if n.startswith("_a") and CTYPE.get(ty) in ("float", "double") and nm in self.ptypes and \
@@ -125,6 +165,8 @@ class LiftEmitter(il2c.Emitter):
         t = strip_reg(tok)
         m = re.match(r"^([^:\[]+):([0-9a-f]+)$", t)
         mt = re.match(r"^\?gt_([0-9a-f]+)@@3HA:([0-9a-f]+)$", t)
+        if m and m.group(1).startswith("_l") and m.group(2) in CTYPE and self.slot_at(m.group(1), m.group(2)):
+            return self.slot_at(m.group(1), m.group(2))
         if mt:
             self.tls.add(int(mt.group(1), 16))
             return "*(%s*)&tls_%x" % (CTYPE.get(mt.group(2), "int"), int(mt.group(1), 16))
@@ -136,6 +178,13 @@ class LiftEmitter(il2c.Emitter):
             if m.group(1) == "_this":                   # `ecx = ecx->next`: this is a cursor (a plain int parameter)
                 self.self_assigned = True
                 return "self"
+            if m.group(1).startswith("_l") and "e016" in (m.group(2),) + (("e016",) if self.decl.get(
+                    self.name_of(m.group(1))) == "__m128" else ()):
+                nm = self.name_of(m.group(1))
+                self.decl.setdefault(nm, "__m128")
+                if self.decl[nm] != CTYPE.get(m.group(2), "int"):
+                    return "*(%s*)&(%s)" % (CTYPE.get(m.group(2), "int"), nm)
+                return nm
         return super().lvalue(tok)
 
     def rvalue(self, tok, line, want=None):
@@ -146,6 +195,16 @@ class LiftEmitter(il2c.Emitter):
             if n.startswith("_l"):
                 self.decl.setdefault(nm, "int")
             return "(%s)&%s" % (CTYPE.get(want, "int"), nm)          # a frame slot's address (lift2il's lea)
+        if line["notes"].get("rl") == "1" and re.match(r"^_[al]\d+:(1004|2004)$", t) and not self.od:
+            n = t.rsplit(":", 1)[0]
+            nm = self.name_of(n)
+            if n.startswith("_l"):
+                self.decl.setdefault(nm, "int")
+            return "(%s)*(volatile int*)&(%s)" % (CTYPE.get(want, "int"), nm)
+        if line["notes"].get("rl") == "1" and (t.startswith("[") or t.startswith("?g_")):
+            # a location read before with nothing in between that writes it (reloads.mark): a volatile read
+            return re.sub(r"\*\(((?:unsigned |signed )?(?:int|char|short|float|bool))\*\)", r"*(volatile \1*)",
+                          super().rvalue(tok, line, want), count=1)
         return super().rvalue(tok, line, want)
 
     def _stmt0(self, L):
@@ -177,6 +236,12 @@ class LiftEmitter(il2c.Emitter):
                 self.copyof[dn] = sn
             elif self.od and re.match(r"^_[al]\d+$", sn) and re.match(r"^t\d+$", dn):
                 self.defsrc[dn] = sn
+            elif re.match(r"^_a\d+$", sn) and re.match(r"^t\d+$", dn):
+                self.copyof[dn] = sn             # (a parameter read where it is used: its virtual calls)
+        for w in L["dsts"]:
+            w = strip_reg(w).rsplit(":", 1)[0]
+            if re.match(r"^_a\d+$", w):
+                self.copyof = {x: y for x, y in self.copyof.items() if y != w}
         for w in L["dsts"]:                       # a write to a member address's base (or to it) ends its entry
             w = strip_reg(w).rsplit(":", 1)[0]
             if not w.startswith("[") and self.addk:
@@ -205,6 +270,7 @@ class LiftEmitter(il2c.Emitter):
         if L["op"] == "OPASM":                   # inline asm on a named local (lift2il: fnstcw / fldcw)
             x = L["dsts"][0] if L["dsts"] else L["srcs"][0]
             nm = self.lvalue(x)
+            nm = re.sub(r"^\*\(\w[\w ]*\*\)&\(?([A-Za-z_]\w*)\)?$", r"\1", nm)   # (a slot declared as another type)
             if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$", nm):
                 raise Unsupported("inline asm on %s" % nm)
             return ("stmt", "__asm { %s word ptr [%s] }" % (L["notes"]["asm"], nm))
@@ -253,9 +319,11 @@ class LiftEmitter(il2c.Emitter):
             return ("stmt", "/* lift2il: unsupported %s at %x */" % (L["notes"].get("why", "?").replace("*/", "* /"),
                                                                    int(L["text"].split()[1], 16)))
         if L["op"] == "OPARG" and L["dsts"] and L["srcs"]:
-            self.argty[strip_reg(L["dsts"][0]).rsplit(":", 1)[0]] = self.ty(strip_reg(L["srcs"][0])) or "1004"
+            self.argty[strip_reg(L["dsts"][0]).rsplit(":", 1)[0]] = "bpar" if L["notes"].get("bpar") == "1" else \
+                "i64p" if L["notes"].get("i64p") == "1" else \
+                self.ty(strip_reg(L["srcs"][0])) or "1004"         # (bpar: byte_args)
         if L["op"] == "OPSWITCH":
-            idx = self.rvalue(L["srcs"][0], L, "2004")
+            idx = self.rvalue(L["srcs"][0], L, "1004" if L["notes"].get("sgn") == "1" else "2004")
             cases = [c.split(":") for c in L["notes"]["sw"].split(",")]
             byt = collections.defaultdict(list)
             for v, lab in cases:
@@ -273,6 +341,10 @@ class LiftEmitter(il2c.Emitter):
         structuring counts those labels as referenced (it reads references only from branches and gotos)."""
         orig = self.stmt
         pending = []
+        for l_ in self.raw if hasattr(self, "raw") else ():        # a vector's frame slot is one whatever reads it first
+            for n_ in re.findall(r"(?<![\w])(_l\d+):e016", l_):
+                self.decl.setdefault(self.name_of(n_), "__m128")
+        self.slot_groups()
 
         def stmt2(L):
             r = orig(L)
@@ -302,6 +374,40 @@ class LiftEmitter(il2c.Emitter):
             il2c.structure = saved
             self.stmt = orig
 
+    def slot_groups(self):
+        """Frame slots the code reaches at two widths (a bool stored as a byte and pushed as a dword, the four bytes
+        of a colour whose address is passed): one int, its bytes by address. As separate locals cl drops the
+        stores it cannot see read, and a dword read of a byte local is a movzx."""
+        self.slot_in = {}                        # slot -> (the dword slot that holds it, offset)
+        if (self.od and os.environ.get("L2C_ODGROUPS", "1") != "1") or getattr(self, "partial", False) or \
+                os.environ.get("L2C_SLOTGROUPS", "1") != "1" or not hasattr(self, "raw"):
+            return
+        wide, narrow, other = set(), set(), set()
+        for l in self.raw:
+            for n, t in re.findall(r"(?<!\w)_l(\d+):([0-9a-f]{4})\b", l):
+                n = int(n)
+                if re.search(r"<- _l%d:" % n, l) and re.search(r"\bs0=&", l):
+                    wide.add(n)
+                elif t in ("1004", "2004"):
+                    wide.add(n)
+                elif t in ("2001", "2002", "1001", "1002", "b001"):
+                    narrow.add(n)
+                else:
+                    other.add(n)
+        for b in sorted(wide - other):
+            ins = [n for n in narrow if b - 4 < n <= b]
+            if b % 4 or not ins or any(b - 4 < n < b for n in other | wide):
+                continue
+            self.decl["v_l%d" % b] = "int"
+            for n in ins:
+                if n != b:
+                    self.slot_in[n] = (b, b - n)
+
+    def slot_at(self, n, ty):
+        m = re.match(r"^_l(\d+)$", n)
+        at = getattr(self, "slot_in", {}).get(int(m.group(1))) if m else None
+        return at and "*(%s*)((char*)&v_l%d + %d)" % (CTYPE[ty], at[0], at[1])
+
     def arg_ctype(self, tok):
         t = self.ty(strip_reg(tok)) or "1004"
         if t in ("args",):
@@ -310,7 +416,7 @@ class LiftEmitter(il2c.Emitter):
         if base in self.args:                       # an OPARG temporary: the type of what it carries
             t = self.argty.get(base, t)
         return {"5004": "float", "4004": "float", "e004": "float", "5008": "double", "4008": "double",
-                "e008": "double", "1008": "__int64"}.get(t, "unsigned int")
+                "e008": "double", "1008": "__int64", "bpar": "unsigned char", "i64p": "__int64"}.get(t, "unsigned int")
 
     def bn_collapse(self, L, argv, tys):
         """lift2il's `bnQ=ii_ff` (an inline copy constructor whose member has its own, building a by-value argument
@@ -340,6 +446,15 @@ class LiftEmitter(il2c.Emitter):
         """/Od: a by-value object an inline constructor builds in place in the argument area (lift2il's note
         `biQ=SIG`: arguments Q.. are its members, `f` float / `i` int): one argument `il2c_bi_SIG(m0, m1, ..)` of a
         class with that constructor and a declared copy constructor (without one cl builds a temporary and copies it)."""
+        for key, n in L["notes"].items():        # lift2il's by-value struct: its address, passed as `*(S12*)addr`
+            mb = re.match(r"^bv(\d+)$", key)
+            if mb and int(mb.group(1)) < len(argv):
+                q, n = int(mb.group(1)), int(n)
+                st = "il2c_bv%d" % n
+                if not any(("struct %s " % st) in x for x in self.prelude):
+                    self.prelude.append("struct %s { int d[%d]; };\n" % (st, n // 4))
+                tys[q] = st
+                argv[q] = "*(%s*)(%s)" % (st, argv[q])
         argv, tys = self.bn_collapse(L, list(argv), list(tys))
         for key, n in sorted(L["notes"].items(), key=lambda kv: -int(kv[0][2:]) if re.match(r"^bi\d+$", kv[0]) else 0):
             mb = re.match(r"^bi(\d+)$", key)
@@ -364,7 +479,7 @@ class LiftEmitter(il2c.Emitter):
         pops its stack arguments (`stdcall=1`: `p->vt->f(p, x)` of a COM-style interface, Spore 011fd6f0) through a
         `__stdcall` pointer; `this` in ecx (`mov edx, [esi]; mov ecx, ebx; call edx`, a delegate / a member
         pointer: Spore 00dddb10, 00545220) through a pointer to member of a one-member class (single inheritance:
-        4 bytes, the same call). A register target must have been loaded from memory (the pointer's own slot)."""
+        4 bytes, the same call). A register target is read through the slot it was loaded from, else as the variable."""
         th, sc = L["notes"].get("thiscall") == "1", L["notes"].get("stdcall") == "1"
         if not th and not sc:
             return None
@@ -372,6 +487,8 @@ class LiftEmitter(il2c.Emitter):
             loc = self.mem(strip_reg(srcs[0]))
         elif tgt in self.loads:
             loc = self.mem(self.loads[tgt])
+        elif re.match(r"^t\d+$", tgt):              # a pointer in a register that no load gave (GetProcAddress's
+            loc = self.lvalue(srcs[0])              # result, Spore 0092b5f0): not the __cdecl call with `this` pushed
         else:
             return None
         rty = self.ctype_of(d[0]) if d else "void"
@@ -508,6 +625,26 @@ class LiftEmitter(il2c.Emitter):
             rty = self.ctype_of(d[0]) if d else "void"
             e = "((%s (__cdecl*)(...))(*(int*)g_%08x))(%s)" % (rty, g, ", ".join(argv))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
+        mv = re.match(r"^\?__lift_(mm_\w+)@@YAXXZ$", tgt)
+        if mv:                                   # a vector instruction: its intrinsic (lift2il vec)
+            self.vectors = True
+            fn, argv = "_" + mv.group(1), []
+            if fn in ("_mm_loadu_ps", "_mm_storeu_ps") :
+                a0 = self.lvalue(srcs[1])
+                srcs = srcs[:1] + srcs[2:]
+                argv.append("(float*)&%s" % a0 if not a0.startswith("*") else
+                            "(float*)" + re.sub(r"^\*\(\w[\w ]*\*\)", "", a0))
+            elif fn == "_mm_load_ss":
+                fn = "_mm_set_ss"
+            for a in srcs[1:]:
+                e = self.rvalue(a, L)
+                argv.append(e if self.ctype_of(a) == "__m128" else re.sub(r"^\(int\)(\d+)$", r"\1", e) if
+                            fn == "_mm_shuffle_ps" else "(float)(%s)" % e)
+            e = "%s(%s)" % (fn, ", ".join(argv))
+            if not d:
+                return e + ";"
+            return "%s = %s;" % (self.lvalue(d[0]), e if self.ctype_of(d[0]) == "__m128" else "(%s)%s" % (
+                self.ctype_of(d[0]), e))
         ms = re.match(r"^\?__lift_(Sse\w+|X87RoundToInt64)@@YAXXZ$", tgt)
         if ms:                                   # Spore's vetted inline-asm helpers (sse_helpers.h)
             self.sse_helpers = True
@@ -517,6 +654,45 @@ class LiftEmitter(il2c.Emitter):
         if tgt == "?__lift_strlen@@YAXXZ":       # lift2il's inlined strlen loop: the strlen intrinsic
             self.needs_string = True
             return "%s = (int)strlen((const char*)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_wcslen@@YAXXZ":
+            self.needs_string = True
+            return "%s = (int)wcslen((const wchar_t*)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_iabs@@YAXXZ":
+            self.intrin.add("abs")
+            return "%s = (int)abs((int)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_bswap@@YAXXZ":
+            self.intrin.add("_byteswap_ulong")
+            return "%s = (int)_byteswap_ulong((unsigned long)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_x87round@@YAXXZ":     # `fld; fistp dword`: round to nearest through inline asm
+            if not any("il2c_x87round(" in x for x in self.prelude):
+                self.prelude.append("__forceinline int il2c_x87round(float f) { int r; __asm { fld dword ptr [f] } "
+                                    "__asm { fistp dword ptr [r] } return r; }\n")
+            return "%s = (int)il2c_x87round((float)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_cas@@YAXXZ":          # lock cmpxchg
+            self.intrin.add("_InterlockedCompareExchange")
+            return "%s = (int)_InterlockedCompareExchange((long volatile*)(%s), (long)(%s), (long)(%s));" % ((
+                self.lvalue(d[0]),) + tuple(self.rvalue(a, L) for a in srcs[1:]))
+        if tgt == "?__lift_cas64@@YAXXZ":        # lock cmpxchg8b, its zero flag the result
+            self.intrin.add("_InterlockedCompareExchange64")
+            if not any("il2c_cas64(" in x for x in self.prelude_late):
+                self.prelude_late.append(
+                    "__forceinline int il2c_cas64(int p, int lo, int hi, int nlo, int nhi) { __int64 c = ((__int64)hi << 32)"
+                    " | (unsigned int)lo; return _InterlockedCompareExchange64((__int64 volatile*)p, ((__int64)nhi << 32) | "
+                    "(unsigned int)nlo, c) == c; }")
+            return "%s = il2c_cas64(%s);" % (self.lvalue(d[0]), ", ".join("(int)(%s)" % self.rvalue(a, L) for a in srcs[1:]))
+        mz = re.match(r"^\?__lift_newsz(\d+)@@YAXXZ$", tgt)
+        if mz:                                   # `new T[n]`'s size with its overflow check: the size an inline
+            st = "il2c_ns%s" % mz.group(1)       # operator new[] is passed
+            if self.lang_c:
+                raise Unsupported("new T[n] in a C unit")
+            if not any(("struct %s " % st) in x for x in self.prelude):
+                self.prelude.append("struct %s { char d[%s]; static __forceinline void* operator new[](unsigned int n, "
+                                    "int) { return (void*)n; } };\n" % (st, mz.group(1)))
+            return "%s = (int)new (0) %s[(unsigned int)(%s)];" % (self.lvalue(d[0]), st, self.rvalue(srcs[1], L))
+        if tgt == "?__lift_strcmp@@YAXXZ":       # lift2il's inlined strcmp loop: the strcmp intrinsic
+            self.needs_string = True
+            return "%s = (int)strcmp((const char*)(%s), (const char*)(%s));" % (
+                self.lvalue(d[0]), self.rvalue(srcs[1], L), self.rvalue(srcs[2], L))
         if tgt == "?__lift_wcscmp@@YAXXZ":       # lift2il's inlined wcscmp loop (/Oi): the wcscmp intrinsic
             self.needs_string = True
             self.intrin_pragma = getattr(self, "intrin_pragma", set()) | {"wcscmp"}   # also without /Oi
@@ -553,6 +729,26 @@ class LiftEmitter(il2c.Emitter):
             self.needs_string = True
             return "memset((void*)(%s), (int)(%s), (unsigned int)(%s));" % tuple(argv)
         m = re.match(r"^\?FUN_([0-9a-f]{8})@@YAXXZ$", tgt)
+        if not m and re.match(r"^_[al]\d+$", tgt) and os.environ.get("L2C_CALLARG", "1") == "1":
+            # `call [esp+0x18]`: through a function pointer in an argument or a local
+            argv = [self.rvalue(a, L) for a in srcs[1:]]
+            tys = [self.arg_ctype(a) for a in srcs[1:]]
+            rty = self.ctype_of(d[0]) if d else "void"
+            fv = self.rvalue(srcs[0], L, "1004")
+            if L["notes"].get("thiscall") == "1" and not self.lang_c and argv:
+                n = len(self.prelude)
+                sig = ", ".join(tys[1:])
+                self.prelude.append("struct il2c_gm%d { %s m(%s); };\ntypedef %s (il2c_gm%d::*il2c_gp%d)(%s);\n" % (
+                    n, rty, sig, rty, n, n, sig))
+                e = "(((il2c_gm%d*)(%s))->*(*(il2c_gp%d*)&%s))(%s)" % (n, argv[0], n, self.name_of(tgt), ", ".join(
+                    "(%s)(%s)" % (t, a) for t, a in zip(tys[1:], argv[1:])))
+                if tgt.startswith("_l"):
+                    self.decl.setdefault(self.name_of(tgt), "int")
+            else:
+                e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
+                                                 ", ".join(tys) or "void", fv, ", ".join(
+                                                     "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
+            return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         if not m and not self.lang_c and self._gva(tgt) is None and (
                 re.match(r"^t\d+$", tgt) or tgt.startswith("[")):
             r_ = self.indirect_conv(L, d, srcs, tgt)
@@ -596,15 +792,6 @@ class LiftEmitter(il2c.Emitter):
                         w, st, w, w))
                 tys[q] = w
                 argv[q] = "*(%s*)(%s)" % (w, argv[q])
-        for key, n in L["notes"].items():        # lift2il's by-value struct: its address, passed as `*(S12*)addr`
-            mb = re.match(r"^bv(\d+)$", key)
-            if mb and int(mb.group(1)) < len(argv):
-                q, n = int(mb.group(1)), int(n)
-                st = "il2c_bv%d" % n
-                if not any(("struct %s " % st) in x for x in self.prelude):
-                    self.prelude.append("struct %s { int d[%d]; };\n" % (st, n // 4))
-                tys[q] = st
-                argv[q] = "*(%s*)(%s)" % (st, argv[q])
         for key, n in L["notes"].items():        # lift2il's struct returned into this argument's slot (sret)
             mb = re.match(r"^bs(\d+)$", key)
             if mb and int(mb.group(1)) < len(argv):
@@ -625,12 +812,17 @@ class LiftEmitter(il2c.Emitter):
         if L["notes"].get("thiscall") == "1":
             if not argv:
                 raise Unsupported("thiscall without this")
-            if self.lang_c:
-                raise Unsupported("thiscall in a C unit")
             this, rest = argv[0], argv[1:]
-            c["this_sigs"].add(tuple(tys[1:]))
-            e = "((C_%08x*)(%s))->FUN_%08x(%s)" % (va, this, va, ", ".join(
-                "(%s)(%s)" % (t, a) for t, a in zip(tys[1:], rest)))
+            if self.lang_c:                      # C has no members: a static callee with an argument in ecx
+                if os.environ.get("L2C_CFAST", "0") != "1" or rest:
+                    raise Unsupported("thiscall in a C unit")
+                c["fast"] = True
+                c["sigs"].add(("unsigned int",))
+                e = "FUN_%08x((unsigned int)(%s))" % (va, this)
+            else:
+                c["this_sigs"].add(tuple(tys[1:]))
+                e = "((C_%08x*)(%s))->FUN_%08x(%s)" % (va, this, va, ", ".join(
+                    "(%s)(%s)" % (t, a) for t, a in zip(tys[1:], rest)))
         else:
             if L["notes"].get("stdcall") == "1":
                 c["std"] = True
@@ -670,6 +862,7 @@ class LiftEmitter(il2c.Emitter):
         if d:
             rt = CTYPE.get(self.ty(d[0]), "int")
             c["ret"] = True
+            c.setdefault("rts", set()).add(rt)
             if rt in ("float", "double"):        # an x87 result (lift2il saw st0 read after the call)
                 c["fret"] = rt
             elif rt == "__int64" and os.environ.get("L2C_I64RET", "1") == "1" and c.get("fret") in (None, rt):
@@ -712,9 +905,20 @@ def sub_switch(il, lf):
         if l.startswith("I ") and "|" in l:
             occ.update(re.findall(r"\b(t\d+):", l.split("|", 1)[1].split("<-", 1)[-1]))
     refs = collections.Counter(re.findall(r"s0=(L[0-9a-f]+)", "\n".join(out)))
+    ks = collections.defaultdict(set)               # `mov ecx, 1; .. sub eax, ecx`: the constant in a register (00854d40)
+    for l in out if os.environ.get("L2C_SUBREG", "1") == "1" else ():
+        if l.startswith("I ") and "|" in l:
+            mk = re.match(r"^I \S+ OPASSIGN \S+ \S+ \| (t\d+):1004 <- (-?\d+):1004\s*$", l)
+            for d in re.findall(r"\b(t\d+):", l.split("|", 1)[1].split("<-")[0]):
+                ks[d].add(mk.group(2) if mk and mk.group(1) == d else None)
+
+    def lit(l):
+        m_ = re.match(r"^(I \S+ sub .*:1004 )(t\d+)(:1004\s*)$", l)
+        v = m_ and len(ks.get(m_.group(2), ())) == 1 and next(iter(ks[m_.group(2)]))
+        return m_.group(1) + v + m_.group(3) if v else l
     n = 0
     while n < len(out):
-        m = re.match(r"^I ([0-9a-f]+) sub \S+ \S+ \| (t\d+):1004 <- (t\d+|_[a-z]\w*|_this):1004 (-?\d+):1004\s*$", out[n])
+        m = re.match(r"^I ([0-9a-f]+) sub \S+ \S+ \| (t\d+):1004 <- (t\d+|_[a-z]\w*|_this):1004 (-?\d+):1004\s*$", lit(out[n]))
         if not m:
             n += 1
             continue
@@ -748,7 +952,7 @@ def sub_switch(il, lf):
             cases.append(((cum + 2 ** 31) % 2 ** 32 - 2 ** 31, mb.group(3)))
             if lab is None:
                 break
-            nx = re.match(r"^I \S+ sub \S+ \S+ \| (t\d+):1004 <- %s:1004 (-?\d+):1004\s*$" % cur, out[j + 3]) \
+            nx = re.match(r"^I \S+ sub \S+ \S+ \| (t\d+):1004 <- %s:1004 (-?\d+):1004\s*$" % cur, lit(out[j + 3])) \
                 if j + 3 < len(out) else None
             if not nx or refs["L" + lab.split()[1]]:
                 end = (j + 2, "L" + lab.split()[1])
@@ -756,7 +960,10 @@ def sub_switch(il, lf):
             chain.append(j + 2)
             uses[cur] += 1                              # read by the next sub
             cur, cum, q = nx.group(1), cum + int(nx.group(2)), j + 3
-        if end is None or len(cases) < 2 or x in uses or not _sub_chain_dead(lf, [out[k] for k in chain]):
+        last0 = None
+        if end is not None and mb and mb.group(2) == "ne" and mb.group(3) == end[1] and occ[cur] > 1:
+            last0 = cur                                 # read on in the last case, where it is 0 (`push eax` for `push 0`)
+        if end is None or len(cases) < 2 or x in uses or not _sub_chain_dead(lf, [out[k] for k in chain], bool(last0)):
             n += 1
             continue
         a0 = m.group(1)
@@ -764,12 +971,14 @@ def sub_switch(il, lf):
             a0, x, ",".join("%d:%s" % (v, t) for v, t in cases), end[1])
         new = [out[k] for k in keep] + [sw]
         lo, hi = n, end[0]
+        if last0 and hi < len(out) and out[hi].startswith("L "):
+            out.insert(hi + 1, "I %s OPASSIGN 0 0 | %s:1004 <- 0:1004" % (a0, last0))
         out[lo:hi] = new
         n = lo + len(new)
     return out
 
 
-def _sub_chain_dead(lf, lines):
+def _sub_chain_dead(lf, lines, last_read=False):
     """Each sub of the chain is read by the next sub alone (its test reads the flags): the lifter's reaching
     definitions, since a register web's name also covers later, unrelated definitions."""
     idx = {i.address: k for k, i in enumerate(lf.ins)}
@@ -792,9 +1001,14 @@ def _sub_chain_dead(lf, lines):
                 lift2il.full(o[0]) == r and (j.mnemonic.startswith("set") or (j.mnemonic == "mov" and r not in
                                              lift2il.full(o[-1])) or (j.mnemonic in ("xor", "sub") and o[0] == o[-1]))
         uses = {ku for ku in uses if not partial(ku)}
+        if last_read and n + 1 == len(subs):
+            continue
         if not uses <= ({subs[n + 1]} if n + 1 < len(subs) else set()):
             return False
     return True
+
+
+_NESTED_V = set()                                  # the results of virtual calls nest_calls found nested but could not move
 
 
 def nest_calls(body):
@@ -805,25 +1019,38 @@ def nest_calls(body):
     for n, l in enumerate(lines):
         if l is None:
             continue
-        m = re.match(r"^(\s*)(t\d+) = \((?:unsigned )?int\)(.*);/\*nested\*/$", l)
+        m = re.match(r"^(\s*)(t\d+) = \(((?:unsigned )?int|float|double)\)(.*);/\*nested\*/$", l)
         if not m:
             lines[n] = l.replace("/*nested*/", "")
             continue
-        t, e = m.group(2), m.group(3)
+        t, e, ty = m.group(2), m.group(4), m.group(3)
 
         def uses_of(v):
             return [q for q, l2 in enumerate(lines) if l2 is not None and re.search(r"\b%s\b" % v, l2) and
                     not re.match(r"^\s*(?:int|unsigned int) %s;$" % v, l2)]
+        copied = []
         nx, pure = n + 1, []                        # the outer callee's own load may come between (`mov ecx,
         while nx < len(lines) and lines[nx] is not None:   # [esi+4]` after the inner call): it goes into the
             mp = re.match(r"^\s*(t\d+) = (\(int\)\(\*\(int\*\)\(\(char\*\)\((?:t\d+|\(int\)\(self\))\)"
                           r"(?: \+ \d+)?\)\));$", lines[nx])   # call too
+            if not mp and os.environ.get("L2C_NESTOBJ", "1") == "1":
+                mp = re.match(r"^\s*(t\d+) = (\(int\)\((?:t\d+|v_l\d+|a\d+|\(int\)\(self\))\));$", lines[nx])
+                if mp and mp.group(2) == "(int)(%s)" % t:
+                    # the result's own copy (`mov ecx, eax`): the copy is what the call passes
+                    if uses_of(t) == [n, nx] and os.environ.get("L2C_NESTCOPY", "1") == "1" and not copied:
+                        copied.append((t, nx))
+                        t = mp.group(1)
+                        nx += 1
+                        continue
+                    mp = None
             if not mp:
                 break
             pure.append((nx, mp.group(1), mp.group(2)))
             nx += 1
-        ok = nx < len(lines) and uses_of(t) == [n, nx] and len(re.findall(r"\b%s\b" % t, lines[nx])) == 1 and \
-            re.search(r"\((?:unsigned )?int\)\(%s\)" % t, lines[nx]) and \
+        ok = nx < len(lines) and uses_of(t) == ([copied[0][1], nx] if copied else [n, nx]) and len(re.findall(r"\b%s\b" % t, lines[nx])) == 1 and \
+            re.search(r"\((?:unsigned int|int|float|double)\)\(%s\)|\w\*\)\(%s\)\)->" % (t, t), lines[nx]) and \
+            (re.search(r"\b(?:FUN_[0-9a-f]{8}|s\d+)\(", lines[nx]) or
+             re.search(r"\((?:unsigned )?int\)\(%s\)" % t, lines[nx])) and \
             all(uses_of(v) == [q, nx] and len(re.findall(r"\b%s\b" % v, lines[nx])) == 1 for q, v, _e in pure)
         if ok and n > 0 and lines[n - 1] is not None:   # the inner callee's own load right before it, too
             mp = re.match(r"^\s*(t\d+) = (\(int\)\(\*\(int\*\)\(\(char\*\)\((?:t\d+|\(int\)\(self\))\)"
@@ -835,10 +1062,14 @@ def nest_calls(body):
             for q, v, pe in pure:
                 lines[nx] = re.sub(r"\b%s\b" % v, lambda _m: pe, lines[nx])
                 lines[q] = None
-            lines[nx] = re.sub(r"\b%s\b" % t, lambda _m: "(int)" + e, lines[nx])
+            lines[nx] = re.sub(r"\b%s\b" % t, lambda _m: "(%s)%s" % ("int" if "int" in ty else ty, e), lines[nx])
             lines[n] = None
+            if copied:
+                lines[copied[0][1]] = None
         else:
             lines[n] = l.replace("/*nested*/", "")
+            if re.search(r"\(\(il2c_vc\d+\*\)\([^;]*\)\)->s\d+\(\)$", m.group(4)):
+                _NESTED_V.add(m.group(2))          # (nest_getters may: a getter's call is in the way)
     return "\n".join(l for l in lines if l is not None)
 
 
@@ -868,6 +1099,183 @@ def param_args(body):
     return body
 
 
+def dup_calls(il, lf):
+    """An argument two arms push for one call (lift2il.phi_pushes: `push a; jmp L; K: push b; L: ..; call f`): the
+    source calls f in both arms and cl merged the tails (a `?:` argument is a register, pushed once: Spore 00645260).
+    The code from L through the call is copied into the arm that jumps there."""
+    out = list(il)
+    for cell in {id(c): c for c in getattr(lf, "phi", {}).values()}.values():
+        if cell[0] is None:
+            continue
+        t = cell[0].rsplit(":", 1)[0]
+        for n in [q for q, l in enumerate(out) if re.match(r"^I \S+ OPASSIGN .*\| %s:\w+ <- " % t, l)]:
+            # (one copy per pass: the indices move)
+            n = next((q for q, l in enumerate(out) if re.match(r"^I \S+ OPASSIGN .*\| %s:\w+ <- " % t, l) and
+                      q + 1 < len(out) and " OPGOTO " in out[q + 1]), None)
+            if n is None:
+                break
+            lab = re.search(r"\bs0=L([0-9a-f]+)", out[n + 1])
+            at = lab and next((q for q, l in enumerate(out) if l == "L " + lab.group(1)), None)
+            if at is None or at < n:
+                break
+            e = at + 1
+            while e < len(out) and out[e].startswith("I ") and not re.search(r" (OPCALL|OPBRANCH|OPGOTO|OPRET|OPSWITCH) ",
+                                                                             out[e]):
+                e += 1
+            if e >= len(out) or " OPCALL " not in out[e] or not any(re.search(r"\b%s:" % t, x) for x in out[at + 1:e + 1]):
+                break
+            new = "%s%d" % (lab.group(1), 1)
+            while "L " + new in out:
+                new += "1"
+            body = out[at + 1:e + 1]
+            # each copy its own argument temporary
+            ta = lf.temp().rsplit(":", 1)[0]
+            head = re.sub(r"\b%s:" % t, ta + ":", out[n])
+            copy = [re.sub(r"\b%s:" % t, ta + ":", x) for x in body]
+            out = out[:n] + [head] + copy + [out[n + 1].replace("s0=L" + lab.group(1), "s0=L" + new)] + \
+                out[n + 2:e + 1] + ["L " + new] + out[e + 1:]
+    return out
+
+
+def zero_blocks(il, lf):
+    """A register zeroed only for a run of dword stores to one object while another register already holds 0
+    (`xor ecx, ecx; mov [eax+4], ecx; mov [eax+8], ecx; mov [eax+0xc], ecx` in a constructor with ebx = 0: Spore
+    006dd310, 00e9e750): cl's inline memset, the source's value-initialised member (`mAnchor()` of a plain struct).
+    A dword of the run stored again right after it has no store of its own in the run."""
+    defs, zero = collections.Counter(), {}
+    for n, l in enumerate(il):
+        for t in re.findall(r"(?:^|\s)(t\d+):[0-9a-f]{4}", re.sub(r"\[[^\]]*\]:\w+", "", l.split("|", 1)[-1].split("<-")[0])):
+            defs[t] += 1
+        m = re.match(r"^I \S+ OPASSIGN \S+ \S+ \| (t\d+):1004 <- 0:1004\s*$", l)
+        if m:
+            zero[m.group(1)] = n
+    zero = {t: n for t, n in zero.items() if defs[t] == 1}
+    out = list(il)
+    for t, n0 in zero.items():
+        uses = [n for n, l in enumerate(il) if n != n0 and re.search(r"\b%s:" % t, l)]
+        st = [re.match(r"^I (\S+) OPASSIGN \S+ \S+ \| \[(t\d+|_this):1004(?:\+(\d+))?\]:1004 <- %s:1004\s*$" % t, il[n])
+              for n in uses]
+        if len(st) < 2 or not all(st) or len({m.group(2) for m in st}) != 1:
+            continue
+        a, b = n0, max(uses)
+        if not any(z != t and zn < n0 and any(re.search(r"\b%s:" % z, l) for l in il[b:]) for z, zn in zero.items()):
+            continue                                   # (the only zero: a constant cl keeps in a register)
+        B = st[0].group(2)
+        if any(l.startswith("L ") or re.search(r" (OPCALL|OPBRANCH|OPGOTO|OPRET|OPSWITCH) ", l) for l in il[a:b]):
+            continue
+        offs = {int(m.group(3) or 0) for m in st}
+        after = set()                                  # dwords of the object stored later in the straight run
+        for l in il[n0:]:
+            if l.startswith("L ") or re.search(r" (OPCALL|OPBRANCH|OPGOTO|OPRET|OPSWITCH) ", l):
+                break
+            m = re.match(r"^I \S+ OPASSIGN \S+ \S+ \| \[%s:1004(?:\+(\d+))?\]:1004 <- " % B, l)
+            if m:
+                after.add(int(m.group(1) or 0))
+        lo, hi = min(offs), max(offs)
+        if any(o not in offs and o not in after for o in range(lo, hi + 4, 4)):
+            continue
+        if lo == 4 and 0 in after:
+            lo = 0
+        if hi + 4 - lo < 12:
+            continue
+        ad = st[0].group(1)
+        ta, t1, t2, t3 = lf.temp(), lf.temp(), lf.temp(), lf.temp()
+        ta, t1, t2, t3 = (x.split(":")[0] for x in (ta, t1, t2, t3))
+        new = ["I %s add 0 0 | %s:1004 <- %s:1004 %d:1004" % (ad, ta, B, lo)] if lo else []
+        new += ["I %s OPARG 0 0 | %s:1004 <- %s:1004" % (ad, t1, ta if lo else B),
+                "I %s OPARG 0 0 | %s:1004 <- 0:1004" % (ad, t2),
+                "I %s OPARG 0 0 | %s:1004 <- %d:1004" % (ad, t3, hi + 4 - lo),
+                "I %s OPCALL 0 0 |  <- ?__lift_memset@@YAXXZ:1004 %s:1004 %s:1004 %s:1004 ; s0=?__lift_memset@@YAXXZ" % (
+                    ad, t1, t2, t3)]
+        for n in uses:
+            out[n] = None
+        out[n0] = None
+        out[min(uses)] = new
+    flat = []
+    for x in out:
+        if isinstance(x, list):
+            flat += x
+        elif x is not None:
+            flat.append(x)
+    return flat
+
+
+def cdq_args(il, lf):
+    """`cdq; push edx; push eax`: an int passed to an __int64 parameter. The two argument slots are one argument."""
+    hi = {}
+    for k, i in enumerate(lf.ins):
+        if i.mnemonic == "cdq" and k not in getattr(lf, "divs", {}):
+            h = lf.var_written(k, "edx")
+            lo = lf.var_read(k, "eax")
+            hi[h] = None if hi.get(h, lo) != lo else lo
+    if not hi:
+        return il
+    out, k = list(il), 0
+    while k + 1 < len(out):
+        a = re.match(r"^(I \S+ OPARG \S+ \S+ \| (t\d+):1004 <- (\w+):1004)\s*$", out[k])
+        b = a and re.match(r"^I \S+ OPARG \S+ \S+ \| (t\d+):1004 <- (\w+):1004\s*$", out[k + 1])
+        if b and hi.get(b.group(2)) and not any(
+                re.search(r"\| %s:\w+ <-" % b.group(2), x) and
+                not re.search(r" sar .*<- %s:1004 31:1004" % hi[b.group(2)], x) for x in out):
+            c = next((q for q in range(k + 2, len(out)) if re.search(r" OPCALL .* %s:1004" % b.group(1), out[q])), None)
+            if c is not None:
+                out[k] = a.group(1) + " ; i64p=1"
+                out[c] = out[c].replace(" %s:1004" % b.group(1), "", 1)
+                del out[k + 1]
+        k += 1
+    return out
+
+
+def byte_args(il):
+    """`setcc cl; movzx edx, cl; push edx` (also `and bl, 1; movzx ebx, bl`): an argument of a byte or bool
+    parameter. Passed to an int parameter cl widens the value before it (`xor ecx, ecx; setcc cl`; `and ebx, 1`:
+    Spore 00edde30, 00c898f0). Not for a plain cdecl callee called twice in the unit (one declaration)."""
+    out = list(il)
+    txt = "\n".join(il)
+    for n, l in enumerate(il):
+        m = re.match(r"^I \S+ OPASSIGN \S+ \S+ \| (t\d+):1004 <- (t\d+):2001\s*$", l)
+        if not m or len(re.findall(r"\b%s:" % m.group(1), txt)) != 2:
+            continue
+        q = next((q for q in range(n + 1, min(n + 25, len(il))) if re.search(r"\b%s:" % m.group(1), il[q])), None)
+        a = q is not None and re.match(r"^(I \S+ OPARG \S+ \S+ \| )(t\d+):1004( <- )%s:1004(.*)$" % m.group(1), il[q])
+        if not a or any(x.startswith("L ") or re.search(r"\| %s:" % m.group(2), x) for x in il[n + 1:q]):
+            continue
+        c = next((x for x in il[q + 1:] if " OPCALL " in x), "")
+        f = re.search(r"<- (\?FUN_\w+@@YAXXZ):", c)
+        if not re.search(r"\b%s:" % a.group(2), c) or (f and "thiscall=1" not in c and txt.count(f.group(1) + ":") > 1):
+            continue
+        d = next((x for x in reversed(il[max(0, n - 8):n]) if re.search(r"\| %s:" % m.group(2), x)), "")
+        if not re.search(r"^I \S+ (OPSETCC|and|or|xor) ", d):
+            continue                                    # (a call's byte result widened is an int parameter: 00ea0200)
+        out[n] = None
+        out[q] = "%s%s:1004%s%s:2001%s" % (a.group(1), a.group(2), a.group(3), m.group(2), a.group(4) + (
+            " ; bpar=1" if ";" not in a.group(4) else " bpar=1"))
+    return [x for x in out if x is not None]
+
+
+def select_add(il):
+    """`c ? K : 0` (cl's neg / sbb / and) with a constant added is `c ? K + N : N`, the select the source has: the
+    sum written out compiles to `sub r, -N` (Spore 00e46210, 00e49a40: `and ecx, K; add ecx, 0xff737373`)."""
+    out = list(il)
+    for n, l in enumerate(out):
+        m = l and re.match(r"^I \S+ add \S+ \S+ \| (t\d+):1004 <- (t\d+):1004 (-?\d+):1004\s*$", l)
+        if not m:
+            continue
+        t2, t1, N = m.group(1), m.group(2), int(m.group(3))
+        q = next((q for q in range(n - 1, -1, -1) if out[q] and re.search(r"\| %s:1004 <- " % t1, out[q])), None)
+        ms = q is not None and re.match(r"^(I \S+ OPSELECT .*\| )%s:1004( <- \S+ \S+ )(-?\d+):1004 (-?\d+):1004( ; .*)$" % t1,
+                                        out[q])
+        if not ms or (t1 != t2 and sum(len(re.findall(r"\b%s:" % t1, x)) for x in out if x) != 2) or \
+                (t1 == t2 and any(x and re.search(r"\b%s:" % t1, x) for x in out[q + 1:n])) or \
+                any(x and (x.startswith("L ") or re.search(r"\| %s:" % t2, x) or
+                           re.search(r" (OPBRANCH|OPGOTO|OPSWITCH|OPRET) ", x)) for x in out[q + 1:n]):
+            continue
+        k = [((int(v) + N + (1 << 31)) & 0xFFFFFFFF) - (1 << 31) for v in ms.group(3, 4)]
+        out[q] = "%s%s:1004%s%d:1004 %d:1004%s" % (ms.group(1), t2, ms.group(2), k[0], k[1], ms.group(5))
+        out[n] = None
+    return [x for x in out if x]
+
+
 def member_base(il, lf):
     """`mov ebx, [esi+0x18]; mov edi, [esi+0x1c]; add esi, 0x18` (Spore 006a2b20): retail forms a member's address
     in place, in the base's own register, after loads at that member's offsets. The source read the member
@@ -886,7 +1294,19 @@ def member_base(il, lf):
         if i is None or i.mnemonic != "add" or i.operands[0].type != 1:
             continue                                   # (X86_OP_REG = 1: `add r, N`; a lea keeps its base)
         tn, tb, N = m.group(2), m.group(3), int(m.group(4))
-        if any(re.search(r"\b%s:" % tb, x) for x in out[n + 1:] if x.startswith("I ")):
+        late = [q for q in range(n + 1, len(out)) if out[q].startswith("I ") and re.search(r"\b%s:" % tb, out[q])]
+        if late and late[-1] < n + 12 and tb != tn and not any(
+                x.startswith("L ") or re.search(r" (OPBRANCH|OPCALL|OPRET|OPGOTO) ", x) for x in out[n + 1:late[-1]]) \
+                and all(re.search(r"\[%s:1004\+\d+\]:[45]00[48]" % tb, out[q]) and
+                        len(re.findall(r"\b%s:" % tb, out[q])) == 1 and
+                        N <= int(re.search(r"\[%s:1004\+(\d+)\]" % tb, out[q]).group(1)) for q in late):
+            # (an x87 load is emitted where its value is stored, after the add it came before: a read of the
+            # member through its pointer, Spore 009b61f0)
+            for q in late:
+                out[q] = re.sub(r"\[%s:1004\+(\d+)\]" % tb,
+                                lambda m_: "[%s:1004+%d]" % (tn, int(m_.group(1)) - N), out[q])
+            continue
+        if late:
             continue                                   # the base is read later: not the web's end
         loads, first = [], None
         for q in range(n - 1, -1, -1):
@@ -943,6 +1363,9 @@ def dec_test(body):
         ind, t, x, k, lv = m.groups()
         # t's value reaches nothing else: its next mention after the if is a write, and no loop encloses the def
         # (a back edge would carry it to an earlier read); t may be a shared web's variable read elsewhere
+        if len(re.findall(r"\b%s\b" % t, body)) == 4:   # (declared, set, stored, tested)
+            e = "%s + (int)(%s)" % (x, k)
+            return "%s%s = (int)(%s);\n%sif (%s == (int)0) {\n" % (ind, lv, e, ind, e)
         nxt = re.search(r"\b%s\b" % t, body[m.end():])
         if nxt and not re.match(r" = (?!=)", body[m.end() + nxt.end():m.end() + nxt.end() + 4]):
             return m.group(0)
@@ -1047,8 +1470,124 @@ def escaped_objects(body, lf):
             if lo > 4 + 4 * pushes:
                 lo = 4 + 4 * pushes
         if any(N > M2 > lo and M2 not in decl for M2 in range(lo, N, 4)):
-            continue                              # a hole: not one object the lift sees whole
+            # a hole: what the callee fills and this function reads (members it never writes itself) is one
+            # object up to the next one; else the object is the members next to it, and ends at the next
+            if os.environ.get("L2C_ESCHOLE", "1") != "1":
+                continue
+            wr = [M for M in members if re.search(r"(?m)^\s*(?:\*\([\w ]+\*\)&\(?)?v_l%d\)? = " % M, body)]
+            if wr:
+                M2 = N
+                while M2 - 4 in members and M2 - 4 not in wr:
+                    M2 -= 4
+                if M2 == N:
+                    continue
+                lo = max([M for M in members if M < M2], default=M2 - 4) + 4
+                if lo > M2 or lo < 4:
+                    continue
         lf.aggregates.add((-N, N - lo + 4))
+    if os.environ.get("L2C_UNSETSLOTS", "1") == "1" and not getattr(lf, "eh", None):
+        unset_slots(body, lf)
+    return body
+
+
+def unset_slots(body, lf):
+    """A slot that is read and never written lies in the object below it whose address a callee got: as a local of its
+    own it reads an uninitialised value (499 of Spore's 5,000 benchmark lifts had one). The object reaches past the
+    last such slot to the next slot that is a variable of its own, or the frame's top."""
+    decl = {int(m.group(2)): m.group(1) for m in re.finditer(r"(?m)^    (int|float|unsigned int|char\*) v_l(\d+);$", body)}
+    named = set(decl) | {int(x) for x in re.findall(r"\bv_l(\d+)\b", body)}
+    esc = {N for N in decl if any(not re.search(r"\*\([\w ]+\*\)$", body[max(0, m.start() - 24):m.start()])
+                                  for m in re.finditer(r"&\(?v_l%d\b" % N, body))}
+    unset = {M for M in decl if M not in esc and not re.search(
+        r"\bv_l%d (?:[-+*/&|^]|<<|>>)?= |&\(?v_l%d\b|(?:\+\+|--)v_l%d\b|\bv_l%d(?:\+\+|--)" % (M, M, M, M), body)
+        and len(re.findall(r"\bv_l%d\b" % M, body)) > 1}
+    pro = sorted(getattr(lf, "pro", ()))
+    sub = next((x for x in pro if lf.ins[x].mnemonic == "sub"), None)
+    top = 4 * sum(1 for x in pro if lf.ins[x].mnemonic == "push" and lf.ins[x].op_str in lift2il.CALLEE_SAVED
+                  and (sub is None or x < sub))
+    if getattr(lf, "eh", None):
+        top = max(top, -lf.eh["node"])
+    for N in sorted(esc, reverse=True):
+        stop = max([x for x in esc if x < N] + [top])
+        mine = [M for M in unset if stop < M < N and (N - M) % 4 == 0]
+        if not mine:
+            continue
+        lo = min(mine)
+        if any(M % 4 != N % 4 for M in named if lo < M < N) or any(
+                off <= -lo and -N < off + n for off, n in lf.aggregates):
+            continue
+        end = max([x for x in named if x < lo] + [top])
+        size = N - end if (N - end) % 4 == 0 else N - lo + 4
+        for a in [a for a in lf.aggregates if a[0] == -N]:
+            lf.aggregates.discard(a)
+        lf.aggregates.add((-N, size))
+
+
+def frame_objects(body, lf):
+    """/O2: escaped_objects, for slots of any type and objects the code does not touch whole. An object starts at a
+    slot whose address leaves, or that an unwind funclet destroys (EH), and takes the slots above it
+
+    - without a hole, up to the next such slot (as escaped_objects does: int slots only);
+    - with holes, up to the last slot that is certainly a member: one that is stored and never read (cl drops such a
+      store to a local of its own), or read and never stored (a callee fills it), or that the object's destructor
+      reaches (dtor_info.py);
+
+    and then the room up to the next slot the code names: cl leaves no gap in a frame."""
+    if os.environ.get("L2C_FRAMEOBJ", "1") != "1":
+        return escaped_objects(body, lf)
+    W_ = {"char": 1, "short": 2, "int": 4, "float": 4, "double": 8, "__int64": 8, "bool": 1}
+    decl = {int(m.group(2)): m.group(1) for m in re.finditer(r"(?m)^    ([\w ]+?) v_l(\d+);$", body)}
+    wid = {N: W_.get(ty.split()[-1], 0) for N, ty in decl.items()}
+    esc = {int(n) for n in re.findall(r"(?<!\*\))&v_l(\d+)\b", body)} & set(decl)   # (not `*(int*)&v`: its bits)
+    eh = getattr(lf, "eh", None)
+    dies = {}
+    if eh:
+        import dtor_info
+        for x in eh["states"]:
+            if x["kind"] == "local" and x["off"] < 0 and -x["off"] in decl:
+                try:
+                    n_ = dtor_info.extent(lf.img, x["dtor"])[0]
+                except Exception:
+                    n_ = 0
+                dies[-x["off"]] = max(dies.get(-x["off"], 0), n_)
+    pro = sorted(getattr(lf, "pro", ()))
+    sub = next((x for x in pro if lf.ins[x].mnemonic == "sub"), None)
+    top = 4 * sum(1 for x in pro if lf.ins[x].mnemonic == "push" and lf.ins[x].op_str in lift2il.CALLEE_SAVED and
+                  (sub is None or x < sub))
+    if eh:
+        top = max(top, -eh["node"])
+    wr, rd = {}, {}
+    code_ = "\n".join(l for l in body.split("\n") if not re.match(r"^    [\w ]+? v_l\d+;$", l))
+    for N in decl:
+        occ = len(re.findall(r"\bv_l%d\b" % N, code_))
+        wr[N] = len(re.findall(r"(?m)^\s+(?:v_l%d|\*\([\w ]+\*\)&\(v_l%d\)) = " % (N, N), code_))
+        rd[N] = occ - wr[N]
+    starts = sorted(esc | set(dies), reverse=True)
+    named = sorted(set(decl) | {-o for o in lf.frame_offsets() if o < 0}, reverse=True)
+    for q, N in enumerate(starts):
+        stop = max(starts[q + 1] if q + 1 < len(starts) else 0, top)
+        members = [M for M in decl if stop < M < N]
+        if any((-N, n) in lf.aggregates for n in range(1, N + 1)) or any(wid[M] in (0, 8) for M in members + [N]):
+            continue
+        end = N - wid[N]                          # the lowest slot number the object does not reach: its end is -end
+        if members and all(decl[M] == "int" for M in members + [N]):
+            lo = min(members)
+            if not any(N > M2 > lo and M2 not in decl for M2 in range(lo, N, 4)):
+                end = min(end, lo - 4)
+        sure = [M for M in members if (wr[M] and not rd[M]) or (rd[M] and not wr[M])]
+        if sure:
+            end = min(end, min(M - wid[M] for M in sure))
+        if N in dies:
+            end = min(end, N - dies[N])
+        if end == N - wid[N] and not (N in dies and dies[N] > 4):
+            continue
+        end = max(min(end, N - 4), 0)
+        nxt = max([M for M in named if M <= end] + [top])     # the next named slot, or the frame's top
+        end = nxt if nxt <= end else end
+        n = N - max(end, stop)
+        n = (n + 3) // 4 * 4 if n % 4 and N - ((n + 3) // 4 * 4) >= stop else n // 4 * 4
+        if n > 4:
+            lf.aggregates.add((-N, n))
     return body
 
 
@@ -1063,11 +1602,40 @@ def fold_aggregates(body, lf):
         decl = dict((m.group(2), m.group(1)) for m in re.finditer(r"(?m)^    ([\w ]+?\*?) (v_l\d+);$", body))
         if base not in decl:
             continue
-        inner = [M for M in range(N, N - n, -4) if "v_l%d" % M in decl]
+        inner = [M for M in range(N, N - n, -1) if "v_l%d" % M in decl]
+        if any(decl["v_l%d" % M] == "__m128" for M in inner[1:]):
+            inner = [M for M in range(N, N - n, -4) if "v_l%d" % M in decl]
+        if decl[base] == "__m128":               # a vector in the frame: its floats by offset
+            if n != 16 or any(decl["v_l%d" % M] == "__m128" for M in inner[1:]):
+                continue
+            out = []
+            for l in body.split("\n"):
+                m = re.match(r"^    [\w ]+?\*? (v_l\d+);$", l)
+                if m and m.group(1) in ["v_l%d" % M for M in inner[1:]]:
+                    continue
+                for M in inner[1:]:
+                    v, ty = "v_l%d" % M, decl["v_l%d" % M]
+                    at = "((char*)&%s + %d)" % (base, N - M)
+                    l = re.sub(r"\*\(([\w ]+\*?)\*\)&\(%s\)" % v, lambda q: "*(%s*)%s" % (q.group(1), at), l)
+                    l = re.sub(r"&%s\b" % v, lambda q: at, l)
+                    l = re.sub(r"(?<![\w&])%s\b" % v, lambda q: "(*(%s*)%s)" % (ty, at), l)
+                out.append(l)
+            body = "\n".join(out)
+            continue
         lines = body.split("\n")
         out = []
+        # a byte or word inside it at no dword boundary (a by-value object's bool member)
+        odd = [M for M in range(N, N - n, -1) if (N - M) % 4 and "v_l%d" % M in decl] \
+            if os.environ.get("L2C_AGGBYTES", "1") == "1" else []
         for l in lines:
             m = re.match(r"^    [\w ]+?\*? (v_l\d+);$", l)
+            if m and m.group(1) in ["v_l%d" % M for M in odd]:
+                continue
+            for M in odd:
+                v, at = "v_l%d" % M, "((char*)&%s[0] + %d)" % (base, N - M)
+                l = re.sub(r"\*\(([\w ]+\*?)\*\)&\(%s\)" % v, lambda q: "*(%s*)%s" % (q.group(1), at), l)
+                l = re.sub(r"&%s\b" % v, lambda q: at, l)
+                l = re.sub(r"(?<![\w&])%s\b" % v, lambda q: "(*(%s*)%s)" % (decl[v], at), l)
             if m and m.group(1) in ["v_l%d" % M for M in inner]:
                 if m.group(1) == base:
                     out.append("    int %s[%d];" % (base, n // 4))
@@ -1075,6 +1643,12 @@ def fold_aggregates(body, lf):
             for M in inner:
                 v, k, ty = "v_l%d" % M, (N - M) // 4, decl["v_l%d" % M]
                 el = "%s[%d]" % (base, k)
+                if (N - M) % 4:                          # a short or a byte inside: by its offset
+                    at = "((char*)&%s + %d)" % (base, N - M)
+                    l = re.sub(r"\*\(([\w ]+\*?)\*\)&\(%s\)" % v, lambda q: "*(%s*)%s" % (q.group(1), at), l)
+                    l = re.sub(r"&%s\b" % v, lambda q: at, l)
+                    l = re.sub(r"(?<![\w&])%s\b" % v, lambda q: "(*(%s*)%s)" % (ty, at), l)
+                    continue
                 l = re.sub(r"\*\(([\w ]+\*?)\*\)&\(%s\)" % v, r"*(\1*)&%s" % el, l)
                 if M == N:
                     l = re.sub(r"(?<![\w&])%s\b(?!\[)" % v, "(*(%s*)&%s)" % (ty, el), l)
@@ -1094,15 +1668,25 @@ def size_addressed_locals(body, lf):
     sub = next((q for q in pro if lf.ins[q].mnemonic == "sub"), None)
     top = -4 * sum(1 for q in pro if lf.ins[q].mnemonic == "push" and lf.ins[q].op_str in lift2il.CALLEE_SAVED
                    and (sub is None or q < sub))   # pushes after the `sub esp` are below the locals
+    if getattr(lf, "eh", None):
+        top = min(top, lf.eh["node"])            # the EH registration record is above the locals
     for m in re.finditer(r"(?m)^    int (v_l(\d+));$", body):
         name, n = m.group(1), int(m.group(2))
         uses = re.findall(r"(&?)\b%s\b" % name, body)
-        if len(uses) < 2 or any(u != "&" for u in uses[1:]):
+        read = r"\((unsigned char|unsigned short)\)\(%s\)" % name     # `char buf[N]`: filled by a call, its first element read
+        if len(uses) >= 3 and os.environ.get("L2C_BUFREAD", os.environ.get("L2C_W2STRUCT", "1")) == "1" and any(u == "&" for u in uses[1:]) and \
+                sum(1 for u in uses[1:] if u != "&") == len(re.findall(read, body)):
+            part = read
+        elif len(uses) < 2 or any(u != "&" for u in uses[1:]):
             continue
+        else:
+            part = None
         above = [o for o in offs if o > -n] + [top]
         size = min(above) + n
         if size > 4 and size % 4 == 0:
             body = body.replace("    int %s;" % name, "    int %s[%d];" % (name, size // 4), 1)
+            if part:
+                body = re.sub(part, lambda q: "(*(%s*)&%s)" % (q.group(1), name), body)
     return body
 
 
@@ -1171,7 +1755,7 @@ def eh_tidy(stmts):
     for _ in range(6):
         for l in list(stmts):
             mk = re.match(r"^\s+(t\d+) = \(([\w ]+)\)\(\(int\)(-?\d+)\);$", l)   # a constant of any type
-            if mk and mk.group(2) != "int" and once(mk.group(1)):
+            if mk and mk.group(2) != "int" and once(mk.group(1)) and not re.search(r"&\(?%s\b" % mk.group(1), text):
                 stmts = [re.sub(r"\b%s\b" % mk.group(1), "(%s)(%s)" % (mk.group(2), mk.group(3)), x)
                          for x in stmts if x is not l]
                 text = "\n".join(stmts)
@@ -1184,6 +1768,8 @@ def eh_tidy(stmts):
                 continue
             if not m or not once(m.group(1)):
                 continue
+            if m.group(2).startswith("(a") and re.search(r"&\(?%s\b" % m.group(2)[1:-1], text):
+                continue                          # the argument's slot is written: the copy keeps the argument
             val = "(int)%s" % m.group(2) if m.group(2).startswith(("(", "g_")) else "(int)(%s)" % m.group(2)
             stmts = [re.sub(r"\b%s\b" % m.group(1), val, x) for x in stmts if x is not l]
             text = "\n".join(stmts)
@@ -1206,7 +1792,179 @@ def eh_tidy(stmts):
     return out
 
 
-DECL = re.compile(r"^    (?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64)\*? (t\d+|v_l\d+);$")
+DECL = re.compile(r"^    (?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128)\*? (t\d+|v_l\d+)(?:\[\d+\])?;$")
+
+
+def body_lead(seg, add, em, state):
+    """A destructor's statements before the first that names a byte of its last member with a state (at `add`, as big
+    as that member's own destructor shows): (the body's, the rest). Members above it without one are destroyed first."""
+    try:
+        import dtor_info
+        n = max(4, dtor_info.extent(em.img, state["dtor"])[0])
+    except Exception:
+        return [], seg
+    us = []
+    for l in seg:
+        if us and (l.startswith("     ") or l.strip().startswith(("}", "else"))):
+            us[-1].append(l)
+        else:
+            us.append([l])
+    def names(u):
+        tx = "\n".join(u)
+        os_ = [int(x) for x in re.findall(r"\(int\)\(self\)\) \+ (\d+)\)", tx)] + \
+            [int(x) for x in re.findall(r"\(int\)\(self\) \+ \(int\)(\d+)\)", tx)] + \
+            ([0] if re.search(r"\(char\*\)\(\(int\)\(self\)\)\)", tx) else [])
+        return any(add <= o < add + n for o in os_)
+    k = next((k for k, u in enumerate(us) if names(u)), None)
+    if not k:
+        return [], seg
+    return [l for u in us[:k] for l in u], [l for u in us[k:] for l in u]
+
+
+def whole_tail(lead, seg):
+    """The body and the member's destructor share a temporary (`for (p = begin; p < end; ++p) ..` reads the member's own
+    words first: Spore 007b6b60): cut at the last statement from which nothing before is read."""
+    tok = lambda ls: set(re.findall(r"\b(?:t\d+|v_l\d+)\b", "\n".join(ls)))
+    us = []
+    for l in lead + seg:
+        if us and (l.startswith("     ") or l.strip().startswith(("}", "else"))):
+            us[-1].append(l)
+        else:
+            us.append([l])
+    flat_ = lambda q: [l for u in q for l in u]
+    if not tok(lead) & tok(seg) and not any(re.match(r"^\s+(?:do|while)\b", l) for l in seg):
+        return lead, seg
+    for k in range(len(us) - 1, 0, -1):
+        a, b = flat_(us[:k]), [l for l in flat_(us[k:]) if not re.match(r"^    return\b", l)]
+        if b and not tok(a) & tok(b) and "(self)" in "\n".join(b) and any(re.search(r"->\w+\(|\bFUN_", l) for l in b):
+            return a, flat_(us[k:])
+    return lead, seg
+
+
+def own_temps(segs, decls):
+    """A temporary that each of several segments sets before reading (eax left over, a register used again): one of
+    its own in each. (segs, decls)"""
+    segs, decls = [list(s) for s in segs], list(decls)
+    tok = lambda ls: set(re.findall(r"\bt\d+\b", "\n".join(ls)))
+
+    def fresh(seg, x):
+        """Is x set, at the top level, before anything in seg reads it?"""
+        if not any(re.search(r"\b%s\b" % x, re.sub(r"^\s+%s = " % x, "", l)) for l in seg):
+            return True                                # (set and never read: eax left over)
+        for k, l in enumerate(seg):
+            if re.search(r"\b%s\b" % x, l):
+                m = re.match(r"^( +)%s = (.*);$" % x, l)
+                if not m or re.search(r"\b%s\b" % x, m.group(2)):
+                    return False
+                d = len(m.group(1))               # every other use lies in the block it is set in
+                end = next((q for q in range(k + 1, len(seg)) if seg[q].strip() and
+                            len(seg[q]) - len(seg[q].lstrip()) < d), len(seg))
+                return not any(re.search(r"\b%s\b" % x, l2) for l2 in seg[end:])
+        return True
+    num = 70000
+    for j in range(1, len(segs)):
+        for x in sorted(tok(segs[j])):
+            if not any(x in tok(s) for s in segs[:j]) or not fresh(segs[j], x) or \
+                    not all(fresh(s, x) for s in segs[j + 1:] if x in tok(s)):
+                continue
+            num += 1
+            d = next((d for d in decls if re.search(r" %s;$" % x, d)), None)
+            if d is None:
+                continue
+            decls.append(re.sub(r" %s;$" % x, " t%d;" % num, d))
+            segs[j] = [re.sub(r"\b%s\b" % x, "t%d" % num, l) for l in segs[j]]
+    return segs, decls
+
+
+def cross_segments(segs):
+    for _ in range(4):
+        new = _cross_segments(segs)
+        if new == segs:
+            break
+        segs = new
+    return segs
+
+
+def _cross_segments(segs):
+    """eh_unit's segments (the statements between two state stores) with what cl scheduled over a store put back: a
+    value computed before a store and read only after it, and the tail of a segment with no call in it, from the
+    first statement that sets a variable the later code reads, go after the store (cl never moves a call over one)."""
+    segs = [list(s) for s in segs]
+    tok = lambda ls: re.findall(r"\b(?:t\d+|v_l\d+)\b", "\n".join(ls))
+    # 0. arithmetic on the parameters: computed again in each later segment that reads it
+    whole = "\n".join(l for s in segs for l in s)
+    ok = {}
+    for k, s in enumerate(segs):
+        for l in s:
+            m = re.match(r"^    (t\d+) = (\(int\)\([^*;]*\));$", l)
+            if not m or len(re.findall(r"(?m)^\s+%s = " % m.group(1), whole)) != 1 or not pure(m.group(2)) or \
+                    re.search(r"&|\bv_l\d|\bg_", m.group(2)) or re.search(r"&\(?%s\b" % m.group(1), whole) or any(
+                        x not in ok for x in re.findall(r"\bt\d+\b", m.group(2))):
+                continue
+            ok[m.group(1)] = (k, l)
+    for j in range(len(segs) - 1, 0, -1):
+        need, add = [x for x in ok if ok[x][0] < j and x in tok(segs[j])], []
+        while need:
+            x = need.pop(0)
+            if ok[x][1] in add:
+                continue
+            ps = re.findall(r"\ba\d+\b", ok[x][1])
+            if any(re.search(r"(?:&\(%s\)|^\s+%s) = " % (p_, p_), l) for p_ in ps for s in segs[:j] for l in s):
+                add = None
+                break
+            add.insert(0, ok[x][1])
+            need += [y for y in re.findall(r"\bt\d+\b", ok[x][1].split(" = ", 1)[1])]
+        if add:
+            order = {ok[x][1]: n for n, x in enumerate(ok)}
+            segs[j] = sorted(set(add), key=lambda l: order[l]) + segs[j]
+
+    def tops(seg):
+        out = []
+        for l in seg:
+            if out and (l.startswith("     ") or l.strip().startswith(("}", "else"))):
+                out[-1].append(l)
+            else:
+                out.append([l])
+        return out
+    for k in range(len(segs) - 1):
+        us = tops(segs[k])
+        later = set(x for s in segs[k + 1:] for x in tok(s))
+        move = []
+        for q in range(len(us) - 1, -1, -1):             # 1. a pure value read only after the store
+            m = re.match(r"^    (t\d+) = ([^;]*);$", us[q][0]) if len(us[q]) == 1 else None
+            if not m or not pure(m.group(2)) or m.group(1) not in later:
+                continue
+            x = m.group(1)
+            rest = [l for j, u in enumerate(us) if j != q for l in u] + [l for s in segs[:k] for l in s]
+            if x in tok(rest) or any(not (len(u) == 1 and re.match(r"^    [^=;]+ = [^;]*;$", u[0]) and
+                                          pure(u[0].split(" = ", 1)[1].rstrip(";"))) for u in us[q + 1:]):
+                continue
+            move.insert(0, us.pop(q))
+        segs[k] = [l for u in us for l in u]
+        segs[k + 1] = [l for u in move for l in u] + segs[k + 1]
+        later = set(x for s in segs[k + 1:] for x in tok(s))
+        sets = [q for q, u in enumerate(us) if any(
+            m.group(1) in later for l in u for m in [re.match(r"^\s+(?:\(?\*\([\w ]+\*\)&\(?)?(t\d+|v_l\d+)\b[^=]*? = ", l)] if m)]
+        # 2. from the first statement that sets something read later, when no call follows it
+        for q in sets:
+            tail = us[q:]
+            if all(len(u) == 1 and pure(u[0].split(" = ", 1)[-1].rstrip(";")) for u in tail):
+                segs[k] = [l for u in us[:q] for l in u]
+                segs[k + 1] = [l for u in tail for l in u] + segs[k + 1]
+                break
+    return segs
+
+
+def eh_tail(lines):
+    """Where the last statements on their own begin: the shortest end of a body with a call in it that shares no
+    temporary with what is before it (0: none)."""
+    ls = lines[:-1] if lines and re.match(r"^    return\b", lines[-1]) else lines
+    for k in range(len(ls) - 1, 0, -1):
+        if re.match(r"^    [^ }]", ls[k]) and "(" in "".join(ls[k:]) and re.search(r"\bFUN_|->", "".join(ls[k:])):
+            t = set(re.findall(r"\b(?:t\d+|v_l\d+)\b", "".join(ls[k:])))
+            if not t & set(re.findall(r"\b(?:t\d+|v_l\d+)\b", "".join(ls[:k]))):
+                return k
+    return 0
 
 
 def eh_unit(lf, em, va, params, typed, head):
@@ -1231,6 +1989,8 @@ def eh_unit(lf, em, va, params, typed, head):
         obj = "glob"
     elif kinds == {"slot"} and len({x["off"] for x in st}) == 1:
         vals = lf.eh_slot_vals.get(st[0]["off"], [])
+        if not vals and not any(re.search(r" OPEHSTATE ", l) for l in lf.lines):
+            vals = ["_this:1004"]                # no store, no state: cl dropped both (nothing in it can throw)
         if not vals or any(v.split(":")[0] not in ("_this",) and v.split(":")[0] not in em.this_alias for v in vals):
             raise Unsupported("EH: the funclet's object is not this")
         obj = "this"
@@ -1242,11 +2002,26 @@ def eh_unit(lf, em, va, params, typed, head):
     if any(b <= a for a, b in zip(adds, adds[1:])):
         raise Unsupported("EH: subobject offsets not increasing")
     body = drop_dead(em.body())
+    if os.environ.get("L2C_EHCROSS", "1") == "1":
+        body = size_addressed_locals(fold_aggregates(frame_objects(body, lf), lf), lf)
     lines = body.split("\n")
     assert lines[0] == "{" and lines[-1] == "}", body[:40]
     lines = lines[1:-1]
     decls = [l for l in lines if DECL.match(l)]
     stmts = eh_tidy([l for l in lines if not DECL.match(l)])
+    tail_ = None
+    if obj == "this" and len(params) == 1 and os.environ.get("L2C_W2STRUCT", "1") == "1":
+        # `~T(); if (flags & 1) operator delete(this); return this;`, cl's scalar deleting destructor, on a T whose
+        # destructor is inline
+        tx_ = "\n".join(stmts)
+        md_ = re.search(r"(?m)^    (?:(t\d+) = \(unsigned char\)\(\(unsigned char\)\(%s\) & \(unsigned char\)1\);\n    if \(\1|"
+                        r"    if \([^\n]*\(%s\) & \(unsigned char\)1\)?) != \(unsigned char\)0\) \{\n"
+                        r"        (FUN_[0-9a-f]{8}\()[^\n]*\(self\)\)\);\n    \}\n    return[^\n]*;$" % (params[0], params[0]), tx_)
+        if md_ and not re.search(r"\b%s\b" % params[0], tx_[:md_.start()]):
+            tail_ = "    if (%s & 1) %s(unsigned int)(self));\n    return (int)(self);" % (params[0], md_.group(2))
+            stmts = (tx_[:md_.start()].rstrip("\n") + "\n    return;").split("\n")
+            if sum("__EH(" in x_ for x_ in stmts) == 0:
+                raise Unsupported("EH: a deleting destructor without states")
     segs, marks = [[]], []
     for l in stmts:
         m = re.match(r"^(\s*)__EH\((-?\d+)\);$", l)
@@ -1258,14 +2033,113 @@ def eh_unit(lf, em, va, params, typed, head):
         else:
             segs[-1].append(l)
     n = len(st)
-    if marks == list(range(n)):
+    def by_offset(seg, states):
+        """A segment holding several subobjects' code (the stores between them dropped), split: each top-level
+        statement goes to the subobject whose bytes it names, in order. {state: lines}."""
+        out_, cur_, alias_ = {x: [] for x in states}, 0, {}
+        us_, acc_ = [], []
+        for l in seg:
+            if l.startswith("    ") and not l.startswith("     ") and not l.strip().startswith("}"):
+                us_.append([l])
+            elif us_:
+                us_[-1].append(l)
+        pend = []
+        for u in us_:
+            t_ = "\n".join(u)
+            offs = [int(x) for x in re.findall(r"\(int\)\(self\)\) \+ (\d+)\)", t_)] + \
+                [int(x) for x in re.findall(r"\(int\)\(self\) \+ \(int\)(\d+)\)", t_)] + \
+                ([0] if re.search(r"\(int\)\(self\)\)\)", t_) else []) + \
+                [alias_[x] for x in re.findall(r"\bt\d+\b", t_) if x in alias_]
+            md = re.match(r"^    (t\d+) = ", u[0])
+            if offs:
+                o = offs[0]
+                hit = [k for k, x in enumerate(states) if adds[x] <= o and (x + 1 >= n or o < adds[x + 1])]
+                if hit:
+                    if md:
+                        alias_[md.group(1)] = o
+                    cur_ = max(cur_, hit[0])
+            elif md and len(u) == 1:
+                pend.append(u)                   # (a value for the statement after it)
+                continue
+            for q in pend:
+                out_[states[cur_]] += q
+            pend = []
+            out_[states[cur_]] += u
+        for q in pend:
+            out_[states[cur_]] += q
+        return out_
+
+    up, down = (all(a < b for a, b in zip(marks, marks[1:])), all(a > b for a, b in zip(marks, marks[1:])))
+    rets_self = obj == "this" and bool(stmts) and bool(re.match(
+        r"^    return \(int\)\((?:\(int\)\(self\)|t\d+)\);$", stmts[-1])) and (
+        "(self)" in stmts[-1] or bool(re.search(r"(?m)^    %s = \(int\)\(\(int\)\(self\)\);$" % re.search(
+            r"t\d+", stmts[-1]).group(0), "\n".join(stmts))))
+    partial_dtor = quiet = False
+    VPO = re.compile(r"^    \*\(int\*\)\(\(char\*\)\(\(int\)\(self\)\)(?: \+ (\d+))?\) = \(int\)\(\(int\)g_[0-9a-f]{8}\);$")
+    ends_vp = [int(m_.group(1) or 0) for l in (segs[-1][:-1] if segs[-1] and re.match(r"^    return\b", segs[-1][-1])
+                                               else segs[-1]) for m_ in [VPO.match(l)] if m_]
+    if obj == "this" and n == 1 and marks == [0] and not rets_self and adds[0] in ends_vp and not params and \
+            os.environ.get("L2C_EHCROSS", "1") == "1":
+        mode, partial_dtor = "dtor", True
+        cut_ = next((k_ for k_, l in enumerate(segs[1]) if VPO.match(l)), len(segs[1]))
+        late_ = ["    il2c_late:;"]               # (where the store was)
+        own_vt = any(VPO.match(l) for l in segs[0]) and os.environ.get("L2C_OWNVT", "1") == "1"
+        segs = [[], segs[0] + late_ + segs[1][:cut_] + [l for l in segs[1][cut_:] if not VPO.match(l)]]
+    elif obj == "this" and n == 1 and marks == [0] and not rets_self and not params and eh_tail(
+            segs[0] + segs[1]) and os.environ.get("L2C_W2STRUCT", "1") == "1":
+        # a constructor leaves `this` in eax: this is a destructor, its last member's own code last (nothing in it
+        # throws, so cl dropped the store before it)
+        mode, marks, quiet = "dtor", [0, -1], True
+        k_ = eh_tail(segs[0] + segs[1])
+        segs = [[], (segs[0] + segs[1])[:k_], (segs[0] + segs[1])[k_:]]
+    elif obj == "this" and n == 1 and marks == [0] and not rets_self and not params and stmts and \
+            re.match(r"^    return;$|^(?!    return\b)", stmts[-1]) and os.environ.get("L2C_EHDTOR1", "1") == "1":
+        mode, partial_dtor = "dtor", True        # a constructor returns `this`; this returns nothing: a destructor
+        #                                          whose last state store (-1) was dropped (Spore 0067e830, 00841fd0)
+    elif marks == list(range(n)):
         mode = "ctor"
+    elif (up and rets_self or (obj == "glob" and up)) and all(m >= 0 for m in marks):
+        mode = "ctor"                            # some stores dropped: no throwing call after them
+        full_, lo_ = {x: [] for x in range(n)}, 0
+        for at_, m_ in enumerate(marks):
+            if m_ > lo_:
+                full_.update(by_offset(segs[at_], list(range(lo_, m_ + 1))))
+            else:
+                full_[m_] = segs[at_]
+            lo_ = m_ + 1
+        segs = [full_[x] for x in range(n)] + [segs[len(marks)]]
+    elif obj == "this" and down and not rets_self and (not marks or marks[0] < n) and \
+            marks != list(range(n - 1, -2, -1)):
+        mode, partial_dtor = "dtor", True
     elif obj == "this" and marks == list(range(n - 1, -2, -1)):
         mode = "dtor"
     else:
         raise Unsupported("EH: state sequence %s" % marks)
     if obj == "glob" and mode != "ctor":
         raise Unsupported("EH: a global's destructor")
+    segs, changed_ = [list(x) for x in segs], True
+    while changed_:                              # a temporary two segments use that is arithmetic on the parameters:
+        changed_, all_ = False, "\n".join("\n".join(x) for x in segs)          # computed in each
+        for l_ in [l for x in segs for l in x]:
+            m_ = re.match(r"^    (t\d+) = (\(int\)\([^*;]*\));$", l_)
+            if not m_ or len(re.findall(r"(?m)^\s+%s = " % m_.group(1), all_)) != 1 or not pure(m_.group(2)) or \
+                    re.search(r"\bt\d+|\bv_l\d+|&", m_.group(2)) or sum(
+                        bool(re.search(r"\b%s\b" % m_.group(1), "\n".join(x))) for x in segs) < 2 or any(
+                        re.search(r"&\(?%s\b" % a_, all_) for a_ in re.findall(r"\ba\d+\b", m_.group(2))):
+                continue
+            segs = [[re.sub(r"\b%s\b" % m_.group(1), lambda _q: "(%s)" % m_.group(2), l) for l in x if l is not l_]
+                    for x in segs]
+            changed_ = True
+            break
+    if os.environ.get("L2C_EHCROSS", "1") == "1":
+        if mode == "dtor":
+            segs = [[re.sub(r"^(\s+)return [^;]*;$", r"\1return;", l) for l in sg] for sg in segs]
+            keep_ = drop_dead("\n".join(l if k_ is None else l for sg in [sg + ["    __EH(%d);" % k2_] for k2_, sg in
+                                                                  enumerate(segs)] for k_, l in [(None, x) for x in sg]))
+            segs = [x.split("\n")[:-1] if x.endswith("\n") else x.split("\n") for x in
+                    re.split(r"    __EH\(\d+\);\n?", keep_)[:len(segs)]]
+            segs = [[l for l in sg if l.strip()] for sg in segs]
+        segs, decls = own_temps(cross_segments(segs), decls)
     decl_of = {DECL.match(l).group(1): l for l in decls}
     temps_in = lambda seg: set(re.findall(r"\b(t\d+|v_l\d+)\b", "\n".join(seg)))
     G = "g_%08x" % st[0]["addr"] if obj == "glob" else None
@@ -1294,17 +2168,67 @@ def eh_unit(lf, em, va, params, typed, head):
             return None
         return int(callee, 16), args
     # segments: which belong to which subobject
-    poly = False
+    deep = []
+    poly, polys, novt, calm, vpn = False, set(), "", set(), []
     if mode == "ctor":
 
         build = {s: segs[s] for s in range(n)}
         bodyseg, tear = segs[n], {}
     else:
+        if partial_dtor:                         # some stores dropped: the code after store m is ~S(m+1) and those
+            by_ = {m_: segs[k_ + 1] for k_, m_ in enumerate(marks)}        # below it, down to the next store
+            if not marks or marks[0] != n - 1:
+                first_ = segs[0]
+                segs = [[]] + [first_] + [by_.get(m_, []) for m_ in range(n - 2, -2, -1)]
+            else:
+                tear_ = {x: [] for x in range(n)}
+                ms_ = marks + ([] if marks[-1] == -1 else [None])
+                for k_ in range(1, len(marks)):          # after store m: ~S(m+1) down to ~S(m'+2), m' the next store
+                    hi_ = marks[k_] + 1
+                    lo2_ = marks[k_ + 1] + 2 if k_ + 1 < len(marks) else 0
+                    if hi_ > lo2_:
+                        tear_.update(by_offset(segs[k_ + 1], list(range(hi_, lo2_ - 1, -1))))
+                    else:
+                        tear_[hi_] = segs[k_ + 1]
+                # (a member above the last state's, destroyed under it: the body)
+                while segs[1] and (m_ := re.match(r"^    \(\(C_\w+\*\)\(\((?:int)\)\(\(int\)\(self\) \+ \(int\)"
+                                                  r"(\d+)\)\)\)->", segs[1][0])) and int(m_.group(1)) > adds[-1]:
+                    tear_.setdefault("body", []).append(segs[1].pop(0))
+                lead_ = []
+                # between the first store and the second: the body, then ~S(n-1) .. ~S(marks[1]+2)
+                if len(marks) > 1 and marks[1] < n - 2 or len(marks) == 1 and (n > 1 or (
+                        not ends_vp and os.environ.get("L2C_EHDTOR1", "1") == "1")):
+                    lead_, segs[1] = body_lead(segs[1], adds[-1], em, st[-1])
+                    if n == 1 and os.environ.get("L2C_EHDTOR1", "1") == "1":
+                        lead_, segs[1] = whole_tail(lead_, segs[1])
+                    tear_.setdefault("body", []).extend(lead_)
+                if len(marks) > 1 and marks[1] < n - 2:
+                    tear_.update(by_offset(segs[1], list(range(n - 1, marks[1] + 1, -1))))
+                    segs[1] = []
+                elif len(marks) == 1 and (n > 1 or lead_):
+                    tear_.update(by_offset(segs[1], list(range(n - 1, -1, -1))))
+                    segs[1] = []
+                segs = [segs[0], tear_.pop("body", []) + segs[1]] + [tear_[x] for x in range(n - 1, -1, -1)]
         pre = [l for l in segs[0] if l.strip()]
         VP = re.compile(r"^\s+\*\(int\*\)\(\(char\*\)\(%s\)\) = \(int\)\(\(int\)g_[0-9a-f]{8}\);$"
                         % re.escape(base_e))
         if len(pre) == 1 and VP.match(pre[0]) and adds[0] == 0:
             poly = True                      # cl's own vptr store at a polymorphic class's destructor entry
+            segs[0] = []
+        elif pre and all(VPO.match(l) for l in pre) and adds[:len(pre)] == sorted(
+                int(VPO.match(l).group(1) or 0) for l in pre) and adds[0] == 0 and \
+                os.environ.get("L2C_EHCROSS", "1") == "1":
+            polys = set(range(len(pre)))     # several polymorphic bases, each with its vptr
+            segs[0] = []
+        elif len(pre) > 1 and all(VPO.match(l) for l in pre) and adds[0] == 0 and os.environ.get(
+                "L2C_W2STRUCT", "1") == "1" and int(VPO.match(pre[0]).group(1) or 0) == 0 and (
+                n == 1 or max(int(VPO.match(l).group(1) or 0) for l in pre) < adds[1]):
+            poly = True                      # the first base has several vptrs of its own (0073aae0)
+            deep = sorted({int(VPO.match(l).group(1) or 0) for l in pre})
+        elif len(pre) > 1 and n == 1 and all(VPO.match(l) for l in pre) and adds[0] == 0 and \
+                int(VPO.match(pre[0]).group(1) or 0) == 0 and os.environ.get("L2C_EHVPN", "1") == "1":
+            # one base with several vptrs of its own (Spore 0073aae0)
+            poly, vpn = True, [int(VPO.match(l).group(1) or 0) for l in pre]
             segs[0] = []
         elif pre:
             raise Unsupported("EH: code before a destructor's first state")
@@ -1314,8 +2238,28 @@ def eh_unit(lf, em, va, params, typed, head):
             last.pop()                       # a destructor returns nothing (eax at its ret is left over)
         segs = [[re.sub(r"^(\s+)return [^;]*;$", r"\1return;", l) for l in sg] for sg in segs]
         bodyseg = segs[1]
-        tear = {n - 1 - j: segs[2 + j] for j in range(n)}
+        tear = {n - 1 - j: segs[2 + j] if 2 + j < len(segs) else [] for j in range(n)}
         build = {}
+        if ends_vp and not poly and not polys and adds[0] == 0 and set(ends_vp) <= set(adds) and \
+                adds[:len(set(ends_vp))] == sorted(set(ends_vp)) and os.environ.get("L2C_EHCROSS", "1") == "1":
+            polys = set(range(len(set(ends_vp))))        # (its own vptr stores at the entry were dead)
+            if not (os.environ.get("L2C_W2STRUCT", "1") == "1" and {int(VPO.match(l).group(1) or 0) for l in bodyseg
+                                                                   if VPO.match(l)} >= set(ends_vp)):
+                novt = "" if own_vt else "__declspec(novtable) "           # (or it has none: the class is abstract)
+        if quiet:
+            calm |= set(re.findall(r"\bFUN_[0-9a-f]{8}\b", re.sub(r"\(C_\w+\*\)", "", "\n".join(segs[-1]))))
+        for m_ in range(n - 1):                          # a store cl dropped: ~S(m+1) throws nothing
+            if m_ not in marks and partial_dtor:
+                calm |= set(re.findall(r"\bFUN_[0-9a-f]{8}\b", "\n".join(
+                    re.sub(r"\(C_\w+\*\)", "", l) for l in tear.get(m_ + 1, []))))
+        if polys or poly:
+            # a base's destructor starts by storing its vptr: cl writes that one itself
+            vp_ = {adds[x] for x in polys or {0}}
+            strip_ = lambda ls: [l for l in ls if not (VPO.match(l) and int(VPO.match(l).group(1) or 0) in vp_)]
+            if os.environ.get("L2C_EHCROSS", "1") == "1":
+                tear = {x: strip_(ls) for x, ls in tear.items()}
+                if polys:
+                    bodyseg = strip_(bodyseg)
     used = collections.Counter()
     for sg in segs:
         for t in temps_in(sg):
@@ -1342,7 +2286,9 @@ def eh_unit(lf, em, va, params, typed, head):
                     raise Unsupported("EH: a temporary crosses a subobject's construction")
                 ds = [decl_of[t] for t in sorted(temps_in(b)) if t in decl_of]
                 parts.append("__forceinline %s(%s) {\n%s\n%s\n    }" % (
-                    name, ", ".join(["char* self"] + typed), "\n".join("    " + d for d in ds),
+                    name, ", ".join(["char* self"] + [re.sub(r" (a\d+)$", r"& \1", p_) if re.search(
+                        r"&\(?%s\b" % p_.split()[-1], "\n".join(b)) else p_ for p_ in typed]),
+                    "\n".join("    " + d for d in ds),
                     "\n".join("    " + l for l in b)))
                 inits.append("m%d(%s)" % (s, ", ".join(["(char*)this"] + params)))
         t = tear.get(s)
@@ -1355,13 +2301,38 @@ def eh_unit(lf, em, va, params, typed, head):
         else:
             if t is not None and any(l.strip() for l in t):
                 pass                                     # (an unused callee declaration is harmless)
-            parts.append("~%s();" % name)
+            parts.append("~%s();" % name if s not in polys else "__forceinline ~%s() {}" % name)
         if poly and s == 0:                  # the vptr is the first 4 bytes
             if nxt - add < 4:
                 raise Unsupported("EH: a polymorphic base with no room")
             parts[0] = "char pad[%d];" % (nxt - add - 4) if nxt - add > 4 else ""
             parts.insert(0, "virtual void v0();")
-        sub.append("struct %s { %s };" % (name, " ".join(parts)))
+            if len(deep) > 1:
+                for q_, o_ in enumerate(deep):
+                    e_ = deep[q_ + 1] if q_ + 1 < len(deep) else o_ + 4
+                    sub.append("struct V%d_%08x { virtual void v%d();%s };" % (
+                        q_, va, q_, " char pad[%d];" % (e_ - o_ - 4) if e_ - o_ > 4 else ""))
+                parts[0] = "".join("virtual void v%d(); " % q_ for q_ in range(len(deep)))
+                parts[1] = "char pad[%d];" % (nxt - add - deep[-1] - 4) if nxt - add > deep[-1] + 4 else ""
+            if vpn:
+                at_, bs_ = 0, []
+                for o_ in vpn:                   # (each vptr in a base class of its own)
+                    sub.append("struct I%d_%08x { %svirtual void i%d(); };" % (
+                        o_, va, "", o_))
+                    if o_ - at_:
+                        sub.append("struct J%d_%08x { char p[%d]; };" % (o_, va, o_ - at_))
+                        bs_.append("J%d_%08x" % (o_, va))
+                    bs_.append("I%d_%08x" % (o_, va))
+                    at_ = o_ + 4
+                parts[0], parts[1] = " ".join("virtual void i%d();" % o_ for o_ in vpn), ""
+                name += " : " + ", ".join("public " + b_ for b_ in bs_)
+        if s in polys:
+            if nxt - add < 4:
+                raise Unsupported("EH: a polymorphic base with no room")
+            parts[0] = "char pad[%d];" % (nxt - add - 4) if nxt - add > 4 else ""
+            parts.insert(0, "virtual void v%d();" % s)
+        sub.append("struct %s%s { %s };" % (name, " : " + ", ".join(
+            "public V%d_%08x" % (q_, va) for q_ in range(len(deep))) if s == 0 and len(deep) > 1 else "", " ".join(parts)))
     owned = set()
     for sgs in list(build.values()) + list(tear.values()):
         owned |= temps_in(sgs) if any(l.strip() for l in sgs) else set()
@@ -1370,9 +2341,33 @@ def eh_unit(lf, em, va, params, typed, head):
     members = (["char p0[%d];" % adds[0]] if adds[0] else []) + ["S%d_%08x m%d;" % (s, va, s) for s in range(n)]
     bases = ""
     if poly:
-        members = ["virtual void w0();"] + members[1:]
+        members = (["virtual void v%d();" % q_ for q_ in range(len(deep))] if len(deep) > 1 else
+                   ["virtual void w0();"]) + members[1:]
+        members[:1] = ["virtual void i%d();" % o_ for o_ in vpn] or members[:1]
         bases = " : public S0_%08x" % va
         inits = [("S0_%08x" % va) + x[2:] if x.startswith("m0(") else x for x in inits]
+    elif polys:
+        members = ["virtual void v%d();" % s for s in sorted(polys)] + members[len(polys):]
+        bases = " : " + ", ".join("public S%d_%08x" % (s, va) for s in sorted(polys))
+    if "    il2c_late:;" in blines:
+        # two members destroyed one after the other, the first while nothing can throw: cl numbers states for both
+        # and keeps the second's store only
+        at_ = blines.index("    il2c_late:;")
+        one, two = blines[:at_], [l for l in blines[at_ + 1:] if not re.match(r"^    return;$", l)]
+        if any(used[x] > 1 for x in temps_in(one) & temps_in(two)) or temps_in(one) & temps_in(two):
+            raise Unsupported("EH: a temporary crosses a subobject's destruction")
+        for k_, (nm_, ls_) in enumerate((("X1", two), ("X2", one))):
+            sub.append("struct %s_%08x { char c; __forceinline ~%s_%08x() {\n        char* self = (char*)this - %d;\n%s\n%s\n    } };" % (
+                nm_, va, nm_, va, 4 + k_, "\n".join("    " + d for d in decls if DECL.match(d).group(1) in temps_in(ls_)),
+                "\n".join("    " + l for l in ls_)))
+            members.append("%s_%08x x%d;" % (nm_, va, k_))
+        blines, bdecls = [], []
+    if not marks:
+        # no state store and still a frame: an inlined call that never runs (cl decides the frame before it goes)
+        keep_ = "    il2c_eh(0);"
+        blines = blines[:-1] + [keep_, blines[-1]] if blines and re.match(r"^    return\b", blines[-1]) else \
+            blines + [keep_]
+        sub.insert(0, "void il2c_q();\n__forceinline void il2c_eh(int x) { if (x) il2c_q(); }")
     inner = "\n".join(["    char* self = (char*)this;"] * (obj == "this") + bdecls + blines)
     init = (" : " + ", ".join(inits)) if inits else ""
     if obj == "glob":
@@ -1385,11 +2380,71 @@ def eh_unit(lf, em, va, params, typed, head):
         cdecl = "struct %s%s { %s %s(%s); };" % (cls, bases, " ".join(members), cls, plain)
         fn = "%s::%s(%s)%s\n{\n%s\n}" % (cls, cls, plain, init, inner)
     else:
-        if params:
+        if params and not tail_:
             raise Unsupported("EH: a destructor with parameters")
-        cdecl = "struct %s%s { %s ~%s(); };" % (cls, bases, " ".join(members), cls)
+        cdecl = "struct %s%s%s { %s ~%s(); };" % (novt, cls, bases, " ".join(members), cls)
         fn = "%s::~%s()\n{\n%s\n}" % (cls, cls, inner)
-    return "\n".join(head(em) + sub + [cdecl]) + "\n\n" + fn + "\n"
+        if tail_:
+            cdecl = "struct %s%s%s { %s __forceinline ~%s() {\n%s\n    } };" % (novt, "D_%08x" % va, bases, " ".join(
+                members), "D_%08x" % va, inner)
+            fn = "int __fastcall FUN_%08x(char* self, int edx_unused, int %s)\n{\n    ((D_%08x*)(self))->D_%08x::~D_%08x();\n%s\n}" % (
+                va, params[0], va, va, va, tail_)
+    hd_ = head(em)
+    for f_ in calm:
+        hd_ = [re.sub(r"^((?:struct C_\w+ \{ )?\w+ (?:__\w+ )?%s\([^;)]*\));" % f_, r"\1 throw();", h_) for h_ in hd_]
+    return "\n".join(hd_ + sub + [cdecl]) + "\n\n" + fn + "\n"
+
+
+def eh_scoped(lf, il, this_alias, img, va, params, ret, typed):
+    """The general writer of EH states as scopes (eh_scopes.py), for what eh_unit refuses: the C++, or None with the
+    reason in lf.eh_scope_why. L2C_EHSCOPES=0: off."""
+    global _LAST_EM
+    if os.environ.get("L2C_EHSCOPES", "1") != "1" or lf.eh["tries"]:
+        return None
+    import eh_scopes
+    em = LiftEmitter(il, params, ret, set(), {})
+    em.img = img
+    em.lang_c, em.this_alias, em.self_va = False, this_alias, va
+    em.ptypes = {p: t.rsplit(" ", 1)[0] for p, t in zip(params, typed)}
+    body = em.body()
+    body = re.sub(r"(?m)^(\s*)__EH\((-?\d+)\);$", r"\1/* EH state \2 */;", body)
+    body = drop_dead(nest_calls(body))
+    body = drop_unused_decls(size_addressed_locals(fold_aggregates(frame_objects(body, lf), lf), lf))
+    body = re.sub(r"(?m)^(\s*)/\* EH state (-?\d+) \*/;?$", r"\1__EH(\2);", body)
+    lines = body.split("\n")
+    stmts = eh_tidy([l for l in lines[1:-1] if not DECL.match(l)])
+    decls = [l for l in lines[1:-1] if DECL.match(l)]
+    if any(x["kind"] == "pdelete" for x in lf.eh["states"]):
+        for x in lf.eh["states"]:                        # cl's own copy of the placement address
+            if x.get("off2"):
+                stmts = [l for l in stmts if not re.match(r"^\s+\*\(int\*\)&\(a%d\) = \(int\)\(t\d+\);$" % x["off2"], l)]
+        stmts, decls = _params_for_copies(stmts, decls, True)
+    body = "\n".join(["{"] + decls + stmts + ["}"])
+    if os.environ.get("L2C_EHDEGOTO", "0") != "0" and degoto.HAS_GOTO.search(body):
+        # the gotos first, the scopes after (the k-th rewrite): the destructors' copies come out as plain ifs
+        try:
+            vs_ = degoto.variants("void f()\n" + body + "\n")
+            body = vs_[min(int(os.environ["L2C_EHDEGOTO"]), len(vs_)) - 1][1].split("\n", 1)[1].rstrip("\n")
+        except degoto.Fail as ex:
+            lf.eh_scope_why = str(ex)
+            return None
+    keep, _LAST_EM = _LAST_EM, em
+    try:
+        t = eh_scopes.scopes(lf, em, va, params, typed, lambda e: heads(e, False, cxx=True), body,
+                             dict(pure=pure, sig=_eh_sig, drop_dead=lambda b: drop_unused_decls(drop_dead(b)), split=lambda s: [x.strip() for x in re.split(
+                                    r",\s*(?![^()]*\))", s) if x.strip()]),
+                             guards=os.environ.get("L2C_EHGUARD") == "1")
+        if getattr(em, "self_assigned", False):
+            t = re.sub(r"(?m)^(\w+ __fastcall FUN_%08x\()char\* self" % va, r"\1int self", t)
+        if ret == "bool":
+            m = re.search(r"(?m)^bool __\w+ FUN_%08x\(" % va, t)
+            t = bool_vars(t[:m.start()] + 'extern "C" ' + t[m.start():])     # (the callees' declarations too)
+            at = t.index('extern "C" bool ', m.start() - 40 if m.start() > 40 else 0)
+            t = t[:at] + bool_flags(t[at + len('extern "C" '):])
+        return t
+    except eh_scopes.Fail as ex:
+        lf.eh_scope_why, _LAST_EM = str(ex), keep
+        return None
 
 
 def eh_local_nested(lf, em, va, typed, head, stmts, decls, name, off):
@@ -1552,6 +2607,9 @@ def eh_new(lf, em, va, params, typed, head):
          % (P, P, CT.replace("\\(%s\\)\\)->" % P, "\\((?:%s|t\\d+)\\)\\)->" % P)), "stmt"),
         (r"^    if \(%s != \(int\)0\) \{\n        %s\n(?:        %s\n)?        return;\n    \}\n"
          r"    return \(int\)\(\(int\)\(0\)\);(?:\n|$)" % (P, CT, VPS), "ret"),
+        # the constructor's result (or p) returned, 0 when p is null: `return new N(..);`
+        (r"^    if \(%s != \(int\)0\) \{\n        %s\n(?:        %s\n)?        return(?:;| \(int\)\((?:\1|%s)\);)\n"
+         r"    \}\n    return(?:;| \(int\)\(\(int\)\(0\)\);)(?:\n|$)" % (P, CT, VPS, P), "ret"),
     ]
     for rx, kind in forms:
         m = re.match(rx, txt)
@@ -1599,11 +2657,13 @@ def eh_new(lf, em, va, params, typed, head):
         em.gl.add(int(vt[2:], 16))
     e = "(int)(new %s%s(%s))" % ("(%s) " % ", ".join("(unsigned int)(%s)" % x for x in extras) if extras else "",
                                  cls, args)
+    sig = _eh_sig(lf, va, typed)
+    if kind == "ret" and sig.startswith("void "):
+        kind = "stmt"                            # (the function's value not returned: the void reading)
     new_lines = ["    return %s;" % e] if kind == "ret" else ["    %s;" % e] if kind == "stmt" else \
         ["    %s = %s;" % (res, e)]
     tail = [l for l in txt[m.end():].split("\n") if l.strip()]
     out = stmts[:k0 - 1] + new_lines + tail + stmts[k1 + 1:]
-    sig = _eh_sig(lf, va, typed)
     used = set(re.findall(r"\b(t\d+)\b", "\n".join(out)))
     decls = [d for d in decls if DECL.match(d).group(1) in used]
     return "\n".join(head(em) + sub) + "\n\n" + sig + "{\n" + "\n".join(decls + out) + "\n}\n"
@@ -1956,19 +3016,168 @@ def eh_placement(lf, em, va, params, typed, head):
     return "\n".join(head(em) + [sub]) + "\n\n" + sig + "{\n" + "\n".join(decls + out) + "\n}\n"
 
 
-def _params_for_copies(stmts, decls):
+def _params_for_copies(stmts, decls, returns=False):
     """`t = aN;` with aN never read again: t is the parameter (the source's loop advances the parameter; a
     separate variable gets its own home where EH keeps values in memory)."""
     text = "\n".join(stmts)
     for m in list(re.finditer(r"(?m)^\s+(t\d+) = \(int\)\(\(int\)\((a\d+)\)\);$", text)):
         t, a = m.group(1), m.group(2)
-        if len(re.findall(r"\b%s\b" % a, text)) != 1 or re.search(r"\b%s\b" % a, "\n".join(decls)):
+        k_ = len(re.findall(r"\b%s\b" % a, text))
+        if returns:                              # `return aN;` before the loop too: still the parameter
+            k_ -= len(re.findall(r"(?m)^\s+return \(int\)\(\(int\)\(%s\)\);$" % a, text))
+        if k_ != 1 or re.search(r"\b%s\b" % a, "\n".join(decls)):
             continue
         stmts = [x for x in stmts if x.strip() != m.group(0).strip()]
         stmts = [re.sub(r"\b%s\b" % t, a, x) for x in stmts]
         decls = [d for d in decls if not re.search(r" %s;$" % t, d)]
         text = "\n".join(stmts)
     return stmts, decls
+
+
+def bool_callees(text):
+    """A callee whose result every call reads as a byte (`(bool)f()`) returns bool: as an int cl tests all of eax
+    (`test eax, eax; setne al`)."""
+    for m in list(re.finditer(r"(?m)^(?:extern \"C\" |struct C_[0-9a-f]{8} \{ )?int (?:__\w+ )?(FUN_[0-9a-f]{8})\(", text)):
+        f = m.group(1)
+        calls = re.findall(r"(?:(\(bool\))(?:\(\(C_[0-9a-f]{8}\*\)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\)->)?)?(?<!::)\b%s\(" % f,
+                           text[m.end():])
+        if calls and all(calls):
+            text = text[:m.start()] + re.sub(r"\bint ", "bool ", m.group(0), count=1) + text[m.end():]
+            return bool_callees(text)
+    return text
+
+
+def arg_loads(text):
+    """/O2: the values a call's arguments are, written in the call: `t1 = [p+20]; t2 = p + 28; f(t1, t2)` with t1
+    and t2 read there only is `f([p+20], p + 28)`: cl then loads each where it pushes it. None when nothing changes."""
+    out, changed = [], False
+    occ = collections.Counter(re.findall(r"\bt\d+\b", text))
+    DEF = re.compile(r"^(\s+)(t\d+) = (.*);$")
+    for l in text.split("\n"):
+        m = re.match(r"^(\s+)(?:t\d+ = |v_l\d+ = |return )?.*(?:->\w+|\bFUN_[0-9a-f]{8})\(.*\);$", l)
+        if m and not re.match(r"^\s*(extern|struct|virtual)\b", l):
+            run = []                                         # the pure assignments right before it
+            while out and DEF.match(out[-1]) and pure(DEF.match(out[-1]).group(3)) and \
+                    DEF.match(out[-1]).group(1) == m.group(1):
+                run.insert(0, out.pop())
+            keep = []
+            for r in reversed(run):
+                t_, e = DEF.match(r).group(2), DEF.match(r).group(3)
+                for k_ in reversed(keep):                    # a step of its base between (`p -= 32`): the load from
+                    e = e and _past_step(e, k_)              # the stepped pointer (00b5e380), any other write: stays
+                if e is None:
+                    keep.insert(0, r)
+                    continue
+                arg = re.search(r"(?<=[(,] )\((?:unsigned )?int\)\(%s\)|(?<=\()\((?:unsigned )?int\)\(%s\)(?=[,)])" % (t_, t_), l)
+                # (three occurrences: the declaration, the definition, the argument)
+                if occ[t_] == 3 and arg and not any(re.search(r"\b%s\b" % t_, k) for k in keep) and len(e) < 300 and \
+                        not (os.environ.get("L2C_ARGREDEF", "1") == "1" and
+                             # (`a = [p - 28]; p = p - 32; f(a)`: the load is of the old p, 00b5e380)
+                             any(re.search(r"\b%s\b" % DEF.match(k).group(2), e) for k in keep)) and \
+                        not re.search(r"\(\((?:il2c_vc\d+|C_\w+)\*\)\(%s\)" % t_, l):
+                    l = l[:arg.start()] + arg.group(0).replace("(%s)" % t_, "(%s)" % e) + l[arg.end():]
+                    changed = True
+                else:
+                    keep.insert(0, r)
+            out += keep
+        out.append(l)
+    return drop_unused_decls("\n".join(out)) if changed else None
+
+
+def _past_step(e, stmt):
+    """Expression e as it reads after stmt, an assignment made before it: the same when stmt writes nothing e reads;
+    a `[p + N]` in it as `[p + N + K]` for `p = p - K`; None for another write."""
+    m = re.match(r"^\s+(\w+) = (.*);$", stmt)
+    x = m.group(1) if m else None
+    if x is None or not re.search(r"\b%s\b" % x, e):
+        return e
+    s = re.match(r"^\(int\)\(%s ([-+]) \(int\)\(?(-?\d+)\)?\)$" % x, m.group(2))
+    uses = re.findall(r"\(char\*\)\(%s\)(?: [-+] \d+)?(?=\))" % x, e)
+    if not s or len(uses) != len(re.findall(r"\b%s\b" % x, e)):
+        return None
+    k = int(s.group(2)) * (1 if s.group(1) == "+" else -1)
+
+    def g(h):
+        n = int((h.group(1) or "0").replace(" ", "")) - k
+        return "(char*)(%s)" % x + (" %s %d" % ("-" if n < 0 else "+", abs(n)) if n else "")
+    return re.sub(r"\(char\*\)\(%s\)( [-+] \d+)?(?=\))" % x, g, e)
+
+
+def nothrow_frees(text):
+    """An EH unit: the function a container's destructor frees its buffer with (`if (p) if (p[-1]) F(p);`, `if (cap -
+    begin > 1) if (begin) F(begin);`) is an operator delete: it throws nothing, so cl stores no state around it."""
+    lines, fs = text.split("\n"), set()
+    plain = lambda s: re.sub(r"\(int\)|[()]", "", s)
+    for k, l in enumerate(lines):
+        m = re.match(r"^\s+(?:t\d+ = \(int\))?(FUN_[0-9a-f]{8})\(\(unsigned int\)\((.*)\)\);$", l)
+        if not m or k < 2 or "," in m.group(2):
+            continue
+        arg = plain(m.group(2))
+        tests = [plain(x.strip()) for x in (lines[k - 1], lines[k - 2]) if x.strip().startswith("if ") and x.endswith("{")]
+        if len(tests) == 2 and any(x.startswith("if %s != " % arg) for x in tests) and any(
+                re.search(r"> [12] \{$| - 4 != ", x) or (x.startswith("if %s != " % arg) and not x.endswith("!= 0 {"))
+                for x in tests):
+            fs.add(m.group(1))
+    for f in fs:
+        text = re.sub(r"(?m)^(\w+ __cdecl %s\([^;)]*\));$" % f, r"\1 throw();", text)
+    return text
+
+
+def param_homes(text, va):
+    """/O2 (and EH) units: a parameter's stack slot that the code stores something else into (`mov edi, [a8]; ..; mov
+    [a8], eax; lea eax, [a8]`: cl keeps the parameter in a register and gives its dead home to a local) is a local of
+    its own, not an assignment to the parameter: as one the parameter's address leaves, and cl reloads it. Taken where
+    the parameter's value lives on in a copy made before the store, or is never read before it. None when no
+    parameter has the shape."""
+    m = re.search(r"(?m)^[^\n;]*\bFUN_%08x\(([^)]*)\)[^;{]*\n\{\n" % va, text)
+    if not m:
+        return None
+    lines = text[m.end():].split("\n")
+    end = next((k for k, l in enumerate(lines) if l == "}"), len(lines))
+    ind_ = lambda l: len(l) - len(l.lstrip(" "))
+    done = False
+    for decl in m.group(1).split(","):
+        q = re.match(r"^\s*(int|float) (a\d+)$", decl)
+        if not q:
+            continue
+        a = q.group(2)
+        use = re.compile(r"\b%s\b" % a)
+        W = next((k for k in range(end) if re.match(r"^\s+(?:\*\([\w ]+\*\)&\(%s\)|%s) = " % (a, a), lines[k])), None)
+        if W is None or any(re.search(r"&\(?%s\b" % a, l) for l in lines[:W]):
+            continue
+        d = ind_(lines[W])
+        # W reaches every later read: they lie before its block closes
+        close = next((k for k in range(W + 1, end) if lines[k].strip() and ind_(lines[k]) < d), end)
+        if any(use.search(l) for l in lines[close:end]):
+            continue
+        # a read before it that a loop around both makes a later one
+        before = [k for k in range(W) if use.search(lines[k])]
+        st = []
+        for k in range(W):
+            s = lines[k].strip()
+            while s and st and ind_(lines[k]) <= st[-1][1]:
+                st.pop()
+            if re.match(r"^(do|while|for)\b.*\{$", s):
+                st.append((k, ind_(lines[k])))
+        st = [x for x in st if x[1] < d]
+        if st and any(k > st[0][0] for k in before):
+            continue
+        jumps = [k for k in range(end) if re.search(r"\bgoto \w+;", lines[k])]
+        if jumps and (d > 4 or jumps[0] < W):
+            continue
+        copies = [c.group(1) for k in before for c in [re.match(
+            r"^\s+(t\d+) = \(\w+\)\((?:\(\w+\)\()?%s\)?\);$" % a, lines[k])] if c]
+        if before and not any(re.search(r"\b%s\b" % c, l) for c in copies for l in lines[W + 1:end]):
+            continue
+        x = "x" + a[1:]
+        lhs, rhs = lines[W].split(" = ", 1)
+        lines[W] = use.sub(x, lhs) + " = " + rhs
+        for k in range(W + 1, end):
+            lines[k] = use.sub(x, lines[k])
+        lines.insert(0, "    %s %s;" % (q.group(1), x))
+        end += 1
+        done = True
+    return text[:m.end()] + "\n".join(lines) if done else None
 
 
 def _eh_sig(lf, va, typed):
@@ -2203,7 +3412,34 @@ def _float_lit(v, single):
     return t + ("f" if single else "")
 
 
-def rdata_floats(text, img):
+_CONSTMEM = re.compile(r"(?:^|, )dword ptr \[0x([0-9a-f]+)\]$")
+
+
+def const_ops(ins):
+    """The addresses of the floats an operation of two constants reads (`movss xmm0, [a]; subss xmm0, [b]`): as literals
+    cl computes `1.0f - 1.19e-7f` itself, so the source read two variables (a dynamic initializer: 0122c390)."""
+    out = set()
+    if os.environ.get("L2C_CONSTOPS", os.environ.get("L2C_W2STRUCT", "1")) != "1":
+        return out
+    for k, i in enumerate(ins):
+        a = _CONSTMEM.search(i.op_str)
+        if not a or i.mnemonic not in ("movss", "fld"):
+            continue
+        reg = i.op_str.split(",")[0] if i.mnemonic == "movss" else None
+        for j in ins[k + 1:k + 4]:
+            b = _CONSTMEM.search(j.op_str)
+            if b and (j.mnemonic in ("addss", "subss", "mulss", "divss") and j.op_str.startswith(str(reg) + ",") or
+                      reg is None and j.mnemonic in ("fadd", "fsub", "fmul", "fdiv", "fsubr", "fdivr")):
+                out |= {int(a.group(1), 16), int(b.group(1), 16)}
+            elif j.mnemonic == "xorps" and "xmmword ptr [0x" in j.op_str and j is ins[k + 1] and j.op_str.startswith(str(reg) + ","):
+                out.add(int(a.group(1), 16))               # `-x` of a variable: cl negates a literal itself (00409c00)
+                break
+            else:
+                break
+    return out
+
+
+def rdata_floats(text, img, keep=()):
     """A float / double read from a global in a read-only data section (`fmul dword [0x39e148]`): the compiler's
     pooled constant of a literal (`m * 1000.0f`, Scarface xb 000d84c0); as a global cl reads it through a name of
     its own. Spelled as the literal, the global's declaration dropped when nothing else uses it."""
@@ -2222,7 +3458,7 @@ def rdata_floats(text, img):
     def sub(m):
         ty, va = m.group(1), int(m.group(2), 16)
         n = 4 if ty == "float" else 8
-        if not ro(va):
+        if not ro(va) or (n == 4 and va in keep):
             return m.group(0)
         try:
             raw = img.data[img.off(va):img.off(va) + n]
@@ -2240,13 +3476,912 @@ def rdata_floats(text, img):
             text = re.sub(r"(?m)^extern \"C\" unsigned char %s\[\];\n" % g_, "", text)
     return text.lstrip("\n")
 
+_FOLDING = [False]
+_ODFIX = [False]                  # unit: inside an /Od unit's own readings
+_SECOND = [False]                  # unit: a further lift, for its first readings only
+_KEEP = [False]                   # unit: loads the original keeps in a register read as volatile (reloads.keep)
+_SWCHAINS = [False]               # (None: no switch trees either)
+#                                  unit: a chain of three or more equality tests as a switch (swtree)
+_UNSPILL = [False]                # _unit: spill slots back to their variables (unspill)
+_RELOADS = [False]                # _unit: mark the reads c2 would join with an earlier one (reloads.mark)
+
+
+_T0 = [0.0]
+_SOFAR = [None]                  # (va, the versions finished so far, goto shapes): what a lift cut off by the clock still has
+
+
+def _late(limit=15):
+    """Did this function's first lifts already take long? Then no further readings: lbench gives a lift 60 seconds."""
+    return bool(_T0[0]) and time.time() - _T0[0] > limit
+
+
+def _wider(bases, done, fold_, skip):
+    """The late rewrites on the readings the counts in unit() leave out (each is tried there on the first three or four
+    readings only: 00a1c120 matches as the folded calls of its nested reading, 00fb9fc0 as the early returns of its
+    fifth goto-free form). bases: the readings before any of them; skip: how many the plain rules took; done: the
+    texts there are. Last of all, so it changes nothing a reading before it decides."""
+    import ilcopy, inplace, sinkstep
+    out, have = [], set(done)
+
+    def add(n, t):
+        if t and t not in have:
+            have.add(t)
+            out.append((n, t))
+    for name, t in bases[skip:skip + int(os.environ.get("L2C_WIDE", "24"))]:
+        if time.time() - _T0[0] > 25:             # (lbench gives a lift 60 seconds)
+            break
+        for tag, fn in (("+sink", sinkstep.sink), ("+callin", lambda t_: sinkstep.sink_all(t_, plain=True, calls=True)),
+                        ("+gread", callfold.globals_read), ("+inplace", inplace.in_place), ("+reread", inplace.reread),
+                        ("+inplace2", lambda t_: inplace.in_place(t_, True))):
+            try:
+                add(name + tag, fn(t))
+            except Exception:
+                continue
+        for n_, t_ in ilshape.shapes([(name, t)], (lambda x: foldtmp.fold(x, "all")) if fold_ else None) + \
+                [(name + tag, t_) for tag, t_ in ilcopy.variants(t)]:
+            add(n_, t_)
+    return [(n_, t_) for n_, t_ in ilshape.variants(out) if t_ not in done]
+
+
+def _od_unit(img, va, size, mask, flags, partial, od):
+    """unit0 with the /Od readings of schedfix2, regfix2 and structfix2."""
+    text, lf = unit0(img, va, size, mask, flags, partial, od)
+    isod = flags and "/Od" in flags.split() and not partial
+    if not _FOLDING[0] and not partial and not od and os.environ.get("L2C_SCHED2", "1") == "1":
+        import schedfix2
+        text, lf = schedfix2.od_unit(text, lf)
+    if isod:
+        import regfix2
+        text = regfix2.od_forms(text, lf)
+    if isod and not _FOLDING[0] and os.environ.get("L2C_STRUCTFIX2", os.environ.get("L2C_W2STRUCT", "1")) == "1":
+        import structfix2
+        at = "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants"
+        vs = list(getattr(lf, at, None) or [("plain", text)])
+        more = structfix2.od_variants(vs, va, lf, {t_ for _n, t_ in vs})
+        if more:
+            setattr(lf, at, vs + more)
+    return text, lf
+
+
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
+    """(C++ text, lifter): unit0, then (an /O2 unit) every reading again with its single-use temporaries written at
+    their use (foldtmp), as variants a caller that compiles them (lbench) tries after the plain ones."""
+    if _FOLDING[0] or partial or od or (flags and "/Od" in flags.split()):
+        if not _FOLDING[0]:
+            _T0[0] = 0.0
+        if partial or _FOLDING[0] or _ODFIX[0] or os.environ.get("L2C_COPYOD", "1") != "1":
+            return _od_unit(img, va, size, mask, flags, partial, od)
+        _ODFIX[0] = True                          # /Od: values the code never gave a slot (copyfix2.py), last
+        try:
+            text, lf = _od_unit(img, va, size, mask, flags, partial, od)
+        finally:
+            _ODFIX[0] = False
+        import copyfix2
+        at = "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants"
+        vs = list(getattr(lf, at, None) or [("plain", text)])
+        if os.environ.get("L2C_ODSWITCH", os.environ.get("L2C_COPYOD", "1")) == "1" and "switch (" in text:
+            vs = [(n_, copyfix2.switch_slot(t_)) for n_, t_ in vs]
+            text = copyfix2.switch_slot(text)
+        have, more = {t_ for _n, t_ in vs}, []
+        for n_, t_ in vs[:24]:
+            for tag, x in copyfix2.od_variants(t_, lf.ins, flags):
+                if x not in have:
+                    have.add(x)
+                    more.append((n_ + "+" + tag, x))
+        if more or getattr(lf, at, None):
+            setattr(lf, at, vs + more)
+        if not _FOLDING[0] and not partial and not od and os.environ.get("L2C_GOTOFIX2", "1") == "1":
+            import gotofix2                      # /Od: cl's own jumps and temporaries as the expressions they come from
+            at = "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants"
+            vs = getattr(lf, at, None) or [("plain", text)]
+            more = gotofix2.od_variants(vs, lf)
+            if more:
+                setattr(lf, at, list(vs) + more)
+        if not _FOLDING[0] and not partial and os.environ.get("L2C_FIRSTPICK", "1") == "1":
+            import firstpick                     # (an /Od unit's versions: the same ordering, firstpick.od)
+            return firstpick.od(text, lf, va)
+        return text, lf
+    _T0[0] = time.time()
+    if size > 4500:                              # (the structuring alone takes most of lbench's 60 seconds)
+        _FOLDING[0], keep = True, lift2il.VOID_RET
+        lift2il.VOID_RET = "0"
+        try:
+            return unit0(img, va, size, mask, flags, partial, od)
+        finally:
+            _FOLDING[0], lift2il.VOID_RET = False, keep
+    vs, seen = [], set()
+    _SOFAR[0] = (va, vs, None)                   # (add() fills this same list)
+
+    def add(name, t):
+        if t not in seen:
+            seen.add(t)
+            vs.append((name, t))
+
+    trees = True
+
+    def lift(reload=False, value=False, spill=False, sw=False, kept=False):
+        keep = lift2il.VOID_RET
+        _SWCHAINS[0] = sw if trees is not None else None
+        _KEEP[0] = kept
+        _FOLDING[0], _RELOADS[0], _UNSPILL[0] = True, reload, not spill and os.environ.get("L2C_UNSPILL", "1") == "1"
+        if value:
+            lift2il.VOID_RET = os.environ["L2C_RETREAD"] = "0"
+        try:
+            return unit0(img, va, size, mask, flags, partial, od)
+        finally:
+            _FOLDING[0], _RELOADS[0], _UNSPILL[0], lift2il.VOID_RET = False, False, False, keep
+            if value:
+                os.environ["L2C_RETREAD"] = "1"
+            _SWCHAINS[0] = _KEEP[0] = False
+
+    def read(text, lf):
+        got = list((getattr(lf, "goto_variants", None) if getattr(lf, "goto_shapes", None) else
+                    getattr(lf, "alt_variants", None)) or [("plain", text)])
+        if os.environ.get("L2C_NULLOUT", "1") == "1" and nullout.outline(lf.ins):
+            got = [(n_, nullout.arms(t_) or t_) for n_, t_ in got]   # `p = c ? make() : 0; if (p) use(p);`
+        return got
+
+    def post(t):
+        t = reloads.empties(reloads.int64s(reloads.vtstores(reloads.deadstores(reloads.ranges(reloads.element(reloads.joinzero(reloads.twice(reloads.registrar(reloads.selfsub(t))))))))))
+        if os.environ.get("L2C_MULS", "1") == "1":
+            t = reloads.muls(t)
+        return t
+    on = os.environ.get("L2C_RELOADS", "1") == "1"
+    try:
+        text, lf = lift(reload=on)
+    except Exception as ex:
+        if "no structured form" not in str(ex):
+            raise
+        trees = None                               # the switch tree's jumps have no goto-free form: as compares
+        text, lf = lift(reload=on)
+    if not hasattr(lf, "ins"):                   # the original is an __asm block (asmlift): one reading only (00fd1e10)
+        return text, lf
+    if trees and not _late() and getattr(lf, "goto_shapes", None) and all("goto" in n_ for n_, _t in lf.goto_variants):
+        trees = None
+        text, lf = lift(reload=on)
+    first = read(text, lf)
+    n = getattr(lf, "reloads", 0)
+    for name, t in first:
+        t = post(t)
+        if n:
+            x = reloads.sizes(t)
+            if x != t:
+                add(name + "+size", x)
+            add(name + "+reload", t)
+        else:
+            add(name, t)
+    fold_ = os.environ.get("L2C_FOLDTMP", "1") == "1"
+    if os.environ.get("L2C_STRUCTCOPY", "1") == "1":
+        for name, t in list(vs)[:3]:
+            x = structcopy.copies(t)
+            if x != t:
+                add(name + "+sc", x)
+    for name, t in list(vs)[:2]:
+        x = reloads.params(t, va)
+        add(name + "+param", x)
+        if cursorcopy.rewrite(x, va) != x:
+            add(name + "+cursor", cursorcopy.rewrite(x, va))
+    if os.environ.get("L2C_WHILE", "1") == "1":
+        for name, t in list(vs)[:2]:
+            x = whileloop.whiles(t)
+            if x != t:
+                add(name + "+while", x)
+    for name, t in list(vs)[:2]:
+        if fold_:
+            add(name + "+tests", foldtmp.fold(t, "call"))
+    folds = [x for x in vs if not x[0].endswith("+tests")]
+    own = [x for x in folds if re.match(r"(plain|natural|structured|wrapped|flag|swapped|tails|guard|goto|conv-|slot)", x[0])]
+    for name, t in own[:8] + [x for x in folds if x not in own][:3]:
+        if fold_:
+            add(name + "+fold", foldtmp.fold(t, "all"))
+    for kw, tag, want in ((dict(reload=on, kept=True), "+keep", getattr(lf, "kept", 0)),
+                          (dict(reload=on, sw=True), "+switch", getattr(lf, "swchains", False)), (dict(), "", n), (dict(reload=on, spill=True), "+spill", getattr(lf, "unspilled", 0)),
+                          (dict(reload=on, value=True), "+value", getattr(lf, "void_ret", False))):
+        if want and size <= 4000 and not _late(10):                # without the reloads; with eax returned
+            try:
+                _SECOND[0] = True
+                rs_ = read(*lift(**kw))
+                for name, t in rs_[:2] + [x for x in rs_[2:] if tag == "+value" and (x[0].startswith("structured") or x[0] == rs_[0][0] + "+void")]:
+                    t = post(t)
+                    add(name + tag, t)
+                    if fold_ and tag in ("", "+keep"):
+                        add(name + "+fold", foldtmp.fold(t, "all"))
+            except Exception:
+                pass
+            finally:
+                _SECOND[0] = False
+    if not _late(10) and size <= 4000:          # every reading without the reloads and with the spill slots
+        # (and with the plainer stack and web rules: what each of them misreads now and then)
+        off = {x: os.environ.get(x) for x in ("L2C_CALLEECONV", "L2C_ARGEDGES", "L2C_BYTEWEBS", "L2C_BVBUILD", "L2C_SWCONST")}
+        os.environ.update(dict.fromkeys(off, "0"))
+        keep, lift2il.VOID_RET, _SWCHAINS[0], _FOLDING[0] = lift2il.VOID_RET, "0", None, True
+        try:
+            for name, t in read(*unit0(img, va, size, mask, flags, partial, od)):
+                if name != "goto":
+                    add(name, t)
+        except Exception:
+            pass
+        finally:
+            lift2il.VOID_RET, _SWCHAINS[0], _FOLDING[0] = keep, False, False
+            for x, v in off.items():
+                os.environ.pop(x)
+                if v is not None:
+                    os.environ[x] = v
+    if os.environ.get("L2C_RAISEVAR", "1") == "1" and not os.environ.get("L2C_RAISE") and not _late(10) and size <= 4000:
+        # the lift with ilraise's rules (lifted IL closer to MSVC's): last, kept only where it matches
+        os.environ["L2C_RAISE"] = "1"
+        try:
+            for name, t in read(*lift(reload=on))[:2]:
+                t = post(t)
+                add(name + "+raise", t)
+                if fold_:
+                    add(name + "+raise+fold", foldtmp.fold(t, "all"))
+        except Exception:
+            pass
+        finally:
+            os.environ.pop("L2C_RAISE", None)
+    if os.environ.get("L2C_C1WVAR", "0") == "1" and os.environ.get("L2C_C1W") != "1" and not _late(10) and size <= 4000:
+        # the front-end writer's body (c1lift.py: c1w's folding and spellings, il2c's structure): after the plain
+        # readings, so it adds matches without taking any (it wins some rows and loses others when it replaces them)
+        os.environ["L2C_C1W"] = "1"
+        try:
+            for name, t in read(*lift(reload=on))[:2]:
+                add(name + "+c1w", post(t))
+        except Exception:
+            pass
+        finally:
+            os.environ.pop("L2C_C1W", None)
+    bases = [x for x in vs if not x[0].endswith(("+tests", "goto"))]
+    carg = os.environ.get("L2C_CALLFOLD", "1") == "1"
+    if carg:                                    # a call's result passed straight to the next call, nested (callfold)
+        for name, t in list(vs):                # (every reading: most functions have no such call, and lbench
+            add(name + "+carg", callfold.fold(t))   # tries these last)
+    if os.environ.get("L2C_SINK", "1") == "1":   # single-use loads folded into their use across steps (sinkstep.py)
+        import sinkstep
+        for name, t in list(vs)[:4]:
+            try:
+                x = sinkstep.sink(t)
+            except Exception:
+                x = None
+            if x:
+                add(name + "+sink", x)
+            try:                                # call results and plain arithmetic used in place, repeated (0072ac10)
+                x = sinkstep.sink_all(t, plain=True, calls=True)
+            except Exception:
+                x = None
+            if x:
+                add(name + "+callin", x)
+    gread = os.environ.get("L2C_GLOBREAD", "1") == "1"
+    if gread:                                   # a global's value read again at each reader (callfold.globals_read)
+        for name, t in list(vs)[:4]:
+            x = callfold.globals_read(t)
+            if x != t:
+                add(name + "+gread", x)
+                add(name + "+gread+carg", callfold.fold(x))
+    if os.environ.get("L2C_INPLACE", "1") == "1" and not _late(10):
+        # loads written where the source read them (inplace.py): a value read at each use, a copy read again
+        import inplace
+        for name, t in list(vs)[:2] + [x for x in vs if x[0].endswith("+fold")][:2]:
+            for tag, fn in (("+inplace", inplace.in_place), ("+reread", inplace.reread),
+                            ("+inplace+reread", lambda t_: inplace.reread(inplace.in_place(t_))),
+                            ("+inplace2", lambda t_: inplace.in_place(t_, True))):
+                try:
+                    x = fn(t)
+                except Exception:
+                    continue
+                if x != t:
+                    add(name + tag, x)
+    if os.environ.get("L2C_FCALLNEST", "1") == "1" and re.search(r"(?m)^ +(?:float|double) t\d+;$", vs[0][1]):
+        # an x87 call's result written where it is used (l2c_nest "fcall"), in each form kept so far
+        import l2c_nest
+        for name, t in list(vs)[:6] + [x for x in vs if x[0].endswith(("+raise", "+raise+fold"))]:
+            x = l2c_nest.nest(t, "fcall")
+            if x:
+                add(name + "+fnest", x)
+    vs = [(n_, _EMPTY_LABEL.sub(r"\1;\2", t_)) for n_, t_ in vs]
+    _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    if os.environ.get("L2C_ROTNAMES", "1") == "1":
+        x = first_form(vs[0][1], lf, va, flags)
+        if x != vs[0][1]:
+            vs = [("regs", x)] + [v for v in vs if v[1] != x]
+            for nm_, on_, fn_ in (("regs+carg", carg, callfold.fold), ("regs+gread", gread, callfold.globals_read),
+                                  ("regs+gread+carg", carg and gread,
+                                   lambda t_: callfold.fold(callfold.globals_read(t_)))):
+                y = on_ and _EMPTY_LABEL.sub(r"\1;\2", fn_(x))
+                if y and y not in [v[1] for v in vs]:
+                    vs.append((nm_, y))
+            if os.environ.get("L2C_SINK", "1") == "1":   # sinkstep on the register-model form too (0072ac10's is one)
+                import sinkstep
+                for nm_, fn_ in (("regs+sink", sinkstep.sink), ("regs+callin",
+                                 lambda t_: sinkstep.sink_all(t_, plain=True, calls=True))):
+                    try:
+                        y = fn_(x)
+                    except Exception:
+                        y = None
+                    if y and y not in [v[1] for v in vs]:
+                        vs.append((nm_, y))
+            if os.environ.get("L2C_INPLACE", "1") == "1":
+                import inplace
+                have = {t_ for _n, t_ in vs}
+                for tag, fn in (("+inplace", inplace.in_place), ("+reread", inplace.reread),
+                                ("+inplace2", lambda t_: inplace.in_place(t_, True))):
+                    try:
+                        y = fn(x)
+                    except Exception:
+                        continue
+                    if y not in have:
+                        have.add(y)
+                        vs.append(("regs" + tag, y))
+    if os.environ.get("L2C_MEMBERPTR", "1") == "1" and not _late(10):
+        # a member's fields through a pointer to the member (memberptr.py): last, kept where they match
+        import memberptr
+        have = {t_ for _n, t_ in vs}
+        for name, t in [x for x in vs if x[0] == "regs"] + [x for x in vs if x[0] != "regs"][:2] + \
+                [x for x in vs if x[0].endswith("+fold")][:1] + [x for x in vs if x[0].endswith("+inplace")][:2]:
+            for tag, fn in (("+mrun", lambda t_: memberptr.runs(t_, "%08x" % va)),
+                            ("+mrun-v", lambda t_: memberptr.runs(t_, "%08x" % va, drop_volatile=True)),
+                            ("+vsize", lambda t_: memberptr.vsize(t_, "%08x" % va))):
+                try:
+                    x = fn(t)
+                except Exception:
+                    continue
+                if x != t and x not in have:
+                    have.add(x)
+                    vs.append((name + tag, x))
+        k_ = 0
+        for name, t in list(vs):                # end - begin as v.size() in every other reading (rare: cheap)
+            if k_ >= 24 or name.endswith(("+mrun", "+mrun-v", "+vsize")):
+                continue
+            try:
+                x = memberptr.vsize(t, "%08x" % va)
+            except Exception:
+                continue
+            if x != t and x not in have:
+                have.add(x)
+                k_ += 1
+                vs.append((name + "+vsize", x))
+    if getattr(lf, "x87_f4", None) and flags and "/fp:fast" not in flags.split() and not _late(10) and size <= 4000 and \
+            os.environ.get("L2C_X87F4VAR", "1") == "1" and not os.environ.get("L2C_X87F4VARS"):
+        # x87 floats read at fixed addresses as variables, not literals (as the main text: lost 0108dbb0): a variant
+        import l2c_nest
+        os.environ["L2C_X87F4VARS"] = "1"
+        try:
+            got = read(*lift(reload=on))[:2]
+            if os.environ.get("L2C_RAISEVAR", "1") == "1":
+                os.environ["L2C_RAISE"] = "1"
+                try:
+                    got += [(n_ + "+raise", t_) for n_, t_ in read(*lift(reload=on))[:2]]
+                except Exception:
+                    pass
+                finally:
+                    os.environ.pop("L2C_RAISE", None)
+            for name, t in got:
+                t = post(t)
+                for tag, x in (("+x87var", t), ("+x87var+fold", foldtmp.fold(t, "all") if fold_ else None)):
+                    if x:
+                        add(name + tag, x)
+                        y = l2c_nest.nest(x, "fcall")
+                        if y:
+                            add(name + tag + "+fnest", y)
+        except Exception:
+            pass
+        finally:
+            os.environ.pop("L2C_X87F4VARS", None)
+    if os.environ.get("L2C_SHAPES", "1") == "1" and not _late(10) and size <= 4000:
+        have = {t_ for _n, t_ in vs}           # early returns, a bool function (ilshape): last, kept where they match
+        vs = vs + [x for x in ilshape.shapes(vs, (lambda t_: foldtmp.fold(t_, "all")) if fold_ else None)
+                   if x[1] not in have]
+    if os.environ.get("L2C_ILCOPY", "1") == "1" and not _late(10) and size <= 4000:
+        import ilcopy                           # values the source wrote again / read back (ilcopy.py): last
+        have = {t_ for _n, t_ in vs}
+        for name, t in list(vs)[:3]:
+            for tag, x in ilcopy.variants(t):
+                if x not in have:
+                    have.add(x)
+                    vs.append((name + tag, x))
+    vs = ilshape.variants(vs)
+    _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    if os.environ.get("L2C_CONDCALL", "1") == "1" and not _late(10):
+        # a call's result tested once, the call written in the test (condcall.py): last, kept where they match
+        import condcall
+        have = {t_ for _n, t_ in vs}
+        for name, t in list(vs)[:4] + [x for x in vs if x[0].endswith(("+raise", "+raise+fold"))][:2]:
+            for tag, b_ in (("+condcall", True), ("+condcall2", False)):
+                try:
+                    x = condcall.rewrite(t, b_)
+                except Exception:
+                    continue
+                if x not in have:
+                    have.add(x)
+                    vs.append((name + tag, x))
+    have = {t_ for _n, t_ in vs}                 # fields squared in place (squares_in_place): last
+    for name, t in list(vs)[:6]:
+        x = squares_in_place(t)
+        if x not in have:
+            have.add(x)
+            vs.append((name + "+sq", x))
+    if getattr(lf, "goto_shapes", None) and os.environ.get("L2C_ADDRORD", "1") == "1" and size <= 4000 and not _late(20):
+        vs += addr_forms(lambda: read(*lift(reload=on)), post, lf, va, flags, {t_ for _n, t_ in vs})
+    if flags and "/TC" in flags.split() and os.environ.get("L2C_C89", "1") == "1":
+        import c89                               # the readings' C++ spellings as C (a version cl refuses is never tried)
+        have, vs_ = set(), []
+        for n_, t_ in vs:
+            t_ = c89.unit(t_) or t_
+            if t_ not in have:
+                have.add(t_)
+                vs_.append((n_, t_))
+        vs = vs_
+    _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    if os.environ.get("L2C_STRUCTFIX", "1") == "1" and size <= 4000:
+        import structfix                         # source structures behind machine-code shapes (structfix.py): last
+        vs = vs + structfix.variants(vs, va, img, {t_ for _n, t_ in vs}, lf, lambda t_: first_form(t_, lf, va, flags))
+    _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    if os.environ.get("L2C_BRANCHFORM", "1") == "1" and not _late(25) and size <= 4000:
+        import branchform                       # branches and joins as c2 found them (branchform.py): last
+        vs = vs + branchform.variants(vs, late=lambda: _late(42))
+    _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    if os.environ.get("L2C_ARGREF", "1") == "1" and not _late(35) and not (flags and "/TC" in flags.split()):
+        # what the code's order says of its source (argref.py: addresses held through a reference, accesses through a
+        # member's pointer, barriers): last, every reading; then structures copied by member, stores kept in order
+        import argref
+        base_, more_ = list(vs), []
+        for k_, (name, t) in enumerate(base_[:130]):
+            if _late(35):
+                break
+            got = argref.forms(t, lf)
+            for tag, x in got[:1] if k_ > 2 else got:
+                more_.append((name + "+" + tag, x))
+        more_.sort(key=lambda v: not v[0].endswith("+sched"))     # (all the readings together first)
+        for name, t in more_[:2] + base_[:2] + [v for v in base_[2:] if v[0].startswith("plain")][:1]:
+            y = argref.this_ref(t)
+            more_ += [(name + "+mcopy", argref.member_copies(t, va)), (name + "+vst", argref.volatile_stores(t)),
+                      (name + "+retp", argref.returned_param(t, lf)),
+                      (name + "+tref", y), (name + "+tref+vst", argref.volatile_stores(y)),
+                      (name + "+fields", argref.struct_fields(t))]
+            more_ += [(name + "+oref", x) for x in argref.operand_refs(t)]
+        for name, x in more_:
+            if x not in have:
+                have.add(x)
+                vs.append((name, x))
+    if os.environ.get("L2C_COPYO2", "1") == "1" and os.environ.get("L2C_DFLCASE", "1") == "1" and "default:" in text:
+        import copyfix2                         # the jump table's filled gaps are no cases
+        seen_, vs_ = set(), []
+        for n_, t_ in vs:
+            t_ = copyfix2.default_cases(t_)
+            if t_ not in seen_:
+                seen_.add(t_)
+                vs_.append((n_, t_))
+        vs, text = vs_, copyfix2.default_cases(text)
+    if os.environ.get("L2C_COPYO2", "1") == "1" and not _late(40):
+        import copyfix2                         # register copies the source's own variables explain (copyfix2.py)
+        try:
+            vs = vs + copyfix2.o2_variants(vs, va, lf, flags, {t_ for _n, t_ in vs})
+        except Exception:                       # (the versions before them still count; L2C_RULERR=1 shows the error)
+            if os.environ.get("L2C_RULERR"):
+                raise
+    _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    if os.environ.get("L2C_SCHED2", "1") == "1" and size <= 4000 and not _late(35):
+        import schedfix2                        # the source's statement order and structures (schedfix2.py): last; lbench
+        vs = vs + schedfix2.variants(vs, lf.ins)        # writes them on the closest versions as well (second.py)
+    if os.environ.get("L2C_STRUCTFIX2", os.environ.get("L2C_W2STRUCT", "1")) == "1" and size <= 4000 and not _late(42):
+        import structfix2                           # shapes the original's own instructions show
+        vs += structfix2.variants(vs, va, lf, {t for _n, t in vs})
+    if os.environ.get("L2C_GOTOFIX2", "1") == "1" and not _late(42):       # (last round's shapes without a rule: loops with two ways out, ..)
+        try:
+            import gotofix2
+            vs = vs + gotofix2.o2_variants(vs, lf)
+        except Exception:
+            if os.environ.get("GF2_DEBUG"):
+                raise
+    _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    if os.environ.get("L2C_WIDE", "24") != "0" and size <= 4000 and not _late(10):
+        vs = vs + _wider(bases, {t_ for _n, t_ in vs}, fold_, 3)
+    if os.environ.get("L2C_STRUCTFIX2", os.environ.get("L2C_W2STRUCT", "1")) == "1" and size <= 4000:
+        import structfix2
+        vs = structfix2.settle(vs, va, lf)
+    import regcallee                                # callees with a register convention of their own, into the unit
+    asc_ = bool(flags) and "/TC" in flags.split()
+    if asc_ and regcallee.on():                                        # (a rule after c89 wrote a C++ declaration)
+        vs = [(n_, t_.replace('extern "C" ', "")) for n_, t_ in vs]
+    at_ = [(n_, regcallee.attach(t_, c=asc_)) for n_, t_ in vs]
+    if any(a_ != b_ for (_n, a_), (_m, b_) in zip(at_, vs)):
+        vs = [x for (n_, t_), (_n, a_) in zip(vs, at_) for x in (
+            [(n_, a_)] + ([(n_ + "+reglast", regcallee.attach(t_, True, asc_))] if a_ != t_ and regcallee.attach(t_, True, asc_) != a_ else []))]
+    if getattr(lf, "custom_calls", None):
+        import copyfix2                         # callees with registers of their own: static stand-ins
+        vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
+    if os.environ.get("L2C_FIRSTPICK", "1") == "1":
+        import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
+        vs = firstpick.order(vs, lf, va, flags)
+    if len(vs) > 1 or vs[0][1] != text:
+        setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
+    return vs[0][1], lf
+
+
+def addr_forms(lift, post, lf, va, flags, have):
+    """The readings of a function whose jumps degoto rewrites, once more with every if's arms and every switch's cases
+    in the order the code has them (degoto.addr_order): last, kept where they match."""
+    out = []
+
+    def add(name, t):
+        t = t and _EMPTY_LABEL.sub(r"\1;\2", t)
+        if t and t not in have:
+            have.add(t)
+            out.append((name, t))
+    degoto.ADDR[0] = True
+    try:
+        rs = [(n_, post(t_)) for n_, t_ in lift()]
+    except Exception:
+        return out
+    finally:
+        degoto.ADDR[0] = False
+    base = next((t_ for n_, t_ in rs if n_.endswith("+addr")), "")
+    ends = next((t_ for n_, t_ in rs if n_.startswith("ends-")), "")
+    srch = next((t_ for n_, t_ in rs if n_.startswith("search-")), "")
+    joined = next((t_ for n_, t_ in rs if re.match(r"(?:swg-|sw-)?join-", n_)), "")
+    for tag, t, keep in (("addr-regs", base, False), ("addr-rets", base, True), ("ends-rets", ends, True),
+                         ("search-regs", srch, False), ("search-rets", srch, True), ("join-regs", joined, False)):
+        if not t:
+            continue
+        _NOJOIN[0] = keep
+        try:
+            x = first_form(t, lf, va, flags)
+        except Exception:
+            continue
+        finally:
+            _NOJOIN[0] = False
+        add(tag, x)
+        for nm_, fn_ in (("+carg", callfold.fold), ("+gread", callfold.globals_read),
+                         ("+fold", lambda t_: foldtmp.fold(t_, "all"))):
+            try:
+                add(tag + nm_, fn_(x))
+            except Exception:
+                pass
+    for n_, t_ in rs:
+        add(n_, t_)
+    for n_, t_ in rs[:3]:
+        for nm_, fn_ in (("+fold", lambda t_: foldtmp.fold(t_, "all")), ("+size", reloads.sizes), ("+carg", callfold.fold)):
+            try:
+                add(n_ + nm_, fn_(t_))
+            except Exception:
+                pass
+    return out
+
+
+_EMPTY_LABEL = re.compile(r"(?m)^(\s*(?:case [^\n:]*|default):)(\s*\n\s*\})")      # (a label needs a statement)
+
+
+_NOJOIN = [False]
+
+
+def first_form(text, lf, va, flags=None):
+    """The form a lift is written in first (lift-alone is scored on it): values written where they are used when their
+    register says so (rotnames), one return for the ways out that return the same value (joinret), inlined member
+    functions as member functions, and what c2 may take to overlap. Each step that fails leaves the text as it was."""
+    import class_forms
+    steps = [grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
+             lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or joinret.join, lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
+             step_first, lambda t: rot_order(t, lf)]
+    if not (flags and "/TC" in flags.split()):
+        steps.append(lambda t: class_forms.methods(t, va, "sd") if len(t) < 40000 else None)
+    old_cl = os.environ.get("C2_BUILD", "").startswith(("13", "3052", "9466", "vc70"))     # (no __restrict)
+    def pointers(t):
+        """The scheduler's own rules (unsched.solve) say which accesses go through a pointer of their own; what they
+        cannot place in the text, the older readings of the same thing."""
+        x = unsched.member_pointers(t, lf)
+        if x == t and unsched.hidden(lf):
+            x = vt_plain(vt_ptrs(ptr_loads(t)))
+        return x
+    for fn in steps + ([] if old_cl else [lambda t: restrict_calls(t, lf)]) + [pointers, lambda t: by_value(t, va),
+                                                             lambda t: unsched.own_pointers(t, lf), lambda t: retforms.returned_compare(t, lf),
+                                                             unfold.pointers, lambda t: paramslots.slots(t, va), lambda t: paramslots.copies(t, lf, va), scaled.inline,
+                                                             retforms.returned_copy, retforms.int64_store, retforms.object_result,
+                                                             lambda t: retforms.kept_call(t, lf, va), joinret.null_arm, reread.plain,
+                                                             lambda t: retforms.base_destructor(t, lf, va),
+                                                             retforms.copied_result, layout.common_tail, layout.cases, layout.retried,
+                                                             retforms.compared_value,
+                                                             lambda t: None if _NOJOIN[0] else layout.arrange(t, lf), lambda t: taken.inside(t, lf),
+                                                             lambda t: rotnames.defined_first(t, lf), lambda t: paramslots.arm_copy(t, va), grown.stored, found.found] + ([] if flags and "/Od" in flags.split() else [found.inner, found.refs, floats.in_place, found.one_ret, found.dblstore, found.slot_first, lambda t: swaps.containers(t, va), grown.copy_back, grown.source, grown.source_block, atomic.steps, lambda t: grown.call_args(t, lf), lambda t: grown.ucopy(t, lf), found.room, sassign.fields, sassign.local, grown.reserve, unfold.member, lambda t: None if old_cl else unfold.early_object(t, lf)]):
+        try:
+            new = fn(text)
+        except Exception:
+            continue
+        if new and _compiles(new):
+            text = new
+    return text
+
+
+_STEPD = re.compile(r"^( +)(t\d+|a\d+) = \(int\)\(\2 - \(int\)(\d+)\);$")
+
+
+def step_down(text):
+    """`x = *(p - 24); p = p - 24;` where the code has `sub p, 24`: `p = p - 24; x = *p;`. The scheduler moves a load
+    above the step of its pointer, taking the step into the load's offset (sched.md rule 8); cl given the load first
+    computes p - 24 once for both, as `add p, -24`."""
+    ls = text.split("\n")
+    k = 0
+    while k < len(ls):
+        m = _STEPD.match(ls[k])
+        k += 1
+        if not m:
+            continue
+        ind, v, n = m.group(1), m.group(2), int(m.group(3))
+        at = re.compile(r"\(char\*\)\(%s\)(?: ([-+]) (\d+))?\)|\(%s\)\*([248])(?: ([-+]) (\d+))?\)" % (v, v))
+        top, seen, q = None, False, k - 2
+        new = {}
+        while q >= 0 and re.match(r"^ +t\d+ = [^;]*;$", ls[q]) and ls[q].startswith(ind) and ls[q][len(ind)] != " " and \
+                "FUN_" not in ls[q] and "->" not in ls[q] and not re.match(r"^ +%s = " % v, ls[q]):
+            if re.search(r"\b%s\b" % v, ls[q]):
+                hit = [0]
+
+                def f(h):
+                    sc = int(h.group(3) or 1)
+                    sg, d = (h.group(4), h.group(5)) if h.group(3) else (h.group(1), h.group(2))
+                    off = (int(d or 0) * (-1 if sg == "-" else 1)) + n * sc
+                    hit[0] = 2 if off == 0 else max(hit[0], 1)
+                    tail = " %s %d)" % ("+" if off > 0 else "-", abs(off)) if off else ")"
+                    return ("(%s)*%d" % (v, sc) if h.group(3) else "(char*)(%s)" % v) + tail
+                y = at.sub(f, ls[q])
+                if len(re.findall(r"\b%s\b" % v, ls[q])) != len(at.findall(ls[q])) or not hit[0]:
+                    break
+                new[q], top = y, q
+                seen = seen or hit[0] == 2
+            q -= 1
+        if top is None or not seen:
+            continue
+        for q, y in new.items():
+            ls[q] = y
+        ls.insert(top, ls.pop(k - 1))
+    return "\n".join(ls)
+
+
+_VTRUN = re.compile(r"(?m)^(?P<pre>[^\n]*\n)(?P<st> +\*\(int\*\)\(\(char\*\)\(\w+\)\) = \(int\)\(\(int\)g_[0-9a-f]{8}\);\n)"
+                    r"(?P<run>(?: +int\* vp\d+ = [^\n]*\n +\*vp\d+ = [^\n]*\n)+)(?P<nx>[^\n]*)")
+
+
+def vt_plain(text):
+    """vt_ptrs' pointers taken back where the code computes an address ahead of the vtable stores (`lea ecx, [esi +
+    0x30]; mov [esi], vt; mov [esi + 4], vt2; call`): there the stores are plain ones, moved down by the scheduler."""
+    def f(m):
+        if not re.match(r"\s+t\d+ = \(int\)\(\w+(?: \+ \(int\)\d+)?\);", m.group("pre")) and \
+                not re.match(r"\s+\(\(C_[0-9a-f]{8}\*\)", m.group("nx")):
+            return m.group(0)
+        if re.match(r"\s+t\d+ = \(int\)\(\(int\)\(self\)\);", m.group("pre")):
+            return m.group(0)
+        run = re.sub(r"(?m)^( +)int\* (vp\d+) = \(int\*\)(\(.*\));\n\1\*\2 = ", r"\1*(int*)\3 = ", m.group("run"))
+        return m.group("pre") + m.group("st") + run + m.group("nx")
+    return _VTRUN.sub(f, text)
+
+
+def by_value(text, va):
+    """A function that fills what its first argument points to and returns it, as one returning a class by value."""
+    import nearmiss
+    u = nearmiss.Unit(text, va)
+    return next((t for _tag, t in nearmiss.rw_sret(u)), None) if u.ok else None
+
+
+_STEPF = re.compile(r"(?m)^( +(t\d+) = \(int\)\((t\d+)\);\n)((?: +t\d+ = \(\w[\w ]*\)\(\*\(\w[\w ]*\*\)\(\(char\*\)\(\2\)"
+                    r"(?: \+ \d+)?\)\);\n)+)( +\3 = \(int\)\(\*\(int\*\)\(\(char\*\)\((?:\3|\2)\)(?: \+ \d+)?\)\);\n)")
+
+
+def step_first(text):
+    """`cur = node; v = cur->value; node = node->next;`: the code reads the value through cur, which c2 would not keep
+    apart from node unless node had changed by then (Spore 0070fd00)."""
+    return _STEPF.sub(r"\1\5\4", text)
+
+
+def rot_order(text, lf):
+    """Two values computed one after the other and read together next (`a < b`), in registers against the rotation
+    (ecx, then eax): the source computed them the other way round and the scheduler swapped them (Spore 007f87e0)."""
+    import l2c_nest
+    no = {"eax": 0, "ecx": 1, "edx": 2}
+    got = collections.defaultdict(set)
+    for k in range(len(lf.ins)):
+        for r in lf.acc[k][1]:
+            if r in no:
+                got[lf.var_written(k, r)].add(r)
+    ls, pat = text.split("\n"), re.compile(r"^( +)(t\d+) = (.*);$")
+    for k in range(len(ls) - 2):
+        a, b = pat.match(ls[k]), pat.match(ls[k + 1])
+        if not a or not b or a.group(1) != b.group(1) or "volatile" in ls[k] + ls[k + 1]:
+            continue
+        x, y = a.group(2), b.group(2)
+        if len(got[x]) != 1 or len(got[y]) != 1 or no[min(got[x])] <= no[min(got[y])]:
+            continue
+        if l2c_nest.has_call(a.group(3)) or l2c_nest.has_call(b.group(3)) or re.search(r"\b%s\b" % x, b.group(3)) or \
+                re.search(r"\b%s\b" % y, a.group(3)):
+            continue
+        if re.search(r"\b%s\b" % x, ls[k + 2]) and re.search(r"\b%s\b" % y, ls[k + 2]):
+            ls[k], ls[k + 1] = ls[k + 1], ls[k]
+    return "\n".join(ls)
+
+
+_SUBRMW = re.compile(r"(?m)^( +)(t\d+) = \(int\)\(\(?\(?(?:\(int\))?\(*((?:\(int\))?\(?\*\(int\*\)[^;\n]*?)\)* - \(int\)(\d+)\);\n"
+                     r"\1(\*\(int\*\)[^;=\n]*) = \(int\)\(\2\);$")
+
+
+def in_place_sub(text):
+    """`t = *p - K; *p = t;` where the code has `sub r, K`: `*p = *p - K; t = *p;`. c2 writes sub for an update of
+    memory and `add r, -K` for a difference taken into a variable."""
+    bare = lambda x: re.sub(r"[()\s]", "", x)
+
+    def f(m):
+        ind, t, src, k, dst = m.groups()
+        if bare(dst) not in bare(src):
+            return m.group(0)
+        return "%s%s = (int)(%s - (int)%s);\n%s%s = (int)(%s);" % (ind, dst, dst, k, ind, t, dst)
+    return _SUBRMW.sub(f, text)
+
+
+def block_locals(text):
+    """A local in memory that one block alone uses, declared in that block: its life ends there, so a call after the
+    block can be a jump (Spore 00c50eb0)."""
+    out = text
+    for m in re.finditer(r"(?m)^    ((?:unsigned |signed )?\w+ (v_l\d+)(?:\[\d+\])?;)\n", text):
+        ls = out.split("\n")
+        ind = lambda q: len(ls[q]) - len(ls[q].lstrip())
+        d = next((k for k, l in enumerate(ls) if l.strip() == m.group(1)), None)
+        us = [k for k, l in enumerate(ls) if k != d and re.search(r"\b%s\b" % m.group(2), l)]
+        if d is None or not us:
+            continue
+        q, lvl = us[0], ind(us[0])
+        while q > d:
+            q -= 1
+            if not ls[q].strip() or ind(q) >= lvl:
+                continue
+            lvl = ind(q)
+            if lvl < 4 or re.match(r"(?:for|while|do|switch)\b", ls[q].strip()):
+                break                                    # (a loop's body: the value may be kept from one turn to the next)
+            e = next((z for z in range(q + 1, len(ls)) if ls[z].strip() and ind(z) <= lvl), None)
+            if ls[q].rstrip().endswith("{") and e and e > us[-1]:
+                ls.insert(q + 1, " " * (lvl + 4) + m.group(1))
+                del ls[d]
+                out = "\n".join(ls)
+                break
+    return out
+
+
+def _compiles(t):
+    """Not one of the ways a rewrite in first_form is known to leave text that cl refuses."""
+    if re.search(r"\(int\)this\s*=(?!=)", t):                  # a cursor's `self = ..`, its function made a member
+        return False
+    for part in re.split(r"(?m)^(?=struct il2c_m|extern \"C\" .*\)$)", t):      # code moved away from its label / declaration
+        if set(re.findall(r"\bgoto (L\w+);", part)) - set(re.findall(r"(?m)^\s*(L\w+):", part)):
+            return False
+        for v in set(re.findall(r"\b[ov][pq]\d+\b", part)):
+            if not re.search(r"(?m)^\s*\w[\w ]*\* %s = " % v, part):
+                return False
+        for v in set(re.findall(r"\bil2c_[ev]\d+\b", part)):
+            if not re.search(r"(?m)^\s*char\s*\*\s*(?:__restrict\s+)?%s;|struct %s\b" % (v, v), part) and \
+                    not re.search(r"(?m)^struct %s\b" % v, t):
+                return False
+    if os.environ.get("L2C_SRCPTR", "1") == "1" and any(
+            t.find(v) < t.find("char* %s = " % v) for v in set(re.findall(r"\bil2c_s\d+(?= = \(char\*\))", t))):
+        return False                               # (grown.source's pointer read above its declaration: 005c4390)
+    return not (re.search(r"(?m)^\s*case ", t) and re.search(r"\b[lr]q1 =", t))    # its initialisation skipped by a case
+
+
+def adjustor_thunk(img, va, size):
+    """`sub ecx, N; jmp f` is cl's adjustor thunk: what it makes for a class whose override of f is inherited from
+    two bases, the second at offset N. No source function has those bytes, so the unit declares that class; the
+    object's .comment names the thunk's symbol for lbench (`lbench-thunk <prefix>`)."""
+    b = bytes(img.bytes_at(va, size)) if hasattr(img, "bytes_at") else img.data[img.off(va):img.off(va) + size]
+    if size == 8 and b[:2] == b"\x83\xe9" and b[3] == 0xe9:
+        n, rel = b[2], int.from_bytes(b[4:8], "little", signed=True)
+    elif size == 11 and b[:2] == b"\x81\xe9" and b[6] == 0xe9:
+        n, rel = int.from_bytes(b[2:6], "little"), int.from_bytes(b[7:11], "little", signed=True)
+    else:
+        return None
+    if n < 4 or n % 4 or n > 0x10000:
+        return None
+    tgt = va + size + rel
+    f, cls = "FUN_%08x" % tgt, "C_%08x" % tgt
+    pad = "    char pad[%d];\n" % (n - 4) if n > 4 else ""
+    return ("struct TB1_%08x {\n    virtual void %s();\n%s};\n" % (va, f, pad) +
+            "struct TB2_%08x {\n    virtual void %s();\n};\n" % (va, f) +
+            "struct %s : TB1_%08x, TB2_%08x {\n    void %s();\n    %s();\n};\n" % (cls, va, va, f, cls) +
+            "%s::%s() {}\n" % (cls, cls) +
+            "#pragma comment(user, \"lbench-thunk ?%s@%s@@W\")\n" % (f, cls))
+
+
+_SPILLCVT = re.compile(rb"\xf3\x0f\x11(\x04\x24|\x44\x24.)\xf3\x0f\x2c(?:\x04\x24|\x44\x24.)", re.S)
+
+
+def spill_convert(img, va, size, text):
+    """`movss [esp+k], xmm; cvttss2si r, [esp+k]`: the float went through memory before the conversion. cl does that
+    for a volatile store read back plainly (`*(volatile float*)&y = x; return (int)y;`): the one-use float local the
+    conversion reads is written that way. Text unchanged when the bytes lack the pair or no local fits."""
+    b = bytes(img.bytes_at(va, size)) if hasattr(img, "bytes_at") else img.data[img.off(va):img.off(va) + size]
+    m = _SPILLCVT.search(b)
+    if not m or b[m.start() + 3:m.start() + 3 + len(m.group(1))] != b[m.end() - len(m.group(1)):m.end()]:
+        return text
+    if os.environ.get("L2C_SPILLCVT", "1") != "1":
+        return text
+    pat = re.compile(r"(?m)^( +)(v_\w+) = (.*);\n( +\w+ = \(int\)\(\2\);)$")
+    def rep(m_):
+        v = m_.group(2)
+        if len(re.findall(r"\b%s\b" % v, text)) != 3 or not re.search(r"(?m)^ +float %s;$" % v, text):
+            return m_.group(0)
+        return "%s*(volatile float*)&%s = %s;\n%s" % (m_.group(1), v, m_.group(3), m_.group(4))
+    return pat.sub(rep, text, count=1)
+
+
+def squares_in_place(text):
+    """`tN = *(float*)(P);` whose only use is `tN * tN` in the statement after a run of such loads: the load is
+    written inside the product (cl evaluates `x*x + y*y + z*z` of fields in field order; through temps it loads them
+    last first). Off with L2C_SQINPLACE=0."""
+    if os.environ.get("L2C_SQINPLACE", "1") != "1":
+        return text
+    lines = text.split("\n")
+    ld = re.compile(r"^ +(t\d+) = (\*\(float\*\)\([^;]*\));$")
+    drop = set()
+    for i, l in enumerate(lines):
+        m = ld.match(l)
+        if not m:
+            continue
+        t, load = m.group(1), m.group(2)
+        code = [x for x in lines if not re.match(r"^ +float %s;$" % t, x)]
+        if len(re.findall(r"\b%s\b" % t, "\n".join(code))) != 3:
+            continue
+        j = i + 1
+        while j < len(lines) and ld.match(lines[j]):
+            j += 1
+        if j >= len(lines) or len(re.findall(r"\b%s \* %s\b" % (t, t), lines[j])) != 1 or \
+                len(re.findall(r"\b%s\b" % t, lines[j])) != 2:
+            continue
+        lines[j] = re.sub(r"\b%s \* %s\b" % (t, t), lambda _m: "%s * %s" % (load, load), lines[j])
+        drop.add(i)
+        drop.update(k for k, x in enumerate(lines) if re.match(r"^ +float %s;$" % t, x))
+    if not drop:
+        return text
+    return "\n".join(x for k, x in enumerate(lines) if k not in drop)
+
+
+def byte_locals(text):
+    """`int v_lN` with N = 1 mod 4 whose only uses are `&v_lN`: a one-byte local (cl puts a char at the top byte of
+    its slot, `lea r, [esp+k+3]`), declared char. Off with L2C_BYTELOCALS=0."""
+    if os.environ.get("L2C_BYTELOCALS", "1") != "1":
+        return text
+    for m in list(re.finditer(r"(?m)^( +)int (v_l(\d+));$", text)):
+        v, N = m.group(2), int(m.group(3))
+        if N % 4 != 1:
+            continue
+        uses = len(re.findall(r"\b%s\b" % v, text)) - 1
+        addr = len(re.findall(r"&\(?%s\b" % v, text))
+        if uses and uses == addr:
+            text = text.replace(m.group(0), "%schar %s;" % (m.group(1), v), 1)
+    return text
+
+
+def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): _unit, then function addresses used as values resolved (`&FUN_<va>`, declared when no call
     declares it; a callee known only as a stand-in member keeps the data form g_<va>)."""
     global _LAST_EM
+    import il2c_od                                # what a lift that failed half way left behind would reach this unit
+    for left in (il2c_od.SDECLS, il2c_od.WEBS, il2c_od.POSTINC, il2c_od.DELS, il2c_od.SWTEMPS, il2c_od.KCONST,
+                 il2c_od.BITFIELDS):
+        left.clear()
     _LAST_EM = None
     try:
+        if not partial and flags and "/Od" in flags.split() and os.environ.get("L2C_ASMBLOCK", "1") == "1" and any(
+                i.mnemonic in lift2il.PONLY for i in img.insns(va, size)):
+            # packed SSE at /Od: hand-written assembly first (asmlift refuses what cl's own /Od code does: intrinsics
+            # through memory), then the intrinsics
+            import asmlift
+            try:
+                return asmlift.asm_unit(img, va, size, mask, flags)
+            except Exception as ex2:
+                if type(ex2).__name__ != "Unsupported":
+                    raise
+        _NESTED_V.clear()
         text, lf = _unit(img, va, size, mask, flags, partial, od)
+        lf.nested_virt = frozenset(_NESTED_V)
+        th = adjustor_thunk(img, va, size) if not partial and os.environ.get("L2C_THUNKS", "1") == "1" else None
+        if th:
+            return th, lf
+        if not partial:
+            text = spill_convert(img, va, size, text)
+            text = byte_locals(text)
     except Exception as ex:                  # (lift2il's Unsupported and il2c's are two classes)
         if type(ex).__name__ != "Unsupported" or partial or os.environ.get("L2C_ASMBLOCK", "1") != "1" or \
                 not re.match(r"^(instruction|x87) ", str(ex)):
@@ -2255,13 +4390,14 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         # (asmlift: register-only code cl never writes at /Od), its body written back as that block
         import asmlift
         try:
-            return asmlift.asm_unit(img, va, size, mask, flags)
+            t_, lf_ = asmlift.asm_unit(img, va, size, mask, flags)
+            return (t_.replace('extern "C" ', "") if flags and "/TC" in flags.split() else t_), lf_
         except Exception as ex2:
             if type(ex2).__name__ != "Unsupported":
                 raise
             raise ex
 
-    if getattr(_LAST_EM, "slotbits_used", False) and os.environ.get("L2C_SLOTBITS", "1") == "1":
+    if getattr(_LAST_EM, "slotbits_used", False) and not _late() and os.environ.get("L2C_SLOTBITS", "1") == "1":
         # a frame slot read as the other 4-byte type: the cast reading as the alternative (lbench keeps the closer)
         em_keep = _LAST_EM
         os.environ["L2C_SLOTBITS"] = "0"
@@ -2274,6 +4410,56 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         _LAST_EM = em_keep
         if alt:
             lf._slotalt, lf._slotalt_lf = alt, _lf2
+    if not partial and size <= 2500 and getattr(lf, "ret_guess", None) == "void" and not _SECOND[0] and not _late() and os.environ.get("L2C_EHGUARD", "0") == "0":
+        # eax at the rets taken for a void function's leftover (lift2il ret_leftover): the reading that returns it
+        em_keep = _LAST_EM
+        os.environ["L2C_RETREAD"] = "0"
+        try:
+            valt, vlf = unit(img, va, size, mask, flags, partial, od)
+        except Exception:
+            valt = None
+        finally:
+            os.environ["L2C_RETREAD"] = "1"
+        _LAST_EM = em_keep
+        if valt and valt != text:
+            lf._valalt = [("value" if not n_ else n_ + "+value", t_) for n_, t_ in (
+                getattr(vlf, "goto_variants", None) or getattr(vlf, "alt_variants", None) or [("", valt)])[:3]]
+    if not partial and size <= 2500 and getattr(lf, "ecx_dropped", False) and not _SECOND[0] and not _late() and os.environ.get("L2C_EHGUARD", "0") == "0" and \
+            os.environ.get("L2C_RETREAD", "1") == "1":
+        # a callee that does not read ecx called with this function's `this` still in it: lifted as no method; the
+        # reading where it is one that ignores its `this`
+        em_keep = _LAST_EM
+        os.environ["L2C_CALLEEECX"] = "0"
+        try:
+            xalt, xlf = unit(img, va, size, mask, flags, partial, od)
+        except Exception:
+            xalt = None
+        finally:
+            os.environ["L2C_CALLEEECX"] = "1"
+        _LAST_EM = em_keep
+        if xalt and xalt != text:
+            lf._valalt = (getattr(lf, "_valalt", None) or []) + [("ecx" if not n_ else n_ + "+ecx", t_) for n_, t_ in (
+                getattr(xlf, "goto_variants", None) or getattr(xlf, "alt_variants", None) or [("", xalt)])[:3]]
+    if not partial and getattr(lf, "eh", None) and not _SECOND[0] and not _late() and not lf.eh["tries"] and \
+            os.environ.get("L2C_EHGUARD", "0") == "0" and os.environ.get("L2C_EHDEGOTO", "0") == "0" and os.environ.get("L2C_EHSCOPES", "1") == "1":
+        # the states as empty stand-in objects (eh_scopes guard), and the gotos rewritten before the scopes are
+        # found: other readings lbench compiles
+        em_keep = _LAST_EM
+        lf._ehalt = []
+        for env_, val_, nm_ in [("L2C_EHGUARD", "1", "guard")] + ([("L2C_EHDEGOTO", "1", "dg")] if any(
+                " OPBRANCH " in l for l in lf.lines) else []):
+            os.environ[env_] = val_
+            try:
+                galt, glf = unit(img, va, size, mask, flags, partial, od)
+            except Exception:
+                galt = None
+            finally:
+                os.environ[env_] = "0"
+            _LAST_EM = em_keep
+            if galt:
+                lf._ehalt += [(nm_ if not n_ else nm_ + "+" + n_, t_) for n_, t_ in (
+                    getattr(glf, "goto_variants", None) or getattr(glf, "alt_variants", None) or [("", galt)])
+                    if t_ != text and t_ not in [x for _n, x in lf._ehalt]]
     if re.search(r"\bv_[la]-\d", text) and not partial and \
             any(i.mnemonic == "and" and i.op_str.startswith("esp,") for i in lf.ins[:12]):
         # a frame slot above a realigned frame's assumed top: no source places a local there
@@ -2300,19 +4486,44 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             # what lift2il took for a by-value argument's copy constructor is also called as a plain function
             raise Unsupported("%s both a by-value class's copy constructor and a plain function" % f_)
     if os.environ.get("L2C_RDATA_FLOATS", "1") != "0":
-        text = rdata_floats(text, img)
+        # without /fp:fast cl gives x87 code a float literal as a double (`fmul qword`): a float an x87
+        # instruction reads (`fmul dword [g]`) was a variable (Spore 0066ee50: `GetElapsedSeconds() * gF13ef61c`)
+        precise = flags and "/fp:fast" not in flags.split() and "/Od" not in flags.split() and not od and \
+            os.environ.get("L2C_X87F4VARS", "0") == "1"
+        text = rdata_floats(text, img, (getattr(lf, "x87_f4", set()) if precise else set()) | const_ops(lf.ins))
+    if not partial and not od and not (flags and "/Od" in flags.split()) and os.environ.get("L2C_HOMES", "1") == "1":
+        text = param_homes(text, va) or text
+        if "_InterlockedDecrement" in text and os.environ.get("L2C_CLASSFORMS", "1") == "1":
+            import class_forms
+            text = drop_unused_decls(drop_dead(class_forms.releases(text)))
+        text = bool_callees(text)
+    if not od and not (flags and "/Od" in flags.split()) and not getattr(_LAST_EM, "od", False):
+        import nearmiss
+        # off: as the base text each of these lost rows that a variant matches (261 matches: kept_stores 7, products 3);
+        # the search (lbench --search) tries all three
+        if os.environ.get("L2C_PRODUCTS", "0") == "1" and ("<< " in text or "* (int)" in text):
+            text = nearmiss.products(nearmiss.Unit(text, va))     # cl's leas, shifts and adds for `x * K`
+        if os.environ.get("L2C_PARAMLOCAL", "0") == "1" and re.search(r"(?m)^\s+\*\([\w ]+\*\)&\(a\d+\) = ", text):
+            u_ = nearmiss.Unit(text, va)          # what is kept in a dead parameter's home: a local
+            text = next((t_ for _n, t_ in nearmiss.rw_params(u_)), text) if u_.ok else text
+        if os.environ.get("L2C_KEPTSTORES", "0") == "1":
+            text = nearmiss.kept_stores(nearmiss.Unit(text, va))
+        if "= (bool)" in text:                    # a callee used only as a bool returns one (no test; setne)
+            text = nearmiss.bool_callees(nearmiss.Unit(text, va))
     if ret_void_self(text, va):
         text = re.sub(r"(?m)^(\s*)t\d+ = \(int\)(FUN_%08x\()" % va, r"\1\2", text)
     if not partial and getattr(lf, "eh", None) and re.search(r"\b\w*_u_esp\b", text):
         # esp's own value as data (`push ecx; mov eax, esp; mov [esp+N], esp`: an object built in the argument
         # area whose address an EH state keeps)
         raise Unsupported("esp's value stored (an object built in the argument area, kept for EH)")
+    if not partial and getattr(lf, "eh", None) and os.environ.get("L2C_NOTHROW", "1") == "1":
+        text = nothrow_frees(text)
     if not partial and re.search(r"\b__EH(?:\(|RESUME\b)", text):
         # a state marker the EH writer did not turn into a try / an object's scope (a state changed inside a branch)
         raise Unsupported("EH: a state change the writer does not place (set inside a branch)")
     if not partial:
         occ_ = collections.Counter(re.findall(r"\bt\d+\b", text))
-        set_ = set(re.findall(r"(?m)^\s*(t\d+) = ", text)) | set(re.findall(r"&\(?(t\d+)\b", text))
+        set_ = set(re.findall(r"(?m)(?:^\s*|; )(t\d+) = ", text)) | set(re.findall(r"&\(?(t\d+)\b", text))
         dec_ = re.findall(r"(?m)^    [\w ]+\*? (t\d+);$", text)
         ndec_ = collections.Counter(dec_)
         undef = [t for t in dec_ if occ_[t] > ndec_[t] and t not in set_ and t in getattr(lf, "entry_webs", ())]
@@ -2362,7 +4573,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             if c and c["this_sigs"] and not c["sigs"]:
                 # a member function's address: the bits of the pointer to member (single inheritance: 4 bytes)
                 sig = sorted(c["this_sigs"])[0]
-                r = c.get("fret") or ("int" if c["ret"] else "void")
+                r = c.get("fret") or ("bool" if c.get("rts") == {"bool"} else "int" if c["ret"] else "void")
                 text = text.replace("@@FA%08x@@" % f, "il2c_mfa((%s (C_%08x::*)(%s))&C_%08x::FUN_%08x)" % (
                     r, f, ", ".join(sig), f, f))
                 if not any("il2c_mfa(T" in d for d in decls):
@@ -2375,18 +4586,45 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         if decls:
             text = "\n".join(decls) + "\n" + text
     lf.goto_shapes, lf.goto_variants = [], []
+    vr = None
+    if (od or (flags and "/Od" in flags.split()) or getattr(_LAST_EM, "od", False)) and \
+            os.environ.get("L2C_VALRET", "1") == "1" and degoto.HAS_GOTO.search(text):
+        try:
+            vr = value_returns(text)
+        except Exception:
+            vr = None
     if os.environ.get("L2C_GOTO") != "1" and degoto.HAS_GOTO.search(text):
         # no goto in the output, ever (lift2il.md "No goto"): the structured rewrites, the first one returned, the
         # others for a caller that compiles them (lbench) to keep the one that matches
         lf.goto_shapes = degoto.shapes(text)
+        raw = lf.rawgoto = text
         try:
             lf.goto_variants = degoto.variants(text)
         except degoto.Fail as ex:
-            raise Unsupported(str(ex)[:300])
+            alt_ = [x for x in getattr(lf, "_ehalt", None) or [] if not degoto.HAS_GOTO.search(x[1])]
+            if os.environ.get("L2C_ALLOWGOTO") != "1" and not alt_:
+                raise Unsupported(str(ex)[:300])
+            lf.goto_variants = alt_                     # (an EH function's other readings have a goto-free form)
+        if os.environ.get("L2C_ALLOWGOTO") == "1":
+            # the lift as it came, gotos and all: tried last (lbench), after every goto-free rewrite
+            lf.goto_variants = list(lf.goto_variants) + [("goto", raw)]
         text = lf.goto_variants[0][1]
+    if vr:                                             # the join-temporary returns, first (degoto'd if still goto)
+        try:
+            vv = degoto.variants(vr) if degoto.HAS_GOTO.search(vr) else [("valret", vr)]
+        except degoto.Fail:
+            vv = []
+        if vv:
+            if not lf.goto_shapes:
+                lf.goto_shapes = degoto.shapes(text) if degoto.HAS_GOTO.search(text) else ["to-return"]
+            lf.goto_variants = [("valret+" + n_ if n_ != "valret" else n_, t_) for n_, t_ in vv[:2]] + \
+                list(lf.goto_variants)
+            text = lf.goto_variants[0][1]
     if not od and os.environ.get("L2C_FRAMEPRAGMA", "1") != "0" and len(lf.ins) > 1 and \
             lf.ins[0].mnemonic == "push" and lf.ins[0].op_str == "ebp" and \
-            lf.ins[1].mnemonic == "mov" and lf.ins[1].op_str == "ebp, esp":
+            lf.ins[1].mnemonic == "mov" and lf.ins[1].op_str == "ebp, esp" and \
+            not any(i.mnemonic == "and" and i.op_str.startswith("esp, ") for i in lf.ins[2:8]):
+        # (a frame realigned for vectors keeps ebp by itself, and under this pragma cl takes ebx for it instead)
         # an ebp frame in an optimized unit: the source switched frame-pointer omission off for it (Scarface's
         # Xbox build: 927 matched sources carry the pragma). Under /Oy cl would drop `push ebp; mov ebp, esp`;
         # a unit already built with a frame (/Oy-, EH, a realigned or alloca frame) compiles the same with it
@@ -2397,12 +4635,45 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                                                      (getattr(lf._slotalt_lf, "goto_variants", None) or [])]
     elif getattr(lf, "_slotalt", None) and lf._slotalt != text:
         lf.alt_variants = (getattr(lf, "alt_variants", None) or [("slotbits", text)]) + [("slotcast", lf._slotalt)]
-    if not lf.goto_shapes and os.environ.get("L2C_VOIDALT", "1") == "1":
+    if not partial and getattr(lf, "eh", None) and os.environ.get("L2C_VOIDALT", "1") == "1":
+        # an EH function ends with its destructors: the eax they leave reads as a return value. Both are compiled
+        m_ = re.search(r"(?m)^int (__\w+) FUN_%08x\(" % va, text)
+        if m_:
+            def vo_(t):
+                t = re.sub(r"(?m)^int (__\w+ FUN_%08x\()" % va, r"void \1", t)
+                h_, b_ = t.split(re.search(r"(?m)^void __\w+ FUN_%08x\(" % va, t).group(0), 1) if re.search(
+                    r"(?m)^void __\w+ FUN_%08x\(" % va, t) else (t, "")
+                return re.sub(r"(?m)^(\s+)return [^;]*;$", r"\1return;", b_) and h_ + re.search(
+                    r"(?m)^void __\w+ FUN_%08x\(" % va, t).group(0) + re.sub(
+                        r"(?m)^(\s+)return [^;]*;$", r"\1return;", b_)
+            if lf.goto_shapes:
+                lf.goto_variants = list(lf.goto_variants) + [(n_ + "+void", vo_(t_)) for n_, t_ in lf.goto_variants]
+            else:
+                lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("void", vo_(text))]
+    if not lf.goto_shapes and not getattr(lf, "eh", None) and os.environ.get("L2C_VOIDALT", "1") == "1":
         v = void_alt(text, va)
         if v:
             lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("void", v)]
+    guess = getattr(lf, "ret_guess", None)
+    if guess == "maybe" and not getattr(lf, "eh", None):   # (an EH function's void reading is compiled above)
+        if lf.goto_shapes:
+            lf.goto_variants = list(lf.goto_variants) + [(n_ + "+void", v_) for n_, v_ in
+                                                         ((n_, as_void(t_, va)) for n_, t_ in lf.goto_variants) if v_]
+        elif not any(n_ == "void" for n_, _t in getattr(lf, "alt_variants", None) or []):
+            v = as_void(text, va)
+            if v:
+                lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("void", v)]
+    if getattr(lf, "_valalt", None):
+        if lf.goto_shapes:
+            lf.goto_variants = list(lf.goto_variants) + lf._valalt
+        else:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [
+                x for x in lf._valalt if not degoto.HAS_GOTO.search(x[1])]
     if "il2c_ecxfirst" in text and ((not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())):
         text = ecx_first_calls(text)                   # (without /Ob the wrapper is a call: 0055de60)
+        for at in ("goto_variants", "alt_variants"):   # (and in every rewrite: 004abaf0, 00491900)
+            if getattr(lf, at, None):
+                setattr(lf, at, [(n_, ecx_first_calls(t_)) for n_, t_ in getattr(lf, at)])
     if getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_INLMETH", "1") == "1":
         try:
             v = inline_methods(text)
@@ -2422,11 +4693,710 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         g = inline_getters(text)
         if g:
             lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + g
+    if getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_ODCHAIN", "1") == "1":
+        have = {t_ for _n, t_ in (getattr(lf, "alt_variants", None) or [])} | {text}
+        more = []
+        for bn, bt in [("", text)] + [x for x in (getattr(lf, "alt_variants", None) or []) if x[0] != "plain"][:5]:
+            for n_, t_ in od_chains(bt):
+                if t_ not in have:
+                    have.add(t_)
+                    more.append((bn + "+" + n_ if bn else n_, t_))
+        if more:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + more
+    if not getattr(_LAST_EM, "od", False) and not lf.goto_shapes and os.environ.get("L2C_O2CHAIN", "1") == "1":
+        have = {t_ for _n, t_ in (getattr(lf, "alt_variants", None) or [])} | {text}
+        more = []
+        for bn, bt in [("", text)] + [x for x in (getattr(lf, "alt_variants", None) or []) if x[0] != "plain"][:3]:
+            for n_, t_ in o2_chains(bt):
+                if t_ not in have:
+                    have.add(t_)
+                    more.append((bn + "+" + n_ if bn else n_, t_))
+        if more:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + more
+    if lf.goto_shapes and lf.goto_variants and os.environ.get("L2C_GOTOALT", "1") == "1":
+        # the same alternative readings on the first goto rewrites (the choice of rewrite and of reading multiply)
+        od_ = getattr(_LAST_EM, "od", False)
+        more, seen = [], {t_ for _n, t_ in lf.goto_variants}
+        for n_, t_ in lf.goto_variants[:3]:
+            got = []
+            for nm, fn, on in (("void", lambda t: void_alt(t, va), not getattr(lf, "eh", None)),
+                               ("inlmeth", inline_methods, od_), ("vsize", vsize, ">> " in t_),
+                               ("biref", bi_ref, "il2c_bi_" in t_),
+                               ):
+                if not on:
+                    continue
+                try:
+                    v = fn(t_)
+                except Exception:
+                    v = None
+                if v:
+                    got.append((nm, v))
+            if not od_:
+                got += o2_chains(t_)
+            else:
+                try:
+                    got += inline_getters(t_) or []
+                    got += od_chains(t_)
+                except Exception:
+                    pass
+            for nm, v in got:
+                if v not in seen:
+                    seen.add(v)
+                    more.append((n_ + "+" + nm, v))
+        lf.goto_variants = list(lf.goto_variants) + more
+    if getattr(lf, "_ehalt", None):
+        if lf.goto_shapes:
+            lf.goto_variants = list(lf.goto_variants) + [x for x in lf._ehalt if x not in lf.goto_variants]
+        else:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [
+                x for x in lf._ehalt if not degoto.HAS_GOTO.search(x[1])]
+    if not partial and not getattr(_LAST_EM, "od", False) and not od and os.environ.get("L2C_ARGLOADS", "1") == "1" and \
+            os.environ.get("L2C_EHGUARD", "0") == "0":
+        v = arg_loads(text)
+        if v and v != text:
+            if lf.goto_shapes:
+                lf.goto_variants = list(lf.goto_variants) + [("cls-args", v)]
+            else:
+                lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("cls-args", v)]
+    if not partial and not getattr(_LAST_EM, "od", False) and not od and os.environ.get("L2C_CLASSFORMS", "1") == "1" \
+            and os.environ.get("L2C_EHGUARD", "0") == "0" and len(text) < 40000:
+        # inlined member functions as member functions again (class_forms.py; a huge unit's lift would run out of time)
+        import class_forms
+        srcs_ = [("", text)] + [("-" + n_, t_) for n_, t_ in (getattr(lf, "goto_variants", None) or [])[1:4]
+                                if not degoto.HAS_GOTO.search(t_)]
+        srcs_ += [("-void", t_) for n_, t_ in (getattr(lf, "alt_variants", None) or []) if n_ == "void"] + \
+            [("-" + n_, t_) for n_, t_ in (getattr(lf, "goto_variants", None) or [])
+             if n_.endswith("+void") and not n_.startswith(("guard", "dg"))][:1]
+        al_ = arg_loads(text)
+        all_ = class_forms.methods(text, va, "sd")
+        nall_ = len(set(re.findall(r"\bstruct (il2c_m\d+_)", all_))) if all_ else 0
+        for nm_, src_, wh_, only_ in [x + (None,) if len(x) == 3 else x for x in [
+                ("cls-meth" + n_, t_, "sd") for n_, t_ in srcs_] + [("cls-dtor", text, "d"), ("cls-void", text, "v")] + (
+                [("cls-meth-args", al_, "sd")] if al_ else []) + (
+                    [("cls-meth%d" % k_, text, "sd", {k_}) for k_ in range(1, min(nall_, 5) + 1)] if nall_ > 1 else [])]:
+            v = class_forms.methods(src_, va, wh_, only_)
+            if v and v != text:
+                if lf.goto_shapes:
+                    lf.goto_variants = list(lf.goto_variants) + [(nm_, v)]
+                elif v not in [x for _n, x in getattr(lf, "alt_variants", None) or []]:
+                    lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [(nm_, v)]
+    if not od and not partial and size <= 2000 and not getattr(_LAST_EM, "od", False) and \
+            os.environ.get("L2C_NEST", "1") == "1" and \
+            all(os.environ.get(k_, "1") == "1" for k_ in ("L2C_RETREAD", "L2C_CALLEEECX", "L2C_SLOTBITS")) and \
+            os.environ.get("L2C_EHGUARD", "0") == "0":
+        # the temporaries read once written back into their readers (l2c_nest): all of them, or only those of calls'
+        # arguments, conditions, or plain loads. Last: lbench stops at the first variant that matches
+        import l2c_nest
+        seen_ = {text}
+        nv_ = []
+        for name, v in (("scopy", l2c_nest.struct_copies(text)), ("vtbar", l2c_nest.vtable_barrier(text)),
+                        ("vtvol", l2c_nest.vtable_barrier(text, True)), ("stbar", l2c_nest.store_barrier(text))):
+            if v:
+                seen_.add(v)
+                nv_.append((name, v))
+        for mode in (None, "args", "cond", "loads", "fcall"):
+            v = l2c_nest.nest(text, mode)
+            if v and v not in seen_:
+                seen_.add(v)
+                nv_.append(("nest" + ("-" + mode if mode else ""), v))
+        ca_ = l2c_nest.spread(l2c_nest.spread(text, "copy") or text, "addr")
+        for name, v in (("addr", l2c_nest.spread(text, "addr")), ("read", l2c_nest.spread(text, "read")),
+                        ("reuse", l2c_nest.reuse(text)),
+                        ("copy-addr-nest", l2c_nest.nest(ca_) if ca_ else None)) + tuple(
+                            (n_ + (q_ and "-" + q_), l2c_nest.nest(b_, q_) if q_ == "args" else
+                             l2c_nest.spread(b_, "read") if q_ == "read" else l2c_nest.nest(b_) if q_ else b_)
+                            for n_, b_ in (("frame", l2c_nest.frame_struct(text)),
+                                           ("frametop", l2c_nest.frame_struct(text, True)))
+                            if b_ for q_ in (("", "args", "read") if n_ == "frame" else ("", "nest"))):
+            if v and v not in seen_:
+                seen_.add(v)
+                nv_.append((name, v))
+        if nv_ and lf.goto_shapes:
+            lf.goto_variants = list(lf.goto_variants) + nv_
+        elif nv_:
+            lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + nv_
+    if not od and not partial and not getattr(_LAST_EM, "od", False) and os.environ.get("L2C_LIBCALLS", "1") == "1" and \
+            not (flags and "/TC" in flags.split()):
+        v = lib_calls(text, img)
+        if v:
+            for at in ("goto_variants", "alt_variants"):
+                if getattr(lf, at, None):
+                    setattr(lf, at, [(n_, lib_calls(t_, img) or t_) for n_, t_ in getattr(lf, at)])
+            if lf.goto_shapes:
+                lf.goto_variants = list(lf.goto_variants) + [("nolib", text)]
+            else:
+                lf.alt_variants = (getattr(lf, "alt_variants", None) or [("lib", v)]) + [("nolib", text)]
+            text = v
+    def last_(t):
+        # an inline-asm operand that became an array element; C has no extern "C"; 13.10's headers no _mm_cvtss_f32
+        t = re.sub(r"(__asm \{ \w+ \w+ ptr )\[\(\*\([\w ]+\*\)&(\w+)\[(\d+)\]\)\]",
+                   lambda m_: "%s%s[%d]" % (m_.group(1), m_.group(2), 4 * int(m_.group(3))), t)
+        if flags and "/TC" in flags.split():
+            t = t.replace('extern "C" ', "")
+        if "_mm_cvtss_f32(" in t and os.environ.get("C2_BUILD", "").startswith("13"):
+            t = "#define _mm_cvtss_f32(v) ((v).m128_f32[0])\n" + t
+        return t
+    if "__asm" in text or (flags and "/TC" in flags.split()) or "_mm_cvtss" in text:
+        text = last_(text)
+        for at in ("goto_variants", "alt_variants"):
+            if getattr(lf, at, None):
+                setattr(lf, at, [(n_, last_(t_)) for n_, t_ in getattr(lf, at)])
+    text = void_if_no_return(text, va)
+    for at in ("goto_variants", "alt_variants"):
+        if getattr(lf, at, None):
+            setattr(lf, at, [(n_, void_if_no_return(t_, va)) for n_, t_ in getattr(lf, at)])
+    if not od and os.environ.get("L2C_POPCHECK", "1") == "1":
+        for x_, n_, pop_ in pop_mismatch(text, lf):  # the callee's own `ret N` says how many arguments it takes
+            lf.flow_bad.append("%s takes %d bytes of arguments, not %d" % (x_, pop_, n_ * 4))
+    lf.unset = unset_temps(text)
+    if lf.unset:                                  # said in the unit: the lift misread something there
+        text += "\n// reads what nothing sets (the lift is wrong there): %s\n" % ", ".join(lf.unset)
+    vas = getattr(lf, "pop0_calls", None)
+    if vas and os.environ.get("L2C_POP0", "1") == "1":
+        nv_ok = getattr(lf, "nested_virt", ())
+        text = nest_getters(text, vas, nv_ok)
+        for at in ("goto_variants", "alt_variants"):
+            if getattr(lf, at, None):
+                setattr(lf, at, [(n_, nest_getters(t_, vas, nv_ok)) for n_, t_ in getattr(lf, at)])
+    if not od and "(*(int*)&v_l" in text and os.environ.get("L2C_FRAMECOPY", "1") == "1":
+        # a frame structure copied out by dwords, as one structure assignment (framecopy.py): more variants
+        import framecopy
+        at = "goto_variants" if lf.goto_shapes else "alt_variants"
+        vs, n = [], 0
+        for n_, t_ in getattr(lf, at, None) or [("plain", text)]:
+            f_ = framecopy.rewrite(t_) if n < 5 and n_ != "goto" else None
+            if f_:
+                n += 1
+                vs.append(((n_ + "+" if n_ else "") + "struct", f_))
+            vs.append((n_, t_))
+        if n:
+            first = next(k for k, v in enumerate(vs) if not v[0].endswith("struct"))
+            vs.insert(0, vs.pop(first))              # the text unit() returns stays the first variant
+            setattr(lf, at, vs)
+    if not od and re.search(r"\breturn \(?(?:\(int\)|\()*a4\b", text) and os.environ.get("L2C_SRET", "1") == "1":
+        # a function that fills what its first argument points to and returns it: one that returns a class (an
+        # iterator, a pair), as readings (nearmiss.rw_sret; the result pointer aliases nothing: Spore 00976550)
+        import nearmiss
+        at = "goto_variants" if lf.goto_shapes else "alt_variants"
+        vs, n = [], 0
+        for n_, t_ in getattr(lf, at, None) or [("plain", text)]:
+            vs.append((n_, t_))
+            if n < 6 and n_ != "goto":
+                u_ = nearmiss.Unit(t_, va)
+                for _tag, f_ in (nearmiss.rw_sret(u_) if u_.ok else ()):
+                    n += 1
+                    vs.append(((n_ + "+" if n_ else "") + "sret", f_))
+        if n:
+            setattr(lf, at, vs)
+    if not od and os.environ.get("L2C_RETBYTE", "1") == "1" and ret_byte(text, va) != text:
+        # `return (bool)(b)` of a byte the code returns as it is (no setne): the function returns a byte
+        text = ret_byte(text, va)
+        for at in ("goto_variants", "alt_variants"):
+            if getattr(lf, at, None):
+                setattr(lf, at, [(n_, ret_byte(t_, va)) for n_, t_ in getattr(lf, at)])
+    for tag_, fn_, env_ in (("restrict", restrict_calls, "L2C_RESTRICT"), ("ptrload", ptr_loads, "L2C_PTRLOAD"),
+                            ("leabar", lea_barriers, "L2C_LEABAR"), ("newbar", new_barriers, "L2C_NEWBAR"),
+                            ("oneret", one_return, "L2C_ONERET"),
+                            ("rsall", lambda t_: restrict_params(t_, va), "L2C_RSALL")):
+        # readings that change what c2 takes to overlap (sched.md rule 4): restrict_calls, ptr_loads
+        if od or os.environ.get(env_, "1") != "1" or fn_(text) == text:
+            continue
+        at = "goto_variants" if lf.goto_shapes else "alt_variants"
+        vs, n = [], 0
+        for n_, t_ in getattr(lf, at, None) or [("plain", text)]:
+            vs.append((n_, t_))
+            f_ = fn_(t_) if n < 4 and n_ != "goto" else t_
+            if f_ != t_:
+                n += 1
+                vs.append(((n_ + "+" if n_ else "") + tag_, f_))
+        if n:
+            setattr(lf, at, vs)
+    if not od and ERASE.search(text) and os.environ.get("L2C_ERASE", "1") == "1":
+        # a vector's erase (`if (p + 1 < mpEnd) move(p + 1, mpEnd, p)`): p + 1 is computed before mpEnd is loaded
+        # (Spore 009241f0), as readings
+        at = "goto_variants" if lf.goto_shapes else "alt_variants"
+        vs, n = [], 0
+        for n_, t_ in getattr(lf, at, None) or [("plain", text)]:
+            vs.append((n_, t_))
+            f_ = ERASE.sub(r"\1\4\n\1\2\n\6", t_) if n < 4 and n_ != "goto" else t_
+            if f_ != t_:
+                n += 1
+                vs.append(((n_ + "+" if n_ else "") + "erase", f_))
+        if n:
+            setattr(lf, at, vs)
+    if not od and VT2.search(text) and os.environ.get("L2C_VTPTR", "1") == "1":
+        # a second base's vtable pointer (its own constructor / destructor inlined: `((B*)(this + 8))->__vfptr = ..`) is
+        # stored through that base's pointer, which keeps its order (nearmiss.rw_ptr; Spore 00ff8780), as readings
+        at = "goto_variants" if lf.goto_shapes else "alt_variants"
+        vs, n = [], 0
+        for n_, t_ in getattr(lf, at, None) or [("plain", text)]:
+            vs.append((n_, t_))
+            f_ = vt_ptrs(t_) if n < 4 and n_ != "goto" else t_
+            if f_ != t_:
+                n += 1
+                vs.append(((n_ + "+" if n_ else "") + "vtptr", f_))
+        if n:
+            setattr(lf, at, vs)
+    if re.search(r"(?m)^ +t\d+ = \(int\)\(\(il2c_vc\d+\*\)\([^;]*\)\)->s\d+\(\);$", text):
+        # an argument-less virtual call whose result the next call takes: nested in it, as a reading
+        if lf.goto_shapes:
+            have = {t_ for _n, t_ in lf.goto_variants}
+            lf.goto_variants = list(lf.goto_variants) + [
+                (n_ + "+nest", v) for n_, t_ in lf.goto_variants[:3] for v in [nest_getters(t_, vas or ())] if v not in have]
+        else:
+            v = nest_getters(text, vas or ())
+            if v != text:
+                lf.alt_variants = (getattr(lf, "alt_variants", None) or [("plain", text)]) + [("nest", v)]
     return text, lf
+
+
+def lib_calls(text, img):
+    """Calls of an import thunk of memcpy / memset (`FUN_011e0744(d, s, n)`) by the function's own name, so that cl
+    sees its intrinsic: what it knows of the call (which memory it writes, that eax holds d) is not what it knows of
+    an unknown function's. -> the text, or None when there is none"""
+    import crtfp
+    names = {}
+    for a in set(re.findall(r"\bFUN_([0-9a-f]{8})\(", text)):
+        n = crtfp.import_thunk(img, int(a, 16))
+        if n in ("memcpy", "memset") and "&FUN_" + a not in text:
+            names[a] = n
+    for a, n in names.items():
+        out, i = "", 0
+        new = re.sub(r"(?m)^[^\n=]*\bFUN_%s\([^\n]*\);\n(?=(?:[^\n]*\n)*?\{\n)" % a, "", text, count=1)   # its declaration
+        if new == text:
+            return None
+        while True:
+            k = new.find("FUN_%s(" % a, i)
+            if k < 0:
+                break
+            j, d, args, s = k + 13, 1, [], k + 13
+            while j < len(new) and d:
+                d += new[j] in "(["
+                d -= new[j] in ")]"
+                if (new[j] == "," and d == 1) or d == 0:
+                    args.append(new[s:j].strip())
+                    s = j + 1
+                j += 1
+            if len(args) != 3:
+                return None
+            out += new[i:k] + "%s((void*)(%s), %s(%s), (unsigned int)(%s))" % (
+                n, args[0], "(const void*)" if n == "memcpy" else "(int)", args[1], args[2])
+            i = j
+        text = out + new[i:]
+    if not names:
+        return None
+    return text if "#include <string.h>" in text else "#include <string.h>\n" + text
+
+
+def ret_byte(text, va):
+    """A bool function that returns a byte some other way than as true / false (a byte local, a call's al): its type is
+    unsigned char, for which cl adds no `!= 0` (none of 152 such lifts matched as bool; Spore 0102f5a0)."""
+    byte = False
+    for x in set(re.findall(r"\breturn \(bool\)\((t\d+)\);", text)):
+        d = re.findall(r"(?m)\b%s = (.*);$" % x, text)
+        byte = byte or any(not re.match(r"(?:true|false)$|\(\w+(?: \w+)?\)\(\(int\)[01]\)$|.*[<>!=]=|.* [<>] |.*& \(\w+(?: \w+)?\)1\)$", q) for q in d)
+    if not byte:
+        return text
+    t = re.sub(r"\bbool(?= (?:__\w+ )?(?:\w+::)?FUN_%08x\()" % va, "unsigned char", text)
+    return text if t == text else re.sub(r"\breturn \(bool\)\(", "return (unsigned char)(", t)
+
+
+_LOCST = re.compile(r"^( *)(?:\(?\*\((?:unsigned )?\w+\*\)&\(?(?:fr\d+\.|o\d+\.)?[vx]\w*(?:\[\d+\])?\)?\)?|(?:fr\d+\.|o\d+\.)?"
+                    r"(?:v_l|x)\d+(?:\.\w+)?(?:\[\d+\])?) = [^;]*;$")
+_VCALL = re.compile(r"\(\(il2c_vc(\d+)\*\)(\((?:\(int\)\(|\()*(t\d+)\)+)\)->")
+_CPY = re.compile(r"^ *(t\d+) = \(int\)\(+(?:\(int\)\()*(\w+)\)+;$")
+
+
+def _loads_ahead(lf):
+    """The slots of the virtual calls whose vtable the code loads ahead of a store to the frame in the same run."""
+    out, run = set(), []
+    for i in lf.ins:
+        if i.mnemonic != "call":
+            run = [] if i.mnemonic.startswith(("j", "ret")) else run + [i]
+            continue
+        for k, q in enumerate(run):
+            m = re.match(r"^(e\w\w), dword ptr \[(e\w\w)(?: \+ (0x[0-9a-f]+|\d+))?\]$", q.op_str)
+            if q.mnemonic != "mov" or not m or m.group(2) in ("esp", "ebp"):
+                continue
+            st = [j for j, x in enumerate(run) if x.mnemonic in ("mov", "movss", "movsd", "fstp") and not (
+                      x.mnemonic == "fstp" and re.match(r"^\w+ ptr \[esp(?: \+ [4-8])?\]$", x.op_str)) and
+                  re.match(r"^(?:qword|dword|word|byte) ptr \[esp", x.op_str)]
+            base = [j for j in range(k) if run[j].mnemonic == "mov" and re.match(
+                r"^%s, dword ptr \[e\w\w\]$" % m.group(2), run[j].op_str) and "esp" not in run[j].op_str]
+            if base and any(j > base[-1] for j in st):
+                out.add(int(m.group(3) or "0", 0) // 4)
+        m = re.match(r"^dword ptr \[(e\w\w)(?: \+ (0x[0-9a-f]+|\d+))?\]$", i.op_str)
+        if m:                                          # call [eax + 16]
+            base = [j for j, x in enumerate(run) if x.mnemonic == "mov" and x.op_str.startswith(m.group(1) + ", ")]
+            if base and any(x.mnemonic in ("mov", "movss", "movsd", "fstp") and re.match(r"^(?:qword|dword|word|byte) ptr \[esp", x.op_str)
+                            for x in run[base[-1] + 1:]):
+                out.add(int(m.group(2) or "0", 0) // 4)
+        run = []
+    return out
+
+
+def restrict_calls(text, lf=None):
+    """A virtual call soon after a local is stored: its object through a `__restrict` pointer made before the store, so
+    that the loads of its vtable do not wait for the store (`x = v; s->Stream()` of a serializer: the original loads
+    s's vtable, stores x, calls; Spore 00de4c80, where the project's own sources say __restrict)."""
+    L, out, n = text.split("\n"), [], 0
+    ahead = _loads_ahead(lf) if lf is not None else None
+    for l in L:
+        out.append(l)
+        m = _VCALL.search(l)
+        if not m or not l.startswith(" "):
+            continue
+        if ahead is not None:
+            q = re.match(r"s(\d+)\(", l[m.end():])
+            if q and int(q.group(1)) not in ahead:
+                continue
+        ind, obj, q, first = len(l) - len(l.lstrip()), m.group(3), len(out) - 2, None
+        for _ in range(6):
+            if q < 0 or len(out[q]) - len(out[q].lstrip()) != ind:
+                break
+            c = _CPY.match(out[q])
+            if c and c.group(1) == obj and c.group(2).startswith("t"):
+                obj = c.group(2)                     # the copy made for the call: what it copies
+            elif _LOCST.match(out[q]):
+                first = q
+            elif not re.match(r"^ *t\d+ = [^;(]*\((?![^;]*\w\()[^;]*;$", out[q]) or re.match(
+                    r"^ *%s = " % re.escape(obj), out[q]) or re.search(r"->|FUN_|\w\(\w", re.sub(
+                        r"\((?:unsigned )?(?:int|char|float|short)\*?\)", "", out[q].split("=", 1)[1])):
+                break
+            q -= 1
+        if first is None:
+            continue
+        n += 1
+        T = "il2c_vc%s" % m.group(1)
+        out[-1] = l[:m.start()] + "rq%d->" % n + l[m.end():]
+        out.insert(first, "%s%s* __restrict rq%d = (%s*)(%s);" % (" " * ind, T, n, T, obj))
+    return "\n".join(out)
+
+
+_MST = re.compile(r"^ *\*\((?:unsigned )?\w+\*\)\(\(char\*\)\((t\d+)\)(?: \+ \d+)?\) [-+|&]?= [^;]*;$")
+_MLD = re.compile(r"^( *)(t\d+) = \(int\)\((\*\(int\*\))(\(\(char\*\)\((t\d+)\)(?: \+ \d+)?\))\);$")
+
+
+_BARRIER = 'extern "C" void _ReadWriteBarrier(void);\n#pragma intrinsic(_ReadWriteBarrier)\n'
+_LEA = re.compile(r"^ *t\d+ = \(int\)\(t\d+ \+ \(int\)\(?-?\d+\)?\);$")
+
+
+def _with_barriers(text):
+    return text if "void _ReadWriteBarrier(void)" in text else _BARRIER + text
+
+
+def lea_barriers(text):
+    """A member stored, then the next one's address made (`mpBegin = p; mpCapacity = p + N`, a fixed container's
+    constructor): the store comes first, which a compiler barrier (no code) keeps (Spore 00919b20, 0087f580)."""
+    out, n = [], 0
+    for l in text.split("\n"):
+        if out and _LEA.match(l) and _MST.match(out[-1]) and len(l) - len(l.lstrip()) == len(out[-1]) - len(
+                out[-1].lstrip()):
+            n += 1
+            out.append(" " * (len(l) - len(l.lstrip())) + "_ReadWriteBarrier();")
+        out.append(l)
+    return _with_barriers("\n".join(out)) if n else text
+
+
+_NEWARM = re.compile(r"(?m)^( +)(t\d+)( = \(int\)\(t\d+\);\n *\} else \{\n)( +)(\2 = \(int\)\(\(int\)0\);)$")
+
+
+def new_barriers(text):
+    """The two arms of a new-expression's value (`p ? (construct, p) : 0`) kept apart (Spore 00b1a540)."""
+    t, n = _NEWARM.subn(r"\1_ReadWriteBarrier();\n\1\2\3\4_ReadWriteBarrier();\n\4\5", text)
+    return _with_barriers(t) if n else text
+
+
+def restrict_params(text, va):
+    """`this` and the pointer parameters used as bases, all `__restrict`: their members' loads and stores may pass each
+    other (spore-decomp's sources write `T* __restrict o = out`; Spore 00811a20)."""
+    L = text.split("\n")
+    k0 = next((k for k in range(len(L) - 1) if re.search(r"FUN_%08x\(" % va, L[k]) and not L[k].rstrip().endswith(";")
+               and L[k + 1] == "{"), None)
+    if k0 is None or not re.search(r"__(?:fastcall|cdecl|stdcall) ", L[k0]):
+        return text
+    end = next((k for k in range(k0 + 1, len(L)) if L[k] == "}"), len(L) - 1)
+    body, n = L[k0 + 2:end], 0
+    while n < len(body) and re.match(r"^    (?:struct )?[\w ]+\*? \w+(?:\[\d+\])?;$", body[n]):
+        n += 1
+    out, use, txt = body[n:], [], "\n".join(body)
+    for p in re.findall(r"\b(self|a\d+)\b", L[k0]):
+        if re.search(r"\b%s = [^=]|&\(?%s\b" % (p, p), txt):
+            continue
+        names = [p] + [t for t in re.findall(r"(?m)^    (t\d+) = \(int\)\(\(int\)\(%s\)\);$" % p, txt)
+                       if len(re.findall(r"(?m)^ *%s = " % t, txt)) == 1]
+        P = re.compile(r"\(char\*\)\((?:\(int\)\((?:%s)\)|(?:%s))\)" % (("|".join(names),) * 2))
+        new = [P.sub("rp_" + p, l) for l in out]
+        if new != out:
+            out = new
+            use.append("    char* __restrict rp_%s = (char*)(%s);" % (p, p))
+    return "\n".join(L[:k0 + 2] + body[:n] + use + out + L[end:]) if use else text
+
+
+_ONERET = re.compile(r"(?m)^( +)(?:(t\d+) = \(int\)\((.+)\);\n\1)?return \(int\)\(\(*(?:\(int\)\()?(t\d+) \+ \(int\)(\d+)\)*\);\n"
+                     r"( *)\}\n( +)(t\d+) = \(int\)\((t\d+) \+ \(int\)(\d+)\);\n\7return \(int\)\(\8\);$")
+
+
+def one_return(text):
+    """`if (c) { ..; return x + K; } return y + K;` as `if (c) { ..; y = x; } return y + K;`: a map's operator[], whose
+    two ways out c2 copies itself, the inserting one first (Spore 009e17d0)."""
+    def f(m):
+        ind, d, e, x, k, i2, i3, r, y, k2 = m.groups()
+        if k != k2 or d and d != x or i2 != i3 or x == y:
+            return m.group(0)
+        return "%s%s = (int)(%s);\n%s}\n%sreturn (int)(%s + (int)%s);" % (ind, y, e if d else x, i2, i3, y, k)
+    return _ONERET.sub(f, text)
+
+
+def ptr_loads(text):
+    """A member loaded right after another of the same object is stored: through a pointer of its own, as a member
+    object's inlined method does (`mA = 0; mRef.Release()`), so that the load stays after the store (sched.md 4a;
+    Spore 00fad4f0, 0065f820)."""
+    L, out, n, prev = text.split("\n"), [], 0, None
+    for l in L:
+        m = _MLD.match(l)
+        if m and prev == m.group(5):
+            n += 1
+            out.append("%sint* lq%d = (int*)%s;" % (m.group(1), n, m.group(4)))
+            l = "%s%s = (int)(*lq%d);" % (m.group(1), m.group(2), n)
+        out.append(l)
+        s = _MST.match(l)
+        prev = s.group(1) if s else None
+    return "\n".join(out)
+
+
+ERASE = re.compile(r"(?m)^( +)((t\d+) = \(int\)\(\*\((?:volatile )?int\*\)[^;\n]*\);)\n +((?=t)(?P<n>t\d+) = \(int\)\(t\d+ \+ \(int\)\d+\);)"
+                   r"\n( +if \(\(unsigned int\)\((?P=n)\) < \(unsigned int\)\(\3\)\))")
+VT2 = re.compile(r"(?m)^( +)\*\(int\*\)(\(\(char\*\)\(t\d+\) \+ \d+\)) = (\(int\)\(\(int\)g_\w+\);)$")
+
+
+def vt_ptrs(text):
+    """Every vtable pointer stored above an object's start, through a pointer of its own."""
+    n = [0]
+
+    def f(m):
+        n[0] += 1
+        return "%sint* vp%d = (int*)%s;\n%s*vp%d = %s" % (m.group(1), n[0], m.group(2), m.group(1), n[0], m.group(3))
+    return VT2.sub(f, text)
+
+
+def pop_mismatch(text, lf):
+    """Direct __thiscall calls in a lift whose argument count is not what the callee's `ret N` pops: [(FUN_x, count,
+    N)]. Rare (163 of 43,163 calls in Spore's lifts) and a wrong lift (Spore 00a591c0: a by-value class lost)."""
+    out, seen = [], set()
+    for m in re.finditer(r"\)->(?:\w+::)?FUN_([0-9a-f]{8})\(", text):
+        sig = re.search(r"\bFUN_%s\(([^)]*)\);? \}" % m.group(1), text)
+        if m.group(1) in seen or sig and re.search(r"il2c_|__int64|double", sig.group(1)):
+            continue
+        try:
+            pop = lf.callee_pop(int(m.group(1), 16))
+        except Exception:
+            pop = None
+        if pop is None:
+            continue
+        d, n, some = 1, 0, False
+        for c in text[m.end():]:
+            d += (c in "([{") - (c in ")]}")
+            if not d:
+                break
+            n += c == "," and d == 1
+            some = some or not c.isspace()
+        n = n + 1 if some else 0
+        if n * 4 != pop:
+            seen.add(m.group(1))
+            out.append(("FUN_" + m.group(1), n, pop))
+    return out
+
+
+def void_if_no_return(text, va):
+    """A function given a return type whose body ended up with no `return x` (cl refuses it: C4716): void."""
+    m = re.search(r"(?m)^(?:extern \"C\" )?([\w ]+?\**) ((?:__\w+ )?(?:\w+::)?FUN_%08x\([^;\n]*\))(?=\s*\{)" % va, text)
+    if not m or re.search(r"\bvoid$|^__", m.group(1)) or re.search(r"\breturn\s*[^;\s]|__asm", text[m.end():]):
+        return text
+    return text[:m.start(1)] + "void" + text[m.end(1):]
+
+
+def unset_temps(text):
+    """The temporaries a unit reads and never sets: a register the lift took for a fresh value (what a call left in
+    edx, a sign `cdq` made)."""
+    und = sorted(set(re.findall(r"\bv_(?:u_\w+|a(?:e[abcd]x|e[sd]i|ebp)\b)", text)))      # a register read before anything defines it
+    dec = re.findall(r"(?m)^    [\w ]+?\*? (t\d+);$", text)
+    if not dec:
+        return und
+    uses = collections.Counter(re.findall(r"\bt\d+\b", text))
+    wr = set(re.findall(r"\b(t\d+)(?:\.\w+)? = ", text)) | set(re.findall(r"&\(?(t\d+)\b", text)) | \
+        set(re.findall(r"\b(t\d+)\)?\[", text))
+    for l in text.split("\n"):
+        if "asm" in l:
+            wr |= set(re.findall(r"\bt\d+\b", l))
+    return [v for v in dec if uses[v] > 1 and v not in wr] + und
+
+
+def nest_getters(text, vas, virt=True):
+    """A pop0 getter's result (lift2il pop0_calls: `t = (int)(Get());`, Get taking none of the pushes before it)
+    used once, within the next few statements and across no other call, is written at that use: as the object of
+    the method that takes those pushes (`((C_x*)(Get()))->m(args)`, Spore 00c8f770) or as one of a call's arguments
+    (`f(a->g(), x, b->h(), K)`, Spore 00bf03e0). As separate statements cl would call Get before the pushes it
+    follows in the original. Bottom-up, so a chain of getters folds into one call."""
+    lines = text.split("\n")
+    names = "|".join("%08x" % v for v in sorted(vas))
+    DEF = re.compile(r"^(\s+)(t\d+) = \(int\)(\(.*\bFUN_(?:%s)\(\)\)?|\(\(il2c_vc\d+\*\)\([^;]*\)\)->s\d+\(\));$" % (names or "none"))
+    CALLFREE = re.compile(r"^\s+(?:t|v_l)\w* = [^;]*;$")
+    for k in range(len(lines) - 1, -1, -1):
+        m = DEF.match(lines[k])
+        if not m:
+            continue
+        tn, expr = m.group(2), m.group(3)
+        tok = re.compile(r"\b%s\b" % tn)
+        if virt is not True and tn not in virt and "->s" in expr and not re.search(r"\bFUN_", expr):
+            # a virtual call only where the bytes say so (nest_calls), or as the last argument: one with others after
+            # it would be called after their pushes
+            use = next((l for l in lines[k + 1:k + 6] if l and tok.search(l)), "")
+            if not re.search(r"\(unsigned int\)\(%s\)\);$" % tn, use):
+                continue
+        body = "\n".join(lines)
+        decl = len(re.findall(r"^\s+int %s;$" % tn, body, re.M))
+        if len(tok.findall(body)) - decl != 2:
+            continue
+        for j in range(k + 1, min(k + 6, len(lines))):
+            if tok.search(lines[j]):
+                ln = lines[j]
+                ln = re.sub(r"\(\(C_([0-9a-f]{8})\*\)\(%s\)\)->" % tn,
+                            lambda _m: "((C_%s*)(%s))->" % (_m.group(1), expr), ln, 1)
+                ln = re.sub(r"\(unsigned int\)\(%s\)" % tn, "(unsigned int)(%s)" % expr, ln, 1)
+                lhs = re.match(r"^\s+(\w+) = ", lines[j])
+                if ln != lines[j] and not (lhs and lhs.group(1) == tn):
+                    lines[j] = ln
+                    lines[k] = None
+                break
+            if lines[j] is not None and (not CALLFREE.match(lines[j]) or "FUN_" in lines[j] or ")->" in lines[j]):
+                break
+        lines = [l for l in lines if l is not None]
+    return "\n".join(lines)
+
 
 
 _VSIZE = re.compile(r"\(int\)\(int\)\(\(int\)\(\(int\)\*\(int\*\)\(\(char\*\)(\w+) \+ 4\) - "
                     r"\(int\)\*\(int\*\)\(char\*\)\1\) >> (\d)\)")
+
+
+def value_returns(text):
+    """/Od returns through cl's join temporary, written as the source wrote them (an alt, before degoto):
+    (a) `t = E; goto L; [goto L;]` where L is `return ..t..;` is that return of E (a second, dead goto is the jump
+        over an `else`: `if (c) { return X; } else { return Y; }`, Spore 00520110);
+    (b) `if (C1) { [x = E;] if (C2) { t = 1; goto L; } } t = 0; L:; return ..t..;` is `return C1 && C2;`
+        (cl evaluates the && into its own slot, then returns that: Spore 00509850).
+    None when neither applies."""
+    lines = text.split("\n")
+    out_changed = False
+    # (b) first: the && value
+    for i in range(len(lines)):
+        m1 = re.match(r"^(\s+)if \((.*)\) \{$", lines[i])
+        if not m1:
+            continue
+        ind = m1.group(1)
+        k, pre = i + 1, []
+        while k < len(lines) and re.match(r"^%s    (?!if\b)\S.*;$" % ind, lines[k]) and "goto" not in lines[k]:
+            pre.append(lines[k]); k += 1
+        m2 = re.match(r"^%s    if \((.*)\) \{$" % ind, lines[k]) if k < len(lines) else None
+        if not m2 or k + 6 >= len(lines):
+            continue
+        m3 = re.match(r"^%s        (t\d+) = 1;$" % ind, lines[k + 1])
+        m4 = re.match(r"^%s        goto (L\w+);$" % ind, lines[k + 2])
+        if not (m3 and m4 and lines[k + 3] == ind + "    }" and lines[k + 4] == ind + "}"):
+            continue
+        t, lab = m3.group(1), m4.group(1)
+        if lines[k + 5] != "%s%s = 0;" % (ind, t) or lines[k + 6] != "%s%s:;" % (ind, lab):
+            continue
+        mr = re.match(r"^%sreturn (.*);$" % ind, lines[k + 7]) if k + 7 < len(lines) else None
+        if not mr or not re.search(r"\b%s\b" % t, mr.group(1)):
+            continue
+        c1, c2 = m1.group(2), m2.group(1)
+        for pl in pre:                                 # x = E; (or a narrow store to x) feeding C2: E in its place
+            mp = re.match(r"^\s+(?:\*\((unsigned char|unsigned short|char|short)\*\)&)?(t\d+) = (.*);$", pl)
+            if not mp:
+                c2 = None; break
+            x, e = mp.group(2), mp.group(3)
+            if mp.group(1):
+                c2 = re.sub(r"\(%s\)%s\b" % (re.escape(mp.group(1)), x), "(%s)(%s)" % (mp.group(1), e), c2)
+            if re.search(r"\b%s\b" % x, c2):
+                c2 = re.sub(r"\b%s\b" % x, "(%s)" % e, c2)
+        if c2 is None:
+            continue
+        # C1's own feeding temporary, assigned just before the if and read nowhere else
+        j = i - 1
+        mp = re.match(r"^\s+(t\d+) = (.*);$", lines[j]) if j >= 0 else None
+        if mp and re.search(r"\b%s\b" % mp.group(1), c1):
+            x = mp.group(1)
+            rest = "\n".join(lines[:j] + lines[k + 8:])
+            if not re.search(r"\b%s\b(?! *;)" % x, "\n".join(l for l in rest.split("\n") if not re.match(r"^\s+(?!return\b)\w[\w ]*\*? %s;$" % x, l))) \
+                    and not re.search(r"\b%s\b" % x, c2):
+                c1 = re.sub(r"\b%s\b" % x, "(%s)" % mp.group(2), c1)
+                lines[j] = None
+        ret = re.sub(r"\b%s\b" % t, "((%s) && (%s))" % (c1, c2), mr.group(1))
+        lines[i:k + 8] = ["%sreturn %s;" % (ind, ret)] + [None] * (k + 7 - i)
+        out_changed = True
+        break
+    lines = [l for l in lines if l is not None]
+    # (a) assignments that only feed a return through a label
+    labs = {}
+    for i, l in enumerate(lines):
+        m = re.match(r"^(\s+)(L\w+):;$", l)
+        if m and i + 1 < len(lines):
+            mr = re.match(r"^%sreturn (.*);$" % m.group(1), lines[i + 1])
+            if mr:
+                labs[m.group(2)] = (i, mr.group(1))
+    for lab, (li, rexpr) in labs.items():
+        ts = re.findall(r"\bt\d+\b", rexpr)
+        if len(set(ts)) != 1:
+            continue
+        t = ts[0]
+        body = [l for l in lines if not re.match(r"^\s+(?!return\b)\w[\w ]*\*? %s;$" % t, l)]
+        defs = [i for i, l in enumerate(lines) if re.match(r"^\s+%s = .*;$" % t, l)]
+        reads = sum(len(re.findall(r"\b%s\b" % t, l)) for l in body) - len(defs)
+        if reads != 1:
+            continue                                   # read anywhere but the return: a variable
+        ok = True
+        for d in defs:
+            nxt = lines[d + 1] if d + 1 < len(lines) else ""
+            if not (re.match(r"^\s+goto %s;$" % lab, nxt) or (d + 2 == li and False) or d + 1 == li):
+                ok = False
+        if not ok:
+            continue
+        for d in sorted(defs, reverse=True):
+            e = re.match(r"^\s+%s = (.*);$" % t, lines[d]).group(1)
+            ind = re.match(r"^(\s+)", lines[d]).group(1)
+            new = "%sreturn %s;" % (ind, re.sub(r"\b%s\b" % t, "(%s)" % e, rexpr))
+            if d + 1 == li:                            # falls into the label
+                lines[d] = new
+                lines[li] = None; lines[li + 1] = None
+            else:
+                lines[d] = new
+                lines[d + 1] = None                    # its goto
+                if d + 2 < len(lines) and lines[d + 2] is not None and re.match(r"^\s+goto %s;$" % lab, lines[d + 2]):
+                    lines[d + 2] = None                # the dead second goto: an else follows
+                    cl = d + 3
+                    if cl < len(lines) and lines[cl] is not None and lines[cl].strip() == "}":
+                        ci = re.match(r"^(\s*)", lines[cl]).group(1)
+                        tail = [x for x in range(cl + 1, len(lines)) if lines[x] is not None and x not in (li, li + 1)]
+                        endk = next((x for x in tail if re.match(r"^%s\}$" % ci[:-4] if len(ci) >= 4 else r"^\}$", lines[x])), None)
+                        if endk is not None:
+                            lines[cl] = ci + "} else {"
+                            for x in range(cl + 1, endk):
+                                if lines[x] is not None and x not in (li, li + 1):
+                                    lines[x] = "    " + lines[x]
+                            lines.insert(endk, ci + "}")
+                            li += 1 if endk <= li else 0
+            out_changed = True
+        lines = [l for l in lines if l is not None]
+        break
+    if not out_changed:
+        return None
+    out = "\n".join(l for l in lines if l is not None)
+    for t in set(re.findall(r"(?m)^\s+(?!return\b)\w[\w ]*\*? (t\d+);$", out)):     # declarations left unread
+        if len(re.findall(r"\b%s\b" % t, out)) == 1:
+            out = re.sub(r"(?m)^\s+(?!return\b)\w[\w ]*\*? %s;\n" % t, "", out)
+    return out
 
 
 def vsize(text):
@@ -2470,6 +5440,15 @@ def bi_ref(text):
     return out
 
 
+def as_void(text, va):
+    """The lifted int function as a void one: its returns bare. -> the text, or None when it is not an int function"""
+    m = re.search(r'(?m)^(extern "C" )?int (?=(?:__\w+ )?(?:D_%08x::)?FUN_%08x\([^;\n]*$)' % (va, va), text)
+    if not m:
+        return None
+    return text[:m.start()] + (m.group(1) or "") + "void " + \
+        re.sub(r"(?m)^(\s+)return [^;\n]*;$", r"\1return;", text[m.end():])
+
+
 def void_alt(text, va):
     """An int function whose every return returns a temporary the statement before stored somewhere (`x = (int)(t);
     return (int)(t);`): eax holds the stored value by accident (`cw ^= ..; __asm fldcw cw`, Spore 00689560), so
@@ -2495,6 +5474,578 @@ def void_alt(text, va):
                        s0.replace('extern "C" int ', 'extern "C" void ', 1), 1)
 
 
+def switch_temp(body, t):
+    """/Od slot t is a switch's temporary: assigned once, then only compared with constants."""
+    n = 0
+    for l in re.findall(r"(?m)^.*\b%s\b.*$" % t, body):
+        if re.match(r"^    int %s;$" % t, l):
+            continue
+        if re.match(r"^\s+%s = [^;]*;$" % t, l) and not re.search(r"\b%s\b" % t, l.split("=", 1)[1]):
+            n += 1
+        elif not re.match(r"^\s+if \(.*\b%s\b\)*\s*(?:[=!<>]=|[<>])\s*\(*(?:int\))?\(*-?\d+\)*\s*(?:\{|goto L\w+;)$" % t, l):
+            return False
+    return n == 1
+
+
+_NEWT = re.compile(r"(?m)^( +)if \(([^\n]*) != 0\) \{\n((?:\1    [^\s][^\n{}]*;\n|\1    if \([^\n]*\) \{\n\1        [^\s][^\n{}]*;\n\1    \}\n){0,8})\1    (t\d+) = ([^;\n]*);\n"
+                   r"\1\}(?: else \{\n(?:\1    \4 = 0;\n)?\1\})?\n")
+
+
+def new_temps(text):
+    """/Od: `if (p) { ctor; t = p; } else { }` with t read nowhere, the value of a discarded `new (p) T` or pointer
+    conversion: the expression `p != 0 ? (ctor, p) : 0;`, whose temporary and else store cl keeps (Spore 0041e6a0)."""
+    pos = 0
+    while True:
+        m = _NEWT.search(text, pos)
+        if not m:
+            return text
+        t = m.group(4)
+        sts = []
+        bl = m.group(3).splitlines()
+        q = 0
+        while q < len(bl):
+            mi = re.match(r"^\s+if \((.*)\) \{$", bl[q])
+            if mi and q + 2 < len(bl) and bl[q + 2].strip() == "}":     # `if (c) f();` as `c && (f(), 1)`
+                sts.append("((%s) && (%s, 1))" % (mi.group(1), bl[q + 1].strip()[:-1]))
+                q += 3
+                continue
+            sts.append(bl[q].strip().rstrip(";"))
+            q += 1
+        reads = len(re.findall(r"\b%s\b" % t, text)) - len(re.findall(r"\b%s = " % t, text))
+        decl = re.search(r"(?m)^    (?:unsigned )?(?:int|char|short) %s;\n" % t, text)
+        if not decl or reads != 1 or any(re.match(r"(?:goto|return|break|continue|for|if|while|do|case|L\w+:)\b", x) or ";" in x
+                                         for x in sts):
+            pos = m.start() + 1
+            continue
+        e = ", ".join(sts + ["(int)(%s)" % m.group(5)])
+        text = text[:decl.start()] + text[decl.end():m.start()] + \
+            "%s%s != 0 ? (%s) : 0;\n" % (m.group(1), m.group(2), e) + text[m.end():]
+        pos = 0
+
+
+_NEWE = re.compile(r"(?m)^( +)if \(([^\n]*) != 0\) \{\n((?:\1    [^\s}][^\n{}]*;\n|\1    if \([^\n]*\) \{\n(?:\1        [^\s}][^\n{}]*;\n){1,4}"
+                   r"\1    \}\n){1,10})\1\} else \{\n\1\}\n")
+
+
+def new_empty(text):
+    """/Od: `if (p) { ctor; } else { }`: a jump over nothing is the dropped `t = 0` of the same discarded `new (p) T`
+    (`mov [t], eax; jmp; mov [t], 0`, t read nowhere: both stores are gone from the lifted text). The value is the
+    constructor's result where it is the last call on p, else p (eastl's vector::DoInsertValue: 00424cf0, 00478390)."""
+    def sub(m):
+        ind, p, body = m.groups()
+        sts, bl, q = [], body.splitlines(), 0
+        while q < len(bl):
+            mi = re.match(r"^\s+if \((.*)\) \{$", bl[q])
+            if mi:
+                e = next(k for k in range(q + 1, len(bl)) if bl[k].strip() == "}")
+                sts.append("((%s) && (%s, 1))" % (mi.group(1), ", ".join(x.strip()[:-1] for x in bl[q + 1:e])))
+                q = e + 1
+                continue
+            sts.append(bl[q].strip()[:-1])
+            q += 1
+        if any(re.match(r"(?:goto|return|break|continue|for|while|do|case|L\w+:)\b", x) or ";" in x for x in sts):
+            return m.group(0)
+        c = re.match(r"^\(\((C_\w+)\*\)\(?(?:\(int\))?%s\)?\)->(FUN_\w+)\(" % re.escape(p), sts[-1])
+        if c:
+            ctor.append((c.group(1), c.group(2)))
+            sts[-1] = "(int)" + sts[-1]
+        else:
+            sts.append("(int)(%s)" % p)
+        return "%s%s != 0 ? (%s) : 0;\n" % (ind, p, ", ".join(sts))
+    ctor = []
+    out = _NEWE.sub(sub, text)
+    for c, f in ctor:
+        out = re.sub(r"(struct %s \{[^}]*?)\bvoid (%s\()" % (c, f), r"\1int \2", out)
+    return out if out != text else None
+
+
+_CPYN = re.compile(r"\(int\)FUN_([0-9a-f]{8})\(\(unsigned int\)([\w.]+), \(unsigned int\)([\w.]+), \(unsigned int\)\(([\w.]+) - \3\)\)"
+                   r" \+ \(\4 - \3 >> (\d)\) \* (\d+)")
+
+
+_CPY1 = re.compile(r"\(int\)FUN_([0-9a-f]{8})\(\(unsigned int\)([\w.]+), \(unsigned int\)([\w.]+), \(unsigned int\)\(([\w.]+) - \3\)\)"
+                   r" \+ \(\4 - \3\)")
+
+
+def copy_calls(text):
+    """/Od: `(T*)memcpy(d, f, (char*)l - (char*)f) + (l - f)` of an inlined uninitialized_copy: only inlined does cl
+    compute `l - f` ahead of the call, in esi (004281d0, 004b6000, 00501b30)."""
+    used = []
+
+    def sub(m):
+        if 1 << int(m.group(5)) != int(m.group(6)):
+            return m.group(0)
+        used.append((m.group(1), m.group(5), m.group(6)))
+        return "il2c_cpy%s_%s(%s, %s, %s)" % (m.group(6), m.group(1), m.group(2), m.group(3), m.group(4))
+    out = _CPYN.sub(sub, text)
+    out = _CPY1.sub(lambda m: used.append((m.group(1), "0", "1")) or "il2c_cpy1_%s(%s, %s, %s)" % m.groups(), out)
+    m = re.search(r"(?m)^(?:struct D_[0-9a-f]{8} \{|struct Fr0|(?:extern \"C\" )?[^\n;]*\bFUN_[0-9a-f]{8}\([^\n;]*\)\n\{)", out)
+    if not used or not m:
+        return None
+    fns = "".join("inline int il2c_cpy%s_%s(int d, int f, int l) { return (int)FUN_%s((unsigned int)d, (unsigned int)f, "
+                  "(unsigned int)(l - f)) + (l - f >> %s) * %s; }\n" % (n, v, v, k, n) for v, k, n in sorted(set(used)))
+    return out[:m.start()] + fns + out[m.start():]
+
+
+_ARC = re.compile(r"\(\((?:\(int\))*\*\(int\*\)\(char\*\)([\w.]+) != 0\) && \(\(\((il2c_vc\d+)\*\)(?:\(int\))*\*\(int\*\)\(char\*\)\1\)->(s\d+)\(\), 1\)\)")
+
+
+def addref_calls(text):
+    """/Od: in the value of a `new (p) Ref(o)`, `if (*p) (*p)->AddRef();` as the inlined function's statement, not as
+    `*p && (.., 1)`, whose value moves the register rotation on (004b6000)."""
+    used = []
+
+    def sub(m):
+        used.append((m.group(2), m.group(3)))
+        return "il2c_ar_%s((int*)%s)" % (m.group(2), m.group(1))
+    out = _ARC.sub(sub, text)
+    m = re.search(r"(?m)^(?:struct D_[0-9a-f]{8} \{|struct Fr0|(?:extern \"C\" )?[^\n;]*\bFUN_[0-9a-f]{8}\([^\n;]*\)\n\{)", out)
+    if not used or not m:
+        return None
+    fns = "".join("__forceinline void il2c_ar_%s(int* p) { if (*p != 0) ((%s*)*p)->%s(); }\n" % (v, v, f) for v, f in sorted(set(used)))
+    return out[:m.start()] + fns + out[m.start():]
+
+
+_CP8 = re.compile(r"(?m)^( +)(t\d+) = \(int\)\*\(int\*\)\(\(char\*\)([\w.]+) \+ 4\);\n"
+                  r" +\*\(int\*\)\(char\*\)([\w.]+) = (?:\(int\))*\*\(int\*\)\(char\*\)\3;\n +\*\(int\*\)\(\(char\*\)\4 \+ 4\) = \2;\n")
+
+
+def copy_pairs(text):
+    """/Od: `t = p[1]; q[0] = p[0]; q[1] = t;` (`mov edx, [eax]; mov eax, [eax+4]; mov [ecx], edx; mov [ecx+4], eax`):
+    the copy of an 8-byte structure, with no variable (00476000, 00478390)."""
+    ts = []
+
+    def sub(m):
+        if len(re.findall(r"\b%s\b" % m.group(2), text)) != 3:
+            return m.group(0)
+        ts.append(m.group(2))
+        return "%s*(il2c_S2*)%s = *(il2c_S2*)%s;\n" % (m.group(1), m.group(4), m.group(3))
+    out = _CP8.sub(sub, text)
+    if not ts:
+        return None
+    out = re.sub(r"(?m)^ +int (?:%s);\n" % "|".join(ts), "", out)
+    return "struct il2c_S2 { int m0; int m1; };\n" + out
+
+
+_UPC = re.compile(r"\(int\)this - (\d+) != 0 \? \(int\)this(?: - (\d+))? : 0")
+
+
+def up_casts(text):
+    """`this - K != 0 ? this - J : 0`, the null check of a derived-to-base conversion: written as that conversion
+    (the plain ?: compiles to neg / sbb / and; Spore 00457950)."""
+    need = set()
+
+    def sub(m):
+        off = int(m.group(1)) - int(m.group(2) or 0)
+        if off <= 0 or off % 4:
+            return m.group(0)
+        need.add(off)
+        return "(int)(il2c_ub%d*)(il2c_ud%d*)((int)this - %s)" % (off, off, m.group(1))
+    out = _UPC.sub(sub, text)
+    if not need:
+        return None
+    return "".join("struct il2c_ua%d { int x[%d]; };\nstruct il2c_ub%d { int y; };\nstruct il2c_ud%d : il2c_ua%d, il2c_ub%d { };\n"
+                   % (k, k // 4, k, k, k, k) for k in sorted(need)) + out
+
+
+def cc_form(text):
+    """`(unsigned char)(a == b)` as an inlined bool-returning compare (Spore 0045b210: `xor ecx, ecx` before it)."""
+    used = []
+
+    def sub(m):
+        used.append(m.group(2))
+        return "(unsigned char)il2c_cc_x%s(%s, %s)" % ({"==": "e", "!=": "ne"}[m.group(2)], m.group(1), m.group(3))
+    out = re.sub(r"\(unsigned char\)\((v_l\w+|a\d+) (==|!=) (v_l\w+|a\d+)\)", sub, text)
+    if not used:
+        return None
+    return "".join("__forceinline bool il2c_cc_x%s(int a, int b) { return a %s b; }\n" % ({"==": "e", "!=": "ne"}[o], o)
+                   for o in sorted(set(used))) + out
+
+
+_TERN = re.compile(r"(?m)^( +)if \((.*)\) \{\n +(t\d+) = (?:\([\w ]+\))*(\d+);\n\1\} else \{\n +\3 = (?:\([\w ]+\))*(\d+);\n"
+                   r"\1\}\n(\1[^\n]*)\n")
+
+
+def tern_temps(text):
+    """/Od: `if (c) t = 1; else t = 0;` with t read once, in the next statement, as cl's own temporary:
+    `(c) ? 1 : 0` there. A variable gets a slot among the locals, cl's temporary one after them (Spore 005608d0)."""
+    pos = 0
+    while True:
+        m = _TERN.search(text, pos)
+        if not m:
+            return text
+        t, nxt = m.group(3), m.group(6)
+        tok = re.compile(r"\b%s\b" % t)
+        decl = re.search(r"(?m)^    (?:unsigned )?(?:int|char|short) %s;\n" % t, text)
+        st = nxt.strip()
+        if not decl or len(tok.findall(text)) != 4 or len(tok.findall(nxt)) != 1 or \
+                re.match(r"(?:for|while|do|\}|L\w+:)", st) or re.match(r"%s\b" % t, st):
+            pos = m.start() + 1
+            continue
+        ln = tok.sub(lambda _m: "((%s) ? %s : %s)" % (m.group(2), m.group(4), m.group(5)), nxt)
+        text = text[:decl.start()] + text[decl.end():m.start()] + ln + "\n" + text[m.end():]
+        pos = 0
+
+
+_VPST = re.compile(r"^( +)\*\(int\*\)(\(\(char\*\)(.+?)(?: \+ (\d+))?\)|\(char\*\)([^;=]+?)) = \(int\)(?:\(int\))*\(?\(?(?:int\)\)?)?\(?(g_[0-9a-f]{8})\)*;$")
+_MEMST = re.compile(r"^ +\*\(((?:unsigned )?(?:int|char|short)|float)\*\)(?:\(\(char\*\)(.+?)(?: \+ (\d+))?\)|\(char\*\)([^;=]+?)) = (.*);$")
+_SIMPLEV = re.compile(r"^(?:\((?:unsigned )?(?:int|char|short|float)\)|\(|\)|-?\d[\d.e+-]*f?|[ta]\d+|v_l\w+|g_[0-9a-f]{8})+$")
+
+
+def base_ctors(text, absorb=1, final=False):
+    """A vtable pointer stored, then another over it: a base class's constructor (or a destructor's end), inlined.
+    cl's optimizer drops the first as a dead store when they are plain stores; a constructor's it keeps. The first
+    is written as an inlined constructor of a class at that offset, with the next `absorb` member stores behind it
+    (the base's own member initializers: they stay next to its vtable store; Spore 0060d7a0)."""
+    L = text.split("\n")
+    st = []
+    for k, l in enumerate(L):
+        m = _VPST.match(l)
+        if m:
+            base, off = (m.group(3), int(m.group(4) or 0)) if m.group(3) else (m.group(5), 0)
+            st.append((k, base.strip(), off, m.group(1)))
+    last = {}
+    for k, b, o, _i in st:
+        last[b, o] = k
+    out, defs, drop, n = {}, [], set(), 0
+    for k, b, o, ind in st:
+        if (last[b, o] == k and not (final == 2 or final and any(x[0] < k and x[1] == b for x in st))) or k in drop:
+            continue
+        mem, pre, j = [], [], k + 1
+        while j < len(L) and len(mem) < (0 if last[b, o] == k and final != 2 else absorb):
+            mm = _MEMST.match(L[j])
+            if mm:
+                mb, mo = (mm.group(2), int(mm.group(3) or 0)) if mm.group(2) else (mm.group(4), 0)
+                if mb.strip() != b or mo <= o or _VPST.match(L[j]) and (b, mo) in last and last[b, mo] != j or \
+                        not _SIMPLEV.match(mm.group(5)) or any(abs(x[0] - (mo - o)) < 4 for x in mem):
+                    break
+                mem.append((mo - o, mm.group(1), mm.group(5)))
+                drop.add(j)
+                j += 1
+            elif re.match(r"^ +t\d+ = \(int\)\(\(int\)\(?(?:a\d+|-?\d+)\)?\);$", L[j]):
+                pre.append(L[j])
+                drop.add(j)
+                j += 1
+            else:
+                break
+        cls = "il2c_bc%d" % n
+        n += 1
+        at, fields, params, inits, args = 4, [], [], [], []
+        for i, (mo, ty, val) in enumerate(sorted(mem)):
+            if mo < at:
+                return None
+            if mo > at:
+                fields.append("char p%d[%d];" % (i, mo - at))
+            fields.append("%s m%d;" % (ty, i))
+            at = mo + {"int": 4, "unsigned int": 4, "float": 4, "short": 2, "unsigned short": 2}.get(ty, 1)
+        order = {mo: i for i, (mo, _t, _v) in enumerate(sorted(mem))}
+        for mo, ty, val in mem:
+            i = order[mo]
+            if re.match(r"^[\d().\-ef]*$", re.sub(r"\((?:unsigned )?(?:int|char|short|float)\)", "", val)):
+                inits.append("m%d = (%s)(%s);" % (i, ty, val))
+            else:
+                params.append("%s q%d" % (ty, i))
+                args.append("(%s)(%s)" % (ty, val))
+                inits.append("m%d = q%d;" % (i, i))
+        defs.append("#pragma pack(push, 1)\nstruct %s { virtual void f(); %s __forceinline %s(%s) { %s } };\n#pragma pack(pop)" % (
+            cls, " ".join(fields), cls, ", ".join(params), " ".join(inits)))
+        out[k] = pre + ["%s((%s*)((char*)(%s) + %d))->%s::%s(%s);" % (ind, cls, b, o, cls, cls, ", ".join(args))]
+    if not out:
+        return None
+    body = []
+    for k, l in enumerate(L):
+        if k in out:
+            body += out[k]
+        elif k not in drop:
+            body.append(l)
+    t = "\n".join(body)
+    m = re.search(r"(?m)^(?:struct D_[0-9a-f]{8} \{|extern \"C\" [^\n;]*\bFUN_[0-9a-f]{8}\([^\n;]*\)\n\{)", t)
+    return t[:m.start()] + "\n".join(defs) + "\n" + t[m.start():] if m else None
+
+
+def member_order(text, how):
+    """Runs of plain member stores (one base, values no store changes) in another order: cl's scheduler starts from
+    the source's, and a lift has the machine's. how: "addr" by offset (a constructor's initializers are in
+    declaration order), "b0" / "b1" a run's byte stores first / last."""
+    L = text.split("\n")
+    out, k, changed = [], 0, False
+    while k < len(L):
+        run, base, pre = [], None, []
+        j = k
+        while j < len(L):
+            m = _MEMST.match(L[j])
+            if m and not _VPST.match(L[j]) and _SIMPLEV.match(m.group(5)):
+                b, o = (m.group(2), int(m.group(3) or 0)) if m.group(2) else (m.group(4), 0)
+                if base is not None and b.strip() != base:
+                    break
+                base = b.strip()
+                run.append((o, m.group(1), L[j]))
+                j += 1
+            else:
+                break
+        if len(run) < 2 or len({o for o, _t, _l in run}) != len(run):
+            out += L[k:max(j, k + 1)]
+            k = max(j, k + 1)
+            continue
+        isb = lambda x: x[1].endswith("char")
+        new = sorted(run, key=lambda x: x[0]) if how == "addr" else \
+            sorted(run, key=lambda x: not isb(x)) if how == "b0" else sorted(run, key=isb)
+        changed |= new != run
+        out += [x[2] for x in new]
+        k = j
+    return "\n".join(out) if changed else None
+
+
+def o2_chains(text):
+    """/O2 alternative readings: inlined base constructors, interlocked increments, both."""
+    out, seen = [], {text}
+    for n0, t0 in (("", text), ("incr", inc_form(text) if "_InterlockedExchangeAdd(" in text else None)):
+        if not t0:
+            continue
+        if n0 and t0 not in seen:
+            seen.add(t0)
+            out.append((n0, t0))
+        for a, fin in ((1, False), (1, True), (0, False), (0, True), (2, False), (2, True), (3, False), (3, True), (4, False), (6, False), (0, 2), (1, 2), (3, 2)):
+            try:
+                v = base_ctors(t0, a, fin)
+            except Exception:
+                v = None
+            if v and v not in seen:
+                seen.add(v)
+                out.append(((n0 + "+" if n0 else "") + "bctor%d%s" % (a, ("", "f", "a")[int(fin)]), v))
+    for n0, t0 in [("", text)] + out[:6]:
+        for how in ("addr", "b0", "b1"):
+            v = member_order(t0, how)
+            if v and v not in seen:
+                seen.add(v)
+                out.append(((n0 + "+" if n0 else "") + "mo" + how, v))
+    return out
+
+
+_XADD = re.compile(r"(?m)^( +)_InterlockedExchangeAdd\(\(long volatile\*\)(\(.*\)), \(long\)\((?:\(int\))?\(?(1|-1|4294967295)\)?\)\);$")
+
+
+def inc_form(text):
+    """`_InterlockedExchangeAdd(p, 1)` with its result unused as _InterlockedIncrement(p) (-1: Decrement): the same
+    xadd, with p computed before the 1 (Spore 00423f50, 00413de0)."""
+    used = set()
+
+    def sub(m):
+        fn = "_InterlockedIncrement" if m.group(3) == "1" else "_InterlockedDecrement"
+        used.add(fn)
+        return "%s%s((long volatile*)%s);" % (m.group(1), fn, m.group(2))
+    for t_, v_ in re.findall(r"(?m)^ +(t\d+) = \(int\)\(\(int\)\(?(-?1)\)?\);$", text):
+        if len(re.findall(r"(?m)^ +%s = " % t_, text)) == 1:      # a variable that is only ever 1 (-1)
+            text = re.sub(r"(_InterlockedExchangeAdd\(\(long volatile\*\)\([^;\n]*\), \(long\)\()%s\)\);" % t_,
+                          lambda m: "%s%s));" % (m.group(1), v_), text)
+    out = _XADD.sub(sub, text)
+    if not used:
+        return None
+    return "".join(INTRIN[f] + "\n" for f in sorted(used) if INTRIN[f] not in text) + out
+
+
+def else_return(text):
+    """The function's last `return B;` after an `if (..) { .. return A; }` inside an `else`: cl /Od then keeps the
+    jump over the else, which nothing reaches (Spore 0043f3a0)."""
+    m = re.search(r"\n(        return [^\n]*;\n)    \}(?: else \{\n    \})?\n    (return [^\n;]+;)\n\}\s*$", text)
+    if not m:
+        return None
+    return text[:m.end(1)] + "    } else {\n        %s\n    }\n}\n" % m.group(2)
+
+
+def cont_else(text):
+    """`if (A) { [x = e;] if (B) { X; continue; } } Y` at the end of a loop's body as `if (A && (x = e, B)) { X }
+    else { Y }`: X then jumps to the body's end, not to the loop's head (Spore 00491900)."""
+    L = text.split("\n")
+    for k in range(len(L)):
+        m = re.match(r"^( +)continue;$", L[k])
+        if not m:
+            continue
+        ind = len(m.group(1))
+        if k + 1 >= len(L) or L[k + 1] != " " * (ind - 4) + "}":
+            continue
+        o = k                                        # the `if (B) {` this continue ends
+        while o >= 0 and not (len(L[o]) - len(L[o].lstrip()) == ind - 4):
+            o -= 1
+        mb = re.match(r"^ +if \((.*)\) \{$", L[o]) if o >= 0 else None
+        if not mb:
+            continue
+        cond, start, close, i0 = mb.group(1), o, k + 1, ind - 4
+        if L[close + 1] == " " * (i0 - 4) + "}":     # nested in `if (A) { assignments; if (B) ..}`
+            j, asg = o - 1, []
+            while j >= 0 and re.match(r"^ {%d}\w[\w.]* = [^;]*;$" % i0, L[j]):
+                asg.insert(0, L[j].strip().rstrip(";"))
+                j -= 1
+            ma = re.match(r"^ {%d}if \((.*)\) \{$" % (i0 - 4), L[j]) if j >= 0 else None
+            if not ma:
+                continue
+            cond = "(%s) && (%s)" % (ma.group(1), ", ".join(asg + ["(%s)" % cond]))
+            start, close, i0 = j, close + 1, i0 - 4
+        e = close + 1                                # Y: up to the close of the block around
+        while e < len(L) and not (L[e].strip() and len(L[e]) - len(L[e].lstrip()) < i0):
+            e += 1
+        if e >= len(L) or L[e] != " " * (i0 - 4) + "}" or e == close + 1:
+            continue
+        h, c, hi = start, e, i0 - 4                  # out through `if`s that end where this block ends, to a loop
+        while True:
+            h = next((x for x in range(h - 1, -1, -1) if L[x].strip() and len(L[x]) - len(L[x].lstrip()) == hi), None)
+            if h is None or not re.match(r"^ +if \(.*\) \{$", L[h]) or c + 1 >= len(L) or L[c + 1] != " " * (hi - 4) + "}":
+                break
+            c, hi = c + 1, hi - 4
+        if h is None or not re.match(r"^ +(?:for|while|do)\b", L[h]):
+            continue
+        x = [l[ind - 4 - i0:] if l.strip() else l for l in L[o + 1:k]]
+        return "\n".join(L[:start] + [" " * i0 + "if (%s) {" % cond] + x + [" " * i0 + "} else {"] +
+                         [("    " + l) if l.strip() else l for l in L[close + 1:e]] + [" " * i0 + "}"] + L[e:])
+    return None
+
+
+def call_last(text):
+    """`F(..) + E` with E a call-free scaled difference as `E + F(..)`: a pointer sum evaluates its scaled index
+    first (`memmove(d, s, n) + (e - s)`, Spore 00515650)."""
+    used = set()
+
+    def sub(m):
+        fn, d, f, n, l, f2, k, k2 = m.groups()
+        if f != f2 or k != k2:
+            return m.group(0)
+        used.add((int(k), fn))
+        return "il2c_mv%s_%s(%s, %s, %s)" % (k, fn[-8:], d, f, l)
+    out = re.sub(r"\(\(int\)(FUN_[0-9a-f]{8})\(\(unsigned int\)(v_l\w+), \(unsigned int\)(v_l\w+), \(unsigned int\)(\((v_l\w+) - (v_l\w+)\))\)"
+                 r" \+ \(\5 - \3\) / (\d+) \* (\d+)\)", sub, text)
+    if used:
+        m = re.search(r"(?m)^(?:struct D_[0-9a-f]{8} \{|extern \"C\" [^\n;]*\bFUN_[0-9a-f]{8}\([^\n;]*\)\n\{)", out)
+        if not m:
+            return None
+        out = out[:m.start()] + "".join(
+            "struct il2c_e%d { char x[%d]; };\n__forceinline int il2c_mv%d_%s(int& d, int& f, int& l) { return (int)((il2c_e%d*)"
+            "%s((unsigned int)d, (unsigned int)f, (unsigned int)(l - f)) + ((il2c_e%d*)l - (il2c_e%d*)f)); }\n" % (
+                k, k, k, fn[-8:], k, fn, k, k) for k, fn in sorted(used)) + out[m.start():]
+    return out if out != text else None
+
+
+def inline_sums(text):
+    """A sum of float products as an inlined function's result (a vector's dot or length): cl /Od /fp:fast then
+    evaluates the products last to first (Spore 004f9250, 004a18b0)."""
+    B = r"[^()\n]"
+    for _k in range(6):
+        B = r"(?:[^()\n]|\(%s*\))" % B
+    P = r"\(float\)\(%s*\)" % B
+    pat = re.compile(r"\(float\)\((%s) \+ (%s)\) \+ (%s)" % (P, P, P))
+    out = pat.sub(lambda m: "il2c_idf(%s)" % m.group(0), text)
+    if out == text:
+        return None
+    return "__forceinline float il2c_idf(float v) { return v; }\n" + out
+
+
+def inline_adds(text):
+    """Sums / differences of two memory reads as an inlined function's result: the second read is made first
+    (Spore 0053eaa0)."""
+    B = r"[^()\n]"
+    for _k in range(5):
+        B = r"(?:[^()\n]|\(%s*\))" % B
+    T = r"\(int\)\*\((?:unsigned )?\w+\*\)\(?%s*?\)?" % B
+    out = re.sub(r"\((%s) ([-+]) (%s)\)" % (T, T), lambda m: "il2c_idi(%s %s %s)" % m.groups(), text)
+    return "__forceinline int il2c_idi(int v) { return v; }\n" + out if out != text else None
+
+
+_OUTB = re.compile(r"^( +)if \((V) != 0\) \{$".replace("V", r"(?:f[ab]\.)?v_l\w+|\(\*\(\(int\*\)\(\(char\*\)&f[ab] \+ \d+\)\)\)"))
+
+
+def out_params(text):
+    """`t = Get(); if (p != 0) { q = p; p = 0; Release(q); } t->f(.., &p)`: a smart pointer's inlined operator& in
+    the arguments of a call on Get()'s result (Spore 00418500, 004ea780): one expression, whose temporary for
+    Get() is cl's own."""
+    L = text.split("\n")
+    k, n, rels = 0, 0, []
+    while k < len(L):
+        mt = re.match(r"^( +)(t\d+|v_l\w+|\(\*\(\(int\*\)\(\(char\*\)&f[ab] \+ \d+\)\)\)) = (\(int\)[^;]*\)|\(\(il2c_[^;]*\));$", L[k])
+        if not mt or "(" not in mt.group(3):
+            k += 1
+            continue
+        ind, t, call = mt.groups()
+        q, blocks = k + 1, []
+        while q + 4 < len(L):
+            mb = _OUTB.match(L[q])
+            if not mb or mb.group(1) != ind:
+                break
+            p = mb.group(2)
+            m1 = re.match(r"^ +(\S.*?) = %s;$" % re.escape(p), L[q + 1])
+            if not m1 or L[q + 2].strip() != "%s = 0;" % p or L[q + 4] != ind + "}" or not L[q + 3].strip().endswith(");"):
+                break
+            rel = L[q + 3].strip().replace(m1.group(1), "q")
+            if p in rel or re.search(r"\b(?:v_l|t\d|a\d|fa|fb|this)\w*", rel.replace("q", "")):
+                break
+            blocks.append((p, m1.group(1), rel))
+            q += 5
+        use = L[q] if q < len(L) else ""
+        if not blocks or use.count(t) != 1 or text.count(t) - len(re.findall(r"(?m)^    int %s;$" % re.escape(t), text)) != 2 or \
+                "for (" in use or "while (" in use:
+            k += 1
+            continue
+        ok = True
+        for p, qv, rel in blocks:
+            mo = re.match(r"^\(\*(\(\(int\*\)\(\(char\*\)&f[ab] \+ \d+\)\))\)$", p)
+            adr = "(int)" + (mo.group(1) if mo else "&" + p)
+            a = re.search(re.escape(adr) + r"(?!\w)", use)
+            if not a:
+                ok = False
+                break
+            if rel not in rels:
+                rels.append(rel)
+            use = use[:a.start()] + "il2c_out%d(%s, %s)" % (rels.index(rel), p, qv) + use[a.end():]
+        if not ok:
+            k += 1
+            continue
+        use = use.replace(t, "(%s)" % call, 1) if not use.strip().startswith(t) else use
+        if t in use:
+            k += 1
+            continue
+        L[k:q + 1] = [use]
+        n += 1
+        if re.match(r"^\w+$", t):
+            L = [l for l in L if l != "    int %s;" % t]
+        text = "\n".join(L)
+    if not n:
+        return None
+    m = re.search(r"(?m)^(?:struct D_[0-9a-f]{8} \{|extern \"C\" [^\n;]*\bFUN_[0-9a-f]{8}\([^\n;]*\)\n\{|struct Fr0)", text)
+    fns = "".join("__forceinline int il2c_out%d(int& p, int& q) { if (p != 0) { q = p; p = 0; %s } return (int)&p; }\n" % (i, r)
+                  for i, r in enumerate(rels))
+    return text[:m.start()] + fns + text[m.start():] if m else None
+
+
+def bool_return(text):
+    """A returned `a && b` as the int temporary of `(a && b) ? 1 : 0` (Spore 00509850)."""
+    out = re.sub(r"(?m)^( +return \(bool\))((?:\(unsigned char\))*)(\(.*(?:&&|\|\|).*\));$",
+                 lambda m: "%s(unsigned char)((%s) ? 1 : 0);" % (m.group(1), m.group(3)), text)
+    return out if out != text else None
+
+
+def od_chains(text):
+    """Alternative readings, every combination of those that apply (a function with an inlined copy constructor and
+    an inlined getter needs both): [(name, text)], at most 40."""
+    fns = (("upc", up_casts), ("newt", new_temps), ("newe", new_empty), ("cpyn", copy_calls), ("cp8", copy_pairs), ("ar", addref_calls), ("ccf", cc_form), ("tern", tern_temps), ("incr", inc_form), ("elret", else_return), ("contel", cont_else),
+           ("bret", bool_return), ("clast", call_last), ("isum", inline_sums), ("iadd", inline_adds), ("outp", out_params), ("biref", bi_ref), ("inlmeth", inline_methods))
+    if os.environ.get("L2C_W2STRUCT", "1") != "1":
+        fns = [x for x in fns if x[0] not in ("newe", "cpyn", "cp8", "ar")]
+    out, seen = [("", text)], {text}
+    for nm, fn in fns:
+        for n_, t_ in list(out):
+            try:
+                v = fn(t_)
+            except Exception:
+                v = None
+            if v and v not in seen and len(out) < 48:
+                seen.add(v)
+                out.append((n_ + "+" + nm if n_ else nm, v))
+    for n_, t_ in out[1:4]:
+        try:
+            out += [(n_ + "+" + n2, t2) for n2, t2 in (inline_getters(t_) or []) if t2 not in seen]
+        except Exception:
+            pass
+    return out[1:]
+
+
 def ecx_first_calls(text):
     """il2c's ecx-first virtual calls (a class marked `enum { il2c_ecxfirst = 1 }`: retail loads `this` before the
     vtable) on a variable x: through an inline method of an object holding the pointer, `((il2c_wN*)&x)->c()`,
@@ -2505,11 +6056,13 @@ def ecx_first_calls(text):
         if not mv:
             continue
         rty, slot = mv.group(1), int(mv.group(2))
-        pat = re.compile(r"\(\(%s\*\)(?:\(int\))?(\()?(v_l\w+|a\d+)(?(1)\))\)->s%d\(\)" % (re.escape(cls), slot))
+        pat = re.compile(r"\(\(%s\*\)(?:\(int\))?(\()?((?:f[ab]\.)?v_l\w+|a\d+|"
+                         r"\*\(\(int\*\)\(\(char\*\)&f[ab] \+ \d+\)\))(?(1)\))\)->s%d\(\)" % (re.escape(cls), slot))
         if not pat.search(text):
             continue
         w = cls.replace("il2c_vc", "il2c_w")
         text = pat.sub(lambda m: "((%s*)&%s)->c()" % (w, m.group(2)), text)
+        text = text.replace("((%s*)&*((int*)" % w, "((%s*)((int*)" % w)
         d2 = re.search(r"(?m)^struct %s \{\n(?:    [^\n]*\n)*\};\n" % re.escape(cls), text)
         text = text[:d2.end()] + "struct %s { %s* p; __forceinline %s c() { %sp->s%d(); } };\n" % (
             w, cls, rty, "" if rty == "void" else "return ", slot) + text[d2.end():]
@@ -2628,19 +6181,57 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     numbers; None reads the image's relocation table."""
     if partial is None:
         partial = os.environ.get("L2C_PARTIAL") == "1"
-    lf = lift2il.Lifter(img, va, size, mask, partial=partial)
     if od is None:
         od = (bool(flags) and "/Od" in flags.split()) or os.environ.get("L2C_OD") == "1"
-    lf.od_ret = bool(od)
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
-    il = lf.run()
+    lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
+        import ilraise
+        st = os.environ["L2C_RAISE"]
+        try:
+            il2 = ilraise.for_writer(il, lf, [] if st == "none" else None)
+        except Exception as ex:
+            il2 = None
+            lf.raise_error = "%s: %s" % (type(ex).__name__, ex)
+        if il2:
+            il = il2
+    lf.unspilled = 0
+    if not od and not partial and not lf.eh and os.environ.get("L2C_HOMES", "1") == "1":
+        il, _n = unspill.homes(il, lf)
+    if not od and not partial and _UNSPILL[0]:
+        il, lf.unspilled = unspill.run(il, lf)
+    if not od and not partial and os.environ.get("L2C_SAME", "1") == "1":
+        il, _n = unspill.same(il, lf)
+    lf.reloads = 0
+    if not od and not partial and _RELOADS[0]:
+        il, lf.reloads = reloads.mark(il)
+    lf.kept = 0
+    if not od and not partial and _FOLDING[0] and not lf.eh:
+        il2, lf.kept = reloads.keep(il)
+        if _KEEP[0]:
+            il = il2
     inl_helpers = []
     if not od and not lf.eh and INLINE_DB:
         il, inl_helpers = inline_sites(lf, il, img, flags)
     if not od and os.environ.get("L2C_SUBSWITCH", "1") != "0":
+        if os.environ.get("L2C_SWTREE", "1") == "1" and _SWCHAINS[0] is not None:
+            il = swtree.run(il, lf)
         il = sub_switch(il, lf)
+        if _FOLDING[0] and _SWCHAINS[0] is not None and os.environ.get("L2C_SWTREE", "1") == "1":
+            il2 = swtree.run(il, lf, True)
+            lf.swchains = len(il2) != len(il)
+            if _SWCHAINS[0]:
+                il = il2
     if not od and os.environ.get("L2C_MEMBASE", "1") != "0":
         il = member_base(il, lf)
+    if not od:
+        if os.environ.get("L2C_DUPCALLS", "0") == "1":     # (off: a `?:` in the argument is the likelier source)
+            il = dup_calls(il, lf)
+        il = cdq_args(il, lf)
+        il = byte_args(il)
+        il = select_add(il)
+        if os.environ.get("L2C_ZEROBLOCK", "1") == "1":
+            il = zero_blocks(il, lf)
     this = any(re.search(r"\b_this:", l) for l in il)
     nargs = max([(o - 4) // 4 + 1 for o in lf.args_read] + [lf.ret_pop // 4])
     params = ["a%d" % (4 + 4 * k) for k in range(nargs)]
@@ -2664,6 +6255,12 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             il = [l for l in il if l not in dead]
             params.remove("a%d" % (o_ + 4))
             lf.arg_types["i64:%d" % o_] = True
+    if not od and os.environ.get("L2C_DPARAM", "1") == "1":
+        # a parameter read as a double fills two slots: no parameter for the second (Spore 00bc86e0)
+        for o_ in sorted(lf.arg_types, key=str):
+            if isinstance(o_, int) and CTYPE.get(lf.arg_types[o_]) == "double" and "a%d" % (o_ + 4) in params and not any(
+                    re.search(r"\b_a%d:" % (o_ + 4), l) for l in il):
+                params.remove("a%d" % (o_ + 4))
     ret = "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
         "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
     lang_c = bool(flags) and "/TC" in flags.split()
@@ -2688,16 +6285,31 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                          CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
                          lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
     if lf.eh:
+        if os.environ.get("L2C_EHGUARD") == "1":
+            t_ = eh_scoped(lf, il, this_alias, img, va, params, ret, typed0)
+            if t_ is not None:
+                return t_, lf
         try:
             return eh_unit(lf, em, va, params, typed0, lambda e: heads(e, False, cxx=True)), lf
         except Unsupported as ex:
             if not partial:
-                raise
+                t_ = eh_scoped(lf, il, this_alias, img, va, params, ret, typed0)
+                if t_ is None:
+                    raise
+                return t_, lf
             em = LiftEmitter(il, params, ret, set(), {})   # partial: the plain body, EH shape as comments
             em.img, _LAST_EM = img, em
             em.lang_c, em.this_alias, em.partial = lang_c, this_alias, True
             lf.eh_unsupported = str(ex)
-    body = em.body()
+    r_ = None
+    if not od and not partial and not lf.eh and os.environ.get("L2C_C1W") == "1":
+        import c1lift                                    # the front-end writer on the lifted IL (c1lift.py)
+        r_ = c1lift.body(il, params, ret, em)
+    if r_:
+        em, body = r_
+        _LAST_EM = em
+    else:
+        body = em.body()
     if partial:
         body = re.sub(r"(?m)^(\s*)__EH\((-?\d+)\);$", r"\1/* EH state \2 */", body).replace("__EHRESUME;", "/* catch resumes here */")
         if lf.eh_unsupported:
@@ -2706,7 +6318,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if os.environ.get("L2C_DROP_DEAD", "1") == "1":
         body = drop_dead(body)
     if not od and os.environ.get("L2C_ESCAPED", "1") == "1":
-        body = escaped_objects(body, lf)
+        body = frame_objects(body, lf)
     if not od and os.environ.get("L2C_PARAMARGS", "1") != "0":
         body = param_args(body)
     body = drop_unused_decls(size_addressed_locals(fold_aggregates(body, lf), lf))
@@ -2717,15 +6329,33 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     fr_text = None
     if od:
         import il2c_od
-        deep = []
-        mh = re.search(r"(?m)^    (v_l(\d+)) = \(int\)\(\(int\)\(self\)\);$", body)
-        if mh and this and not getattr(em, "self_assigned", False):
-            hn = int(mh.group(2))                           # slots below `this`'s home are compiler temporaries
-            for mv in re.finditer(r"(?m)^    int (v_l(\d+));$", body):
-                if int(mv.group(2)) > hn:
-                    deep.append("t%d" % (5000 + int(mv.group(2))))
-                    body = re.sub(r"\b%s\b" % mv.group(1), deep[-1], body)
-        body = drop_unused_decls(il2c_od.od_loops(il2c_od.od_goto_else(il2c_od.od_short_circuit(il2c_od.od_return_merge(il2c_od.od_switch((il2c_od.od_inline_calls if inl else (lambda b: b))(il2c_od.od_clean(il2c_od.od_struct_copies(il2c_od.od_fold(body, deep))))))))))
+        if os.environ.get("L2C_ODU2F", "1") == "1":
+            import copyfix2
+            body = copyfix2.unsigned_fild(body)
+        def od_pass(body, keepsw):
+            deep = []
+            mh = re.search(r"(?m)^    (v_l(\d+)) = \(int\)\(\(int\)\(self\)\);$", body)
+            kept = set()
+            if mh and this and not getattr(em, "self_assigned", False):
+                hn = int(mh.group(2))                       # slots below `this`'s home are compiler temporaries
+                for mv in re.finditer(r"(?m)^    (?:int|float) (v_l(\d+));$" if os.environ.get("L2C_ODFDEEP", "1") == "1"
+                                      else r"(?m)^    int (v_l(\d+));$", body):
+                    if int(mv.group(2)) > hn:
+                        if keepsw and switch_temp(body, mv.group(1)):
+                            kept.add(mv.group(1))           # a switch's temporary: od_switch takes it
+                            continue
+                        deep.append("t%d" % (5000 + int(mv.group(2))))
+                        body = re.sub(r"\b%s\b" % mv.group(1), deep[-1], body)
+            il2c_od.SWONE.clear()
+            il2c_od.SWONE.update(kept)
+            b = drop_unused_decls(il2c_od.od_loops(il2c_od.od_goto_else(il2c_od.od_short_circuit(il2c_od.od_return_merge(il2c_od.od_switch(il2c_od.od_unnest_switch((il2c_od.od_inline_calls if inl else (lambda b: b))(il2c_od.od_clean(il2c_od.od_struct_copies(il2c_od.od_fold(body, deep)))), kept)))))))
+            il2c_od.SWONE.clear()
+            return b, any(re.search(r"\b%s\b" % k, b) for k in kept), bool(kept)
+        b1, left, kept = od_pass(body, os.environ.get("L2C_ODSWTEMP", "1") == "1")
+        if left:
+            il2c_od.SWTEMPS.clear()
+            b1 = od_pass(body, False)[0]
+        body = b1
         body = il2c_od.od_parens(body)
         home = None
         if this and not getattr(em, "self_assigned", False):
@@ -2740,8 +6370,16 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         il2c_od.SWTEMPS.clear()
         while named > 0 and named + 4 in res:
             named -= 4
+        if os.environ.get("L2C_ODBYVAL", "1") == "1":    # (an argument copy-constructed in place: the slot for its
+            import regfix2                                # address is below the named block, ours has it too)
+            named = regfix2.od_named(body, named)
+            body = regfix2.od_small(body)
         def frame(body):
             fr_text = None
+            for mv in re.finditer(r"(?m)^    int (v_l(\d+));$", body):      # an empty object whose address is passed, at
+                if int(mv.group(2)) % 4 and len(re.findall(r"(?<![\w.])%s\b" % mv.group(1), body)) == \
+                        1 + len(re.findall(r"&\(?%s\b" % mv.group(1), body)):     # an odd offset: one byte (00464580)
+                    body = body.replace(mv.group(0), "    char %s;" % mv.group(1), 1)
             if named > 0:
                 pre_frame = body
                 fr_text, body = il2c_od.od_frame(body, named, va)
@@ -2849,7 +6487,55 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             return "%sreturn %s;" % (m.group(1), m.group(3))
         text = drop_unused_decls(re.sub(r"(?m)^( +)(t\d+) = \(unsigned char\)\(([^;\n]+ (?:==|!=|<|>|<=|>=) [^;\n]+)\);\n"
                                         r"\1return \(bool\)\(\2\);", _ret_cmp, text))
+    if not od and not partial and not lang_c and os.environ.get("L2C_ALIGN", "1") == "1" and \
+            frame_align(lf) in (8, 16, 32, 64, 128):
+        text = aligned(text, va, frame_align(lf))
     return text, lf
+
+
+def frame_align(lf):
+    """The alignment of a frame the prologue aligns (`push ebp; mov ebp, esp; and esp, -16`), else 0: some variable of
+    the function asks for it, whether or not one is left in memory (a vector, an object of an aligned class)."""
+    for i in lf.ins[:24]:
+        if i.mnemonic == "and" and i.op_str.startswith("esp, 0xffffff"):
+            return (1 << 32) - int(i.op_str[5:], 16)
+        if i.mnemonic in ("call", "ret") or i.mnemonic[0] == "j":
+            break
+    return 0
+
+
+def aligned(text, va, n):
+    """The unit with an aligned variable in FUN_<va>: what c2 does with it goes, its alignment of the frame stays."""
+    m = None
+    for m in re.finditer(r"(?m)^[^\n;{}]*\bFUN_%08x\([^;{}]*\)[^;{}]*\{[ \t]*\n(?: {4}[\w :*]+ \w+(?:\[\d+\])*;\n)*" % va, text):
+        pass
+    if m is None or "il2c_al" in text:
+        return text
+    return text[:m.end()] + "    __declspec(align(%d)) int il2c_al = 0;\n" % n + text[m.end():]
+
+
+_INTVAL = re.compile(r"^\(*(?:\((?:unsigned )?int\)\(|\*\((?:unsigned |volatile )*int\*\))")
+
+
+def _int_beside(line, x):
+    """Is the other operand of the arithmetic x stands in an integer too?"""
+    m = re.search(r"\b%s\b" % x, line)
+    i, j = m.start(), m.end()
+    while i > 0 and j < len(line) and line[i - 1] == "(" and line[j] == ")":
+        i, j = i - 1, j + 1
+    r = re.match(r" [-+*/] (.*)$", line[j:])
+    if r:
+        return bool(_INTVAL.match(r.group(1)))
+    r = re.search(r" [-+*/] $", line[:i])
+    if not r:
+        return False
+    k, d = r.start() - 1, 0
+    while k >= 0:                                        # back over the left operand
+        d += {")": 1, "(": -1}.get(line[k], 0)
+        if d < 0 or d == 0 and line[k] == " ":
+            break
+        k -= 1
+    return bool(_INTVAL.match(line[k + 1:r.start()]))
 
 
 def inline_x87(body):
@@ -2882,13 +6568,18 @@ def inline_x87(body):
         elif any(re.search(r"FUN_|->|__lift|\bg_\w+\)\(|memcpy|memset|strlen|^\s*L\w+:|\b(while|do|for|goto)\b", l)
                  for l in mid):
             continue
+        if len(us) == 2 and "*(" in m.group(2) and any(re.match(r"^\s*\*\(", l) for l in mid):
+            continue                                   # (a store, maybe to what the second copy would read again)
         names = set(re.findall(r"\b(t\d+|a\d+|v_l\d+|self)\b", m.group(2)))      # not redefined in between
         if names and any(re.match(r"^\s*(%s) = " % "|".join(names), l) for l in mid):
             continue
         if any(len(re.findall(r"\b%s\b" % x, lines[u])) != 1 or re.match(r"^\s*%s = " % x, lines[u]) for u in us):
             continue                                   # (a second assignment is no use)
         for u in us:
-            lines[u] = re.sub(r"\b%s\b" % x, lambda _m: m.group(2), lines[u])
+            v_ = m.group(2)
+            if _INTVAL.match(v_) and _int_beside(lines[u], x):       # (`fild a; fild b; fdivp`: not an integer division,
+                v_ = "(%s)%s" % ("float" if "(float)" in lines[u] else "double", v_)    # 008d9850)
+            lines[u] = re.sub(r"\b%s\b" % x, lambda _m: v_, lines[u])
         del lines[a]
         lines = [l for l in lines if l.strip() not in ("float %s;" % x, "double %s;" % x)]
         idx = None
@@ -3025,7 +6716,7 @@ def bool_vars(text):
         elif cls:
             head = re.sub(r"(struct %s \{ )int (%s\()" % (cls, fn), r"\1bool \2", head)
         else:
-            head = re.sub(r"(extern \"C\" )int( __\w+ %s\()" % fn, r"\1bool\2", head)
+            head = re.sub(r"(?m)^((?:extern \"C\" )?)int( __\w+ %s\()" % fn, r"\1bool\2", head)
     return head + body
 
 
@@ -3034,6 +6725,13 @@ INTRIN = {
                                "#pragma intrinsic(_InterlockedExchangeAdd)",
     "_InterlockedExchange": 'extern "C" long __cdecl _InterlockedExchange(long volatile*, long);\n'
                             "#pragma intrinsic(_InterlockedExchange)",
+    "abs": 'extern "C" int __cdecl abs(int);\n#pragma intrinsic(abs)',
+    "_byteswap_ulong": 'extern "C" unsigned long __cdecl _byteswap_ulong(unsigned long);\n'
+                       "#pragma intrinsic(_byteswap_ulong)",
+    "_InterlockedCompareExchange": 'extern "C" long __cdecl _InterlockedCompareExchange(long volatile*, long, long);\n'
+                                   '#pragma intrinsic(_InterlockedCompareExchange)',
+    "_InterlockedCompareExchange64": 'extern "C" __int64 __cdecl _InterlockedCompareExchange64(__int64 volatile*, '
+                                     '__int64, __int64);\n#pragma intrinsic(_InterlockedCompareExchange64)',
     "__rdtsc": 'extern "C" unsigned __int64 __rdtsc(void);\n#pragma intrinsic(__rdtsc)',
     "_rotl": 'extern "C" unsigned int __cdecl _rotl(unsigned int, int);\n#pragma intrinsic(_rotl)',
     "_rotr": 'extern "C" unsigned int __cdecl _rotr(unsigned int, int);\n#pragma intrinsic(_rotr)',
@@ -3046,8 +6744,12 @@ INTRIN = {
 def sse_helpers_text():
     """spore-decomp's reviewed sse_helpers.h (SseRoundToInt, SseClamp, ...), included as text so a lifted unit compiles
     alone; a port into the project replaces it with `#include "sse_helpers.h"`. L2C_SSE_HELPERS names the file."""
-    p = os.environ.get("L2C_SSE_HELPERS") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))), "spore-decomp", "match", "include", "sse_helpers.h")
+    p, d = os.environ.get("L2C_SSE_HELPERS") or "", os.path.abspath(__file__)
+    while not p or not os.path.isfile(p) and "L2C_SSE_HELPERS" not in os.environ:
+        d, last = os.path.dirname(d), d                     # beside this checkout, or beside the one a worktree is in
+        if d == last:
+            break
+        p = os.path.join(d, "spore-decomp", "match", "include", "sse_helpers.h")
     if not os.path.isfile(p):
         raise Unsupported("an SSE helper (sse_helpers.h not found: L2C_SSE_HELPERS)")
     return open(p).read()
@@ -3056,10 +6758,11 @@ def sse_helpers_text():
 def heads(em, lang_c, cxx=False):
     """The declarations a unit needs: headers, il2c's prelude, the globals, the callees. cxx: callees get C++
     linkage (in an EH unit an extern "C" callee is assumed not to throw, and cl would drop the state stores)."""
-    head = (["#include <string.h>"] if em.needs_string else []) + \
+    head = (["#include <xmmintrin.h>"] if getattr(em, "vectors", False) or any(
+        v == "__m128" for v in em.decl.values()) else []) + (["#include <string.h>"] if em.needs_string else []) + \
         ["#pragma intrinsic(%s)" % f for f in sorted(getattr(em, "intrin_pragma", ()))] + (["#include <math.h>"] if em.needs_math else []) + \
         ["".join(em.prelude)] * bool(em.prelude) + \
-        [INTRIN[f] for f in sorted(em.intrin)] + \
+        [INTRIN[f] for f in sorted(em.intrin)] + list(getattr(em, "prelude_late", ())) + \
         ([sse_helpers_text()] if getattr(em, "sse_helpers", False) else []) + \
         ["extern __declspec(thread) int tls_%x;" % o for o in sorted(em.tls)] + \
         ['extern "C" unsigned char g_%08x[];' % g for g in sorted(em.gl)]
@@ -3067,13 +6770,22 @@ def heads(em, lang_c, cxx=False):
     for cva, c in sorted(em.calls.items()):
         if cva == getattr(em, "self_va", None) and not c["this_sigs"]:
             continue                             # a recursive call: the definition declares it
-        r = c.get("fret") or ("int" if c["ret"] else "void")
+        r = c.get("fret") or ("bool" if c.get("rts") == {"bool"} and not lang_c else "int" if c["ret"] else "void")
         if c["this_sigs"]:
             nr = "__declspec(noreturn) " if c.get("noreturn") else ""
             mem = " ".join("%s%s FUN_%08x(%s);" % (nr, r, cva, ", ".join(sig)) for sig in sorted(c["this_sigs"]))
             head.append("struct C_%08x { %s };" % (cva, mem))
         if (c["sigs"] or not c["this_sigs"]) and cva != getattr(em, "self_va", None):
             sigs = sorted(c["sigs"])
+            if len(sigs) > 1 and not lang_c and (c.get("std") or any(t != "unsigned int" for sg in sigs for t in sg)) and \
+                    os.environ.get("L2C_OVERLOADS", "1") == "1":
+                # one address called with several argument lists (functions with the same code, which the linker
+                # merged): overloads, C++ linkage
+                for sg in sigs:
+                    head.append("%s%s %s FUN_%08x(%s);" % ("__declspec(noreturn) " if c.get("noreturn") else "", r,
+                                                         "__stdcall" if c.get("std") else "__cdecl", cva,
+                                                         ", ".join(sg) or "void"))
+                continue
             if len(sigs) > 1 and any(t != "unsigned int" for sg in sigs for t in sg):
                 if not getattr(em, "partial", False):
                     raise Unsupported("callee FUN_%08x called with different float signatures" % cva)
@@ -3087,6 +6799,8 @@ def heads(em, lang_c, cxx=False):
                 plist_c = ", ".join(sigs[0])         # fixed: a float argument must not be promoted
             else:
                 plist_c = "..." if not lang_c else ""
+            if c.get("fast"):                        # a C callee with its one argument in ecx
+                cc, plist_c = "__fastcall", "unsigned int"
             head.append('%s%s%s %s FUN_%08x(%s);' % (ext, "__declspec(noreturn) " if c.get("noreturn") else "",
                                                       r, cc, cva, plist_c))
     return [h.replace('extern "C" unsigned char', 'extern unsigned char') if lang_c else h for h in head]

@@ -943,7 +943,7 @@ and trace; M on 13.10.3077, 13.10.3052, 14.00, 15.00]**
 |---|---|---|---|---|
 | F13 | `shl r, 1` → `add r, r` | both levels (G) | | a5, a33 |
 | F14 | `shl r, n` → n × `add r, r` | /O2 only, n ≤ 3 (LoFinalLeftShiftToAdd 10c286c0, compare 10c286dd) | | a11, a34 vs a35 (`shl eax, 4`) |
-| F15 | `inc x` → `add x, 1`, `dec x` → `sub x, 1` | /O2, 32-bit, register or memory. Lowering emits inc/dec and /O2 undoes it. The ccPending condition read in the code was not reproduced: with the flags consumed by `je`/`jne`/`js`/`jns` the result is still add/sub (`sub eax, 1; jns`, `add eax, 1; jns`, `sub edx, 1; jne` in a loop, `add [eax], -1; jne`), and no probe produced an inc/dec at /O2 (corrected in §14) | LoFinalIncDecOpt 10c2ac56 | m1, m16; c67 (`sub eax, 1; jne`); verify/v_f15.cpp d1-d6 |
+| F15 | `inc x` → `add x, 1`, `dec x` → `sub x, 1` | /O2, 32-bit, register or memory. Lowering emits inc/dec and /O2 undoes it. The ccPending condition read in the code was not reproduced: with the flags consumed by `je`/`jne`/`js`/`jns` the result is still add/sub (`sub eax, 1; jns`, `add eax, 1; jns`, `sub edx, 1; jne` in a loop, `add [eax], -1; jne`), and no probe produced an inc/dec at /O2 (corrected in §14). On 15.00, LateGlobalOptimize turns ±1 with dead flags into inc/dec (§11.4) | LoFinalIncDecOpt 10c2ac56 | m1, m16; c67 (`sub eax, 1; jne`); verify/v_f15.cpp d1-d6 |
 | F16 | `add r, ±1` → `inc/dec`; `add r, ±2` → two `inc/dec` | /O1, register, 32-bit; a value that arrives as `lea [r+2]` takes F9 instead and stays `add r, 2` | LoFinalAddToIncOpt 10c2a9d0, 10c294ca | fl_b b_add2r vs fl_a a_add2 |
 | F17 | two consecutive add/sub/inc/dec of constants on one register fold into one | 32-bit, ccPending = 0 **[R]** | LoFinalIncDecOpt 10c2aa60 | |
 | F18 | `add/or/sub x, 0`, `and x, -1` deleted; `and r, 0` → `xor r, r` | ccPending = 0 **[R]** | LoFinalNoopInst 10c2b110, 10c2b190 | |
@@ -1056,6 +1056,1143 @@ earlier in this straight-line run", and the scheduler may have moved the instruc
 MdmSuperHack 10c58c40 (after Schedule) removes store/reload pairs through spill temporaries (§13); it changes
 nothing unless `RegSpill` ran.
 
+### 11.4 Measured at scale: the IL from Color to FgCodeMotion (`tools/peepsim.py`, 15.00, 2026-12-13)
+
+Data: `work/c2model/layall40` (40 Spore functions, used for fitting) and `layallh40` (40 more, unseen), compiled by
+c2 15.00.30729.1 with `/O2 /MD /Gy /EHsc /TP /GR-`. The sections above are 14.00 probes; where the two disagree
+below, the 15.00 measurement is marked. `peepsim.py` takes the IL at one pass's entry and predicts the IL at the
+next dumped pass: each earlier instruction's fate (deleted, or its opcode) and each inserted instruction (opcode,
+order, after which survivor). An instruction survives when the later IL has the same tuple address **and** the same
+source line, in order (c2 reuses freed addresses). "Exact" = every fate and every insertion of the function right.
+`--identity` predicts no change; that is the baseline in brackets.
+
+| interval (passes inside) | fitted: functions exact; instructions; insertions | unseen | identity, fitted / unseen |
+|---|---|---|---|
+| finish: dop2_CodegenFinish → LateGlobalOptimize (LoFinalLower, §11.1) | 40 of 40; 14,720 of 14,720; 30 of 30 | 38 of 40; 8,800 of 8,803; 33 of 33 | 0 / 0 functions; 12,646 / 7,694 instructions |
+| lgo, round 16 (CleanSsa's redundant copies and loads, PpSsaDeadStores and the tail-call exit goto, from the IL with `--symtab`; `sym40` / `symh40`; `sym40b` 40 of 40, 7,924 of 7,924, 2 of 2, was 25 of 40, 7,908, 0 of 2) | 39 of 40; 13,729 of 13,730; 0 of 0 | 36 of 40; 8,302 of 8,307; 1 of 1 | |
+| lgo, round 16, `layall40` / `layallh40` (no S lines) | 36 of 40; 13,725 of 13,730 | 36 of 40; 8,302 of 8,307; 1 of 1 | |
+| lgo: LateGlobalOptimize → dop2_FinalFlowOpts (§11.2) | 33 of 40; 13,720 of 13,730; 0 of 0 | 34 of 40; 8,301 of 8,307; 0 of 1 | 3 / 1; 13,497 / 8,127 |
+| flow: dop2_PostCodegenFlowOpts → dop2_CodegenFinish | 39 of 40; 15,135 of 15,135; 0 of 1 | 37 of 40; 8,955 of 8,960; 0 of 17 | 3 / 7; 14,719 / 8,786 |
+| final: dop2_FinalFlowOpts → FgCodeMotion (FgDoLateFlowOpts mode 2, il_fg.md 7; round 11: the FgDoLateFlowOptsOnce passes of il_fg.md 7.3a; round 18: FgTryCommonHeadMerge read and modelled, FgDoHeadMerge moves the compare and jcc; `sym40b` 29 of 40, 7,760 of 7,812, 12 of 19) | 29 of 40; 13,523 of 13,559; 22 of 47 | 34 of 40; 8,124 of 8,186; 9 of 22 | 6 / 20; 13,344 / 8,057 |
+| final, round 17 (the fitted move; = round 18 with `PEEP_FINAL_HM_JCC=0`) | 29 of 40; 13,521 of 13,559; 20 of 47 | 34 of 40; 8,124 of 8,186; 9 of 22 | |
+| final, round 16 (`PEEP_FINAL_CHM=0 PEEP_FINAL_HM_JCC=0`; `sym40b` 29 of 40, 7,757 of 7,812, 12 of 19) | 28 of 40; 13,511 of 13,559; 18 of 47 | 33 of 40; 8,122 of 8,186; 8 of 22 | |
+| final, moved instructions scored as moved (`PEEP_SCORE_MOVED=1`) | 28 of 40; 13,509 of 13,559; 8 of 16 | 33 of 40; 8,122 of 8,186; 2 of 5 | |
+| final, round 10 (the round-11 toggles off, see below) | 18 of 40; 13,449 of 13,559; 7 of 47 | 29 of 40; 8,118 of 8,186; 3 of 22 | |
+| final, round 9 (`PEEP_FINAL_CTM=0 PEEP_FINAL_DAG_EBB=0`) | 18 of 40; 13,427 of 13,559; 4 of 47 | 28 of 40; 8,114 of 8,186; 2 of 22 | |
+| final, round 3 (linear FgTryTailMerge, `PEEP_FINAL_DAG=0`) | 17 of 40; 13,422 of 13,559; 5 of 47 | 27 of 40; 8,110 of 8,186; 2 of 22 | |
+| color: Color → dop2_CodegenUpdate (replay, see below; round 7: reloads, stores, airlocks from the later IL's registers) | 6 of 40; 17,392 of 17,461; 87 of 414 | 10 of 40; 10,059 of 10,187; 74 of 359 | 0 / 0; 16,013 / 9,203 |
+| color with the traced split IL (round 8, `PEEP_COLOR_TRACE=auto`: `sp40lay` / `sph40lay`; `sym40b` → `sp40b` 29 of 40, 10,487 of 10,497, 385 of 392) | 32 of 40; 17,438 of 17,461; 410 of 414 | 30 of 40; 10,174 of 10,187; 321 of 359 | |
+| color with colorsim `--chain`'s split IL and colours (round 17, `PEEP_COLOR_TRACE=auto PEEP_COLOR_CHAIN=1`: only Color's input from the trace; `layall40` / `layallh40`; `sym40b` 21 of 40, 10,468 of 10,497, 360 of 392) | 21 of 40; 17,427 of 17,461; 368 of 414 | 20 of 40; 10,164 of 10,187; 269 of 359 | |
+| the same with every tuple rasim writes taken as new (`PEEP_COLOR_CHAIN_KEEP=0`; `sym40b` 19 of 40, 10,470, 362) | 20 of 40; 17,435 of 17,461; 382 of 414 | 19 of 40; 10,164 of 10,187; 270 of 359 | |
+| color chained, round 18 (seed-independent; colorsim 5302847 with its owner's uncommitted edits, chain pop-exact 28 / 23 / 23; `sym40b` 21 of 40, 10,469, 371) | 21 of 40; 17,426 of 17,461; 377 of 414 | 22 of 40; 10,164 of 10,187; 285 of 359 | |
+| the same, `PEEP_COLOR_CHAIN_KEEP=0` (`sym40b` 19 of 40, 10,470, 373) | 23 of 40; 17,435 of 17,461; 392 of 414 | 21 of 40; 10,164 of 10,187; 286 of 359 | |
+| color chained, round 19 (TupAlloc's per-size free lists, kept across rounds, freed in FlagSplitAppears' order; colorsim e8ad24f; `sym40b` 20 of 40, 10,470, 372; `KEEP=0` at the same commit 23 / 21, `sym40b` 19) | 25 of 40; 17,435 of 17,461; 390 of 414 | 21 of 40; 10,166 of 10,187; 283 of 359 | |
+| color, round 6 | 4 of 40; 17,383 of 17,461; 0 of 414 | 10 of 40; 10,055 of 10,187; 0 of 359 | |
+| color, enter-load / exit-save fates only, round 7 (round 6) | 805 of 849 (796) | 475 of 507 (471) | |
+| update on `sym40` / `symh40` (round 16: RegAssign's spill when the x87 stack is full, RegSimpleAssignBody's callee-saved picks) | 31 of 40; 16,844 of 16,856; 1,182 of 1,205 | 24 of 40; 9,770 of 9,789; 692 of 750 | |
+| update on `sym40b`, round 16 | 31 of 40; 10,256 of 10,295; 776 of 844 | | |
+| update on `sym40` / `symh40` (round 15: fitted on `sym40` + `sym40b` together; the frame-slot order, a shared save for nested regions with the same restores, exit-block order and the exit jmp's new tuple) | 31 of 40; 16,844 of 16,856; 1,179 of 1,205 | 22 of 40; 9,743 of 9,789; 671 of 750 | |
+| update on `sym40b` (the second fitted set), round 15 | 30 of 40; 10,152 of 10,295; 771 of 844 | | |
+| update on `sym40b` before any round-15 change (the round-14 model, scored blind) | | 25 of 40; 10,150 of 10,295; 732 of 844 | |
+| update on `sym40` / `symh40` (round 14: MdmFlexParams' arriving registers, restores in front of the compare, the merge-chain groups, frame slots from `--symtab`) | 31 of 40; 16,844 of 16,856; 1,179 of 1,205 | 20 of 40; 9,744 of 9,789; 663 of 750 | |
+| update on `layall40` / `layallh40` with the S-line fields predicted from the IL (round 20, `PEEP_SYMTAB=model`; lgo unchanged at 36 / 36) | 29 of 40; 16,844 of 16,856; 1,175 of 1,205 | 24 of 40; 9,770 of 9,789; 692 of 750 | |
+| update on `layall40` / `layallh40` with each pass's S lines taken from `sym40` / `symh40` (round 19, `PEEP_SYMTAB=auto`; = the `sym40` / `symh40` rows; lgo 39 / 36) | 31 of 40; 16,844 of 16,856; 1,182 of 1,205 | 24 of 40; 9,770 of 9,789; 692 of 750 | |
+| update, chained (round 14, `layall40` / `layallh40`) | 26 of 40; 16,843 of 16,856; 1,155 of 1,205 | 19 of 40; 9,744 of 9,789; 655 of 750 | |
+| update on `sym40` / `symh40`, round 13 ( no wrapping after a copy of esp, CmdPostspill, x87 temporaries across a call in memory, the mapper on MscShrinkWrap's flow graph, block-start saves after the x87 airlocks, MdmFlexParams' new OPSIDEEFFECT) | 22 of 40; 16,843 of 16,856; 1,143 of 1,205 | 17 of 40; 9,744 of 9,789; 631 of 750 | |
+| update: dop2_CodegenUpdate → dop2_PostCodegenFlowOpts, chained (round 13, `layall40` / `layallh40`) | 21 of 40; 16,843 of 16,856; 1,137 of 1,205 | 16 of 40; 9,744 of 9,789; 624 of 750 | |
+| update on `sym40` / `symh40`, round 12 (restore airlocks at merge points and their chains, the exit jmp only with an exit label) | 16 of 40; 16,826 of 16,856; 1,045 of 1,205 | 16 of 40; 9,734 of 9,789; 618 of 750 | |
+| update, chained, round 12 (`layall40` / `layallh40`) | 15 of 40; 16,826 of 16,856; 1,039 of 1,205 | 15 of 40; 9,734 of 9,789; 611 of 750 | 0 / 0; 10,231 / 6,423 |
+| update on `sym40` / `symh40`, round 9 (the round-12 toggles off) | 7 of 40; 16,826 of 16,856; 980 of 1,205 | 10 of 40; 9,734 of 9,789; 572 of 750 | |
+| update, round 6 to 11 (`layall40` / `layallh40`) | 6 of 40; 16,826 of 16,856; 974 of 1,205 | 10 of 40; 9,734 of 9,789; 565 of 750 | |
+| update, round 5 (round-2 shrink-wrap rules, `PEEP_SW=old`) | 4 of 40; 16,826 of 16,856; 935 of 1,205 | 7 of 40; 9,734 of 9,789; 505 of 750 | |
+| update, round 4 (chained, before the round-5 rules) | 4 of 40; 16,774 of 16,856; 931 of 1,205 | 7 of 40; 9,723 of 9,789; 505 of 750 | |
+| update with the round-2 x87 opcode rules instead (`PEEP_UPDATE_X87=rules`) | 3 of 40; 16,676 of 16,856; 652 of 1,205 | 6 of 40; 9,714 of 9,789; 374 of 750 | |
+| assign, round 16 (`PEEP_GF_SPILL`: RegAssign's spill when every GF register is taken; `sym40` / `symh40`; `sym40b` 22 of 23, 7,853 of 7,900) | 20 of 22; 10,320 of 10,326 | 13 of 15; 5,498 of 5,589 | |
+| assign on `sym40b` (round 14 = round 15; no GF rule changed) | 22 of 23; 7,709 of 7,900 | | |
+| assign, round 14 (`PEEP_GF_TIELOAD`: no tie after a load; `sym40` / `symh40`) | 20 of 22; 10,320 of 10,326 | 13 of 15; 5,230 of 5,589 | |
+| assign: GF numbers of the x87 temporaries at dop2_CodegenUpdate's entry against the first FgCoalesceLabels (RegSimpleAssignBody, round 13: a temporary live across a call is in memory; functions all right; operands right; `sym40` / `symh40`) | 17 of 22; 10,306 of 10,326 | 11 of 15; 5,222 of 5,589 | |
+| assign, round 5 | 16 of 22; 10,220 of 10,326 | 10 of 15; 5,205 of 5,589 | |
+| assign, round 4 | 9 of 22; 9,997 of 10,326 | 7 of 15; 5,144 of 5,589 | |
+| update, prologue / epilogue only, round 16, `sym40` / `symh40` (`sym40b`: 35 of 40, 137 of 151) | 38 of 40; 145 of 151 | 36 of 40; 140 of 150 | |
+| update, prologue / epilogue only, round 15, `sym40` / `symh40` (`sym40b`: 34 of 40, 135 of 151; before round 15 31 of 40, 130 of 157) | 38 of 40; 145 of 151 | 34 of 40; 136 of 150 | |
+| update, prologue / epilogue only (`_epush`, `_epop`, `_eret`; functions all placed; places) round 14, `sym40` / `symh40` | 38 of 40; 145 of 151 | 34 of 40; 136 of 150 | |
+| the same, round 13 | 34 of 40; 141 of 152 | 30 of 40; 126 of 152 | |
+| the same, round 6 to 12 | 31 of 40; 135 of 159 | 29 of 40; 124 of 152 | |
+| the same, round 2 rules | 21 of 40; 118 of 169 | 19 of 40; 102 of 161 | |
+| x87: the two FgCoalesceLabels dumps inside dop2_CodegenUpdate, GF form → ST form (X87MapGFxToSTx alone; functions with x87 code, round 3) | 21 of 22; 13,348 of 13,348; 706 of 708 | 12 of 15; 5,940 of 5,941; 260 of 267 | 0 / 0; 6,904 / 2,665 |
+
+**Unseen use, stated:** for the finish interval I printed the unseen misses once (`-v`) and then wrote or narrowed
+rules after it: `movaps/movss/movsd/movapd r, r` deleted (F5 for xmm), LDZEROPS → `xorps`, `lea r, [r*2^n]` with no
+base → adds, and the `fmul 2.0` → `fadd` rule restricted to a memory constant. The finish unseen score is therefore
+partly fitted. Every other rule was written from fitted misses only; the other unseen scores were only counted.
+Round 2 (the update rules below, the Flow switch fix), round 3 (the x87 interval, the final-interval rules) and
+rounds 4 to 14 (the GF assignment, the chained update, the EH rule, the shrink-wrap model, the Color reloads, the traced split IL, the symbol-table frame rule, the DAG tail merge, FgDoCommonTailMerge as read, the FgDoLateFlowOptsOnce passes, the restore airlocks, the round-13 to round-16 update rules, round 16's lgo rules, round 17's chained colour mode and final-interval rule, round 18's head-merge rules, round 19's free-list replay) kept `layallh40` / `symh40` blind: scored, its misses never printed, no rule
+written after seeing it. In round 15, `sym40b` (40 more functions from `lay150.txt`, disjoint from every other set) was
+scored blind once with the round-14 model; it then became a second fitted set.
+
+**Where the passes are.** LoFinalLower runs between dop2_CodegenFinish and LateGlobalOptimize, not inside the Color
+interval. The Color interval is register allocation itself (SubsumeGlobregs, live-range splits, FoldTooCheapDefs,
+RewriteAsReal: regalloc.md). Between the two FgCoalesceLabels of dop2_CodegenUpdate come the x87 mapping
+(x87.md 3-4), the scratch registers and the prologue / epilogue (MdmInsertEntryExit).
+
+**finish (LoFinalLower and LoFinalStackOpt), the rules that score 40 of 40 fitted** [M unless marked]:
+- §11.1 as written for /O2: F1, F2, F5, F9, F10, F13/F14 (`shl r, 1..3` → that many `add r, r`; `lea r, [r*2^n]`
+  with no base the same), F19, F22 (`sub esp, 4` → `push ecx`, the final amount after the stack merge), F24
+  (`add esp, 4` directly before the return → `pop ecx`), LDCARRY → `sbb`, LDZERO → `xor`, `sahf` → `test ah`.
+- After F9 (`lea r, [r+d]` → `add r, d`) a following `cmp r, 0` is deleted (the add sets the flags), scanning over
+  movs that do not write r.
+- `mov r, k` where k is a constant web (the `k0` names) holding 0 → `xor r, r`, like F1. The web's value is
+  tracked in layout order; the name alone is ambiguous because every constant web is called `k0`.
+- **LoFinalStackOpt, two details §11.1 lacks:** an `add esp` followed by a `sub esp` (or the reverse) with nothing
+  pushed between merges into the **earlier** tuple, which keeps its place (sum 0 deletes both), while call
+  cleanups merge into the **later** one (§11.1). At a call followed by `add esp`, a pending `sub esp` allocation
+  counts as pushed bytes.
+- x87 folds (x87.md §6 has the 14.00 probes): `fld X; fOPp ST(1), ST(0)` → `fOP X` (`fiOP` for an integer X);
+  `fld ST(i); fOPp ST(1)` → `fOP ST(i)`; `fld X; fcompp` → `fcomp X` only when X has the type of ST(0) (no
+  widening load is folded); `fld ST(0); fcomp X` → `fcom X`; `fxch ST(i); fstp ST(0)` → `fstp ST(i)`;
+  `fld A; fld B; fxch ST(1)` → `fld B; fld A`; `fmul` by the memory constant 2.0 → `fadd ST(0), ST(0)`.
+
+**lgo (LateGlobalOptimize)** [M]:
+- **15.00 differs from F15 and §12:** `add r, 1` / `add r, -1` / `sub r, 1` whose flags are dead become `inc` /
+  `dec` here, at /O2: 62 of 62 fitted (38 `add` → `inc`, 20 lea-derived `add` → `inc`, 1 `add -1` → `dec`,
+  3 `sub` → `dec`), and the 36 whose flags are consumed stay add/sub. They reach EncEmitFunc as `inc`/`dec`. The
+  14.00 probes of F15 saw no inc/dec at /O2; this is 15.00 only (not probed on 14.00).
+- OPSIDEEFFECT markers are all deleted.
+- Left: 7 to 10 CleanSsa deletions per set (a copy whose value the target already holds, `mov ecx, ebp` before a
+  call; dead stores to a temp; `mov ebx, 3` when ebx holds 3). A block-local redundant-move rule was tried and
+  scored worse; the real test is value numbers over SSA (§11.2), not modelled.
+
+**flow (dop2_PostCodegenFlowOpts)** [M], until no change: a `jmp` to the next block with instructions is deleted
+(labels of empty blocks between count as next); jumps (and switch cases) through a block that is only `jmp L` go
+to L; such a block, no longer referenced and not fallen into, is deleted. Left: OPUSERLABEL insertions (17 unseen,
+1 fitted) and 5 unseen fates.
+
+**final (FgDoLateFlowOpts mode 2)** [M on top of il_fg.md 7]: `jmp` to the next instruction deleted; FgTryTailMerge
+(a `jmp L` against the code falling into L: matching instructions from the end, the jump side deleted, no size
+limit); FgDoCommonTailMerge (two `jmp L`: the later copy deleted when the matched size with the jump exceeds 20
+bytes, or the copy is a whole block after an unconditional transfer). Operands compare as FgMdInstrsMatch does
+(register by physical register). Round 3 [M on il_fg.md 7.1]: FgTryTailMerge also matches when the code falling
+into L ends with a `_jcc` (the jump side's `cmp; jcc` against the fall side's, `PEEP_FINAL_JCC=0` turns it off: 17
+against 17 functions, 13,422 against 13,417 instructions); the jump goes to a label in front of the kept copy and
+the removed copy's OPUSERLABEL moves there (FgRelocateLabelsForMerge); then FgFixInvertedBranches (`jcc L; jmp M;
+L:` → `j!cc M`, the `jmp` removed) gives the inverted `_jcc` **the jmp's line**, so its tuple scores as deleted and
+a `_jcc` inserted. That explains 5 of the 13 `_jcc` misses (15 → 17 functions fitted, 23 → 27 unseen). Left: 8
+`_jcc` (a FgDoCommonTailMerge that merges one 2-byte instruction under a conditional branch, 00b783b0, which the
+size rule as written refuses; retargeting the removed copy's jump as il_fg.md 7.2 says scored 3 instructions
+worse, so it is not on), over-merging in FgDoCommonTailMerge (16 `mov` kept that it deletes, 48 deleted that it
+keeps: the size rule and which copy survives), head merges, byte sizes (`isize` is an estimate).
+
+**final, round 9: FgTryTailMerge as il_fg.md 7.1 has it** [C: il_fg.md 7.1; the dependence sets M]. The jump's
+block and the block falling into L (back to a label or a branch, FgDagFindStartTuple) each become a dependence
+DAG (`dag_res`: registers by family, memory and stack slots as one `mem`, esp, cc, fcc, the x87 stack; a call writes
+eax/ecx/edx, cc, memory). Nodes with no unconsumed dependent are ready, in lexical order; each ready fall-side
+node takes the first ready jump-side node FgMdInstrsMatch accepts, both consumed, until nothing matches. The
+fall side's matched nodes move to just before L, each before the previous one; the jump side's are deleted and
+the jmp goes to a label in front of the moved copy (`PEEP_FINAL_DAG=0`: the round-3 linear walk). It finds the
+merges where the common instruction is not last (005bc0f0: `add esp, 4` sinks below `mov [esi+138], 0/1` on
+both arms). 18 / 28 functions (was 17 / 27). Still open after round 9 (the first two are resolved in round 10 below):
+- **A switch-case block that disappears** (00d1f650, 24 misses): the case block at `Le89f50` is gone in the later
+  IL and no case targets it, but it is not a FgTryTailMerge or FgDoCommonTailMerge shape the model has. A
+  cross-jump or head merge into a copy elsewhere, not identified.
+- **`_jcc`** (10 deleted, 6 inserted; 00b783b0): a one-instruction block `xor al, al; jmp M` under a `je`
+  is replaced by a jump to an identical earlier `xor; jmp M`, and FgFixInvertedBranches then inverts the `je`
+  with the jmp's line. That is FgDoCommonTailMerge with 1 match after a conditional branch, which step 3 of
+  il_fg.md 7.2 refuses under `_Speed`, and with 7 bytes against the limit of 20. The jumps' accumulated credit
+  (+0x16 / +0x1c) is the input not modelled. A tested and rejected rule: deleting code after a transfer up to a
+  label nothing names changed nothing, because the label above is a switch case.
+- **FgDoCommonTailMerge**: 39 `mov` the model keeps that c2 deletes, 15 it deletes that c2 keeps: which copy
+  survives and the size rule.
+
+**final, round 10: FgDoCommonTailMerge as read** [C: il_fg.md 7.2, re-read in 14.00 10b306c0 / 10b307e0 /
+10b30d90 and 10b31b30]. `ctm_code` (`PEEP_FINAL_CTM=1`, default) replaces the round-3 pair rule. It works
+on each label's jumps in lexical order, J2 = the earlier jump A, J1 = the later jump B.
+1. It walks back from both over labels. It stops at the other jump, at a mismatch, or after one match at J1's
+   jmp / return / switch.
+2. It refuses when the single match is a `_jcc`.
+3. FgTailMergeWithoutCheck runs on the tuple where each walk stopped: a transfer or return; or a `_jcc` to the
+   label after that jump whose code reaches OPEPILOGSTART through at most 7 jmps with no branch.
+4. Otherwise the size check: the size is 5 for the jmp plus the matched lengths, counted up to 20. The credit
+   is the larger of the two, zeroed per label. If size + credit <= 20, the merge happens only when J1's walk
+   ended at a transfer (the whole-block point). After a merge the credit becomes min(size + credit + A's
+   credit, 20) on A.
+5. Survivor: A's copy stays and B's goes, unless B's walk passed B's own target label.
+6. `PEEP_FINAL_CTM_RETARGET=1`: B's labels (OPUSERLABEL included) move in front of A's copy, and B's jmp is
+   retargeted there. So FgFixInvertedBranches and FgRemoveJumpToNextInstr see the new shape.
+
+This explains 00b783b0's `_jcc`. The `xor al, al; jmp` under `je` stops J1's walk at the `je`;
+FgTailMergeWithoutCheck accepts, because the `je` goes to the label after the jmp and the code there reaches the
+epilog. There is no size check and the credit plays no part (il_fg.md 7.2 corrected: the 1-match refusal
+concerns the matched tuple itself, not the one before it). Fitted 13,427 → 13,437.
+
+**DAG ranges** (`PEEP_FINAL_DAG_EBB=1`, default). Ranges run back over OPUSERLABEL, and a `_jcc` inside the
+range is a DAG node. It is ordered against everything (a "ctl" resource) and is matched like any instruction.
+This removes 00d1f650's switch-case block. `push x4; call; add; test; jne Le95f64; OPUSERLABEL; jmp Le96108`
+matches the identical block that falls into Le96108, so FgTryTailMerge (not a cross-jump or head merge)
+deletes it, and the cases go to the kept copy. Fitted 13,437 → 13,449.
+
+The literal FgDagFindStartTuple walk, which crosses plain labels too (`PEEP_FINAL_DAG_START=1`, off), scored
+17 fitted. Unseen, it scored 29 of 40 and 8,121 instructions, seen only as a summary.
+
+Final: 18 / 29 functions (was 18 / 28), 13,449 / 8,118 instructions.
+
+Still open (fitted only):
+- **00981220 (29 misses)** and **006ed440 (41 `mov` deleted, kept by us)**: c2 keeps a copy at a different
+  place than ours. In 006ed440, `mov eax, edi` before several jmps to the exit ends up once after the target
+  label (`Le83330`), and the jumps are retargeted to it. That is a common tail moved into the join, the
+  survivor rule in reverse. Our model keeps a copy in place, and survival counts a moved copy as deleted.
+- **0090e6a0**: 10 `mov` we delete, c2 keeps: a pair merged by our size rule that c2 refuses. The input that
+  decides it is not identified.
+- **007ff290 / 0064b6b0**: 17 jmp and 9 cmp that c2 deletes (jump threading or a compare merge).
+
+**update, round 12: what is left, and the restore airlocks** [C: MscSWPrepRestoreAirlocks 10ba10b0, MscShrinkWrap
+10b9fdc0, read 2026-12-13; F: the exit-jmp label condition]. The update misses at round 11 on `sym40` came to
+225 insertions lost in 30 functions. An anchor's group counts only if the whole group is right. By cause:
+- 95 in groups that differ only in jmps: the airlock chains;
+- 65 in shrink-wrap pops and pushes: 005b4340, 005bc0f0 and 00da1fc0, where c2 wraps nothing;
+- 28 in groups with the right operations in the wrong order;
+- 14 OPSIDEEFFECT;
+- 13 in 00c70e20's EH / aligned frame;
+- 4 x87;
+- 30 instruction fates, mostly x87 opcode choices from predicted GF numbers.
+
+Three rules came out of it:
+- `PEEP_UPDATE_MERGEBLK` (on). A register restored at a merge point (MscShrinkWrap's `merge` kind) gets a
+  restore block of its own. It is laid out just before the merge block, ends in a jmp to it, and the block
+  that fell into the merge block now jumps (TupMakeBranch(0x10, ..., TupInsertBefore) in
+  MscSWPrepRestoreAirlocks). Before, a merge at the exit was folded into the exit pops. 980 → 1,003.
+- `PEEP_UPDATE_AIRCHAIN` (on). MscSWPrepRestoreAirlocks makes one airlock (MscCreateAirlock) per restored
+  register and chains them. The pops all land in one block, and the other airlocks keep only their jmp. So a
+  restore of k registers there is k − 1 empty `jmp` blocks, then the pops and a jmp. The same holds for
+  restores at the start of an empty block. 1,003 → 1,031.
+- `PEEP_UPDATE_EXITJMP_LABEL` (on) [F]. The block before the exit jumps to the exit only when a label stands
+  between them. With none, the pops simply follow. 1,031 → 1,045.
+
+update `sym40` 16 / 16 functions (was 7 / 10), insertions 1,045 / 618 (was 980 / 572). The prologue /
+epilogue placement score (31 / 29 functions) is unchanged: the rules add jmps, not saves or restores.
+
+Still open: 160 insertions on `sym40`.
+- **The unwrapped functions, 67.** MscShrinkWrap skips the whole function when `bVar14` (personality not
+  DAT_10d0a150) holds and the block that the exit gotos (0x2c7) reach has no predecessor left once those edges
+  are taken out (10ba0166 → 10ba0646). That is, every way into the exit is an exit goto. The dump prints exit
+  gotos as `jmp` after MscFixOpexitGoto, so this cannot be read off the IL yet. It is the best candidate for
+  005b4340 / 005bc0f0 / 00da1fc0.
+- **x87 airlock jmps from the predicted GF form, 21.** These are two airlocks where c2 has one, or an airlock
+  after the wrong block (00b78880). The x87 interval on the true GF form has none of them.
+- **Order inside a group, 36.**
+- **Two-level restore chains, 4.** In 00d1f650, three registers are split two and one, not three in one
+  airlock. The sort in MscSWPrepRestoreAirlocks (by whether one register's restore block reaches the other's)
+  decides it.
+- **OPSIDEEFFECT, 14.**
+
+**update, round 13: the unwrapped functions, CmdPostspill, the GF numbers** [C: MscShrinkWrap 10b9fdc0,
+MscFixOpexitGoto 10b9fd50, MscSWGatherLiveness 10ba0850, RegSimpleAssignBody 10bda210, RegAssignSrcs /
+RegAssignDsts / RegAssign 10bda4a0..10bda7c0, CmdPostspill 10c25a90 (opt.md 7 item 5), read 2026-12-13].
+Each rule has a toggle, on by default. The numbers are fitted insertions (of 1,205, `sym40`) with that toggle
+alone off; with all on the score is 1,143.
+
+The exit-goto skip (10ba0166 → 10ba0646) is not what leaves 005b4340 and 005bc0f0 unwrapped. MscShrinkWrap
+calls MscFixOpexitGoto first, which only retargets each 0x2c7 branch to the exit label and keeps its opcode. The
+dumper names 0x2c7 `OPEXITGOTO` (it shows up in symh40's FinalFlowOpts section, made by FgAdjustJumpToExitGoto).
+No section of any `sym40` or `layall40` file, including the 49 sections in `sym40/raw`, has one. So `local_80`
+stays 0 and the skip never fires in a fitted function. No dump change is needed. The real cause is earlier:
+- `PEEP_SW_ESPCOPY`. MscSWGatherLiveness returns 0, and MscShrinkWrap then wraps nothing, when a copy (opcodes 1,
+  0x11f, 0x1fd, 0x17f, 0x181, 0x125, 0x189) reads esp into anything but the parameter frame register
+  (FUNC+0x60). That is `mov ecx, esp`, building an argument in place. 005b4340 and 005bc0f0 are the only
+  fitted functions with one. Every register is then saved in the prologue, and its restores go after
+  OPEPILOGSTART, not before the exit label. 005bc0f0 is now exact. 1,100 off.
+- `PEEP_UPDATE_POSTSPILL`. CmdPostspill, at the end of RegSimpleAssignBody, gives back a callee-saved register
+  that holds only an immediate candidate (`ebx=k0`) when the candidate's benefit is <= 2. The constant goes
+  back into each use, the load goes, and the register is no longer saved. Benefit is the uses whose other
+  operand counts in CmdSubCost, minus 1. The fitted cases with a register that holds only the constant are
+  005b4340 (ebx = 1, benefit 2, given back) and 00981220 (2, given back); 00587270, 00670370, 00c85540,
+  00d3a5a0 and 00d3ca90 have 6 to 29 and keep it. The threshold is immcand.md's, from probes. 1,123 off.
+- `PEEP_GF_CALL` (predict_gf). An x87 temporary live across a call goes to memory. The call kills every GF
+  register, so RegAssign finds none. Wrong GF operands fall from 94 to 18 on `sym40` (10,306 of 10,326 right);
+  on `symh40` 5,222 of 5,589 (was 5,205). Most of them followed from 00c70e20's t545 kept across `__CIsqrt`,
+  which shifted every later GF number by one; 00b783b0 and 00c85540 had the same case. Instruction fates go from 16,831 to 16,843; insertions are unchanged.
+- `PEEP_UPDATE_NOBLK`. The mapper runs on the flow graph MscShrinkWrap rebuilt (FgBuildFlowGraphMinimal,
+  FgFlowOpts). In it, Color's fall-through blocks and the blocks the clean-up left empty are gone. sim_update
+  therefore hands sim_x87map the predicted GF IL without its `B` lines, as the x87 interval's dumps already
+  are. `PEEP_UPDATE_EMPTYBLK` (used only with NOBLK off) drops just the empty blocks. Both off: 1,113.
+  NOBLK alone adds no insertion over EMPTYBLK, but it removes 00b78880's four extra airlock jmps.
+- `PEEP_UPDATE_SAVEORDER`. A shrink-wrap save at the start of the next block (`start` / `edge` kinds) comes
+  after the x87 code at the end of this block and after the airlock blocks laid out between them. This fixes
+  00b119f0, 00d05d90 and 00d1f650. 1,127 off.
+- `PEEP_FLEX_NEW`. MdmFlexParams makes a new OPSIDEEFFECT tuple for an arriving register parameter and frees
+  the load; it does not change the load in place. 1,139 off. (`PEEP_FLEX_ANYREG=1`, the same for scratch
+  registers, changes nothing.)
+
+update `sym40` 22 / 17 functions (was 16 / 16), insertions 1,143 / 631 (was 1,045 / 618). Chained `layall40` /
+`layallh40`: 21 / 16, 1,137 / 624. Prologue / epilogue placement: 34 / 30 functions.
+
+Still open: 62 insertions on `sym40`.
+- **Shrink-wrap, 24.** The frames: 00da1fc0 lacks its `sub` / `add` and 006ed440 has one too many (frame.md 4.9).
+  Then 0087deb0's four pops, which c2 puts at a later block, and single restores at merge points (00b78880,
+  008c44d0).
+- **OPSIDEEFFECT, 10.** A register parameter that arrives in a different register than the one it is loaded
+  into (008b10a0's `_self` in ecx copied to edi, 0090e6a0's `_t1003` in eax). The IL at this point does not
+  show the arriving register. TupAlloc's reuse of the freed loads by the prologue was tried (the last prologue
+  tuple takes the last freed load). It lost 3 and was removed.
+- **Order, 8.** 00d1f650's two-level restore chain (MscSWPrepRestoreAirlocks' sort).
+- **00c70e20, 13.** The EH / aligned frame.
+- **GF numbers, 18 operands.** A two-address x87 operation whose second source dies there in a lower GF
+  register (a coloured variable, or a temporary loaded from memory) takes that register; PEEP_GF_TIE gives it
+  the first source's. RegAssign's preference field (sym +0x30) is set only for copies, so the tie must come
+  from LoLinkRegs' link (RegAssignDsts reuses the register of a linked symbol it finds in RegMap). Which source
+  LoLinkRegs links is not read yet.
+
+**update, round 14: flex parameters, restores at a compare, chain groups, frame slots** [C: MdmFlexParams
+10c59460, MscSWRestoreAtEndOfBlock 10ba1ef0, MscSWPrepRestoreAirlocks 10ba10b0, LoLinkRegs / LoSrcToLink
+10c43840 / 10c43a70, read 2026-12-13; F: marked]. Each rule has a toggle, on by default. The numbers are fitted
+insertions (of 1,205) with that toggle alone off; with all on the score is 1,179 (round 13: 1,143).
+- `PEEP_FLEX_CODE` (with `--symtab`). MdmFlexParams as read. A parameter (k=5) is a candidate when it is named
+  once in the function (+0x35 clear; a second memory reference or its address sets it) and a copy loads it at
+  the entry. The walk takes the loads in order, at most four.
+  - A load into a register already in the walk's set is left alone. The set starts with ebp, plus eax for a
+    __chkstk frame, and gains every register a walked instruction writes. 0090e6a0's `_a4` into ebp is such a
+    load.
+  - Otherwise the parameter arrives in the load's own register. Two conditions apply: the register must not
+    be a callee-saved register written more than once, and eax..ebx take one from a budget of 3. The load
+    goes, and a new OPSIDEEFFECT stands in its place.
+  - Otherwise the parameter waits. After the walk each waiting one gets the first of eax, ecx and edx that is
+    not in the set it saw and that no parameter took (MdmAllocateFlexParam variant 1). The arrival gets an
+    OPSIDEEFFECT, and the copy stays and reads that register.
+  - This gives 008b10a0's `_self` in ecx (edi is written twice; eax went to `_t1004`) and 0090e6a0's `_t1003`
+    in eax.
+  - 1,172 off (round-13 rule); `PEEP_FLEX_WAIT=0` 1,173.
+  - Not modelled: MdmWillUseEbxConservative (an aligned frame takes ebx and one of the budget).
+- `PEEP_SW_ENDCMP`. MscSWRestoreAtEndOfBlock puts a restore at the end of a block that ends in a conditional
+  branch in front of the compare feeding it. Only when the compare .. branch reads a shrink-wrapped register
+  does it go right before the branch.
+  - The round-6 rule `PEEP_SW_ENDJCC` refused such ends when the compare reads no callee-saved register. That
+    rule is now off by default; with it back on the score is 1,169.
+  - This fixes 0087deb0's four pops and three other functions. 1,172 off.
+- `PEEP_UPDATE_CHAINGROUP` [F, 00d1f650]. In a merge-point restore chain, registers whose saves are at
+  different blocks restore in separate airlocks. The empty airlocks come first, then one airlock per group, and
+  the group saved earliest sits nearest the merge block. (MscSWPrepRestoreAirlocks orders the registers by
+  whether one's restore block is in the other's +0x15c set, and chains an airlock onto an earlier register's
+  when it is; the save-block grouping stands in for that set.) 1,171 off.
+- `PEEP_FRAME_K4` [F]. A local (k=4) left in memory needs a frame slot, unless some parameter is named only
+  once, which StackPacking can reuse. 00da1fc0 gets its `sub` / `add`; 008b10a0, 008c44d0, 00981220 and
+  00d1f650 stay frameless. 1,172 off.
+- `PEEP_FRAME_REGLOCAL`. With `--symtab`, a `_v_l` local named only in a register needs no slot (006ed440).
+  1,175 off. Frames (`sub` / `add` predicted) 40 of 40 / 37 of 40; with both frame rules off, 38 / 37.
+- `PEEP_GF_TIELOAD` [F] (predict_gf). The result of a two-address x87 operation keeps the first source's
+  register only when that source came from LoLinkRegs' copy. This is not the case when it came from a load: a
+  widened float variable (the `_fmov` writes `fcc`), or a temporary that lives in memory. In that case the
+  result takes the first free register. LoLinkRegs itself does nothing for a non-register destination when
+  X87MapGFxToSTx is on (`_Module+0x44c & 0x8000000`), so the tie is RegAssignDsts finding the source's
+  symbol still in RegMap.
+  - Wrong GF operands on `sym40` go from 18 to 6 (10,320 of 10,326); `symh40` 5,230 (was 5,222).
+  - Insertions are unchanged.
+
+update `sym40` 31 / 20 functions, insertions 1,179 / 663. Chained `layall40` / `layallh40`: 26 / 19,
+1,155 / 655. Prologue / epilogue placement: 38 / 34 functions.
+
+Still open: 26 insertions on `sym40`.
+- **00c70e20, 13.** The EH / aligned frame.
+- **Callee-saved registers that RegSimpleAssignBody gives to temporaries, 3.** In 008c44d0, ebp holds two
+  short temporaries (`lea ebp, ...`). They are not coloured in the IL at the entry, so the model does not save
+  ebp.
+- **TupAlloc reuse, 3.** In 008c44d0 a freed flex load becomes a prologue push.
+- **x87, 4; airlock jmps, 3.**
+- **GF numbers, 6 operands.** 00c85540's `_fcvt` result, which the dump reads under another name. 00d0abd0's
+  temporary across a call, which c2 keeps in GF0 and reloads.
+
+**update, round 15: a second fitted set** [C: StkSetStackAlignment 10bed0a0, MdmChangeTupSymAlign 10c58700,
+RdrReadProc's `_MaxMustAlignSize`, MdmDeterminePromoteAlign 10c58810, read 2026-12-13; F: marked]. Several
+round-14 rules were fitted on 1 to 4 functions, so this round adds a second fitted set, `sym40b`, instead of
+fitting `sym40` harder.
+- **The set.** 40 functions drawn from `work/c2model/lay150.txt`, the same branch-heavy Spore answer-key pool
+  that `laymove40` came from. Every function in `sym40`, `symh40`, `sp45`, `sp40lay`, `sph40lay`, `layall40` and
+  `layallh40` was excluded, leaving 110; 40 of those were chosen at random (seed 15). They were traced with
+  `work/c2model/symrun.sh` (`--symtab --symraw`, every pass) into `work/c2model/sym40b`; all 40 compiled.
+- **Before any change** (a second unseen measurement of the round-14 model):
+  - update: 25 of 40 functions; 10,150 of 10,295 instructions; 732 of 844 insertions (86.7%, against 88.4%
+    on `symh40`).
+  - GF operands: 7,709 of 7,900, 22 of 23 functions.
+  - Prologue / epilogue placement: 31 of 40, 130 of 157 places. Frames: 38 of 40.
+  - x87: 19 of 23; 356 of 366. flow: 36 of 40. finish: 38 of 40; 25 of 25. lgo: 25 of 40. final: 29 of 40;
+    12 of 19. color: 10 of 40; 135 of 392. (Color with the traced split IL needs the `regs --pieces` exports,
+    which `sym40b` does not have.)
+- **The round-14 [F] rules hold on `sym40b`.** With any one rule's toggle off, `sym40b` scores at or below
+  732; none scores higher.
+  - `PEEP_FRAME_K4`: 718 off (+14). `PEEP_UPDATE_EXITJMP_LABEL`: 720 (+12). `PEEP_SW_ENDCMP`: 728.
+    `PEEP_UPDATE_POSTSPILL`: 726. `PEEP_UPDATE_AIRCHAIN`: 724.
+  - `PEEP_UPDATE_CHAINGROUP`, `PEEP_FLEX_CODE` / `_WAIT`, `PEEP_UPDATE_SAVEORDER`, `PEEP_SW_ESPCOPY` and
+    `PEEP_FRAME_REGLOCAL` make no difference on `sym40b`: they are not tested there, but not contradicted
+    either.
+  - `PEEP_GF_TIELOAD` off: 86 wrong GF operands instead of 72 (+14 on `sym40b`).
+- **New rules** (on by default; fitted insertions on `sym40` / `sym40b` with that toggle alone off; with all on,
+  1,179 / 771):
+  - `PEEP_FRAME_K4ORDER` [F, 00f9bd00 / 00922570]. The once-named parameter whose slot StackPacking can give
+    to the local must be read before the local's first reference, so the two live ranges do not overlap. In
+    both functions the parameter is read after the local is stored, and both get a `sub esp`. 1,179 / 760 off.
+    Frames: 40 of 40 on both sets.
+  - `PEEP_SW_EQREST` [F, 00d5c720 / 010fd4c0] (MscSWEqualize, extended). When A's region holds B's, and both
+    have the same restores (not a merge-point restore block), B takes A's save. 00d5c720 saves ebp, esi and edi
+    together at block 2, not ebp / edi at block 4. The merge-restore case is excluded because 00d1f650 and
+    0090e6a0 keep their own saves. 1,179 / 766 off.
+  - `PEEP_UPDATE_EXITORDER` (00c893f0). The restores after the exit label belong to the exit block, so an x87
+    airlock laid out in front of the exit block comes before them. The same applies to round 13's block-start
+    saves. 1,179 / 765 off.
+  - `PEEP_UPDATE_EMPTYEXIT` (010635d0). A register saved in the prologue whose restore lands at the start of an
+    empty block that falls into the exit block gets no empty restore airlocks. The wrapped registers of
+    00c31d50 / 00d2f630 keep their chain. 1,179 / 767 off.
+  - `PEEP_UPDATE_EXITKEEP` (00b22bc0, 01156800). A jmp into the exit label that the clean-up deletes stays
+    deleted. MdmInsertEntryExit then makes a new jmp after the block's last live instruction, and the new jmp
+    reuses the freed tuple at line 0. The round-12 rule kept that jmp; that is only right when the jmp was
+    already at line 0, where a deleted-and-remade jmp looks kept. 1,179 / 763 off.
+  - Tried and dropped:
+    - A save at the end of a jmp-only block after the prologue going to the prologue (no effect once the
+      others were in).
+    - Saves at a multi-predecessor region entry going to the predecessors (1,119 / 736).
+    - A wider tie rule for the GF assignment (no change).
+- **Aligned frames: read, not modelled.** StkSetStackAlignment (10bed0a0) runs only when `FUNC+0xac &
+  0x20000000`. It then walks the canonical kind 3-6 symbols with `SYM+7 & 0x10` (must align) for the largest
+  `1 << (SYM+0x2c - 1)`. There is a second path: a function-attribute flag (`(*FUNC+0x88)+0xb3 & 0x80000`) gives
+  at least 8.
+  - The flag `FUNC+0xac & 0x20000000` comes from MdmChangeTupSymAlign (XMM block moves), RdrReadProc (the
+    reader's `_MaxMustAlignSize` > 4), PtInlProcessInstr / OtlScanFuncLeaves (a tuple naming such a symbol) or
+    PropagateFlags (an inlinee).
+  - On `sym40b` the `and esp, -16` of 00785500 is visible in the S lines: its `_t` locals have the bit, at
+    alignment 16.
+  - The `and esp, -8` of 00bb1200 and of `sym40`'s 00c70e20 is not visible. No symbol in any dumped pass has
+    the bit. The lifted source of 00bb1200 has no double or 8-byte local, so the flag comes from the reader or
+    the function attributes, which the trace does not show. (Corrected in round 23: it is double alignment,
+    decided inside Color, and FPColor's spill temps are the 8-byte locals.)
+  - The aligned prologue (`push ebp; mov ebp, esp; and esp, -N; sub`, every save in the prologue) is not
+    predicted. That costs 13 insertions in 00bb1200, and part of 00785500.
+
+update `sym40` 31 / `sym40b` 30 / `symh40` 22 functions (was 20), insertions 1,179 / 771 / 671 (was 663).
+Chained `layall40` / `layallh40`: 26 / 19, 1,155 / 655. Placement: 38 / 34 / 34 functions. Frames: 40 / 40 / 39
+(was 37 unseen). GF operands are unchanged.
+
+Still open on `sym40b`: 73 insertions.
+- **00785500, 39.** The x87 stack under pressure: six long-lived variables hold GF0-5. When the stack is full,
+  c2 moves the older temporary to memory and the model moves the newer. This is 72 of `sym40b`'s 191 wrong GF
+  operands, and the aligned /GS prologue.
+- **00bb1200, 13.** The aligned frame (above).
+- **RegSimpleAssignBody's own allocator.** It gives eax, ecx and edx, and ebp, to integer temporaries that
+  Color left without a register. 0113d5d0's ebp, saved with edi, costs 4; `sym40`'s 008c44d0 costs 3.
+- **Airlock jmps:** 00ac1dc0, 4.
+- **x87:** 00bb3c70, 3; 00c893f0, 2.
+- **Restores:** a merge restore in 00d5c720, 5; an end-of-loop restore in 010fd4c0, 2; 00ed9040, 1.
+
+**round 16: LateGlobalOptimize, the full x87 stack, scratch picks** [C: RegAssign 10bda7c0, RegFindPhysRegUse
+10bdacc0, RegSpill 10bdad70, RdrFinalCleanup 10bccd00, ExpandOpndEx 10c3cfc0, read 2026-12-13; regalloc.md 6 for
+the scratch picks; F: marked]. Fitted on `sym40` + `sym40b`; `symh40` stays blind. Each rule has a toggle, on
+by default.
+- **lgo** (`lgo_cleanssa`). Every lgo miss on both fitted sets was a deleted `mov` (10 on `sym40`, 16 on
+  `sym40b`). §11.2's effects are now modelled on a global value numbering over the flow graph:
+  - A copy gives its destination the source's value. Any other definition, and a call for eax / ecx / edx,
+    makes a new one.
+  - A store to a symbol kills the symbols that share its base: s193 is a byte of `_a8` (007ff290). A memory
+    store or a call kills the address-taken symbols.
+  - At a join, a location keeps its value only when every predecessor agrees. Fields (`s*`) are not
+    tracked.
+  - On that numbering, these are deleted:
+    - (a) A `mov` whose destination already holds the value: `mov ecx, esi` before a `this` call. A copy into
+      a different user variable (k=4) is kept (00d4e350).
+    - (b) A load from a stack symbol whose value a register holds stops reading it (CleanSsaMdIsRedundantLoad;
+      the opcode stays).
+    - (c) PpSsaDeadStores: a store to a temporary or local that no path reads before the next store. Not
+      address-taken, and no symbol based on it: SYM word 3 is zero. 00b29820's `_t1000` has a based symbol
+      and is kept; 00922570's `_t1002` has none and goes.
+    - (d) A store into a local aggregate nothing else names, and the loads that feed only it (00977830).
+  - `PEEP_LGO_TAILEXIT`: a tail call (a `jmp` to a function) gets an OPEXITGOTO after it (00665d30,
+    011f5270; the only two tail calls in the fitted sets).
+  - Agreement with the traced deletions: 25 of 26 found on the fitted sets, no false deletion. The one missed,
+    in 00b78880, is a store killed on one path.
+  - lgo functions exact, `sym40` / `sym40b`:
+    - with all rules on: 39 / 40
+    - `PEEP_LGO_CLEANSSA=0` (all of it off): 33 / 27
+    - `PEEP_LGO_DSE=0`: 37 / 36
+    - `PEEP_LGO_AGGR=0`: 39 / 39
+    - `PEEP_LGO_TAILEXIT=0`: 39 / 38
+  - Blind: `symh40` 34 to 36 of 40; `layallh40` 34 to 36.
+- **`PEEP_GF_SPILL`** (predict_gf). When no GF register is free, RegAssign looks for a register to spill.
+  RegFindPhysRegUse counts the tuples to each occupant's next read in the block. An occupant that is not read
+  again in the block is taken at once; otherwise the one read farthest away is taken. RegSpill puts that
+  temporary in memory, and the new temporary takes its register. The old model put the new temporary in
+  memory instead.
+  - 00785500 (six long-lived variables in GF0-5): wrong GF operands on `sym40b` go from 191 to 47.
+  - `sym40` is unchanged.
+  - Blind: `symh40` 5,230 to 5,498 of 5,589.
+  - update: `sym40b` instructions 10,152 to 10,256 and insertions +1; `symh40` (blind) 9,743 to 9,770.
+- **`PEEP_UPDATE_SCRATCH`** (`scratch_picks`). RegSimpleAssignBody's integer picks from the IL alone, as
+  regalloc.md 6 describes them:
+  - Ranges are per block. The busy set is the registers the range names, the physical registers live inside
+    it (a backward liveness), and the overlapping temps already placed. This stands in for
+    RegBuildGlobalConflict.
+  - Pick order: the preference, then the rotation over eax / ecx / edx, then first fit through esi, edi,
+    ebx, ebp.
+  - It agrees with about 70% of all traced integer picks; regalloc.md 6.5's `rasim scratch` replays them
+    exactly from a trace. It is used only for the callee-saved registers the update interval must save.
+  - This gives 008c44d0's and 0113d5d0's ebp, the only functions where a scratch pick brings in a
+    callee-saved register the function does not otherwise use. update 1,179 to 1,182 / 772 to 776; no other
+    function changes.
+- **The `and esp, -8` flag: not visible.**
+  - `--symraw` at the IL c1 hands over (`?MscRVOProcessFunc@@YIXPAUtagFUNC@@@Z`, 00bb1200) shows no symbol with
+    `SYM+7 & 0x10`. So RdrFinalCleanup / ExpandOpndEx never raise `_MaxMustAlignSize`, and
+    PtInlProcessInstr / OtlScanFuncLeaves have nothing to see.
+  - What is left is StkSetStackAlignment's second path. It needs `FUNC+0xac & 0x20000000` together with the
+    function-attribute bit `(*FUNC+0x88)+0xb3 & 0x80000`, and RdrReadProc copies both from c1's function
+    record.
+  - The trace dumps tuples and SYMs, not FUNC words, so seeing them needs a FUNC dump in the traced hook
+    (a DLL change, not made). (Corrected in round 23: no DLL change is needed, and this is not the cause.)
+
+update `sym40` 31 / `sym40b` 31 / `symh40` 24 functions, insertions 1,182 / 776 / 692. Placement: 38 / 35 / 36.
+Frames: 40 / 40 / 39.
+
+**round 17: Color from the model alone, a moved tail copy** [M: the colour mode's tuple matching; F: the final
+rule]. Fitted on `sym40` / `layall40` + `sym40b`; `symh40` / `layallh40` / `sph40lay` stay blind (scored only).
+- **`PEEP_COLOR_CHAIN=1`** (with `PEEP_COLOR_TRACE=auto`; `color_chain`). The colour interval takes Color's input
+  from the export (the IL at the first int Spillcosts pass and Color's entry IL), runs colorsim `--chain`
+  (regalloc.md 3.6.12; colorsim and `rasim pieces --step` used as they are, read-only), and feeds the chain's
+  last round and its int pops to `color_trace` in place of the traced last Spillcosts dump and pops. Nothing
+  after Color's entry comes from the trace. `sym40b` maps to `work/c2model/sp40b`.
+  - rasim gives every instruction a split round writes a fresh tuple; c2's TupAlloc hands freed tuples back, so
+    a remade enter-load / exit-save / jump usually lands on a tuple that was there before, often one of another
+    instruction (00c31d50: g1c's enter-load at the old tuple of `_a8`'s). `PEEP_COLOR_CHAIN_KEEP=lifo`
+    (default) replays a free list over the chain's rounds: each round's vanished tuples are pushed in IL order
+    and the fresh tuples, in creation order, take them from the bottom (`PEEP_COLOR_CHAIN_LIFO_ORDER=rev`;
+    `fwd` scored 21 / 18). `=1` instead pairs a fresh tuple with an unused entry tuple of the same opcode
+    between its kept neighbours (19 / 21); `=0` keeps them fresh (20 / 19).
+  - Scores, `layall40` / `sym40b` / `layallh40` (blind): 21 / 21 / 20 of 40, against 32 / 29 / 30 with the
+    traced split IL and 6 / 10 / 10 for the replay. colorsim `--chain` alone has every int pop exact in 26 / 21
+    / 22 (`sp40lay` / `sp40b` / `sph40lay`). Of the 26 on `sp40lay`, 21 colour exactly. In the other 5 the
+    chain's IL differs: an airlock `jmp` where c2 falls through (00d2f630, 007a3260), a piece typed 2004 where
+    c2 has 1004 (007a3260), or remade tuples the free-list replay places elsewhere (00c31d50, 00d65c40).
+  - Measured at colorsim / rasim 2b58f6a (their round 5), which another agent is still changing. At the start of the round the same mode, without tuple matching, gave 13 / 11 / 12, when the
+    chain had 24 of 40 exact pops. The scores move with that work. Results vary slightly with Python's hash
+    seed (insertions 363 or 368 on `layall40`); the numbers here are `PYTHONHASHSEED=0`.
+- **`PEEP_FINAL_CTM_FALLMOVE`** (round 17; replaced in round 18 by `PEEP_FINAL_CHM`, below) [F]. 006ed440, 0090e6a0 and 00981220 merge a one-instruction
+  common tail (`mov eax, edi`, `xor eax, eax`; 7 bytes with the jump) that FgDoCommonTailMerge's size rule as
+  read refuses (§7.2 of il_fg.md: 7 <= 20, no whole-block stop). In each, the label is one nothing falls into
+  (a `jmp` before it). c2 keeps the lexically first copy, moves it to just in front of the label, and sends both
+  jumps to it. Modelled only when no merge of the usual kind is left anywhere (0090e6a0 first merges a whole
+  third block into X3, then the xors). No code was read for it: neither FgTryTailMerge's loop nor
+  FgDoCommonTailMerge as read explains the move.
+  - final `sym40` 28 to 29 of 40, 13,511 to 13,521, insertions 18 to 20; `sym40b` 7,757 to 7,760. Blind:
+    `symh40` 33 to 34, 8,122 to 8,124, 8 to 9 of 22.
+  - Still open in the final interval (`sym40`, misses listed per function):
+    - 00b783b0, 9: the head merge.
+    - 00981220, 7: a 13-instruction chain that c2 builds from several copies and moves in front of the exit-pop
+      label. The model merges other pairs.
+    - 00d1f650, 3; 00af5b40, 3; 00b78880, 2; 008b10a0, 2.
+    - 00da1fc0, 00d65c40 and 0090e6a0, 1 each (0090e6a0's is a user label put in front of X3).
+
+**round 18: seed-independent colour chain; the head merges from the code** [C: FgTryCommonHeadMerge 10b30f00,
+FgDoCommonHeadMerge 10b31050, FgTryHeadMerge 10b2eb00, FgDoHeadMerge 10b2ef20, FgDoCommonTailMerge 10b307e0,
+FgTryTailMerge 10b2e1b0, FgDagFindStartTuple 10b31b30, DagBuildGraph 10b1be00, FgDoLateFlowOptsOnce 10b2ccf0;
+14.00 decompile, read 2026-12-13].
+- **PYTHONHASHSEED.** The default peepsim output was already the same under every seed (sym40, sym40b, symh40,
+  seeds 0 to 2). colorsim `--chain` is too, at a fixed commit. The variation was in `color_chain`'s free-list
+  replay. rasim numbers an airlock block's `jmp` from the block (`blk.tup + 0x08000000`), so it ties with the
+  instruction of the same number, and the tie fell to set iteration order. The sort now has a full key: the jmp
+  after the instruction (`PEEP_COLOR_CHAIN_JMPFIRST=0`; `=1` gives `layall40` insertions 369 against 374,
+  `sym40b` the same). This choice is fitted; c2's TupAlloc order for an airlock is not read. Seeds 0 and 1 now
+  give the same scores on all three sets (both tie orders). Measured against colorsim 5302847 plus its owner's uncommitted edits (chain pop-exact
+  28 / 23 / 23): `layall40` 21, `sym40b` 21, `layallh40` (blind) 22 of 40. The free-list replay against
+  `KEEP=0`: 21 / 21 / 22 against 23 / 19 / 21, so it no longer wins on every set.
+- **The round-17 move is FgTryCommonHeadMerge** (`PEEP_FINAL_CHM`, replacing `PEEP_FINAL_CTM_FALLMOVE`).
+  FgDoLateFlowOptsOnce calls it at a label right after FgTryCommonTailMerge does nothing (il_fg.md 7.3a); §7.4
+  had listed it without reading it. Despite the name, it matches tails:
+  - It runs only when nothing falls into the label: the first real tuple before it is an unconditional branch
+    or a return.
+  - For each pair of unconditional jumps to the label, in reference order (A, then a later B), FgDoCommonHeadMerge
+    walks back from both together, past labels, while FgMdInstrsMatch holds. There is no size test and no stop
+    at a call or branch.
+  - The first pair with a match merges. B's copy is unlinked and put in front of the label, behind a new label;
+    A's copy goes (TupRemoveRange); both jumps go to the new label.
+  - Why FgDoCommonTailMerge does not merge these tails: the size rule refuses them (7 <= 20), and J1's walk
+    never stops at a whole-block point, in either reference order (re-read).
+  - Why FgTryTailMerge does not either: its fall range does run back past the jmp in front of the label, but
+    DagBuildGraph makes every branch and label a control point. The only ready tail node is then that jmp,
+    which matches nothing.
+  - Same scores as the fitted rule on both fitted sets and on the blind set (sym40 13,521, sym40b 7,760, symh40
+    8,124). The modelled walk order differs from the fitted rule only in which pair merges first.
+- **FgDoHeadMerge moves the compare and the jcc** (`PEEP_FINAL_HM_JCC`; round 12 hoisted the fall copies).
+  FgTryHeadMerge moves the fall side's matched nodes to the head of the fall path. FgDoHeadMerge then moves the
+  compare and the jcc down below them: both after phase 1, the jcc alone after phase 2. The fall copies stay
+  where they are and the target's copies go.
+  - The instruction order is the same either way, but the dump is matched in order, so whichever side has fewer
+    tuples is what shows as moved. The model moves the compare and the jcc when there are more copies than
+    those two tuples, and hoists the copies on a tie (`PEEP_FINAL_HM_TIE=jcc`: sym40 13,519, sym40b 28 of 40).
+  - 00b783b0 is now exact: `push; push` above the `cmp`, `mov ecx, esi` between the `cmp` and the `jne`.
+  - 00d65c40 goes from 1 miss to 2: its copies were hoisted again by an earlier head merge in a chain, which
+    neither form models.
+  - final sym40: 13,521 to 13,523, insertions 20 to 22. sym40b unchanged. symh40 (blind) unchanged at 34 of 40,
+    8,124.
+- **00981220 stays open.** Five jumps reach the exit-pop label, from copies whose registers differ (eax and edx
+  swapped). c2's result is a cascade:
+  - first the `mov al, 1` copies merge, keeping 111's copy;
+  - then the 13-instruction chain of the 88 copy is kept, takes the 101 and 128 copies, and moves in front of the
+    label with their labels (L880dc, L8451c).
+  - The model takes another first pair, a common tail of 128 with 101. The reference-list order (rlex, lex,
+    addr) does not change that. The order of the first merges, which needs the list as TupAddToBranchList builds
+    it over the earlier passes, is what is missing.
+
+**round 19: what the chained scores lack; TupAlloc's lists in the colour chain** [C: TupAlloc 10bf0a00 (il_tuple.md 1),
+FgInsertAirlockBlock 10b28ed0, GrgAirlockEnterloads 10b59320, CmdInsertEnter 10c235c0, TupMakeBranch 10bf4850,
+ColProcessSplitGlobregs 10b11b20, FlagSplitAppears 10b129a0, RewriteSplitGlobregs 10b12d20; 14.00 decompile, read
+2026-12-13; T: the `sp40lay` / `sp40b` Spillcosts dumps].
+- **The update gap (`layall40` 26 against `sym40` 31) is the S lines, not an earlier model stage.** `layall40` and
+  `sym40` are the same 40 compiles; the IL text differs only in addresses (checked on all 80 files, the same
+  section list in each), and `layall40` was exported without `--symtab`. The five functions exact on `sym40` and
+  not on `layall40`:
+  - three frames (00587270, 006ed440, 00da1fc0): the frame rules need `k`, `base` (`_frN` fields) from the S lines;
+  - two MdmFlexParams cases (008b10a0, 0090e6a0): `flex_params_code` runs only with S lines;
+  - and 008c44d0 has one more miss.
+  `PEEP_SYMTAB=auto` (off by default) gives a directory without S lines each pass's S lines from the same function's
+  `sym40` / `symh40` file. Then `layall40` scores what `sym40` does in every interval (update 31, 1,182; lgo 39), and
+  `layallh40` (blind) what `symh40` does (update 24, 692; lgo 36). Nothing else in the model differs between the two.
+  To close the gap without the export, the frame and flex rules would need `k` / `base` predicted from the IL;
+  that was not tried.
+- **Airlock tuple order, from the code.** FgInsertAirlockBlock allocates the block tuple (TupAlloc, OPBLOCK) and, on
+  the fall path, its label (from the 56-byte list directly), then the `jmp` (TupMakeBranch). GrgAirlockEnterloads
+  calls CmdInsertEnter for each load after that returns (two leaves, then the instruction). So c2 makes the jmp
+  before the loads: `PEEP_COLOR_CHAIN_JMPFIRST` now defaults to 1. With the per-size lists below a jmp (BRANCH,
+  60 bytes) never takes a load's tuple (INSTR, 48), so the tie no longer changes any score (0 and 1 the same on all
+  three sets).
+- **Which tuples c2 reuses in Color's rewrite.**
+  - RewriteSplitGlobregs renames each reference in place (the leaf's `+0x1c` = the piece). An instruction that stays
+    keeps its tuple; only CmdInsertEnter's reloads and the airlock blocks are allocated.
+  - TupAlloc pops `TupSizeFreeList[size]`, then `[size + 4]`. Every reuse in the traced Spillcosts dumps is
+    between tuples of the same size (`layall40`: 236 of 236 reuses in the colour passes).
+  - The freed tuples that come back are mostly those of the pass just before (152 of 236 on `layall40`), the rest
+    from 2 to 15 passes back. (A tuple freed and reused within one pass looks kept in the dumps, so that case
+    can't be counted.)
+  - Most new tuples in c2's own dumps (407 of 643 on `layall40`) are addresses never shown before:
+    tuples allocated and freed between two dumps sit on top of the list. So even replayed over c2's own IL, a
+    per-size LIFO places 293 of 643 tuples.
+  - FlagSplitAppears frees the dead enter-loads: the split blocks in list order, each from its last tuple back.
+    That is the push order now (`PEEP_COLOR_CHAIN_LIFO_ORDER=blkrev`). The lists outlive a round
+    (`PEEP_COLOR_CHAIN_PERSIST=1`) and a round frees before it allocates (FlagSplitAppears runs before
+    RewriteSplitGlobregs; `PEEP_COLOR_CHAIN_FREE=after` is the other order).
+  - Tried and dropped: matching a fresh instruction to the vanished one of the same opcode between the same kept
+    neighbours (as an in-place rename): `layall40` 19, `sym40b` 21.
+- **Scores** (colorsim e8ad24f, chain pop-exact 28 / 23 / 23), `layall40` / `sym40b` / `layallh40` (blind):
+  - the replay now: 25 / 20 / 21 of 40 (insertions 390 / 372 / 283);
+  - `KEEP=0`: 23 / 19 / 21 (392 / 373 / 284);
+  - the round-18 replay (one list, IL order reversed, `SIZE=0 LIFO_ORDER=rev JMPFIRST=0`): 21 / 21 / 22 (379 / 371 / 278).
+  - Other push orders: IL order (`fwd`) 25 / 19; reversed (`rev`) 21 / 21.
+  - The replay is now at least as good as `KEEP=0` on all three sets in functions. It is not better than the
+    round-18 order on `sym40b` or `layallh40`. `PYTHONHASHSEED` 0 and 1 give the same scores.
+
+**round 20: the S-line fields predicted from the IL** (`PEEP_SYMTAB=model`, `symtab_model`; off by default).
+- **Fields the rules read.** The frame rule (`frame_kind`) reads `k` (4 and 5) and `base` (a `_frN` field; the
+  base's name for reference counts; `base = -` for a parameter's own slot), and uses "S lines present" as the gate
+  for FRAME_REGLOCAL. MdmFlexParams (`flex_params_code`) reads `k = 5`, gated on S lines present. The scratch rule
+  (`_scr_is_tmp`) reads `k = 3` and `home`. lgo reads `k`, `base` and `raw` word 3. No rule reads `homed`, `size`,
+  `w10` / `w14` or `b36`.
+- **The prediction.**
+  - `k` from the name: `_aN` 5, `tN` 3, `_g_` / `__real@` / externals 7, `kN` d, else 4.
+  - A `_tN` or `_self` whose first reference reads it before anything writes it is 5: a parameter the front end
+    renamed, as in 008b10a0.
+  - `home` is set for k 5 and for a name that some instruction uses without a register (`tN` never).
+  - `base` is `-`. raw word 3 is not predicted, which keeps lgo's dead-store test off, as without S lines.
+  - Skipped: `s0` (a branch's target), `pasN`, `regset`, `cc`.
+- **Fields right**, against the dumped S lines at dop2_CodegenUpdate's entry, `sym40` / `sym40b`:
+  - `k` 12,305 of 12,402 / 7,972 of 8,030. The misses are mostly `sN` fields of globals (7) or parameters (5),
+    predicted 4, and 17 `_tN` predicted 5.
+  - `home` 12,043 of 12,402 / 7,805 of 8,030. The misses are mostly 348 / 224 `tN` that do have a home.
+  - `base` 11,454 of 12,402 / 7,450 of 8,030 (`tN` and `sN` fields, not predicted; with `PEEP_SYMTAB_SN_BASE=_fr`,
+    update fell to 24 on `layall40`, measured before the `s0` / `pasN` exclusions).
+- **update with the predicted fields:** `layall40` 29 of 40, 1,175 (26 without S lines, 31 with the dumped ones);
+  `layallh40` (blind) 24 of 40, 692 (19 / 24). lgo stays at 36 / 36.
+- **Still missing on `layall40`:** 007ff290 and 00d3ca90 get a frame they do not have. Each has an `sN` field of a
+  parameter (`s13`, base `_a4`, k 5) left in memory, which the model takes for a local. Predicting `base` for `sN`
+  needs the field's parent, which the IL at this pass does not name.
+
+**round 21: the fields from the earlier passes** (`symtab_history`; `PEEP_SYMTAB=model`, still off by default).
+Each export holds every pass from the first FgCoalesceLabels on, so the model now reads the passes up to the one it
+predicts (`pair` hands each IL its file's sections). `PEEP_SYMTAB=modelonly` ignores dumped S lines, so `sym40` /
+`sym40b` can be scored on the model alone.
+- **What the S lines say about fields.** Almost every `sN` is a field (515 of 523 at dop2_CodegenUpdate on `sym40` +
+  `sym40b`). The parents are `_v_lN` aggregates (176), globals (102), `_frN` (99), `_tN` scalars (81), parameters (29)
+  and a few others.
+  - Raw word 3 is the head of the list of symbols based on this one. It stays set after the field leaves the IL
+    (00b29820's `s9` is gone by LateGlobalOptimize; `_t1000` still has it).
+  - A `_tN` parent with a narrower or retyped field is mostly a view: `_t1043:1004` written, then read as
+    `s139:2002`. The field's key is often the parent's plus one (15 of 102), but not reliably.
+  - The parent is not named next to its field in the IL: 479 of 523 fields are already there in the first dumped
+    pass. So the brief's "`[_a4+off]` in an earlier pass" does not occur.
+- **Rules** (all [F], fitted on the dumped S lines of `sym40` / `sym40b`):
+  - H1 `PEEP_SYMTAB_REPL`: a field that first appears in the same operand of the same instruction (same tuple, same
+    line; or, for a reused tuple, the dropped instruction of that line) where the pass before named a local or
+    parameter has that parent. Example: 008c44d0's `s568` for `_t1196`; 00b78880's `s1693` for `_t1264`. Right in
+    12 of 12.
+  - H2 `PEEP_SYMTAB_VIEW=1`: a field first read (not written, not address-taken) right after an instruction in the
+    same block, with no call between, that writes a local or parameter of another size or the other float / integer
+    class, is a view of it. Right in 120 of 136. A window of 3 gets 144 of 180.
+    - Tried and dropped: `PEEP_SYMTAB_VIEW_ALL` (any read, not only the first): 136 of 189, no score change.
+  - H4 `PEEP_SYMTAB_UNPLACED`: when some written field has no parent found, any `_v_l` / `_fr` / ... local may
+    be its parent, so their raw word 3 stays unknown (lgo's dead-store test off for them).
+    - `_tN` locals are included only when such a field is read before it is written (`PEEP_SYMTAB_UNPLACED_T=read`;
+      `=1` always, `=0` never). That is 00670370's `s134`, a view of `_t1011` one block back.
+    - Of the 369 unplaced written fields (at LateGlobalOptimize, counting every pass so far), 177 belong to `_v_l`
+      and 74 to `_fr`; only 19 to `_tN`.
+  - Raw word 3 is 1 for a parent found by H1 / H2, unknown under H4, and 0 otherwise for k 3 / 4.
+  - H5 `PEEP_SYMTAB_FIRST`: the renamed-parameter test (round 20) uses a `_tN`'s first reference in the first
+    dumped pass. A later pass's IL order can put a read first: 006433a0's `_t1006` was taken for a parameter at
+    LateGlobalOptimize, which kept its dead store.
+  - H6 `PEEP_SYMTAB_ANYBASE`: a written field with no parent found gets base `*`. Then:
+    - in lgo, a store to it ends what CleanSsa knows of every parameter and non-`_t` slot. 007ff290's `s193` is a
+      byte of `_a8`, so the later load of `_a8` is not redundant. Kept off `_tN`: 006433a0's `s17` (a byte of `_a12`)
+      must not kill `_t1006`.
+    - in `frame_kind` (`PEEP_FRAME_ANYBASE`), it is no frame local: it lives in its parent's slot, and the
+      parent's own references decide. This covers 007ff290's `s13` (a byte of `_a4`), 00667c80's `s22` (a byte of
+      `_a8`) and 011f5270's `s33` (a global's field that is written).
+  - H3 `PEEP_SYMTAB_GLOBAL` (off): a field that no pass writes is a global's (k 7). There is no score change, and
+    k gets 13 worse on `sym40` and 15 better on `sym40b`.
+  - Globregs' `s33 <- s33` enter loads do not count as writes.
+- **Fields right** at dop2_CodegenUpdate's entry, `sym40` / `sym40b` (round 20 in brackets):
+  - `k` 12,320 of 12,402 / 7,972 of 8,030 (12,305 / 7,972);
+  - `home` 12,043 / 7,805 (unchanged);
+  - `base` 11,468 / 7,460 (11,454 / 7,450). Fields alone: 20 of 300 / 12 of 223 exact (6 / 2). A `*` counts as
+    wrong.
+  - raw word 3 10,617 of 12,402 / 7,129 of 8,030 right, 1,101 / 535 unknown, 684 / 366 wrong (round 20: all
+    unknown). The wrong ones are mostly `tN` temporaries with a `tN` field (652 / 355), a byte view of a register
+    temporary, which lgo never treats as a slot.
+  - At LateGlobalOptimize's entry, `k` is 9,370 of 9,465 / 5,539 of 5,604 (round 20: 9,094 / 5,392; H5).
+  - On the slots lgo's dead-store test looks at (k 3 / 4 locals stored by a `mov`, not address-taken), raw word 3
+    is right for 52 of 88 / 41 of 55, unknown for 33 / 13, and wrong for 3 / 1.
+- **Scores**, with the model against the dumped fields:
+  - update: `layall40` 31 of 40, 1,182 of 1,205, the same as `PEEP_SYMTAB=auto`; `sym40b` without its S lines 31,
+    776 of 844, as with them; `layallh40` (blind) 23 of 40, 685 of 750, against 24 of 40, 692 of 750 dumped.
+    Round 20's model had 24 there.
+  - lgo: `layall40` 38 of 40, against 39 dumped; `sym40b` 40 of 40, as dumped; `layallh40` (blind) 35 of 40,
+    against 36 of 40 dumped. Round 20's model had 36 there.
+  - Every other interval scores the same with the model as with the dumped fields on `layall40`.
+  - The model matches the dumped fields on update but not on lgo, so `PEEP_SYMTAB` stays off by default. Defaults
+    are unchanged: `layall40` update 26, lgo 36; `sym40` 31 / 39. `PYTHONHASHSEED` 0 and 1 give the same scores.
+- **Still missing with the model.** On the fitted sets, 0064b6b0's `s8`: a byte of `_t1010`, written before
+  `_t1010` is first set and read right after it. Its first reference is a write, so H2 and H4 leave `_t1010`'s
+  raw word 3 at 0, and lgo deletes a store c2 keeps.
+  - Turning off one rule at a time (`sym40` / `sym40b` modelonly): H1 off drops lgo to 37 / 40; H2 off 37 / 40;
+    H4 off 36 / 38; H5 off 38 / 39; H6 off update 30 / 30 and lgo 37 / 40.
+
+**round 22: c1's symbol table as input** (`PEEP_SYMTAB=first`, `symtab_first`; off by default).
+Round 21's held-out drop (update 23, lgo 36 to 35) showed that the fitted parent rules don't generalize. They
+should not be needed: c1 makes the symbols, their kinds, the fields' parents and the based-on lists, so these are
+c2's input, not its decisions. `first` takes the S lines of the first dumped pass as given. Every export starts at
+FgCoalesceLabels; none of the 80 has a MscRVOProcessFunc section. `layall40` / `layallh40` take that one section's S
+lines from `sym40` / `symh40`. The model then predicts only what c2 makes or changes later.
+- **What c2 changes** between the first pass and dop2_CodegenUpdate's entry (`sym40` / `sym40b`; 12,479 / 8,093
+  symbols there):
+  - New symbols: 5,770 / 3,458 `tN` (c2's temporaries; it also reuses their numbers, so a `tN`'s first-pass line is
+    often another symbol: size 4 becomes 8 for 621 / 311), 97 / 92 others and 37 / 7 `sN`.
+  - Named symbols:
+    - `k` 23 / 27, all `_self` 5 becoming 4;
+    - `base` none;
+    - raw word 3 set by a view c2 makes: 26 / 2;
+    - `home` cleared for 892 / 483 `_t` locals;
+    - `b36` and the `f` flags change widely.
+  - The rules don't read `homed`, `b36` or `f`. So what c2 decides that the rules do read is small: its own
+    temporaries, the fields it makes, and `_self`'s kind.
+- **The prediction.**
+  - A named symbol (not `tN`) in the first pass takes `k`, `base` and the raw words from there
+    (`PEEP_SYMTAB_FIRST_FIELDS=k,base,raw`). `home` stays the model's, since c2 clears most first-pass homes. With
+    `home` taken too, it is right for 11,096 instead of 12,043, and the scores are the same.
+  - `_self`'s `k` stays the model's (`PEEP_SYMTAB_FIRST_SELF=model`; `first` loses one update function on `sym40b`).
+  - `tN` and symbols first named later come from round 20's model plus H1, which places the fields c2 makes in
+    place of a name (008c44d0's `s568`, 00b78880's `s1693`). H1 is the only round-21 rule still needed: with it off,
+    lgo drops to 37 / 40. H2-H6 change no score here, so they default off under `first` (still on for `model`).
+  - `PEEP_SYMTAB_FIRST_VIEWS` (raw word 3 also set when H1 finds a later field) changes no score.
+- **Fields right** at dop2_CodegenUpdate's entry, `sym40` / `sym40b` (round 21 `model` in brackets):
+  - `k` 12,393 of 12,402 / 8,030 of 8,030 (12,320 / 7,972);
+  - `home` 12,043 / 7,805 (unchanged);
+  - `base` 11,729 / 7,664 (11,468 / 7,460); fields alone 281 of 300 / 216 of 223 (20 / 12);
+  - raw word 3 11,387 / 7,402 right, 133 / 99 unknown, 882 / 529 wrong. The wrong ones are mostly the
+    `tN` views of `tN` that c2 makes (652 / 355 at round 21's count).
+  - At LateGlobalOptimize: `k` 9,443 of 9,465 / 5,597 of 5,604, `base` 8,678 / 5,178, raw word 3 8,568 / 5,037 right.
+  - On the slots lgo's dead-store test reads, raw word 3 is right for 74 of 88 / 45 of 55, unknown for 7 / 4, and
+    wrong for 7 / 6 (all dumped 1, predicted 0; they don't change a score).
+- **Scores, `first` against the dumped fields:**
+  - update: `layall40` 31 of 40, 1,182 of 1,205; `sym40` 31; `sym40b` 31, 776 of 844; `layallh40` (blind, scored
+    once) 24 of 40, 692 of 750. All the same as with the dumped fields.
+  - lgo: `layall40` 39 of 40; `sym40` 39; `sym40b` 40; `layallh40` 36 of 40 (instructions 8,301 of 8,307, against
+    8,302 dumped). The function counts are the same as with the dumped fields.
+  - `PYTHONHASHSEED` 0 and 1 give the same output. Defaults are unchanged: `PEEP_SYMTAB` unset gives `layall40`
+    update 26 and lgo 36.
+
+Still open on `sym40b`: 68 insertions.
+- 00785500's x87 code after the GF fix, and its aligned /GS prologue.
+- 00bb1200's aligned frame, 13.
+- Airlock jmps: 00ac1dc0, 4.
+- Restores: 00d5c720 and 010fd4c0.
+- GF: 47 operands in 00785500, mostly the tie of a `fsub` result.
+
+**update, round 23: aligned frames** (`frame_aligned`, `PEEP_UPDATE_DALIGN`, on) [C: regalloc.md 3.6.12 round 13;
+the frame layout read from the traced dumps]. Fitted on `sym40` / `sym40b`; `symh40` scored once.
+- **Not attribute bits.** `c2trace.py il --funcraw` (tracer.md) reads the FUNC flags with no DLL change. In
+  00bb1200 and 00c70e20 the must-align flag and the attribute bit 0x80000 are both clear. Their
+  `and esp, -8` is CmdSetDoubleAlignFlags' double alignment (flags2 0x180, frame alignment 8, set inside Color),
+  not StkSetStackAlignment's second path, as rounds 15 and 16 supposed. 00785500's `and esp, -16`
+  is the must-align flag, as read there.
+- **The rule.** A function is aligned when `tools/dalign.py` predicts double alignment or the must-align flag
+  for the export of the same compile (`COLOR_TRACE_DIRS`). Its update interval then:
+  - prologue `push ebp; mov ebp, esp; and esp, -N`, then `sub` (or the __chkstk pair), the /GS cookie, and the
+    saves;
+  - epilogue: the restores, the /GS check, then `mov esp, ebp; pop ebp` instead of `add esp`;
+  - nothing shrink-wrapped (every save in the prologue, every restore after OPEPILOGSTART), and no flow clean-up
+    (MscShrinkWrap does not run; the jumps to the next block stay, and no jmp to the exit label is made).
+- **Scores** (update, functions; insertions): `sym40` 31 to 32 (1,182 to 1,195 of 1,205), `sym40b` 31 to 32
+  (776 to 806 of 844), `layall40` 31 to 32. 00c70e20 and 00bb1200 are now exact. `symh40` (blind, once) 24 to
+  25 (692 to 705 of 750; 01200ab0 must-aligned). Earlier instructions: `sym40b` 10,256 to 10,260, `symh40` 9,770
+  to 9,780.
+- **Still open:** 00785500's /GS cookie (`mov xor mov` / `mov xor call`): frame_kind sees no `$GSCopy`, and its
+  x87 code.
+
+**update, round 24: /O1 ebp frames** (`frame_ebp`, `PEEP_UPDATE_EBPFRAME`, on). At /O1 InitialSplitPoints takes ebp
+away on its cost / benefit test (regalloc.md 3.6.12 round 14), and the function gets an ebp frame:
+`push ebp; mov ebp, esp; sub`, the saves, ..., the restores, `leave` (`pop ebp` without locals). Shrink-wrapping
+still runs (`PEEP_EBPFRAME_NOSW=1`, no wrapping, is worse: 293 against 455). On `sym40b_o1` (the 40 `sym40b`
+functions at /O1) update goes from 0 to 5 of 40, insertions 248 to 455 of 620. /O2 sets are unchanged (`sym40` 32,
+`sym40b` 32). `PEEP_EBPFRAME_NOJMP=1` (no jmp to the exit label in an ebp frame; off, not yet understood) gives
+18 of 40, 492.
+
+**final, round 11: the rest of FgDoLateFlowOptsOnce** [C: il_fg.md 7.2, 7.3, 7.3a; the rule choices
+marked F were fitted]. Each rule has a toggle that is on by default. The numbers are fitted instructions out
+of 13,559 with that toggle alone off; with all of them on the score is 13,511.
+
+FgDoCommonTailMerge corrections:
+- `PEEP_FINAL_CTM_SWAP2`: when only J2's FgTailMergeWithoutCheck accepts, the roles swap and J2's copy goes
+  (13,484 off).
+- `PEEP_FINAL_CTM_REFORDER=rlex` [F]: the label's references in reverse lexical order, retargeted jumps last
+  (13,505 with `lex`). This matches il_fg.md 7.5's 14.00 test.
+- `PEEP_FINAL_CTM_EXIT`: jumps to the label in front of OPEPILOGSTART are exit gotos (opcode > 0x272) and are
+  not merged (13,499 off). This fixes 00c70e20's 12 over-merged x87/call instructions.
+
+New passes:
+- `PEEP_FINAL_HEADMERGE`: FgTryHeadMerge as a two-phase DAG head match, as in il_fg.md 7.3a: above the
+  compare, then above the jcc. The fall side's copy moves and the target's copy is deleted (13,496 off). This
+  fixes 00d65c40.
+- `PEEP_FINAL_CROSSJUMP`: FgCrossJumpRemove's two rewrites (13,507 off). The destination is compared by
+  register number.
+- `PEEP_FINAL_CMPMERGE`: FgCompareMerge forward. The same compare after the jcc, past non-interfering
+  instructions and unnamed labels, is deleted; the second jcc goes too if its condition is the same
+  (13,506 off). This fixes 007ff290, 00b783b0, 00b29820 and 00d05d90.
+- `PEEP_FINAL_CMPTARGET`: FgCompareMerge's target half. The jcc is retargeted past the same compare at its
+  target (13,509 off).
+- `PEEP_FINAL_DEADAFTER`: FgRemoveDeadCodeAfterBranchOrReturn up to a label something still names: a jump
+  target, a switch case, a `$` label or a user label (13,498 off).
+- `PEEP_FINAL_THREAD`: a label followed by a jmp passes its references on (13,508 off).
+- `PEEP_FINAL_DAG_USERLABELS`: FgDagMoveUserLabels. A user label in front of a matched jump-side node of
+  FgTryTailMerge goes in front of the kept copy (13,508 off).
+- The iteration cap went from 17 to 80 (`PEEP_FINAL_ROUNDS`); 17 gives the same scores.
+
+Scorer: `PEEP_SCORE_MOVED=1` (off by default, so default output is unchanged) scores an earlier instruction
+found out of order as `moved:<op>` instead of a deletion plus an insertion. The insertion denominators drop
+from 47 / 22 to 16 / 5, and the fates hardly change (13,509).
+
+Final: 28 / 33 functions (was 18 / 29), 13,511 / 8,122 instructions. With all the round-11 toggles off
+(`PEEP_FINAL_CTM_REFORDER=lex`, `_CTM_EXIT=0`, `_CTM_SWAP2=0`, `_CMPMERGE=0`, `_CMPTARGET=0`, `_DEADAFTER=0`,
+`_HEADMERGE=0`, `_CROSSJUMP=0`, `_DAG_USERLABELS=0`, `_THREAD=0`, `_ROUNDS=17`), the model gives round 10's
+18 / 29 again.
+
+Still open, from fitted misses only (48 instructions):
+- **A merged tail's kept copy moved to fall into the jumps' target** (00981220: 28; 00d1f650: 4; 006ed440: 2;
+  0090e6a0: 2). The survivors are the right tuples, but c2 places them just before the target label (for
+  example `L new: xor eax, eax; L exit: _epop`), and the jumps go there. That is not in FgDoCommonTailMerge,
+  FgRelocateLabelsForMerge or TupRemoveRange as read. FgTryTailMerge's label handling (10b2e1b0, its node
+  loop moves label nodes to the target label) is the next place to read.
+- 00b783b0 (6): a head merge across a user label, where c2 also drops the `cmp; jne` above it.
+- 00b78880 (3): a `mov ebx, [v]` at a loop exit and at the loop head, merged out with a jmp.
+- 00af5b40 (2): FgCrossJumpRemove's memory variant with an x87 `fstp` (the model excludes x87).
+- 008b10a0 (1): a `test` at a label after FgCompareMerge's target half.
+- 00da1fc0 (1): FgCompareMerge deletes a compare that c2 keeps.
+
+**Symbol lines (round 9; `c2trace.py il --symtab`, tracer.md; `sym40` / `symh40`).** The `S` lines are read by
+`symtab()`; `frame_kind` now also gives a frame when an operand left in memory (or a memory operand's base) is a
+field of a frame aggregate (`base=_frN`, `PEEP_SYM_FRAME`). That finds 00587270 (`s11`, `s12`, `s161` are fields
+of `_fr0`). Frame (a slot at a negative home in the `S` lines of `dop2_PostCodegenFlowOpts`, which are only valid
+there, after StkStackAlloc) predicted from the IL at `dop2_CodegenUpdate`: 38 of 40 fitted, 38 of 40 unseen (37 /
+37 from names alone). Left:
+- 006ed440: an EH function with no slot.
+- 00da1fc0: its named local `_t1008` (k=4, `f=8.2.0`, in memory) gets slot -4. Four frameless functions have
+  locals with the same flags in memory (008b10a0, 00981220, 00d1f650, 008c44d0). Those locals get positive
+  homes after the pass (008b10a0's `_t1008` at +8, `_a4`'s slot), or none. StackPacking puts them in a dead
+  parameter's slot, so the rule needs the parameters' and locals' lifetimes (frame.md 4.9 / c2slots, not mine).
+
+The frame size is in the same later `S` lines (the lowest home), not in the earlier ones. The `sub esp, N` operand
+is not scored. No other update or color rule needed the storage class: the round-5 GF memory rule and the
+round-7 reload rules key on names that the dumps already carry.
+
+**color (allocation; replayed)**: the simulator reads which names share a register from the later IL (Color's
+choice) and predicts what follows: OPENTERLOAD of a constant k is deleted when a later mention of k shows the
+immediate, else it becomes `mov`; OPENTERLOAD / OPEXITSAVE of a variable becomes `mov` (`_fmov` for floats) when
+the variable has a register at its next mention in the block, else it is deleted; a `lea` folded into its use
+(FoldTooCheapDefs) is deleted; a copy between two webs that got one register is deleted. Left: all 414 / 359
+insertions (Color's split moves and edge blocks: about 147 `mov`, 37 `_fmov`, 58 `jmp; jmp` pairs fitted), and 78
+fates (enterloads kept or dropped against the prediction). This is a replay of the allocator, not a model of it
+(regalloc.md is the allocator).
+
+**color, round 7: the split code from Color's result** [rules: regalloc.md 3.6.10 items 6-8 (RewriteSplitGlobregs,
+GrgAirlockEnterloads, C); their use on the later IL's registers: M]. `color_reloads` walks the flow graph to a
+fixpoint with, per IL name, the register holding it: a def sets it to the register the later IL gives the
+destination (none = memory), a use in register r sets it to r, another name defined into r (unless the instruction
+is a copy whose source is also in r: both names are there) or a fixed register written (`rep.movs`), and `call`
+for eax/ecx/edx, clear it; names are the later IL's (SubsumeGlobregs' merges show there), registers by family
+(`al`/`ax`/`eax`). At the block entry the predecessors' states meet (differing = unknown). Then:
+- **Reload before a use** (item 7: a use no piece reaches gets a new piece and an OPENTERLOAD, RewriteAsReal makes it
+  a move): a use the later IL shows in register r while the name is not in r gets a `mov` (`_fmov` for a float)
+  just before the instruction; also a use of a name the earlier IL does not have (a new piece), even with no
+  register (`PEEP_COLOR_RELOAD`).
+- **Reload on an edge** (item 8): when the predecessors disagree at the block's first mention of the name, each
+  predecessor with one successor that does not hold it in r gets the reload before its branch; each with several
+  gets an **airlock** block linked just before the block: the layout predecessor that fell into the block gets a
+  `jmp`, then per airlock the reloads and a `jmp` (`PEEP_COLOR_AIRLOCK`; +2 / +12 insertions).
+- **Exit-save**: a def into a register whose value some reachable use reads from memory (a use left in memory or a
+  reload) before the next def gets a store right after it; not for enter-loads (`PEEP_COLOR_STORE`; +7 / +9).
+- **Fates**: a dead OPENTERLOAD (the name not read before its next write) is deleted (item 6, `PEEP_COLOR_DEAD`);
+  an OPENTERLOAD whose next mention in the block the later IL shows under another name (a split piece left in
+  memory) stays as a move (`PEEP_COLOR_PIECE`; enter-load fates 805 of 849 fitted, 475 of 507 unseen, was 796 /
+  471).
+- Left out: `k` names (every constant web is `k0`; the value comes from the last OPENTERLOAD on the path), s-names
+  never written (a word or byte view of a dword web: `ax=s128` is the low half of `_t1029`, and the IL does not say
+  of which), `__real` constants in GF registers (their OPENTERLOADs are in the earlier IL already).
+
+Insertions 87 of 414 fitted, 74 of 359 unseen (round 6: 0 / 0); functions 6 / 10 of 40. **What is left, and what
+the IL lacks.** `tools/splitsim.py` (856 of 873 split points on `work/c2model/sp45`), `colorsim.py` and the
+regalloc.md 3.6.5 rules decide **which webs are split and where** from inputs the `layall40` dumps do not carry:
+per-block live-in / live-out / present sets of each web (splitsim's `B` lines), the web records (number, colour,
+first and last range block: `R` lines; the record numbers also fix the reload order, 3.6.9), the reason for each
+split (force1 / forceair / isp / nbr: `decisions`), and colorsim's priority inputs (nrefs, benefit, PREFs, nEnter,
+defOrd, neighbours, from `colorin.py` on a `--spilldumps` export). None of the 40 `layall40` functions is in a
+traced export here (sp45, ms*, h2s hold other functions), so splitsim / colorsim cannot be run on them: what
+round 7 does is their output rules (RewriteSplitGlobregs, GrgAirlockEnterloads) applied to the registers the later
+IL shows. The misses this leaves: (1) **empty airlocks** (`jmp; jmp` with no reload, 57 fitted): the airlock's
+reloads were of pieces RewriteAsReal later deleted (constant webs left as immediates, pieces in memory), so which
+edges get one depends on piece liveness, not on registers; a `k`-live-into-the-target test separates nothing
+(97 of 513 critical edges with an airlock had k live in, against 416 without). (2) Reloads at a reused tuple
+address: c2 deletes the old OPENTERLOAD and its new reload takes the freed address with another line, which scores
+as a deletion plus an insertion (6 fitted). (3) Constant reloads `mov r, imm` (23) and memory-to-memory moves into
+a new piece whose name the earlier IL also uses elsewhere (30). (4) Stores and reloads whose place differs (block
+top vs before the use: the split point's place, splitsim's "top" vs after a tuple).
+
+**color, round 8: the split rounds traced** [T: the split IL and the int colours from the trace; C: what
+RewriteAsReal does with them]. The inputs splitsim / colorsim need were exported for the 80 functions with the same
+recipe as `sp45`: `C2_BUILD=15.00.30729.1 uv run python tools/c2trace.py regs SRC --func F --pieces --spilldumps
+--export work/c2model/sp40lay/F.json -- /O2 /MD /Gy /EHsc /TP /GR-` for every row of `laymove40.txt` (into
+`sp40lay`) and `layallh40.txt` (`sph40lay`), two compiles at a time (`work/c2model/spexport.sh LIST DIR 2`, about
+40 s a function; all 80 have `il`, `sdumps`, `gdumps`, `pops`, `decisions`). On them the existing models score
+(their default output, unchanged): splitsim's split points force1 20 of 20, forceair 247 of 247, isp 4,344 of
+5,145, nbr 1,206 of 1,458, nbr8 183 of 184 fitted (unseen 2 / 2, 135 / 135, 3,019 / 3,323, 501 / 518, 4 / 5);
+colorsim 27 of 40 functions exact, 1,452 of 1,887 pops in order before the first miss (unseen 22 of 40, 670 of
+1,137), each stopping at the first split round (cut or a neighbour left with no register).
+
+`color_trace` (on with `PEEP_COLOR_TRACE=auto`, which maps `layall40` → `sp40lay` and `layallh40` → `sph40lay`, or
+`=DIR`; off by default) chains them into the interval. The export compiles again, so tuple addresses differ from
+`layall40`'s; its `il` (Color's entry IL, the same text form) is laid against ours by opcode, line and operands
+(difflib, 677 of 677 in 00587270), and the last Spillcosts dump (`sdumps[-1]`: the IL after every split round,
+RewriteSplitGlobregs and GrgAirlockEnterloads, before the last colouring) against that `il` by tuple and opcode
+(opcode numbers named from the first dump; 0x10 = `jmp`). Then:
+- an entry instruction missing from the last dump is deleted (folded `lea`s, dead or remade enter-loads, merged
+  copies);
+- an instruction in the dump only is inserted after the last matched one (the entry's OPPROLOGEND when none is
+  before it; P lines are carried over, the trace's IL has none): an enter-load / exit-save whose piece (the
+  `gN` operand: dst of a load, src of a save) the int pops colour becomes `mov`, an x87 piece `_fmov` (its class is
+  not in the pops; RewriteAsReal keeps them in GF registers), a piece never popped or spilled nothing; other new
+  lines keep their opcode: the airlock blocks' `jmp`s and the `jmp` added to the block before them, copies, `lea`;
+- a surviving enter-load / exit-save of a coloured piece becomes a move; for an uncoloured one the round-7 rules
+  decide (deleted, or kept for a renamed piece).
+
+So the **empty airlocks are in the trace**: GrgAirlockEnterloads made them and their reloads were already gone by
+the last dump (immediate pieces, GrgChangeRegToImmed), which is why the register state could not see them. Left
+(fitted): 16 OPENTERLOADs the trace compile deleted and remade at another tuple while our compile kept the old one
+as a memory move (`t623 <- _a8`): which tuple a remade load gets differs between the two compiles, and pairing a
+remade load with the deleted one (`PEEP_COLOR_TRACE_PAIR=1`) loses more (constant webs) than it wins; 4 `lea`s
+FoldTooCheapDefs keeps; 2 constant reloads deleted and remade, 1 `mov` deleted against the trace; 17 predicted
+moves too many and 3 missing (the 17 sit where the 16 remade loads are inserted in the trace; not checked one by
+one).
+
+What this is and is not: the colours and split IL are **traced** (T), not predicted. Chaining the models instead
+needs what neither has: colorsim stops at the first split round (it does not run the pieces), and splitsim places
+the split points of the webs the trace says were split, for the reason the trace gives; neither writes the pieces'
+IL. The rasim crate's piece replay (`rasim check --predict`, regalloc.md 3.6.11) is where that would come from.
+
+**update (dop2_CodegenUpdate: MdmFlexParams, MdmSaveAndRestoreCallees with MscShrinkWrap, MdmInsertEntryExit,
+X87MapGFxToSTx, then the flow rules above)**, round 2. Was 0 of 40, 10,419 instructions, 0 insertions fitted.
+- **Flex params** [M]: an entry `mov R, _tN` on line 0 whose R is callee-saved and written once becomes
+  OPSIDEEFFECT and R is neither loaded nor saved. Left: 0090e6a0 (the parameter moves to eax).
+- **Prologue order** [M, fitted 40]: after OPENTRY: [EH: `push`, `push`, `mov`, `push`] [`sub esp, N`, or `mov eax, N;
+  call __chkstk` when N ≥ 4096] [/GS without EH: `mov`, `xor`, `mov`] the pushes in the order ebx, ebp, esi, edi
+  [EH: `mov`, `xor`, `push`, `lea`, `mov`]. EH = OPPUSHSTATE present, /GS = a `$GSCopy` name, a frame = any
+  `_v_l<off>` / `_v_u` / `_fr` name (its largest offset decides chkstk). Frames without such names are missed
+  (00587270, 00c85540, 00d05d90, 00da1fc0).
+- **Epilogue** [M]: one exit (MdmInsertEntryExit). A `jmp` is inserted at the end of the block that falls into the
+  exit label (and a `jmp` into it that flow would delete is kept). Without shrink-wrap the pops (reverse order) come
+  after OPEPILOGSTART on the return's line; EH: `mov`, `mov`, `pop`, pops; /GS: pops, `mov`, `xor`, `call`; then
+  `add esp` when there is a frame, `_eret`. With shrink-wrap the pops sit at the exit label before OPEPILOGSTART.
+- **Shrink-wrap** [C, MscShrinkWrap in the 14.00 decompile `work/decomp/c2.dll/c/10b90000.c` and its helpers in
+  `10ba0000.c`; fitted as M]: per callee register, the blocks after OPPROLOGEND that use it; the region is the
+  intersection of reach-in and reach-out; save at the region's entry blocks, and while there is more than one,
+  at the deepest common dominator outside the region (ExpandSaveLoc); the region then is what the save block
+  dominates, grown by blocks whose predecessors all lie in it. Restores: per exit edge, before the block's last
+  jump; edges into the exit label join the exit pops; a jcc edge or several edges to one target get an airlock
+  (pops, `jmp`). Wrapping is given up when the region leaves to more than one target (`PEEP_MAXEXITS`, 1 fitted
+  best: 21 of 40 against 14 for 2 or 3), under EH, and when the save point is the entry. MdmCanShrinkWrap
+  (`10c50000.c`) also refuses with stack alignment; 005b4340, 005bc0f0, 00c70e20 are not wrapped for reasons not
+  found.
+- **x87 mapping** (x87.md 3-4 as opcode rules) [M]: a load into a temporary or globreg → `fld` (`fldz` / `fld1` for
+  the 0.0 / 1.0 constants); `_fcvt` → `fild`; a store to memory → `fstp`, `fst` when the source lives on (GF
+  liveness over blocks, a temporary by its last use); a temporary of the other precision (5008 → 5004) → `fstp`
+  through memory; a copy whose source dies and OPPAREN → deleted (a rename), a copy whose source lives → `fld
+  ST(i)`; a globreg copied into a temporary read only by stores or compares is propagated (deleted,
+  PerformPreMappingPeepholes); `fOP` on two stack operands one of which dies → `fOPp`, `fsubrp` / `fdivrp` when the
+  first operand was pushed later; `fcom` / `fucom` → `p` / `pp` by the stack operands that die. A stack model per
+  block (cleared at block starts) inserts `fxch` before an operation whose operand is not on top. Airlocks: a block
+  ending with x87 values live gets on its fall-through edge `jmp`, one `fstp` per value dead in the successor,
+  `jmp`; an `fstp` follows a call whose x87 result nobody reads.
+- **Left**: `fxch` placement (80 OPPAREN tuples become the `fxch`, 59 missed and 78 extra `fxch`, 20 `fxch; fstp`
+  pairs), the taken-edge airlocks (placed elsewhere in the layout), the 13 `jmp` kept, 3 unexplained no-wrap
+  functions and the wrap-at-entry cases, frames without `_v_` names, scratch registers (RegSimpleAssignBody).
+  Round 3 replaces the x87 part with the mapper itself on its own sub-interval (next paragraph); the end-to-end
+  update score above still uses these round-2 rules (see "why not chained").
+
+**x87 (X87MapGFxToSTx 10c2eb00, round 3)** [C: the 14.00 decompile `work/decomp/c2.dll/c/10c20000.c` and
+`10c30000.c`, the same model as `tools/c2rs/crates/rasim/src/x87stack.rs`; fitted only in the two choices marked M].
+In a function with x87 code the dumps show two FgCoalesceLabels inside dop2_CodegenUpdate: the first is the GF
+form after RegSimpleAssignBody and the prologue / epilogue (X87MapGFxToSTx's FgBuildFlowGraph), the second the ST
+form after the worklist and before PerformPostMappingPeepholes / FPPeeps (its rebuild). `--interval x87` simulates
+between them (22 fitted functions, 15 unseen):
+- **PerformPreMappingPeepholes** (10c2fb40, first rule): `_fmov GFd=tN <- GFs` whose temporary's next use is a store
+  (`_fmov` to memory) or `fcom` (opcode 0x5c; not `fucom` 0xd1), with GFs not written in between, is removed and
+  the use reads GFs. The removed tuples go on the free list first.
+- **Worklist** (InitializeFunctionBlockList, FinalizeBlock, PropagateBlocksLiveOnExit): blocks with no predecessor
+  or no GF live in start with an empty stack, the first in layout order popped first; after a block, a successor
+  with a fixed layout that differs gets an airlock (BalanceBlockWithConstraint: X87StkEQ, then
+  InsertExitToEntryAdjustments), and every successor without one gets an airlock always, its layout from the
+  airlock's exit, and is pushed (depth first). Successor-list order [M]: the branch target before the fall-through
+  (21 of 22 fitted; fall-through first 19 of 22).
+- **ProcessBlock** as x87.md 4 and 12.2 rule 4 (processFMOV renames, `fld ST(i)`, `fst ST(j)`, PrependKillGFx;
+  X87StkRaiseAndMapSrcsToST0X and the pop / reverse forms; processEgFCOM with the `fxch; fstp` of a second dying
+  operand after the `fnstsw`; processFCVT; processCALL pushes a GF result and pops one nobody reads: a call with no
+  GF destination whose decorated name returns M / N / O also gets `fstp` [M on the name]). OPPAREN is a GF copy
+  like `_fmov`; OPSIDEEFFECT with a GF destination and no source is removed, with a GF source it stays and pops.
+- **Airlocks** (InsertConstraintAirLockBlockBetween, FgCanonicalizeBlock): the predecessor's fall-through becomes a
+  `jmp`, the airlock block (its `fstp ST(i)` per value dead on the edge in GF order, `fldz` per value missing, the
+  fxch sort, then its `jmp`) sits just before the successor, and the block laid out before the successor gets a
+  `jmp` if it fell through.
+- **Tuple addresses** (TupAlloc / TupFree, isel.md 15 item 14): every tuple the mapper frees (renames, OPPAREN,
+  dead defs, the peephole's copies) goes on one LIFO list in the order freed, in worklist order, and every
+  instruction it makes (`fxch`, `fstp ST(0)`, `fldz`, airlock pops and swaps) takes the top one, with the line of
+  the instruction being mapped. The 80 "OPPAREN becomes fxch" fates of round 2 are this reuse: 79 of them are now
+  predicted.
+- Progress while porting, fitted functions: 3 of 22 (rasim's ProcessBlock only), 15 (OPPAREN as a copy, the
+  peephole, the free list), 18 (unused float results), 19 (the peephole's operand update), 21 (target first).
+- **Left**: two indirect calls returning a float nobody reads (00d65c40: the IL does not say the type), and in the
+  unseen set 7 insertions and one fate (not looked at).
+- **Chained into update (round 4).** The entry of dop2_CodegenUpdate has x87 temporaries without GF numbers.
+  `predict_gf` gives them RegSimpleAssignBody's numbers, the result goes through `sim_x87map`, and its fates and
+  insertions (airlocks, fld / fstp / fxch) replace the round-2 opcode rules in `sim_update` (`PEEP_UPDATE_X87=rules`
+  for the old ones). Rows "assign" and "update, chained" above.
+
+**GF assignment (RegSimpleAssignBody 10bda210, round 4)** [C for the walk: the 14.00 decompile
+`work/decomp/c2.dll/c/10bd0000.c` 6516-7010, RegAssignSrcs / RegAssignDsts / RegAssign 10bda7c0; M for the
+temporary links and the choice of register]:
+- **Walk**: per block (RegMap reset at each label), per instruction the sources first (a source finds its
+  register through RegMap; its last use in the block frees it), then the destinations (a new value takes a free GF
+  register). A coloured GF operand (a global register variable) holds its register while live after the
+  instruction (`gf_liveness`).
+- **Links, not names** [M]: RegMap is keyed by the temporary's SYM, but the dump prints a use under another `tN`
+  than its def. A named use binds to the latest def of that name in the block; a use printed `tK` where an earlier
+  instruction read `t(K+1)` binds to that instruction's destination (517 of 521 such uses on the fitted set); else
+  the latest def not yet used. OPPAREN's destination is its source's value (same register).
+- **Register choice** [M]: the first GF register (GF0 up) not in RegMap and not written by a coloured GF operand
+  between the def and the last use, exclusive (BvConflicts against the coloured webs). The code reads as a
+  round-robin under `_Speed` (CmdGetNextPos); as a round-robin it gets 1,975 operands right against 9,349 for
+  first-free, so the GF list does not use it here. Tied two-address destinations (the result in the first source's
+  register when it dies) made it worse (495 wrong against 283) and were dropped.
+- **No register** [M]: a `_fmov` from double into a float temporary (the x87 rounding store) stays a memory
+  temporary.
+- **Round 5** [C for the conflict reading, M for the rest]. RegBuildConflict / RegBuildGlobalConflict (10bdb270,
+  10bdba20) make `_BvConflicts[R]` the temporaries live while physical register R is live (a backward walk;
+  a temporary's last use sets its death bit), and RegAssign tests it only on its first-free paths; a call's
+  float result (opcode 0xe under the x87 flag) takes the first free GF register with no conflict test. The model's
+  "written by a coloured operand between def and last use" already is that set here; what was wrong was the
+  links and the two-address choice:
+  - links: the named and `t(K+1)` links of an instruction are resolved before its unnamed sources, which take the
+    latest unused def not already named in the same instruction (`PEEP_GF_BIND2=0`: old order);
+  - two-address: when the first source of `fadd` / `fsub` / `fmul` / `fdiv` is the result of the `_fmov` just
+    before it (the copy LoLinkRegs puts there), the result takes that copy's register (`PEEP_GF_TIE=0`: off);
+    with any preceding def it is worse (469 wrong);
+  - memory: a double-to-float rounding whose value only goes to memory stays in a register (`fst m32` rounds);
+    a temporary whose name is also a register variable (Color spilled it) is memory (`PEEP_GF_STORE=0`: off);
+    a temporary read in a block before any def there is memory.
+  RegMap reset at labels only (`PEEP_GF_RESET=label`) is worse (391 wrong against 283 in round 4); the
+  CmdGetNextPos round robin stays off. Wrong after round 5 (fitted): 94 operands with another number (a load
+  from memory as the first source with a dying coloured second source: the result goes to the lower register),
+  12 predicted in a register that stay in memory.
+- **Flow clean-up only with a flow graph** [C + M]: the jumps to the next block go between dop2_CodegenUpdate's
+  entry and the first FgCoalesceLabels, where MscShrinkWrap builds its flow graph. In the two fitted functions
+  with C++ EH (`eh{...}` states) every such jump stays: MdmCanShrinkWrap refuses EH (`+0xac & 0x100000`), so no
+  graph is built and none goes (`PEEP_UPDATE_EH=0`: the clean-up everywhere). That took 12 fitted fates (7
+  unseen). It also says 005b4340 did run the analysis (its jumps go) and kept its saves at the entry by the
+  per-register rule, so it is not one of the refusals.
+- **`+0xac & 0x40000`** [C]: RdrReadProc (10bcb360) copies it from the front end's function flags (`+0x50` bit 8;
+  bit 9 gives `0x100000`), OtlScanTuplist adds it when it inlines a callee that has it, PropagateFlags carries it,
+  and dop2_InitialOptsAndSetup runs EhSyncWalk only when it is set: it marks a function with EH state (unwind)
+  information. MdmCanShrinkWrap refuses on it with the new handlers (/GS-era `_UseOldHandlers == 0`), so it is
+  the same EH refusal, not a /GS one.
+- **PerformPostMappingPeepholes / FPPeeps**: after the GF fixes the `_fmov` fates left in update (11 fitted) all
+  come from functions with a wrong GF number or memory decision (00b783b0, 00c70e20, 00c85540); none was traced
+  to the post-mapping peepholes, so they were not modelled.
+- **Frames without `_v_` names** (not solved): 00587270 and 00da1fc0 have `sub esp` with no `_v_` local; unnamed
+  `sN` symbols in memory do not separate them (five functions without a frame have them too). StkStackAlloc's
+  slot list is needed.
+
+**Shrink-wrap from the code (round 6)** [C: MscShrinkWrap 10b9fdc0, MscSWGatherLiveness, MscSWSaveRestoreLoc
+10ba19e0, MscExpandSaveLoc, MscExpandRestoreLoc 10ba0c90, MscSWEqualize 10ba1490, MscSWRestoreAtEndOfBlock;
+M where marked]. `shrink_wrap_code` replaces the round-2 region rules (`PEEP_SW=old` for those):
+- **Region**: per callee-saved register, the blocks with a use at or before and at or after them
+  (MscSWReachIn & MscSWReachOut). MscSWGatherLiveness counts the entry block from its first tuple, so the
+  `this` copy before OPPROLOGEND is a use; a register parameter's line-0 load (MdmFlexParams) is not
+  (`PEEP_SW_PRE=0`: from OPPROLOGEND, as in round 2).
+- **Saves** (MscSWSaveRestoreLoc): at the start of a region block none of whose predecessors is in the region;
+  else, for each predecessor outside it, at its end when it has one successor, on the edge otherwise.
+  **Restores**: at the end of a region block none of whose successors is in it (and of the exit block); else
+  for each successor outside it, at its start when it has one predecessor, on the edge otherwise.
+  MscSWRestoreAtEndOfBlock refuses the end of a block that ends in a conditional branch unless the compare
+  feeding it reads a callee-saved register [M, fitted on 00b29820 against 0074b760 / 007ff290;
+  `PEEP_SW_ENDJCC=0`].
+- **Expansion**, repeated until nothing changes: several saves, or one save on an edge that is not a
+  fall-through, add their nearest common dominator outside the region (MscExpandSaveLoc). Several restores:
+  when they all lead into one block T and some other predecessor of T does not restore, they merge into one
+  airlock before T that the others jump to [`PEEP_SW_MERGE=0`]; otherwise the blocks they would go in, and the
+  other successors of the blocks they leave (not the common post-dominator), join the region; if none does,
+  the nearest common post-dominator joins (MscExpandRestoreLoc). A register with saves and no restores, or whose
+  saves miss the exit, is saved in the prologue.
+- **MscSWEqualize**: two wrapped registers whose ranges overlap without nesting share a save (restore) point:
+  when A's save is outside B's region and A's restore inside it, B takes A's save, and the other way round for
+  restores (`PEEP_SW_EQUALIZE=0`). This is why a register used only late is still pushed at the entry when an
+  entry-saved register is restored at the same exit: alone it took the placements from 23 to 30 functions.
+- Scores: placements 31 of 40 functions / 135 of 159 places fitted, 29 of 40 / 124 of 152 unseen (round 2: 21 /
+  118 of 169 and 19 / 102 of 161); update 6 / 10 functions exact, insertions 974 of 1,205 / 565 of 750.
+- **Left (fitted)**: 005b4340, 005bc0f0, 00c70e20 put every save in the prologue and every restore after
+  OPEPILOGSTART (MdmInsertEntryExit's own epilogue, not MscShrinkWrap's restore at the end of the exit block),
+  so MscShrinkWrap placed nothing in them; the reason (an early return or MscSWGatherLiveness giving up) was not
+  found: no `mov` into esp, no OPEXITGOTO. 00981220 never saves ebx although it holds a constant (`k0`) in it.
+  A few restore positions inside a block (005ed750, 00b783b0, 00b78880) and the airlock chains before the exit
+  (`jmp _epop _epop jmp _epop ...`, one airlock block per register set) are not modelled.
+- **Frames without `_v_` names** (00587270, 00da1fc0: `sub esp` with no `_v_` local): the unnamed `sN` symbols
+  are the only candidates, and frameless functions have them too (007ff290 stores `s13:2001`, `s193:2001`); the
+  dumps carry no storage class or frame offset for them up to EncEmitFunc, so StkStackAlloc's slot list cannot
+  be read off the IL. The dump would need the symbol's class / frame offset (a c2trace change).
+
+**Shrink-wrap and frames, read in round 3** [C, 14.00]: MdmCanShrinkWrap (10c54fe0) refuses under SEH, EH
+(`+0xac & 0x100000`), alloca / forced cookie (`0x100`, `0x200`), `+0xb0 & 0x30000 / 0x1000000`, and /GS with
+`+0xac & 0x40000` (meaning not found; 005b4340 and 0098b940 both have a cookie and GS copies, only 0098b940 is
+wrapped). MscSWGatherLiveness gives up on the whole function at a `mov` / `movss` / `movsd` / `movaps` / `movapd`
+/ `movdqa` / `movq` into esp whose source is not the frame register (none in the 80 functions). Per register,
+MscShrinkWrap saves at the entry when it has a save list but no restore list, or when no save location reaches
+the exit (MscSaveLocationsDontReachExit). 00c70e20 has an 8-aligned EBP frame (`and esp, -8`), which may be why
+it is not wrapped, but StkSetStackAlignment (10bed0a0) sets FUNC+0x48 to 4 by default, so MdmCanShrinkWrap's
+`0 < FUNC[0x12]` test cannot be the alignment field as read. 005b4340, 005bc0f0 and 00c70e20 stay unexplained (round 5: 005b4340 is no refusal, see the flow clean-up rule above), and
+the frames without `_v_` names (StkStackAlloc's slots for temporaries, slots.md) were not reached.
 ---
 
 ## 12. /O1 against /O2 at a glance
@@ -1205,3 +2342,266 @@ shapes); A0 and A7's volatile exception; D2 beyond 3, 7, 10, 25, 641 and −3; t
 operators that do not merge; 9.1's `__assume(0)` case bodies and 9.2 step 2; the absorb step of 9.4's clustering;
 10.9 `/arch:SSE2`; F5, F7, F8, F17, F18; F27 with `/arch:SSE`; 11.2 except the zero-register compare; 11.3
 items 1-3; everything marked [R].
+
+## 15. Lower's opcode from the IL, measured at scale (`tools/iselsim.py`, 15.00, 2026-12-13)
+
+Sections 2-10 say what code a source construct gets, from probes. This section predicts, for real game functions,
+the x86 opcode Lower (phase 4, 10c3e5e0) gives each IL instruction, from the IL at `dop2_Codegen`'s entry alone,
+and checks it against the IL at `dop2_PostLowerPreRegAllocGlobalOpts`'s entry.
+
+**Data.** `work/c2model/layall40/*.txt` (40 functions; the rules were fitted here) and `work/c2model/layallh40/*.txt`
+(40 other functions, unseen: reported, not tuned on). An instruction counts when its tuple address is present at
+both passes **with the same source line**: Lower frees tuples and hands their addresses to the tuples it creates
+next, so an address alone also pairs unrelated instructions (510 fitted and 375 unseen pairs differ in line; in
+the fitted set 415 of the 510 are conversions (nearly all float) whose address went to an `_fmov`, `fnstsw`, `mov` or `lea`
+elsewhere, 62 are OPRET → OPSIDEEFFECT, 18 OPINTRINSIC → `call` or `_jcc`). That leaves 12,486 fitted and 7,232 unseen instructions.
+
+**Score.**
+
+| | fitted | unseen |
+|---|---|---|
+| opcodes right | **12,465 of 12,486** (99.8%) | **7,228 of 7,232** (99.9%) |
+| IL ops with a choice (arg, assign, cmp, convert, add/sub/mul/div/neg, mulhi, rem, shr, mbarg) | 8,040 of 8,061 | 4,688 of 4,692 |
+| same, most common opcode per IL op (baseline from the fitted set) | 6,134 of 8,061 | 3,695 of 4,692 |
+| argument operand shape (of arguments whose opcode is right) | 1,863 of 1,863 | 1,100 of 1,100 |
+| `--any-line` (address alone, reused tuples included) | 12,853 of 12,996 | 7,516 of 7,607 |
+
+For comparison, a lookup table keyed on (IL op, operand kinds and types, address-of flag) got 12,671 of 12,996 and
+7,307 of 7,607 on the `--any-line` pairing. The 122 unseen `__m128` instructions (`d010`, rules 2 and 7 below:
+type absent from the fitted set) were written from the SSE semantics and the miss report that showed them, not
+fitted; without them the unseen score is 7,106 of 7,232.
+
+**The rules** (`predict()` in the tool; each prediction names its rule, `-v --rule NAME` lists its misses). Types:
+the first digit is the class (1 signed, 2 unsigned, 5 float, 6 block, 9 flags, d SSE), the rest the size.
+
+1. **Already machine code, or kept. [M]** Tuples that earlier phases already lowered (`lea`, `mov`, `add`, `sub`,
+   `shl`, `jmp`, from AddrModes and Mul2Shift, §2-3) keep their opcode, and OPPAREN, OPSWITCH (expanded later
+   by FgLowerSwitches), OPPUSHSTATE, OPASM, OPSIDEEFFECT stay. OPBRANCH → `_jcc`, OPGOTO → `jmp`, OPCALL →
+   `call`. A surviving OPQUESTION tuple becomes the OPSIDEEFFECT that keeps its `al` result live (4 + 2).
+2. **Copies by type. [M]** OPASSIGN: `__m128` → `movaps`; float or double → `_fmov` (x87.md); the address of a
+   frame variable or `s` symbol → `lea`, but `mov` when the destination is memory (the `lea` goes to a new temp
+   and the store keeps the tuple, 2 of 2); everything else, including the address of a global (`mov r, OFFSET`),
+   → `mov`. 1934 + 711 + 40 + 2 fitted, 0 wrong.
+3. **Arithmetic by type. [M, matches §3, §4, x87.md]** A float result: OPADD/SUB/MUL/DIV/NEG → `fadd`, `fsub`,
+   `fmul`, `fdiv`, `fchs`. Integer: `add`, `sub`, `and`, `or`, `xor`, `neg`, `not`, `shl`, OPMUL → `_imul2`.
+   The signedness of the **result** type picks OPSHR → `shr` (2xxx) / `sar`, OPMULHI → `mul` / `imul`, OPDIV
+   and OPREM → `div` / `idiv` (`t:2004 <- t:1004 31` is `shr`).
+4. **Conversions. [M]** By source and result type: 2001 → `movzx`, 1001 → `movsx`, 2002 → `_movzxw`, 1002 →
+   `_movsxw` (§4.1); int → float `_fcvt`; float ↔ float `_fmov`; **float → int → `_fmov`** into ST0
+   (`GF0f=t <- t'`; the value goes to ST0 for `call __ftol2_sse`, frontend.md, 26 + 16 of 26 + 16).
+   **float → double of a temp is freed** (a no-op on the x87 stack): its address goes to the next tuple Lower
+   allocates, which in 111 of 112 fitted and 28 of 28 unseen is predicted by: `fabs` when the value feeds
+   intrinsic 17; `fnstsw` when it is the last such operand of an ordered compare; otherwise the `_fmov` copy
+   of the next x87 result. This is the only tuple-reuse rule modelled. **[I for the mechanism: last-freed,
+   first-reused; M for the outcome]**
+5. **Float compares. [M; x87.md §2's table]** `==`/`!=` (the branch's `cc` is `e`/`ne`) → `fucom`, ordered → `fcom`
+   (20 + 94 fitted, 8 + 30 unseen, 0 wrong).
+6. **Integer compares. [M; §5.4]** `cmp`, except a compare with 0 that feeds a `?:` with `cc` `e`/`ne` and arms
+   {0, K}, K ≠ 1 (constant or variable): that is the sbb form (`neg; sbb; and r, K`, §5.4: sbb `F = 0` costs 4
+   against setcc's 6), and the compare's tuple becomes the `neg` (32-bit value) or, for a narrow value, the
+   widening `movzx` / `_movzxw` that puts it in a register first (10 of 10, 2 of 2). Arms {1, 0} keep `cmp` +
+   setcc (cost 2).
+7. **Arguments (OPARG). [M; §8.1, 8.2]** By the type, then by the consumer and the argument's place in the
+   OPCALL's source list (the first OPARG result listed is `this`):
+   - `__m128` → `movaps`; float or double → `_fmov` (`sub esp, 4/8` then a store to `[esp]`; to ST0 for an
+     intrinsic such as 93 `__CIsqrt`).
+   - consumed by an OPINTRINSIC: `mov` into a temp, except intrinsic 172 (`memcpy` with a variable length), which
+     becomes `call _memcpy` and pushes its arguments, and 222/223 (a by-value struct temporary built in place):
+     those OPARGs and every OPMBARG are freed (rule 8).
+   - the callee's convention, from the target: a named function's decorated name (the class letter after the
+     first `@@`: Q/A/I/U/E/M... member with `E` = thiscall, `Y`/`S` + `A` cdecl, `G` stdcall, `I` fastcall;
+     `??0`/`??1` constructors and destructors parse the same way; plain `_name` is cdecl). A call through a
+     pointer is **virtual** when the target is a load `[B+off]` and B is not the first argument's own value
+     (a vtable slot); a target held in a variable, or `[a+off]` with a the first argument (a function-pointer
+     member, C style), is an ordinary cdecl pointer call.
+   - first argument of a thiscall or virtual call → `mov ecx, x` (`mov ecx, [m]` for a memory source,
+     `mov ecx, OFFSET g` for `&global`), or `lea ecx, v` for the address of a frame variable; fastcall's first
+     two → ecx, edx. Fitted: thiscall 361 + 48 lea, virtual 244 of 248; unseen 187 + 30, 143 of 143.
+   - every other argument → `push` (thiscall 424, cdecl 359, virtual 225, pointer 58 fitted; 0 wrong). Its
+     shape: a constant `push imm`; `&global` `push OFFSET g`; `&` of a frame variable or symbol `lea t; push t`;
+     a memory operand `mov t, [m]; push t` (the /O2 split of §7.3); a variable, symbol or temp `push x` (a
+     variable without a register is loaded later, between Globregs and Color, §7.3). 1,863 of 1,863 and
+     1,100 of 1,100 shapes.
+8. **Freed. [M]** OPMBARG (a struct passed by value) and the OPARGs of intrinsics 222/223: Lower rewrites the
+   sequence as `sub esp, N; mov t, esp` + an in-place copy construction, and their addresses go to the new
+   `sub esp, 4` and `_fmov` tuples of the following float arguments. The tool predicts "(freed)", which counts
+   as a miss (16 fitted).
+
+**What is left.**
+- Fitted (21 misses): the 16 freed struct-argument tuples (rule 8; predicting which new tuple takes each address
+  needs a model of the order in which Lower allocates, last freed first reused); 4 virtual calls in one function
+  (FUN_008535d0) that push `this`: a COM-style `__stdcall` interface, whose convention is not in the IL at this
+  pass; 1 float → double convert of a temp that was kept (a compare with the constant 0.5).
+- Unseen (4): 2 calls through a function pointer in an `s` symbol whose first argument goes to ecx (a pointer
+  to member function: not decidable from the IL's operand alone); `__int64` from an int (`cdq`, §4.1 says so but
+  the fitted set has no case, so it is not a rule here); a 64-bit `>>` by a constant (`shrd`).
+- /O1 is not modelled (this data is /O2). Operands and the instructions Lower creates: §15.1.
+
+### 15.1 The whole Lower output: operands, created instructions, reused addresses (`iselsim.py --lower`)
+
+`--lower` rewrites each function's IL at `dop2_Codegen` into the instruction list Lower produces and compares it,
+operands included, with the IL at `dop2_PostLowerPreRegAllocGlobalOpts`. The two lists are aligned in order
+(difflib on keys: the tuple address for an instruction whose address is an input tuple's, else opcode + source
+line). Temps Lower creates have numbers the IL cannot predict, so a predicted new temp (`nK`) matches any actual
+temp not present in the input, consistently within a function (one-to-one renaming); every other operand,
+register binding (`eax=`, `GF0=`, `esp=`), type, `cc:9000`/`fcc:9000` destination and trailer must be equal.
+Rules fitted on layall40 only; layallh40 was run for the score, and none of its misses were looked at for these
+rules (the `__m128` exception of §15 is the opcode part only).
+
+| | fitted | unseen |
+|---|---|---|
+| instructions after Lower | 16,398 | 9,418 |
+| kept tuples (input address, same line), opcode **and operands** right | **12,267 of 12,360** | **7,124 of 7,199** |
+| new tuples (address not in the input) matched in place, opcode and operands right | **3,778 of 3,912** (3,927 predicted) | **2,033 of 2,186** (2,255 predicted) |
+| dropped input tuples whose address Lower reuses: right instruction at the right address, same line | 109 of 126 | 32 of 33 |
+| same, any line (every reused address) | **591 of 628** | **359 of 383** |
+| functions whose whole Lower output is exact | **11 of 40** | **15 of 40** |
+| (36e963d: kept / new / reused any line / exact) | 12,265 / 3,767 / 511 / 10 | 7,123 / 2,032 / 305 / 15 |
+| (first version, 75d699e: kept / new / exact) | 12,234 of 12,346 / 3,591 / 9 | 7,111 of 7,191 / 2,022 / 15 |
+
+Kept and reused rows split the 12,486/7,232 of §15 by whether the model drops the input tuple (`(freed)`, rule 8,
+a deleted convert, a folded copy), so the two denominators move a little as rules change. Block labels and
+symbols Lower creates (the inline string compare's blocks, an `__int64` variable's two halves) are matched like
+new temps: a predicted `LnK` / `SnK` matches any label / `s` symbol absent from the input, one-to-one.
+
+**Rules** (handlers keyed by IL op in the tool; [M] measured on layall40):
+1. **Integer operands. [M; §2, §7.1]** Memory operands stay folded (`[base+index*scale+disp]:T` with the base and
+   index temps appended to the sources); a memory-to-memory compare or arithmetic loads one side into a new temp.
+   `&` of a frame variable becomes `lea`. Two-address arithmetic: when the first source is not a temp, or is a
+   temp still used later, `mov n, s1` precedes the op, which then computes in place; the commutative ops put the
+   temp computed last first (it is the one overwritten). Integer arithmetic gains `cc:9000`. A single-use
+   `mov t <- X; mov D <- t` collapses to `mov D <- X` unless both are memory.
+2. **Compares and branches. [M; §5]** `cmp` writes `cc=t`; `_jcc` reads the flag named for its condition
+   (e/ne `cc_zf`, a/be `cc_zc`, ae/b `cc_cf`, g/le `cc_soz`, l/ge `cc_so`, p/np `cc_pf`, s/ns `cc_sf`); unsigned
+   and float compares map g→a, l→b, ge→ae, le→be.
+3. **setcc and sbb. [M; §5.4]** OPQUESTION with arms {1,0}/{0,1}: a byte result is `set<cc> t:1001 <- flag`;
+   a wider result gets `mov n, 0` before the compare and `set<cc> n2 <- flag n`. A returned setcc is copied to
+   al and the OPQUESTION's tuple becomes the `OPSIDEEFFECT <- al`. Arms {-1,0}-style: `[movzx;] neg; LDCARRY;
+   and` (§15 rule 6).
+4. **Calls. [M; §8]** push `esp <- src esp`; `ecx=`/`edx=` register arguments; call destinations `eax=t` /
+   `GF0=t` (al/ax for narrow results), the alias set, `esp` when the callee pops, `regset:0 cc:9000`; cdecl
+   cleanup `add esp, N` after the call. A call whose result only feeds a dropped argument writes plain `eax`.
+   Thiscall prologue `OPSIDEEFFECT ecx=n` + `mov _self <- ecx=n`. OPRET → `mov eax|al|ax=n <- v` +
+   `OPSIDEEFFECT <- reg=n` (float: `_fmov GF0=n`).
+5. **Struct by value. [M]** The size argument of intrinsic 223 becomes `sub esp, N`, intrinsic 222's result
+   `mov t, esp`; the OPMBARG/OPARG tuples themselves produce nothing.
+6. **Division by a constant. [M; §3.2]** OPMULHI: `mov eax=n, K; mul|imul edx=n2 eax cc <- x eax=n;
+   mov dst <- edx=n2`. OPDIV of a temp keeps its operands with `cc:9000`.
+7. **Small switches. [M; §9.2]** At most three single-value cases: `mov n, v` (via a load for memory), then per
+   case `sub n, delta; cmp n, 0; je L`, then `jmp default`. Larger switches keep OPSWITCH (the range check
+   `cmp v, max; ja default` and the byte-table `movzx` are already in the input IL).
+8. **x87. [M; §6]** Float constants become `__real@<IEEE hex>`; fcom may take its constant from memory (see
+   below; fucom always loads it); fcom → `fnstsw ax` → `sahf`. Deleted converts (see below for which) give the consumer one fresh temp per deleted value. A temp used
+   again later, or defined in another block, is copied (`_fmov n <- t`), and cross-block definitions are
+   computed into a fresh temp and copied twice; OPPAREN copies then parens. Float arguments `sub esp, 4|8`,
+   `_fmov n2 <- src`, `_fmov [esp=n+0] fcc <- n2`; float call results `_fmov n1 <- GF0=t` before the cleanup and
+   `_fmov n2 <- n1` after. Narrowing a double variable loads it at full width first. `__ftol2_sse`: a variable
+   goes through `_fmov GF0=n`, then `OPSIDEEFFECT GF1`, `_fmov GF0f`, the call. Helpers 93/97 → `call` with
+   `GF0` arguments; intrinsic 17 → `fabs` + a copy out of `GF0`. Which converts disappear [M] (measured on all
+   of them): a narrowing double → float of a temp is deleted only when its one use is a store and its source is
+   an OPPAREN (247 of 249; a narrowing of an arithmetic or intrinsic result stays); a widening float → double of
+   a temp is deleted unless the float temp has another use or is itself a narrowing (the rounding is kept). An
+   integer temp converted to float is copied first (`fild` reads memory), and `fild [sym+k]` takes the symbol
+   through a temp. **[C]** fcom takes its constant from memory when the other operand is in a register; when both
+   would be memory (a variable against a constant) the constant is loaded: LoLegalTupleDstSrcs (10c423a0; fcom
+   0x5c and fucom 0xd1 share the case at 10c424ad) asks for "src2 into a register" (flag 8) exactly when neither
+   source is a REG leaf (kind 1), unless the target has fcomi (`_Module+0x450 >= 2`, then both must be
+   registers). fucom always loading its constant is [M] (the same legality case allows memory, so the load comes
+   from the opcode mapping before it). **[C]** A narrowing `_fcvt` (0x247, case 10c42dc0) forces a float source
+   that is not a REG into a register, and a float destination that is not a REG through a temp: the "narrowing a
+   double variable loads it at full width first" rule. fadd/fsub/fmul/fdiv/fchs (0x45-0x49, 0x77, case
+   10c4244a) need a REG destination and a REG first source, the second may be memory; `_fmov` (0x246, case
+   10c42d92) first tries LoAttemptToChangeOpcodeFromFMOVToMOV and loads the source only for memory to memory.
+9. **Inline string compare (intrinsic 845). [M]** Pointer copies of both arguments (a loaded pointer is
+   loaded, then copied; the second argument's OPARG tuple holds the first copy), then two unrolled steps of
+   `mov a <- pA; mov c <- [a+k]:1002; mov b <- pB; cmp c, [b+k]; jne Lneq`, `cmp c, 0` (`je Lzero` after the
+   first, `add pA, 4; add pB, 4` and `jne Lloop` after the second), `mov r, 0; jmp Ldone`, then
+   `LDCARRY; sbb r2, -1; mov r, r2` and the result `mov dst <- r`. 4 of 4 fitted (none unseen).
+10. **Interlocked intrinsics 283/284/285. [M]** `mov n, 1|-1` (not for 285, whose addend is an argument), then
+   `OPHARDINTRIN res pas [cc] <- 283|284|285 ptr n pas`; an unused result gets a new temp and an
+   `OPSIDEEFFECT`.
+11. **Struct assignment (OPMBASSIGN). [M]** `mov ecx, size/4`; source then destination address into esi / edi
+   (`lea` of a frame variable with `s0=&`, `mov` of an `s` symbol with `s0=&`, `mov` of a pointer temp);
+   `rep.movs`. Its alias sets are new numbers the model does not predict, so `rep.movs` itself misses (4).
+12. **Unsigned integer divide / remainder. [M; §3.2]** `mov eax=n1 <- a; LDZERO edx=n2 cc; mov n3 <- K;
+   div q|r, (edx|eax) cc <- n3 edx=n2 eax=n1`; the result is tied to eax (quotient) or edx (remainder). 2 fitted;
+   the signed `cdq`/`idiv` form has no fitted case (the 25 "OPDIV" misses of the first version were float
+   divides, now handled by the convert rules above) and is not written.
+13. **`__int64` call results. [M]** The call writes `eax=lo` and, after the alias set, `edx=hi`; assigning it
+   to a variable makes two new 32-bit symbols (`mov Slo <- eax; mov Shi <- edx`), later 32-bit reads of the
+   variable read `Slo`, and `(int)(v >> 32)` copies `Shi` and computes a dead `sar 31` for an `OPSIDEEFFECT`.
+   3 cases fitted. A temp copy feeding one argument is pushed directly.
+14. **Address reuse. [C: TupAlloc 10bf0a00, TupFree 10bf0a60, Lower 10c3e5e0, il_tuple.md 1-2]** There is one
+   free list per tuple **byte size**, global (not per pass, block or statement) and LIFO; TupFree frees an
+   instruction's operand leaves first and pushes the instruction last. Lower walks the stream forwards
+   (`next` at +0) and a handler builds the new tuples before it frees the old one. The sizes that matter: INSTR
+   and MBINSTR 48 (`mov`, `_fmov`, arithmetic, OPARG, OPCONVERT...), QUESTION, RETURN and OPSIDEEFFECT 52, BRANCH
+   60 (`_jcc`, `jmp`, OPBRANCH, OPGOTO), CALL, INTRINSIC and SWITCH 64. So a new `_jcc` never takes a freed
+   convert's address, an `OPSIDEEFFECT` takes the last freed OPRET or OPQUESTION, and a `call` the last freed
+   OPCALL or OPINTRINSIC. TupAlloc falls back to the list 4 bytes bigger when its own is empty, but the lists
+   are not empty at Lower's entry (earlier passes freed tuples we cannot see), so the model leaves that out
+   (turning it on for every size costs 45 fitted / 32 unseen addresses). The thiscall prologue
+   (`OPSIDEEFFECT ecx`, `mov _self <- ecx`) is made after Lower, by MscProcessParams (dop2_Codegen 10c06fa0
+   calls Lower, MscVolatileCleanup, MscProcessParams), so it takes the last tuples Lower freed, often the final
+   OPRET's. `ISEL_REUSE=size|lifo|fifo|off`, `ISEL_FREE=after|before`:
+
+   | reuse model | reused addresses right (any line), fitted / unseen | exact functions |
+   |---|---|---|
+   | off (every new instruction gets a new address) | 8 of 628 / 2 of 383 | 7 / 13 |
+   | one LIFO, old tuple freed before the new ones (36e963d's model, [M]) | 511 of 628 / 305 of 383 | 10 / 15 |
+   | one LIFO, freed after | 517 of 628 / 306 of 383 | 11 / 15 |
+   | per size, freed before | 514 of 628 / 306 of 383 | 11 / 15 |
+   | **per size, freed after, prologue last (default, [C])** | **591 of 628 / 359 of 383** | **11 / 15** |
+
+15. **Two-level jump tables. [C: SwMdTwoLevelJumpTable 10c63c70]** The range check (`cmp v, max; ja default`)
+   is in the input already. Lower puts a byte index table in front of the label table when D, the number of
+   distinct case labels, is below 256 and `7 + N + 4 * (D + 1) < 4 * N` for N = highest - lowest case + 1 (one
+   more byte when the flag at 0x10d0d71c is set; taken as clear). Then `movzx n:1004 <- [Sk + v + 0]:2001` and
+   the OPSWITCH switches on n. 6 of 6 fitted.
+
+The [C] tags in this subsection are from the 14.00 c2.dll (addresses above, `tools/disasm.py c2.dll`); the data
+is 15.00, which the scores check, not a 15.00 code read.
+
+**What is left (fitted: 134 new and 93 kept misses).** Nearly all of it is the x87 copy chains around
+OPCONVERT and OPPAREN: how many `_fmov` copies a float value gets. The code says where they do **not** come from:
+- `LowerFloat` (10c4bda0, the `_Fpstack` code with force_src1_to_st0 and spill_fp_stack) is not on the default
+  path. LoLowerTuple (10c3ebb0) calls it only when the `-QImapX87` bit (`_Module+0x44c & 0x8000000`) is clear;
+  by default float tuples go through LoMapToMachine and LoLegalizeTuple like integer ones. [C]
+- In LoLegalTupleDstSrcs a binary x87 op needs only a REG destination and a REG first source, not dst = src1,
+  so the legality table makes no copy for a live first operand of a REG temp. LoLinkRegs only ties registers. [C]
+- **Temp kinds. [C, 14.00]** SymMakeTmpReg and SymMakeTmpVar are one function (10bef6c0, SYM kind 3 either
+  way); a tmp **reg** and a tmp **var** differ only in the leaf tuple's kind byte (+8): 1 OPREG from
+  TupMakeTmpReg (10bf4db0), 2 OPLOCAL from TupMakeTmpVar (10bf4de0). The kind is fixed by whichever
+  constructor made the temp; no later pass flips it (OptRenameTmpRegs / OptRenameLeafTmpRegs, 10bb6d50 /
+  10bb6df0, rename within a kind). TupMakeTmpVar's 41 callers are the reader (RdrGetTuples' top-of-stack
+  destination, RdrReturn, RdrFunction, RdrArgument, RdrQuestionOp, RdrCmpToSub), SduRemoveNoEffect(Def),
+  SduHoistArgs, FgReturnValueMerge, MscProcessIntrinsic, LurBlockCandidateValid, the intrinsic and block-move
+  expanders, and in Lower LoLoadRegArg, LoSetFCVTOpcode (6 calls), LoXmmdConvert, LoAvoidExtraSdsuOp and
+  LowerFloat; everything else makes kind 1.
+- **Measured. [M]** The dump prints both kinds as `tN`; `c2trace.py il --leafkind` (tools/c2il.py) adds a
+  `K <tuple> <dst kinds> | <src kinds>` line after each I line (a second compile with `C2TRACE_ILRAW=3`, matched
+  by position; no hook DLL change; default output unchanged). work/c2model/layall40k and layallh40k are the
+  same 40 + 40 functions re-traced under 15.00 with K lines (tuple addresses differ from layall40/layallh40, so
+  they are scored on their own). In layall40k 84 float temps are kind 2 and 3,638 kind 1; **all 18 float temps
+  live across blocks are kind 2** (so rule 8's block test was approximating "is a tmp var"), plus 66 block-local
+  ones, 64 of them OPCONVERT results. With kinds, iselsim takes the kind-2 float temps as rule 8's set, except a
+  converted value used only in its own block, and forces a widened load into a kind-2 temp through a temp (the
+  `_fcvt` dst legality above) in place of the "used twice by an arithmetic op" test. The plain kind-2 set
+  (`ISEL_FGLOB=kind`) over-copies the 64 local converts: their later uses read the stored value without a copy.
+
+  | layall40k (fitted) / layallh40k (unseen) | kept | new | reused, any line | exact |
+  |---|---|---|---|---|
+  | block rule (`ISEL_FGLOB=block`) | 12,267 / 7,124 | 3,778 / 2,033 | 591 / 359 | 11 / 15 |
+  | every kind-2 temp (`ISEL_FGLOB=kind`) | 12,147 / not run | 3,752 / not run | 584 / not run | 9 / not run |
+  | **kind 2, minus local converts (default with K lines)** | **12,267 / 7,125** | **3,780 / 2,036** | **590 / 359** | **11 / 15** |
+
+  So the kind confirms the cross-block rule but does **not** explain the remaining copy chains: of the 242
+  fitted misses left (new and kept), 186 have only kind-1 temps on their IL tuple. The extra `_fmov` copies
+  around OPCONVERT and OPPAREN of tmp regs come from somewhere else (a candidate: LoSetFCVTOpcode, which makes
+  6 kind-2 temps of its own during Lower, and OPPAREN's rounding stores). **[I]**
+
+The other leftovers: float arguments after a by-value struct's copy constructor (their addresses), the 4
+`rep.movs` alias sets, 1 convert of `&v` whose source temp is not in the IL, the signed `cdq`/`idiv` (no fitted
+case) and the COM `__stdcall` calls (§15). Cross-block float copies (rule 8) help fitted and cost unseen 7 kept /
+3 new (`ISEL_FGLOB=0`); kept on, as fitted. (The unseen numbers in this section were read as totals only; no
+layallh40k miss was looked at.)

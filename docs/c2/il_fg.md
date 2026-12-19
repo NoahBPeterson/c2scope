@@ -452,10 +452,44 @@ moved, `FgMergeInterferenceInfo` 10b29600, retarget the `jmp` to a label in fron
 fall-through copy (`TupFindOrMakeAnAdjacentLabel`), and delete the jump-side copy (`TupRemoveRange`).
 CONFIRMED in code.
 
+**Range start (`FgDagFindStartTuple` 10b31b30, read 2026-12-13).** It walks back from the jump (and from L) over
+labels and OPUSERLABEL (0x300); it stops after a tuple of kind 0x17 (other than 0x300), 0x18, 0x1a, 0x10
+(return) or the other jump, and after 30 tuples. A **conditional branch is the range's first tuple** (under
+`_Speed`, without POGO; under POGO it is first only when its profile favours it). So a range is not one basic
+block: it runs back across labels to a conditional branch, which is a node of the DAG and has to match the
+other side's. 00d1f650 (15.00, `layall40`) shows the effect. A switch-case block `push x4; call; add; test;
+jne L1; jmp L2` is merged into an identical block that falls into L2, and the cases go to the kept copy.
+`tools/peepsim.py` (isel.md 11.4) models the range back to a label with the conditional branch inside it. That
+scored better (18 against 17 fitted functions) than the literal walk across labels (`PEEP_FINAL_DAG_START=1`).
+CONFIRMED in code; the cross-label case is not probed.
+
 There is **no byte threshold**. Because the initial ready list is in creation (lexical) order and each
 match is inserted *before* the previous one, independent instructions end up in **reverse order**.
 CONFIRMED by tests t6 (`v1,v2` becomes `v2,v1`; `b1,b2,b3` becomes `b3,b2,b1`) and t4 a1 (a call and a
 store merged in dependence order).
+
+**The node loop, read 2026-12-13 (round 12).** The jump side's DAG is built first (param_4) and the fall
+side's second (param_5). In each round, the loop takes the fall side's tail nodes in list order:
+- a **label node** on the fall side goes in front of L, or in front of the last fall node moved;
+- a label node on the jump side goes in front of the jmp;
+- otherwise the first jump-side tail node FgMdInstrsMatch accepts is paired with it. The fall node goes just
+  before L (or before the last moved fall node), the jump node just before the jmp. Both are used, so their
+  predecessors can become tails. FgDagMoveUserLabels carries user labels along.
+
+At the end:
+- FgRelocateLabelsForMerge runs when a jump-side label moved (+0x3c bit 0);
+- FgMergeInterferenceInfo runs;
+- TupFindOrMakeAnAdjacentLabel gives the label in front of the fall copy, and the jmp is retargeted there;
+- TupRemoveRange deletes the jump side's (now contiguous) copy.
+
+The fall side's tuples survive, as peepsim has it. Two more points from the code:
+- **FgDagFindStartTuple does not stop at an unconditional jmp.** Only a conditional branch (under `_Speed`),
+  a return, kinds 0x17 / 0x18 / 0x1a, the other jump or 30 tuples end the range. So the "fall side" of a label
+  that nothing falls into can still reach back past the jmp in front of it. Whether DagBuildGraph orders
+  such a jmp after its block is not read.
+- The final interval's "moved kept copy" cases are not this loop: DagBuildGraph 10b1be00 makes every branch and
+  label a control point, so when a `jmp` stands in front of L the fall range's only ready tail node is that jmp.
+  They are FgTryCommonHeadMerge (7.4, read 2026-12-13).
 
 ### 7.2 FgTryCommonTailMerge@8 10b306c0 and FgDoCommonTailMerge@20 10b307e0: two jumps, linear match, size limit
 
@@ -472,17 +506,51 @@ calls `FgDoCommonTailMerge(B, A)`. CONFIRMED.
    unconditional branch, return or switch on J1's side. In that last case it records the point as "whole
    block" (`local_5c`). It counts matches, with 0x2bd pseudo-instructions not counted. It also stops at
    WVM-managed opcodes 0xd/0xe. If J1's walk passed J2's target label, the roles swap (`local_64`).
-3. No match: stop. Under `_Speed` with exactly one match, if the instruction before the J1 copy is a
-   conditional branch: stop.
-4. Size check. It is skipped when `_Speed == 0` (/O1, merge always) or when `FgTailMergeWithoutCheck`
-   10b30d90 accepts. That function accepts when the instruction before the copy is an unconditional
-   transfer or a return, or a conditional branch whose target chain reaches the end-of-function marker
-   0x2f9 within 7 jumps.
+   Conditional branches do not stop the walk: FgMdInstrsMatch compares them like any instruction (same
+   condition and target), so a matched tail can contain a `jcc`. (Re-read 2026-12-13.)
+3. No match: stop. Under `_Speed` with exactly one match: if **the matched instruction itself** is a
+   conditional branch, stop. The code takes the first real tuple (+9 bit 0) walking back from J1, and with
+   one match that is the copy. (Corrected 2026-12-13: the earlier text said "the instruction before the J1
+   copy".)
+4. Size check. It is skipped when `_Speed == 0` (/O1, merge always). Otherwise `FgTailMergeWithoutCheck`
+   10b30d90 runs first on the tuple where J1's walk stopped (unless the roles swapped), then on the tuple
+   where J2's walk stopped (unless the J2-side flag `local_64 == 2` is set). If either accepts, there is no
+   size check. **When the first call accepts, J1's copy goes. When only the second accepts, the roles swap
+   and J2's copy goes** (10b30ae5 → the swap block at 10b30ba2; re-read in the disassembly 2026-12-13, round
+   11). It accepts:
+   - when that tuple is an unconditional transfer or a return;
+   - or when it is a conditional branch (not flag 8) whose target is the label right after the jump
+     (J1, J2 respectively), and the code from that jump on reaches OPEPILOGSTART (0x2f9) following at most
+     7 unconditional jumps, with no conditional branch or switch on the way.
+
+   That is a copy that a `jcc` skips on the way to the exit. 00b783b0 (15.00) shows it: `je L1; L2: xor al,
+   al; jmp Lexit; L1:` against an earlier `xor al, al; jmp Lexit`. One 2-byte match merges, L2 moves in front
+   of the earlier copy, and FgFixInvertedBranches makes `jne L2`.
    Otherwise: `size` = the sum of `decode()` lengths of the matched instructions on J1's side (opcode
    0x1e3 counts 8), stopping once it reaches `limit = _Speed ? 20 : 2`. Let
    `credit = max(J1+0x1c, J2+0x1c)`. **If `size + credit <= limit`, merge only at the recorded
    whole-block point, or not at all.** After merging, `J2+0x1c = min(size + credit + J2.credit, limit)`.
    So once a tail has been shared, later jumps into it merge more easily.
+
+   Details read 2026-12-13:
+   - `size` runs from the first matched tuple through J1 itself, so the jump's own length is in it.
+   - The credit is written only on this path. A merge that FgTailMergeWithoutCheck accepted leaves
+     `J2+0x1c` as it was, and a refused merge writes nothing.
+   - The credits are zeroed when FgTryCommonTailMerge starts on a label, so they last for one call: one
+     label, the pairs tried in that call.
+   - Survivor: J2 (A, earlier in the label's reference list) keeps its copy and J1's copy is removed. The
+     roles swap, and J2's copy goes, when J1's walk passed J1's target label (`local_64 = 1`) or when only
+     J2's FgTailMergeWithoutCheck accepted.
+   - Reference order: `TupAddToBranchList` 10bf2c80 appends at the tail (the label keeps a tail pointer at
+     ref+0x14), so the list is in the order the branches were made or retargeted. §7.5 found it lexically
+     last-first on 14.00 (tailmerge.c c1). On the 15.00 `layall40` functions, reverse lexical order (retargeted
+     jumps last) scored 13,459 of 13,559 against 13,455 for lexical order or tuple-address order (round 11).
+   - **Exit gotos are never merged here.** Step 1 returns when either jump's opcode is above 0x272, and a
+     jump to the exit label is an exit goto (0x2c7, made by FgAdjustJumpToExitGoto). The dump prints it as
+     `jmp`. In 00c70e20, two 6-instruction copies (`fstp; mov; mov; mov; call; fld`) in front of jumps to the
+     label just before OPEPILOGSTART stay unmerged. The peepsim rule "a jump to the label in front of
+     OPEPILOGSTART is not a FgDoCommonTailMerge candidate" scored +12 fitted instructions and 1 more exact
+     function.
 5. Merge: relocate labels, merge interference info, put a label in front of the kept copy (making one
    with `newlabel` if needed), retarget the other jump to it, `TupRemoveRange` the duplicate. An exit
    goto 0x2c7 becomes 0x2c0 (`_FChangeExitGotos`). Then it removes dead code after the new jump.
@@ -493,25 +561,102 @@ t5 `t17` merged 16 bytes at /O2: the count includes the jump, see layout.md §6.
 
 ### 7.3 FgCrossJumpRemove@4 10b2e700: if/else assignments
 
-The input is `jmp L2` (param_3). It matches
+The input is `jmp L2` (param_3). It runs at a jmp when FgTryTailMerge did nothing. It matches
 ```
-   jcc L1            (conditional; its target label is the one right after the jmp)
+   jcc L1            (conditional; its target is L1, and L1 has no other reference)
    I1: d = s1        (kind 0x0d, not 0x298, not leaf class 5/0xd/0xe/0xf at tuple+0x0a>>12)
    jmp L2
 L1:
    I2: d = s2        (the last instruction before L2; same final leaf: TupAreSameFinalLeaf)
 L2:
 ```
-It requires no interference (`ItfPartialInterf`) between the source operands of one assignment and the
-destination of the other, and no strongly biased branch under POGO. The rewrite removes the `jmp`, moves
-I1 above the `jcc`, inverts the jcc (`TupInvertCBranch`) and retargets it to L2. A second variant moves
-both assignments. The result is `d = s1; j!cc L2; d = s2; L2:`. CONFIRMED in code and by test t8 d2.
+TupAreSameFinalLeaf compares registers by number, so `mov eax, edx` / `mov eax, [v]` pair up whatever the
+temps are called. There are two rewrites (re-read 2026-12-13):
+- **Neither instruction has an INDIR operand (leaf kind 6).** I1 must not write the jcc's flags
+  (`ItfPartialInterf` of the jcc's sources against I1's destinations), and I1's destination must not interfere
+  with I2's sources. Then the jmp goes (`TupRemoveBranch`), I1 is unlinked and put just before the jcc, the
+  jcc is inverted in place (`TupInvertCBranch`: same tuple) and retargeted to L2. Result:
+  `d = s1; j!cc L2; d = s2; L2:`.
+- **Otherwise** there are more interference checks (and a check of the L1 reference list: only the jcc). Then
+  the jmp goes, I2 goes before the jcc and I1 after it, and the jcc keeps its condition and is retargeted
+  to L2. Result: `d = s2; jcc L2; d = s1; L2:`.
+
+POGO refuses a strongly biased branch. CONFIRMED in code and by test t8 d2. In the dump the moved instruction
+shows as out of order; peepsim scores it as moved (round 11: 00938980, 0087deb0).
+
+### 7.3a FgDoLateFlowOptsOnce 10b2ccf0: what runs where (mode 2, FinalFlowOpts)
+
+One lexical walk over the tuples. After a change, the walk resumes at the previous branch or label. It is
+repeated until a walk changes nothing. Read 2026-12-13.
+- **Unconditional jmp:** FgRemoveDeadCodeAfterBranchOrReturn; then, if the target is a label,
+  FgRemoveJumpToNextInstr, FgAdjustJumpToExitGoto, FgTryTailMerge (§7.1), FgCrossJumpRemove (§7.3).
+- **Conditional branch:** FgRemoveRedundantJcc, FgFixInvertedBranches, FgFixJccToJcc, FgTryHeadMerge,
+  FgTryLoopInversion. Then FgFindCompare: if the compare before the jcc is opcode 0x2f / 0x30 / 0x33, it calls
+  FgCompareMerge.
+- **Return:** FgRemoveDeadCodeAfterBranchOrReturn.
+- **Label, when FgCantCoalesceLabel is set:**
+  - if the next instruction is an unconditional jmp to another label (and no reference has flag 8), the
+    label's references move to that label (FgTransferLabelRefs, after `TupMoveBefore` when the label symbol's
+    +0x43 bit 0 is set);
+  - otherwise FgTryCommonTailMerge (§7.2), then FgTryCommonHeadMerge.
+
+  Without the flag: FgRemoveLabelIfUnused, or coalesce with a following label.
+
+**FgAdjustJumpToExitGoto** 10b2d530 looks at the first real instruction at the jmp's target (past 0x2bd
+pseudo-ops and one 0x2f1 marker):
+- if it is an exit goto 0x2c7, a new 0x2c7 branch goes in before the jump;
+- if it is 0x2c5, the jump becomes a copy of it;
+- a conditional jump to it is removed (FgRemoveBranch).
+
+**FgCompareMerge** 10b2f700, FgCompareMergeHelper 10b2f5c0, FgFindCompare 10b2f560. Two halves:
+1. **The target.** If the jcc's target starts with the same compare (FgAreSameCompare, same "+9 bit 2"),
+   followed by a conditional branch, and the flags are not killed in between, the jcc is retargeted to a label
+   just after that compare (TupFindOrMakeAnAdjacentLabel).
+2. **Forward.** FgFindCompare walks forward from the jcc:
+   - it passes real instructions that are not branches, switches or returns and write none of the compare's
+     registers (TupFindDstRegInterf), and labels FgCanRemoveLabel would remove;
+   - if it reaches the same compare, followed by a conditional branch J2, that compare is freed;
+   - J2 is removed when its condition is the first jcc's (or implied by it through `_TupCCChain`).
+
+   15.00 example: `cmp edi, K; ja L1; cmp edi, K; je L2` loses the second `cmp`. The two compares differ only
+   in the operand type (`:2004` / `:1004`).
+
+   One fitted counterexample is kept, unexplained: 00da1fc0 has the same shape after a call, probably the
+   "+9 bit 2" condition.
+
+**FgTryHeadMerge** 10b2eb00 (at a jcc). It needs FgOnePathToLabel 10b29c50: the target label has one reference,
+and the tuple before it is a return or a jmp elsewhere. The fall-through range and the target range run forward
+to the next label (FgDagFindEndTuple 10b31c30, at most 30 tuples; user labels are taken out,
+FgDagRemoveUserLabelNodes). Each range becomes a dependence DAG. Head nodes are matched by FgMdInstrsMatch, and
+a matched node is moved to the head of its side; then FgDoHeadMerge hoists the fall side's copies and deletes
+the target's.
+- **Phase 1** runs when the tuple before the jcc sets its flags (FgTupInterferesWithJcc). The copies go above
+  that compare, until a match interferes with the compare (FgTupInterferesWithCCSetter).
+- **Phase 2** puts the copies just above the jcc. A match that interferes with the jcc (sets its flags) is
+  taken off both head lists without moving.
+
+15.00 example (00d65c40, three blocks that each start `mov esi, [a8]; mov ecx, esi`): the copies are hoisted
+twice in a chain, the second time out of a block the first hoist had filled. FgTryCommonHeadMerge 10b30f00 /
+FgDoCommonHeadMerge 10b31050 (at a label) were not re-read.
 
 ### 7.4 Other merges
 
-* `FgTryHeadMerge` 10b2eb00 and `FgTryCommonHeadMerge` 10b30f00 → `FgDoCommonHeadMerge` 10b31050 hoist
-  identical leading instructions of two targets above the branch. They use a linear forward match and
-  have no size check. CONFIRMED in code.
+* `FgTryHeadMerge` 10b2eb00 (DAG, see 7.3a): the matched fall-side nodes are moved to the head of the fall path,
+  then `FgDoHeadMerge` 10b2ef20 moves the compare and the jcc down below them (after phase 1 both, after phase 2
+  the jcc). The fall copies keep their tuples and the target's copy is removed (TupRemoveRange). Read
+  2026-12-13; 15.00 00b783b0 shows it.
+* `FgTryCommonHeadMerge` 10b30f00 → `FgDoCommonHeadMerge` 10b31050 (read 2026-12-13) is a **tail** merge at a
+  label, despite the name. FgDoLateFlowOptsOnce calls it right after FgTryCommonTailMerge returns nothing.
+  - It runs only when nothing falls into the label: the first real tuple before it is an unconditional branch or
+    a return.
+  - For each pair of unconditional jumps to the label, A then a later B in reference order (both opcodes
+    1..0x272, so no exit gotos), it walks back from both together, skipping labels, while FgMdInstrsMatch holds.
+    It stops at the other jump. There is no size test, and a call or branch does not stop it.
+  - On the first pair with a match, B's copy is unlinked and put just in front of the label. A label is made in
+    front of it (newlabel, unless one is there), A's copy is removed, and both jumps go to that label.
+  - 15.00: 006ed440 and 0090e6a0 merge a one-instruction tail that FgDoCommonTailMerge's size rule refuses. The
+    kept copy is the one in front of the lexically first jump (the later reference).
+  CONFIRMED in code.
 * `FgTryEpilogMerge` 10b321e0 (mode 1) runs the two tail-merge functions on epilogue code.
 * `FgEarlyTailDup` 10b2bad0 (before register allocation; returns at once when `_Speed` is 0) looks at one
   block per function: the one lexically before the exit block. It needs a label there, a predecessor block not
@@ -664,6 +809,25 @@ return, branch, switch or exit. It gives up on EH labels ('S'/'V' symbol kinds).
   pragma, *copy* it (`TupCopy`) over the jump.
 
 CONFIRMED in code; test t2 shows the copy (13 bytes into every case).
+
+Simulated by `tools/laysim.py --motion` (pass 1 as above, on the tuple stream at FgCodeMotion's entry; pass 2's
+copies make new tuples and do not reorder labels): the label order at the next `FgCoalesceLabels` is exact in 40 of
+40 branch-heavy 15.00 /O2 functions (`work/c2model/layall40`, all passes dumped by `layall.sh`), 12 of which the pass
+changes. **[C]**
+
+Pass 2 is simulated too (`tools/laysim.py --tails`, 2026-12-13), on pass 1's result: for each `jmp L` that is not to
+the next instruction, the code from L up to the first return, unconditional jump, switch or exit is moved into place
+when the instruction before L does not fall through and the code has no inner label, else copied when its size is at
+most 20 bytes; **a region that ends in a conditional branch is not copied** (copying those made 26 of 40 functions
+wrong); a copy is scanned in turn, so a copied block that ends in `jmp epilogue` brings the epilogue with it. The size
+is an x86 length estimate per instruction (`x86_size`: no displacement for `[r+0]`, a SIB byte only for an esp base,
+`mov r8, imm8` 2 bytes, `call reg` 2, `fs:[0]` 7, stack slots `[esp+disp8]`), standing in for `csize`. This is
+where **epilogues** end up: `MdmInsertEntryExit` puts the one epilogue at the exit (every function has exactly one
+return at FgCodeMotion's entry, 80 of 80), and pass 2 copies it over the jumps that reach it. Measured on the whole
+instruction sequence after the pass: **40 of 40** on `work/c2model/layall40` (fitted: the jcc rule and the size
+details were found there; pass 1 alone gives 14) and **39 of 40** on 40 unseen functions (`work/c2model/layallh40`;
+returns 78 in c2, 80 in the model, all in the one function whose pass 1 is also wrong, FUN_00af6400). **[C for the
+pass; M for the size estimate]**
 
 The block mover is why the M&B notes saw a "late block mover that needs an unconditional skip". Code
 reached only through a `jmp`, and ending in a `jmp`/`ret`, is pulled up to the jump site.

@@ -684,7 +684,8 @@ def rust_request(reg, want, a):
         S = reg.S
         sel = []
         for x in reg.sel.values():
-            y = {k: x[k] for k in ("lex", "node", "static", "dyn", "succ", "op", "u", "lat", "opc", "flags") if k in x}
+            y = {k: x[k] for k in ("lex", "node", "static", "dyn", "succ", "op", "u", "lat", "opc", "flags",
+                                       "srck", "srcsk", "cc") if k in x}
             y["succ"] = [list(e) for e in x["succ"]]
             if reg.model == "atom":
                 y["port"] = x["port"] if "port" in x else S.atom_port(S.sel_tuple(x))

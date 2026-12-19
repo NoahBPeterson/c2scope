@@ -15,8 +15,8 @@ full evidence:
 headers disagreed, the conflict was settled by re-reading the code (see §6). It compiles under cl
 14.00.50727.762 with every size and offset assert passing
 (`uv run tools/msvc.py /nologo /c /TC /Zs work/scratch/glass_ilmerge_hdr.c`). A negative test with a
-deliberately wrong offset fails as it should (`work/scratch/glass_ilmerge_neg.c`, error C2118). Don't include
-il.h together with `src/c2/tuple.h`: that file is the small TUPLE stub that `tuple.c` uses for byte matching.
+deliberately wrong offset fails as it should (`work/scratch/glass_ilmerge_neg.c`, error C2118). Decompiled modules include
+`src/c2/c2.h`, which pulls in il.h and the subsystem headers (docs/c2/decomp.md).
 
 **Target and tags.** The target is `Bin/c2.dll` from cl 14.00.50727.762. Addresses are c2.dll VAs (image base
 0x10b00000). **C** means CONFIRMED: read in the code at the cited address, or shown by a test compile.

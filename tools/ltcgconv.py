@@ -68,6 +68,7 @@ class Func:
         self.succ = {}            # start -> [starts]
         self.calls = []           # (block start, insn index, target va or None)
         self.ok = True
+        self.over = False         # more registers look like arguments than the declared bytes allow
         self._decode()
 
     def inside(self, a):
@@ -102,6 +103,9 @@ class Func:
                                 d = int.from_bytes(img.read(t, 4), "little")
                             except Exception:
                                 break
+                            if d == 0 and t == op.mem.disp & 0xffffffff:
+                                t += 4           # an unreachable case 0: its entry is left null
+                                continue
                             if not self.inside(d):
                                 break
                             tg.append(d)
@@ -146,6 +150,9 @@ class Func:
                             d = int.from_bytes(self.img.read(t, 4), "little")
                         except Exception:
                             break
+                        if d == 0 and t == op.mem.disp & 0xffffffff:
+                            t += 4
+                            continue
                         if not self.inside(d):
                             break
                         out.append(d)
@@ -187,6 +194,10 @@ class Func:
         if i.mnemonic in ("xor", "sub", "sbb") and len(i.operands) == 2 and i.operands[0].type == x86.X86_OP_REG \
                 and i.operands[1].type == x86.X86_OP_REG and i.operands[0].reg == i.operands[1].reg:
             r -= regset([i.operands[0].reg]) if i.mnemonic != "sbb" else set()
+        if i.mnemonic in ("or", "and") and len(i.operands) == 2 and i.operands[0].type == x86.X86_OP_REG \
+                and i.operands[0].size == 4 and i.operands[1].type == x86.X86_OP_IMM \
+                and i.operands[1].imm & 0xffffffff == (0xffffffff if i.mnemonic == "or" else 0):
+            r -= regset([i.operands[0].reg])          # or eax, -1 / and eax, 0: a constant, not a use
         return r, w
 
 
@@ -211,6 +222,22 @@ def exits(f, last):
     return not (op.type == x86.X86_OP_MEM and op.mem.base == 0 and op.mem.scale == 4)
 
 
+def entry_push_is_argument(ins):
+    """`push ecx` first, then a call whose cleanup takes more dwords than were pushed since: it is that call's argument
+    (p2malloc: push ecx; call [malloc]; add esp, 4)."""
+    n = 0
+    for k, i in enumerate(ins[1:], 1):
+        if i.mnemonic == "push":
+            n += 1
+        elif i.mnemonic == "call":
+            nx = ins[k + 1] if k + 1 < len(ins) else None
+            m = re.match(r"esp, (0x[0-9a-f]+|\d+)$", nx.op_str) if nx is not None and nx.mnemonic == "add" else None
+            return bool(m) and int(m.group(1), 0) // 4 > n
+        elif i.mnemonic in ("pop", "sub", "add") and "esp" in i.op_str or i.mnemonic == "pop":
+            return False
+    return False
+
+
 def analyse(fn, summ, detail=None):
     """(args, clobbers) of fn given callee summaries summ {va: (args, clobbers)}. detail: a dict that gets the
     per-block use, defs and live_in sets (for --why)."""
@@ -231,8 +258,10 @@ def analyse(fn, summ, detail=None):
                 continue
             if i.mnemonic == "push" and i.op_str in fn.saved:
                 continue                     # a save, not a use
-            if s == fn.va and k == 0 and i.mnemonic == "push" and i.op_str == "ecx":
+            if s == fn.va and k == 0 and i.mnemonic == "push" and i.op_str == "ecx" and not entry_push_is_argument(ins):
                 continue                     # `push ecx` first: 4 bytes of stack for a local, not a use of ecx
+            if fn.over and i.mnemonic == "push" and i.op_str == "ecx" and "ecx" not in d:
+                continue                     # the same, after an early exit: see over_declared
             if i.mnemonic == "pop" and i.op_str in fn.saved:
                 continue                     # a restore, not a clobber
             r, w = Func.access(i)
@@ -281,16 +310,21 @@ def promised_pops(sym):
     return None
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("binary")
-    ap.add_argument("--out")
-    ap.add_argument("--show", nargs="*", default=[])
-    ap.add_argument("--custom", action="store_true", help="list the custom-convention functions")
-    ap.add_argument("--check-exports", action="store_true",
-                    help="soundness check: exported functions must have the standard convention")
-    a = ap.parse_args()
-    img = Image(a.binary)
+def all_popped(f):
+    """The callee pops every declared byte: no parameter is in a register."""
+    m = re.match(r"^@.*@(\d+)$", f.sym or "")
+    return m is not None and f.pops == int(m.group(1))
+
+
+def over_declared(f, args):
+    """More arguments than the decoration's bytes: one of them is a scratch `push ecx` further down."""
+    m = re.match(r"^@.*@(\d+)$", f.sym or "")
+    return m is not None and 4 * len(args) + f.pops > int(m.group(1))
+
+
+def table(img):
+    """({va: convention}, the decoded functions, the rows) of an image (tools/linkside.py: also of our own link)."""
+    NORETURN.clear()
     rows = [r for r in img.rows if r.get("flags") == "function" and r.get("size")]
     def decode():
         out = {}
@@ -314,7 +348,11 @@ def main():
     # compiled with the program: it has the standard convention. Its bodies are not analysed: some read every
     # register on purpose (__report_gsfailure captures a CONTEXT record), which would poison every caller.
     lib = {r["va"] for r in rows if "\\utc\\" not in (r.get("obj") or "").lower()}
-    summ = {va: ((promised(funcs[va].sym), set(SCRATCH)) if va in lib else (set(), set())) for va in funcs}
+    # c2's floating-point library (_FM*: hand-written assembly, cdecl) saves registers by pushing them, not uses
+    lib |= {r["va"] for r in rows if re.match(r"__FM", r["symbol"] or "")}
+    one = lambda sym: re.fullmatch(r"@.*@[0-4]", sym or "") is not None     # one dword: ecx only
+    summ = {va: ((promised(funcs[va].sym) - ({"edx"} if one(funcs[va].sym) else set()), set(SCRATCH)) if va in lib
+                 else (set(), set())) for va in funcs}
     # Two fixpoints, in this order. Clobbers depend only on callees' clobbers (they only grow). Arguments depend on
     # callees' arguments (more of them: more live) and on their clobbers (more of them: fewer live), so they are
     # computed with the clobbers final, starting from none and never carried over: a register read after a call is
@@ -325,6 +363,11 @@ def main():
             changed = 0
             for va in sorted(set(funcs) - lib):
                 ar, cl = analyse(funcs[va], summ)
+                if phase == "args" and not funcs[va].over and over_declared(funcs[va], ar):
+                    funcs[va].over = True
+                    ar, cl = analyse(funcs[va], summ)
+                if all_popped(funcs[va]):                  # nothing is left for a register: what reads one is a
+                    ar = set()                             # scratch push or a variable set on some paths only
                 new = (summ[va][0], cl | summ[va][1]) if phase == "clobbers" else (ar, summ[va][1])
                 if new != summ[va]:
                     summ[va] = new
@@ -340,6 +383,25 @@ def main():
                                 pops=f.pops, keeps=sorted(SCRATCH - cl, key=REGS.index),
                                 custom=bool((ar - pr) or (cl - SCRATCH) or
                                             (promised_pops(f.sym) not in (None, f.pops))))
+    return out, funcs, rows
+
+
+def run(img, path):
+    out, _f, _r = table(img)
+    json.dump(out, open(path, "w"), indent=0, sort_keys=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("binary")
+    ap.add_argument("--out")
+    ap.add_argument("--show", nargs="*", default=[])
+    ap.add_argument("--custom", action="store_true", help="list the custom-convention functions")
+    ap.add_argument("--check-exports", action="store_true",
+                    help="soundness check: exported functions must have the standard convention")
+    a = ap.parse_args()
+    img = Image(a.binary)
+    out, funcs, rows = table(img)
     path = a.out or os.path.join(ROOT, "work", "ltcgconv", os.path.basename(img.path).lower() + ".json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     json.dump(out, open(path, "w"), indent=0, sort_keys=True)

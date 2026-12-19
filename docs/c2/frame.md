@@ -567,30 +567,96 @@ So in an ESP frame the last color is allocated first (highest address, just belo
 (nearest esp). In an EBP frame color 0 is allocated first (nearest ebp). Probe E1 (`int a,b,c`, uses 1/3/2)
 [C]: `/O2` gives b -12, c -8, a -4, and `/O2 /Oy-` gives a -12, c -8, b -4.
 
-### 4.9 EBP adjustment (`lea ebp, [esp-N]`) [C code, I for some fields]
+### 4.9 EBP adjustment (`lea ebp, [esp-N]`) [C code; modelled: `c2slots.py ebp_adjust`, 840 of 840 traced]
 
-When T > 0x80, `TryEbpAdjust` 0x10bebd40 runs. Its legality test, `EbpAdjIsLegal` 0x10bebe50, requires:
-- `/Oy` on, no POGO pass 1, no inline asm that modifies ebp;
-- no must-align flag (`FUNC.flags & 0x20000000`), and `entry.flags & 0x400` clear;
-- both params and locals addressed from ebp, and `FUNC+0x48 == 0`.
+After the colours are sorted and before the offset loop, ColorStackElements calls `TryEbpAdjust` 0x10bebd40
+(15.00 0x5113a720) when T > 0x80. Its result `_EbpAdj` 0x10d0fa94 goes to `FUNC+0x4c`; `FixOffsetsForEbpAdj`
+0x10bec220 adds it to every frame offset after the loop. The rule below is read from the 14.00 code. 15.00 has the
+same code, with `FUNC.flags` at +0xb0 and the /GS option at `Module+0xd20`. E = `entry+0x44` is the size of the
+parameter area (4 per int parameter, 0 with none). `CanonLocal` 0x10d0d730 is the EH registration node (12 bytes
+with C++ EH, 24 with SEH; null otherwise), and `cols` are the colours in their final order, parameter homes first.
 
-The first candidate is `_EbpAdj = 0x78 − entry+0x44` [I: +0x44 is the distance from ebp to the frame base]. It is
-kept if `WorthitEbpAdj` 0x10bebeb0 finds that the uses reachable with a disp8 (`[ebp−0x80, ebp+0x80)`, each color
-weighted by its uses, prorated when it straddles the window, `StkColorWeightForEBPAdj` 0x10bec120) gain at least 3
-over no adjustment (15 more in some SEH /Os cases). In a GS function a second candidate puts ebp so that the GS
-buffer colors and the next one fit the window: `min(gsBytes − _Alloc_local + 0x80, T − _Alloc_local − 0x80)`
-rounded to 4. `FUNC+0x4c = _EbpAdj`, and `FixOffsetsForEbpAdj` 0x10bec220 rebiases every frame offset. cl.exe's
-`compile()` (`lea ebp, [esp−0x7a8]`) is this second case [M by analogy]: in `RF_ebpadj.cpp` (`/O1 /GS`) the
-function with a 400-byte char buffer and three hot ints gets `lea ebp, [esp-288]` with a 416-byte frame
-(13.10: 284 / 412), i.e. ebp = lowest slot + 0x80, so the ints below the buffer get disp8 and the cookie
-`ebp+284`; `compile()`'s 0x828 frame gives 0x828 − 0x80 = 0x7a8 the same way. The same function with an `int`
-array (no GS buffer: the hot ints are already next to ebp) and one with T ≤ 128 get plain `mov ebp, esp` [M, all
-four builds]. The first candidate, measured without /GS (`RA_ebpadj.cpp`, `RA_ebpadj2.cpp`, /O1; regalloc
-agent 2026-11-19): N = 0x78 − 4·(int parameters), so the last parameter sits at `[ebp+0x7c]`: 120 / 116 / 100 for
-0 / 1 / 5 parameters, none at 20; `entry+0x44` acts as the parameter area's size [M for the formula, I for the
-field]. With /GS: a 200-byte buffer gives 108; 512 and 4000 give N = T − 0x80; a 600-byte buffer plus a 400-byte
-int array gives 736, which leaves the scalar just below the buffer at `[ebp+0x80]`, one past disp8 reach (disp32).
-13.10 makes no adjustment for the 512 and 4000 cases (it puts two scalars in parameter homes) [M, all four builds].
+```
+TryEbpAdjust(T):
+    EbpAdj = 0x78 - E
+    if EbpAdj > 0 and Legal() and Worthit(): return EbpAdj               // first candidate: the last param at ebp+0x7c
+    if not ((GS on and FUNC+0x5c) or FUNC.flags & 1) or not Legal(): return 0
+    gsb = 0; for c in cols[npar:]: gsb += roundup4(c.size); if not c.gsLevel: break   // GS buffers + the next colour
+    EbpAdj = roundup4(min(gsb - Alloc_local + 0x80, T - Alloc_local - 0x80))
+    return EbpAdj if gsb and Worthit() else 0
+Legal(): PogoFlag != 1, Fpo_flag (/Oy), !FASMEBPMod, !(FUNC.flags & 0x20000000), !(entry+0x20 & 0x400),
+         FUNC+0x60 == FUNC+0x64 == &RegSym[ebp], FUNC+0x48 == 0
+Worthit():                                                             // WorthitEbpAdj 0x10bebeb0
+    AlignPad = MDCanonLocalPad
+    if CanonLocal:                                                     // EbpAdj moved to a colour boundary
+        if FUNC+0x52 & 1 and FUNC+0x60 != &RegSym[ebp] and (entry+0x20 & 0x1000 or FUNC.flags & 0x140000): AlignPad += 4
+        b = (GS on and FUNC+0x5c) ? cookie.size : 0;  p = -Alloc_local;  first = 1
+        for c in cols[npar:]:
+            if (dummy ? 4 : 0) + c.size + b > EbpAdj:
+                EbpAdj = b  (+4 after StkInsertDummyColor when dummy)
+                if not c.gsLevel: break
+            p = roundup(p + roundup(c.size, c.align), c.align);  b = roundup(b + roundup(c.size, c.align), c.align)
+            if p - b != CanonLocal.size + AlignPad:
+                if not first: return 0
+                AlignPad = p - CanonLocal.size - b;  if AlignPad < 0: return 0
+            first = 0
+        if EbpAdj % 4: return 0
+    end = 0;  w0 = w = 0
+    for c in cols: end += c.size;  w0 += Weight(c, end, 0);  w += Weight(c, end, EbpAdj)
+    if Globopt and !FWvmSafe and entry+0x20 & 0x1000 and !Speed and !(FUNC+0x52 & 1) and !StackCheck
+       and entry+0x60 < StackThreshold and FUNC+0x4c == 0: w0 += 15            // /Os with SEH: harder to win
+    return w >= w0 + 3
+Weight(c, end, adj):                                                   // StkColorWeightForEBPAdj 0x10bec120
+    lo = E + adj - 0x80;  hi = E + adj + 0x80 - (CanonLocal ? CanonLocal.size + AlignPad : 0)
+    start = end - c.size                                               // distance from the top of the params
+    if start >= hi or end <= lo: return 0
+    if start < lo: return (end - lo) * c.uses / c.size                  // straddles the near (param) side
+    if end > hi: return 3/4 * sum over members m without SYM+0x37 & 0x40000 of (m.size - end + hi) * m.uses / m.size
+    return c.uses                                                       // (all divisions truncate toward zero)
+FixOffsetsForEbpAdj: off += EbpAdj, except a local with off <= 0 and EbpAdj + off >= CanonLocal.off - AlignPad:
+    off += CanonLocal.size + EbpAdj + AlignPad (slots that would land on the EH node go above it); CanonLocal is left
+```
+
+`StkCheckIfDummyColorNeeded` (only when `FUNC.flags & 0x100000`) is not modelled: the model assumes no dummy
+colour, and no traced function had that flag. `FUNC+0x4c == 0` in the +15 test is assumed: the hook sees the value
+TryEbpAdjust has just written there, not its input.
+
+**Model and check** [M]. `c2slots.py` computes this from the replayed colours and TryEbpAdjust's other inputs, which
+the slots trace now records on 14.00 and 15.00 (extra fields of the `sorted` and `elem` hooks; `ADJ_HOOKS`). It
+compares the result with the traced `_EbpAdj`. `--ebpadj model` builds the final `[ebp+N]` offsets from the
+model's value, and `c2slots.py ebpadj SNAP...` scores snapshots. Probes: `RF_ebpadj.cpp`, `RA_ebpadj.cpp` (NB = 200,
+512, 4000, 600 + NI = 100, 512 /GS-), `RA_ebpadj2.cpp` (NP = 0, 1, 5, 20, 31), and two new files.
+`RF_ebpadj3.cpp` has T just above 128, straddling arrays, hot parameters, two GS buffers, SEH, C++ EH, and EH with
+GS. `RF_ebpadj4.cpp` has 82 variants chosen so the decision depends on the finer terms. The probes were compiled
+under /O1 /GS, /O1 /GS-, /O2 /GS, and /O2 /GS- (RF_ebpadj3), giving 420 functions per build.
+- The computed EbpAdj equals the traced one in 420 of 420 functions on 14.00 and 420 of 420 on 15.00.
+  - 184 of the 420 are adjusted (116 ×138, 180, 188, 288, 488, 100, 108, 120, 204, 284, 400, 736, 3888).
+  - 122 are ESP frames, and 30 have T ≤ 128.
+- The final offsets, with the model's value and checked against the listing, are right for 2,772 of 2,772
+  elements in 297 of 297 EBP-frame functions on each build.
+- The 11 older snapshots (13.10 / 13.00, all `ebpadj` 0) come out 0 from the gates alone: 8 ESP frames and
+  3 with T ≤ 128. 13.10 has no ADJ_HOOKS entry, so an adjusted 13.10 EBP frame reports "inputs not traced".
+
+Ablations on the 840 traces show which terms decide a case (counts of cases that would come out wrong):
+- Dropping the +15: 8 wrong, the /O1 `sehl34`/`sehl35` cases. /O2 adjusts those, /O1 does not.
+- Dropping the CanonLocal term from `hi`: 22 wrong.
+- Dropping the CanonLocal boundary loop: 2 wrong (`ehgs`, 204 rather than 116).
+- Scoring a near-side straddler as 0: 26 wrong.
+- Scoring a far-side straddler as its whole `uses`: 194 wrong. Prorating it by `hi - start`: 112 wrong.
+
+Some terms are not pinned. The 3/4 factor and the per-member form both hold on every probe, but scoring far-side
+straddlers as 0 also matches every probe, as does the near side's proration against whole `uses`. AlignPad
+corrections (`MDCanonLocalPad` ≠ 0, the +4) and the dummy colour never occurred.
+
+Earlier measurements, which the model reproduces:
+- cl.exe's `compile()` (`lea ebp, [esp−0x7a8]`) is the GS case.
+- `RF_ebpadj` `gs` gives 288. `big` (no GS buffer) and `small` (T ≤ 128) are not adjusted.
+- `RA_ebpadj2` gives 120 / 116 / 100 for 0 / 1 / 5 parameters, and nothing at 20 (a first candidate of 40 that is not worth it) or 31 (0x78 − 124 < 0).
+- `RA_ebpadj`:
+  - The 200-byte buffer is 108 (first candidate, 3 parameters).
+  - 512 and 4000 give the GS candidate's second term, T − Alloc_local − 0x80 = 400 / 3888.
+  - 600 + 400 gives 736, which leaves the scalar just below the buffer at `[ebp+0x80]`.
+- 13.10 makes no adjustment for the 512 and 4000 cases (it puts two scalars in parameter homes) [M, all four builds].
 
 ---
 
@@ -684,8 +750,9 @@ M&B `docs/codegen.md` §7 and vs2005 `docs/codegen.md` §2.
   are pinned by probes, their names are inferred. `entry.flags50 & 0x200000` (strict GS?) and `entry.flags & 0x400`
   / `0x480` are unknown.
 - Why short locals get 4-byte alignment (`alignCode` set where?). Read `SymMakeUserVar` / `StkSetStackAlignment`.
-- `TryEbpAdjust`'s field `SSR_FUNC+0x44`, and the GS variant's exact window. Probe a >128-byte /O1 function and trace
-  `_EbpAdj` (0x10d0fa94).
+- TryEbpAdjust (4.9) is resolved: `entry+0x44` is the parameter area's size, and the GS window is modelled and
+  traced. Still open there: StkCheckIfDummyColorNeeded (`FUNC.flags & 0x100000`), the SYM+0x37 & 0x40000 member
+  flag, and whether far-side straddlers really count 3/4 of their prorated uses (no probe separates that from 0).
 - `StkBuildFreshStack` (/RTCs, EnC) and the /Od `AllocateAutomatics` order weren't read in detail.
 - Whether `MscGSRecordVulnerableParameters`' bit numbering matches the caller's argument index for
   `__thiscall`/`__fastcall` callees whose first args travel in registers. If the call's source list holds only the

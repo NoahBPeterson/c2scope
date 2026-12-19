@@ -24,7 +24,8 @@ UNDNAME = next((p for p in ("/opt/homebrew/opt/llvm/bin/llvm-undname", shutil.wh
                 if p and os.path.exists(p)), None)
 CTYPE = {"1001": "signed char", "1002": "short", "1004": "int", "1008": "__int64", "2001": "unsigned char",
          "2002": "unsigned short", "2004": "unsigned int", "2008": "unsigned __int64", "4004": "float",
-         "4008": "double", "5004": "float", "5008": "double", "e004": "float", "e008": "double"}   # e: SSE
+         "4008": "double", "5004": "float", "5008": "double", "e004": "float", "e008": "double", "b001": "bool", "e016": "__m128"}   # e: SSE; b: a bool
+#                                                                            (lift2il: a call's al returned as is)
 BINOP = {"add": "+", "sub": "-", "and": "&", "or": "|", "xor": "^", "imul": "*", "shl": "<<", "shr": ">>",
          "sar": ">>", "OPADD": "+", "OPSUB": "-", "OPAND": "&", "OPOR": "|", "OPXOR": "^", "OPMUL": "*",
          "OPDIV": "/", "OPMOD": "%", "OPSHL": "<<", "OPSHR": ">>"}
@@ -365,7 +366,7 @@ class Emitter:
                 slot = int(m.group(2)) // 4
                 ps = [self.ctype_of(a) for a in args[1:]]
                 if hasattr(self, "arg_ctype"):      # il2c_lift: an OPARG temporary carrying a float is a float
-                    ps = [self.arg_ctype(a) if self.arg_ctype(a) in ("float", "double", "__int64") else p
+                    ps = [self.arg_ctype(a) if self.arg_ctype(a) in ("float", "double", "__int64", "unsigned char") else p
                           for p, a in zip(ps, args[1:])]
                 argv = [self.rvalue(a, L) for a in args]
                 if hasattr(self, "bi_collapse"):    # il2c_lift: a by-value object built in place
@@ -385,7 +386,7 @@ class Emitter:
                     cls, "".join("    virtual void s%d();\n" % k for k in range(slot)), rty, slot, ", ".join(ps))
                 self.prelude.append(decl)
                 e = "((%s*)(%s))->s%d(%s)" % (cls, argv[0], slot, ", ".join(
-                    a if p.startswith(("il2c_bi_", "il2c_bvn_")) else "(%s)(%s)" % (p, a) for p, a in zip(ps, argv[1:])))
+                    a if p.startswith(("il2c_bi_", "il2c_bv")) else "(%s)(%s)" % (p, a) for p, a in zip(ps, argv[1:])))
                 if L["notes"].get("ecxfirst") == "1" and len(argv) == 1 and os.environ.get("L2C_ECXFIRST", "1") == "1":
                     # retail loads `this` before the vtable: a call made in an inline method of an object holding
                     # the pointer (lift2il ecx_first); il2c_lift writes it so once the object is a variable. The
@@ -398,7 +399,7 @@ class Emitter:
                 return e + ";"
         argv = [self.rvalue(a, L) for a in args]
         ps = [self.ctype_of(a) for a in args]
-        fp = "((%s (__cdecl*)(%s))(%s))" % (rty, ", ".join(ps) or "void",
+        fp = "((%s (__%s*)(%s))(%s))" % (rty, "stdcall" if L["notes"].get("stdcall") == "1" else "cdecl", ", ".join(ps) or "void",
                                            self.mem(tok) if tok.startswith("[") else self.rvalue(srcs[0], L))
         e = "%s(%s)" % (fp, ", ".join("(%s)(%s)" % (p, a) for p, a in zip(ps, argv)))
         if d:
@@ -436,6 +437,8 @@ class Emitter:
             want = ty                                  # the operands' type decides signedness; b/be/a/ae are
             if ty[0] == "1" and cc in UNSIGNED_CC:     # unsigned whatever the operands (`cc=g` on 2004: `ja`)
                 want = "2" + ty[1:]
+            elif getattr(self, "signed_cc", False) and ty in ("2001", "2002") and cc in ("l", "le", "g", "ge"):
+                want = "1" + ty[1:]                    # (a lift's cc is the code's own jcc: `cmp ax, [m]; jge`)
             x, y = self.rvalue(a, LC, want), self.rvalue(b, LC, want)
             cond = "%s %s %s" % (x, CC[cc], y)
             neg = "%s %s %s" % (x, CC[NEG[cc]], y) if CTYPE.get(ty, "int") not in ("float", "double") else \

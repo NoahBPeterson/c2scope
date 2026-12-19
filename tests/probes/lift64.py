@@ -118,5 +118,18 @@ if os.environ.get("C2_CL64"):
               (2, [True], 2, True, True))
 else:
     skip("lift64: ehinfo64 on a compiled /EHsc program", "C2_CL64 is not set (x64check's compiler command)")
+
+# join_releases: a release right after an if/else, followed by another release, goes into each arm (port-1700 16)
+_rel = ["    t1 = (__int64)((__int64)&*(int*)((char*)(p) + 8));", "    t2 = (int)_InterlockedDecrement((long*)(t1));",
+        "    if (t2 == (int)0) {", "        ((vc0*)(p))->s1();", "    }"]
+_rel2 = [x.replace("t1", "t3").replace("t2", "t4") for x in _rel]
+_jr_in = "\n".join(["    if (a) {", "        f();", "    } else {", "        g();", "    }"] + _rel + _rel2)
+_jr_out = "\n".join(["    if (a) {", "        f();"] + ["    " + x for x in _rel] + ["    } else {", "        g();"] +
+                    ["    " + x for x in _rel] + ["    }"] + _rel2)
+check("lift64: join_releases copies the join's release into both arms; a lone release or no else is left as is",
+      (_l64.join_releases(_jr_in) == _jr_out, _l64.join_releases("\n".join(_rel + _rel2)) == "\n".join(_rel + _rel2),
+       _l64.join_releases("\n".join(["    if (a) {", "        f();", "    }"] + _rel + _rel2)) ==
+       "\n".join(["    if (a) {", "        f();", "    }"] + _rel + _rel2)),
+      (True, True, True))
 if _l64_build is not None:
     os.environ["C2_BUILD"] = _l64_build

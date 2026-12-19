@@ -68,12 +68,10 @@ C++ EH needs C++ linkage (an `extern "C"` function is nothrow under /EHsc, so cl
 
 ## What does not lift yet
 
-- more than one `try` block, typed catches, EH states changed inside a branch or set from a variable;
+- more than one `try` block, typed catches, EH states changed inside a branch that goes on, or set from a variable;
 - jump tables of other shapes (an index bias, computed jumps);
-- `mul` with a 64-bit result (`__int64` products, the `new T[n]` overflow check `mul; seto; neg; or`), `__int64`
-  values whose halves arrive from unrelated places (a 64-bit local split across registers), 8-byte arguments pushed
-  from a register pair, `rdtsc`;
-- x87 rounding-mode changes (`fnstcw` / `fldcw`), `lahf` on integer flags, packed SSE;
+- `__int64` values whose halves arrive from unrelated places (a 64-bit local split across registers), `rdtsc`;
+- MMX and integer SSE2, a vector argument in an xmm register;
 - member functions called from a C unit, `this` reassigned.
 
 ## /Od mode (`tools/il2c_od.py`)
@@ -340,6 +338,18 @@ end of an arm continuing after its `if`):
 | forward-into-code | a loop entered in its middle (`goto L; M: A; L: B; if (c) goto M;`) is `for (;;) { B; if (!c) break; A }`; a loop's exit block shared with its entry (`p = 0` of two `?:`, Spore 00992480) is copied to the back edge; a loop's exit to code after it that skips X (`do { .. goto R; .. } while (d); X; M: ..`) is `for (;;) { ..; if (!d) { X; break; } }` |
 | what is left | a wrapper loop that runs once, the goto its break (`do { .. } while (0)`, `for (;;) { ..; break; }`); a flag (`il2c_fN = 1; break;`, the skipped statements under `if (il2c_fN == 0)`) |
 
+**Switches (2026-12-09).** Beside the rule in the table, every strategy has two switch variants, tried after the plain
+ones (`L2C_SWSTUB=0`: off). `sw-`: a case whose code is outside the statements after the switch is a stub in its body
+(`case K: goto L;`, which the other rules make a break or a return), and a value that goes where the default goes is
+left out when it lies between two others (cl's table has the default's address there anyway: Spore 00deb5d0). `swg-`:
+first, a case's block that cl placed elsewhere and only the switch reaches moves back behind the switch (Spore 00dee890,
+00f21a90). Of 152 Spore /O2 rows with a switch's gotos, 58 had a goto-free form before and 106 have one now.
+
+`case` labels are entries: code that looks dead or skipped may be reached by the switch. The flag rules, `falls` and the
+nested-switch region respect that; before, a rewrite could read an unset flag, drop a loop exit, or put an outer
+switch's case in an inner one. `tests/degoto_fuzz.py` checks it: random switch / goto programs, every rewrite run
+natively (clang) against the goto version.
+
 A flag costs nothing at /O2: c2 threads a flag that is set and tested at once away, so the flagged form compiles to the
 goto form's jumps. That makes it the form that keeps retail's block order where a structured one does not: a loop
 exit to code that retail placed after the return (`f = 0; do { if (c) { f = 1; break; } .. } while (d); if (f != 0) {
@@ -363,6 +373,151 @@ with a goto are UNSUPPORTED. staticbench (`ngb`, L2C_GOTO=1 -> `nga`): Spore /Od
 004e8be0), /O2 22 -> 25 (00c3e2c0, 00d4af80, 01137a30: a structured or flagged form matches where the goto form did
 not), M&B 0 -> 0, no MATCH lost; DIFF rows with a goto become UNSUPPORTED (/Od 206, /O2 671, M&B 158 rows; 4 M&B rows
 have no structured form at all: backward / forward / forward-into-code mixes no rule reaches).
+
+## Readings lbench tries (2026-12-10)
+
+The same instructions come from several sources that c2 does not compile alike, so `il2c_lift.unit` gives the plain
+reading and others as variants (`alt_variants` / `goto_variants`; lbench compiles them in order and keeps the closest).
+Checks: tests/probes/lift_structure.py.
+
+| reading | what the code shows | what the source had |
+|---|---|---|
+| `+reload`, `+size` (reloads.py) | a location loaded twice with nothing between that writes it | two spellings c2 does not know to be one: an inline `size()`, then `v[i]`. Written volatile, or through one pointer |
+| `+keep` (reloads.keep) | `mov r, [m]; test r, r`, r read nowhere else | a read cl did not fold into the compare: volatile in the compare itself (in a variable's initializer it folds again) |
+| `+fold`, `+tests` (foldtmp.py) | `test al, al` with a zero register free for `cmp al, bl` | an expression: a named variable is a register candidate, `if (f())` is not |
+| `+sc` (structcopy.py) | a run of dwords moved between two pointers | `*d = *s` |
+| `+while` (whileloop.py) | `S; if (c) do { B; S } while (c)` | `while (S, c) B` |
+| `+switch` (swtree.py) | an ascending chain of `cmp x, K; je` | a switch (a `jg` tree or a `sub; je` chain always is one) |
+| `swapped`, `tails` (degoto.py) | a block after the function's end that a test jumps to | the arms in the order they stand in; every jump to a return its own `return` |
+| `+spill` (no unspill.py) | a frame slot and a register copied to each other | two variables (the default reads one) |
+| `+value` | eax left over at every ret | a returned value (the default reads void) |
+
+Always applied, where the plain form cannot compile to the code: a byte write whose uses read only that byte is a
+variable of its own (`byte_webs`: else a bool function's `mov al, 1` joins every call's result); a null test cl would
+drop, read through a pointer or before the load (`reloads.registrar`, `reloads.twice`); `x << K` as `x * 2**K`
+(`reloads.muls`: c2 turns `(x >> 5) << 5` into one `and`, not `(x >> 5) * 32`); a ternary's tail in both arms written
+once (`reloads.joinzero`); an element's address before its first use (`reloads.element`).
+Also `t = x - K; if ((unsigned)t <= N)` as `x >= K && x <= K + N` (`reloads.ranges`), two dwords or'ed and tested as
+one `__int64` (`reloads.int64s`), a vtable store the next virtual call reads back or later stores overwrite as a
+volatile one (`reloads.vtstores`, `deadstores`), `cdq; push edx; push eax` as one `__int64` argument
+(`il2c_lift.cdq_args`), and a 64-bit compare with a half loaded between its jumps (`find_i64`). `+param` writes a
+parameter that changes as itself; `+cursor` (cursorcopy.py) a range copy that returns its cursor in a one-pointer
+structure, the iterators passed by value as structures. The readings without any of these come last.
+
+### What c2 takes to overlap, and other readings from the near misses (2026-12-10, il2c_lift)
+
+Of 1,713 /O2 lifts within 32 bytes of Spore, 724 (42%) had exactly the original's instructions in another order. Most of
+that is memory disambiguation (sched.md rule 4), so these readings change it. Rates are lifts that matched, of unmatched
+ones chosen because they show the pattern or are near misses; several rules were measured together.
+
+| reading | pattern | measured |
+|---|---|---|
+| `restrict` | a local is stored just before a virtual call: the object through a `__restrict` pointer made before the store (the original loads the vtable first in 59 of 62 clear cases; spore-decomp's own sources say `__restrict`) | with `ptrload` and the tail-call rule: 63 of 163 near misses, 17 of 200 farther ones |
+| `ptrload` | a member loaded right after another of the same object is stored: through a pointer of its own (rule 4a) | with `restrict` |
+| `leabar`, `newbar` | `_ReadWriteBarrier()` (no code) between a member's store and the next one's address; in the two arms of a new-expression | 21 of 130, some through other readings |
+| `sret` | a function that fills what its first argument points to and returns it returns a class | 20 |
+| `vtptr` | a second base's vtable pointer stored through that base | 5; with `sret` 27 of 80 (2 through others) |
+| `erase` | a vector's erase: p + 1 before the end is loaded | 7 of 9 |
+| (default) | a bool function that returns a byte as it is returns unsigned char | 8 of 53 (as bool, 0 of 152) |
+| (default) | a small compare under a signed jump keeps its sign | 4 of 36 |
+| `oneret` | a map's operator[] has one return | 0 of 21: closer (61 to 15 bytes), one store still out of order |
+
+Tried without effect: `__restrict` on every other base pointer (3 of 160), typed pointers for `int` temporaries,
+`__declspec(noalias)` on callees (drops stores), one barrier between every two stores (0 of 1,813).
+Open: the fixed hash_map constructor (32 identical copies): three empty temporaries share one stack slot in the original.
+
+## EH scopes (`tools/eh_scopes.py`, 2026-12-09)
+
+What eh_unit's fixed shapes refuse (several objects, inlined constructors and destructors, objects in nested blocks) is
+written by a general rule. Every state store is an object's birth or death, and the unwind map says which:
+
+- **A state on a frame object** becomes a class whose members are the object's frame slots. The statements before its
+  store that fill those slots are the inline constructor, the ones after the store that leaves it (`__EH(parent)`) the
+  inline destructor, what is between its scope. cl drops the leaving store when nothing after it can throw: the
+  destructor is then looked for at the end of the block, and the callees in it are declared `throw()` (else cl would
+  put the store back).
+- **A state on a `delete`** is a `new` expression whose constructor is the code under the null test.
+- **Anything else is a guard**: an empty object whose inline destructor makes one call that never runs. It leaves the
+  state and no code, and whatever the original's destructor does stays where it is, after the scope. lbench compiles
+  the guard form of every EH function as a second reading.
+
+The same trick (`if (0) f();` in an inline function) keeps the frame of a constructor with no state store at all: cl
+decides on the frame before the call goes (007aa620). A constructor / destructor with some stores dropped gives each
+subobject the code that names its bytes.
+
+On Spore's 294 functions refused for EH (not counting the cleanup fragments): 276 lift and 275 compile, 4 match. Left:
+states changed in a branch, states stored through a register, esp kept as a value.
+
+## Classes (`tools/class_forms.py`, `tools/dtor_info.py`, 2026-12-10)
+
+Inlined library code (a vector's destructor, a string's free, a smart pointer's release) allocates registers as the
+member functions it came from do, not as the same statements written out. The lift adds variants that write such code
+as `__forceinline` members of stand-in classes:
+
+- `cls-meth`: the statements on a subobject's address (`t = base + K`), or an inlined-destructor shape (load a member,
+  test it, free or release it), become `il2c_mN_<va>::f()` called on `base + K`. `cls-methN` writes only region N,
+  `cls-dtor` only the destructor shapes, `cls-args` / `cls-meth-args` load arguments where a call uses them.
+- `cls-void`: a function whose last act is an inlined free leaves the callee's eax behind; read as void.
+- `releases()` (always on): `if (--p->refs == 0) { p->refs = 1; delete p; }` with a null test before the delete is the
+  class's `Release()`: cl keeps that test only for `delete this` in an inlined member.
+
+In EH functions `eh_scopes` sizes an object by what its real destructor touches (`dtor_info.extent`) and lets a
+stand-in destructor make only the calls the real one makes (`dtor_info.calls`). `eh_unit` (constructors and destructors
+with subobject states) moves values cl scheduled across a state store back, handles several polymorphic bases, and
+declares container free functions `throw()` so that cl drops the states the retail code dropped.
+
+Switches, all on by default: `L2C_CLASSFORMS`, `L2C_EHCROSS`, `L2C_FRAMEOBJ`, `L2C_HOMES`, `L2C_ARGLOADS`, `L2C_NOTHROW`.
+
+## Vectors (2026-12-09)
+
+A web of xmm values that a packed instruction reads or writes is an `__m128` (`e016`), each instruction its
+`_mm_` intrinsic. `movss; shufps x, x, 0` is `_mm_set_ps1`, the three-`unpcklps` tree `_mm_set_ps`, a scalar use of a
+vector `_mm_cvtss_f32`. cl realigns the frame of any function with an `__m128`, so the `#pragma optimize("y", off)` that
+a plain ebp frame gets must not be there (with it cl takes ebx for the frame). `SseMin` and `SseSaturate255ToByte`
+(sse_helpers.h) cover the `minss` shapes. RenderWare's vector code in Spore is /GL: it lifts, and cannot match.
+
+## Flags the code shows (`tools/flagfix.py`, 2026-12-09)
+
+The corpus gives an unmatched function its module's default flags, and the function's own code can contradict them:
+SSE arithmetic means /arch:SSE, and /fp:fast too (cl 15.00 under /fp:precise computes on x87 even with /arch:SSE: of
+Spore's matched /arch:SSE functions with SSE arithmetic, 1,244 of 1,253 are /fp:fast); an EH frame means /EHsc; no
+cookie allows /GS-. lbench corrects the unmatched rows; 378 of the 5,000-row benchmark (7.6%) had a wrong /arch,
+/fp or /EH flag. A project that takes the source needs the corrected flag for its module.
+
+## Refused shapes, and wrong lifts that were not refused (2026-12-10)
+
+What the Spore rows the lifter refused needed. Each rule has a switch that turns it off (`X=0`); checks in
+`tests/probes/lift_shapes.py`.
+
+- **The stack model** (`lift2il.run_checked`, `L2C_STRICT`). The first walk guesses how many arguments a call takes. It
+  now also notes where the guesses contradict each other: two depths at one join, esp not 0 at a `ret`, arguments left
+  over, a callee's own `ret N` disagreeing. If any is noted the function is lifted again with the counts read from the
+  callees (1), then with pushed arguments kept in locals across branches (2), then with by-value objects built in
+  `sub esp, N` room as locals (3); the first consistent result wins. 64 of 300 (21%) of a sample of nonmatching rows
+  were inconsistent before, 8 after.
+- **What a call leaves in ecx and edx** (`webs`, `L2C_CALLREGS`). A callee that writes neither keeps the caller's value
+  (link-time code generation: the caller knows). One that writes edx returns a pair: the result is one `__int64`, its
+  halves `(int)t` and `(int)(t >> 32)`.
+- **cdq** (`find_cdq`, `L2C_CDQ`): `x / 2`, `x / 2^n`, `abs`, or else `x >> 31`.
+- **A temporary nothing sets** is a misread: the unit ends in a comment naming it (`unset_temps`). Before the two rules
+  above 316 of 4,656 lifts (6.8%) had one, and none of them matched.
+- **Division** (`L2C_DIVFAR`, `L2C_DIVLIN`, `L2C_DIV33`, `L2C_MULHI`): the multiplier loaded in another block, the last
+  add merged into an expression, 33-bit unsigned multipliers; a true high half is `(int)(((__int64)a * b) >> 32)`.
+- **strcmp, wcscmp, `new T[n]`** (`L2C_STRCMP`, `L2C_NEWSZ`): the inline loops as intrinsics; the overflow check as an
+  inline `operator new[]`.
+- **Overloads** (`L2C_OVERLOADS`): one address called with several argument lists is declared once per list, with C++
+  linkage.
+- **cut_tail** (`L2C_CUTTAIL`): code after the last instruction the entry reaches is dropped. About 20 benchmark rows
+  are two functions under one size; they cannot match.
+- **x87** (`L2C_FSTP0`, `L2C_ST0MORE`, `L2C_FISTP`, `L2C_EDGEFLAGS`): interleaved truncations, `fistp dword` (inline
+  asm), `lahf` after flag-neutral code, flags carried along edges.
+- **Single instructions**: `bswap`, `rol` / `ror` by cl, `lock cmpxchg` and `cmpxchg8b`, `cbw`, calls through an argument
+  (`L2C_CALLARG`), switch tables with code between `ja` and `jmp` (`L2C_SWSCHED`) or no bound found (`L2C_SWTABLE`).
+
+An EH cleanup funclet listed as a function is status FRAGMENT in lbench (47 of the 5,000 rows), not UNSUPPORTED.
+
+What stays refused is mostly MMX and integer SSE2 (`movq`, `emms`, `movdqa`, `pshufd`): CRT or Intel library code and
+hand-written loops. Nothing cl wrote from C++ needs them, so they are not worth a rule.
 
 ## Inlined callees at /O2 (`inline_sites`, opt-in: `L2C_INLINE=1`)
 
@@ -423,7 +578,50 @@ What this pass changed (`sp1208` -> `sp1208i`, each step measured, no MATCH lost
 
 Left: the structure rows are a long tail (each rule above is worth one to four rows); load reuse is the largest
 single cause and the place for a rule from loadcse.md's table; inline-asm x87 control-word code (`fnstcw`) has no
-C form; the /O2 EH rows need multi-object inline constructors.
+C form; the /O2 EH rows needed multi-object inline constructors ("EH scopes").
+
+## Near misses (`tools/nearmiss.py`, `lbench.py run .. --search N`, 2026-12-10)
+
+Half of the lifts within 40 instructions of the original are one source-level habit away from it. The search compiles the
+lift, aligns our instructions with the original's (registers and displacements kept), maps each differing instruction to
+its source line (/Z7 line records) and tries what that difference suggests, best first, up to N compiles a row. A
+rewrite that brings the code closer is followed at once. Every rewrite keeps what the function computes: statements move
+only past statements that neither write what they read nor read what they write, a load is repeated only over code that
+stores nothing it may read, a float sum is reordered only under /fp:fast. `nearmiss.py CORPUS VA.. --src RUNDIR/src -v`
+runs it on rows of a finished run and prints every step.
+
+What the differences turned out to be, and what cl makes of the source **[M: compiles of 15.00; each match is the
+original's bytes]**:
+
+| difference | cause | the source that gives it |
+|---|---|---|
+| frame 4..0x400 bytes too small, slots shifted | an object a callee fills was declared as one int, its other members as ints that nothing sets | one object from its first slot to the next slot that is a variable (`frame:*`; the emitter's `unset_slots` does the certain half: a slot read and never written belongs to the object below it) |
+| two floats' slots apart, one in a parameter's home | a `Vector3` local as three floats: each is its own slot colour | one structure (`runs`) |
+| a local in a dead parameter's home, ours only | the parameters are one structure passed by value: while a member is read later no member's home is free | `struct P { .. }; f(P p)` (`argstruct`); a parameter never read between two that are is the sign |
+| `sub; sub; sub` then stores: z, x, y for x, y, z | three lone floats: cl computes each at its store, in the order of the sorted operands | `V v(a, b, c); out->x = v.x; ..`: a structure's members keep the source order (`vecS`, `vecL`) |
+| `xmm1` for `xmm2`, loads in another order in a sum of products | the lift names each product; `(a*a + b*b) + c*c` has a node for the parentheses that `a*a + b*b + c*c` has not | loads at each use, no redundant casts or parentheses (`plainfp`) |
+| eax for edx, ecx for eax in scratch values | a named value is coloured (eax first), an expression's value takes the next register of the rotation (regalloc.md 0.6) | values read once written at the use (`plainall`), or the reverse (`split`) |
+| `mov eax, [slot]; mov edi, eax; test eax, eax` for `mov edi, [slot]; test edi, edi` | a callee's out-parameter read into a variable: c2 copies the slot into the variable's first uses (regalloc.md 3.6.10) | `t = *(volatile int*)&slot` (`volatile`). What the original wrote is not known |
+| an extra `mov eax, esi` / `xor eax, eax` before the ret | a void function whose last eax read as a result | `void` |
+| `test eax, eax; setne al; test al, al` | a bool callee declared int | `bool f()` (the emitter does it when every call is tested) |
+| `add esp, 0xc` after each of three calls, or a slot 12 bytes off | `mov ecx, [x]; push ecx; call`: a leftover ecx read as `this` in a call whose cleanup is merged with the next ones' | `__cdecl` (`cdecl:`; lift2il now counts the arguments pending below) |
+| `lea ecx, [ebx+ebx*2]; add ecx, ecx ..` in another register | `x * 24` lifted as shifts and additions: one scratch pick each | the product (`mul`; `L2C_PRODUCTS=1` in the emitter) |
+| `fstp [m]; fld [m]` between two calls | a float result named before it is passed (a store rounds) | `f(g())` (`nest`) |
+| a load, add or store one place off | statement order (sched.md: ties go to the earlier) | `swap`, `sink`, `hoist` |
+| a store or a load one place off, with another store of the object next to it; or a vtable pointer stored twice, ours once | the original reached that member through an inlined method's `this`, which c2 takes for a place that may overlap (sched.md rule 4a) | `int* q = &s->m; *q = ..` (`ptr`, `ptrstore`; `L2C_KEPTSTORES=1` in the emitter does the double store) |
+| the stores into the first argument, which is then returned, ordered freely among the others | a class returned by value | `il2c_R f(..) { .. return il2c_R(a, b); }` (`sret`) |
+| a spare load of a parameter, or its home written too early | a local that cl put in a dead parameter's home was lifted as the parameter | a local (`params`) |
+| esi and edi exchanged | two variables with equal priority (regalloc.md 0.2) | `ref`, `bind`: a reference binding shifts the counts; often nothing found |
+
+**Result** (box, main 4618a3f + the search): of the 915 DIFF rows of main's run that are within 64 differing bytes,
+`--search 40` matches 117 (12.8%), for 32,595 compiles (279 a match). 115 of the 117 have neither a goto nor inline
+assembly; one keeps gotos (00d8cf80) and one uses the vetted helpers of sse_helpers.h (01138d40). A cap of 24 compiles
+gives 86 for 20,693. What made them: a place through a pointer 36, `ref` 16, `reload` 16, `swap` 7, `sret` 6, and 23
+others at most 5 times each. All 348 rows main matched (261 /O2, 87 /Od) still match. A full 5,000-row run of the
+search has not been made.
+
+`products`, `kept_stores` and the parameter homes of this search are off in the emitter (`L2C_PRODUCTS`,
+`L2C_KEPTSTORES`, `L2C_PARAMLOCAL`): as the base text the first two lost 10 rows that another variant matches.
 
 ## Measuring (`tools/staticbench.py`)
 
@@ -443,3 +641,72 @@ lift and compile but differ (DIFF), mostly in register allocation, instruction s
 tools (`c2trace.py regs`, `slots`, `schedwant.py`, `slotwant.py`) explain and search those differences. On functions
 over a few KB, read the `--outline` or the `--partial` draft for structure (one base pointer, which copies, the block
 order) rather than as code to keep.
+
+## Answer key (2026-12-10, `tools/liftkey.py`)
+
+What the lifter gets wrong, read off functions whose real source is known: matched /O2 rows are lifted from their bytes
+alone, compiled and scored by lbench, and for the ones that differ the IL at Lower's entry of the source and of the lift
+are put side by side (`liftkey.py sample`, `rate`, `il`, `classify`, `show`). `classify --matched` counts the same
+differences in the rows that match: one as common there as in the rows that differ (a signed for an unsigned type: 34%
+of both; a copy in a variable) does no harm. Solved functions are easier than unsolved ones: their rates carry over to
+nothing.
+
+1,644 rows (500 per size band up to 1 KB and all 144 above it; weighted, the population's sizes): 649 (39.5%; 66.4%
+weighted) matched before the rules below, 780 (47.4%; 72.8%) with the first five. 0 of 703 lifts that differ had the
+source's IL: every one has an IL difference. The rules:
+
+- **Void functions** (`ret_leftover`, L2C_RETREAD). 25% of void functions were lifted as returning eax (205 of 820 whose
+  return type the decorated name gives). A value made to be returned is read by nothing but the ret, or copied from a
+  register; every definition of eax that reaches a ret read elsewhere as well (tested, stored, dereferenced), with a
+  call's clobber, a constant or arithmetic among them, means void (about 95 of 105); a load alone is compiled both
+  ways. The reading not taken is the variant `value` / `void`.
+- **ecx left over at a call** (`callee_ecx`, L2C_CALLEEECX). The caller's `this` still in ecx is an argument when the
+  callee's own code reads ecx before writing it, whatever the caller does with `this` elsewhere. Against the decorated
+  names of 4,000 matched functions: 1,033 of 1,092 member functions read it, 1,633 of 1,692 cdecl ones do not (most
+  of the rest are adjustor thunks with odd names). The other reading is the variant `ecx`. A virtual tail call takes
+  the stack arguments this function's own ret pops, no more (a thiscall callee pops them).
+- **memcpy / memset import thunks** by name (`lib_calls`, L2C_LIBCALLS): 245 of the benchmark's 5,000 units call one.
+  As the intrinsic, c2 knows what the call writes; variant `nolib`.
+- **A structure copy's IL goes no further up than the frame stores that fill its source** (`hoist_copy`): with the copy
+  first, c2 drops the stores as dead.
+- **A switch's `sub eax, 1; je` chain** counts as a use of eax, so a void switch is recognised as one (sub_switch).
+- **Variants** (`tools/l2c_nest.py`, L2C_NEST), compiled last, the closest kept: `nest` / `nest-args` / `nest-cond` /
+  `nest-loads` (temporaries read once written into their reader: the source's evaluation order instead of the
+  scheduler's), `scopy` (dwords copied between consecutive offsets as one structure assignment), `vtbar` / `vtvol`
+  (a `_ReadWriteBarrier()` after vtable stores, or the stores volatile: a destructor's store of its vtable stays
+  above the member loads c2 would hoist over it), `stbar` (the same after any store a load follows), `addr` / `read`
+  (a member's address, or a load with no store or call before its last reader, written out at each reader),
+  `frame` / `frametop` (the locals in memory as one structure at their places: an object whose own and whose members'
+  addresses are passed, which the lift cuts into separate locals). Each compiled alone on the benchmark's rows that
+  did not match, before any of the above: vtbar matched 10, nest 18 (nest-args 2 more), stbar 5 more, frame and
+  frametop 11, addr and read 5, and on top of all these reuse 4 (one variable for values whose lives follow each other).
+  A lift longer than 2,000 bytes gets no variants.
+
+Benchmark (the 5,000 unmatched /O2 rows, 2026-12-10, one tree with these rules' switches off and on): 117 -> 201
+matches (2.3% -> 4.0%), none lost. The void rule's and hoist_copy's parts without a switch are in both. Of 627 /Od rows: 75 -> 76 (`od_tail` follows a jump to the shared epilogue, 007fa180), none lost.
+
+**Argument counts and `this`** (second round, 2026-12-10; 389 -> 401 of 5,000 on top of main, none lost; 725 of the
+5,000 lifts change):
+
+- **What every caller says** (`tools/callees.py`, L2C_CALLERS): the image is swept once (cached in work/corpus/), and for
+  each call target the sites are counted where ecx was set only for the call (fresh), set and also read (used), or not
+  set since the previous call (stale). Stale or used sites mean no `this` (a `Get()` called with a leftover in ecx), only
+  fresh ones a method. A call through a global pointer gets no `this`.
+- **Imports pop their own**: the SDK's import libraries name each __stdcall's bytes (`__imp__recvfrom@24`).
+- **A virtual call pops its own** (`method_call`, L2C_VCALL): the table is loaded from the object in ecx. So
+  `push x; call [vt]; push eax; call f; add esp, 8` is `f(p->v(), x)`, not `f(p->v(x))`.
+- **Unknown callees in between** (L2C_UNKCALLS): f popping more than was pushed since a call leaves that call less.
+- **Dead argument slots** (L2C_DEADALL): `add esp, 0x18; fstp [esp]; call f` passes the float in a slot that earlier calls
+  left (7 pushes, 6 cleaned up).
+- **Structures by value** (L2C_BVFRAME): `sub esp, 12; mov edx, esp` filled from parameters or locals, in virtual calls
+  too, several in one call.
+
+Tried, no gain: a countdown loop written counting up (48 units, 0 matched), a bool function returning an unsigned char
+(372 units, 1 matched), floating-point expressions without the lift's parentheses (cl keeps each as an OPPAREN tuple; 211 units
+compiled, 0 matched, 4 closer, 2 farther), byte arguments declared as bytes (a `movzx` only pushed: 19 units, 0 matched).
+
+Left, by functions affected among the 657 that still differ (and in the 240 matched rows compared, where it is harmless):
+variables reused for unrelated values 35% (13%), a member's address formed ahead 21% (8%), a condition's form 23% (11%),
+the block order 20% (3%), a load kept or read again 19% (2%), a structure copied or passed by value 11%, locals cut out
+of one object, float arguments stored into the dword a merged `add esp` leaves (`add esp, 0x18; fstp [esp]`: 44 of
+the benchmark's 5,000).

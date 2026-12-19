@@ -125,6 +125,18 @@ Environment variables, all optional:
   Mutants that swap two register arguments before a mapped call are MISMATCH; the order-free pairing called them
   EQUIVALENT.
 
+- `JUDGE_PURE` (tools/purefn.py): the original's functions that write no memory but their own frame (678 of 5,093 in
+  c2.dll). A load has the same value before and after a call to one; /LTCG keeps such values in registers.
+
+The map is better built from the top than from nothing (2026-12-15). Growing it from proofs that rest on nothing loses
+every chain of callees (it found 409 entries, the older map had 649, none disagreed). Instead take the larger map as a
+hypothesis, judge everything, keep only the entries this round's proofs derive again, and repeat until nothing is
+dropped: each proof then rests only on entries that are themselves proven (work/passwalk/fix.sh).
+
+**Mistakes in the convention table look like mismatches.** ltcgconv.py gave 184 functions a register they don't take:
+`or eax, -1` counted as reading eax, the one-argument `__security_check_cookie` as reading edx, the `_FM*` assembly
+library's pushes as arguments. Fixed 2026-12-15.
+
 Also since 2026-11-20:
 - An instruction with two relocations (an immediate symbol and a memory symbol) evaluates each one.
 - `cmp x, k` / `test x, x` branches record `x == k` on their taken / not-taken edge.
@@ -162,3 +174,108 @@ stopped.
 - Jump tables, `lock xadd`, `lahf`, x87 control words, x87 values live across a loop head: UNKNOWN.
 - Callee-saved registers are not checked to be restored; floating-point precision (x87 80-bit against a 32-bit
   store) is modelled as `fround` at stores only.
+- Added 2026-12-15 (c2.dll): a byte or word slot off the dword grid is a slot of its own (UNKNOWN if another access overlaps
+  it); ecx / edx are compared at a standard fastcall call only up to the callee's parameter count (JUDGE_CONV's names); a
+  block that only repeats a test its path has decided is stepped over on that side; `test x, k` and `and x, k` with
+  `je` / `jne` are one condition; a paired register's bits above the highest ever compared need not agree; ebp set once by
+  `mov ebp, esp` is the frame pointer in loops too; a local whose address is taken and that is never read is no memory
+  (the original may use a dead parameter's slot for it; checked that it never reads the slot later); one value may sit in
+  a register and in its parameter's slot; call results are named per path. JUDGE_NODES (20000) bounds the paths.
+
+## 5b. Added 2026-12-15, second half
+
+Rules (each is a proof step, not an assumption):
+- **Branch facts are about values.** `cmp x, k; je` makes x equal to k for every copy of x on that path: a register, its
+  low part, a stack slot, a later load of the same version of the same memory. `cmp reg, [mem]` makes the loaded value
+  equal to what reg has held since the loop head. A test the facts decide is stepped over, also behind a block that only
+  moves values.
+- **A register may hold a field's value across a loop head** (it was only globals before): the address must be made of
+  that head's entry values, and the equality is checked on every edge into it.
+- **Commutative operands that fit both ways** (`v->type ^ leaf->type`) are not paired at first sight. They wait until
+  the rest of the proof has fixed the pairing; if both ways are still open, each is tried through the whole induction.
+- Low bits of a wider load are the narrower load (`movzx ecx, word [x]; test cl, 0x81`).
+- A one- or two-byte argument whose register holds a call's leftovers above it is compared on its low part.
+- A cdecl call followed by `add esp, N` has N / 4 arguments; a push below them is a frame slot or belongs to a later call.
+- A callee-saved register that is a parameter and is never popped is passed, not saved, when it is pushed.
+
+Holes closed (found by mutating the originals, tools: work/passwalk/mut.py):
+- a jump table that could not be read let the code behind it go uncompared: now UNKNOWN, as is any original code that no
+  branch reaches;
+- ecx / edx at a call through a pointer were not compared: now they are, and a difference is in the verdict.
+
+Mutation result on nine functions proven with these rules: 204 mutants, 1 passed, and that one swaps the operands of a
+`cmp` read only by `jne`.
+
+## 5c. Linked mode (2026-12-15)
+
+Our whole c2 link against the original c2.dll, machine code on both sides. A per-module object has no inlining across
+files, no custom registers and other branch layouts; the link has all three.
+
+    C2_LIBS=<msvcrt.lib,kernel32.lib,...> uv run tools/c2score.py          # the link: work/ltcg/c2all
+    uv run tools/linkside.py                                               # our functions, conventions, data flow
+    uv run tools/c2judge.py --linked --vas VA... [--jobs N]                # verdicts
+
+`JUDGE_LINK` selects another extraction, `JUDGE_LINKMAP` the argument map.
+
+- **Argument places.** LTCG gives a function its own registers, and ours may differ from the original's. Which of our
+  places is which of the original's comes from the callee's own proof. The map is a greatest fixpoint: assume every proof
+  of the last round, judge again, drop what no longer follows, repeat until nothing changes (work/passwalk/lfix.sh). A
+  callee with no proof has its arguments paired in any order, and the verdict counts those calls ("argument order
+  unproven at N call(s)").
+- **Frame data flow** (`tools/ptrext.py`, run on each binary): how far each pointer argument is followed, which frame
+  addresses are still reachable at each point, and which registers or slots hold the same value at a join. A frame slot is
+  memory only where an address of it can still be used.
+- **Calls to functions without side effects are values**, so their order and number do not count.
+- **Every reachable block of the original must have been compared**, else UNKNOWN.
+- `cookie ^ esp` (/GS) is compared without the frame's size.
+- A variadic function can take its first parameter in a register (`warning(level, number, ...)`): read off each side's table.
+
+Assumptions, each stated in the verdict: a global or a frame slot not reached through a pointer, an argument order without
+a proof, a symbol of ours paired with an address that has no public name.
+
+Hole closed: two jump tables of different lengths were compared only up to the shorter one. That had hidden a real bug in
+SymWalkTuples.
+
+**What its failures are good for** (`work/passwalk/argbugs.py`): group the first mismatches in which both sides call the
+same function with different arguments, by callee. A callee that fails at many call sites is usually declared or called
+wrongly by us. The first pass over the list found the wrong calls listed in docs/codegen.md 2c.
+
+### Rules added later the same day
+
+- **A dead output in a frame slot** (`dead_out_linked`): the two sides may pass the address of different slots to a
+  callee when neither side reads its slot afterwards (checked on every path, loops and merged edges included). The
+  original often reuses a parameter's home as such a slot; a retry then tries this rule before a plain pairing.
+- **Narrow moves carry no pointer** (`tools/ptrext.py`): a `mov` of 1 or 2 bytes neither keeps nor leaks an address,
+  so a `mov [x], dx` no longer makes a frame slot "escape".
+- With both, GoptCopyPropagation 0x10b51e10 is EQUIVALENT in the linked image (2,591 paths and loop heads).
+- `tools/c2judge.py` keeps 2,000 characters of the reason; "same callee, other arguments" lines are a bug list:
+  the original's value is the right one.
+
+### Rules added 2026-12-16
+
+- **Calls that do not return** (`fatal`, `exit`, an assertion's `int 3`) end a path; a `jmp` to another function is a call
+  and a return; a loop may be cut at another block than its first; the return kind comes from our source
+  (`work/passwalk/rettypes.py`), so a `void` function's leftover eax is not compared and a byte result is compared as a byte.
+- **One side branches alone** when the two sides test things in another order. Each path carries the conditions taken on
+  both sides and is dropped when they contradict each other.
+- **DLL imports** are called as their name says: cdecl (the dwords `add esp, n` removes) or `@n`, nothing in registers.
+- **Other calls through a pointer** compare ecx and edx. A difference counts as none when the original's register holds
+  only leftovers (what a call left there, an entry register that is no parameter); any other one is reported as an assumption.
+- **Signed compares of 8 or 16 bits** (`cmp ax, k; jl`) differ from the same compare after `movzx`. When neither operand can
+  have its sign bit set, signed and unsigned are the same.
+- A store of a value that the same run of stores has already put there is dropped.
+
+**Two holes closed, both found by the mutation test** (`work/passwalk/mutl.py`: one changed instruction in a proven
+original must break the proof). `push ecx` as a function's first instruction was always read as reserving a slot, so
+`p2malloc(size)` counted as ignoring its argument and no caller's size was compared. And a call through a pointer held in a
+parameter compared no registers at all, so the `where` of every `TupMake...(..., insert, where)` was never checked.
+Mutants in a table's bound, or in a value that a precomputed table of the original also holds, still pass; they were read
+one by one and are harmless.
+
+### Z3 as the last resort (2026-12-16)
+
+When two expressions differ only in form (`(x >> 10) & 1` and `(x & 0x400) != 0`), `tools/judgesmt.py` splits both into
+arithmetic over leaves, pairs the leaves with the judge's own rules, tries 160 inputs and then asks z3 for one on which they
+differ. Only `unsat` proves anything; a timeout, `unknown` or a missing z3 leaves the function unproven. On 300 unproven
+functions it moved 13 further and proved 4 more. `JUDGE_SMT=0` turns it off. Test: `tests/judgesmt_test.py`.
+Writing it exposed a wrong rule: `sar` of an 8- or 16-bit operand did not sign-extend the operand first.

@@ -14,7 +14,9 @@ A non-default build is described by tools/c2builds/<build>.json:
   patch                   cave_rva, text_vsize, entry_rva, iat_loadlibrarya (hex RVAs) for the entry-point cave
                           optional: file_delta (.text RVA minus file offset, hex; 0 when the image is
                           section-aligned on disk), nsec (number of sections, default 5), loadlib "w" (the IAT slot
-                          is LoadLibraryW: the cave passes a UTF-16 name; cl 17.00 imports no LoadLibraryA)
+                          is LoadLibraryW: the cave passes a UTF-16 name; cl 17.00 imports no LoadLibraryA),
+                          name_rva (hex: the DLL name goes at this RVA, in another section's file-backed slack,
+                          and .text holds only the cave's code: 17.00.50727 RTM has 0x24 bytes past .text)
   dll_build               optional: the build whose cl compiles c2trace.dll (a cross compiler's own cl makes a DLL
                           for its target, which its 32-bit c2.dll cannot load), or a list: the first one set up here
                           (17.00 and 17.00-x86: ["17.00-x86", "14.00"], so VS2012 alone will do)
@@ -59,6 +61,7 @@ ALIASES = {"14.00": DEFAULT, "14.00.50727.762": DEFAULT, "vs2005": DEFAULT,
            "vs2008sp1": "15.00.30729.1", "30729": "15.00.30729.1",
            "17.00": "17.00.61030-x64", "17.00-x64": "17.00.61030-x64", "vs2012": "17.00.61030-x64",
            "vc11": "17.00.61030-x64", "61030": "17.00.61030-x64",
+           "17.00-rtm": "17.00.50727-x64", "vs2012rtm": "17.00.50727-x64", "50727-x64": "17.00.50727-x64",
            "17.00-x86": "17.00.61030-x86", "vs2012-x86": "17.00.61030-x86", "vc11-x86": "17.00.61030-x86",
            "9044": "13.00.9044", "13.00": "13.00.9044", "vc6pp": "13.00.9044",
            "9466": "13.00.9466", "vc70": "13.00.9466", "vs2002": "13.00.9466",

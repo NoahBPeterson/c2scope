@@ -45,6 +45,21 @@ def score_regs(src, func, flags, out, env):
     return (ok, tot), "decisions %d/%d, colourings (plain check) %s" % (ok, tot, regs)
 
 
+def score_scratch(src, func, flags, out, env):
+    snap = os.path.join(out, re.sub(r"[^\w]+", "_", func)[:60] + ".scratch.json")
+    rc, txt = run([sys.executable, os.path.join(ROOT, "tools", "c2trace.py"), "scratch", src, "--func", func,
+                   "--export", snap, "--"] + flags, env)
+    if rc or not os.path.exists(snap):
+        return None, "trace failed: " + (txt.strip().splitlines() or ["?"])[-1][:120]
+    rc, txt = run([RASIM, "scratch", snap], env)
+    m = re.search(r"scratch: (\d+) of (\d+) integer picks predicted", txt)
+    if not m:
+        return None, "no scratch line: " + (txt.strip().splitlines() or ["?"])[-1][:120]
+    n = re.search(r"not modelled: (\d+) temps", txt)
+    return (int(m.group(1)), int(m.group(2)), int(n.group(1)) if n else 0), \
+        "picks %s/%s, %s temps from no modelled phase" % (m.group(1), m.group(2), n.group(1) if n else 0)
+
+
 def score_slots(src, func, flags, env):
     rc, txt = run([sys.executable, os.path.join(ROOT, "tools", "c2trace.py"), "slots", src, "--func", func,
                    "--quiet", "--"] + flags, env)
@@ -62,7 +77,8 @@ def main(argv):
     ap.add_argument("list")
     ap.add_argument("--c2")
     ap.add_argument("--out", default="modelscore.out")
-    ap.add_argument("--only", choices=("regs", "slots"))
+    ap.add_argument("--only", choices=("regs", "slots", "scratch"))
+    ap.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args(argv)
     env = dict(os.environ)
     if a.c2:
@@ -79,26 +95,39 @@ def main(argv):
             continue
         src, func, flags = os.path.abspath(p[0]), p[1], p[2:] or ["/O2"]
         rows.append((src, func, flags))
-    dec = [0, 0]
-    fr = [0, 0]
-    for src, func, flags in rows:
-        cells = []
-        if a.only != "slots":
-            r, t = score_regs(src, func, flags, out, env)
-            if r:
-                dec[0] += r[0]
-                dec[1] += r[1]
+    dec, fr, sc = [0, 0], [0, 0], [0, 0, 0]
+
+    def one(row):
+        src, func, flags = row
+        cells, got = [], {}
+        if a.only in (None, "regs"):
+            got["regs"], t = score_regs(src, func, flags, out, env)
             cells.append("regs: " + t)
-        if a.only != "regs":
-            r, t = score_slots(src, func, flags, env)
-            if r:
-                fr[0] += r[0]
-                fr[1] += r[1]
+        if a.only in (None, "slots"):
+            got["slots"], t = score_slots(src, func, flags, env)
             cells.append("slots: " + t)
-        print("%-40s %s" % (func[:40], " | ".join(cells)), flush=True)
+        if a.only in (None, "scratch"):
+            got["scratch"], t = score_scratch(src, func, flags, out, env)
+            cells.append("scratch: " + t)
+        return func, cells, got
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(a.jobs) as ex:
+        for func, cells, got in ex.map(one, rows):
+            if got.get("regs"):
+                dec[0] += got["regs"][0]
+                dec[1] += got["regs"][1]
+            if got.get("slots"):
+                fr[0] += got["slots"][0]
+                fr[1] += got["slots"][1]
+            if got.get("scratch"):
+                for k in range(3):
+                    sc[k] += got["scratch"][k]
+            print("%-40s %s" % (func[:40], " | ".join(cells)), flush=True)
     pct = lambda x: "%.1f%%" % (100.0 * x[0] / x[1]) if x[1] else "-"
-    print("total: %d functions; allocator decisions %d/%d (%s); frames exact %d/%d (%s)" % (
-        len(rows), dec[0], dec[1], pct(dec), fr[0], fr[1], pct(fr)))
+    print("total: %d functions; allocator decisions %d/%d (%s); frames exact %d/%d (%s); scratch picks %d/%d (%s), "
+          "%d temps from no modelled phase" % (len(rows), dec[0], dec[1], pct(dec), fr[0], fr[1], pct(fr), sc[0], sc[1],
+                                               pct(sc), sc[2]))
     return 0
 
 

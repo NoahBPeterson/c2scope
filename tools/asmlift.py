@@ -124,7 +124,7 @@ def asm_unit(img, va, size, mask=None, flags=None):
     for i in body:
         if i.address in labels:
             out.append("    L_%x:" % i.address)
-        m, o = i.mnemonic, i.op_str
+        m, o = {"pushal": "pushad", "popal": "popad"}.get(i.mnemonic, i.mnemonic), i.op_str
         if (m.startswith("j") or m == "loop") and i.operands and i.operands[0].type == X.X86_OP_IMM:
             o = "L_%x" % i.operands[0].imm
         elif m == "call":

@@ -348,6 +348,8 @@ The XMM class has no cross-block tie in this probe (its copies give the values d
   (TUPLE+0x10) down to `first`.
 - At every def of a globreg, `defOrd = counter` (10b5b099), so the last write wins. For a single-def value this is
   its def's ordinal.
+- A split piece is not renumbered: it keeps its parent's defOrd. An immediate's defOrd is 0. A web whose defs
+  name two symbols has the defOrd of its earliest symbol's last def (3.6.12, round 6).
 
 Consequences, each tested with the tracer and the listing **[C]**:
 
@@ -522,6 +524,36 @@ make them:
    from; the exact member rule is I]** In the traces `S` is mostly a subset of the neighbours that lose
    their last register anyway. Exceptions: b250.c round 1, where 61 webs that still had a register were cut,
    one web in v_match, and the stress file of 3.6.8.
+   **The count (Color 5105fdb8 passes g, the class, the round's webs, the neighbour set, and K =
+   `_MaxPhysRegs[class]`; 15.00 InsertSplitPoints 51065a30, 14.00 decompile) [C]:** for each block of g's range
+   that holds g (B+0x50), R = B+0x44 & `_AvailPhysRegs[class]` (registers busy at the bottom: coloured webs and
+   physical registers live out) and g-live = g in B+0x4c & the round's webs. Instructions are walked bottom up, only
+   leaves of the class (`_RegClass[ty>>12]`). Dsts first: a coloured web frees its register (defs+1); g ends g-live
+   (defs+1); another uncoloured web counts defs+1 unless the instruction is an enterload; a temporary (sym kind 3)
+   with +0x15 & 0x10 leaves the live-temp count T (defs+1); a physical register counts defs+1 when its +0x18
+   symbol is kind 1, else leaves R when +0x15 & 0x10 (defs+1); a call's regset adds its members in avail to defs.
+   Then the live count is |R| + g-live + T (T is not reset per block). Srcs: a coloured web whose register is not
+   in R joins it (uses+1); g joins (uses+1) if not live; another uncoloured web counts uses+1 unless the
+   instruction is an exitsave or its operand symbol is an immediate's (kind 0xd); a temporary with +0x15 & 0x10
+   joins T (uses+1); a physical register (its +0x18 symbol not kind 1, +0x15 & 0x10, not in R) joins R (uses+1).
+   If live + max(uses, defs) > K, `SpillPseudo` takes the excess temporaries; if it is >= K and the
+   instruction's +0x1c & 1 is clear, `ColMakeSplitPoint` puts a split point after it and sets +0x1c |= 1, so an
+   instruction is cut once. The point's webs, in the dumps, are the uncoloured webs live across it (live after,
+   not defined by it), 187 of 197; the exact set ColMakeSplitPoint gets is read in 3.6.12, round 10. (Immediates used there are first rewritten to constants: the kind-0xd
+   srcs, 10b14390..10b14560 in 14.00.) `tools/splitsim.py` runs this for each int pop of a round that reaches
+   ChoosePhysReg, in pop order, with the colours of the webs popped before: **121 of 121 cut instructions, none
+   extra**, on the 45 held-out functions (K = 7). **Correction (2026-12-13, 15.00 disassembly) [C]:** the region
+   walk (item 3) does **not** run on this set. `UpdateAffectedGlobregs` (15.00 51067850) calls
+   `InsertAdditionalSplits` twice, on the byte set (webs left with no byte register, hook `nbr8` at 51067c8a) and
+   on the no-register set minus the byte set (`nbr`, 51067e92); InsertSplitPoints' returned set S (`isp`, 51067ab7)
+   only joins the round. An `isp` web gets the pressure points, plus the walk's points when it is also in one of the
+   two sets. The old model (every `isp` web walked) is `SPLIT_ISP_WALK=1`: 856 of 873 on sp45 but 719 extra points
+   on sp40lay. Now, `isp` points right / extra (webs exact): sp45 871 of 873 / 1 (85 of 88); sp40lay (fitted) 5,117
+   of 5,145 / 13 (255 of 272); sph40lay (unseen, scored only) 3,166 of 3,323 / 17 (218 of 246).
+   x87 webs (class 1, ty >> 12 = 5) get the same walk with K = 8 over GF0..GF7 (`SPLIT_X87`); the walk's per-
+   instruction cut flag (+0x1c & 1) is kept per class, and a cut gives points only to webs of its class
+   (`SPLIT_X87_FLAGS=1` shares the flags). Whether S is non-empty, from the walk with the traced colours, agrees
+   with the trace's `isp` marks at every pop: 57 of 57 on sp40lay, 38 of 38 on sp45.
 2. **Byte-register pressure**, same walk (3.6.4).
 3. **A web with no register**: `InsertAdditionalSplitsOne` 10b16720 (from OrderGlobregs when a web starts with an
    empty avail set, 10b118bb; from HandleCurrUncolorable, 10b0d8f8) and `InsertAdditionalSplits` 10b15d50 (several webs at once, from
@@ -532,11 +564,64 @@ make them:
    successor or predecessor where the web is live joins the region while a register is still common; where none
    is, or where two regions meet, a split point goes on the boundary. **The pieces are therefore the maximal
    stretches over which one register is free all the way.**
+   **The code (15.00 disassembly, 2026-12-13) [C]:** `InsertAdditionalSplits(func, webs, regs)` calls
+   `InsertAdditionalSplitsOne(W, regs)` for each web in ascending number when fewer than 3 webs are split or the
+   function has fewer than 100 blocks (`BlockSplits`, the several-web walk, otherwise). `regs` is the class's
+   `_AvailPhysRegs` (without ebp / ebx when those are reserved; `_ByteAbleRegs` for byte webs). For each block B
+   of the range list (+0x28 .. +0x2c) that holds W (B+0x50) and is not yet a seed (B+0x3c): a new region id; B
+   takes it (B+0x38) and the running free set F starts empty, unless B already had a region (then F = regs).
+   `BlockSplitsOne(W, B, F, mode 1, regs)` walks B; if it returns 1 and W is live out, then if a successor is
+   already in a region a split point goes at B's bottom, otherwise every successor where W is live in joins the
+   region and is walked with mode 0, breadth first; a walked block whose successor belongs to another region gets a
+   split point at its bottom. `BlockSplitsOne` keeps U, the busy registers (from B+0x40), and F:
+   - a split point holding W: mode 1 empties F, mode 0 ends the walk (return 0);
+   - an instruction other than an exitsave (15.00 0x2e1): at each src that is W, if F is empty, F = regs − U and a
+     split point goes in front of the instruction (mode 0: return 0); else the caller's F = F;
+   - instruction +0x1c & 2 (needs a byte register) and W not byte-restricted (+6 & 2): F &= `_UnByteAbleRegs`; if
+     that empties it, F = (regs − U) & UnByteAble and a split point goes in front (mode 0: return 0);
+   - srcs: the last use (+0x15 & 0x10, not +0x14 & 0x80) of a coloured web or of a temp bound to a physical
+     register frees that register from U; any other physical register read leaves F;
+   - dsts: a coloured web's or physical register's register leaves F (and joins U, for a web or a bound temp);
+     a regset leaf (a call's kills) leaves F;
+   - a def of W (not an enterload, not tied, +0x14 & 0xf = 0): F = regs − U, and mode 0 returns 0;
+   - at the block's end: if F is empty, a split point at the bottom (before the last tuple) and return 0; else
+     the caller's F = F, return 1.
+   `tools/splitsim.py` runs this on each traced round (the dump's state at the split, its own traced points of the
+   web ignored): 240 of 247 points, 38 of 47 webs exact, 7 extra, on the 45 held-out functions with split rounds
+   (`regs` = all seven registers; dropping ebp when no web got it is worse, 34 webs). The rest look like region
+   order (a block c2 walks as a seed, the model reaches from a predecessor first).
+   **More of the code (15.00, 2026-12-13) [C]:**
+   - **Seeds.** Only mode 0 sets B+0x3c = B+0x38, and only when `BlockSplitsOne` reaches the block's end (15.00
+     51069486). A block the breadth-first walk stopped in (a split point, a def of W) stays a seed for the outer loop
+     (`SPLIT_BFS_SEEDED=1`: every walked block marked, the old model).
+   - **The walk sees split points already there.** The 51068ffe test is "any 0x1c tuple holding W", so the walk
+     stops at the points InsertSplitPoints made in this round (`SPLIT_NBR_OWN`) and at the points it made itself
+     earlier in the same call (`SPLIT_SEE_MADE`).
+   - **Byte webs** (W+6 & 2, `regs` = `_ByteAbleRegs`) skip the byte test (`SPLIT_BYTE_WEB`).
+   - **Several webs** (`InsertAdditionalSplits` 51068130 with 3 or more webs and `_NumBlocks` >= 100; `_NumBlocks`
+     is counted by CreateBlockBvs at Color's entry, so airlock blocks of later rounds do not count). Every block of
+     the function that holds any of the webs, in order: busy = the colours of the webs present there plus B+0x54 (the
+     physical registers referenced and the call kills, seeded by InitialSplitPoints; `SPLIT_MULTI_PHYS`). With no
+     free register, the block is region 0 and `BlockSplits` (51068740) walks it for each web: like
+     `BlockSplitsOne` in mode 1 but with no early return and no bottom point (a use with F empty refills F = regs -
+     U and gets a point in front; a def refills F). Otherwise the block joins the first predecessor's, then
+     successor's, region whose busy union still leaves a register, or starts one. A second pass, last block first,
+     puts the boundaries: region 0 gets a point at its top and bottom; another block gets a point at its top when
+     no predecessor shares its region, else at the bottom of each predecessor in another region, and likewise at
+     its bottom or at the top of each successor in another region. These points hold every web of the set
+     (`SPLIT_MULTI=0` walks each web alone; `SPLIT_MULTI_BLOCKS` the threshold).
+   Scores now (`nbr` points right / extra, webs exact): sp45 245 of 247 / 0 (45 of 47); sp40lay 1,454 of 1,458 / 2
+   (97 of 101), `nbr8` 184 of 184 (12 of 12); sph40lay (unseen) 502 of 518 / 0 (46 of 53), `nbr8` 5 of 5.
+   ForceNoAirlocks / ForceSingleBlockLives: sp40lay 247 of 247 / 20 of 20, sph40lay 135 of 135 / 2 of 2.
+   `splitsim.py --export SNAP OUT` writes the snapshot with every modelled web's traced split points replaced by
+   the model's, so `rasim pieces OUT` runs the split rounds on predicted points: sp40lay pieces exact 602 of 623
+   (607 of 624 on the traced points), sp45 253 of 255 (the same).
 4. **`ForceSingleBlockLives` 10b1b3b0**: a split point at the top of every block of the range where the web is
-   live in (after the label). **[C]**
+   live in (after the label). **[C; tools/splitsim.py: 29 of 29 webs on the held-out set]** The blocks are those
+   from the range's first to last block in layout order.
 5. **`ForceNoAirlocks` 10b1b280**: every enterload (0x295) of the web whose operand has bit 0x80 (an airlock
    load) is deleted and a split point is put at the top of each neighbouring block (BLOCK+0xc list) where the
-   web is live in. **[C code]** The list is the successors (3.6.11 item 1).
+   web is live in. **[C code; tools/splitsim.py: 44 of 44 webs, 56 of 56 points]** The list is the successors (3.6.11 item 1).
 6. `InitialSplitPoints` 10b0ded0, before the first Spillcosts. Not read. **[I: loop boundaries; not hooked by
    `regs`, so a source probe shows only the pieces, not who cut them]**
 
@@ -569,7 +654,7 @@ looks at every web of the class, not only at split pieces (`so` events at pass 1
 - `nrefs == 2`: `CmdSubstDef` (10c25df0). It folds the def into the use only when the def is `mov web, mem`
   (a symbol or an indirection), the next instruction is the use, `CmdCanDirectSubstitute` accepts it and, at
   /O2, that instruction is not opcode 0xd. Then the record is retired. In the sweep of 3.6.8 this succeeded
-  twice in 1,489 attempts.
+  twice in 1,489 attempts. Modelled in colorsim (`subst_def`, 3.6.12 round 11): 1,702 of 1,704 traced calls.
   A reload (a web defined by an OPENTERLOAD 0x295) never qualifies: see 3.6.10 for when a reload folds instead.
 - anything else stays.
 
@@ -992,7 +1077,726 @@ instructions deleted at pops, and the split points the pops made (InsertSplitPoi
 InsertAdditionalSplits / BlockSplitsOne, ForceSingleBlockLives, ForceNoAirlocks), put after the same instruction.
 Items 1's ForceSingleBlockLives and ForceNoAirlocks are mechanical from the IL; the other two need the registers
 free at each instruction (the colours of the live webs, fixed registers, call kill sets) and are not modelled.
-Also from the trace: the pieces' avail sets and PREFs (Spillcosts' register side). **[C]**
+Also from the trace: the pieces' avail sets and PREFs (Spillcosts' register side). **[C]** (Later-round PREFs:
+4.6.)
+
+#### 3.6.12 The chain: rounds from the model alone (`colorsim --chain`, `rasim pieces --step`) **[M; parts C]**
+
+`tools/colorsim.py --chain` runs every round without the trace's later IL. At each stop colorsim records the
+round's split set: the cut web plus the deferred benefit <= 0 webs that ForceSingleBlockLives / ForceNoAirlocks take
+(3.6.6), the no-register neighbours (`nbr`, InsertAdditionalSplitsOne), the uncoloured web left without a register,
+and the webs InsertSplitPoints' pressure walk cuts (`isp`, 3.6.5 item 1). Then `Chain.step`:
+
+1. Spilled webs (in spill order) are rewritten to memory: enterloads / exitsaves deleted, other operands to a
+   frame slot (`s0`) or, for an immediate, the constant; the record goes, its number to the free list (3.6.9).
+2. An uncoloured immediate in the split set with no register left has every byte-typed source use replaced by its
+   constant before the split (sp40lay / sp45 traced rounds: 282 of 282 such uses; none kept). At a cut instruction
+   InsertSplitPoints does the same to the immediates it cuts (TupReplaceSrc, 10b10000.c ~2724-3700) **[C]**.
+3. The split points come from splitsim's rules (3.6.5) and the IL is rebuilt with them; blocks with a point get
+   B flag 0x40000.
+4. `c2scope rasim pieces --step IN.json OUT.json` (pieces.rs `step`, `emit`) builds the pieces (3.6.11) and writes
+   the next round's IL, taking numbers from the free list given (top last) or `next`; the parents go back on the
+   list in ascending order. The free list at npass 0 comes from the snapshot's `freelist` decision plus the npass-0
+   remove / new events when the trace has them (holes ascending otherwise; `CHAIN_FREE`).
+5. colorsim builds the next round's inputs from that IL and goes on. `CHAIN_MAX` (60) and a repeat guard (same
+   split set, IL and piece count) stop a loop; `CHAIN_DUMP=DIR` writes each round.
+
+Round 3 (2026-12-13) closed these gaps (each has an env toggle; off gives the round-2 behaviour):
+
+- **Leaf symbols** (`RASIM_LEAF_SYM`): `emit` kept every globreg leaf's own symbol (+0x18) instead of one symbol
+  per web. A web whose defs name two symbols must keep them apart: CmdCanDirectSubstitute's tied-source test
+  reads them (colorin.can_direct_substitute), and with one symbol a tied def cost 0 instead of 2 (00b29820).
+- **Free list across x87 rounds** (`CHAIN_FREE_REPLAY`): x87 webs are coloured in the passes before the first int
+  round, and their pieces are already in the chain's starting IL, so the numbers they took and retired are
+  replayed (all decisions before the chain's first npass, not only npass 0). sp40lay chained 16 to 22.
+- **Spilled references** (`CHAIN_SPILL_FORMS`; sp45 / sp40lay dumps before and after a spill): an immediate's
+  becomes the constant; a variable's reads its slot `s0` when the instruction has no other memory operand, else it
+  goes through a scratch register: `mov r?, s0` before it for an address component (inside `m(..)` and the
+  address leaf after it), a push (op 0xd), or a second memory operand; for a def, `mov s0, r?` after it.
+- **Uses no piece reaches** (pieces.rs, `RASIM_TMP_RELOAD`): CmdSpillSingleUse's memory read becomes the same
+  scratch reload where memory cannot stand (address component, push, second memory operand); the dead def that
+  writes memory (CmdSpillSingleDef) writes `s0`, and an exitsave whose value no piece holds is deleted (the def
+  already wrote memory).
+- **Byte webs left with no register** (`CHAIN_NBR8`): UpdateAffectedGlobregs runs InsertAdditionalSplits on them
+  first, walked with eax ecx edx ebx (splitsim's `nbr8`), then on the rest; immediates are not byte webs here
+  (their byte uses became constants, item 2). In the traced marks every nbr8 web is a byte web and no nbr web is.
+- **Range blocks** (`CHAIN_RANGE`): GLOBREG +0x28 / +0x2c are the first and last block in layout order whose present
+  set (`n=`) holds the web: 10,480 of 10,480 ranges at the split (sp45 + sp40lay); the first / last referencing
+  block (round 2) was 96%, and a wrong last block cut InsertAdditionalSplits' walk short. sp45 chained 34 to 39.
+- **InsertSplitPoints' points for the whole round** (`CHAIN_ISP_ROUND`): after every instruction any of the
+  round's pops cut, for the webs uncoloured at the stop, also when the stop is a no-register one.
+- **Lea folding at the pop** (`COLOR_FOLD`, BetterToDefer 10b19de0 in its fold mode: DoFoldDef,
+  ColRemoveGlobregFromHashTable): a web popped with benefit > 0 whose only def is `lea W, [C + d]` (one component,
+  a globreg, no temporary) and whose every use is the whole address `[W]` of a memory operand is folded into its
+  uses and retired, when C's variable has no other def. Fitted on sp45 / sp40lay: all 8 folds and all 10 refusals
+  among the 22 webs of that shape (the 4 others, with a temporary component, are never asked). This is the
+  "c2 removes the web at the pop" miss of 00a445a0, 00da1fc0 and 00ade680. The chain rewrites the uses to the
+  lea's address and deletes the lea.
+
+One step checked against the trace (the traced gdump, split set and numbers in, the next traced sdump to compare,
+tuple ids of new instructions normalized): 138 of 244 int rounds give the same IL (43 before round 3). The rest
+differ mostly in the live-out sets of an airlock's predecessor and its jmp, and in 0x80 operand flags.
+
+Checked and left:
+
+- **0x80 operand flags.** They are set during the colouring of a pass (absent from that pass's sdump, present at its
+  split), and the model does not set them. Nothing the chain reads uses them: webstats reads 0x80 only on enterload
+  defs (airlock), which `rasim pieces` writes, and the spill credit uses the flag-free form (USE_FLAGS).
+- **Rematerialization.** 01045490's three lea "copies" are the def pieces of a web with three lea defs; one step is
+  now exact there. Its chain miss is splitsim's point for that web (B fl5 0x10, also missed with the traced
+  decisions). The 11 rounds counted as rematerialization in round 2 were not re-checked.
+- **SpillObvious webs in InsertSplitPoints' set** (`COLOR_ISP_DEAD`, off). c2 leaves out immediates that
+  SpillObvious spilled (00d2f630, 0090e6a0 traced marks), but leaving them out loses 00da1fc0 (traced) and
+  0082d480 (chained) on sp40lay, so the model still counts them.
+- **CmdReduceSplits / TryToDirectSubstitute** (14.00 10c24aa0 / 10c24f00; 15.00 511fa2d0 / 511fa710, called at
+  InsertSplitPoints 51066efb with that call's point list when the list is non-empty and the call's class argument,
+  Color's class loop counter at 5105fda2, is 0). **Read [C]; checked against the dumps; not modelled (it never
+  fires on the fitted sets).** Which use counts (TryToDirectSubstitute): the cut instruction's opcode is in
+  1..0x272 and its kind is not 0xf; its dst, if any, is a register; no src is memory (kind 2, 5 or 6); the leaf is
+  the first src register leaf of an uncoloured web that is not an immediate (sym kind 0xd), not kind 3, not the
+  excluded web (CmdReduceSplits' third argument, passed through), and not the dst's own web; never for shld / shrd
+  (0xca, 0xcb); for op 0x33 only the first src. The set operations (14.00 disassembly; `SbvX(ecx, eax)` is
+  ecx op= eax, the operands are registers, not record fields):
+  1. At entry, E = the webs of the call's split set S (InsertSplitPoints' returned set) that are not immediates
+     (sym +4 != 0xd) and have benefit (GLOBREG +0x40) > 0.
+  2. For each point node (node+4 = the cut instruction I; P = the set of the split point after I, `[[I]+0x20]`):
+     skip unless P shares a web with E, I+0x1c (byte) == 1 (cut for pressure, not for bytes), and
+     TryToDirectSubstitute(I) returns a leaf; W = the leaf's web (leaf +0x1c).
+  3. C = P & E; U = the union of every other node's P that shares a web with C, then U &= C (10c24ceb). If U is
+     non-empty and W's benefit > 0, nothing changes (10c24d00).
+  4. Otherwise P -= C (10c24d0c), C -= U (10c24d15), S -= C (10c24d20): the eligible webs leave this point, and
+     those no other point of the call holds leave the split set. I+0x1c = 0 (byte); W goes back into P and S; then
+     GrgUpdateLoopRefs, CmdUpdateCost (when the leaf has +0x15 & 0x80); the leaf becomes kind 2 with +0x10 = W's
+     number (the dumps' `s<W>` src leaf), and W gets fl5 |= 8.
+  **Signature count (2026-12-13).** A reduction leaves two marks in the split round's dump: the cut instruction's
+  +0x1c byte is 0, and a src leaf `s<n>` with n a web number. On sp40lay and sp45, none of splitsim's 456 / 121
+  int cuts has the byte at 0 (low byte 1 on 450 / 121, 3 on the other 6 on sp40lay), and no gdump src leaf is `s<web>` (every
+  non-zero `s` leaf is a 0x1xxxx home, 2,217 / 354). The rule as read predicts the same: at the model's cuts,
+  183 / 55 points hold no eligible web, the rest fail TryToDirectSubstitute (dst not a register 88 / 54, opcode or
+  kind 74 / 1, memory src 37 / 2, first src register leaf not an uncoloured web 72 / 9), and the two that pass
+  (00b78880 round 9) have +0x1c = 3, so 0 predicted, 0 traced. Even ignoring TryToDirectSubstitute's operand rules,
+  only 7 / 2 cut instructions with byte 1 read an uncoloured web. sph40lay (unseen) was not looked at. The 13 extra
+  InsertSplitPoints points on sp40lay are therefore not reductions: 9 are web 2f of 00da1fc0, 4 elsewhere.
+  **Correction (round 5):** 2f is not a SpillObvious immediate (sym kind 3, nrefs 5, never popped; the `so`
+  decision is logged for every web SpillObvious visits). Pop 46 of pass 4 takes ebp, its last register, so it is
+  marked `isp` and `nbr`. The trace gives it 6 pressure points and one region-walk point (the top of ea8788); the
+  model gets 2 of the pressure points from the walk of pop 12 and 1 extra (after e896d4), and its region walk for
+  2f (InsertAdditionalSplitsOne) adds 13 points, of which 4 are the trace's other pressure points and 9 are extra.
+  So the miss is the region walk for this web, not the set; not fitted. (A rule "later pops' cuts leave out a
+  web an earlier pop left with no register" changes nothing on any set and was dropped.)
+  The x87 walk's 43 cuts with the byte at 0 (sp40lay) are model cuts at calls with no x87 web live across them
+  (no point either way); CmdReduceSplits does not run for x87 (class != 0).
+
+**Round 5 (2026-12-13): a second fitted set, sp40b.** `work/c2model/sp40b` is `sym40b.txt` (40 functions, disjoint
+from sp45 / sp40lay / sph40lay) exported with `spexport.sh`; 35 have split rounds. Scored before any change (a
+second unseen measurement): colorsim traced 26 of 40 (pops 769 of 1,056), chained 19 of 40 (645); splitsim
+InsertSplitPoints 2,068 of 2,167 points (195 of 213 webs, 5 extra), no register 416 of 417, byte 32 of 32,
+ForceNoAirlocks / ForceSingleBlockLives all; `rasim pieces` 286 of 296. Fitted-only rules there (each switched
+off): splitsim's all hold or have no cases (SPLIT_SEE_MADE, NBR_OWN, X87, X87_FLAGS, ISP_PRESSURE better on; BYTE,
+BYTE_WEB, MULTI no cases); colorsim's chain rules all hold or are neutral (CHAIN_IMM, NBR8, FREE_REPLAY, RANGE,
+RASIM_LEAF_SYM, COLOR_BYTE_WEBS better on; SPILL_FORMS, ISP_ROUND, TMP_RELOAD, the PREF rules neutral);
+COLOR_ISP_DEAD=1 is worse there too. **COLOR_FOLD did not hold**: off, sp40b went to 28 traced / 21 chained. Fitted
+on sp40lay + sp40b:
+- **Folding (colorsim `fold_candidates`, `fold_comp_coloured`).** The two sp40b losses (00ac1dc0, 00b7e840, the
+  same shape twice) fold a lea `t = [C]` whose four uses are x87 loads. Over all three fitted sets, every fold has
+  C uncoloured in the round of the pop, and every web of the fold shape whose C got its register earlier in the
+  same round is not asked (no `btd`), 5 cases; a C coloured in an earlier round does not stop it (00a445a0 d, b
+  fold). `COLOR_FOLD_UNCOL` (default on). Also no fold has C's leaf in the lea marked last use (+0x15 & 0x10),
+  and 00da1fc0 2b (C dies there, C uncoloured) is not asked: `COLOR_FOLD_LIVE` (default on; no score change on its
+  own).
+- **Airlock blocks (rasim `airlock`).** A block laid out just before the block an airlock is inserted in front of,
+  that fell through into it, gets a jump (`10 18`) to it (`RASIM_AIRLOCK_JMP`); a block ending in a conditional
+  branch falls through too (`RASIM_AIRLOCK_JCC`; 007ff290, 005ed750, 0087deb0, 00b29820 on sp40lay). The pred
+  whose edge gets an airlock block keeps its own live-out set: the airlock's loads are made in the airlock
+  (`RASIM_AIRLOCK_PLO`; 007ff290 e956e0): sp40lay chained 24 -> 26, `rasim pieces` 607 -> 611 of 624.
+- **Dead defs beside a memory operand (rasim, CmdSpillSingleDef).** `mov X, [m]` with X's piece dead after it does
+  not become memory-to-memory: the def goes to a scratch register stored after the instruction
+  (`RASIM_DEAD_DEF_STORE`; 0087deb0 e8367c). Makes that round's IL the trace's; no score change.
+- With these, the one-step IL (flags aside) matches at every chained round of 005ed750, 007ff290, 0087deb0. Their
+  remaining chained misses are elsewhere: 005ed750 misses pop 112 in its last round with the IL the same apart from
+  operand flags; carrying a record's pointer with its number (a number from the free list comes with its record,
+  as every trace pairs them) was tried and is worse (sp40lay chained 23, sp40b 19), so it was dropped.
+  0087deb0 and 00587270 / 00d0abd0 miss splitsim points (round 3, round 0).
+Tables after round 5 (functions exact, traced / chained): sp45 44 / 39 of 45, sp40lay 37 / 26 of 40, sp40b 28 / 21
+of 40, sph40lay (unseen, scored only) 27 / 22 of 40 (was 26 / 22). `rasim pieces`: 253 of 255, 611 of 624, 286 of
+296, 401 of 413 (sph40lay; 399 with the round-5 rules off).
+
+**Round 6 (2026-12-13): defOrd, and airlock jumps.** sp40b's 12 traced misses, grouped by the first wrong
+decision: 6 are the order of two webs of equal priority (defOrd), 3 are immediates spilled or deferred (c2 pops an
+immediate the model doesn't list, or pops it at another priority), 2 are the register pick for the right web, and
+1 is benefit / list membership. In the defOrd group the model's defOrd (colorin `deford_il`) differs from c2's:
+
+- **A split piece keeps its parent's defOrd** (3.4, `NewLiveRanges` 10b12480), and an immediate's is 0. In the
+  traces a piece pops with its parent's last popped defOrd 131 of 132 times (counted from the `piece` decisions,
+  keyed per pass, because record pointers are reused). colorsim now gives a new web in a later round its parent's
+  defOrd, from the trace's `piece` decisions (traced) or `rasim pieces --step`'s piece list (`--chain`, the
+  `Chain.parent` map). An immediate gets 0. Toggle `COLOR_PIECE_DEFORD=0` turns this off (the round-5 model).
+  Before this, a piece's defOrd was numbered from its own defs, which are later in the stream (for example
+  006c9e30 a20: model 222, c2 54).
+- **A web whose defs name two symbols** (variables merged after `RewriteAsGlobregs` numbered them) keeps the
+  defOrd of the symbol of its lowest-numbered def. This holds for 110 of 130 such webs on sp45 / sp40lay / sp40b,
+  against 89 for "the last def of any symbol". Example: 007b0a70 t1004 (mov at 4; t1034's sub / sbb at 79 and 80;
+  c2 gives 4). Toggle `DEFORD_SYM=0` turns this off. It changes no function on its own (sp40b traced pops 882 →
+  885).
+
+The register-pick pair (00922570 web 11, 00cbea20 web 116) is an avail difference: c2 had already removed ebx /
+eax and edi, the model hadn't. It is left open.
+
+A second item came from the peephole agent: in chain IL that colours exactly, airlock blocks carry jumps c2 doesn't
+have. FgInsertAirlockBlock's jump was emitted on every airlock. In the traces, a new airlock block ends in `10 18`
+175 times. It has no jump 6 of 6 times when the block laid out before it is its pred and ends in a jcc, so falls
+into it (00d2f630 e88758). The emitter now leaves the jump out in that case (`RASIM_AIRLOCK_FALLIN=0` keeps it).
+The round-5 rule that gives a fall-through predecessor a jump no longer adds a second one to an airlock laid out
+before another airlock of the same block (007a3260 ea3420; `RASIM_AIRLOCK_JMP2=1` restores it).
+
+Chain rounds whose block opcode sequences equal c2's:
+
+| Set | Before | After | Functions with every round equal, before → after |
+|---|---|---|---|
+| sp45 | 82 of 95 | 88 of 95 | 38 → 39 of 45 |
+| sp40lay | 75 of 144 | 98 of 144 | 23 → 26 of 40 |
+| sp40b | 53 of 103 | 53 of 103 | 25 → 25 of 40 |
+| sph40lay (unseen) | 46 of 114 | 51 of 114 | 23 → 23 of 40 |
+
+Two items stay open:
+
+- **Load / store type.** An enter / exit load c2 makes takes the type of the web's first leaf 1,219 of 1,229
+  times. In the other 10 it takes a type no use of the web has: 007a3260 g38 is `2004` in c2, where the def and
+  use are `1004`. This is the symbol's own type, and the export doesn't carry it. Reusing the type of an earlier
+  load of the same symbol would fix only 2 of the 10, so it wasn't done.
+- **Tuple identity.** Which freed tuple a remade one reuses (00c31d50, 00d65c40) depends on peepsim's TupAlloc
+  replay and on rasim's creation order. The opcode comparison above doesn't check it.
+
+The 00da1fc0 2f region walk was not taken up this round.
+
+Tables after round 6:
+
+| Set | Traced, functions | Traced, pops | Chained, functions | Chained, pops |
+|---|---|---|---|---|
+| sp45 | 44 of 45 | 929 of 940 | 39 of 45 | 795 |
+| sp40lay | 38 of 40 (was 37) | 1,801 of 1,887 (was 1,782) | 27 of 40 (was 26) | 1,604 (was 1,537) |
+| sp40b | 30 of 40 (was 28) | 885 of 1,056 (was 792) | 21 of 40 | 671 (was 668) |
+| sph40lay (unseen, scored only) | 30 of 40 (was 27) | 885 of 1,137 (was 773) | 22 of 40 | 726 (was 724) |
+
+`rasim pieces` is unchanged.
+
+**Round 7 (2026-12-13): TryToRecalc in the chain.** For each fitted function that colours exactly with the traced
+IL but not chained (11 on sp40lay, 10 on sp40b), I compared the colouring inputs round by round: the chain's IL
+against c2's sdump (web stats, neighbours, avail, PREFs, the new set). The first difference comes before or at the
+missed pop in all 21. The largest single cause was **TryToRecalc** (10b1a180, 3.6.4 step 2), involved in 8 of the 21
+(00633440, 0074b760, 0095aa80, 00a445a0, 00da1fc0, 006433a0, 00977830, 00d4e350). The chain had not modelled it.
+
+What TryToRecalc does, from the traces:
+
+- For a split web that is not folded, it writes a **copy of the web's def** into the IL during colouring. The
+  traced gdump at the split already holds it (00633440: `lea g10, [g4+..]` again, after the call, before the use).
+  At the rewrite the copy is a def piece, so the reload and the exit store it would have needed are not made.
+- A `recalc` decision is logged at each call (69 on sp45 / sp40lay / sp40b). The record's fl5 0x10 is set exactly
+  when copies were made: lea defs 18 of 26 calls, mov-from-memory defs 4 of 42.
+- The code (14.00 disassembly, read in part) bails when the def has more than one uncoloured source web, or a
+  source with fl5 0x80. It then marks blocks over the web's range: 0x800000 for a block with a split point of the
+  web, 0x400000 for a reference after it, and 0x200000 propagated backwards. Only part of the code was read; the
+  rest of the rule is fitted.
+
+The chain models it for lea defs (`Chain.recalc`, toggle `CHAIN_RECALC=0`). Conditions for a split web that is not
+an immediate:
+
+- Its only register def is `lea` (op 0x12).
+- Each source web has at most one register def. A store through `[src]` is not a def. A redefined source is
+  refused (3 of 3).
+- Each source holds ebx, ebp, esi or edi by then. Sources in eax / edx or uncoloured are refused (0064b6b0,
+  008535d0, 00b78880). Toggle: `RECALC_ANYREG=1` drops this condition.
+- The sources are live into the use's block, unless it is the def's block (00af5b40). Toggle: `RECALC_ANYLIVE=1`
+  drops this condition.
+
+A copy goes before the first use after each split point of the web in a block. It also goes before the first use in
+a block the value reaches only through a split point: a forward pass over the blocks, "reached from the def on every
+path with no split point" (006433a0: split points in e8982c / e89b6c, the copy in e8b668). Toggle: `RECALC_FLOW=0`
+turns this off.
+
+Placement on the traces: 16 of 24 copies sit after a split point in the same block. In no copied web is a use after
+a split point left without a copy. mov-from-memory recalcs (4 of 42) are not modelled.
+
+Per function, against round 6 (chained):
+
+- 0074b760 (sp40lay) and 00633440, 00977830 (sp40b) become exact.
+- 00a31170 goes from 8 to 42 pops.
+- No function loses a pop.
+
+The other first differences are smaller groups:
+
+- the new set (splitsim's points or the split set): 00af5b40, 010fd4c0, 0112eab0, 00d0abd0, 006433a0;
+- web stats after other IL differences: 0095aa80, 00c85540, 0087deb0, 00587270, 00bad080.
+
+The two avail register-pick misses on sp40b stay open (round 6), with one clue. 00922570 web 11 is a piece; c2
+inserts it without ebx, and no web the model sees as its neighbour holds ebx. The piece is live through e824b4,
+whose `u=` is ebx. A rule of "drop the `u=` registers of blocks it is live into" was tried as a quick check and
+was not clean.
+
+Tables after round 7. Traced numbers are unchanged from round 6.
+
+| Set | Traced | Chained, functions | Chained, pops |
+|---|---|---|---|
+| sp45 | 44 of 45 | 39 of 45 | 795 |
+| sp40lay | 38 of 40 | 28 of 40 (was 27) | 1,642 (was 1,604) |
+| sp40b | 30 of 40 | 23 of 40 (was 21) | 719 (was 671) |
+| sph40lay (unseen, scored only) | 30 of 40 | 23 of 40 (was 22) | 832 (was 726) |
+
+**Round 8 (2026-12-13): TryToRecalc from the code.** I read more of 14.00 10b1a180, though still not all of it. What
+it does:
+
+1. **Sources.** It walks the src leaves of the web's last def (GLOBREG+0x3c, tuple+0x28):
+   - an immediate (sym kind 0xd) is skipped;
+   - every other REG leaf's web joins a set of sources;
+   - an uncoloured source (GLOBREG+0x10 = 0) is counted, and bails when it needs a byte register (fl5 0x80);
+   - more than one uncoloured source bails.
+
+   It does not look at which register a coloured source holds.
+2. **Memory.** A memory src whose base or index is a SYM leaf is noted. Under `_Speed`, a use in a deeper loop than
+   the def (block+0x17e) then bails.
+3. **Block marks** over the web's range blocks (+0x28..+0x2c), with marks cleared first:
+   - 0x800000: the block holds a split point (kind 0x1c tuple) of the web;
+   - 0x400000: the web is referenced after that split point;
+   - 0x200000: copied from 0x400000, then propagated backwards to blocks with no split point whose successors all
+     have it.
+4. **The walk.** It goes through the range blocks tuple by tuple, tracking whether the value is in its register:
+   - a split point of the web sets "not in its register";
+   - at a use in that state, the sources are checked against the block's +0x48 set. A failure frees everything and
+     returns: no copies at all, not just none for that use. The use is recorded as a copy point.
+   - while the value is live, a dst leaf that is a source web bails (10b1aa7f), and a dst that
+     `ItfPartialInterf` says may hit the def's memory operand bails (10b1ab15);
+   - a src with the last-use flag (+0x15 & 0x10) ends the live state.
+
+Changes to `Chain.recalc`:
+
+- **Sources** now follow the code (`RECALC_CODE`, default on): at most one uncoloured source, any register. This
+  replaces round 7's callee-saved rule; the refusals it was fitted to are explained by the liveness check.
+- **Liveness** is all-or-nothing: a use whose sources aren't live means no copies for the web.
+
+On sp45 / sp40lay / sp40b the scores are the same as round 7. sph40lay (unseen, scored only) goes 23 → 24 chained
+(832 → 846 pops).
+
+**Loads (mov from memory).** The traces fit the store bail: 3 of 3 copied loads have no memory store in their
+range, and 20 of 21 refused ones have one. Modelled as "no memory dst in the range blocks" (`RECALC_MOV=1`), it
+gains nothing and loses 00ac1dc0 (sp40b) and 00da5660 (sp45), so it is off. The likely cause is CanRecalc (fl5 8),
+which isn't modelled: the chain has no way to tell which loads TryToRecalc is called on.
+
+**Next group: the split set.** 00d4e350 round 2 has the same colouring inputs as c2, but colorsim's InsertSplitPoints
+set adds web 7 (t1020, uncoloured, never popped that round). The fl5 of marked webs varies (13, 141, 5), so fl5
+doesn't explain it. 0112eab0 round 2: c2 splits web b (neighbour left with no register), the model splits f. 00da1fc0
+adds 13 / 14. Not resolved; the cut instructions or the liveness InsertSplitPoints sees need per-instruction trace
+data.
+
+Tables after round 8:
+
+| Set | Traced | Chained, functions | Chained, pops |
+|---|---|---|---|
+| sp45 | 44 of 45 | 39 of 45 | 795 |
+| sp40lay | 38 of 40 | 28 of 40 | 1,642 |
+| sp40b | 30 of 40 | 23 of 40 | 719 |
+| sph40lay (unseen, scored only) | 30 of 40 | 24 of 40 (was 23) | 846 (was 832) |
+
+**Round 9 (2026-12-13): CanRecalc, loads, and InsertSplitPoints' set.**
+
+**CanRecalc** (14.00 10b1b1b0, the def tuple in edi) says no when any of these holds:
+
+- the def is an enterload (0x295), or tuple+0x1c & 2;
+- the def has more than one dst, a dst with a side effect (`TupQuerySideEffectHelper`), or a SYM dst whose
+  sym+6 & 1;
+- a src has a side effect;
+- a REG src is not a globreg, carries its last-use flag (+0x15 & 0x10), or belongs to a web with fl5 0x10.
+
+**fl5 0x08** ("no recalc") is set in two places:
+
+- Spillcosts 10b1107d, at each def: the def uses a non-globreg register (`UsesNonGlobregRegs` 10b1b230), or a
+  second def differs from the last one (opcode, `TupCmpInstrs`, or tuple+0x1c);
+- TryToDirectSubstitute 10c24e3a, on a successful substitution.
+
+Checked on the traced split rounds, for split loads (`mov W, [..]`) with one def:
+
+- TryToRecalc is called on 21;
+- it is not called on 11: 4 have a source at its last use, 3 have a physical or scratch source, 4 are unexplained
+  (probably side-effect memory, which the dump doesn't mark).
+
+`Chain.recalc` now applies these tests to lea and load defs alike (toggle `RECALC_CAN=0` turns them off). The
+store bail is now positional: a store or a call between the def and the last copy bails the whole call (00da5660
+web 7: called, no copy, a call in between). With both, **loads are on** (`RECALC_MOV`, default 1). They change no
+fitted function: 00ac1dc0 and 00da5660, lost in round 8, are back.
+
+**InsertSplitPoints' set.** Restricting it to the round's `N` webs was tried and loses 5 sp40lay functions, so it
+was dropped. The code at 14.00 10b145c9..10b146bf shows a selection step the model doesn't have. When an
+instruction's uses exceed K minus the live count, the code picks webs once per register of excess. Each pick is
+the src operand (tuple+0x28) that:
+
+- is an uncoloured globreg of the class;
+- has no last-use flag;
+- has the lowest priority (+0xc).
+
+The set those picks go into is passed to `ColMakeSplitPoint` (10b146bf) with the cut instruction. splitsim's
+point webs are "the uncoloured webs live across", which matches 187 of 197. Whether `ColMakeSplitPoint` adds the
+live-across webs itself, with this set as an extra, wasn't read. That, and checking the pick against 00d4e350 web 7
+/ 0112eab0 b-vs-f / 00da1fc0 13-14, is next.
+
+The trace already has what this needs: the cut instruction's operands, their flags, and the webs' priorities are
+in the gdump and the pops. No new hook is needed.
+
+Tables after round 9:
+
+| Set | Traced | Chained, functions | Chained, pops |
+|---|---|---|---|
+| sp45 | 44 of 45 | 39 of 45 | 795 |
+| sp40lay | 38 of 40 | 28 of 40 | 1,642 |
+| sp40b | 30 of 40 | 23 of 40 | 719 |
+| sph40lay (unseen, scored only) | 30 of 40 | 24 of 40 | 850 (was 846) |
+
+**Round 10 (2026-12-13): ColMakeSplitPoint and InsertSplitPoints' set, from the code.**
+
+`ColMakeSplitPoint` (14.00 10b185d0; ecx = the cut instruction, eax = a base set, `[esp+4]` = a minus set,
+`[esp+8]` = a plus set) **[C]**:
+
+1. copies the base set, then clears every web named by a top-level REG leaf (kind 1, globreg) of the instruction's
+   dst list (+0x2c) and src list (+0x28). Address components inside memory operands are not leaves of those lists,
+   so they are not cleared;
+2. subtracts the minus set, then ORs in the plus set;
+3. if the result is empty, frees it and returns 0. Otherwise it makes a split point (TupAlloc kind 0x1c, opcode
+   0x2f6, the set at +0x20) and links it into the list next to the cut instruction.
+
+So it does not add the live-across webs itself. The caller passes them. At 10b146bf InsertSplitPoints passes:
+
+- **base:** its own live set (`[esp+0x14]`). At each block this starts as B+0x4c & the class's webs (Color's
+  `[esp+0x1c]`, which grows by `_NewGlobregs` every round). Walking bottom up, a top-level dst leaf clears its web,
+  and a top-level src leaf sets it when the web is coloured, or is g, or has the last-use flag.
+- **minus:** Color's `[esp+0x18]`, the webs ChoosePhysReg coloured since this class's OrderGlobregs. It holds
+  numbers, never reset between rounds.
+- **plus:** two kinds of web.
+  - The immediates (sym kind 0xd) used as srcs at the cut that are of the class, uncoloured and not g. They are added
+    whatever their last-use flag, and their leaves become the constant (TupReplaceSrc).
+  - The excess picks (round 9's selection). `local_44` counts the distinct uncoloured src webs of the class other
+    than g without the last-use flag; a web is counted at its last leaf in the list, and its immediates without
+    the flag are subtracted. When `local_44 > uses - defs` (local_58 - local_68), it makes `local_44 - (uses - defs)`
+    picks. Each pick takes the lowest +0xc src web with no last-use flag; on a tie the first in the list wins. Earlier
+    picks are not excluded, so all the picks are the same web.
+
+A web a cut instruction reads, that stays live past it, therefore stays out of the point unless it is the pick.
+The old rule ("live after, not defined there") put it in.
+
+`Spill` (10b17220) clears the spilled web from B+0x50, +0x48 and +0x4c of each of its blocks, so a web spilled
+this round (SpillObvious at the round's start, or Spill at a pop) is not in the live set either.
+
+New rules (splitsim.`top_srcs` / `cut_extra` / `cut_webs`, used by `pressure_points`, colorsim `isp_set` /
+`isp_points`):
+
+- **Operands and picks** (`SPLIT_ISP_OPND`, on) **[C]**: the point's set is the live-across webs minus the
+  instruction's top-level operands, plus the immediates and the pick. splitsim reads a cut's immediates from the
+  round's first dump, because the gdump already holds the constants (`SPLIT_ISP_IMM`, on; same rule).
+- **Spilled this round** (`COLOR_ISP_SPILLED`, on) **[C]**: webs spilled in this round leave the set. Folded webs
+  stay (`COLOR_ISP_SPILLED_FOLD=1` takes them out too; no score change). This is narrower than `COLOR_ISP_DEAD`,
+  which also took out every web ever spilled by its stale number and stays off.
+- **Earlier rounds' colours** (`SPLIT_ISP_POPPED`, **off**) **[C]**: the minus set, by number. It changes nothing on
+  any fitted set (the uncoloured-at-stop filter already covers it), so it is off by the default rule.
+- colorsim's traced rounds now place points only for that round's cuts (`COLOR_ISP_ROUND_RESET`, on). Before
+  this, `cut_by` carried earlier rounds' tuples. It changes no score.
+
+Checks:
+
+- **Per cut** (splitsim's cut instructions, traced colours): the point's uncoloured webs match the trace's S line
+  at sp45 128 of 130 cuts (was 126), sp40lay 634 of 639 (was 624), sp40b 374 of 381 (was 367). No extra webs
+  remain on the fitted sets. The misses are webs other walks add at the same place (nbr) and an airlock enterload
+  of an immediate (00b783b0).
+- **The round's isp set** (colorsim traced mode, the set at each stop against the trace's `isp` marks): exact in
+  sp45 61 of 61 rounds (was 52), sp40lay 86 of 88 (was 77), sp40b 61 of 62 (was 53).
+- splitsim InsertSplitPoints points: sp45 871 of 873, 0 extra (was 1); sp40lay 5,124 of 5,145, 3 extra (was 5,117,
+  13), webs exact 259 of 272 (was 255); sp40b 2,068 of 2,167, 2 extra (was 5), webs 198 of 213 (was 195);
+  sph40lay (scored only) 3,177 of 3,323, 3 extra (was 3,166, 17), webs 223 of 246 (was 218).
+
+The three misses from round 8:
+
+- **00d4e350 npass 2: explained [C].** The cut is `r = g7, [g8], g8`. Web 7 (t1020) is a top-level src without
+  the last-use flag, so ColMakeSplitPoint clears it, and there is no pick (local_44 = 1, uses - defs >= 1). The
+  chained set is now c2's {1, 4, 17}. The function still misses at pop 16, after the split (the next round's
+  order).
+- **00da1fc0 npass 2: explained [C].** Webs 13 and 14 are immediates SpillObvious spilled at the start of that
+  round. Spill cleared their live bits, so they are out (`COLOR_ISP_SPILLED`). The chained set is now c2's {6, 7, 8,
+  9, a, 34}. Its npass-4 set also gains web 30, the immediate at the cut e896d4 (c2's {c, 2f, 30, 36}). The chain
+  still misses at pop 28 (a lea fold).
+- **0112eab0 npass 2: not InsertSplitPoints.** The two models split the same web under different numbers. At
+  npass 1, SpillObvious's CmdSubstDef removes webs 5, 7 and b (traced `subst` ok) and frees their numbers. c2
+  therefore numbers the round-0 immediate pieces b and 7, and the model, which doesn't do CmdSubstDef, numbers them
+  f and e. "c2 splits b, the model splits f" is the piece of imm parent 1 in both. CmdSubstDef in the chain is next.
+
+Still open in the traced isp sets: 00b78880 npass 9 (extra web 11) and a later round where the model stops at a
+different pop, and 00bb1200 npass 3 (web d missing: the model still holds a colour, ebp, for d's record pointer, while c2's d is
+uncoloured and was not popped that round; probably a reused record pointer, not checked).
+
+Tables after round 10:
+
+| Set | Traced | Chained, functions | Chained, pops |
+|---|---|---|---|
+| sp45 | 44 of 45 | 39 of 45 | 795 |
+| sp40lay | 38 of 40 | 28 of 40 | 1,642 |
+| sp40b | 30 of 40 | 24 of 40 (was 23) | 733 (was 719) |
+| sph40lay (unseen, scored only) | 30 of 40 | 24 of 40 | 850 |
+
+**Round 11 (2026-12-13): CmdSubstDef in the chain, and reused records.**
+
+- **CmdSubstDef** (`COLOR_SUBST`, on) **[C]**: SpillObvious (3.6.7) calls it on a new web with two references.
+  colorsim's `subst_def` checks the conditions read in 3.6.10 item 3:
+  - the web's only def is `mov W, mem`: opcode 1, the dst leaf's +0x10 set, the first src a SYM or an INDIR
+    (`m6(..)`) leaf;
+  - the next tuple is an instruction whose top-level src REG leaf is W;
+  - `CmdCanDirectSubstitute(use, leaf)` accepts (colorin; eax is the leaf `RegFindInSrcList` returned);
+  - the leaf is not the use's first src when the 15.00 `_Opcode_dope` (0x510389f8) has bit 0x40, read from the
+    binary into `DOPE40`;
+  - at /O2 the use is not a push (0xd);
+  - an INDIR smaller than the use refuses.
+
+  The web is then retired at that point of SpillObvious's ascending walk, so its number goes on the free list in
+  the same order as the Spill retirements around it. The free list is LIFO (top last), as before: 0112eab0's freed
+  5, 7, b come back as b, then 7, the order c2's pieces take them. Chain.step's `subst_rewrite` puts the def's
+  memory operand (with the use's type) in place of the use's leaf, deletes the def, and lets `spill_rewrite` drop
+  the record and its live bits. Against the traced `subst` decisions this is right on 1,702 of 1,704 calls: sp45
+  257 of 257, sp40lay 850 of 850, sp40b 595 of 597. The two misses are 00cbea20 webs 35 / 46: the use is a call
+  (op 0xe) reading the web as an argument, which colorin's CmdCanDirectSubstitute rejects and c2 accepts.
+- **Reused records** (`COLOR_PTR_REUSE`, on) **[C trace]**: c2 gives a new piece the GLOBREG memory of a retired
+  web (same record pointer; `new` decisions). colorsim keyed colours and retirement by pointer, so the new web
+  inherited the old one's colour, and dropped out of neighbour lists as "gone". A new web now clears both for its
+  record. This is what the round-10 note on 00bb1200 saw: web d's record carried an earlier colour. Traced, sp40lay
+  38 → 39 and sp40b 30 → 33.
+- **Retired webs by record in Chain.step** (`CHAIN_SPILLED_PTR`, on): the chain remembered retired webs by number.
+  When a retired web's number came back on a new piece and that piece was spilled too (0112eab0 web 7: substituted
+  at npass 1, its number reused by an immediate piece, spilled at npass 3), the second spill was never applied and
+  its number never freed. They are now remembered by record pointer.
+
+Each toggle off, the rest on (functions exact, traced / chained):
+
+| Off | sp45 | sp40lay | sp40b |
+|---|---|---|---|
+| none | 44 / 41 | 39 / 33 | 33 / 28 |
+| COLOR_SUBST | 44 / 41 | 39 / 32 | 33 / 26 |
+| COLOR_PTR_REUSE | 44 / 41 | 38 / 33 | 29 / 28 |
+| CHAIN_SPILLED_PTR | 44 / 39 | 39 / 29 | 33 / 25 |
+
+Each helps both fitted sets (CmdSubstDef and the by-record chain chained, reused records traced). The traced isp-set check of round 10 is now exact in sp45 61 of 61
+rounds and sp40lay 88 of 88; sp40b is 63 of 64.
+
+Still open:
+- **00bb1200:** ebp is never available to c2 in this function (no web gets it, and its pops' avail sets lack
+  it from the first int pop), but the R lines' `a=` and colorsim give it. So at pop 8 (t1018 takes ebx) colorsim's
+  neighbours 1, 6 and d still have ebp and the round doesn't stop. splitsim stands in for this with "some web got
+  ebp" (`RESERVE_EBP`). The flags at UpdateAffectedGlobregs 51067884 that decide it are not read yet.
+- **00cbea20:** the chain misses at its first split (pop 5), not looked at.
+
+Tables after round 11:
+
+| Set | Traced | Chained, functions | Chained, pops |
+|---|---|---|---|
+| sp45 | 44 of 45 | 41 of 45 (was 39) | 808 (was 795) |
+| sp40lay | 39 of 40 (was 38) | 33 of 40 (was 28) | 1,687 (was 1,642) |
+| sp40b | 33 of 40 (was 30) | 28 of 40 (was 24) | 766 (was 733) |
+| sph40lay (unseen, scored only) | 33 of 40 (was 30) | 31 of 40 (was 24) | 895 (was 850) |
+
+**Round 12 (2026-12-13): the ebp flag, CmdCanDirectSubstitute's src cases, recalc and the chain, byte pressure,
+lea PREFs.**
+
+- **ebp: read [C], not modelled.** OrderGlobregs calls `CmdSetConstraints` (14.00 10c25fb0, 15.00 511fb6f0) on
+  every web of the class. For a web that needs no byte register it clears ebp from the avail set when the "ebp
+  allocatable" flag (14.00 10d0fa08, 15.00 51255a54) is 0, and ebx when the ebx flag (10d0fa00 / 51255a4c) is 0.
+  The R lines' `a=` is dumped before this, so it still holds ebp. UpdateAffectedGlobregs (10b15470) and
+  InitialSplitPoints build their walk sets from `_AvailPhysRegs` with the same two clears. The flag is set to 1
+  by `CmdAdjustIntRegAvail` (10c23320 / 511f8aa0) and cleared:
+  - there, when the function has flag 0x20000000 or lacks the FPO bit 0x40 (14.00 FUNC+0xac, 15.00 +0xb0).
+    `MdmDetermineDoubleAlignAndFpo` (10c57f80) decides that bit before register allocation;
+  - in InitialSplitPoints (10b0ded0 / 51060860) at /O1, when the summed `CmdGetEBPCostBenefit` exceeds its
+    threshold + 1;
+  - at /O2 by `CmdSetDoubleAlignFlags` (10c26430 / 511fbba0), when `2 x` (the 5^depth sum over instructions whose
+    count passes 7) `<= _DoubleAlignThreshold` and `CmdCanDoubleAlign` allows it. The threshold is set by
+    MdmDetermineDoubleAlignAndFpo from 10^depth-weighted references to 8-byte FP locals plus 3 x
+    `_DoubleToIntCount`, kept only from 15 to 249.
+
+  On the fitted sets three functions never offer ebp: 00bb1200 and 00785500 (sp40b), 00c70e20 (sp40lay). As a
+  measurement, `COLOR_EBP_ORACLE=1` (off) reads the flag from c2's own insert avail sets: traced sp40lay 39 to 40
+  of 40, sp40b 34 to 35 (00bb1200 then misses at pop 16, where UpdateAffectedGlobregs' walk set would also lack
+  ebp). Round 12 said the export could not decide it and a trace field was needed. Both were wrong: round 13
+  models it from the export (`tools/dalign.py`, below). The references MdmDetermineDoubleAlignAndFpo counts are
+  those after FPColor, whose spill temps (`s0/5008`) are 00bb1200's.
+- **CmdCanDirectSubstitute's src cases** (`COLOR_CDS_CODE`, on) **[C]**, 14.00 10c23980, jump table at 10c23ca8 /
+  10c23ccc. A call (0xe) accepts its first src and refuses anything else (10c239cb). 0xc1 refuses its first src as
+  well as its first dst (10c239f8). 0x33, 0xca and 0xcb (10c239d6), and 0xcc..0xcf (10c23a0a), refuse their
+  second src, then test that src's kind (2, 5, 6 refuse). colorin had 0xe as "never" and no src tests. Against
+  the traced `subst` calls of the npass-start dumps: sp40b 268 to 270 of 270, sp45 138 of 138 and sp40lay 455 of
+  455 unchanged. 00cbea20 webs 35 / 46 now fold.
+- **Renaming inside m() when a leaf count changes** (pieces.rs `emit`, `RASIM_REN_SIDE`, on) **[C trace]**. emit
+  renamed the globreg leaves inside a memory operand only when the instruction kept as many globreg leaves as
+  before. When a spilled web's def became `r?`, the inner leaf kept its parent's number (00cbea20 eb0404:
+  `m6(g68..) g74`). The leaves are now paired side by side where a side kept its length.
+- **TryToRecalc's fl5 0x10 in the chain** (`CHAIN_RECALC_FL5`, on) **[C]**. A web TryToRecalc made copies for gets
+  fl5 |= 0x10 (c2's npass-3 split dump of 00cbea20: web 68, flags 1602). FlagSplitAppears (10b129a0) makes no
+  exitsave for a def of such a web, and pieces.rs already tests this. Chain.recalc did not set the bit, so every
+  copied web also got an exit store after its def. This was the cause of 00cbea20's first chain miss (pop 9, a
+  lea fold the extra store blocked; now pop 38). sp45 chained 41 to 42, sp40lay 33 to 34.
+- **Byte pressure at the pop** (`COLOR_BYTE_CODE`, on) **[C; the count read in outline]**. InsertSplitPoints
+  10b14774..10b148f3 has three cases. An instruction already flagged (+0x1c & 2) restricts g to ebp / esi / edi.
+  A count of exactly K-1 restricts g; it is not flagged when g could take one of them. A count above K-1 goes to
+  `CmdProcessBytePressure` for the other webs and is flagged, and g is kept. The count (10b13d90..10b14356) is
+  the byte registers of values live across the instruction plus max(defs, uses at their last use) that need
+  one. The model counted every coloured web live after or used there, plus the temp, and restricted g at K-1 or
+  more. 007b0a70 pop 10: `r? = byte [g2]` with g2 dying gives 1 + max(1, 1) = 2, not 3; c2 keeps ebx. sp40b
+  traced 33 to 34, chained 28 to 29; no change elsewhere.
+- **lea PREFs from every leaf** (colorin `prefs`, `COLOR_PREF_LEA_ALL`, on) **[C]**. Spillcosts' lea site
+  (10b10850..10b108ba) loops over the src leaves: each coloured REG leaf of `lea G, [B + I]` gives G a PREF. The
+  model took the base only. sp45 007ab0d0 t238 (base eax, index edx, both in c2's pref events) now picks edx:
+  sp45 traced 44 to 45 of 45, chained 42 to 43. Neutral on sp40lay / sp40b.
+
+Each toggle off, the rest on (functions exact, traced / chained; chained pops in brackets):
+
+| Off | sp45 | sp40lay | sp40b |
+|---|---|---|---|
+| none | 45 / 43 (821) | 39 / 34 (1,719) | 34 / 29 (810) |
+| COLOR_CDS_CODE | 45 / 43 (821) | 39 / 34 (1,719) | 34 / 29 (777) |
+| RASIM_REN_SIDE | 45 / 43 (821) | 39 / 34 (1,719) | 34 / 29 (781) |
+| CHAIN_RECALC_FL5 | 45 / 41 (808) | 39 / 33 (1,687) | 34 / 29 (781) |
+| COLOR_BYTE_CODE | 45 / 43 (821) | 39 / 34 (1,719) | 33 / 28 (799) |
+| COLOR_PREF_LEA_ALL | 44 / 42 (811) | 39 / 34 (1,719) | 34 / 29 (810) |
+| (COLOR_EBP_ORACLE=1, measurement) | 45 / 43 (821) | 40 / 34 (1,722) | 35 / 30 (813) |
+
+The traced misses left, by first wrong decision:
+
+- ebp never offered, 3: 00c70e20, 00785500, 00bb1200;
+- avail, 1: 00922570 web 11, which c2 inserts without ebx (round 6);
+- order, 3:
+  - 00a141c0 is defOrd. The IL-derived defOrd (`deford_il`) gives web 4 101 and web d 92, where c2 has 27 and
+    113. The dump's own defOrd field equals c2's here, but it is c2's final value in only 391 of 2,644
+    first-round webs (deford_il: 2,115). Not fixed.
+  - 010c90a0 and 0113d5d0: an immediate's pop order. Not looked at.
+
+Chained-only misses (traced exact) are 2 on sp45, 5 on sp40lay and 5 on sp40b. They were not grouped this round.
+
+Tables after round 12:
+
+| Set | Traced | Chained, functions | Chained, pops |
+|---|---|---|---|
+| sp45 | 45 of 45 (was 44) | 43 of 45 (was 41) | 821 of 940 (was 808) |
+| sp40lay | 39 of 40 | 34 of 40 (was 33) | 1,719 of 1,887 (was 1,687) |
+| sp40b | 34 of 40 (was 33) | 29 of 40 (was 28) | 810 of 1,056 (was 766) |
+| sph40lay (unseen, scored only) | 34 of 40 (was 33) | 31 of 40 | 916 of 1,137 (was 895) |
+
+**Round 13 (2026-12-13): the double-align decision, from the code (`tools/dalign.py`, `COLOR_DALIGN`, on) [C].**
+Traced with `c2trace.py il --funcraw` (tracer.md) and probes in MdmDetermineDoubleAlignAndFpo and
+InitialSplitPoints on the 80 fitted functions, 15.00.
+
+- **Where ebp goes.** CmdAdjustIntRegAvail sets the flag to 1, then clears it when FUNC flags have 0x20000000
+  (must align) or lack the FPO bit 0x40. At /O2 the only other clear is `CmdSetDoubleAlignFlags` (15.00 511fbba0,
+  14.00 10c26430): MaxPhysRegs[0]--, flag 0, also ebx when flags2 & 0x40000; flags2 |= 0x180; FPO cleared when
+  the function uses stack parameters. 00bb1200 and 00c70e20 are double aligned (flags2 0x181 after Color);
+  00785500 enters Color with 0x20000000 and without FPO. Every other function of the 80 keeps ebp.
+- **The threshold** (MdmDetermineDoubleAlignAndFpo, 15.00 5122f170, called inside Color after FPColor). Per leaf
+  of every instruction (dsts, then srcs), weight 10^depth (block +0x17e):
+  - a leaf whose SYM is a kind 3 / 4 local or temp of an 8-byte type (`type & 0xfff == 8`): `c` (`d10` for type
+    nibble 0xe). For a kind-3 leaf (`s1xxxx`: 0x10000 + the SYM key) the base SYM's type counts, so a `lea` of an
+    8-byte `__int64` / struct local (type 0x6008) counts. A kind-2 leaf (`s0`) counts by its own type. This is
+    FPColor's spill temps (00bb1200: two references in a depth-1 loop, 20) but not `__real@...` constants (kind 7
+    / 8);
+  - an 8-byte FP memory leaf: through esp (`[esp+0]:5008`, a pushed double) `_DoubleToIntCount` (dti), any other
+    base `c`, but only when some kind-4 SYM has +5 & 2;
+  - a stack parameter (kind 5, not passed in a register): FormalsUsed.
+
+  `thr = c + d10 + 3 * dti`. Must-align functions skip it. Otherwise attr 0x80000, `thr >= 250`, or
+  `thr > 15` without FormalsUsed double-align at once; `thr < 15` does nothing; else `_DoubleAlignThreshold = thr`.
+- **The pressure sum** (InitialSplitPoints, 15.00 51060860). It runs only with the ebp flag set and, at /O2, a
+  nonzero threshold. Blocks are walked last to first, instructions backward. S, the set of live int globregs, is
+  cut to the block's live-out at the block's end; a dst globreg leaves S, a src joins it. The pseudo pressure
+  keeps two counters across blocks (live pseudos, live physical registers in avail) plus max(defs, uses) of the
+  instruction, capped at MaxPhysRegs; the operand rules are in `dalign.pressure_walk`. An instruction whose
+  |S| + pressure is above 7 adds 5^depth to the sum, sends S to `CmdGetEBPCostBenefit`, and empties S (that reset
+  is what made 00bb1200's per-instruction count exact). At the end: `_DoubleAlignThreshold >= 2 x sum` and
+  CmdCanDoubleAlign (1 unless flags2 & 0x40000) give CmdSetDoubleAlignFlags.
+- **Checked.** The walk matches probes on every instruction of 00bb1200, 00c70e20, 007a3260 and 00b783b0: 981
+  instructions, |S| and pressure both exact. Sums 10 / 0 / 180 / 27; thresholds 20 / 16 / 200 / 30. Only 00bb1200
+  (20 >= 2 x 10) and 00c70e20 (16 >= 0) pass. On all 80 fitted functions, `c`, `d10`, `dti`, FormalsUsed, the
+  threshold and the sum equal the probes.
+- **Inputs:**
+  - the export's first int Spillcosts dump (the IL after FPColor, with depths, live-outs and R lines);
+  - the IL at Color's entry, to tell a constant from a temp in an `s0` leaf. A reused tuple's line is ignored
+    when its opcode differs. An OPENTERLOAD / OPEXITSAVE goes by its globreg's SYM from another line or dump;
+  - the --symtab S lines at `@Color@4` (sym40b / sym40 / symh40), for SYM kinds, types, keys and homes;
+  - the --funcraw F line at `@Color@4` (work/c2model/fr40b / fr40 / frh40) for the must-align and FPO bits and
+    the exclusions. Without it they count as clear.
+- **Predicted against traced** (the F line after Color, `da=` and `ebp=`; `python3 tools/dalign.py --sets
+  sp40b,sp40lay,sph40lay`): sp40b 40 of 40, sp40lay 40 of 40. sph40lay (unseen) scored 39 of 40 on its first run:
+  00f68d50 was predicted double aligned. The count went through `s0` leaves of OPENTERLOADs whose
+  globreg's constant line was only in another dump. The fix came from fitted 00b119f0 (c 4 against the probes' 2)
+  and was the same change. Since the fix: 40 of 40, with 01200ab0 must-aligned (ebp 0) and no function double
+  aligned.
+- **Not modelled:** /O1, where InitialSplitPoints drops ebp on its cost / benefit (CmdGetEBPCostBenefit), and
+  CmdCanDoubleAlign's ebx and global tests (all 80 have flags2 & 0x40000 clear). Module+0xd28 & 2 is taken as
+  clear.
+
+colorsim takes ebp out of every int web's avail when dalign says the flag is 0 (`COLOR_DALIGN=0`: round 12). The
+same as the oracle: traced / chained (pops):
+
+| Set | Round 12 | Round 13 |
+|---|---|---|
+| sp45 | 45 / 43 (821) | 45 / 43 (821) |
+| sp40lay | 39 / 34 (1,719) | 40 / 34 (1,722) |
+| sp40b | 34 / 29 (810) | 35 / 30 (813) |
+| sph40lay (unseen, scored once) | 34 / 31 (916) | 35 / 31 (916) |
+
+00bb1200 still misses at pop 16 (traced) and pop 8 (chained). UpdateAffectedGlobregs' walk set, and
+MaxPhysRegs one lower, would also change there. Neither is modelled.
+
+**Round 14 (2026-12-13): /O1, InitialSplitPoints' ebp cost / benefit (`tools/dalign.py`, `DALIGN_O1_EBP`, on)
+[C].** A /O1 set: the 40 functions of `sym40b` with `/O1` instead of `/O2` (`work/c2model/sym40b_o1.txt`), traced
+with `symrun.sh` (`--symtab --symraw --funcraw`; its `raw/` split by `work/c2model/symsplit.py`) and `spexport.sh`
+(`work/c2model/sp40b_o1`).
+
+- **The rule.** At /O1 InitialSplitPoints always runs while the ebp flag is set. Two costs and one benefit add
+  up over the whole walk:
+  - each instruction whose count passes 7 calls `CmdGetEBPCostBenefit` (15.00 511f9bf0) on S. That returns the
+    number of webs of S whose SYM is kind 3..6 (added to the cost). It adds the mean of their `CmdLoadCost`
+    (511f8f10), by integer division, to the benefit. /O1 load costs: an immediate 2 (0), 3 (-1 or a signed byte)
+    or 5 (otherwise, or not an int constant); a local, temp or parameter 3 + the ebp flag (4); anything else 6.
+    /O2: 1 for an immediate, else 2;
+  - every dst or src leaf that is not a register and whose node is OPLOCAL (0x2c5) adds 1 to the cost
+    (51060ffd, 510616f4). For a leaf of kind other than 2, OPLOCALSCALED (0x2c9) also counts. In the dump
+    these are the `s0` leaves of locals, temps and parameters (not OPGLOBAL: `__real@...`, `_g_...`, static
+    `sNN`), read through the IL line of the same tuple, and the `s1xxxx` leaves whose SYM is kind 3..6.
+
+  After the walk, `cost > benefit + 1` gives MaxPhysRegs[0]-- and ebp flag 0: an ebp frame.
+- **Checked against probes** (the walk's cost and benefit at its exit, all 40): benefit equal on 38 of 39
+  (009c6a60 and 00d4e350 have one high-pressure instruction too many); cost equal on 29 of 39. The rest are
+  within 1..9, mostly `s0` leaves the IL line can't name.
+- **ebp against the F line after Color:** sp40b_o1 6 of 40 as committed (no /O1 rule) and 40 of 40 now. 34 of
+  the 40 lose ebp at /O1. The /O2 sets are unchanged: sp40b, sp40lay and sph40lay each 40 of 40.
+
+The /O1 baseline, every model as committed in 01840d8, before this round (/O2 `sym40b` / `sp40b` in brackets):
+
+| Model | /O1 | /O2 |
+|---|---|---|
+| optsim A (instructions after) | 10,597 of 11,317, 6 exact | 10,620 of 11,306, 6 |
+| optsim B / C5 | 6,795 of 7,756, 1 exact | 6,821 of 7,802, 1 |
+| optsim B1..B5 exact functions | 5 / 12 / 19 / 16 / 12 | 5 / 12 / 19 / 10 / 12 |
+| colorsim traced / chained | 0 / 0 of 40 (48 / 48 of 1,094 pops) | 35 / 30 of 40 |
+| splitsim isp points / webs exact | 1,062 of 2,857 / 65 of 266 | 2,068 of 2,167 / 198 of 213 |
+| splitsim nbr points / webs exact | 125 of 294 / 10 of 53 | 416 of 417 / 55 of 56 |
+| peepsim color / update / x87 / flow | 4 / 0 / 20 of 23 / 39 | 10 / 32 / 19 of 23 / 36 |
+| peepsim finish / lgo / final | 8 / 39 / 22 | 38 / 40 / 29 |
+| dalign ebp | 6 of 40 | 40 of 40 |
+
+With this round, colorsim takes ebp away where dalign says so: traced 0 of 40 (50 pops), chained 0 (49). peepsim's
+update interval gives these functions an ebp frame (`frame_ebp`, `PEEP_UPDATE_EBPFRAME`, isel.md 11.4): 0 to 5 of
+40, insertions 248 to 455 of 620.
+
+The largest /O1 gaps left, by model (not fitted):
+- **colorsim:** the pop order. 29 of 40 miss at pop 1 or 2 (16 at pop 1), and 39 of the 40 first misses are on
+  the web, not the register. The /O1 priorities
+  (Speed 0 costs: CmdLoadCost above, the benefit terms) are not modelled.
+- **splitsim:** InsertSplitPoints' points, 1,062 of 2,857, and the neighbour splits, 125 of 294. These follow
+  from the pop order.
+- **peepsim finish** (8 of 40): x87 `fld` kept (78), `fmulp` kept (75), `add esp` becoming `pop` (52), `mov`
+  deleted (49). **update:** with `PEEP_EBPFRAME_NOJMP=1` (no jmp to the exit label in an ebp frame; off, a /O1 fit)
+  18 of 40, 492 of 620. **final** 22 of 40: `mov` (34) and `_jcc` (16) deleted. **color** 4 of 40: reload `mov`s
+  (73 insertions), airlock `jmp` pairs (42).
+- **optsim:** no gap of its own at /O1. Its passes are the same as at /O2 to within a few instructions.
 
 ---
 
@@ -1141,6 +1945,23 @@ statement moved past the definition (bag 0), or a use that leaves code (equal ar
 loses (gains) eax, ecx, edx, and which web crosses which call is a source-order fact. A **preference** (`pref:V:eax`)
 only comes with a copy with a fixed register: the call result in a web of its own (`mov web, eax`) adds one,
 folding it into its use removes it, and both change the code by one instruction.
+
+### 4.6 PREFs after a split round **[M, fitted on sp40lay; sp45 checked; sph40lay scored only]**
+
+Four rules make the later rounds' PREF counts agree (colorsim toggles in brackets; each off gives the old count):
+
+1. Spillcosts only walks the blocks whose present set (B+0x50, the dump's `n=`) holds a web of the pass (10b10420;
+   `rasim pieces::spillcosts` walks the same blocks), so in a later pass the PREF events of 4.1 come from those
+   blocks only (`COLOR_PREF_WALKED`). Before: a piece got an event from a copy in a block only its parent reached.
+2. A load through a coloured web, `mov G, [S + ..]`, gives G a PREF for S's register (pref_events site
+   `mov G,gr` with S as src; `COLOR_PREF_LOAD`). 00973490, 00d194c0, 005ed750.
+3. A partner listed by several copies gets one increment per copy (`PARTNER_COUNT`).
+4. The use side of 4.3 (`mov Y, X`) adds Y only where X is not live below the copy (`PARTNER_USE=always` is the
+   old rule). This goes against 4.3's reading of 10b14032 as unconditional; the walk that reaches that site may
+   only visit X's last uses **[I]**. 00670370, 00bad080, 00af5b40, 005ed750.
+
+Traced-IL colorsim on sp40lay: 31 to 35 of 40 functions exact (1,600 to 1,723 of 1,887 pops in order); sp45 40 to
+43 of 45 (872 to 927 of 940); no function lost a pop on either set.
 
 ---
 

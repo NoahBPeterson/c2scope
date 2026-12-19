@@ -462,6 +462,16 @@ Every instruction the lifter refuses or has not met on a lifted path: [lift2il64
   vtable: a member call through a `vcN` class is not tail-called even with the block. Not reproduced: an original
   that takes the address of a parameter's own home slot and still tail-calls (every spelling of `&a1`, a by-value
   struct parameter, a block-scoped copy, keeps the call, or moves the slot).
+- `joinrel` (a variant when the lift fused a kept `lock xadd [m], r; dec r; jcc` release and the lifted text has a
+  release right after an if/else, followed by another release): cl 17.00 folds an xadd whose result is dead to
+  `lock dec` unless the -1's copy chain meets two definitions (port-1700.md 13a and 16). The original kept it
+  because each path into the join released the same object with its own -1, and a later pass merged those
+  releases into one block and hoisted the -1 to one `or r, -1`. The variant copies the join's release (the
+  `t = &..; c = _InterlockedDecrement(t); if (c == 0) { .. }` group) into the end of both arms. It never invents a
+  release: with no if/else before it, or no release after it, the text is left as is. Two releases of one object
+  back to back with no if/else before them (a temporary and a copy) keep the xadd for a reason this does not cover.
+  On the one function seen with an if/else before the kept xadd: 5 edits and a wrong length -> 2 edits at the right
+  length, the xadd exact (the rest is one argument load's order).
 
 On the 137 (every variant, the best kept, lint off): matches 0 -> 11 (6 `keeptest`, 3 `tailblock`, 1 bit slot,
 1 early return), edits 375 -> 345, 13 closer and none further; every match also passes with the lint on. On 338
@@ -480,3 +490,22 @@ Looked at and not fixed: an original that takes the address of a parameter's hom
 call (above); a second kept null test at a function's end before a release call, after the lookup's own (wrapping
 it as well does not keep it); a 4-byte local whose address the callee returns (a constructor returning `this`),
 which outsize cannot type, leaving the frame one slot off.
+
+## Call arities from the call's own block (`argnear`)
+
+From one 4 KB /O2 function worked by hand, whose calls the lift gave invented float arguments
+(`(float, float, float, float)` for calls that take two pointers, `this` alone, or a third integer argument the
+original never sets):
+- `argnear` (a variant when any call is affected; `ARGNEAR = True` makes it the default): an xmm register is an
+  argument only when the call's own block (since its last call) writes it and nothing but the call reads that
+  value; a trailing integer argument register written only in another block is not an argument (another
+  statement's value still in the register); and when the call sites of one callee disagree, the arity most of them
+  set wins, not the longest. On that function the three direct callees get their real signatures and the
+  differing instructions go 811 -> 674.
+- As the default for every function it is mixed (near 128: edits 21.8% -> 22.9%, its one match lost; mid 300:
+  shape 27.9% -> 27.2%, one new build failure), so it is a variant.
+- `nop dword ptr [rax + rax]` (loop alignment) reads no register: as a read of rax it joined every value rax held
+  around the loops into one variable. No change in the compiled code on that function or the near bench.
+
+`lbench64 run` caches each compile by the lifted text, flags, address, compiler command and `--set` values
+(work/lbench64/cache, `LBENCH_NOCACHE=1` to skip): a rerun compiles only what a change touched (near: 58 s -> 6 s).

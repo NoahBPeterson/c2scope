@@ -903,7 +903,8 @@ def ebp_frame(instrs):
 
 FRAME_WHY = ("an EBP frame comes from _alloca, a stack aligned beyond 4 (`and esp, -8`: an 8-byte or __declspec(align) "
              "local), __try / setjmp, inline asm that names ebp, or /Oy-; c2force cannot change the frame kind "
-             "(docs/c2/frame.md; the source construct is the lever)")
+             "(docs/c2/frame.md; the source construct is the lever), except the double-aligned frame on cl 17.00 x86: "
+             "`frame FUNC align on|off` (docs/c2/c2force.md \"Frame alignment\")")
 
 
 # The classes of what is left after forcing (residual(); --json `residual.class`: the first that applies, in this

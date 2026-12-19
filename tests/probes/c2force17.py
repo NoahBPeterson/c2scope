@@ -8,6 +8,9 @@ _F17 = [
     ("p.c", "classify", ["layout:0,2,4,6,7,3/1,5"], "applied", "", 0),
     ("p.c", "classify", ["speed:off"], "applied", "", 0),
     ("p.c", "classify", ["speed:on"], "applied", "/O1", 0),
+    ("al.cpp", "tiny", ["frame:align=on"], "applied", "/O2 /Oy", 86),
+    ("al.cpp", "tiny", ["frame:align=on"], "applied", "/O1", 86),
+    ("al.cpp", "dbl", ["frame:align=off"], "applied", "/O2 /Oy", 86),
     ("f.cpp", "tm", ["layout:0,2,3,1"], "applied", "", 0),
     ("f.cpp", "tm", ["layout:*/1"], "applied", "", 0),
     ("f.cpp", "cm", ["layout:0,4,5,6,1,2,3,7,8,9"], "applied", "", 86),
@@ -55,7 +58,7 @@ def _f17(job):
     c2, (src, fn, force, want, flags, only) = job
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
-    drv = "-" if src in ("p.c", "i.cpp", "m.cpp") else os.path.join(D, "drv%s.cpp" % src[0])
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp") else os.path.join(D, "drv%s.cpp" % src[0])
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
                  fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
                 ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +

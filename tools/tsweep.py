@@ -310,8 +310,11 @@ def listing_overrun(ins):
 
 def _orig_instrs(path):
     """Lines 'VA  mnemonic  operands' (capstone-style disassembly of the original function)."""
-    out, va, offs = [], [], False
+    out, va, offs, separated = [], [], False, False
     for ln in open(path):
+        if ln.startswith(("#table ", "#btable ")):
+            separated = True
+            continue
         p = ln.split(None, 2)
         if len(p) >= 2 and p[0].startswith("+0x"):     # offset form: "+0xOFF  mn  ops", jumps to "+0xOFF"
             p[0] = p[0][1:]
@@ -380,6 +383,10 @@ def _orig_instrs(path):
             re.search(r"^\w+, byte ptr \[\w+ \+ (0x[0-9a-f]+)\]$", ops) if mn == "movzx" else None
         if m and vas[0] < int(m.group(1), 16) <= vas[-1]:
             tabs.append(int(m.group(1), 16))
+    # a listing with `#table` / `#btable` lines (c2judge.orig_listing, splice.py) has its tables out of the code
+    # already; a table's address is then no end of the code (biased byte tables, callees copied in after the tables)
+    if separated:
+        tabs = []
     if tabs:
         cut = next((k for k, v in enumerate(vas) if v >= min(tabs)), len(vas))
         out.decoded, out.addrs = out.decoded[:cut], vas[:cut]
