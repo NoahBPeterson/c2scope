@@ -177,6 +177,15 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # inlined copies is A#i/B#j/CALLEE#k. `inlinelog FUNC` (--force inlinelog:)
                                     # lists every site as a line names it. Every other kind is named on the compile
                                     # these lines give: the derive does inline first (kind `inline`, default)
+    frame   FUNC align on|off|pad   # cl 17.00 x86: the 8-byte stack alignment of a function with 8-byte data. on:
+                                    # it aligns itself (push ebp / mov ebp, esp / and esp, -8); pad: its callers
+                                    # keep the stack aligned, so it only rounds its own frame to a multiple of 8 (one
+                                    # unused 4-byte local, or push ecx ... pop ecx; `applied ... N bytes added`).
+                                    # A plain compile never pads: c2 decides pad in the /LTCG link from the callers
+                                    # (CgFinalDoubleAlignDecision), so a function whose frame has a slot it never
+                                    # uses needs `pad`, not a source edit. Block order differs as well: MSVC-2012-
+                                    # Decomp's `prove_layout.py VA --with frame:align=pad` searches the order with it
+                                    # (docs/c2/c2force.md "Frame alignment")
 
 Workflow:
 

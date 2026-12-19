@@ -288,8 +288,11 @@ def force(image, repo, va, path, keep, texts, record=False):
                 order = args
             elif k in c2force17.LISTS:
                 continue
-            elif k not in markers.KINDS:
-                sys.exit("--record: %s changes what the code does or how it is called (docs/acceptance.md); not recorded" % k)
+            elif markers.forced_parts((k + " " + args).strip()) is None:
+                # the project's markers.py says which lines a forced marker may hold (MSVC-2012-Decomp: the kinds
+                # in KINDS, and `frame align pad` as a whole line but not `frame align on`)
+                sys.exit("--record: `%s` changes what the code does or how it is called (docs/acceptance.md); not "
+                         "recorded" % (k + " " + args).strip())
             else:
                 rest.append((k + " " + args).strip())
         note = "; ".join(([order] if order else []) + rest)
