@@ -1,0 +1,1511 @@
+{
+ "version": "12.00.8966",
+ "c2_sha256": "d50100ac2380d58f3f6f756961fb1319d35f5248e5fa6cafb866ca657e5dda4a",
+ "image_base": "10700000",
+ "partial": false,
+ "note": "VC6 SP5 Stock back end (C2.DLL 12.00.8966, cl 12.00.8804 front end). Addresses and layout notes: docs/c2/port-1200-8966.md.",
+ "frontend": {
+  "reader": "@Inline@4",
+  "inlined": "@OptFuncExpr@8",
+  "lower": "@Lower@4"
+ },
+ "il_ext": {
+  "ehop": 416,
+  "ulabop": 444
+ },
+ "setup": {
+  "from": "",
+  "sdk": "",
+  "sal": ""
+ },
+ "dll_build": "14.00",
+ "patch": {
+  "cave_rva": "98340",
+  "text_vsize": "9733a",
+  "entry_rva": "50c85",
+  "iat_loadlibrarya": "a00f4",
+  "file_delta": "-1000",
+  "nsec": 7
+ },
+ "dll": {
+  "regname": "107a9198",
+  "opname": "107a5a90",
+  "opcount": "145",
+  "curfunc": "107ac380",
+  "cfname": "18",
+  "licon": "18",
+  "snstr": "18",
+  "lline": "10",
+  "lsrc": "18",
+  "ldst": "1c",
+  "lpay": "14",
+  "lpay2": "18",
+  "blk": "14",
+  "len": "12",
+  "mem": "20",
+  "lms": "10",
+  "labtup": "32",
+  "gsbv32": "1",
+  "grben": "3c",
+  "fs_ssroff": "c",
+  "fs_index": "38",
+  "fs_onext": "c",
+  "fs_acode": "0",
+  "fs_nohome_mask": "40",
+  "fs_step_inv": "1",
+  "fc_pref": "2c",
+  "fq_issued": "4",
+  "fq_unit_mask": "7",
+  "fq_pickreg": "1",
+  "fw_list": "18",
+  "fw_weight": "c"
+ },
+ "kinds": {
+  "0": "0",
+  "1": "1",
+  "2": "2",
+  "3": "3",
+  "4": "4",
+  "5": "5",
+  "6": "6",
+  "7": "7",
+  "8": "8",
+  "9": "9",
+  "a": "a",
+  "b": "b",
+  "c": "d",
+  "d": "e",
+  "e": "f",
+  "f": "10",
+  "10": "11",
+  "11": "12",
+  "12": "13",
+  "13": "14",
+  "14": "15",
+  "15": "16",
+  "16": "17",
+  "17": "18",
+  "18": "19",
+  "19": "1a",
+  "1a": "1b",
+  "1b": "1c",
+  "1c": "1d",
+  "1d": "1e",
+  "1e": "1f",
+  "1f": "20",
+  "20": "21",
+  "21": "22",
+  "22": "23",
+  "23": "24",
+  "24": "25",
+  "25": "26",
+  "26": "27",
+  "27": "28",
+  "28": "29",
+  "29": "2a",
+  "2a": "2b",
+  "2b": "2c",
+  "2c": "2d",
+  "2d": "2e",
+  "2e": "2f",
+  "2f": "30",
+  "30": "31",
+  "31": "32",
+  "32": "33",
+  "33": "34",
+  "34": "35",
+  "35": "36",
+  "36": "37",
+  "37": "38",
+  "38": "39",
+  "39": "3a",
+  "3a": "3b",
+  "3b": "3c",
+  "3c": "3d",
+  "3d": "3e",
+  "3e": "3f",
+  "3f": "40"
+ },
+ "functions": {
+  "@Inline@4": [
+   "18eaf",
+   1600,
+   "high",
+   "DOPass 5815a (post-inline; real inliner wrapper is 180fd at DOPass 580fa, hooked directly by c2inline.py)"
+  ],
+  "@OptFuncExpr@8": [
+   "fc45",
+   149,
+   "high",
+   "symkeys: verified; DOPass 581a4/58211; ecx=FUNC (name +0>+0x18$, line0 +0x24)"
+  ],
+  "@SymGarbageCollection@4": [
+   "fcda",
+   128,
+   "high",
+   "symkeys: verified; DOPass 581b2/581fc, walks 1079bc50 pools, calls SymFree 10706247"
+  ],
+  "@dop2_PreLowerGlobalOpts@4": [
+   "130cb",
+   200,
+   "high",
+   "GlobalOptimize entry at DOPass 581ee (ecx=FUNC, alias for pre-lower hook)"
+  ],
+  "@GrgIdentifyCandidates@4": [
+   "284d8",
+   175,
+   "high",
+   "DOPass 5825c; main 284d8..28587; ecx = FUNC"
+  ],
+  "@Lower@4": [
+   "29511",
+   400,
+   "high",
+   "DOPass 58310 (verified)"
+  ],
+  "@dop2_PostLowerPreRegAllocGlobalOpts@4": [
+   "6210",
+   80,
+   "high",
+   "DOPass 58366 (verified)"
+  ],
+  "@FgEarlyTailDup@4": [
+   "27731",
+   400,
+   "high",
+   "DOPass 58379 (verified)"
+  ],
+  "@Globregs@4": [
+   "26d75",
+   593,
+   "high",
+   "DOPass 5838c; main 26d75..26fc6, cold 2793a..2f8fb; ecx = FUNC"
+  ],
+  "@Color@4": [
+   "2fb58",
+   922,
+   "high",
+   "DOPass 583b2; main 2fb58..2fef2, cold 8e496..8e4b9; ecx = FUNC"
+  ],
+  "@RegSimpleAssign@4": [
+   "336f4",
+   248,
+   "high",
+   "DOPass 583c5 (verified; RegSimpleAssignBody inlined, no RegResetRegMap)"
+  ],
+  "@FgDoLateFlowOpts@8": [
+   "35042",
+   37,
+   "high",
+   "DOPass 58466/584a9 (verified)"
+  ],
+  "@FgCodeMotion@4": [
+   "3663c",
+   400,
+   "high",
+   "DOPass 584bc (verified)"
+  ],
+  "@MscClean@4": [
+   "36b27",
+   400,
+   "high",
+   "DOPass 584f9 before Schedule (verified)"
+  ],
+  "@Schedule@8": [
+   "374aa",
+   300,
+   "high",
+   "sched worker: DOPass 58526 (ecx=FUNC, edx=preSched); cold chunks 94d2a..94d5e"
+  ],
+  "@MdmSuperHack@4": [
+   "3e591",
+   948,
+   "high",
+   "sched worker: DOPass 58554 after Schedule; cold chunks 6bf98..6c06c"
+  ],
+  "@EncEmitFunc@4": [
+   "3ebea",
+   350,
+   "high",
+   "DOPass 585b1 (verified)"
+  ],
+  "@dop2_CodegenFinish@4": [
+   "67d4e",
+   130,
+   "high",
+   "DOPass 5872e (verified)"
+  ],
+  "@Spillcosts@12": [
+   "24b25",
+   2393,
+   "high",
+   "Color 1072fc30/1072fd62; main 24b25..2547e, cold 8e833..8e869; ecx = FUNC, edx = cls, [esp+4] = globals"
+  ],
+  "@OrderGlobregs@12": [
+   "33569",
+   182,
+   "high",
+   "Color 1072fc6d; main 33569..3361f, cold 8e88b..8e8c6; ecx = FUNC, edx = cls, [esp+4] = split"
+  ],
+  "@ChoosePhysReg@12": [
+   "32f7c",
+   692,
+   "high",
+   "Color 1072fe5f; main 32f7c..33230; ecx = gr, edx = cls, [esp+4] = interfere_sbv"
+  ],
+  "@SpillOrDefer@12": [
+   "32001",
+   337,
+   "high",
+   "Color 1072fdc7; main 32001..32152; ecx = gr, edx = FUNC, [esp+4] = cls"
+  ],
+  "@HandleCurrUncolorable@8": [
+   "62f4a",
+   121,
+   "high",
+   "Color 1072fee8; main 62f4a..62fc3, cold 8e4be..8e50b; ecx = gr, edx = cls"
+  ],
+  "@InsertInList@8": [
+   "31d21",
+   141,
+   "high",
+   "regs_dec worker, static: Color 1072fed5 (encloses regs_dec 12)"
+  ],
+  "@InsertByBenefit@8": [
+   "2639d",
+   228,
+   "high",
+   "SpillOrDefer 10732031; ecx = head, edx = gr"
+  ],
+  "@GrgChangeRegToImmed@12": [
+   "23813",
+   71,
+   "high",
+   "signature & callers match 9044 642d; main 23813..2385a; ecx = tup, edx = leaf, [esp+4] = imm_sym"
+  ],
+  "@GrgFreeUnusedImmeds@4": [
+   "2f55d",
+   239,
+   "high",
+   "symkeys: verified; walks 1079d750..1079d850, immwalk 1072f5ca, immfree 1072f5e0"
+  ],
+  "@InsertNewGlobregs@8": [
+   "2158f",
+   72,
+   "high",
+   "Color 1072fd84; main 2158f..215d7; ecx = sbv, edx = head"
+  ],
+  "@CmdIdentifyImmedCandidates@4": [
+   "2795a",
+   633,
+   "high",
+   "symkeys: verified; calls GrgRewriteImmedAsReg 10727f41 at 10727ba5"
+  ],
+  "@GrgRewriteImmedAsReg@12": [
+   "27f41",
+   549,
+   "high",
+   "symkeys: verified; ret 4; 64 buckets 1079d750, getmem 0x54 SYM kind 0xd + GrgNewGlobreg 10723758"
+  ],
+  "@FPColor@4": [
+   "645d8",
+   365,
+   "high",
+   "regs_fp, Color 1072fd24; score 0.96, ret (also cold 107780af..107780b7)"
+  ],
+  "@FPSpillWorthless@12": [
+   "6504d",
+   445,
+   "high",
+   "regs_fp, FPColor 1076462e/107646b0; score 0.69, ret 4 (also cold 10778494..107784d7)"
+  ],
+  "@RemoveSplitGlobregs@4": [
+   "2049c",
+   58,
+   "high",
+   "Color 1072fd2e; main 2049c..204d6; ecx = head"
+  ],
+  "@Spill@8": [
+   "25eed",
+   835,
+   "high",
+   "regs_dec worker, static: SpillObvious 10725b74 / SpillOrDefer 1073207b, edx = globreg"
+  ],
+  "@CmdSubstDef@12": [
+   "25c27",
+   406,
+   "high",
+   "regs_dec worker, static: SpillObvious 10725baa, ecx = globreg, ret 4"
+  ],
+  "@ColRemoveGlobregFromHashTable@8": [
+   "24a85",
+   123,
+   "high",
+   "regs_dec worker, static: Spill 10726030/10726223, ecx = globreg, _GlobregHash 1079d88c"
+  ],
+  "@RestrictToReg@4": [
+   "32152",
+   196,
+   "high",
+   "regs_dec worker, static: SpillOrDefer 1073200d, ecx = globreg; Opcode_dope 107a0494, bound 0x144"
+  ],
+  "@ForceSingleBlockLives@4": [
+   "43722",
+   69,
+   "high",
+   "regs_dec worker, static: SpillOrDefer 107320ee/10732108, ecx = globreg"
+  ],
+  "@ForceNoAirlocks@4": [
+   "3df72",
+   181,
+   "high",
+   "regs_dec worker, static: SpillOrDefer 10732099/1073214b, ecx = globreg"
+  ],
+  "@BetterToDefer@4": [
+   "52624",
+   175,
+   "high",
+   "regs_dec worker, static: Color 1072feb5, ecx = globreg, edi = class"
+  ],
+  "@FoldAwaySplitGlobreg@4": [
+   "6a63e",
+   181,
+   "high",
+   "regs_dec worker, static: UpdateAffectedGlobregs 10733300/1073335c, ecx = globreg"
+  ],
+  "@TryToRecalc@4": [
+   "4c47a",
+   1590,
+   "high",
+   "regs_dec worker, static: UpdateAffectedGlobregs 107333c0/10733512/1073353c, ecx = globreg"
+  ],
+  "@GrgNewGlobreg@4": [
+   "23758",
+   161,
+   "high",
+   "symkeys: verified; regs_dec/symkeys, _FreeGlobs 107ae038, _NextGlobregNum 1079d74c"
+  ],
+  "@SpillObvious@16": [
+   "25b42",
+   229,
+   "high",
+   "regs_dec worker, static: Color 1072fc41/1072fd73 (encloses regs_dec 0)"
+  ],
+  "@UpdateAffectedGlobregs@20": [
+   "33230",
+   825,
+   "high",
+   "regs_dec worker, static: Color 1072fe73, ret 0xc (encloses regs_dec 9-11)"
+  ],
+  "@CmdUpdateCost@12": [
+   "22646",
+   196,
+   "high",
+   "regs_dec worker, static: Spill 1072604f, RewriteSplitGlobregs 10721456, ret 4; cold chunk 1076e4d7 (encloses regs_dec 16-19)"
+  ],
+  "@CmdProcessBytePressure@12": [
+   "4d63c",
+   531,
+   "high",
+   "regs_dec worker, static: InsertSplitPoints 10732d4e, ret 4 (encloses regs_dec 20)"
+  ],
+  "@InsertSplitPoints@28": [
+   "32216",
+   3430,
+   "high",
+   "regs_dec worker, static: Color 1072fe4d (encloses regs_dec 21)"
+  ],
+  "@NewLiveRanges@4": [
+   "20bc8",
+   610,
+   "high",
+   "regs_dec worker, static: 10720592; GrgNewGlobreg at 10720d3e (encloses regs_dec 22)"
+  ],
+  "@RewriteSplitGlobregs@12": [
+   "211b8",
+   940,
+   "high",
+   "regs_dec worker, static: 1072060b, ret 4 (encloses regs_dec 23-24)"
+  ],
+  "@GrgAirlockEnterloads@12": [
+   "24689",
+   815,
+   "high",
+   "regs_dec worker, static: RewriteSplitGlobregs 10721203, ret 4 (encloses regs_dec 25)"
+  ],
+  "@FPInitialRegPressure@8": [
+   "64745",
+   661,
+   "high",
+   "regs_fp 14, FPColor 10764608; score 0.60, ret (also cold 107780b7..)"
+  ],
+  "@FPSpillcosts@8": [
+   "649da",
+   1017,
+   "high",
+   "regs_fp 6, FPColor 10764617/10764698; score 0.67, ret (body 649da..64dd3 + 1B pad + 64dd4..64ed6, cold 107783ed..)"
+  ],
+  "@FPAddToPriorityList@8": [
+   "64f67",
+   230,
+   "high",
+   "regs_fp, FPColor 10764624/107646a5; score 0.87, ret (also cold 1077847c..)"
+  ],
+  "@FPCheckColorability@12": [
+   "6590f",
+   729,
+   "high",
+   "regs_fp 8, FPColor 107646c6; score 0.65, ret 4 (also cold 107784d9..1077869b)"
+  ],
+  "@SplitAtPostDefEndPoints@8": [
+   "65cc4",
+   141,
+   "high",
+   "regs_fp 11, FPCheckColorability 10765aff; score 0.91, ret (also cold 10778aeb..10778b4b)"
+  ],
+  "@FPUpdateRegisterPressure@16": [
+   "65d51",
+   1319,
+   "high",
+   "regs_fp 13, FPColor 107646ea; score 0.59, ret 8 (also cold 10778bce..)"
+  ],
+  "@InsertColoredLifetimeEndSplit@16": [
+   "665d8",
+   222,
+   "high",
+   "regs_fp 9, FPCheckColorability 10765b68/10765ba7/1077860e; in 8966 takes 2 fastcall args only (ecx=instr, edx=web, ret / @8; also cold 10778b4b..)"
+  ],
+  "@FPMakeSplitPoint@8": [
+   "666b6",
+   30,
+   "high",
+   "regs_fp 18, FPInitialRegPressure/FPUpdateRegisterPressure/InsertColoredLifetimeEndSplit/SplitAtPostDefEndPoints; score 0.69, ret (also cold 10779551..)"
+  ],
+  "@FPRemoveSplitGlobregs@8": [
+   "666d4",
+   90,
+   "high",
+   "regs_fp 7, FPColor 10764671; score 0.74, ret (also cold 10779528..10779551)"
+  ],
+  "@ColMakeSplitPoint@16": [
+   "21b26",
+   192,
+   "high",
+   "regs_fp 17, FPMakeSplitPoint 107666ce; score 0.93, ret 8"
+  ],
+  "@SplitAtMismatchedFlowJoinPoints@8": [
+   "78756",
+   917,
+   "high",
+   "regs_fp 10, FPCheckColorability 10778675; score 0.48, ret"
+  ],
+  "@CanExtendLifetime@16": [
+   "7999d",
+   507,
+   "high",
+   "regs_fp 12, FPCheckColorability 107785a0; score 0.71, ret 8"
+  ],
+  "@ColorStackElements@8": [
+   "4b617",
+   1231,
+   "high",
+   "slots: StkStackAlloc 33cde (ecx=FUNC, edx=bEbp, [esp+4]=nElems, ret 4); colour records 0x14 bytes; cold chunks 93d9b..93e48"
+  ],
+  "@colorElemental@12": [
+   "4bae6",
+   394,
+   "high",
+   "slots: called per local by ColorStackElements 4b6c5/4b8e2 (ecx=SYM, edx=T, ret)"
+  ],
+  "@StkColorCmp@12": [
+   "61bf0",
+   210,
+   "high",
+   "slots: QSortColors/StkColorCmp called by ColorStackElements 4b8fb when T > 0x80 (ecx=lo, edx=hi, ret); swap helper 61cc2..61d06"
+  ],
+  "@RegAssign@8": [
+   "3c97c",
+   760,
+   "high",
+   "RegAssignDsts 107385b4 (verified; fastcall ecx=leaf, edx=tuple, ret 0; CmdSetNextPos inlined at 1073ca3e; cold chunk 8b9c6..8ba25)"
+  ],
+  "@RegBuildGlobalConflict@4": [
+   "38c8a",
+   1492,
+   "high",
+   "RegSimpleAssign 1073374f (verified; fastcall ecx=FUNC, ret 0; cold chunk 8be4f..8be5b)"
+  ],
+  "@RegSpill@12": [
+   "6925b",
+   296,
+   "high",
+   "RegAssign 1073cc5c/1078b9fc (verified; fastcall ret 8, 4 args: ecx=reg, edx=tuple, [esp+4]=use_tup, [esp+8]=use_leaf; cold chunk 8be09..8be25; keyed @RegSpill@12 for c2build.names)"
+  ],
+  "@Encode@4": [
+   "3f756",
+   633,
+   "high",
+   "EncEmitFunc 1073ecdc (verified; fastcall ecx=FUNC, ret 0; cold chunk 84b7e..84c40)"
+  ],
+  "@SchComputeStaticPriority@4": [
+   "3a684",
+   453,
+   "high",
+   "sched worker: Schedule 37597, _SchmdHWT 10799204, DAGNODE +0x28/+0x2c/+0x34/+0x39/+0x3a"
+  ],
+  "@SchSchedGraph@4": [
+   "3af90",
+   256,
+   "high",
+   "sched worker: Schedule 375a2, _SCHED_ccc 1079f238, _issueArray 1079f248"
+  ],
+  "@SchAddToReadyList@4": [
+   "3b147",
+   47,
+   "high",
+   "sched worker: SchSchedGraph 3aff7, tail-shared insertion 3b0ad..3b107"
+  ],
+  "@SchSelectInstrs@4": [
+   "3b176",
+   498,
+   "high",
+   "sched worker: SchSchedGraph 3b054, _SchmdIssueRate 10799250, _issueArray 1079f248"
+  ],
+  "@SymAlloc@4": [
+   "17eb",
+   348,
+   "high",
+   "symkeys: verified; cl=kind (index table 10702810, jump table 107027f8), SYM size 0x54, tmp/frame free lists 1079bc60/1079bc84"
+  ],
+  "@SymInit@0": [
+   "1b9b0",
+   178,
+   "high",
+   "symkeys: verified; allocates 4 pools (frame 1079bc70, glob 1079bc68, tmp 1079bc5c, other 1079bc64) then calls SymAlloc(4) for key 0"
+  ],
+  "@SymAllocPool@0": [
+   "79c3",
+   133,
+   "high",
+   "symkeys: verified; 0xa8c = 0xc + 32*0x54, keys from 1079bc4c, [eax+4] first sym"
+  ],
+  "@SymFree@4": [
+   "6247",
+   94,
+   "high",
+   "symkeys: verified; tmp loop at 1070625a (kind==3 -> 1079bc60), frame loop at 10706279 (kind!=3 -> 1079bc84)"
+  ],
+  "@SymMakeUserVar@4": [
+   "1db20",
+   210,
+   "high",
+   "symkeys: verified; ecx=SSR (name +0x18, FE key +0x28), calls SymAlloc 107017eb, OptType 10716a12"
+  ],
+  "@SymMakeEquiv@16": [
+   "3ba0",
+   788,
+   "high",
+   "symkeys: verified; ret 8; equivp probe at 10703c39 after SymAlloc (eax=sym, edi=base, s6=off, s4=ty, ebp=size)"
+  ],
+  "@SymMakeTmpReg@4": [
+   "2af5",
+   41,
+   "high",
+   "symkeys: verified; push esi; mov esi,ecx; mov cl,3; call SymAlloc 107017eb (skip 2); sets [eax+5]|=1"
+  ],
+  "@TupMakeTmpReg@4": [
+   "2add",
+   24,
+   "high",
+   "symkeys: verified; push esi; mov esi,ecx; call SymMakeTmpReg 10702af5 (skip 2) + TupMakeSym(0x149)"
+  ],
+  "@TupMakeTmpVar@4": [
+   "1001c",
+   23,
+   "high",
+   "symkeys: verified; push esi; mov esi,ecx; call 10710033 (skip 2) + 10701ca6(0x14a)"
+  ],
+  "@SymMakeTmpVar@4": [
+   "10033",
+   32,
+   "high",
+   "symkeys: verified; push esi; mov esi,ecx; mov cl,3; call SymAlloc 107017eb (skip 2), no [eax+5]|=1"
+  ],
+  "@SymMakeHashVar@4": [
+   "7ebc",
+   32,
+   "high",
+   "symkeys: verified; push esi; mov esi,ecx; mov cl,0xf; call SymAlloc 107017eb (skip 2), called by HshInsertEntry"
+  ],
+  "@HshInsertEntry@12": [
+   "7e22",
+   154,
+   "high",
+   "symkeys: verified; ret 4; getmem 0x14 entry, SymMakeHashVar 10707ebc, _HshTable 1079947c"
+  ],
+  "@HshBuildTable@4": [
+   "11209",
+   1135,
+   "high",
+   "symkeys: verified; called by GlobalOptimize 10713189; calls HshEnterAssign 10708c14"
+  ],
+  "@HshEnterAssign@8": [
+   "8c14",
+   623,
+   "high",
+   "symkeys: verified; calls HshInsertEntry 10707e22 with OPASSIGN 0x15b"
+  ],
+  "@RdrReadProc@4": [
+   "1ba73",
+   462,
+   "high",
+   "symkeys: verified; called by DOPass 1075808b and inline worker 107187ae; allocates 0x40 FUNC"
+  ],
+  "@OptPureExpr@4": [
+   "bf4c",
+   508,
+   "high",
+   "symkeys: verified; called by OptExpr before OptLeftWeightTree"
+  ],
+  "@OptLeftWeightTree@4": [
+   "d90c",
+   398,
+   "high",
+   "symkeys: verified; weight +0xc, lsrc +0x18, ldst +0x1c, disp +0x24, base +0x28, index +0x2c; calls MscMergeSort at 1070da8d, ret 1070da92"
+  ],
+  "@OptRebuildTuples@4": [
+   "e114",
+   1084,
+   "high",
+   "symkeys: verified; calls OptCmpHashVal 1070f6ae at 1070e320 (order probe 1070e31c)"
+  ],
+  "@OptNodeComplexity@4": [
+   "da9a",
+   191,
+   "high",
+   "symkeys: verified; leaf mask 0xffe (1..11), +7 kind 0xe, +5 kind 0x12"
+  ],
+  "@OptHashNode@4": [
+   "db59",
+   381,
+   "high",
+   "symkeys: verified; op0=0x145 (mem +0x24/+0x28 and insn +0x18), SYM key +0x1c, sdef +0x14"
+  ],
+  "@MscMergeSort@8": [
+   "f584",
+   216,
+   "high",
+   "symkeys: verified; ecx=list (lnext +0), edx=OptCmpHashVal 1070f6ae"
+  ],
+  "@GdfInstrSdsu@20": [
+   "5c00",
+   1020,
+   "high",
+   "symkeys: verified; ret 0xc"
+  ],
+  "@TupMakeTmpBinary@24": [
+   "fac4",
+   258,
+   "high",
+   "symkeys: verified; ret 0x10; calls TupMakeTmpReg 10702add"
+  ],
+  "@TupMakeTmpUnary@20": [
+   "1330",
+   194,
+   "high",
+   "symkeys: verified; ret 0xc; calls TupMakeTmpReg 10702add"
+  ]
+ },
+ "probes": {
+  "107204b8": "@RemoveSplitGlobregs@4+splitrm",
+  "10724c72": "@Spillcosts@12+blkend",
+  "10724d4e": "@Spillcosts@12+pref22",
+  "10724d69": "@Spillcosts@12+pref21",
+  "10724eb5": "@Spillcosts@12+pref23",
+  "10724fc3": "@Spillcosts@12+pref24",
+  "10724fef": "@Spillcosts@12+pref25",
+  "107253e1": "@Spillcosts@12+pref26",
+  "1072540e": "@Spillcosts@12+died",
+  "1072542d": "@Spillcosts@12+liveref",
+  "1072545b": "@Spillcosts@12+livethru",
+  "1072851f": "@GrgIdentifyCandidates@4+cand",
+  "1072855f": "@GrgIdentifyCandidates@4+cand2",
+  "1072fdea": "@Color@4+pop",
+  "10731d27": "@InsertInList@8+6",
+  "10732fb2": "@ChoosePhysReg@12+avail",
+  "10732fb9": "@ChoosePhysReg@12+pref",
+  "10732fff": "@ChoosePhysReg@12+nbrpref",
+  "1073304c": "@ChoosePhysReg@12+nbr",
+  "107330c0": "@ChoosePhysReg@12+cand",
+  "10733216": "@ChoosePhysReg@12+partner",
+  "107646bd": "@FPColor@4+pop",
+  "107646cf": "@FPColor@4+kept",
+  "1076471d": "@FPColor@4+split",
+  "10765094": "@FPSpillWorthless@12+drop",
+  "10725b9b": "@SpillObvious@16+so (regs_dec 0)",
+  "10733395": "@UpdateAffectedGlobregs@20+isp (regs_dec 9)",
+  "107334a2": "@UpdateAffectedGlobregs@20+nbr8 (regs_dec 10)",
+  "1073343b": "@UpdateAffectedGlobregs@20+nbr (regs_dec 11)",
+  "10731d31": "@InsertInList@8+rec (regs_dec 12)",
+  "1072fdff": "@Color@4+pop (regs_dec 13)",
+  "10726200": "@Spill@8+needlives (regs_dec 15)",
+  "107226fc": "@CmdUpdateCost@12+imm (regs_dec 16)",
+  "1076e500": "@CmdUpdateCost@12+inc (regs_dec 17)",
+  "1076e54e": "@CmdUpdateCost@12+add2 (regs_dec 18)",
+  "107226b2": "@CmdUpdateCost@12+add (regs_dec 19)",
+  "1074d7a0": "@CmdProcessBytePressure@12+unbyte (regs_dec 20)",
+  "10732d35": "@InsertSplitPoints@28+byte (regs_dec 21)",
+  "10720d43": "@NewLiveRanges@4+piece (regs_dec 22)",
+  "10721465": "@RewriteSplitGlobregs@12+use (regs_dec 23)",
+  "10721530": "@RewriteSplitGlobregs@12+def (regs_dec 24)",
+  "10724980": "@GrgAirlockEnterloads@12+enter (regs_dec 25)",
+  "1072fb5d": "@Color@4+entry (regs_dec 26)",
+  "10764a8f": "@FPSpillcosts@8+fpblk (regs_fp 0)",
+  "10764e80": "@FPSpillcosts@8+fpedge (regs_fp 1)",
+  "10764b1f": "@FPSpillcosts@8+fpuse (regs_fp 2)",
+  "10764c20": "@FPSpillcosts@8+fpenter (regs_fp 3)",
+  "10764db9": "@FPSpillcosts@8+fpdef (regs_fp 4)",
+  "10764fe8": "@FPAddToPriorityList@8+fpins (regs_fp 5)",
+  "107666f1": "@FPRemoveSplitGlobregs@8+fprm (regs_fp 15)",
+  "1077849e": "@FPSpillWorthless@12+fpkeep (regs_fp 16)",
+  "1074b6e3": "slots pnew (@ColorStackElements@8+0xcc)",
+  "1074b72c": "slots pnew_lod (@ColorStackElements@8+0x115)",
+  "1074b79d": "slots ptry (@ColorStackElements@8+0x186)",
+  "1074b7ca": "slots pjoin (@ColorStackElements@8+0x1b3)",
+  "1074b7ed": "slots pjoin_lod (@ColorStackElements@8+0x1d6)",
+  "1074bbae": "slots ctry (@colorElemental@12+0xc8)",
+  "1074bb40": "slots cjoin (@colorElemental@12+0x5a)",
+  "1074bb63": "slots cjoin_lod (@colorElemental@12+0x7d)",
+  "1074bc0a": "slots cnew_lod (@colorElemental@12+0x124)",
+  "1074b815": "slots done (@ColorStackElements@8+0x1fe)",
+  "1074b874": "slots redo (@ColorStackElements@8+0x25d)",
+  "1074b839": "slots sorted (@ColorStackElements@8+0x222)",
+  "1074b93e": "slots col2 (@ColorStackElements@8+0x327, EBP frame)",
+  "1074b9c2": "slots mem2 (@ColorStackElements@8+0x3ab, EBP frame)",
+  "1074ba04": "slots col (@ColorStackElements@8+0x3ed, ESP frame)",
+  "1074ba5c": "slots mem (@ColorStackElements@8+0x445, ESP frame)",
+  "1073ca3e": "@RegAssign@8+set_next_pos (scratch ev2; inlined CmdSetNextPos)",
+  "1078beec": "scratch ev4 placeholder (cold assert 0x508; RegResetRegMap absent in 12.00.8966)",
+  "1078bcb1": "scratch ev6 placeholder (cold assert 0x260; RegFixConflict absent in 12.00.8966)",
+  "10738e14": "@RegBuildGlobalConflict@4+ev8 (def of bare physreg r)",
+  "10738f95": "@RegBuildGlobalConflict@4+ev9 (kill set reg r)",
+  "10738f1f": "@RegBuildGlobalConflict@4+ev10 (last use of temp given r)",
+  "107391fb": "@RegBuildGlobalConflict@4+ev11 (last use of coloured r)",
+  "10739000": "@RegBuildGlobalConflict@4+ev12 (last use of temp t)",
+  "1073902a": "@RegBuildGlobalConflict@4+ev13 (for r in P: _BvConflicts[r] += t)",
+  "10738d59": "@RegBuildGlobalConflict@4+ev14 (def of temp t not also source)",
+  "1073a6c3": "@SchComputeStaticPriority@4+edge (sched 5)",
+  "1073a73c": "@SchComputeStaticPriority@4+edge_kind (sched 6)",
+  "1070625a": "@SymFree@4+free (tmp free-list loop)",
+  "10706279": "@SymFree@4+free2 (frame free-list loop)",
+  "10703c39": "@SymMakeEquiv@16+equivp",
+  "1070da92": "@OptLeftWeightTree@4+sort3",
+  "1070e31c": "@OptRebuildTuples@4+order",
+  "1072f5ca": "@GrgFreeUnusedImmeds@4+immwalk",
+  "1072f5e0": "@GrgFreeUnusedImmeds@4+immfree"
+ },
+ "globals": {
+  "_CurFunc": "107ac380",
+  "_Function": "107ac380",
+  "_RegName": "107a9198",
+  "_TupOpcodeName": "107a5a90",
+  "weights": "1079d868",
+  "_RegSym": "107ac730",
+  "_ColourStack": "1079d864",
+  "_GlobregHash": "1079d88c",
+  "_NewGlobregs": "1079d854",
+  "_FreeGlobs": "107ae038",
+  "_Speed": "107ac0b4",
+  "_NeedLives": "107ae0ac",
+  "_NoColoring": "107ae098",
+  "_UnByteAbleRegs": "107ac194",
+  "_ByteAbleRegs": "107ac190",
+  "_RegOverlap": "1079d6c8",
+  "_RegMap": "1079d6ec",
+  "_AvailPhysRegs": "10799034",
+  "_OpSchedInfo": "10799278",
+  "_SCHED_ccc": "1079f238",
+  "_issueArray": "1079f248",
+  "_NextIntPos": "1079d710",
+  "_ClassRegs": "107a0a0c",
+  "_Partners": "1079d860",
+  "_MaxPhysRegs": "107ac19c",
+  "_NextGlobregNum": "1079d74c",
+  "_Opcode_dope": "107a0494",
+  "_RegAttrib": null,
+  "_InFpColor": null,
+  "_StkT": "1079f1fc",
+  "_StkLiveOnDef": "1079f204",
+  "_nStackElems": "1079f20c",
+  "_StkNum2Sym": "1079f218",
+  "_numOfParameters": "1079f21c",
+  "_StackElems": "1079f220",
+  "_nColors": "1079f224",
+  "_StkColors": "1079f228",
+  "_DefaultAlign": "107ac0f4",
+  "_AllocLocal": "107ac108",
+  "_EbpAdj": "1079f230",
+  "_Overlays": "107ae23c",
+  "_IntPhysRegs": "107adff4",
+  "_RegUsedTbl": null,
+  "_SchedGraph": "1079f240",
+  "_SchmdHWT": "10799204",
+  "_SchmdIssueRate": "10799250",
+  "_preSched": "1079f270",
+  "_CpuTarget": "107ac0b0",
+  "_CurLine": "107ac360",
+  "_ImmedHash": "1079d750",
+  "_HshTable": "1079947c"
+ },
+ "hooks": {
+  "default": [
+   "@Color@4=ecx",
+   "@Spillcosts@12=ecx,edx,s1"
+  ],
+  "il_spec": "=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%",
+  "il_default": [
+   "@dop2_PreLowerGlobalOpts@4",
+   "@dop2_PostLowerPreRegAllocGlobalOpts@4",
+   "@FgEarlyTailDup@4",
+   "@Globregs@4",
+   "@Color@4",
+   "@RegSimpleAssign@4",
+   "@FgDoLateFlowOpts@8",
+   "@FgCodeMotion@4",
+   "@MscClean@4",
+   "@Schedule@8",
+   "@MdmSuperHack@4",
+   "@EncEmitFunc@4",
+   "@dop2_CodegenFinish@4"
+  ],
+  "regs": [
+   "@Color@4=g107ac380>0>0>0x18$,g107ac380>0>0x24,g107ac380>0>8>0>0x1c%",
+   "@OrderGlobregs@12=edx",
+   "1072fdea=ecx,ecx>0xc,ecx>0x3c,ecx>0x24,ecx>0x40,ecx>0x1c,ecx>0>0x1c,ecx>0>4,ecx>0>0>0x18$,edi",
+   "@ChoosePhysReg@12=ecx/xesi,esi>0x10>0x1c~107a9198$",
+   "107330c0=edx~107a9198$,edx~1079d868",
+   "@SpillOrDefer@12=ecx",
+   "@HandleCurrUncolorable@8=ecx",
+   "@Spillcosts@12",
+   "10724c72=esi,s9,s10",
+   "1072540e=eax,eax>0x18,esi,eax>0>0>0x18$,eax>0>0x1c,eax>0>4",
+   "1072542d=eax,eax>0x18,esi,eax>0>0>0x18$,eax>0>0x1c,eax>0>4",
+   "1072545b=eax,esi,eax>0>0>0x18$,eax>0>0x1c,eax>0>4",
+   "107204b8=esi",
+   "1073304c=ebp,ebp>0x1c,ebp>0x20>0>0,ebp>0x20>0>8,ebp>0x20>0>4>8,ebp>0x3c,ebp>0x10,ebp>0>0>0x18$,ebp>0>0x1c,ebp>0>4",
+   "10732fff=ebp,esi>4>0x1c,esi>8",
+   "10732fb2=ebx,ebx>0x1c,ebx>0x20>0>0,ebx>0x20>0>8,ebx>0x20>0>4>8",
+   "10732fb9=eax>4>0x1c,eax>8",
+   "10733216=eax,eax>0x1c,eax>0x10",
+   "@InsertInList@8=ecx,ecx>0x1c,ecx>0x20>0>0,ecx>0x20>0>8,ecx>0x20>0>4>8,ecx>0x3c,ecx>0x34>4>0x1c,ecx>0x34>8,ecx>0x34>0>4>0x1c,ecx>0x34>0>8,ecx>0x34>0>0>4>0x1c,ecx>0x34>0>0>8",
+   "10731d27=ecx,ecx>0x34>0>0>0>4>0x1c,ecx>0x34>0>0>0>8,ecx>0x34>0>0>0>0>4>0x1c,ecx>0x34>0>0>0>0>8,ecx>0x34>0>0>0>0>0>4>0x1c,ecx>0x34>0>0>0>0>0>8,ecx>0x34>0>0>0>0>0>0>4>0x1c,ecx>0x34>0>0>0>0>0>0>8",
+   "@InsertByBenefit@8",
+   "10724d69=ecx,ecx>0x1c,edi>0x1c,ebp>0x18>8,ebp>0x18>8>4,ebp>0x18>8>0x1c,ecx>0x10",
+   "10724d4e=ecx,ecx>0x1c,edi>0x1c,ebp>0x18>8,ebp>0x18>8>4,ebp>0x18>8>0x1c,ecx>0x10",
+   "10724eb5=ecx,ecx>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,ecx>0x10",
+   "10724fc3=eax,eax>0x1c,ebp>0x1c,s6>0x18>8,s6>0x18>8>4,s6>0x18>8>0x1c,eax>0x10",
+   "10724fef=ebx,ebx>0x1c,ebp>0x1c,s6>0x18>8,s6>0x18>8>4,s6>0x18>8>0x1c,ebx>0x10",
+   "107253e1=ebx,ebx>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,ebx>0x10",
+   "107646bd=ebp,ebp>0xc,ebp>0x3c,ebp>0x24,ebp>0x40,ebp>0x1c,ebp>0>0x1c,ebp>0>4,ebp>0>0>0x18$",
+   "107646cf=ebp",
+   "1076471d=ebp",
+   "10765094=ebx,ebx>0xc,ebx>0x3c,ebx>0x24,ebx>0x40,ebx>0x1c,ebx>0>0x1c,ebx>0>4,ebx>0>0>0x18$"
+  ],
+  "regs_cand": [
+   "1072851f=esi,esi>0x10,esi>0xa,esi>0x14,esi>0x14>4,esi>0x14>8>0,esi>0x14>0x1c,esi>0x14>0>0x18$",
+   "1072855f=esi>0x14"
+  ],
+  "regs_dec": [
+   "10725b9b=eax,eax>0x1c,eax>0x24,eax>0x3c,eax>0x38>4,eax>4,eax>0>0>0x18$,eax>0>0x1c,eax>0>4",
+   "@Spill@8=edx,edx>0x1c",
+   "@CmdSubstDef@12=ecx/xeax",
+   "@ColRemoveGlobregFromHashTable@8=ecx,ecx>0x1c",
+   "@RestrictToReg@4=ecx/xeax",
+   "@ForceSingleBlockLives@4=ecx",
+   "@ForceNoAirlocks@4=ecx",
+   "@BetterToDefer@4=ecx,edi/xeax",
+   "@FoldAwaySplitGlobreg@4=ecx/xeax",
+   "10733395=esi",
+   "107334a2=esi",
+   "1073343b=esi",
+   "10731d31=ecx,ecx>4,ecx>0x24,ecx>0x28,ecx>0x30,ecx>7,ecx>0xc,ecx>0x40,ecx>0x38>4,ecx>0>0>0x18$,ecx>0>0x1c,ecx>0>4",
+   "1072fdff=esi,esi>4,esi>0x24,esi>0x28,esi>0x30,esi>7,esi>0x20>0,esi>0x38>4,esi>0x38>4~107a0494,esi>0x38>0x1c>0xc,g107ac0b4>0",
+   "@TryToRecalc@4=ecx",
+   "10726200=ebp",
+   "107226fc=esi,eax",
+   "1076e500=esi",
+   "1076e54e=esi",
+   "107226b2=esi>0x18,eax",
+   "1074d7a0=esi,g107ac194>0>0>0,g107ac194>0>0>8,g107ac194>0>0>4>8",
+   "10732d35=s12,g107ac194>0>0>0,g107ac194>0>0>8,g107ac194>0>0>4>8",
+   "10720d43=eax,eax>0x1c,ebx,ebx>0x1c",
+   "10721465=eax,eax>0x1c,ebp,ebp>0x1c",
+   "10721530=eax,eax>0x1c,ebp,ebp>0x1c",
+   "10724980=esi,esi>0x1c,eax",
+   "1072fb5d=g1079d74c>0,g107ae038>0>0x1c,g107ae038>0>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x1c,g107ae038>0>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x2c>0x1c",
+   "@GrgNewGlobreg@4=ecx/xeax,eax>0x1c"
+  ],
+  "regs_fp": [
+   "10764a8f=ebx,s4",
+   "10764e80=esi,esi>0x1c,eax,s5,ebx>0xc",
+   "10764b1f=ebp,ebp>0x1c,g107ae098>0,eax,s4,ebx,ebx>4,edi>0x10",
+   "10764c20=esi,esi>0x1c,eax,s4,ebx,ebx>4",
+   "10764db9=esi,esi>0x1c,eax,s4,ebx,ebx>4",
+   "10764fe8=esi,esi>0x1c,esi>0xc,esi>0x3c,esi>0x40,esi>0x24,edi,esi>0>0>0x18$,esi>0>0x1c,esi>0>4",
+   "@FPSpillcosts@8",
+   "@FPRemoveSplitGlobregs@8=edx>0>0,edx>0>8,edx>0>4>0,edx>0>4>8,edx>0>4>4>0,edx>0>4>4>8,edx>0>4>4>4>0,edx>0>4>4>4>8",
+   "@FPCheckColorability@12=edx,edx>0x1c/xeax",
+   "@InsertColoredLifetimeEndSplit@16=ecx,ecx>0x10,edx>0x1c,g107ae098>0,g107ae098>0,g107ae098>0,g107ae098>0,g107ae098>0/xeax",
+   "@SplitAtMismatchedFlowJoinPoints@8=/xeax",
+   "@SplitAtPostDefEndPoints@8=/xeax",
+   "@CanExtendLifetime@16=/xeax",
+   "@FPUpdateRegisterPressure@16=/xeax,eax>0>0,eax>0>8,eax>0>4>0,eax>0>4>8",
+   "@FPInitialRegPressure@8=/xeax,eax>0>0,eax>0>8,eax>0>4>0,eax>0>4>8",
+   "107666f1=esi,esi>0x1c,esi>0>0>0x18$,esi>0>0x1c,esi>0>4",
+   "1077849e=ebx,ebx>0x1c,ebx>0>0>0x18$,ebx>0>0x1c,ebx>0>4,eax",
+   "@ColMakeSplitPoint@16=ecx,ecx>4,ecx>0x10,edx,s2>0>0,s2>0>8,s2>0>4>0,s2>0>4>8",
+   "@FPMakeSplitPoint@8=ecx,ecx>4,ecx>0x10,edx>0>0,edx>0>8,edx>0>4>0,edx>0>4>8"
+  ],
+  "slots": [
+   "@ColorStackElements@8=g107ac380>0>0>0x18$,ecx,g1079f20c>0,g1079f21c>0,edx",
+   "1074b6e3={SYM:ebp},ebp>0>0x10,ebp>0>0xc",
+   "1074b72c={LOD:edx}",
+   "1074b79d=edi,ebp,ecx",
+   "1074b7ca=edi,{SYM:s5}",
+   "1074b7ed={LOD:edx}",
+   "@colorElemental@12={SYM:ecx},g1079f224>0,g1079f21c>0",
+   "1074bbae=esi,edx",
+   "1074bb40=esi",
+   "1074bb63={LOD:edx}",
+   "1074bc0a={LOD:edx}",
+   null,
+   null,
+   "1074b815=s4,ebx,s7,s6",
+   "1074b874=s4",
+   "1074b839=g1079f224>0,s4,s7,g1079f21c>0,g1079f230>0,g107ac108>0,g107ac0f4>0",
+   "1074ba04=s10,ebp",
+   "1074ba5c=esi,esi>0x38,ebp",
+   null,
+   null,
+   "1074b93e=s10,s5",
+   "1074b9c2=esi,esi>0x38,esi>0>0xc"
+  ],
+  "scratch": [
+   "@RegSimpleAssign@4=g107ac380>0>0>0x18$",
+   "@RegAssign@8=ecx>0x18>0x1c,g1079d710>0>0~107a9198$,edx,edx!/xeax>0x1c~107a9198$,esi>0x18>0x2c>0x1c~107a9198$",
+   "1073ca3e=edi",
+   "@Encode@4=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%"
+  ],
+  "scratch_x": [
+   "@RegSimpleAssign@4=g107ac380>0>0>0x18$,g107ac0b4>0",
+   "@RegAssign@8=ecx>0x18>0x1c,g1079d710>0>0~107a9198$,edx,edx!,ecx>0x18,ecx>8,ecx>0x18>4,ecx>0x18>0x2c>0x1c,g1079d6ec#9,g1079d6ec#9,g1079d710>0>0/xeax>0x1c~107a9198$,esi>0x18>0x2c>0x1c~107a9198$,eax>0x1c,g1079d710>0>0,esi>0x18>0x2c>0x1c",
+   "1073ca3e=g1079d710>0>0,edi",
+   "@Encode@4=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%",
+   "1078beec",
+   "@RegSpill@12",
+   "1078bcb1",
+   "@RegBuildGlobalConflict@4",
+   "10738e14=esi",
+   "10738f95=esi",
+   "10738f1f=edi",
+   "107391fb=edi",
+   "10739000=ebp>0x1c",
+   "1073902a=eax",
+   "10738d59=esi>0x1c"
+  ],
+  "sched": [
+   "@Schedule@8=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%",
+   "@SchSchedGraph@4=g1079f238>0,g107ac0b0>0",
+   "@SchAddToReadyList@4=ecx>0x1c,ecx>0x28,ecx>0x34,ecx>0x20,ecx>0x39,ecx>0x30,g1079f238>0,ecx>0x38,ecx>0x1c>4,ecx>0x1c>8,ecx>0x24,ecx>0x1c>0xc>4",
+   "@SchSelectInstrs@4=g1079f238>0/xeax,g1079f238>0,g1079f248>0>0x1c,g1079f24c>0>0x1c,g1079f250>0>0x1c",
+   "@MdmSuperHack@4=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%",
+   "1073a6c3=edx>0x1c,eax>0xc>0x1c,eax>0x14,eax>0x10,edx>0x38",
+   "1073a73c=edi>8>0x1c,edi>0xc>0x1c,edi>0x14"
+  ],
+  "symkeys": {
+   "init": "1071b9b0",
+   "alloc": "107017eb=ecx,g107ac360>0,a0,a1,a2,a3,a4,a5,a6,a7,a8/xeax>0x1c,eax",
+   "free": "1070625a=esi>0x1c,esi>4",
+   "free2": "10706279=esi>0x1c,esi>4",
+   "uservar": "1071db20=ecx>0x18$,ecx,ecx>0x28/xeax",
+   "equivp": "10703c39=eax,edi,s6,s4,ebp",
+   "read": "1071ba73/xeax",
+   "opt": "1070fc45=ecx>0>0x18$,ecx>0x24",
+   "gc": "1070fcda",
+   "hshwalk": "10711209/xeax",
+   "hshasg": "10708c14/xeax",
+   "pool": "107079c3/xeax>4>0x1c",
+   "sort": "1070f584=a0,ecx>0xc,ecx>8,ecx>0x28>0x14>0x1c,ecx>0x24,ecx>0>0xc,ecx>0>8,ecx>0>0x28>0x14>0x1c,ecx>0>0x24,ecx>0x18>0>0x28>0x14>0x1c,ecx>0>0x18>0>0x28>0x14>0x1c/xebx>4,ebx>0x10,eax>8,eax>0xc,eax>0x14>0x1c,eax>0x18>8,eax>0x18>0x14>0x1c,eax>0>8,eax>0>0xc,eax>0>0x14>0x1c,eax>0>0x18>8,eax>0>0x18>0x14>0x1c",
+   "sortx": "1070d90c/xeax>0x18>0x18>8,eax>0x18>0x18>0x14>0x1c,eax>0x18>0x18>0x28>0x14>0x1c,eax>0x18>0x18>0x24,eax>0x18>0x18>0>8,eax>0x18>0x18>0>0x14>0x1c,eax>0x18>0>0x18>8,eax>0x18>0>0x18>0x14>0x1c,eax>0x18>0>0x18>0x28>0x14>0x1c,eax>0x18>0>0x18>0x24,eax>0x18>0>0x18>0>8,eax>0x18>0>0x18>0>0x14>0x1c,eax,eax>4,eax>8,eax>0xc,eax>0x18,eax>0x18>8,eax>0x18>0xc,eax>0x18>4,eax>0x18>0x14>0x1c,eax>0x18>0x14>4,eax>0x18>0x14>0x14,eax>0x18>0x14,eax>0x18>0x28,eax>0x18>0x28>8,eax>0x18>0x28>0x14>0x1c,eax>0x18>0x28>0x14>4,eax>0x18>0x28>0x14>0x14,eax>0x18>0x24,eax>0x18>0x2c>8,eax>0x18>0x2c>0x14>0x14,eax>0x18>0,eax>0x18>0>8,eax>0x18>0>0xc,eax>0x18>0>4,eax>0x18>0>0x14>0x1c,eax>0x18>0>0x14>4,eax>0x18>0>0x14>0x14,eax>0x18>0>0x14,eax>0x18>0>0x28,eax>0x18>0>0x28>8,eax>0x18>0>0x28>0x14>0x1c,eax>0x18>0>0x28>0x14>4,eax>0x18>0>0x28>0x14>0x14,eax>0x18>0>0x24,eax>0x18>0>0x2c>8,eax>0x18>0>0x2c>0x14>0x14,eax>0x18>0>0,eax>0x18>0>0>8,eax>0x18>0>0>0xc,eax>0x18>0>0>4,eax>0x18>0>0>0x14>0x1c,eax>0x18>0>0>0x14>4,eax>0x18>0>0>0x14>0x14,eax>0x18>0>0>0x14,eax>0x18>0>0>0x28,eax>0x18>0>0>0x28>8,eax>0x18>0>0>0x28>0x14>0x1c,eax>0x18>0>0>0x28>0x14>4,eax>0x18>0>0>0x28>0x14>0x14,eax>0x18>0>0>0x24,eax>0x18>0>0>0x2c>8,eax>0x18>0>0>0x2c>0x14>0x14,eax>0x18>0>0>0,eax>0x18>0>0>0>8,eax>0x18>0>0>0>0xc,eax>0x18>0>0>0>4,eax>0x18>0>0>0>0x14>0x1c,eax>0x18>0>0>0>0x14>4,eax>0x18>0>0>0>0x14>0x14,eax>0x18>0>0>0>0x14,eax>0x18>0>0>0>0x28,eax>0x18>0>0>0>0x28>8,eax>0x18>0>0>0>0x28>0x14>0x1c,eax>0x18>0>0>0>0x28>0x14>4,eax>0x18>0>0>0>0x28>0x14>0x14,eax>0x18>0>0>0>0x24,eax>0x18>0>0>0>0x2c>8,eax>0x18>0>0>0>0x2c>0x14>0x14,eax>0x18>0>0>0>0",
+   "immnew": "10727f41=edx>8,edx>0x18,edx>0x14>8>0>0x18$,edx>0x14>8>0>0x28,edx>0x14>0x18$,edx>0x14>0x28",
+   "immwalk": "1072f5ca=esi,ebx,esi>0x30>0x14",
+   "immfree": "1072f5e0=edi>0x1c",
+   "newgr": "10723758=ecx,ecx>4,ecx>0x28>8,ecx>0x28>0x18,ecx>0>0x18$,g107ae038>0>0x1c/xeax>0x1c",
+   "order": "1070e31c=ebx>4,ebx>0x10,ebx>0xa,edi>8,edi>0xc,edi>0x14>0x1c,edi>0x14>0x14>4,edi>0>8,edi>0>0xc,edi>0>0x14>0x1c,edi>0>0x14>0x14>4,edi>0x14>0x14>0x18>0>8,edi>0x14>0x14>0x18>0>0x14>0x1c,edi>0x14>0x14>0x18>0>0x14>0x14>0x18>8,edi>0x14>0x14>0x18>0>0x14>0x14>0x18>0x14>0x1c,edi>0x14>0x14>0x18>0>0>8,edi>0x14>0x14>0x18>0>0>0x14>0x1c,edi>0x14>0x14>0x18>0>0>0x14>0x14>0x18>8,edi>0x14>0x14>0x18>0>0>0x14>0x14>0x18>0x14>0x1c,edi>0>0x14>0x14>0x18>0>8,edi>0>0x14>0x14>0x18>0>0x14>0x1c,edi>0>0x14>0x14>0x18>0>0x14>0x14>0x18>8,edi>0>0x14>0x14>0x18>0>0x14>0x14>0x18>0x14>0x1c,edi>0>0x14>0x14>0x18>0>0>8,edi>0>0x14>0x14>0x18>0>0>0x14>0x1c,edi>0>0x14>0x14>0x18>0>0>0x14>0x14>0x18>8,edi>0>0x14>0x14>0x18>0>0>0x14>0x14>0x18>0x14>0x1c",
+   "sort3": "1070da92=eax>0>0>8,eax>0>0>0xc,eax>0>0>0x14>0x1c,eax>0>0>0x18>8,eax>0>0>0x18>0x14>0x1c,eax>0>0>0x28>0x14>0x1c,eax>0>0>0x24,eax>0>0>0>8,eax>0>0>0>0xc,eax>0>0>0>0x14>0x1c,eax>0>0>0>0x18>8,eax>0>0>0>0>8"
+  }
+ },
+ "opnames": {
+  "145": "OPILLEGAL",
+  "146": "OPICONST",
+  "147": "OPSCONST",
+  "148": "OPFCONST",
+  "149": "OPREG",
+  "14a": "OPLOCAL",
+  "14b": "OPGLOBAL",
+  "14c": "OPBASED",
+  "14d": "OPINDEXED",
+  "14e": "OPLOCALSCALED",
+  "14f": "OPSCALED",
+  "150": "OPSYMOFF",
+  "151": "OPSYMSEG",
+  "152": "OPSEGOFF",
+  "153": "OPEXTERNAL",
+  "154": "OPINTERNAL",
+  "155": "OPLABOFF",
+  "156": "OPPCREL",
+  "157": "OPFRAMESIZE",
+  "158": "OPREGSET",
+  "159": "OPSYMSET",
+  "15a": "OPARG",
+  "15b": "OPASSIGN",
+  "15d": "OPLOAD",
+  "15e": "OPSTORE",
+  "15f": "OPCONVERT",
+  "160": "OPNOT",
+  "161": "OPNEG",
+  "162": "OPPAREN",
+  "163": "OPENTERLOAD",
+  "164": "OPEXITSAVE",
+  "165": "OPHASH",
+  "166": "OPHARDINTRIN",
+  "167": "OPLEA",
+  "16a": "OPMBARG",
+  "16b": "OPMBASSIGN",
+  "16c": "OPINLINEARGS",
+  "16d": "OPADD",
+  "16e": "OPSUB",
+  "16f": "OPMUL",
+  "170": "OPMULHI",
+  "171": "OPSHL",
+  "172": "OPAND",
+  "173": "OPOR",
+  "174": "OPXOR",
+  "175": "OPDIV",
+  "176": "OPREM",
+  "177": "OPSHR",
+  "17d": "OPCMP",
+  "17e": "OPEQ",
+  "17f": "OPNE",
+  "180": "OPLT",
+  "181": "OPGT",
+  "182": "OPLE",
+  "183": "OPGE",
+  "184": "OPCALL",
+  "185": "OPBRANCH",
+  "186": "OPGOTO",
+  "18f": "OPQUESTION",
+  "190": "OPINTRINSIC",
+  "192": "OPTRY",
+  "193": "OPTRYEND",
+  "194": "OPFINALLY",
+  "196": "OPEXCEPT",
+  "19e": "OPSIDEEFFECT",
+  "1a0": "OPPUSHSTATE",
+  "1a1": "OPPOPSTATE",
+  "1a2": "OPDTORACTION",
+  "1a3": "OPDTOREND",
+  "1a4": "OPEHTRY",
+  "1a5": "OPCATCH",
+  "1a6": "OPEHENDTRY",
+  "1a7": "OPEHRET",
+  "1a8": "OPNEWSTATE",
+  "1a9": "OPSETSTATE",
+  "1ae": "OPLABEL",
+  "1af": "OPBLOCK",
+  "1b3": "OPEPILOGSTART",
+  "1b4": "OPBLKSTART",
+  "1b5": "OPBLKEND",
+  "1b6": "OPINLINE",
+  "1ba": "OPALIGNCODE",
+  "1bc": "OPUSERLABEL"
+ },
+ "lacks": {
+  "sse2": "VC6: no /arch:SSE2, no emmintrin.h",
+  "ltcg": "VC6: no /GL, and the stage has no link.exe",
+  "link": "the VC6 stage has no link.exe",
+  "noinline": "the VC6 front end has no __declspec(noinline)",
+  "x87view": "the x87 view (c2x87 / x87 snapshot key) is not ported to 12.00.8966",
+  "pieces": "regs --pieces is not ported to 12.00.8966",
+  "regs_imm": "immediate candidates in regs are not ported to 12.00.8966",
+  "merges": "merges.py has no 12.00.8966 events",
+  "loadcse": "loadcse needs the PAS-index dump (GdfInsertArtificialAssigns), not mapped for 12.00.8966",
+  "gopt": "icount's pass attribution needs GlobalOptimize sub-pass hooks, not mapped for 12.00.8966",
+  "probe:misc.py": "this probe has no 12.00.8966 arm",
+  "probe:opt.py": "this probe has no 12.00.8966 arm",
+  "probe:regalloc.py": "this probe has no 12.00.8966 arm",
+  "probe:regalloc_cost.py": "this probe has no 12.00.8966 arm",
+  "rules": "rule probe addresses and MdmFlexParams are not mapped for 12.00.8966",
+  "loopheads": "c2loops has no 12.00.8966 loop-head sites (LgFindLoops/AlignmentWins absent)",
+  "symkeys_inline": "GetInlinee/InlineInlinee are merged into recursive inline worker 107181a8 (no standalone E/X inlinee tags)"
+ },
+ "regs_events": {
+  "27": [
+   "pop",
+   1,
+   null
+  ],
+  "28": [
+   "out",
+   "x87 stack"
+  ],
+  "29": [
+   "out",
+   "split"
+  ],
+  "30": [
+   "pop",
+   1,
+   "spill (worthless)"
+  ]
+ },
+ "regs_ops": {
+  "enterload": "163",
+  "last": "144"
+ },
+ "regs_imm": false,
+ "regs_cand_xclass": "4000",
+ "slots": {
+  "sbv": {
+   "bits": 32,
+   "next": 4,
+   "words": 3
+  },
+  "v13": true,
+  "sym": "{x},{x}>0x38,{x}>0x20,{x}>0x34,{x}>4,{x}>0x1c,{x}>0>0x18$,{x}>0x50,{x}>0x10,{x}>0>0x28",
+  "besp": true,
+  "malign_def": true,
+  "sorted": [
+   "ncol",
+   "T",
+   "besp",
+   "nparams",
+   "ebpadj",
+   "alloc",
+   "dalign"
+  ],
+  "undo": true,
+  "tround": 1
+ },
+ "scratch_avail_all": true,
+ "opsched": [
+  "107a0dd8",
+  "145"
+ ],
+ "sched_model": "p5",
+ "sched_packed_flags": true,
+ "sched_p5_ops": {
+  "paren": "162",
+  "opmax": "144"
+ },
+ "sched_g6": {
+  "model": "p6",
+  "p6_slots": true,
+  "hwt": [
+   23,
+   10,
+   10,
+   -1,
+   -2,
+   15,
+   0
+  ]
+ },
+ "sched_hwt": [
+  -1,
+  13,
+  -5,
+  -1,
+  -2,
+  16,
+  16
+ ],
+ "symkeys_sort_ret": "1070da92",
+ "symkeys_wt_op0": "145",
+ "symkeys_wt_idx": "both",
+ "symkeys_skip": {
+  "10702af5": 2,
+  "10707ebc": 2,
+  "10702add": 2,
+  "1071001c": 2,
+  "10710033": 2
+ },
+ "symkeys_free_by": "kind",
+ "symkeys_nofree": [
+  "hash",
+  "glob",
+  "other"
+ ],
+ "symkeys_kind_shift": [
+  12,
+  1
+ ],
+ "symkeys_mem_src": false,
+ "symkeys_tycls": {
+  "1": "i",
+  "2": "u",
+  "3": "p",
+  "4": "f",
+  "5": "b"
+ },
+ "force": {
+  "reg": {
+   "at": "10733101",
+   "gr": "ebx",
+   "best": [
+    "edi"
+   ]
+  },
+  "slot": {
+   "at": "1074b9f1",
+   "at2": "1074badc",
+   "ret": "4",
+   "nelem": "1079f20c",
+   "num2sym": "1079f218",
+   "lod": "1079f204",
+   "colours": "1079f228",
+   "ncolours": "1079f224",
+   "func": "107ac380",
+   "cap": "0",
+   "flags": "34",
+   "alloca": "0",
+   "nohome": "34",
+   "cookie": "0",
+   "gscopy": "0",
+   "overlays": "107ae23c",
+   "colour": "1074b839",
+   "nparams": "1079f21c",
+   "step": "s7",
+   "elem": {
+    "at": "1074bae6",
+    "sym": "ecx",
+    "ret": "s0",
+    "npar": "g1079f21c"
+   },
+   "csize": "14",
+   "cgs": "-"
+  },
+  "fpreg": {
+   "at": "10764ffc",
+   "web": "esi"
+  },
+  "spill": {
+   "at": "10731cc5",
+   "web": "ecx",
+   "pre_insert": true
+  },
+  "swap": {
+   "at": "1070d987",
+   "pre": "1070da85",
+   "tup": "ebx",
+   "fpcls": "4000",
+   "list": "18",
+   "weight": "c"
+  },
+  "sched": {
+   "pick": "1073b248",
+   "pickloc": "esi",
+   "region": "1073af9b",
+   "ready": "1079f278",
+   "entry": "1079f26c",
+   "exit": "1079f264",
+   "lex": "36",
+   "unit": "39",
+   "fl": "3a",
+   "bad": "1073b500",
+   "badkind": "2",
+   "speed": "107ac0b4",
+   "last": "1079f27c",
+   "unitloc": "ebx",
+   "busy": "107991d8",
+   "busyloc": "ebp",
+   "busyloc2": "-"
+  },
+  "scratch": {
+   "at": "1073c990",
+   "tmp": "edi",
+   "leaf": "s8",
+   "pref": "2c",
+   "regmap": "1079d6ec",
+   "regavail": "0",
+   "conflicts": "1079d6c8",
+   "regsym": "107ac730",
+   "next": "1079d710",
+   "list": "107adff4"
+  }
+ },
+ "absent_functions": [
+  "AddStackElement",
+  "AddrModes",
+  "AlignmentWins",
+  "BuildLiveOnEntryAndExitSets",
+  "BvBitCount",
+  "CgiFinalLowerHardIntrin",
+  "CheckFPStack",
+  "CmdSetNextPos",
+  "ColProcessSplitGlobregs",
+  "ConsiderCandidate",
+  "CreateGlobregs",
+  "EncSetOffsets",
+  "FPPeeps",
+  "FbvSetBit",
+  "FgCanMoveCode",
+  "FgCoalesceLabel",
+  "FgCoalesceLabelGroup",
+  "FgCoalesceLabelGroupBlks",
+  "FgCoalesceLabels",
+  "FgCrossJumpRemove",
+  "FgDFOReorderLoopRecog",
+  "FgDFOReorderLoopRecogEx",
+  "FgDoCommonHeadMerge",
+  "FgDoCommonTailMerge",
+  "FgDoEarlyLateFlowOptsOnce",
+  "FgDoLateFlowOptsOnce",
+  "FgInsertAirlockBlock",
+  "FgLowerSwitches",
+  "FgMdInstrsMatch",
+  "FgRemoveDuplicateArcs",
+  "FgReturnValueMerge",
+  "FgSimpleFoldCmps",
+  "FgTryCommonHeadMerge",
+  "FgTryCommonTailMerge",
+  "FgTryHeadMerge",
+  "FgTryTailMerge",
+  "FoldTooCheapDefs",
+  "GdfCalcAvail",
+  "GdfInsertArtificialAssigns",
+  "GdfInsertAssertions",
+  "GdfRemoveDeadStores",
+  "GetCandidateInsertionPoint",
+  "GetInlinee",
+  "GetReg",
+  "GlobalOptimize",
+  "GoptCanonicalize",
+  "GoptCantCse",
+  "GoptCleanUp",
+  "GoptCommonSubExpression",
+  "GoptConstantFoldCompareBlk",
+  "GoptCopyPropagation",
+  "GoptFindCopyValue",
+  "GoptLocalCopyPropagation",
+  "GoptOptimizeBlock",
+  "GoptOptimizeInstr",
+  "GoptOptimizeLoop",
+  "GoptQuickConstantFoldCompare",
+  "GoptRehashMemRefs",
+  "GoptRemoveAssumes",
+  "GoptReverseCopyProp",
+  "GoptSingleUseCopyProp",
+  "GoptSingleUseCopyPropLegal",
+  "GoptTermFunc",
+  "Half",
+  "InlBadCandidate",
+  "InlCallGraphDecision",
+  "InlineInlinee",
+  "ItfBuildCallInterf",
+  "ItfBuildInterference",
+  "ItfFuncInterf2",
+  "ItfSummarizeFuncInterf",
+  "LateGlobalOptimize",
+  "LgFindLoops",
+  "LoAddCallScratchRegs",
+  "LoFinalLower",
+  "LoFinishFinalLower",
+  "LoptAddCandidate",
+  "LoptBlockMoveInit",
+  "LoptBuildAddressModes",
+  "LoptCleanUpLoop",
+  "LoptCountedLoop",
+  "LoptEliminateInductionVariables",
+  "LoptFindCandidates",
+  "LoptFindInductionVariables",
+  "LoptHoistFinalValues",
+  "LoptInitFunc",
+  "LoptLinearFunctionTestReplace",
+  "LoptOptimizeLandingPadPhase1",
+  "LoptRemoveEmptyLoop",
+  "LoptSimpleCopyPropagate",
+  "LoptStrengthReduce",
+  "LoptTermFunc",
+  "LtcgMarkExtRef_OneSym",
+  "LurUnroll",
+  "LurUnrollModuloDoLoop",
+  "MainCont",
+  "MainContReal",
+  "MainEnd",
+  "MainFinal",
+  "MainInit",
+  "MdmAvoidMOBStalls",
+  "MdmEnsureNotEndInCall",
+  "MdmFlexParams",
+  "MdmInsertEntryExit",
+  "MscAvoidStoreForwardStalls",
+  "MscBuildQuestion",
+  "MscCollectUsedRegs",
+  "MscConvertVolatileOps",
+  "MscGSMakeProtectedCopy",
+  "MscProcessParams",
+  "MscRVO",
+  "MscRVOProcessFunc",
+  "MscUpdateSeenDynInitializers",
+  "Mul2Shift",
+  "NColFoldTooCheap",
+  "NColor",
+  "Opeq",
+  "Peeps",
+  "QSortColors",
+  "RegFixConflict",
+  "RegResetRegMap",
+  "RegSimpleAssignBody",
+  "RewriteAsReal",
+  "Riscify",
+  "SSGetUnameW",
+  "SbvGetOrAddNode",
+  "SbvNext",
+  "ShouldInlineCallTuple",
+  "ShouldInlineInlinee",
+  "SizeOpt",
+  "Sizeext",
+  "SsaOptimize",
+  "SsaOptimizeEnd",
+  "StkGSBufferLevel",
+  "StkSetStackAlignment",
+  "StkStackAlloc",
+  "SymNewEquiv",
+  "TupAlloc",
+  "TupFree",
+  "TupMakeBranch",
+  "TupMakeCall",
+  "TupMakePragma",
+  "TupMakeQuestion",
+  "TupRemoveLabel",
+  "UndoRegCandidate",
+  "Vectorize",
+  "Vectorize_Finish",
+  "WpaRangeGlobopt",
+  "WrnEmitWarnings",
+  "X87MapGFxToSTx",
+  "allotemp",
+  "datalloc",
+  "dop2_Codegen",
+  "dop2_CodegenUpdate",
+  "dop2_EncodeAndRelated",
+  "dop2_FinalFlowOpts",
+  "dop2_GlobalRegAlloc",
+  "dop2_InitialOptsAndSetup",
+  "dop2_PostCodegenFlowOpts",
+  "dop2_PreEncode",
+  "getsym",
+  "tailmatch"
+ ]
+}

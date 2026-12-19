@@ -138,9 +138,9 @@ def _sh(x, n):
     return x << n if n >= 0 else x >> -n
 
 
-def _prio(ht, ns, fl):
+def _prio(ht, ns, fl, hwt=None):
     """Static priority with the build's _SchmdHWT row (c2sched.HWT; 14.00's: (ht + ns) << 10 | L << 15 | B << 23)."""
-    w = c2sched.HWT
+    w = hwt if hwt is not None else c2sched.HWT
     return _sh(fl >> 1 & 1, w[0]) + _sh(ht, w[1]) + _sh(ns, w[2]) + _sh(fl & 1, w[3]) + _sh(fl >> 2 & 1, w[5])
 
 
@@ -175,7 +175,11 @@ class Region:
         self.edges = [(a, b, lat, typ) for a, b, lat, typ, plat, eb in r["edges"]]
         self.order = [t for c, ts in r["issue"] for t in ts if t]
         self.bylex = {n["lex"]: t for t, n in self.N.items()}
-        self.p5 = c2trace.c2build.get("sched_model") == "p5"
+        hwt, model, _ = c2sched._region_cfg(r)
+        self.hwt = hwt
+        self.p5 = model == "p5"
+        self.p5_paren = c2sched.P5_PAREN
+        self.p5_opmax = c2sched.P5_OPMAX
         self.ekind = {(a, b): eb & 0x1f for a, b, lat, typ, plat, eb in r["edges"]}
         self.brk = breakable_edges(r, self.N)
         if self.p5:
@@ -209,7 +213,8 @@ class Region:
         for t, n in N.items():
             ns = len(succ.get(t, ())) + (nsd or {}).get(t, 0)
             # the static priority's bit the rule does not give (an x87 store's +1, HWT[6]) is kept from the trace
-            prio[t] = _prio(h(t), ns, n["fl"]) + (n["prio"] - _prio(n["ht"], n["ns"], n["fl"]) if n["prio"] >= _prio(n["ht"], n["ns"], n["fl"]) else 0)
+            p0 = _prio(n["ht"], n["ns"], n["fl"], self.hwt)
+            prio[t] = _prio(h(t), ns, n["fl"], self.hwt) + (n["prio"] - p0 if n["prio"] >= p0 else 0)
         if not self.cycles:
             return self._shortcut(pred, prio), prio
         lat_in = {}
@@ -308,7 +313,7 @@ class Region:
 
         def badfp(x, ready):
             if last is None or not (N[last]["op"] == 0x5f or
-                                    (N[last]["op"] == 0x263 and N[last].get("x", [0, 0, 0])[2] == 0x5f)):
+                                    (N[last]["op"] == self.p5_paren and N[last].get("x", [0, 0, 0])[2] == 0x5f)):
                 return False
             if not (1 << (N[x]["x"][0] >> 28) & 0xe):
                 return False
@@ -348,7 +353,7 @@ class Region:
                 if slot == 0:
                     first = x
             for x, u in units:                   # the costs land after both slots (SchSchedGraph 15e0d)
-                if 0 < N[x]["op"] < 0x246:
+                if 0 < N[x]["op"] < self.p5_opmax:
                     busy[u] = max(busy[u], 0) + c2sched.op_cost(N[x]["op"])[1]
                     if N[x]["op"] == 0x46:
                         fdiv = 2
@@ -697,7 +702,8 @@ def rust_request(reg, want, a):
     else:
         ops = sorted({n.get("op", 0) for n in reg.N.values()}) if reg.cycles else []
         req.update(arch="x86", brk=[list(e) for e in reg.brk], ekind=[[x, y, k] for (x, y), k in reg.ekind.items()],
-                   p5=bool(reg.p5), cost=[[op] + list(c2sched.op_cost(op)) for op in ops], hwt=list(c2sched.HWT),
+                   p5=bool(reg.p5), p5_paren=reg.p5_paren, p5_opmax=reg.p5_opmax,
+                   cost=[[op] + list(c2sched.op_cost(op)) for op in ops], hwt=list(reg.hwt),
                    delay_cmp=list(DELAY_CMP))
     return req
 

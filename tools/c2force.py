@@ -5807,7 +5807,8 @@ def hookchk_more(build):
             from image import Image as _Image
             _im = None
             pts = {"slot": c2trace.force_point("slot"), "scratch": c2trace.force_point("scratch"),
-                   "sched_pick": q.get("pick") and {"at": q["pick"]},
+                   "slot2": sp.get("at2") and {"at": sp["at2"], "ret": sp.get("ret", "4")},
+                   "sched_pick": q.get("pick") and {"at": q["pick"], "pickloc": q.get("pickloc", "edi")},
                    "sched_region": q.get("region") and {"at": q["region"]},
                    "colour": sp.get("colour") and {"at": sp["colour"], "overlays": sp["overlays"]},
                    "elem": sp.get("elem") and dict(sp["elem"], colours=sp["colours"], ncolours=sp["ncolours"]),
@@ -5896,15 +5897,18 @@ def hookchk_more(build):
                     probs.append("colour64: a branch / return within the displaced bytes at %x" % ins[k2].address)
                 n2 += ins[k2].size
                 k2 += 1
-        if kind == "slot" and not any(i.mnemonic == "ret" and i.op_str == "8" for i in ins[:8]):
-            probs.append("slot: no `ret 8` within 8 instructions of %x (not ColorStackElements' exit?)" % at)
-        if kind == "sched_pick" and not any(i.mnemonic == "cmp" and i.op_str.endswith(", edi") for i in ins[:4]):
-            probs.append("sched_pick: no `cmp <ready head>, edi` within 4 instructions of %x" % at)
-        if kind == "scratch" and not (ins[0].mnemonic == "mov" and re.fullmatch(r"eax, dword ptr \[e\w\w \+ 0x30\]", ins[0].op_str)):
-            probs.append("scratch: %x is not RegAssign's `mov eax, [tmp+0x30]` (the preference test)" % at)
+        if kind in ("slot", "slot2") and not any(i.mnemonic == "ret" and i.op_str == fp.get("ret", "8") for i in ins[:8]):
+            probs.append("%s: no `ret %s` within 8 instructions of %x (not ColorStackElements' exit?)" % (kind, fp.get("ret", "8"), at))
+        if kind == "sched_pick" and not any(
+                (i.mnemonic == "cmp" and i.op_str.endswith(", %s" % fp.get("pickloc", "edi"))) or
+                (fp.get("pickloc", "edi") != "edi" and i.mnemonic == "test" and i.op_str == "%s, %s" % (fp["pickloc"], fp["pickloc"]))
+                for i in ins[:4]):
+            probs.append("sched_pick: no `cmp <ready head>, %s` / `test %s, %s` within 4 instructions of %x" % (fp.get("pickloc", "edi"), fp.get("pickloc", "edi"), fp.get("pickloc", "edi"), at))
+        if kind == "scratch" and not (ins[0].mnemonic == "mov" and re.fullmatch(r"eax, dword ptr \[e\w\w \+ 0x%x\]" % int(fp.get("pref", "30"), 16), ins[0].op_str)):
+            probs.append("scratch: %x is not RegAssign's `mov eax, [tmp+0x%s]` (the preference test)" % (at, fp.get("pref", "30")))
         if kind == "colour" and not any(i.mnemonic == "mov" and i.op_str.startswith("dword ptr [0x%x], " % int(fp["overlays"], 16))
-                                        for i in ins[:2]):
-            probs.append("colour: %x is not the offset loop's start (`mov [overlays], 0 / ecx` within 2 instructions)" % at)
+                                        for i in ins[:4]):
+            probs.append("colour: %x is not the offset loop's start (`mov [overlays], 0 / reg` within 4 instructions)" % at)
         if kind == "fpreg" and fp.get("cls"):         # 14.00 / 15.00: the spill point, Color's class read there
             probs += fpreg_color_shape(fp, pts.get("spill"), at, md, img, base, lo, hi)
             continue                                  # the spill point's bytes: spanned (and checked) as `spill`
@@ -5926,29 +5930,41 @@ def hookchk_more(build):
                 probs.append("riscify: GetReg (%x) does not read the cursor %s" % (at, fp["cursor"]))
             if not any("*4 + 0x%x]" % int(fp["list"], 16) in o for _m, o in body):
                 probs.append("riscify: GetReg (%x) does not index the register list %s" % (at, fp["list"]))
-        if kind == "spill" and not (len(ins) > 1 and ins[0].mnemonic == "mov" and
+        if kind == "spill" and fp.get("pre_insert"):
+            if not any(i.mnemonic == "test" and re.fullmatch(r"byte ptr \[e\w\w \+ 5\], 0x80", i.op_str) for i in ins[:4]):
+                probs.append("spill: %x is not the VC6 pre-InsertInList hook (`test byte ptr [gr+5], 0x80`)" % at)
+        elif kind == "spill" and not (len(ins) > 1 and ins[0].mnemonic == "mov" and
                                     ins[0].op_str == "edx, dword ptr [%s + 0x24]" % fp["web"] and
                                     ins[1].mnemonic == "cmp" and ins[1].op_str == "edx, 2"):
             probs.append("spill: %x is not SpillObvious' nrefs test (`mov edx, [web+0x24]; cmp edx, 2`)" % at)
-        if kind == "swap":                            # after `call MscMergeSort; mov [node+0x28], eax`
+        if kind == "swap":                            # after `call MscMergeSort; mov [node+list], eax`
+            loff = int(fp.get("list", "28"), 16)
             before = [i for st in range(at - 16, at - 7) for i in [list(md.disasm(img[st - base:at - base], st))]
                       if i and sum(x.size for x in i) == at - st]
             tail = before[0][-3:] if before else []
-            st = [k for k, x in enumerate(tail) if x.mnemonic == "mov" and x.op_str == "dword ptr [%s + 0x28], eax" % fp["tup"]]
-            if fp.get("pre"):                         # 14.00 / 15.00 / 13.00.9466: `at` is the join's `call OptHashNode`;
-                pre = int(fp["pre"], 16)                  # the sort path (push comparator; call; store) is checked at pre
-                pi = list(md.disasm(img[pre - base:pre - base + 16], pre))[:3]
-                st = [1] if (len(ins) and ins[0].mnemonic == "call" and len(pi) == 3 and pi[2].mnemonic == "mov" and
-                             pi[2].op_str == "dword ptr [%s + 0x28], eax" % fp["tup"]) else st
+            st = [k for k, x in enumerate(tail) if x.mnemonic == "mov" and x.op_str == "dword ptr [%s + 0x%x], eax" % (fp["tup"], loff)]
+            if fp.get("pre"):                         # 14.00 / 15.00 / 13.00.9466 / 12.00.8966: `at` is the join's `call OptHashNode`
+                pre = int(fp["pre"], 16)
+                pi = list(md.disasm(img[pre - base:pre - base + 24], pre))
+                vc6_pre = (len(pi) >= 4 and pi[0].mnemonic == "mov" and pi[1].mnemonic == "mov" and
+                           pi[2].mnemonic == "call" and pi[3].mnemonic == "mov" and
+                           pi[3].op_str == "dword ptr [%s + 0x%x], eax" % (fp["tup"], loff))
+                vc7_pre = (len(pi) >= 3 and pi[2].mnemonic == "mov" and
+                           pi[2].op_str == "dword ptr [%s + 0x%x], eax" % (fp["tup"], loff))
+                has_opt_call = any(x.mnemonic == "call" for x in ins[:2])
+                st = [1] if (has_opt_call and (vc7_pre or vc6_pre)) else st
             if not (st and st[0] > 0 and (fp.get("pre") or tail[st[0] - 1].mnemonic == "call")):
-                probs.append("swap: %x does not follow `call MscMergeSort; mov [%s+0x28], eax` (OptLeftWeightTree's "
-                             "sort)" % (at, fp["tup"]))
+                probs.append("swap: %x does not follow `call MscMergeSort; mov [%s+0x%x], eax` (OptLeftWeightTree's "
+                             "sort)" % (at, fp["tup"], loff))
             if fp.get("pre"):
                 pre = int(fp["pre"], 16)
-                pi = list(md.disasm(img[pre - base:pre - base + 16], pre))
-                if not (pi and pi[0].mnemonic == "push" and pi[1].mnemonic == "call" and pi[0].size == 5):
-                    probs.append("swap: pre %x is not `push comparator; call MscMergeSort`" % pre)
-                spans.append(("swap-pre", pre, 5))
+                pi = list(md.disasm(img[pre - base:pre - base + 24], pre))
+                vc7_ok = pi and pi[0].mnemonic == "push" and pi[1].mnemonic == "call" and pi[0].size == 5
+                vc6_ok = (len(pi) >= 3 and pi[0].mnemonic == "mov" and pi[1].mnemonic == "mov" and
+                          pi[2].mnemonic == "call" and pi[0].size + pi[1].size >= 5)
+                if not (vc7_ok or vc6_ok):
+                    probs.append("swap: pre %x is not `push comparator; call MscMergeSort` (or VC6 `mov ecx; mov edx; call`)" % pre)
+                spans.append(("swap-pre", pre, pi[0].size + pi[1].size if vc6_ok else 5))
         if kind == "sched_pick" and q.get("bad"):        # T35 M3c: SchmdBadForFPSch and the busy table, before the pick
             back = next((i for st in range(at - 0x48, at - 0x30) for i in [list(md.disasm(img[st - base:at - base], st))]
                          if i and sum(x.size for x in i) == at - st and
@@ -7849,7 +7865,7 @@ def run_prio_guard(a, tool, cl, ap, asked):
                 fa, fb = os.path.join(keep, "forced"), os.path.join(kB, "forced")
                 if os.path.isdir(fa) and os.path.isdir(fb):
                     if os.path.isdir(fa + ".prio"):
-                        shutil.rmtree(fa + ".prio")
+                        shutil.rmtree(fa + ".prio", ignore_errors=True)
                     os.rename(fa, fa + ".prio")
                     shutil.copytree(fb, fa)
                 res = dict(rec=recB, file=wB, code=rB.returncode, which="noprio")
@@ -8150,7 +8166,7 @@ def _main(argv):
         sys.stdout = HintBuild(sys.stdout, c2trace.c2build.cli_name())     # (main puts the old one back)
     if argv[:1] == ["--hookchk"]:
         bad = 0
-        for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "17.00-x86", "13.00.9466"]:
+        for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "17.00-x86", "13.00.9466", "12.00.8966"]:
             if b in ("17.00", "17.00-x86"):           # every point of both 2012 compilers
                 import c2force17
                 p = c2force17.hookchk(b) + (hookchk(b) + hookchk_more(b) if b == "17.00" else [])

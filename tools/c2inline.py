@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """c2inline: why c2 inlined a call here (or not), per call site, from one traced compile.  Doc: docs/c2/inline.md
 
-usage: c2inline.py SRC [--func F] [--callee C] [--order] [--with OTHER.cpp,..] -- <cl args>       (C2_BUILD=13.10.3052 / 13.10.3077 / 13.00.9466)
+usage: c2inline.py SRC [--func F] [--callee C] [--order] [--with OTHER.cpp,..] -- <cl args>       (C2_BUILD=12.00.8966 / 13.10.3052 / 13.10.3077 / 13.00.9466)
 
 For every call site the inliner weighs (InlCallGraphDecision, the /O2 cost model of inline.md rule 3) it prints the
 function being compiled, the callee, the inlining depth, and the model's numbers:
@@ -64,6 +64,245 @@ BUILD_HOOKS = {
         icgd="s1>4>4$,s1>4>0x78", sict="edi>4>0x28>0x18>4$,edi>4>0x28>0x18>0x64,s1,ebx", cc="eax"),
 }
 
+# 12.00.8966 (VC6 SP5 Stock; docs/c2/port-1200-8966.md): no InlCallGraphDecision / ShouldInlineCallTuple /
+# GetInlinee / InlineInlinee. Instead DOPass calls wrapper 107180fd (NOTE: the build table labels 10718eaf @Inline@4,
+# which runs later at 1075815a), which computes budget = clamp(2 * int16[SYM+0x6d], 1000, 35000), stores initial
+# int16[SYM+0x6d] in [0x1079f234], and calls recursive worker 107181a8(ecx=FUNC, edx=depth, s1=budget, s2=flag).
+# 107181a8 calls candidate collector 10718a2a(ecx=FUNC, edx=&count, s1=flag) and loops over candidates at 10718676.
+HOOKS_8966 = [
+    # 0: real inliner wrapper 107180fd (compile order + initial budget state)
+    "107180fd=ecx>0>0x18$,ecx>0>0x6d,g1079f234>0,g107ac0b4>0,g107ac058>0,g10799280>0",
+    # 1: @EncEmitFunc@4 1073ebea (emission order)
+    "1073ebea=ecx>0>0x18$",
+    # 2: recursive worker 107181a8 (caller, depth, budget, flag, cum_size; exit eax = budget used)
+    "107181a8=ecx>0>0x18$,edx,s1,s2,g1079f234>0/xeax",
+    # 3: candidate pre-check 1071871e (caller, callee, depth, rem, callee_size, flags, max_depth, cum, argc_ok, flag)
+    "1071871e=s7>0>0x18$,edi>0x18$,s13,s18,edi>0x6d,edi>0x73,ebx>8,g1079f234>0,ecx,s19",
+    # 4: pre-read reject 10718242
+    "10718242=s13,s18,edi>0x6d,edi>0x73,ebx>8,g1079f234>0,ecx",
+    # 5: call to RdrReadProc 107187ae (passed pre-read checks; budget already debited)
+    "107187ae=edi>0x18$,s18,g1079f234>0",
+    # 6: post-read reject ___$ReturnUdt 10718416
+    "10718416=edi>0x18$",
+    # 7: post-read reject 10793f3e (Ob1 / EH-SEH 1077fb17 / func+0x34&0x10000 / sym+0x73&0x400)
+    "10793f3e=edi>0x18$,ebp>0x34,edi>0x73,g107ac058>0,s19",
+    # 8: post-read reject /Os size check 10794032 (10794a84 > 0)
+    "10794032=edi>0x18$,s18,g1079f234>0",
+    # 9: commit inline 107188bd (accepted & spliced)
+    "107188bd=edi>0x18$,s18,g1079f234>0",
+    # 10: candidate collector reject 10718bf5 (inside 10718a2a; s9 = caller FUNC, s14 = flag_arg)
+    "10718bf5=s9>0>0x18$,edi>0x18$,edi>0x6d,edi>0x73,edi>0x14,g107ac0b4>0,g107ac058>0,g10799280>0,g1079f234>0,s14,g107ac380>0>0x34",
+    # 11: candidate collector recursion guard reject 10718dfb (sym+0x73 & 0x10)
+    "10718dfb=s9>0>0x18$,edi>0x18$,edi>0x6d,edi>0x73",
+    # 12: candidate collector special-arg reject 10718d4f (op 0x16a / 0xdf)
+    "10718d4f=s9>0>0x18$,edi>0x18$,edi>0x6d,edi>0x73",
+]
+
+
+def _reason_8966_eval(flags, sym14, csize, speed, opt, os_lim, flag_arg, curfunc_flags):
+    if flag_arg and (flags & 0x100):
+        return "flag veto (sym+0x73 & 0x100)"
+    if (curfunc_flags & 0x18000) == 0 and (flags & 0x300):
+        return "callee flag veto (sym+0x73 & 0x300)"
+    if speed == 0 and csize >= os_lim:
+        return "/Os size limit (callee %d >= %d)" % (csize, os_lim)
+    if (flags & 0x40) == 0:
+        return "no inline body (sym+0x73 & 0x40 == 0)"
+    if opt == 0 and (flags & 0x2080) == 0:
+        return "not marked inline (/Od)"
+    if sym14 & 0x1400:
+        return "callee sym+0x14 & 0x1400"
+    if flags & 0x200:
+        return "callee sym+0x73 & 0x200"
+    if sym14 & 0x40:
+        return "callee sym+0x14 & 0x40"
+    return "special arg veto (op 0x15a/0x184)"
+
+
+def _reason_8966_pre(dp, max_dp, rem, csize, flags, cum, argc_ok):
+    if dp > max_dp:
+        return "depth %d > max_depth %d" % (dp, max_dp)
+    if (flags & 0x2000) == 0:
+        if rem < csize and csize > 40:
+            return "budget exhausted (rem %d < callee %d > 40)" % (rem, csize)
+        if cum > 35000:
+            return "total size limit (%d > 35000)" % cum
+    if not argc_ok:
+        return "argument count mismatch"
+    return "pre-read reject"
+
+
+def _reason_8966_post(callee_fflags, sym_flags, opt, flag):
+    if opt == 0 and sym_flags == 0:
+        return "post-read: /Od uninlined (func+0x18 & 0x200000)"
+    if (callee_fflags & 1) and opt != 0:
+        return "post-read: EH/SEH check (1077fb17)"
+    if (callee_fflags & 0x10000) or (sym_flags & 0x400):
+        return "post-read: SEH/try/flag (func+0x34&0x10000 or sym+0x73&0x400)"
+    return "post-read reject"
+
+
+def run_8966(a, cl, c2trace):
+    if a.more:
+        sys.exit("c2inline: --with (LTCG) is not supported on 12.00.8966")
+    _img, _hk, rc, out, log = c2trace.run_trace(a.src, HOOKS_8966, cl, keep=a.keep, func=False)
+    if rc:
+        sys.stdout.write(out)
+        return rc
+    s32 = lambda x: (int(x, 16) ^ 0x80000000) - 0x80000000
+    s16 = lambda x: ((int(x, 16) & 0xFFFF) ^ 0x8000) - 0x8000
+    u32 = lambda x: int(x, 16) if x != "?" else 0
+    order, done = [], {}
+    rows = []
+    sitek = {}
+    wstack = []
+    wrap_info = {}
+    for line in log.splitlines():
+        if line[:2] not in ("E ", "X ") or "|" not in line:
+            continue
+        head, tail = line.split("|", 1)
+        f = head.split()
+        kind, hook = f[0], int(f[3])
+        v = re.findall(r'"[^"]*"|\S+', tail)
+        if kind == "E" and hook == 0:
+            name = v[0].strip('"') if v else "?"
+            order.append(name)
+            wrap_info[name] = dict(
+                size=s16(v[1]), speed=u32(v[3]), opt=u32(v[4]), os_lim=u32(v[5]),
+            )
+        elif kind == "E" and hook == 1:
+            done.setdefault(v[0].strip('"') if v else "?", len(done))
+        elif kind == "E" and hook == 2:
+            caller = v[0].strip('"') if v else "?"
+            dp = u32(v[1])
+            prow = wstack[-1]["cur_site"] if wstack else None
+            top = wstack[0]["caller"] if wstack else caller
+            wstack.append(dict(caller=caller, top=top, depth=dp, budget=s32(v[2]), flag=u32(v[3]),
+                               cum=s32(v[4]), cur_site=None, prow=prow))
+        elif kind == "X" and hook == 2 and wstack:
+            wstack.pop()
+        elif kind == "E" and hook == 3 and wstack:
+            wf = wstack[-1]
+            prow = wf["prow"]
+            caller = ("in " + prow["callee"]) if prow else wf["caller"]
+            callee = v[1].strip('"') if len(v) > 1 else "?"
+            dp = u32(v[2])
+            rem = s32(v[3])
+            csize = s16(v[4])
+            flags = u32(v[5])
+            max_dp = u32(v[6]) & 0xFF
+            cum = s32(v[7])
+            argc_ok = u32(v[8])
+            par = prow["site"] if prow else ""
+            kk = (wf["top"], par, callee)
+            sitek[kk] = sitek.get(kk, 0) + 1
+            site = (par + "/" if par else "") + "%s#%d" % (callee, sitek[kk])
+            row = dict(func=caller, top=wf["top"], callee=callee, depth=dp, max_dp=max_dp,
+                       csize=csize, rem=rem, cum=cum, flags=flags, argc_ok=argc_ok,
+                       force=bool(flags & 0x2000), explicit=bool(flags & 0x2080),
+                       ready=bool(flags & 0x40), site=site, verdict=None, why="",
+                       rem_after=None, cum_after=None, stage="cand")
+            rows.append(row)
+            wf["cur_site"] = row
+        elif kind == "E" and hook == 4 and wstack and wstack[-1]["cur_site"] is not None:
+            r = wstack[-1]["cur_site"]
+            dp, rem, csize, flags, max_dp, cum, argc_ok = (
+                u32(v[0]), s32(v[1]), s16(v[2]), u32(v[3]), u32(v[4]) & 0xFF, s32(v[5]), u32(v[6]))
+            r["verdict"] = "call"
+            r["why"] = _reason_8966_pre(dp, max_dp, rem, csize, flags, cum, argc_ok)
+        elif kind == "E" and hook == 5 and wstack and wstack[-1]["cur_site"] is not None:
+            r = wstack[-1]["cur_site"]
+            r["rem_after"] = s32(v[1])
+            r["cum_after"] = s32(v[2])
+        elif kind == "E" and hook == 6 and wstack and wstack[-1]["cur_site"] is not None:
+            r = wstack[-1]["cur_site"]
+            r["verdict"] = "call"
+            r["why"] = "post-read: ___$ReturnUdt local in callee"
+        elif kind == "E" and hook == 7 and wstack and wstack[-1]["cur_site"] is not None:
+            r = wstack[-1]["cur_site"]
+            r["verdict"] = "call"
+            r["why"] = _reason_8966_post(u32(v[1]), u32(v[2]), u32(v[3]), u32(v[4]))
+        elif kind == "E" and hook == 8 and wstack and wstack[-1]["cur_site"] is not None:
+            r = wstack[-1]["cur_site"]
+            r["verdict"] = "call"
+            r["why"] = "/Os expansion larger than call overhead (10794a84)"
+        elif kind == "E" and hook == 9 and wstack and wstack[-1]["cur_site"] is not None:
+            r = wstack[-1]["cur_site"]
+            r["verdict"] = "INLINE"
+            r["rem_after"] = s32(v[1])
+            r["cum_after"] = s32(v[2])
+            r["why"] = "__forceinline" if r["force"] else (
+                "small callee <= 40" if r["csize"] <= 40 else "within budget")
+        elif kind == "E" and hook in (10, 11, 12) and wstack:
+            wf = wstack[-1]
+            prow = wf["prow"]
+            caller = ("in " + prow["callee"]) if prow else wf["caller"]
+            callee = v[1].strip('"') if len(v) > 1 else "?"
+            csize = s16(v[2])
+            flags = u32(v[3])
+            if hook == 10:
+                why = _reason_8966_eval(flags, u32(v[4]), csize, u32(v[5]), u32(v[6]), u32(v[7]),
+                                        u32(v[9]), u32(v[10]))
+                cum = s32(v[8])
+            elif hook == 11:
+                why = "recursion guard (sym+0x73 & 0x10)"
+                cum = wf["cum"]
+            else:
+                why = "special arg veto (op 0x16a/0xdf)"
+                cum = wf["cum"]
+            par = prow["site"] if prow else ""
+            kk = (wf["top"], par, callee)
+            sitek[kk] = sitek.get(kk, 0) + 1
+            site = (par + "/" if par else "") + "%s#%d" % (callee, sitek[kk])
+            rows.append(dict(func=caller, top=wf["top"], callee=callee, depth=wf["depth"], max_dp=0,
+                             csize=csize, rem=wf["budget"], cum=cum, flags=flags, argc_ok=1,
+                             force=bool(flags & 0x2000), explicit=bool(flags & 0x2080),
+                             ready=bool(flags & 0x40), site=site, verdict="call", why=why,
+                             rem_after=None, cum_after=None, stage="eval"))
+    pos = dict((n, i) for i, n in reverse_first(order))
+    calls = {}
+    for r in rows:
+        calls.setdefault(r["top"], [])
+        if r["callee"] not in calls[r["top"]]:
+            calls[r["top"]].append(r["callee"])
+    if a.order:
+        print("compile order (%d functions; 107180fd entry order; VC6 12.00.8966):" % len(order))
+        for i, n in enumerate(order):
+            wi = wrap_info.get(n, {})
+            later = [c for c in calls.get(n, []) if c in pos and pos[c] > i]
+            info = "  (sz=%d, %s, opt=%d, os_lim=%d)" % (
+                wi.get("size", 0), "/Ot" if wi.get("speed") else "/Os",
+                1 if wi.get("opt") else 0, wi.get("os_lim", 0))
+            print("  %2d  %-36s%s%s" % (
+                i + 1, n, info,
+                ("  calls later-compiled: " + ", ".join(later)) if later else ""))
+        print("  emission order %s the compile order" % ("=" if sorted(done, key=done.get) == order else "DIFFERS FROM"))
+        print()
+    shown = 0
+    print("%-34s %-34s %2s %5s %6s %6s %-6s %s" % ("caller", "callee", "dp", "csize", "rem", "total", "body", "verdict"))
+    for r in rows:
+        if a.func and a.func not in (r["func"] or "") and a.func not in (r["top"] or ""):
+            continue
+        if a.callee and a.callee not in r["callee"]:
+            continue
+        body = "never" if r["callee"] not in pos else "yes" if r["ready"] else "no"
+        verdict = r["verdict"] or "call"
+        why = r["why"] or "rejected"
+        if r["force"] and verdict == "call":
+            why += " [C4714]"
+        elif r["explicit"] and verdict == "call":
+            why += " [C4710]"
+        elif r["explicit"] and verdict == "INLINE":
+            why += " [C4711]"
+        print("%-34s %-34s %2d %5d %6d %6d %-6s %s (%s)" % (
+            (r["func"] or "?")[:34], r["callee"][:34], r["depth"], r["csize"], r["rem"], r["cum"],
+            body, verdict, why))
+        print("%-34s   site %s" % ("", r["site"]))
+        shown += 1
+    if not shown:
+        print("(no call site matched)")
+    return 0
+
 
 def reverse_first(order):
     """(index, name) for the first occurrence of each name."""
@@ -105,10 +344,12 @@ def main(argv):
     ap.add_argument("--keep")
     a = ap.parse_args(argv)
     import c2build, c2trace
+    if c2build.name() == "12.00.8966":
+        return run_8966(a, cl, c2trace)
     bh = BUILD_HOOKS.get(c2build.name())
     if not c2build.name().startswith("13.10") and not bh:
-        sys.exit("c2inline: 13.10 and 13.00.9466 builds only (C2_BUILD=13.10.3052 / 13.10.3077 / 13.00.9466); 14.00: "
-                 "work/scratch/inline/hooks.sh"; 17.00 x64: c2inline17.py)
+        sys.exit("c2inline: 12.00.8966, 13.10, and 13.00.9466 builds only (C2_BUILD=12.00.8966 / 13.10.3052 / 13.10.3077 / 13.00.9466); 14.00: "
+                 "work/scratch/inline/hooks.sh; 17.00 x64: c2inline17.py)")
     cf = c2trace.curfunc_va()
     pr = bh["probes"] if bh else find_probes(os.path.join(c2trace.TBIN, "c2.dll"))
     hooks = ["@Inline@4=g%s>0>0>4$" % cf,          # hook order is the log's hook index (parsed below)
