@@ -13,7 +13,7 @@ with another project's; see mountandblade-decomp tools/matching/cl.sh). Override
 Output goes through a temp file, never the caller's pipe: wine's services inherit cl's stdio and would hold the
 caller's pipe open until the wine session ends.
 """
-import os, subprocess, sys, tempfile
+import os, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -80,15 +80,109 @@ def convert(args):
     return out
 
 
+def tool_path_dirs():
+    """Directories holding compiler binaries and companion DLLs (mspdb*.dll may live in Common7/IDE or
+    COMMON/MSDEV98/BIN in VS2005/VS2003/VC6 layouts). Falls back to VC/Bin when none exist."""
+    dirs = [winpath(p) for p in (tc("VC/Bin"), tc("Common7/IDE"), tc("COMMON/MSDEV98/BIN")) if p.exists()]
+    return dirs or [winpath(tc("VC/Bin"))]
+
+
 def env():
     e = os.environ.copy()
-    if NATIVE:                   # cl finds its DLLs (c1xx, c2, mspdb80) beside itself; PATH for the ones it spawns
-        e["PATH"] = winpath(tc("VC/Bin")) + os.pathsep + e.get("PATH", "")
+    pdirs = tool_path_dirs()
+    if NATIVE:                   # cl finds its DLLs (c1xx, c2, mspdb*) beside itself; PATH for the ones it spawns
+        e["PATH"] = os.pathsep.join(pdirs) + os.pathsep + e.get("PATH", "")
     else:
-        e.update(WINEPREFIX=str(PREFIX), WINEDEBUG="-all", WINEPATH=winpath(tc("VC/Bin")))
+        e.update(WINEPREFIX=str(PREFIX), WINEDEBUG="-all", WINEPATH=";".join(pdirs))
     e.update(INCLUDE=";".join(winpath(p) for p in [ROOT / "src" / "include", tc("VC/INCLUDE")] + sdk_include()),
              LIB=";".join(winpath(p) for p in [tc("VC/LIB"), tc("SDK/Lib")]))
     return e
+
+
+_WIN_CREATE_SUSPENDED = 0x00000004
+_WIN_TOKEN_ADJUST_DEFAULT = 0x0080
+_WIN_TOKEN_VIRTUALIZATION_ENABLED = 24
+_WIN_APIS = None
+_WIN_APIS_LOCK = threading.Lock()
+
+
+def _get_win_token_apis():
+    """Lazily load Win32/NT APIs to clear UAC virtualization (TokenVirtualizationEnabled=0) on child tools."""
+    global _WIN_APIS
+    if _WIN_APIS is not None:
+        return _WIN_APIS
+    with _WIN_APIS_LOCK:
+        if _WIN_APIS is not None:
+            return _WIN_APIS
+        if os.name != "nt":
+            _WIN_APIS = False
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            ntdll = ctypes.WinDLL("ntdll")
+
+            open_process_token = advapi32.OpenProcessToken
+            open_process_token.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+            open_process_token.restype = wintypes.BOOL
+
+            set_token_info = advapi32.SetTokenInformation
+            set_token_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+            set_token_info.restype = wintypes.BOOL
+
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (wintypes.HANDLE,)
+            close_handle.restype = wintypes.BOOL
+
+            nt_resume_process = ntdll.NtResumeProcess
+            nt_resume_process.argtypes = (wintypes.HANDLE,)
+            nt_resume_process.restype = ctypes.c_long
+
+            _WIN_APIS = (ctypes, wintypes, open_process_token, set_token_info, close_handle, nt_resume_process)
+        except Exception:
+            _WIN_APIS = False
+        return _WIN_APIS
+
+
+def run_no_uac_virt(cmd, env=None, stdout=None, stderr=subprocess.STDOUT, timeout=None, cwd=None):
+    """Run a child process with TokenVirtualizationEnabled=0 on Windows so manifest-less 32-bit tools (cl.exe)
+    do not trigger luafv.sys kernel handle/memory leaks. Falls back to subprocess.run elsewhere."""
+    apis = _get_win_token_apis()
+    if not apis:
+        return subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
+                              stderr=stderr, timeout=timeout).returncode
+    ctypes_mod, wintypes_mod, open_process_token, set_token_info, close_handle, nt_resume_process = apis
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | _WIN_CREATE_SUSPENDED
+    with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
+                          stderr=stderr, creationflags=flags) as proc:
+        try:
+            proc_handle = int(proc._handle)
+            h_tok = wintypes_mod.HANDLE()
+            if open_process_token(wintypes_mod.HANDLE(proc_handle), _WIN_TOKEN_ADJUST_DEFAULT,
+                                  ctypes_mod.byref(h_tok)):
+                try:
+                    disabled = wintypes_mod.DWORD(0)
+                    set_token_info(h_tok, _WIN_TOKEN_VIRTUALIZATION_ENABLED,
+                                   ctypes_mod.byref(disabled), ctypes_mod.sizeof(disabled))
+                finally:
+                    close_handle(h_tok)
+            status = nt_resume_process(wintypes_mod.HANDLE(proc_handle))
+            if status < 0:
+                raise OSError("NtResumeProcess failed (NTSTATUS 0x%08x)" % (status & 0xFFFFFFFF))
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+        except BaseException:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            raise
 
 
 def server_alive():
@@ -179,9 +273,12 @@ def run(tool, args, capture=False, timeout=None):
     ensure_wine(e)
     with tempfile.TemporaryFile() as out:
         try:
-            rc = subprocess.run(([] if NATIVE else ["wine"]) + [str(tc("VC/Bin/" + tool + ".exe"))] + convert(args), env=e,
-                                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                timeout=timeout).returncode
+            cmd = ([] if NATIVE else ["wine"]) + [str(tc("VC/Bin/" + tool + ".exe"))] + convert(args)
+            if NATIVE:
+                rc = run_no_uac_virt(cmd, env=e, stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
+            else:
+                rc = subprocess.run(cmd, env=e, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    timeout=timeout).returncode
         except subprocess.TimeoutExpired:
             rc = -9
             out.write(b"\nTIMEOUT: %s ran over %d s\n" % (tool.encode(), timeout))
