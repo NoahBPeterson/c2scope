@@ -1093,7 +1093,10 @@ static void fload(void) {
             if (strcspn(w, " \t\r\n") > FNMAX - 1) {
                 out("# c2force %d bad (FUNC longer than %d characters)\n", nfdir, FNMAX - 1); nfdir++; continue;
             }
-            w += strcspn(w, " \t\r\n");               /* and every later word (a VAR, corder's chain) up to VNMAX - 1 */
+            w += strcspn(w, " \t\r\n");               /* and every later word (a VAR, corder's chain) up to VNMAX - 1;
+                                                         * not counts' keys: cnload reads them in place (a switch@L key
+                                                         * of a 271-case switch is 1,862 characters) */
+            if (!strcmp(kw, "counts") || !strcmp(kw, "countslog")) w += strlen(w);
             while (*(w += strspn(w, " \t\r\n")) && *w != '#') {
                 if (strcspn(w, " \t\r\n") > VNMAX - 1) break;
                 w += strcspn(w, " \t\r\n");
@@ -3720,7 +3723,46 @@ static int cnswo[CNMAXB], cnswn[CNMAXB], cnwr[CNMAXB], ncnsw, cnswt[CNMAXW];   /
                                                                       * check (written without `fill` too) */ static double cnsww[CNMAXW], cnswr[CNMAXW]; static __int64 cnswc[CNMAXW];
 static DWORD cnctx0, cnfunc, cnictx[CNMAXI]; static int ncnictx, cnictxf[CNMAXI];   /* the function's own context and
                                                        * FUNC; the inlined copies' contexts, and whether filled */
+/* Loop tests (`fill`): an instrumented build probes a loop's head test twice, as if the loop were rotated (LgZtripTest1
+ * step 9: PogoProbeZeroTripTest), so a real profile holds, for the head jcc's counter ID, @ID/@ID+1 = taken / not taken
+ * on every later visit (the bottom test once rotated), @ID+2/@ID+3 = taken / not taken on the first visit of each entry
+ * into the loop (the zero-trip guard), and its branch record (sub 0) has +0x14 (EXTRA) = 1. In a /LTCG:PGO compile
+ * LgZtripTest1 rotates a loop only when that record (or a sub-1 one) says so; when it does not rotate one,
+ * PogoFgCheckZeroTripTestsAndCalls (PogoLoopRecogDone) folds @ID+2/+3 back into @ID/+1. `fill` writes the same: a
+ * block that a retreating arc enters (a loop header, by a depth-first walk of the first flow graph) has its arrivals
+ * from outside the loop (cnpf) split apart from the later ones. */
+static __int64 cnpf[CNMAXB], cnftk[CNMAXB], cnfnt[CNMAXB];
+static double cnfcar[CNMAXB], cnfwt[CNMAXB], cnfwn[CNMAXB];
+static int cnpre[CNMAXB], cnpost[CNMAXB], cnlh[CNMAXB], cnstk[CNMAXB], cnzt[CNMAXB], cnztn;
+static DWORD cnarcp[CNMAXB];
 static int cnbidx(DWORD b, int nb) { int i; for (i = 0; i < nb; i++) if (cnblk[i] == b) return i; return -1; }
+static int cnback(int i, int j) {                  /* arc i -> j retreats (j is i's ancestor in the walk, or i itself) */
+    return j >= 0 && cnpre[i] >= 0 && cnpre[j] >= 0 && cnpre[j] <= cnpre[i] && cnpost[i] <= cnpost[j];
+}
+static void cnpush(int i, int j, __int64 q) { if (j < 0 || !q) return; cnpend[j] += q; if (!cnback(i, j)) cnpf[j] += q; }
+static void cnwalk(int nb) {                       /* pre/post numbers of a depth-first walk from the entry block */
+    int sp = 0, c = 0, d = 0, i, j; DWORD a;
+    for (i = 0; i < nb; i++) { cnpre[i] = cnpost[i] = -1; cnlh[i] = 0; }
+    if (!nb) return;
+    cnstk[0] = 0; cnarcp[0] = rd(cnblk[0] + 0xc); cnpre[0] = c++;
+    while (sp >= 0) {
+        i = cnstk[sp]; a = cnarcp[sp];
+        if (!a) { cnpost[i] = d++; sp--; continue; }
+        cnarcp[sp] = rd(a);
+        j = cnbidx(rd(a + 0xc), nb);
+        if (j >= 0 && cnpre[j] < 0 && sp + 1 < CNMAXB) { cnpre[j] = c++; sp++; cnstk[sp] = j; cnarcp[sp] = rd(cnblk[j] + 0xc); }
+    }
+    for (i = 0; i < nb; i++)
+        for (a = rd(cnblk[i] + 0xc); a; a = rd(a)) if (cnback(i, (j = cnbidx(rd(a + 0xc), nb)))) cnlh[j] = 1;
+}
+static int cnkeybi(DWORD f, DWORD own, CNDir *d, int id) {   /* a bi@ID.0 key for this context: its EXTRA, else -1 */
+    CNDir *dd = own == cnctx0 ? d : NULL; char hn[FNMAX]; int q;
+    if (own != cnctx0 && rstr(rd(rd(f) + CFNAME), hn, sizeof hn))   /* an inlined copy: its helper's own line */
+        for (q = 0; q < ncndir; q++) if (!cndir[q].log && cnmine(&cndir[q], hn)) dd = &cndir[q];
+    for (q = 0; dd && q < dd->nk; q++)
+        if (dd->k[q].kind == 7 && dd->k[q].id == id && dd->k[q].nth == 0) return (int)dd->k[q].b;
+    return -1;
+}
 static DWORD cnbr(DWORD b, DWORD *tk, DWORD *nt, DWORD *tp) {  /* a block's probed two-way branch: PROBEINFO, arcs, tuple */
     DWORD a0 = rd(b + 0xc), a1 = a0 ? rd(a0) : 0, l = rd(b + 0x20), t = l ? rd(l + 0x18) : 0;
     if (!a1 || rd(a1) || !t) return 0;
@@ -3759,8 +3801,10 @@ static int cnfill(DWORD f, DWORD own, CNDir *d, int *nsw) {   /* f's flow graph;
     *nsw = 0;
     if (!nb || !arr || arr[0] < 0) return 0;
     ncnsw = 0;
+    cnwalk(nb);                                        /* the loop headers (cnlh) and retreating arcs */
     for (i = 0; i < nb; i++) {                         /* the weights, before anything is written */
         cnpend[i] = cntk[i] = cnnt[i] = cnsum[i] = 0; cncarry[i] = 0; cnwt[i] = cnwn[i] = 1; cnswo[i] = -1; cnswn[i] = 0; cnwr[i] = 0;
+        cnpf[i] = cnftk[i] = cnfnt[i] = 0; cnfcar[i] = 0; cnzt[i] = 0;
         if ((pi = cnbr(cnblk[i], &tk, &nt, &t))) {
             __int64 x = -1, y = -1; int id = (int)rd(pi + 8) + 2 * rb(pi + 0x14);
             ar = cnarrof(pi, &nid);
@@ -3768,6 +3812,13 @@ static int cnfill(DWORD f, DWORD own, CNDir *d, int *nsw) {   /* f's flow graph;
             else if (ar && id + 1 < nid) { x = ar[id]; y = ar[id + 1]; }
             if (x >= 0 && y >= 0 && x + y > 0) { cnwt[i] = (double)x; cnwn[i] = (double)y; }
             else if (own != cnctx0) cnkeyw(d, t, &cnwt[i], &cnwn[i]);   /* the function's L key on a helper's line */
+            cnfwt[i] = cnwt[i]; cnfwn[i] = cnwn[i];
+            if (cnlh[i] && !(rb(pi + 0x16) & 0x10) && !rb(pi + 0x14) && ar && id + 3 < nid && rd(pi) == own
+                && (own != cnctx0 || (d && d->fill)) && cnkeybi(f, own, d, id) != 0) {
+                cnzt[i] = 1;                            /* a loop test: its first visits apart (@ID+2/+3 keys: their
+                                                         * weights; else the test's own) */
+                if (ar[id + 2] >= 0 && ar[id + 3] >= 0 && ar[id + 2] + ar[id + 3] > 0) { cnfwt[i] = (double)ar[id + 2]; cnfwn[i] = (double)ar[id + 3]; }
+            }
         } else if ((pi = cnswitch(cnblk[i], &t))) {
             int nc = 1, bad = 0; double sum = 0;
             for (c = rd(t + CNSWCASE); c && nc < 100000; c = rd(c + 4)) nc++;
@@ -3817,20 +3868,32 @@ static int cnfill(DWORD f, DWORD own, CNDir *d, int *nsw) {   /* f's flow graph;
             ncnsw += nc;
         }
     }
-    cnpend[0] = arr[0];
+    cnpend[0] = cnpf[0] = arr[0];
     do {
         any = 0;
         for (i = 0; i < nb && steps < 4000000; i++) {
-            __int64 n = cnpend[i];
+            __int64 n = cnpend[i], nf = cnpf[i];
             if (!n) continue;
-            any = 1; steps++; cnpend[i] = 0; cnsum[i] += n;
+            any = 1; steps++; cnpend[i] = 0; cnpf[i] = 0; cnsum[i] += n;
+            if (nf > n) nf = n;
             if ((pi = cnbr(cnblk[i], &tk, &nt, NULL))) {
-                double x = (double)n * cnwt[i] / (cnwt[i] + cnwn[i]) + cncarry[i]; __int64 q = (__int64)x;
+                double x; __int64 q, qf = 0;
+                if (cnzt[i]) {                          /* a loop test: the first visits (the guard) by their own
+                                                         * weights and carry, the later ones (the bottom test) by the
+                                                         * test's */
+                    x = (double)nf * cnfwt[i] / (cnfwt[i] + cnfwn[i]) + cnfcar[i]; qf = (__int64)x;
+                    if (qf > nf) qf = nf;
+                    cnfcar[i] = x - (double)qf;
+                    cnftk[i] += qf; cnfnt[i] += nf - qf;
+                    n -= nf;
+                }
+                x = (double)n * cnwt[i] / (cnwt[i] + cnwn[i]) + cncarry[i]; q = (__int64)x;
                 if (q > n) q = n;
                 cncarry[i] = x - (double)q;
+                if (cnzt[i]) { q += qf; n += nf; }
                 cntk[i] += q; cnnt[i] += n - q;
-                if ((j = cnbidx(rd(tk + 0xc), nb)) >= 0) cnpend[j] += q;
-                if ((j = cnbidx(rd(nt + 0xc), nb)) >= 0) cnpend[j] += n - q;
+                cnpush(i, cnbidx(rd(tk + 0xc), nb), q);
+                cnpush(i, cnbidx(rd(nt + 0xc), nb), n - q);
             } else if (cnswo[i] >= 0) {                 /* a switch: whole executions by the weights, each case's
                                                          * fraction carried to the next visit (so a loop ends) */
                 double *w = cnsww + cnswo[i], *cr = cnswr + cnswo[i], sum = 0, x; __int64 *cc = cnswc + cnswo[i], left = n, q;
@@ -3840,19 +3903,19 @@ static int cnfill(DWORD f, DWORD own, CNDir *d, int *nsw) {   /* f's flow graph;
                     x = (double)n * w[k] / sum + cr[k]; q = (__int64)x;
                     if (q > left) q = left;
                     cr[k] = x - (double)q; cc[k] += q; left -= q;
-                    if (q && to[k] >= 0) cnpend[to[k]] += q;
+                    if (q && to[k] >= 0) cnpush(i, to[k], q);
                 }
                 while (left > 0) {                      /* what the floors left: the largest carries */
                     for (best = -1, k = 0; k < nc; k++) if (w[k] > 0 && (best < 0 || cr[k] > cr[best])) best = k;
                     if (best < 0) break;
                     cc[best]++; cr[best] -= 1; left--;
-                    if (to[best] >= 0) cnpend[to[best]]++;
+                    if (to[best] >= 0) cnpush(i, to[best], 1);
                 }
             } else {
                 int ns = 0, m = 0;
                 for (a = rd(cnblk[i] + 0xc); a; a = rd(a)) ns++;
                 for (a = rd(cnblk[i] + 0xc); a; a = rd(a), m++)
-                    if ((j = cnbidx(rd(a + 0xc), nb)) >= 0) cnpend[j] += n / ns + (m < n % ns);
+                    cnpush(i, cnbidx(rd(a + 0xc), nb), n / ns + (m < n % ns));
             }
         }
     } while (any && steps < 4000000);
@@ -3865,6 +3928,14 @@ static int cnfill(DWORD f, DWORD own, CNDir *d, int *nsw) {   /* f's flow graph;
                 *(__int64 *)(pi + 0x20) = cntk[i]; *(__int64 *)(pi + 0x28) = cnnt[i]; set += 2; continue;
             }
             if (!(ar = cnarrof(pi, &nid)) || id + 1 >= nid) continue;
+            if (cnzt[i]) {                              /* a loop test: as an instrumented build counts it, and its
+                                                         * record's zero-trip mark (LgZtripTest1 then rotates the loop) */
+                DWORD bi = ((Fc2)(cnfn[4] + delta))(pi, 0);
+                ar[id] = cntk[i] - cnftk[i]; ar[id + 1] = cnnt[i] - cnfnt[i]; ar[id + 2] = cnftk[i]; ar[id + 3] = cnfnt[i];
+                set += 4; cnztn++;
+                if (bi) *(DWORD *)(bi + 0x14) = 1;
+                continue;
+            }
             ar[id] = cntk[i]; ar[id + 1] = cnnt[i]; set += 2;
         } else if (cnswo[i] >= 0 && (pi = cnswitch(cnblk[i], &t))) {
             __int64 *cc = cnswc + cnswo[i];
@@ -3892,10 +3963,14 @@ static int cnfill(DWORD f, DWORD own, CNDir *d, int *nsw) {   /* f's flow graph;
     return set;
 }
 static void cnfilllist(const char *fn, DWORD f) {   /* countslog: what `fill` gave the switches and range checks */
-    DWORD fg = rd(f + 8), b, t, pi, c, tk, nt; int k, line;
+    DWORD fg = rd(f + 8), b, t, pi, c, tk, nt; int k, line, i, nid; __int64 *ar;
     if (cnctx0 && rd(cnctx0 + 0x1c)) out("# c2force counts %s filled: entry %I64d\n", fn, *(__int64 *)rd(cnctx0 + 0x1c));
-    for (b = rd(fg); b; b = rd(b)) {
-        if ((pi = cnbr(b, &tk, &nt, &t)) && (rb(pi + 0x16) & 0x10))
+    for (b = rd(fg), i = 0; b; b = rd(b), i++) {
+        if (i < CNMAXB && cnblk[i] == b && cnzt[i] && (pi = cnbr(b, &tk, &nt, &t)) && (ar = cnarrof(pi, &nid))) {
+            int id = (int)rd(pi + 8);                   /* a loop test: the guard's and the bottom test's counts */
+            out("# c2force counts %s filled: loop test L%d @%d first %I64d/%I64d later %I64d/%I64d\n", fn,
+                (int)(rd(t + LLINE) & 0xffff), id, ar[id + 2], ar[id + 3], ar[id], ar[id + 1]);
+        } else if ((pi = cnbr(b, &tk, &nt, &t)) && (rb(pi + 0x16) & 0x10))
             out("# c2force counts %s filled: range check L%d %I64d/%I64d\n", fn, (int)(rd(t + LLINE) & 0xffff),
                 *(__int64 *)(pi + 0x20), *(__int64 *)(pi + 0x28));
         else if ((pi = cnswitch(b, &t))) {
@@ -4019,6 +4094,8 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         if (cnnoent) { cnnoent = 0; return; }        /* refused at point 1: no entry count */
         if (d && cnicn) out("# c2force %d applied %s counts: %d inlined helper cop(ies) filled: %d counter(s), %d switch(es)\n",
                             d->n, fn, cnicn, cnicset, cnicsw);
+        if (d && cnztn) out("# c2force %d applied %s counts: %d loop test(s) given an instrumented build's zero-trip counts "
+                            "and record (fill)\n", d->n, fn, cnztn);
         out("# c2force counts %s at the layout: flag %d, inconsistent %d, entry count zero %d\n", fn,
             (int)rd(tls + cntls[CT_FLAG]), (int)rd(tls + cntls[CT_INCONS]), (int)rd(tls + cntls[CT_DEAD]));
         if (d) {
@@ -4093,7 +4170,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
     }
     cnread[0] = 0;
     ctx = tls + cntls[CT_ICTX];
-    cnctx0 = ctx; cnfunc = f; ncnictx = 0; cninl = 0; ncnnode = 0; cnfilled = 0; cnicset = cnicsw = cnicn = 0;
+    cnctx0 = ctx; cnfunc = f; ncnictx = 0; cninl = 0; ncnnode = 0; cnfilled = 0; cnicset = cnicsw = cnicn = 0; cnztn = 0;
     *(DWORD *)(tls + cntls[CT_CTX]) = ctx;
     *(DWORD *)ctx = 0; *(DWORD *)(ctx + 4) = f; *(DWORD *)(ctx + 0x10) = 0;
     *(DWORD *)(ctx + 0x1c) = 0; *(DWORD *)(ctx + 0x20) = 0; *(DWORD *)(ctx + 0x38) &= ~2u;

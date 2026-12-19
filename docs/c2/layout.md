@@ -239,7 +239,16 @@ unconditional, zero-trip dead) and whether a record exists. A loop's rotation ca
 profiled and a plain build, whatever the counts. With a profile it can also be refused because the head's branch
 went both ways.
 
-**Can a c2force line force it?** Not today; c2force (docs/c2/c2force.md) has no kind for it. It would fit the flow
+**What a profile holds for it (2026-12-19, traced on 17.00.61030 x86):** the instrumented build's probe makes four
+counters of the head test's ID: @ID / @ID+1 for the visits after the first (the bottom test once rotated), @ID+2 /
+@ID+3 for the first visit of each entry (the guard), and EXTRA 1 on the test's record; no SUB 1 record. On rotation
+PogoProbeZeroTripTest sets the original jcc's PROBEINFO sub to 1 (the original becomes the guard and reads @ID+2/+3;
+the copy at the bottom keeps sub 0) and adds a SUB 1 record; PogoFgCheckZeroTripTestsAndCalls (from
+PogoLoopRecogDone) marks the guard's record and folds @ID+2/+3 back into @ID/+1 for a marked test that was not
+rotated. c2force's `counts ... fill` writes the same (docs/c2/c2force.md "Loops: the zero-trip test"), and `bi@ID.0`
+keys with EXTRA 0 or 1 say per loop whether the profile had it rotated.
+
+**Can a c2force line force it?** Under a profile, yes: the `bi@` keys above. Without one c2force has no kind for it. It would fit the flow
 kinds' pattern: `ztrip FUNC L<a> off`, the site named by the head jcc's line. `off` is always legal: the loop stays
 as written, which is correct code. The point should be the decision, not the entry, so that the refusal keeps the
 profile probes the real refusals make. LgDontDupLoopTest returning 1 does that: it is a skippable call, and every

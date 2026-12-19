@@ -3571,11 +3571,11 @@ and x64 code) have it.
 | `@ID=N` | counter ID set to N (the IDs `countslog` prints) |
 | `L<line>[#k]=T/F` | the k-th probed branch on that source line taken T and not taken F times; `-` leaves one side unknown |
 | `status@ID=S` | the branch record's status (the instrumented build's branch state; 0 = never seen) |
-| `bi@ID.SUB=TYPE:STATUS[:EXTRA]` | a branch record as the database holds it; EXTRA 1 says the instrumented build had a zero-trip probe on this loop (it was rotated), which LgZtripTest1 needs to rotate again |
+| `bi@ID.SUB=TYPE:STATUS[:EXTRA]` | a branch record as the database holds it; on a loop test (SUB 0) EXTRA 1 says the instrumented build probed the loop as rotated, which LgZtripTest1 needs to rotate it again; `fill` gives that itself (see "Loops" below) |
 | `v@VID=VAL:CNT,...` | a value histogram (switch, indirect call or operator value probe) |
 | `vflags@VID=F` | that histogram's record flags |
 | `switch@L<line>[#k]=VAL:CNT,...,default:CNT` | the k-th switch on that line: executions per case value (a range `lo..hi` case takes the counts of every value in it). Works with or without `fill`; with `fill` they are weights |
-| `fill` | every branch counter no key gave, from the flow graph (below) |
+| `fill` | every branch counter no key gave, from the flow graph (below); a loop test also gets the zero-trip counters and record of an instrumented build |
 
 A key is accepted only if the function has the counter; `countslog FUNC` (or `countslog *`) lists every counter with
 its branch line, targets, values and flags, every branch record and value table, then what c2 ended with.
@@ -3614,6 +3614,72 @@ real profile, or a `switch@L` key, by those counts. `countslog` then lists what 
 (from `counts:entry=1000 switch@L3=4:900,5:50,default:10`: the range check takes the default's 10; the 990 that
 reach the table are split 900:50 between cases 4 and 5.)
 
+### Loops: the zero-trip test (loop rotation)
+
+c2 rotates a `while` / `for` loop (copies its head test above the loop as a guard and ends the loop in a bottom test;
+docs/c2/layout.md §5) in LgZtripTest1. With a profile it rotates a loop only when the profile says the instrumented
+build had it rotated. Before 2026-12-19 a `counts ... fill` line did not say so, and no loop of the function was
+rotated: `while (n > 0) { t += p[n]; n--; }` kept its `jmp` back to the test, and a zero fill stayed a loop where the
+unprofiled and the profiled build have `rep stosd`. The MSVC-2012-Decomp session found this (2026-12-19) on
+LgoEvaluateZero, whose three bit-vector fills lost their `rep movsd`, and found the test in LgZtripTest1.
+
+What a real profile holds for a loop test (read from `/LTCG:PGO` links of tools/pgolayout_trace.py runs, checked on
+both 17.00.61030 compilers' code):
+
+- An instrumented build never rotates a loop; it probes the head test as if rotated (PogoProbeZeroTripTest), so the
+  test's counter ID has four counters, not two: @ID / @ID+1 are taken / not taken on every visit after the first of
+  each entry into the loop (the bottom test once rotated), @ID+2 / @ID+3 the same on the first visit (the guard).
+  `while (n > 0)` called 400 times, never with n <= 0, gives @ID+2 = 0 (no zero-trip exit), @ID+3 = 400.
+  Every branch has the four counter numbers reserved; a branch that is not a loop test leaves the last two unused.
+- The test's branch record (SUB 0) has EXTRA 1. There is no SUB 1 record in the database.
+
+How c2 reads that (cl 17.00 x86-code c2 VAs; the x64-code c2's are where its LgZtripTest1 copy, 102a6d9d.., has them):
+
+- LgZtripTest1, profile flag 2 (510256ee..51025733): a SUB 1 record for the head test (PogoLookupBranchInfoFromData)
+  allows the rotation; without one, the test's own record (PogoLookupBranchInfo) with EXTRA 0 and a live status
+  (PogoBranchStatusIsLive: 0 or 1) refuses it.
+- When it rotates, PogoProbeZeroTripTest(func, jcc, copy) sets the original test's PROBEINFO sub to 1 (it becomes the
+  guard, reading @ID+2 / @ID+3) and, with no SUB 1 record, adds one (PogoAddBranchStatus) with the test's status.
+- PogoLoopRecogDone then calls PogoFgCheckZeroTripTestsAndCalls (50f7c3b0): a guard (sub 1) gets EXTRA 1 on its
+  record; a test with EXTRA 1 that was not rotated gets @ID+2 / @ID+3 added into @ID / @ID+1, so its counts are again
+  every visit. It drops the profile (PogoProbedTupleMismatch) when a probed branch has no record, or when it has a
+  first-visit counter but not the matching later-visit one.
+
+`fill` now does the same: it walks the first flow graph depth first, and a block that a retreating arc enters (a loop
+header, the block LgZtripTest1 copies) has its probed test's executions split into those that arrive from outside the
+loop (first visits) and the rest; it writes the four counters and sets EXTRA 1 on the test's record. A loop c2 then
+rotates reads them as a real profile's; one it does not (a `do`-`while`, inline assembly in the head, a test that does
+not leave the loop) has them folded back by c2 as above, so its counts are what `fill` gave before. The status and
+`countslog` lines say what was given:
+
+```
+# c2force 0 applied _wsum counts: 1 loop test(s) given an instrumented build's zero-trip counts and record (fill)
+# c2force counts _wsum filled: loop test L4 @1 first 500/500 later 500/500
+```
+
+(entry 1000, the test even: of the 1000 entries 500 leave at once, and of the 1000 later visits 500 leave.) Inlined
+helpers' copies are marked the same, also without `fill` on the function's line (their counters are always filled).
+
+Keys for a loop test:
+
+- `L<line>=T/F` on the test: the weights of both the first and the later visits.
+- `@ID+2=N @ID+3=N` with `fill`: the first visits' own taken / not-taken weights, i.e. how often the loop is skipped.
+  cn.c's `while (n > 0)` (`countslog`: `branch L4#1 @1,@2 ... taken->L5`, the taken arc leaves the loop) with
+  `counts wsum entry=1000 fill @3=9 @4=1` gives `loop test L4 @1 first 900/100 later 100/100`: nine entries in ten
+  skip the loop.
+- `bi@ID.0=0:0:0` (EXTRA 0): the instrumented build did not have the loop rotated; `fill` leaves the test as an
+  ordinary branch and c2 keeps the loop as written (with its `jmp` back). `bi@ID.0=0:0:1` is what `fill` gives anyway.
+- `bi@ID.1=0:0` (a SUB 1 record): also allows the rotation (LgZtripTest1's first lookup). This was the
+  MSVC-2012-Decomp session's workaround before `fill` gave the records; it is not what a real database holds.
+  Without `fill`, a hand-written line that has a loop rotated must also give the four counters, or the guard's
+  counts are derived (or the line is refused as inconsistent).
+
+The IDs are the `countslog` ones (`branch L4#1 @1,@2`: ID 1). On MSVC-2012-Decomp's evaluatezero.cpp the three
+`ZeroFbv` copies' fills are back to `rep movsd`, and `fill` marks 7 loop tests (3 in the function, L20 @21, L25 @29
+and L402 @3769, and 4 in inlined copies). The MSVC-2012-Decomp session reported that a SUB 1 record on L20#1 or L402#1 made
+c2 drop the profile; on the committed source, with the tracer of 2026-12-19, it does not (each alone, both, and a SUB 1
+record on every one of the function's 453 branches, in two lines, all keep the profile on).
+
 ### Inlined helpers
 
 c2 inlines before it reads the function, and an inlined copy gets its own profile context from PogoCreateCallSite:
@@ -3651,9 +3717,10 @@ no record, so the callee is not inlined by the profile, which is what a real pro
 training run never called. With a real database (`countslog` in a /LTCG:PGO link) the point does nothing.
 
 Measured on MSVC-2012-Decomp's committed src/lglobopt/evaluatezero.cpp (LgoEvaluateZero, x86 code, its flags,
-`counts:entry=1000 fill`): 3837 counters, the switch filled, 18 inlined helper copies filled (42 counters), the profile
-on at the layout; the function, one 12,874-byte piece unforced, becomes 7,030 bytes hot and 5,987 cold (7,342 / 6,346
-with `frame:align=on`). The MSVC-2012-Decomp prototype (the profile flag patched on at PogoCreateCallSite, entry
+`counts:entry=1000 fill`): 3837 counters, the switch filled, 18 inlined helper copies filled (50 counters), 7 loop
+tests marked, the profile on at the layout; the function, one 12,874-byte piece unforced, becomes 6,910 bytes hot and
+6,018 cold (7,166 / 6,318 with `frame:align=on`; the original's are 5,468 / 7,459), with the unforced compile's three
+`rep movsd`. Before the loop tests were marked (2026-12-18): 7,030 / 5,987 (7,342 / 6,346), one `rep movsd`. The MSVC-2012-Decomp prototype (the profile flag patched on at PogoCreateCallSite, entry
 counts in the macros' place) gave 5,206 / 8,279 on its macro version here: it lets the switch's remainders always
 fall to the first cases, so more of the table's cases are cold.
 
@@ -3695,7 +3762,9 @@ Fields (x86-code c2; the x64-code c2's TLS words are mostly 0x38 or 0x3c higher,
   the whole-program passes, the inliner, NColMdDoFastRA, the epilog generator and PogoCgExamineCallGraph read it.
 - the profile context (TLS +0x10788): +0x18 the branch-record hash table (bucket count at +0x34), +0x1c the int64
   counter array, +0x20 the record words (counter number + 1, bit 29 on a call probe's two counters), +0x24 the
-  counter count. A branch record (0x18 bytes): +4 counter ID, +8 type, +0xc status, +0x10 sub, +0x14 extra.
+  counter count. A branch record (0x18 bytes): +4 counter ID, +8 type, +0xc status, +0x10 sub, +0x14 extra (1: a
+  loop test the instrumented build probed as rotated). A branch PROBEINFO: +0 its context, +4 type 0x13, +8 counter
+  ID, +0x10 the record's type, +0x14 sub (its counters are ID + 2 * sub; 1 on a rotated loop's guard).
 - TLS +0x10708 "annotated": set by PogoDecorateFG only when the function has no loops to find (TLS +0xdce8 == 0);
   otherwise PogoLoopRecogDone (from LgBuildLoopGraph) sets it after the zero-trip tests. Setting it early is the
   classic way to get `inconsistent` on any function with a rotated loop.
@@ -3709,8 +3778,9 @@ BLOCK +0x190 (x64-code c2 +0xd0) and ARC +0x18 hold the 64-bit counts that block
 the hot/cold decisions read.
 
 So flag 2 plus counts is not enough; a compile also needs: the master flag from read time (the reader's shapes), the
-value tables, a branch record per branch (with the zero-trip extra where the instrumented build rotated a loop: the
-LgZtripTest1 reads only that, and refuses to rotate while a record says the branch is live), every counter the database would have (including the ones no tuple
+value tables, a branch record per branch (with the zero-trip extra on each loop test the instrumented build probed as
+rotated, and that test's first-visit counters: LgZtripTest1 reads only the records, and refuses to rotate while a
+record says the branch is live; "Loops" above), every counter the database would have (including the ones no tuple
 holds), nonzero record words, a database header, annotation deferred to loop recognition, and `speed`.
 
 ### Replaying a real profile
@@ -3725,7 +3795,9 @@ them differ. `REPLAY_ZTRIP=0` drops the zero-trip extras, to see what loop rotat
 tests/probes/counts17.py checks both: `counts ... fill` lines on both compilers (applied, the profile on at the layout,
 the code changed, the program's output unchanged; a line with no entry count refused), tests/data/c2f17/cn.c's switch
 (`fill` and `switch@L` keys, the range check's and the switch's counts as listed), its inlined helper (two copies
-filled; a `counts HELPER` line) and its ordinary inline candidate (point 9), and one generated program's replay.
+filled; a `counts HELPER` line), its ordinary inline candidate (point 9) and its loops (wsum rotated, with no `jmp`
+left, and kept as written with `bi@1.0=0:0:0`; zfill's `rep stosd`), one generated program's replay, and that
+program's loop tests: the records with EXTRA 1 in its real profile are the ones `fill` marks in a plain compile.
 
 `c2force17.functions` (the code diffs c2force prints and these checks count) and pgolayout_trace's image listing read
 jump tables as data: an instruction never starts on a relocation (an object's DIR32 / ADDR32NB, an image's base

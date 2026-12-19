@@ -1,4 +1,4 @@
-/* profile counts on switches and inlined helpers (docs/c2/c2force.md "Profile counts", tests/probes/counts17.py) */
+/* profile counts on switches, inlined helpers and loops (docs/c2/c2force.md "Profile counts", tests/probes/counts17.py) */
 #include <stdio.h>
 __declspec(noinline) int sw(int x, int *err) {   /* a jump table: c2's range check, then the table */
     int r;
@@ -40,9 +40,22 @@ __declspec(noinline) int usetw(int k, int *err) {   /* only an ordinary inline c
     if (r > 50) { *err += 1; r -= 50; }
     return r + twice(k);
 }
+__declspec(noinline) int wsum(const int *p, int n) {   /* a while loop: rotated (a guard, a bottom test) with a profile
+                                                        * only when its test's record says the instrumented build was */
+    int t = 0;
+    while (n > 0) { t += p[n]; n--; }
+    return t;
+}
+__declspec(noinline) void zfill(int *p, int n) {   /* a zero fill: rep stosd once rotated (LoptBlockMoveInit) */
+    int i;
+    for (i = 0; i < n; i++) p[i] = 0;
+}
 int main(int c, char **v) {
-    int a[64], i, e = 0, s = 0;
+    int a[64], z[64], i, e = 0, s = 0;
     for (i = 0; i < 64; i++) a[i] = (i * 37) & 63;
     for (i = 0; i < c * 40; i++) s += sw(i % 13, &e) + useh(a, 64, i) + usetw(i, &e);
+    for (i = 0; i < 64; i++) z[i] = i;
+    zfill(z, c * 9);
+    for (i = 0; i < 64; i++) s += z[i] + wsum(a, (i * c) & 63);
     printf("%d %d\n", s, e); return 0;
 }
