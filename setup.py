@@ -186,12 +186,16 @@ def traced_toolchain(vs):
     binsrc, bindst = tcpath(vs, "VC", "Bin"), os.path.join(tr, "VC", "Bin")
     if not os.path.isdir(bindst):
         shutil.copytree(binsrc, bindst, symlinks=False)
-    for sub in ("VC/INCLUDE", "VC/LIB", "SDK"):
+    for sub in ("VC/INCLUDE", "VC/LIB", "SDK", "Common7/IDE", "COMMON/MSDEV98/BIN"):
+        # VS2005/VS2003/VC6 layouts keep mspdb*.dll in Common7/IDE or COMMON/MSDEV98/BIN.
+        src = tcpath(vs, sub)
+        if sub in ("Common7/IDE", "COMMON/MSDEV98/BIN") and not os.path.isdir(src):
+            continue
         p = os.path.join(tr, sub)
         if not os.path.exists(p):
             os.makedirs(os.path.dirname(p), exist_ok=True)
             from c2build import link_dir
-            link_dir(tcpath(vs, sub), p)
+            link_dir(src, p)
     import c2trace
     patched = os.path.exists(os.path.join(bindst, "c2trace.dll")) and sha256(os.path.join(bindst, "c2.dll")) != C2_SHA256
     if not patched:
