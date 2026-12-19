@@ -1,4 +1,5 @@
-// frame alignment (docs/c2/c2force.md "Frame alignment"): tiny has no 8-byte local, dbl is aligned by c2 itself
+// frame alignment (docs/c2/c2force.md "Frame alignment"): tiny has no 8-byte local, dbl is aligned by c2 itself;
+// `pad`: two's arguments, return address and saved registers come to 20 bytes (one slot more), one's to 16 (none)
 #include <stdio.h>
 __declspec(noinline) int g(int *p, int *q) { return p[1] * 3 + q[2]; }
 __declspec(noinline) void h(double *a, double *b) { *a += *b / 8; }
@@ -16,9 +17,20 @@ __declspec(noinline) double dbl(double *p, int n)
     for (i = 0; i < n; i++) { a += p[i]; b *= p[i]; h(&a, &b); }
     return a + b;
 }
+__declspec(noinline) int two(int *p, int *q)
+{
+    int r = g(p, q);
+    return r + p[0] * q[1];
+}
+__declspec(noinline) int one(int *p, int k)
+{
+    int r = g(p, p);
+    return r + p[k];
+}
 int main(int c, char **v)
 {
     double d[5] = { 1.5, 2.25, 3, 0.5, 7 };
-    printf("%d %d %.6f\n", tiny(c, 7), tiny(-3, c + 40), dbl(d, 5));
+    int a[4] = { 3, c, 5, 7 }, b[4] = { 2, 9, c + 4, 1 };
+    printf("%d %d %.6f %d %d\n", tiny(c, 7), tiny(-3, c + 40), dbl(d, 5), two(a, b), one(b, c));
     return 0;
 }

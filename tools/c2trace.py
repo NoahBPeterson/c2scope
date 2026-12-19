@@ -4236,52 +4236,102 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
     if (log) cnlist(fn, f, tls, 1);
 }
 
-/* c2force frame alignment (cl 17.00 x86; docs/c2/c2force.md "Frame alignment"): `frame FUNC align on|off`, whether the
- * function gets the double-aligned frame (push ebp / mov ebp, esp / and esp, -8, locals from esp), forced where c2
- * decides it: MdmDetermineDoubleAlignAndFpo. Two points. 1, its entry (ecx: the FUNC): the hint bit of FUNC+0xc0 (the
- * one the whole-program call graph sets for a function whose callers or callees are aligned) is set for `on` and cleared
- * for `off`, which takes an `on` function past the tests for /Oy, speed and the rest. 2, after MdmCanDoubleAlign said
- * yes (ebx: the flags word, ebp-4 / -8 / -c: the three weights): c2's own answer is worked out for the report, and the
- * hint bit in ebx and the weights are set so its code takes the forced path. A function that never reaches point 2
- * cannot have the frame (no FPO: _alloca, setjmp, __try; or MdmCanDoubleAlign's no).
- * The cfg: fframe <hook id> <point> <hint bit> <tls: /Oy> <tls: optimising> <tls: speed> <tls: formals used> <global VA>. */
-static struct { int n, on; char func[FNMAX]; } daldir[256]; static int ndaldir, dalpoint[MAXHOOK], dalcur = -1, dalhint;
-static DWORD dalv[6];
+/* c2force frame alignment (cl 17.00 x86; docs/c2/c2force.md "Frame alignment"): `frame FUNC align on|off|pad`,
+ * whether the function gets the double-aligned frame (push ebp / mov ebp, esp / and esp, -8, locals from esp), forced
+ * where c2 decides it: MdmDetermineDoubleAlignAndFpo. Two points. 1, its entry (ecx: the FUNC): the hint bit of FUNC+0xc0
+ * (the one the whole-program call graph sets for a function whose callers or callees are aligned) is set for `on` and
+ * cleared for `off`, which takes an `on` function past the tests for /Oy, speed and the rest. 2, after
+ * MdmCanDoubleAlign said yes (ebx: the flags word, ebp-4 / -8 / -c: the three weights): c2's own answer is worked out
+ * for the report, and the hint bit in ebx and the weights are set so its code takes the forced path. A function that
+ * never reaches point 2 cannot have the frame (no FPO: _alloca, setjmp, __try; or MdmCanDoubleAlign's no).
+ * `pad` is c2's other aligned outcome, the one a whole-program link gives a function whose callers all keep the stack
+ * 8-aligned (CgFinalDoubleAlignDecision sets 0x400000 in its call-graph node's +0x104): no `and esp, -8`, the stack is
+ * taken as 8-aligned at entry (FUNC+0x4c = 8) and MdmFixFrameAlignment rounds the frame up to a multiple of 8 (one
+ * unused 4-byte slot: a larger `sub esp`, or push ecx / pop ecx). Points 1 and 2 act as for `off`, and four more do
+ * what the node bit does, without the bit (it would also reorder the stack parameters of the function and of every
+ * call to it, RdrEntry / RdrFunction, which a plain compile's other modules would not see): 3, in Lower where it reads
+ * the bit (edi: the FUNC): FUNC+0x4c = 8; 4, in StkSetStackAlignment after it stored 4 (esi: the FUNC): 8 again, and
+ * in edi, as the bit's path has it; 5, in MdmInsertEntryExit where it reads the bit (esi: the FUNC):
+ * MdmFixFrameAlignment is called (unless the frame is aligned at run time, FUNC+0x56 bit 0); 6, in
+ * MdmFixFrameAlignment where a function without 8-byte data (TLS word) goes on only when it has a call (FUNC+0xbc
+ * 0x4000) and its node has 0x200000 (a callee relies on the alignment; set on every caller of a 0x400000 function):
+ * eax, the node, becomes a node with that bit. So a forced `pad` rounds the frame of a function with 8-byte data or a
+ * call; one with neither is refused, as c2 never pads it.
+ * The cfg: fframe <hook id> <point> <hint bit> <tls: /Oy> <tls: optimising> <tls: speed> <tls: formals used> <global VA>
+ * [<MdmFixFrameAlignment VA> <tls: 8-byte data>]. */
+static struct { int n, mode; char func[FNMAX]; char own[64]; } daldir[256];   /* mode: 0 off, 1 on, 2 pad */
+static int ndaldir, dalpoint[MAXHOOK], dalcur = -1, dalhint;
+static DWORD dalv[8], dalnode[0x110 / 4];   /* dalnode: a call-graph node with only 0x200000 set (point 6) */
+static const char *DALMODE[] = { "off", "on", "pad" };
 static void dalload(char *line, int n) {
-    char fn[FNMAX], what[16], oo[8]; oo[0] = 0;
-    if (ndaldir >= 256 || sscanf(line, "frame %1023s %15s %7s", fn, what, oo) != 3 || strcmp(what, "align")
-        || (strcmp(oo, "on") && strcmp(oo, "off"))) {
-        out("# c2force %d bad (frame FUNC align on|off)\n", n); return;
-    }
-    daldir[ndaldir].n = n; daldir[ndaldir].on = !strcmp(oo, "on"); strcpy(daldir[ndaldir++].func, fn);
+    char fn[FNMAX], what[16], oo[8]; int m = 3; oo[0] = 0;
+    if (ndaldir < 256 && sscanf(line, "frame %1023s %15s %7s", fn, what, oo) == 3 && !strcmp(what, "align"))
+        for (m = 0; m < 3 && strcmp(oo, DALMODE[m]); m++) ;
+    if (m == 3) { out("# c2force %d bad (frame FUNC align on|off|pad)\n", n); return; }
+    daldir[ndaldir].n = n; daldir[ndaldir].mode = m; daldir[ndaldir].own[0] = 0; strcpy(daldir[ndaldir++].func, fn);
     out("# c2force %d directive frame %s align %s\n", n, fn, oo);
 }
+static int dalfind(DWORD func, char *fn, int size) {   /* the line for FUNC (its name in fn), or -1 */
+    DWORD sym = func ? rd(func) : 0; int q;
+    if (!sym || !rstr(rd(sym + CFNAME), fn, size)) return -1;
+    for (q = 0; q < ndaldir; q++)
+        if (!strcmp(daldir[q].func, fn) || (fn[0] == '_' && !strcmp(daldir[q].func, fn + 1))) return q;
+    return -1;
+}
 static void force_frame(int pt, Regs *r) {
-    char fn[1024]; int q; DWORD tls = tlsblock(), func = pt == 1 ? r->ecx : r->esi, sym, *f2;
+    char fn[1024]; int q; DWORD tls = tlsblock(), sym, *f2, node,
+        func = pt == 1 ? r->ecx : pt == 3 ? r->edi : pt == 6 ? r->edx : r->esi;
     if (!ndaldir || !tls || !func) return;
     f2 = (DWORD *)(func + 0xc0);
+    if (pt >= 3) {                                    /* `pad`: what the call-graph node's bit does */
+        if ((q = dalfind(func, fn, sizeof fn)) < 0 || daldir[q].mode != 2) return;
+        sym = rd(func); node = sym ? rd(sym + 0x5c) : 0;
+        if (node && (rd(node + 0x104) & 0x400000)) {  /* c2's own: its code does all of it */
+            if (pt == 5) out("# c2force %d same %s frame align pad (c2's own: pad, all callers aligned)\n", daldir[q].n, fn);
+            return;
+        }
+        if (pt == 3) *(DWORD *)(func + 0x4c) = 8;
+        else if (pt == 4) { *(DWORD *)(func + 0x4c) = 8; r->edi = 8; }
+        else if (pt == 6) {     /* only in the call made at point 5: the node's 0x200000, a callee relies on alignment */
+            if (!(node && (rd(node + 0x104) & 0x200000))) { dalnode[0x104 / 4] = 0x200000; r->eax = (DWORD)dalnode; }
+        } else if (rd(func + 0x56) & 1)
+            out("# c2force %d refused %s frame align pad (the frame is aligned at run time: %s)\n", daldir[q].n, fn,
+                (*f2 & 8) ? "a local's own alignment" : "and esp, -8");
+        else if (!rd(tls + dalv[7]) && !(rd(func + 0xbc) & 0x4000))
+            out("# c2force %d refused %s frame align pad (no 8-byte data and no call: nothing for c2 to keep aligned)\n",
+                daldir[q].n, fn);
+        else {
+            DWORD before = rd(func + 0x80);
+            ((void (__fastcall *)(DWORD))(dalv[6] + delta))(func);
+            out("# c2force %d applied %s frame align pad (c2's own: %s; %lu bytes added%s)\n", daldir[q].n, fn,
+                daldir[q].own[0] ? daldir[q].own : "off", (unsigned long)(rd(func + 0x80) - before),
+                rd(func + 0x80) == before ? ": the frame was a multiple of 8 already" : "");
+        }
+        return;
+    }
     if (pt == 1) {
         dalcur = -1;
-        sym = rd(func);
-        if (!sym || !rstr(rd(sym + CFNAME), fn, sizeof fn)) return;
-        for (q = 0; q < ndaldir; q++)
-            if (!strcmp(daldir[q].func, fn) || (fn[0] == '_' && !strcmp(daldir[q].func, fn + 1))) break;
-        if (q == ndaldir) return;
+        if ((q = dalfind(func, fn, sizeof fn)) < 0) return;
         if (*f2 & 8) {            /* the stack is aligned for a local already: c2 skips the decision */
-            out("# c2force %d %s %s frame align %s (the frame is aligned for a local's own alignment: not this decision)\n",
-                daldir[q].n, daldir[q].on ? "same" : "refused", fn, daldir[q].on ? "on" : "off");
+            if (daldir[q].mode != 2)
+                out("# c2force %d %s %s frame align %s (the frame is aligned for a local's own alignment: not this decision)\n",
+                    daldir[q].n, daldir[q].mode ? "same" : "refused", fn, DALMODE[daldir[q].mode]);
+            return;
+        }
+        if (daldir[q].mode == 2 && !dalv[6]) {
+            out("# c2force %d refused %s frame align pad (not ported to this build)\n", daldir[q].n, fn);
             return;
         }
         dalcur = q; dalhint = (*f2 & dalv[0]) != 0;
-        if (daldir[q].on) *f2 |= dalv[0]; else *f2 &= ~dalv[0];
-        out("# c2force %d entered %s frame align %s\n", daldir[q].n, fn, daldir[q].on ? "on" : "off");
+        if (daldir[q].mode == 1) *f2 |= dalv[0]; else *f2 &= ~dalv[0];
+        out("# c2force %d entered %s frame align %s\n", daldir[q].n, fn, DALMODE[daldir[q].mode]);
         return;
     }
     if (dalcur < 0) return;
     q = dalcur; dalcur = -1;
     {
         DWORD *w = (DWORD *)r->ebp, score = 3 * w[-1] + w[-2] + w[-3], x;
-        int gates, nat, later;
+        int gates, nat, later, on = daldir[q].mode == 1;
         sym = rd(func); x = sym ? rd(sym + 0x5c) : 0;
         gates = rd(tls + dalv[1]) && rd(tls + dalv[2]) && rd(tls + dalv[3]) && !rd(dalv[5] + delta)
                 && !(x && (rd(x + 0x104) & 0x400000));
@@ -4290,12 +4340,16 @@ static void force_frame(int pt, Regs *r) {
          * (it sets the hint and this function runs again when ebp is not wanted as a register): counted as c2's `on` */
         later = !nat && gates && !(r->ebx & 0x600) && score >= 0xf;
         nat |= later;
-        if (daldir[q].on) r->ebx |= dalv[0];
+        if (on) r->ebx |= dalv[0];
         else { r->ebx &= ~dalv[0]; w[-1] = w[-2] = w[-3] = 0; }
+        if (daldir[q].mode == 2) {    /* reported at point 5, with the slot; here only c2's own `on` is taken away */
+            if (nat) strcpy(daldir[q].own, later ? "on, left to register allocation" : "on");
+            return;
+        }
         out("# c2force %d %s %s frame align %s (c2's own: %s; score %lu%s)\n", daldir[q].n,
-            nat == daldir[q].on ? "same" : "applied", daldir[q].func, daldir[q].on ? "on" : "off",
-            later ? "left to register allocation" : nat ? "on" : "off", (unsigned long)score,
-            dalhint ? ", hint set" : gates ? "" : ", not weighed: no /Oy, no speed or not optimised");
+            nat == on ? "same" : "applied", daldir[q].func, DALMODE[on],
+            later ? "left to register allocation" : nat ? "on" : x && (rd(x + 0x104) & 0x400000) && !dalhint ? "pad" : "off",
+            (unsigned long)score, dalhint ? ", hint set" : gates ? "" : ", not weighed: no /Oy, no speed or not optimised");
     }
 }
 
@@ -5714,7 +5768,7 @@ static void install(BYTE *base) {
             }
         } else if (!strcmp(a, "fframe")) {         /* c2force frame alignment (cl 17.00 x86) */
             int id, q, pt = 0;
-            if (sscanf(line, "fframe %d %d %lx %lx %lx %lx %lx %lx", &id, &pt, dalv, dalv + 1, dalv + 2, dalv + 3, dalv + 4, dalv + 5) == 8)
+            if (sscanf(line, "fframe %d %d %lx %lx %lx %lx %lx %lx %lx %lx", &id, &pt, dalv, dalv + 1, dalv + 2, dalv + 3, dalv + 4, dalv + 5, dalv + 6, dalv + 7) >= 8)
                 for (q = 0; q < nhooks; q++) if (hooks[q].id == id) dalpoint[q] = pt;
         } else if (!strcmp(a, "fspeed")) {         /* c2force size or speed (cl 17.00) */
             char l1[32]; int id, q;
@@ -6833,7 +6887,12 @@ def force_hooks(img, hooks, fhooks, ff):
                                for p in np["points"]]
     ap = force_point("frame")       # frame alignment (cl 17.00 x86): only with a frame line
     if ap and re.search(r"(?m)^\s*frame\s", open(ff, errors="replace").read()):
-        fhooks = fhooks + [dict(parse_hook(img, ap[0]), fframe=[1] + ap[2:]), dict(parse_hook(img, ap[1]), fframe=[2] + ap[2:])]
+        # [entry, after MdmCanDoubleAlign, hint bit, 4 TLS words, global(, `pad`: Lower's, StkSetStackAlignment's and
+        # MdmInsertEntryExit's points, MdmFixFrameAlignment, its call-graph test, the TLS word "8-byte data")]:
+        # points 1 and 2, and 3 to 6 for `pad` when ported
+        v = ap[2:8] + ap[11:12] + ap[13:14]
+        fhooks = fhooks + [dict(parse_hook(img, at), fframe=[k + 1] + v)
+                           for k, at in enumerate(ap[:2] + (ap[8:11] + ap[12:13] if len(ap) >= 14 else []))]
     yp = force_point("layout")      # block layout (cl 17.00): only with a layout / blocks line
     if yp and re.search(r"(?m)^\s*(?:layout|blocks)\s", open(ff, errors="replace").read()):
         yh = parse_hook(img, yp[0])

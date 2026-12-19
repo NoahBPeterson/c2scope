@@ -3,7 +3,8 @@
 # t.cpp, s.cpp, p.c and their drivers. Runs once, whatever C2_BUILD is, when the two traced toolchains are set up.
 import concurrent.futures as _cf, json as _json, re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 
-# (source, function, --force lines, the status each must have, cl flags more, compilers: 86 / 64 / both)
+# (source, function, --force lines, the status each must have, cl flags more, compilers: 86 / 64 / both[, False: the
+# code must not change])
 _F17 = [
     ("p.c", "classify", ["layout:0,2,4,6,7,3/1,5"], "applied", "", 0),
     ("p.c", "classify", ["speed:off"], "applied", "", 0),
@@ -11,6 +12,9 @@ _F17 = [
     ("al.cpp", "tiny", ["frame:align=on"], "applied", "/O2 /Oy", 86),
     ("al.cpp", "tiny", ["frame:align=on"], "applied", "/O1", 86),
     ("al.cpp", "dbl", ["frame:align=off"], "applied", "/O2 /Oy", 86),
+    ("al.cpp", "two", ["frame:align=pad"], "applied", "/O2 /Oy", 86),
+    ("al.cpp", "one", ["frame:align=pad"], "applied", "/O1 /Oy-", 86),
+    ("al.cpp", "one", ["frame:align=pad"], "applied", "/O2 /Oy", 86, False),
     ("f.cpp", "tm", ["layout:0,2,3,1"], "applied", "", 0),
     ("f.cpp", "tm", ["layout:*/1"], "applied", "", 0),
     ("f.cpp", "cm", ["layout:0,4,5,6,1,2,3,7,8,9"], "applied", "", 86),
@@ -55,7 +59,7 @@ _F17 = [
 
 
 def _f17(job):
-    c2, (src, fn, force, want, flags, only) = job
+    c2, (src, fn, force, want, flags, only) = job[0], job[1][:6]
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
     drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp") else os.path.join(D, "drv%s.cpp" % src[0])
@@ -78,8 +82,10 @@ def c2force17_tests():
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):
-            check("c2force17 %s %s %s: applied, code changed, same output" % (c, t[1], " ".join(t[2])),
-                  (got, n > 0, same), (t[3], True, True))
+            moves = t[6] if len(t) > 6 else True
+            check("c2force17 %s %s %s: applied, code %s, same output" % (c, t[1], " ".join(t[2]),
+                                                                       "changed" if moves else "unchanged"),
+                  (got, n > 0, same), (t[3], moves, True))
 
 
 c2force17_tests()
