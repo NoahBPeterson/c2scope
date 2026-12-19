@@ -6362,18 +6362,35 @@ def obj_func64(obj, fname):
 
 
 def orig_rows64(path):
-    """Rows (offset, key) of an original listing file (`+0x0000  mov  qword ptr [rsp + 8], rbx` per line), in
-    x64check.listing's spelling: [rip ...] -> [rip], a direct call -> call <target>."""
-    rows = []
+    """Rows (offset, key) of an original listing file (`+0x0000  mov  qword ptr [rsp + 8], rbx` per line, or the
+    orig.s form `VA mnemonic operands`), in x64check.listing's spelling: [rip ...] -> [rip], a direct call -> call <target>."""
+    rows, base, absl = [], None, []
     for ln in open(path, errors="replace"):
         m = re.match(r"\s*(\+0x[0-9a-f]+)\s+(\S+)\s*(.*?)\s*$", ln)
         if not m:
+            # the orig.s form (AGENTS.md): 'VA  mnemonic  operands' (absolute addresses, jump targets absolute):
+            # offsets from the first VA, in-function targets as +0xOFF, others <target> (x64check.listing's spelling;
+            # before, no row was read from such a file, the slot walk got an empty original and raised IndexError)
+            m2 = re.match(r"\s*(?:0x)?([0-9a-fA-F]{6,}):?\s+([a-z][\w.]*)\s*(.*?)\s*$", ln)
+            if m2:
+                absl.append((int(m2.group(1), 16), m2.group(2), re.sub(r"\s+", " ", m2.group(3))))
             continue
         mn, ops = m.group(2), re.sub(r"\s+", " ", m.group(3))
         ops = re.sub(r"\[rip[^\]]*\]", "[rip]", ops)
         if mn == "call" and not re.search(r"\[|^r\w+$", ops):
             ops = "<target>"
         rows.append((m.group(1), (mn + " " + ops).strip()))
+    if not rows and absl:
+        base = absl[0][0]
+        end = absl[-1][0] + 16
+        for va, mn, ops in absl:
+            ops = re.sub(r"\[rip[^\]]*\]", "[rip]", ops)
+            if (mn == "call" or mn.startswith("j")) and re.fullmatch(r"0x[0-9a-f]+", ops):
+                t = int(ops, 16)
+                ops = "+0x%x" % (t - base) if base <= t < end else "<target>"
+            elif mn == "call" and not re.search(r"\[|^r\w+$", ops):
+                ops = "<target>"
+            rows.append(("+0x%04x" % (va - base), (mn + " " + ops).strip()))
     return rows
 
 

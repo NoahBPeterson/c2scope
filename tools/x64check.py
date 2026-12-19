@@ -242,7 +242,7 @@ def check(pe, va, size, src, flags, warn_clean=False, full_diff=None):
     """Compile src (a path) under flags and compare with the function at va. -> dict(status=match / no match /
     does not build, flags, errors, differing_instructions, diff)."""
     res = dict(address="0x%x" % va, flags=list(flags))
-    with tempfile.TemporaryDirectory(prefix="x64check") as t:
+    with tempfile.TemporaryDirectory(prefix="x64check", ignore_cleanup_errors=True) as t:
         cpp, obj = os.path.join(t, "candidate.cpp"), os.path.join(t, "candidate.obj")
         shutil.copy(src, cpp)
         rc, out = run_cl(BASE_FLAGS + list(flags) + (["/W3"] if warn_clean else ["/W0"]) + ["/Fo" + obj,
