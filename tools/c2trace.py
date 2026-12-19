@@ -6481,6 +6481,55 @@ def force_hooks(img, hooks, fhooks, ff):
     return fhooks
 
 
+PCH_HEAD = "#include <atomic>\n"
+_PCH = {}
+_IMAGES = {}
+
+
+def atomic_pch(cl, src):
+    """['/Yuatomic', '/Fp<pch>'] for a source whose first line is `#include <atomic>` (generated drafts that
+    start with it: parsing <atomic> was ~0.29 s of a ~0.37 s x64 compile; c2 sees the same IL), or [] (no PCH: another first
+    line, /Zi, /GL, /Y.. already given, a compile server configured, or the PCH did not build). The header is
+    precompiled once per flag set and toolchain in the temp directory (a stable path: it is part of ccache's key),
+    written under a temporary name and moved in, so parallel processes never read a half-written PCH."""
+    import hashlib
+    try:
+        with open(src, errors="replace") as fh:
+            if fh.read(len(PCH_HEAD) + 1).replace("\r\n", "\n")[:len(PCH_HEAD)] != PCH_HEAD:
+                return []
+    except OSError:
+        return []
+    if any(a[:3].upper() in ("/ZI", "/Z7", "/GL", "-ZI", "-Z7", "-GL") or a[:2] in ("/Y", "-Y") for a in cl):
+        return []
+    if os.environ.get("C2TRACE_REMOTE") != "0" and (os.environ.get("C2TRACE_REMOTE") or _remote_clients()):
+        return []
+    key = (tuple(cl), TRACE)
+    if key in _PCH:
+        return _PCH[key]
+    d = os.path.join(tempfile.gettempdir(), "c2trace_pch_" + hashlib.md5(repr(key).encode()).hexdigest()[:12])
+    pch = os.path.join(d, "atomic.pch")
+    if not os.path.exists(pch):
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, "atomic.%d.pch" % os.getpid())
+        cpp = os.path.join(d, "pch_%d.cpp" % os.getpid())
+        with open(cpp, "w", newline="\n") as fh:
+            fh.write(PCH_HEAD)
+        rc, _out = run_tool(["/nologo", "/c", "/O2"] + list(cl) + [
+            "/Ycatomic", "/Fp" + tmp, "/Fo" + os.path.join(d, "pch_%d.obj" % os.getpid()), cpp])
+        if rc == 0 and os.path.exists(tmp):
+            try:
+                os.replace(tmp, pch)
+            except OSError:              # another process moved its copy in first
+                pass
+        for x in (tmp, cpp, os.path.join(d, "pch_%d.obj" % os.getpid())):
+            try:
+                os.remove(x)
+            except OSError:
+                pass
+    _PCH[key] = ["/Yuatomic", "/Fp" + pch] if os.path.exists(pch) else []
+    return _PCH[key]
+
+
 def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None, force=None):
     """Compile src with the traced c2; returns (img, hooks, rc, cl output, raw log text).
     Relative `src` and `keep` paths are taken against the caller's cwd (resolved here, before anything runs elsewhere).
@@ -6493,10 +6542,17 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         # keep directory per call with only c2trace.cfg in it (the stray b/k_wm_b000.. at the repository root)
         sys.exit("c2trace: %s: no such source file" % src)
     keep = keep_path(keep) if keep else keep
-    if open(os.path.join(TBIN, "c2.dll"), "rb").read() == open(ORIG_C2, "rb").read() or \
-            not os.path.exists(os.path.join(TBIN, "c2trace.dll")):
+    if (TBIN, ORIG_C2) not in _IMAGES and (
+            open(os.path.join(TBIN, "c2.dll"), "rb").read() == open(ORIG_C2, "rb").read() or
+            not os.path.exists(os.path.join(TBIN, "c2trace.dll"))):
         sys.exit("traced toolchain not installed: uv run tools/c2trace.py install")
-    img = Image("c2")
+    _IMAGES[(TBIN, ORIG_C2)] = True     # checked once per process (two whole DLLs read and compared each time)
+    # one Image per process and build: reading c2.dll and its index was ~0.1 s of every traced compile (realize
+    # compiles up to 80 variants in one process); parse_hook only reads it
+    ik = (c2build.name(), ORIG_C2)
+    img = _IMAGES.get(ik)
+    if img is None:
+        img = _IMAGES[ik] = Image("c2")
     hooks = [parse_hook(img, h) for h in hook_texts]
     ff = force_file(force)
     fhooks = hooks
@@ -6516,8 +6572,9 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
     asm, obj = os.path.join(d, stem + ".asm"), os.path.join(d, stem + ".obj")
     pdb = [] if any(a[:3] in ("/Fd", "-Fd") for a in cl) else ["/Fd" + os.path.join(d, stem + ".pdb")]
     # ^ with /Zi every compile would otherwise share vcNN.pdb in the cwd: parallel sweeps then fail with C1033
-    args = ["/nologo", "/c", "/O2"] + cl + pdb + ["/FAsc", "/Fa" + asm, "/Fo" + obj, os.path.abspath(src)]
     ltcg_mode = os.environ.get("C2TRACE_LTCG", "") not in ("", "0")   # the code /LTCG generates (c2fltcg.py)
+    yu = atomic_pch(cl, src) if not ff and not ltcg_mode else []
+    args = ["/nologo", "/c", "/O2"] + cl + pdb + ["/FAsc", "/Fa" + asm, "/Fo" + obj] + yu + [os.path.abspath(src)]
     if ltcg_mode:
         import c2fltcg
         args = ["LTCG", c2fltcg.prepare(src, cl)["dir"]] + args + [open(os.environ["C2TRACE_LTCG_CONV"]).read()
@@ -6560,6 +6617,11 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         rc, out = r or \
             run_tool(args, extra_env=dict({"C2TRACE_CFG": msvc.winpath(cfg), "C2TRACE_LOG": msvc.winpath(log)},
                                           **({"C2FORCE": msvc.winpath(ff)} if ff else {})))
+        if yu and rc != 0:              # the precompiled header refused (C2859 / C1083 ..): the plain compile decides
+            if os.path.exists(log):
+                os.remove(log)
+            rc, out = run_tool([a for a in args if a not in yu],
+                               extra_env={"C2TRACE_CFG": msvc.winpath(cfg), "C2TRACE_LOG": msvc.winpath(log)})
         if os.path.exists(log) and rc >= 0 and _log_ended(log):
             # a compile killed by a signal (rc < 0) left a partial log: not a result; nor a log without the DLL's
             # closing `# end seq` line (its process killed with the caller's: a truncated 5 MB of 100 MB was cached

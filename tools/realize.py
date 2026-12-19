@@ -3793,7 +3793,10 @@ class X64Ctx:
         t = self.text
         for s_, e_, r in sorted(edits, key=lambda x: (x[0], x[1]), reverse=True):
             t = t[:s_] + r + t[e_:]
-        open(p, "w").write(self.prelude + t)
+        # a text that starts with `#include <atomic>` keeps it first: c2trace then compiles it on the precompiled
+        # header (atomic_pch, ~0.17 s instead of ~0.43 s a variant); the prelude's lines still come before the rest
+        h = c2trace.PCH_HEAD if t.startswith(getattr(c2trace, "PCH_HEAD", "\0")) else ""
+        open(p, "w").write(h + self.prelude + t[len(h):])
         return self.N.NRun(p, self.qfunc, self.cl, os.path.join(d, "r")), p
 
     def text_lines(self, b):
