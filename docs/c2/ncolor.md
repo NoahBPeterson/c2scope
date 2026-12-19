@@ -421,11 +421,24 @@ rest is processed as a new region; the STORE probe's R+0x24 / R+0x28 are the reg
   outside the window; store before / load after), `NColAddWindowToRegAvail(victim.reg, begin, end)`,
   `NColNewTupleRangesFromWindow(begin, end, L, R, &benefit)`; returns the victim's register, converted
   with `NColDesiredReg` if the size differs.
-* `NColSearchForRegionWithGap` (0x10071950) **[C for the head, rest skimmed]**: expands the useable
-  BV to all aliases; scans **all** lifetimes 1..f6b8 not flagged folded (L+0x4c & 1), all their
-  regions with R+0x1c in that set whose window [R+0x2c, R+0x30] (or a range, once the owner is fully
-  processed) contains [begin, end] and that have no def and no use inside it; hot zones flagged by
-  `NColZoneIsProblematic` are excluded; keeps the cheapest (initial best = 0x7fffffff).
+* `NColSearchForRegionWithGap` (0x10071950) **[C, from a whole-body decompilation (MSVC-2012-Decomp PR #170,
+  src/ncolor/gapsearch.cpp, 88% of the instructions, not byte-exact)]**: the victim rule.
+  * *Who is considered:* every lifetime 1..f6b8 without L+0x4c & 1 (folded), each of its regions whose R+0x1c is in
+    the useable set widened to all overlapping registers. Without L+0x4c & 0x100, R+0x2c < first and R+0x30 > last
+    must hold; either way one range of R (+0x10) must contain [first, last]. No def (R+0x14) or use (R+0x18) of R
+    in the window; if first and last are in one block, no instruction there may read an overlapping register
+    (`FindSrcRegInterf`). A register narrower than the size asked for needs the other parts of `NColDesiredReg`'s
+    wide register free over the window (`NColFindFirstOverlappingAvailRegion`); their ranges limit the gap.
+  * *The gap [lo, hi]:* lo = the last appearance (L+0x1c) at or before first, + 1, else R+0x2c; moved behind any
+    loop that ends before first. hi = the next appearance - 1, else R+0x30. Both are then cut to contiguous ranges
+    of R.
+  * *Cost:* the sum of `1 << f674[def]` (1 << depth, not 1 << 2*depth) over the defs in L+0x14 that are not in the
+    L+0x20 set, reach first (`NColPointReachesPoint`), and have no later def at or before first in the same block or
+    in a block that post-dominates theirs. With a single def and no L+0x4c & 8: -1 if `NColEasyRecalc`; 0 if
+    `NColCanRecalc`, `NColShouldRecalc` and `NColLoadCanBeRecalcd` all hold.
+  * *Choice, in order:* (1) a gap with lo < zone first and hi > zone last beats one without (zone = B+0xb4 of
+    first's block; 0 / 0 when there is none or `NColZoneIsProblematic`); (2) the lower cost; (3) the larger
+    hi - lo. On a full tie the first found stays (initial best cost 0x7fffffff).
 * `NColSeparateProcessedRegion` (0x100c7a20; ecx = L, edx = R, stack: next, nRanges) **[C]**: keeps in R
   `NColRangesToMinTupleRegions(L, f668, n, 1)` (0x100c7bb0, read: 4.9), R's ranges minus those
   (`NColSubtractRangesFromTupRegions` 0x100c8860) become, if `NColFillInRangesAppears` finds an appearance in them,
@@ -829,7 +842,8 @@ region with the useable set), 0x10068877 (register per region), 0x100ca950 (regi
   instructions (`NColStartAvailability`, `NColTerminateAvailability`) was not read.
 * `NColBestCoverage`: cluster growth across blocks is described from a partial reading; the exact
   cost of entry/exit edges is not pinned down.
-* `NColSearchForRegionWithGap`: victim cost function not read past the head (not modelled: 4.9).
+* `NColSearchForRegionWithGap`: the victim rule is read (4.5) from a decompiled body that is not byte-exact yet; not
+  modelled (4.9).
 * `NColMdCanReplaceCandWithMem` (0x100cb900, a switch on the opcode) and `ItfKilledInRange`, `NColBuildHotZones`: not
   read (4.9, 12.6).
 * `NColBuildSpillAvoid` / TLS+0xf688 and `NColSelectPhysregToMakeAvail`: only callee lists seen.
