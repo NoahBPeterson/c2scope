@@ -436,7 +436,7 @@ original).
 
 ### 6.3 Which locals take a parameter's home (cl 17.00 x64; probe `tests/probes/slots17home.py`, source `tests/data/slots17home/`)
 
-Question (a retail x64 game Ff55807): why does the original put `v_lh3` in p3 (a3's home, 0x98) while ours puts it in p0?
+Question (Fallout 4 0x1406e7170): why does the original put `v_lh3` in p3 (a3's home, 0x98) while ours puts it in p0?
 The packer's steps, as traced (`c2trace.py slots --c2 17.00`; the model is exact on every probe) **[C]**:
 
 1. **Param colours are made in the element order, not the parameter order.** The four colours (the real parameters and
@@ -467,16 +467,16 @@ The packer's steps, as traced (`c2trace.py slots --c2 17.00`; the model is exact
    rule 4). A /GS function without a buffer is unchanged (`gs_nobuf`).
 5. **Callee-saved saves are not elements.** A save the prologue shrink-wraps (`mov [rsp+N], rbx` after an early exit)
    goes, after the packing, into the **lowest free home**, one register per home in register-number order (rbx, rbp,
-   rsi, rdi, r12..r15); the rest go into the frame above the packed locals (a retail x64 game Ff55807: `rbx` in p0 = 0x80, `rsi`
+   rsi, rdi, r12..r15); the rest go into the frame above the packed locals (Fallout 4 0x1406e7170: `rbx` in p0 = 0x80, `rsi`
    and `rbp` at 0x50 / 0x58). A function that saves `rbp, rsi, rdi` with nothing in the homes puts them in p0, p1, p2
    (`sw1`: [rsp+48], 56, 64); with a local in p0, in p1, p2, p3 (`sw2`). So **where the save lands tells which homes
    the original left empty**: rbx at p0 means no local took p0.
 
-**Ff55807.** Ours: `v_lh3` (8 bytes, 4 uses) is visited first, `a0`'s home is free (the lift copies `a0` into
+**0x1406e7170.** Ours: `v_lh3` (8 bytes, 4 uses) is visited first, `a0`'s home is free (the lift copies `a0` into
 `v1009` at entry and passes the copy to the calls, so `a0` has no use as an argument), so it takes p0; `v_lh1` p1,
 `v_lh2` p2; the save of rbx lands in the only free home, p3 (0x98). The original has rbx in p0, so p0 was empty after
 the packing, and `v_lh3` in p3 after `v_lh1` (p1) and `v_lh2` (p2). Two source properties give exactly that **[C]**:
-- `a0` is passed to the calls itself (`FUN_xbcd354(a0, ...)`, `FUN_xd2e564(a0 + 8, ...)`: the original has `mov r15, rcx`
+- `a0` is passed to the calls itself (`FUN_1406e7360(a0, ...)`, `FUN_1406c09e0(a0 + 8, ...)`: the original has `mov r15, rcx`
   and `mov rcx, r15` in the loop), not through a copy variable: its set is full, p0 is refused to every local and left
   empty for rbx. Alone this gives `v_lh3` p1, `v_lh1` p2, `v_lh2` p3 (1 of 4 elements right).
 - `v_lh1` and `v_lh2` are smaller than `v_lh3`: 4 bytes (an `int`, a key whose address is passed), so they are visited

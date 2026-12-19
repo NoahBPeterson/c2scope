@@ -672,7 +672,7 @@ Commutative intrinsics are sorted too, by the same call. A node outside the OPAD
 (an intrinsic) is looked up by its intrinsic number (+0x48) in `Intrin_attrs` (0x102e7678, 24-byte entries, filled
 at load: all zero in the file); flag `0x800000` set takes the MscMergeSort at 0x100ac143 (OptLeftWeightTree
 0x100ac054 -> 0x100ac264). Their weights follow the instruction formula (OPARG 0x50d: +0x17, OPINTRINSIC 0x553:
-+0x5d; a peer's measurement on a retail x64 game). Traced (2026-11-28, `sites`, one function each): `_mm_and_ps`,
++0x5d; a peer's measurement on Fallout 4). Traced (2026-11-28, `sites`, one function each): `_mm_and_ps`,
 `_mm_or_ps`, `_mm_and_si128`, `_mm_add_ps`, `_mm_mul_ps` give an OPINTRINSIC sort in pass 1 and 2; `_mm_sub_ps`
 and `_mm_andnot_ps` give none. **[C]**
 

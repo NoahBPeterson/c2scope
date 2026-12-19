@@ -451,7 +451,7 @@ def setup(argv):
     ap.add_argument("--sal", default=d.get("sal", os.path.join(mb, "sal")), help="directory holding a sal.h for SDK 6.0A headers")
     a = ap.parse_args(argv)
     if t is None:
-        sys.exit("setup is for non-default builds: pass --c2 13.10 (the 14.00 toolchain is set up by release/setup.py)")
+        sys.exit("setup is for non-default builds: pass --c2 13.10 (the 14.00 toolchain is set up by setup.py)")
     c2 = tcpath(a.src, "bin", "c2.dll")
     if not os.path.isfile(c2):
         sys.exit("no %s" % c2)

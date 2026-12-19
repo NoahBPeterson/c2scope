@@ -915,7 +915,7 @@ RESIDUAL_CLASSES = ("frame", "frame-kind", "icount", "layout", "order", "registe
 
 def rest_kinds(ours, orig, fname=None):
     """What kind of difference is left between a listing and the original's when no directive (or none that
-    applied) explains it, each with the tool to use (release/AGENTS.md's cannot-force table): frame size, frame kind,
+    applied) explains it, each with the tool to use (AGENTS.md's cannot-force table): frame size, frame kind,
     instructions on one side only (instruction selection, a dead store, a hoisted value, a spill split), block layout
     (jumps to other targets), register reads, issue order, displacements, alignment pads. -> [line]."""
     return [x for _, x in residual(ours, orig, fname)]

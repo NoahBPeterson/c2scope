@@ -6273,6 +6273,8 @@ def local_refused():
     icount and effectmine (and tools that import it) refuse while a server is configured, unless local compiles were
     asked for: --allow-local (any tool: c2build takes it from the command line) = EFFECTMINE_ALLOW_LOCAL=1, C2S_OFF=1,
     or C2TRACE_REMOTE=0 (no server tried at all). The release never refuses: local wine is its normal path."""
+    if os.environ.get("EFFECTMINE_ALLOW_LOCAL") != "1" and os.environ.get("C2S_OFF") != "1":
+        return remote_configured()
     return False
 
 

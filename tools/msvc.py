@@ -266,9 +266,58 @@ def ensure_wine(e):
             start_keeper(e)
 
 
+def run_remote(args):
+    """A plain (untraced) cl compile on the c2s server, with this build's -trace compiler directory there and no
+    trace config, so its c2trace.dll stays idle (docs/c2/remote.md: the patched c2.dll's code is the stock one's).
+    -> (rc, text), or None to compile here (MSVC_REMOTE=0 or C2TRACE_REMOTE=0, no client, declined, server down)."""
+    if os.environ.get("MSVC_REMOTE") == "0" or os.environ.get("C2TRACE_REMOTE") == "0":
+        return None
+    client = ROOT / "tools" / "remote" / "c2s_client.py"
+    if not client.is_file():
+        return None
+    import time
+    wp = lambda q: "Z:" + os.path.abspath(q).replace("/", "\\")
+    w = []
+    for a in args:
+        if a[:2] in ("/I", "-I") and len(a) > 2 and a[2] != "{":
+            a = "/I" + wp(a[2:])
+        elif a[:3] in ("/Fa", "/Fo", "/Fp") and len(a) > 3:
+            a = a[:3] + wp(a[3:])
+        elif a[:1] not in "/-" or os.path.isfile(a):
+            a = wp(a)
+        if a[:2] == "/E" and a not in ("/E", "/EP"):
+            a = "-" + a[1:]
+        w.append(a)
+    # the -trace directory's name as c2trace.TRACE has it: a build table's c2-<build>-trace, else (14.00) vs2005-trace
+    # (2026-11-27: c2-14.00-trace was sent for the default build; the server refused every such compile)
+    # (BUILD: the toolchain this process compiles with locally, not C2_BUILD as it may have been set since)
+    b = BUILD if BUILD is not None else c2build.name()
+    trace_dir = c2build.toolchain(True, b) if b != c2build.DEFAULT else str(ROOT / "work" / "toolchain" / "vs2005-trace")
+    e = dict(os.environ, MB_RC_TC=os.path.basename(trace_dir), MB_RC_PLAIN="1")
+    for k in ("MB_RC_TRACE_CFG", "MB_RC_TRACE_LOG"):
+        e.pop(k, None)
+    for attempt in range(40):                          # 75: every slot there is busy
+        p = subprocess.run([sys.executable, str(client)] + w, env=e, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, errors="replace")
+        if p.returncode != 75:
+            break
+        time.sleep(0.5 + 0.1 * attempt)
+    if p.returncode in (75, 76) or "Traceback (most recent call last)" in p.stderr:   # a client crash: compile here
+        if os.environ.get("MSVC_REMOTE_DEBUG"):
+            sys.stderr.write("msvc: remote compile declined (%d)\n%s" % (p.returncode, (p.stdout + p.stderr)[-800:]))
+        return None
+    return p.returncode, p.stdout + p.stderr
+
+
 def run(tool, args, capture=False, timeout=None):
     """timeout (seconds): a compile still running then is killed and fails with rc -9 (2026-11-25: one cl.exe under
     wine ran 2 hours and held a 19,000-function run)"""
+    r = run_remote(args) if tool == "cl" else None  # cl goes to the c2s server first when one is up
+    if r is not None:
+        if capture:
+            return r
+        sys.stdout.write(r[1])
+        return r[0]
     e = env()
     ensure_wine(e)
     with tempfile.TemporaryFile() as out:

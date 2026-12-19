@@ -959,7 +959,7 @@ class Lifter:
         op0 = self.ins[k].operands[0] if self.ins[k].operands else None
         if not nstack and op0 is not None and op0.type == X.X86_OP_MEM and op0.mem.base:
             # `call [r9 + 0x18]`: the argument register holding the callee's vtable is the call's address, not an
-            # argument (cl puts the vptr in the first free one after the arguments: F0c23ef passed it as a
+            # argument (cl puts the vptr in the first free one after the arguments: 0x1425004f0 passed it as a
             # 4th argument, `mov r9, r10` the original does not have)
             b = canon(self.md.reg_name(op0.mem.base))
             if b in ARGR and ARGR.index(b) < arity and ARGR.index(b) > 0:
@@ -1176,7 +1176,7 @@ class Lifter:
                 raise Unsupported("TLS index load")
             self.tls_skip |= {q, k, j}
             self.tls_base.add(j)
-            # `mov c, [b + e*8]; mov r, SECREL(v); add c, r`: c = &v (F68e096: a thread variable saved, set and
+            # `mov c, [b + e*8]; mov r, SECREL(v); add c, r`: c = &v (0x140b38fb0: a thread variable saved, set and
             # restored through the pointer)
             c = canon(self.md.reg_name(ins[j].operands[0].reg))
             for q2 in range(j + 1, min(j + 14, len(ins))):
@@ -2288,7 +2288,7 @@ class Lifter:
                         # a jmp to a block that is only a jcc: that jcc tests THIS path's flags, not those of the
                         # instruction before it in memory (`dec ebp; test ebp, ebp; jmp J` with J: `jg top` shared
                         # with `test r15d, r15d` falling into it: a loop whose two arms each test their own counter,
-                        # Fcb0e59). The jcc is duplicated here with these flags, then on to its fall-through.
+                        # 0x1419e57d0). The jcc is duplicated here with these flags, then on to its fall-through.
                         jb = self.bstart.get(tgt.imm)
                         jx = self.bl[jb][0] if jb is not None and len(self.bl[jb]) == 1 else None
                         ji = self.ins[jx] if jx is not None else None
@@ -2790,7 +2790,7 @@ class Lifter:
             # `lea r, [x + x*2]` is cl's `x * 3` (x*5, x*9: an index times a 24/40/72-byte element). Lifted as a
             # shift and an add, cl compiled it back as a 32-bit add (`mov eax, ecx; add rax, rax; add eax, ecx`);
             # a peer session's stepper `mulfold` undid it per line. A reading, not the default: 8 functions
-            # with the lea, 7 equal, 1 worse (Ff0bccb 125 -> 130) as the default. 2026-12-05
+            # with the lea, 7 equal, 1 worse (0x140031f30 125 -> 130) as the default. 2026-12-05
             ct = "1004" if ty == "2004" else ty
             xv = "%s:%s" % (self.var_read(k, canon(base)), ty)
             if m.disp:
@@ -3517,7 +3517,7 @@ def make_emitter(il, params, ret):
                             n = self.copies[n]
                         return n
                     if mo and mo.group(1) != a0 and root(mo.group(1)) == root(a0):
-                        a0 = mo.group(1)            # `this` passed through a copy of the vptr's base (F0c23ef)
+                        a0 = mo.group(1)            # `this` passed through a copy of the vptr's base (0x1425004f0)
                     if mo and mo.group(1) == a0 and disp % 8 == 0:
                         slot = disp // 8
                         cls = "vc%d" % len(self.prelude)
@@ -4050,7 +4050,7 @@ def retslots(text, img, va):
     a free function FUN_X_rv(...), the slot in rdx a member function of its rcx.
     Opt-in (opts retslot=1), not a default variant: on 150 open functions of a retail cl 17.00 x64 game that pass a
     return slot it gave no match, shape better 2 / worse 28 / same 113 (2026-11-27), and the frame packer still
-    visits the object by its uses like the plain local (Ff55807's home-slot order unchanged)."""
+    visits the object by its uses like the plain local (0x1406e7170's home-slot order unchanged)."""
     import frameinfo64
     lines = text.split("\n")
     decl = {}
@@ -4230,7 +4230,7 @@ def variants(img, va, size):
     if getattr(lf, "xadd_kept", False) and join_releases(text) != text:
         alts = alts + [dict(a, joinrel=1) for a in [{}] + alts]   # a kept xadd release: the join's release per arm
     alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
-    # 4 readings in 7% of 590 the x64 game near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
+    # 4 readings in 7% of 590 fo4 near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
     if lf.eh_help is not None:                   # the game has a C++ exception frame here: only an EH body can match
         alts = [dict(a, eh=m) for m in ("try", "swallow") for a in [{}] + alts]
         out, seen = [], set()

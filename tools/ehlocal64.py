@@ -11,7 +11,7 @@ destructor D (an out-of-line copy of the class's inline destructor). The lift's 
     struct LFrame { __int64 q[N]; ~LFrame() { ehdtor_D((__int64)this); } };
 
 cl then writes the cleanup funclet and the state table itself (calling its own copy of the destructor, which the
-checker takes for the original's: Fc8db16, F64509f). The inlined copy of D on the normal path (at each
+checker takes for the original's: 0x1425bd5a0, 0x141d344e0). The inlined copy of D on the normal path (at each
 point where ip2state leaves the object's state) is found by matching D's instructions there and its statements
 are dropped (lift2il64.MARKS gives each statement its instruction's address). Variants: the object at function
 scope, or in a block ending where its state ends (a block-scope local or a temporary, whose destruction comes

@@ -553,13 +553,13 @@ Two later passes decide per instruction **[C trace: `c2trace.py il --diff`]**:
 - A `mov qword/dword [m], imm` **while a register holds the same value** (an `xor ebp,ebp` live over the instruction)
   is *never* a store of a literal in the source (a literal qword zero store would be `mov [m], rbp`). It is (a) a
   store before the register's first definition, (b) a combined pair of narrower stores of the value (`a = 0; b = 0;`
-  with two zero definitions reaching them), or (c) a value the register form cannot express. a retail x64 game
-  Ff0ab54: the original's `mov qword [rsi+0x10], 0` is two adjacent `int` fields assigned 0
+  with two zero definitions reaching them), or (c) a value the register form cannot express. Fallout 4
+  0x140cc1870: the original's `mov qword [rsi+0x10], 0` is two adjacent `int` fields assigned 0
   (`*(int*)(p+16) = 0; *(int*)(p+20) = 0;`): **MATCH**; the lifter's `*(__int64*)(p+16) = 0` gives `mov [rsi+0x10], rbp`.
 - A zero that is **re-materialised as a fresh `xor r, r`** instead of a copy of the zero register is either an argument
   register (always, 7.3 step 1) or a def of a **1-byte web**: `unsigned char` / `bool` variable assigned 0. A 4-byte
   variable assigned 0 is `mov ecx, edi` (copy of the zero register, 2 bytes, same as `xor`; with REX a byte copy would
-  be longer). a retail x64 game F884e1f: the lifter declares the byte web `unsigned int v1097`; declared `unsigned char`
+  be longer). Fallout 4 0x141c40fd0: the lifter declares the byte web `unsigned int v1097`; declared `unsigned char`
   (reads `(unsigned char)v1097`) the def is `xor cl,cl` as in the original (`xor r8b,r8b`).
 - Nonzero constants are **never held in a register under /O2** (sum 0): `mov r14d, 7` followed by uses of `r14d` is
   proof that the value also appears in a 16-bit store or in a place that cannot take an immediate. Under /O1 a constant
@@ -588,5 +588,5 @@ The x86 builds' numbers of section 6 are not comparable: no benefit-minus-load, 
   arithmetic uses of a nonzero value there.
 - Why the store combiner picks the register with one definition and the immediate with two (7.3 step 3): the cause
   is an inference from `pair_one` / `pair_two`, not a read of `PpSsaCanCreatePackedConstLeafChainTable`.
-- a retail x64 game F884e1f is not matched: the byte web gets `xor cl,cl` where the original has `xor r8b,r8b` (see
+- Fallout 4 0x141c40fd0 is not matched: the byte web gets `xor cl,cl` where the original has `xor r8b,r8b` (see
   the report in port-1700.md section 14).

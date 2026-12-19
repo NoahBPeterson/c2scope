@@ -1085,7 +1085,7 @@ Measured (local wine, a cold cache per run, this laptop under other sessions' lo
   /Oy-), which no directive changes. A `reg VAR ebp` refused `reserved` or not reached in a function whose own
   prologue sets up ebp says ebp is the frame pointer there (_regAvail has no ebp: no web can get it).
 - `outside these choices` / `still N from the original`: rest_kinds names what is left, each with its tool (the
-  cannot-force table of release/AGENTS.md): frame size (`sub esp, N` differs: slotwant `--diag` / `--want`,
+  cannot-force table of AGENTS.md): frame size (`sub esp, N` differs: slotwant `--diag` / `--want`,
   csplit / cjoin), frame kind (ebp frame on one side), instructions on one side only (icount.py; realize.py edit
   `keep:VAR` for a dead store; a spill split: regs / rasim), block layout (aligned jumps to other targets: `c2trace.py
   il --diff`, `--derive flow`, `merges --pairs`), issue order (schedwant), register reads (regmap, rasim, `c2trace.py

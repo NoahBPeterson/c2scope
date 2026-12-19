@@ -73,11 +73,11 @@ original).
 `lift2il64.py bench`, `lbench64.py run` and `regfix64.py` take `--laptop`: the lifting stays local, the compiles and
 compares go to a Windows machine through `tools/laptop64.py` (one upload per chunk of 120 functions, its own worker
 pool there; lint off and /W0 as the local bench). The client reads its connection settings from
-`a local config file`; nothing about the machine is in the tools. laptop64.py is optional: without it, `--laptop`
+a local config file; nothing about the machine is in the tools. laptop64.py is optional: without it, `--laptop`
 stops with a message and every tool runs on the local x64check. Rows carry the same metrics as the local path
 (edits, shape, mapcost; regfix64 also needs `regpairs`, which laptop64 computes the same way as x64metrics).
 
-Two more backends of the same runner, picked by environment: `LAPTOP64_LOCAL` (the compile kit directory) with
+Two more backends of the same runner, picked by environment: `LAPTOP64_LOCAL` (the f4check kit directory) with
 `LAPTOP64_MSVC_ROOT` (a VS2012 unpack) runs it here under Wine; `LAPTOP64_POD` (`user@host:port`, with
 `LAPTOP64_POD_KEY` and `LAPTOP64_POD_ROOT`) runs it on a Linux box over ssh that holds the kit, the unpack and the
 game image. For a whole-list bench, run lbench64 itself on that box in many small shards (`xargs -P <cores>`), so
@@ -147,11 +147,11 @@ constructor, so it comes back through the hidden pointer) and its reads as `x.v`
 a retail x64 game that pass a return slot: no match either way, shape better 2 / worse 28 / same 113, 7 compile
 errors (a later use outside the declaring block; `FUN_X_rv` clashing with the function itself). It is therefore
 opt-in, not a default variant. The frame packer visits the object by its uses exactly like the plain local, so a
-home-slot order like Ff55807's (the local the original places after a callee-saved save) is not explained by the
+home-slot order like 0x1406e7170's (the local the original places after a callee-saved save) is not explained by the
 return slot alone. It is two other things (slots.md 6.3): the lift copies a parameter into a variable at entry
 (`v1009 = a0`) and passes the copy, which leaves the parameter's home free for a local where the original's
 parameter (passed to the calls itself) refuses every local; and a local the original has smaller (4 bytes) is visited
-before an 8-byte one. Ff55807 reproduces the original's whole frame with `a0` in place of `v1009` and `int` for
+before an 8-byte one. 0x1406e7170 reproduces the original's whole frame with `a0` in place of `v1009` and `int` for
 the two out-parameter locals.
 
 ## Parameter copies, out-parameter sizes, `or r, -1`
@@ -163,7 +163,7 @@ the two out-parameter locals.
   are call arguments (slots.md 6.3); the copy frees the home for a local. 300 functions: shape better 14 / worse 16.
 - opts `outsize`: a local whose address is only passed to calls is typed by the callee's first store through that
   pointer (1 / 2 / 4 bytes; following register copies of it). The packer visits frame locals by size first.
-Ff55807 with pcopy and its two out locals declared int: frame 4 of 4 at the original's offsets, 4 edits left (a
+0x1406e7170 with pcopy and its two out locals declared int: frame 4 of 4 at the original's offsets, 4 edits left (a
 callee-saved register for the second `lock xadd`'s -1: ebp in the original, eax here, also 1 byte of `test`).
 
 ## Interlocked decrement / increment
@@ -171,23 +171,23 @@ callee-saved register for the second `lock xadd`'s -1: ebp in the original, eax 
 `mov|or r, -1; lock xadd [m], r; dec r` (or `add r, -1`; r may be a copy of a hoisted -1) lifts as
 `r = _InterlockedDecrement(&m)`, and the `1 / xadd / inc` form as `_InterlockedIncrement` (opts `noxaddfuse` turns it
 off). That's cl's own expansion of the intrinsic. With the xadd's result as a variable of its own, the chain splits
-from the hoisted -1 and takes another register (port-1700.md 13). Ff55807 matched with it, plus the pcopy and
+from the hoisted -1 and takes another register (port-1700.md 13). 0x1406e7170 matched with it, plus the pcopy and
 `ret void` variants and its two out locals as int.
 
 ## Zero pairs, byte webs, submit-clean output
 
 - opts `zeropair` (a variant when the lift has a literal 8-byte zero store): `*(__int64*)(p+N) = 0` as two int zero
   stores. While a register holds a known 0, cl stores 0 through it (`mov [m], rbp`); `mov qword ptr [m], 0` is two
-  adjacent int zero stores combined late (immcand.md 7). Ff0ab54 matched with it.
+  adjacent int zero stores combined late (immcand.md 7). 0x140cc1870 matched with it.
 - opts `bytewebs` (a variant when a web qualifies; Lifter.byte_webs): a web whose every def writes a byte (8-bit
   destination, movzx from a byte) and whose every read is an 8-bit register read is declared unsigned char. Wider,
-  its zero def becomes `mov ecx, edi` instead of `xor cl, cl`. F884e1f matched with it.
+  its zero def becomes `mov ecx, edi` instead of `xor cl, cl`. 0x141c40fd0 matched with it.
 - Intrinsic casts are `(long*)`, not `(long volatile*)` (same code; volatile in a function body is refused at
   submit), and locals that are declared but never referenced are dropped (C4101 at /W3 is refused as Q11).
 
-## Intrinsics, packed doubles, big frames (the x64 game unsupported sweep)
+## Intrinsics, packed doubles, big frames (fo4 unsupported sweep)
 
-Of 95 functions in a 1,800-function the x64 game bench that did not lift, 71 lift now:
+Of 95 functions in a 1,800-function fo4 bench that did not lift, 71 lift now:
 - frames over a page: `mov eax, N; call __chkstk; sub rsp, rax` is the prologue's `sub rsp, N` (a big local)
 - `[rsp + frame]` read: `_ReturnAddress()`; lea of it: `_AddressOfReturnAddress()`
 - `rep stos{b,w,d,q}` / `rep movs*` (rdi / rcx / rsi dead after): `__stosd((unsigned long*)p, v, n)` and kin
@@ -206,16 +206,16 @@ Of 95 functions in a 1,800-function the x64 game bench that did not lift, 71 lif
   variables
 Bench (all 1,800 rerun): no match lost, shape better in 134 and worse in 60; none of the 71 match yet (nearest 5).
 Left: `new T[n]` (4), unaligned argument slots (4), computed TLS offsets (3), cpuid / bsf / ldmxcsr, one
-variable typed vector and float (F7920fc).
+variable typed vector and float (0x141aae600).
 
 ## Local widths, float mode (shape-gap survey)
 
-A survey of 399 the x64 game near-misses (shape > 6; norm rows aligned register-blind) found, besides allocation knock-on
+A survey of 399 fo4 near-misses (shape > 6; norm rows aligned register-blind) found, besides allocation knock-on
 (register copies, spills, frame size), two lifter causes:
 - an address-taken local was declared by its widest token, and `&local` (the `s0=&` lea) is a 1008 token: a slot
   only ever stored as int became `__int64`, and cl sign-extends into it (`movsxd` / `cdqe` where the original has
   `mov r32`). The address-of token no longer counts toward a local's width. Bench: shape better 230 / worse 19,
-  F5cb2a9 matches.
+  0x1411d90d0 matches.
 - float compares with no equality branch say nothing about /fp: fp_mode now returns "compare" and flag_sets tries
   /fp:fast as well (`comiss a, b; jb` is a < b under /fp:fast, but !(a >= b) under /fp:precise, so it is not
   evidence). Bench: shape better 147 / worse 0.
@@ -227,12 +227,12 @@ after storing them: volatile in the source, refused at submit.
 cl computes `new T[n]`'s size as `mov eax, sizeof(T); mul n; mov d, rax; cmovo d, -1` (count * size, -1 on
 overflow), and adds `add d, 8; cmovb d, -1` when T has a destructor (the array cookie). Lifter.new_size lifts the
 first as `d = newsizeS(n)`: a new-expression of an S-byte class whose operator new[] returns its argument, so cl
-emits the same sequence and the allocation after it (the x64 game's inlined MemoryManager: `if (g_state != 2) init(&mm,
-&g_state); Allocate(&mm, size, 0, 0)`) lifts as itself. Fd60db7 is then 2 edits off (a load scheduled above a
-store). The matcher takes the forms seen in the x64 game: the cmovo on rax itself or on a copy, the -1 loaded in between
-(`mov rax, -1` after the copy), unrelated instructions interleaved. Of the x64 game's 19,855 open functions 40 have the plain
+emits the same sequence and the allocation after it (fo4's inlined MemoryManager: `if (g_state != 2) init(&mm,
+&g_state); Allocate(&mm, size, 0, 0)`) lifts as itself. 0x1416b1780 is then 2 edits off (a load scheduled above a
+store). The matcher takes the forms seen in fo4: the cmovo on rax itself or on a copy, the -1 loaded in between
+(`mov rax, -1` after the copy), unrelated instructions interleaved. Of fo4's 19,855 open functions 40 have the plain
 form (34 lift now; the rest fail elsewhere) and 17 the cookie form. Where T has an inline constructor cl inlines
-its element loop with a biased pointer (`lea rcx, [rax + 2]` for F6266ce), which a lifted loop does not
+its element loop with a biased pointer (`lea rcx, [rax + 2]` for 0x141bd8de0), which a lifted loop does not
 reproduce: both that and the cookie form need T rebuilt (ctor from the loop body). The cookie form is not lifted: a probe (T with a ctor, a dtor and that operator new[], /O2 without /EH)
 gives the original's code exactly: size, inlined allocator, `test rax, rax` null check, the count stored as a
 dword at the block, the ctor loop inlined. Lifting it means rebuilding T (ctor from the loop body) and the class
@@ -392,7 +392,7 @@ Looked at and not fixed:
 
 - opts `layout`: `dupret` (a goto to a short tail ending in `return` becomes a copy of the tail: the source's early
   returns), `gotos` (no structuring, address order), `elseswap` (every if / else's arms swapped, condition negated).
-  Measured on 590 the x64 game near-misses (295 under 150 bytes, 295 mid): one of them beat the 4 usual readings in 41
+  Measured on 590 fo4 near-misses (295 under 150 bytes, 295 mid): one of them beat the 4 usual readings in 41
   (dupret 25, gotos 13, elseswap 3), best edits -0.8% overall, no match. dupret and gotos are appended to the
   variants; elseswap is opt-in.
 - a global read or written as a 16-byte vector (at a 16-aligned address) is declared
@@ -411,9 +411,9 @@ stores and arithmetic (register moves, loads and lea vary with the caller) and i
 Variants: function or block scope (the block ends with the last top-level statement before the state's end: a
 block-scope local or a temporary destroyed before the code after it), and the object's size (what the body touches,
 or the gap to the next used slot / the frame's end, less 0, 8 or 16 bytes).
-the x64 game: of 749 open EH functions, 175 destroy only frame locals; 37 qualify today, 4 match straight from the tool
-(F543488, F64509f, F99aec2, F4137cd: a functor {vtable, owner} on the stack around one call).
-Fc8db16 matched by hand: the temporary is the argument of an inlined base constructor
+fo4: of 749 open EH functions, 175 destroy only frame locals; 37 qualify today, 4 match straight from the tool
+(0x141d23770, 0x141d344e0, 0x141d34550, 0x141d345c0: a functor {vtable, owner} on the stack around one call).
+0x1425bd5a0 matched by hand: the temporary is the argument of an inlined base constructor
 (`base_init(this, f())`), which the tool does not write (7 edits). Not handled: several locals, try / catch, locals
 reached through a pointer in a slot ("framep"). tidy64 takes the result: a bare `{ }` block, the frame object as
 `struct Locals { fields; ~Locals() { .. } }` declared where the block declares it, and the ehdtor_ helpers tidied
@@ -479,7 +479,7 @@ other open functions (240 no-match, 60 that did not build, 60 that did not lift,
 bytes): no match won or lost, no new build failure, edits 15553 -> 15529, 8 closer and none further (bit slots 4,
 `keeptest` 2, `tailblock` 2).
 
-Bench note: the compile kit's diff compares instruction text, so a candidate can be no match with 0 differing rows (the
+Bench note: f4check's diff compares instruction text, so a candidate can be no match with 0 differing rows (the
 same instruction in another encoding: `cmp ax, imm16` as `66 3D iw` against cl's `66 83 F8 ib`, a longer jump, a
 rex prefix). Rank such a row by its byte-differing instructions (relocation and displacement fields masked) rather
 than as 0 edits. A "relocation target differs at +N" error when the code is a different length is the comparison

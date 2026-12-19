@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""ilexport.py VAS.txt OUT.jsonl [JOBS]: each function lifted to IL, with the facts ilcheck.py needs (nothing compiled).
+CORPUS=corpus file (default work/corpus/spore_hand.jsonl). A function that does not lift is listed with the reason."""
+import sys,os,json,re
+os.environ['MSVC_REMOTE']='0'; sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+from concurrent.futures import ProcessPoolExecutor
+CORPUS=os.environ.get('CORPUS','work/corpus/spore_hand.jsonl')
+def init(build):
+    global cm,w8_emit,lift2il,c,img,rows,X
+    os.environ['C2_BUILD']=build
+    import corpus as cm, w8_emit, lift2il
+    from capstone import x86 as X
+    c=cm.Corpus(CORPUS); img=w8_emit.Image(c.head['image']); rows={r['va']:r for r in c.rows}
+_C={}
+def callee(t,depth=0):
+    """(bytes its ret pops or None, it may write ecx, edx)"""
+    if t in _C: return _C[t]
+    _C[t]=(None,True,True)
+    pop=None; wc=wd=False; seen=set(); todo=[t]; n=0
+    while todo and n<3000:
+        a=todo.pop()
+        if a in seen: continue
+        for i in img.insns(a,16*40):
+            if i.address in seen: break
+            seen.add(i.address); n+=1
+            rs=[i.reg_name(x) for x in i.regs_access()[1]] if i.mnemonic!='nop' else []
+            wc|=any(x in('ecx','cx','cl','ch') for x in rs); wd|=any(x in('edx','dx','dl','dh') for x in rs)
+            if i.mnemonic=='call': wc=wd=True
+            if i.mnemonic.startswith('ret'): pop=i.operands[0].imm if i.operands else 0; break
+            if i.mnemonic=='jmp':
+                if i.operands[0].type==X.X86_OP_IMM: todo.append(i.operands[0].imm)
+                else: wc=wd=True
+                break
+            if i.mnemonic[0]=='j' and i.operands and i.operands[0].type==X.X86_OP_IMM: todo.append(i.operands[0].imm)
+            if i.mnemonic=='int3': break
+        else: todo.append(i.address+i.size) if a in seen and n else None
+    _C[t]=(pop,wc,wd); return _C[t]
+def one(v):
+    r=rows[v]; va=int(v,16); m=cm.unpack(r['mask']); w8_emit.MASKS={va:m}; o=dict(va=v,size=r['size'],status=r['status'],c2=r['c2'],od='/Od' in r['flags'].split())
+    ins=img.insns(va,r['size']); o['nins']=len(ins)
+    try:
+        if o['od']:
+            import il2c_od  # noqa: the /Od switches it sets
+        lf,il=lift2il.run_checked(img,va,r['size'],m,od=o['od'])
+    except lift2il.Unsupported as e: o['refused']=str(e)
+    except Exception as e: o['error']=repr(e)[:160]
+    if 'refused' in o or 'error' in o:
+        try:
+            lf=lift2il.Lifter(img,va,r['size'],m,partial=True); lf.od_ret,lf.strict=o['od'],0; il=lf.run()
+            o['unsup_at']=[l.split()[1] for l in il if 'UNSUP' in l]
+        except Exception as e: o['partial_error']=repr(e)[:100]
+        return o
+    o['il']=il; o['flow_bad']=[str(x)[:100] for x in lf.flow_bad][:3]
+    L=[]
+    for i in lf.ins:
+        t=i.operands[0].imm&0xffffffff if i.operands and i.operands[0].type==X.X86_OP_IMM and i.mnemonic[0] in 'jc' and i.mnemonic[:3]!='cmp' else None
+        e=[i.address,i.size,i.mnemonic,t]
+        if t is not None and (i.mnemonic=='call' or not(va<=t<va+r['size'])): e.append(callee(t))
+        L.append(e)
+    o['ins']=L; return o
+if __name__=='__main__':
+    V=open(sys.argv[1]).read().split(); J=int(sys.argv[3]) if len(sys.argv)>3 else 3
+    init('15.00'); b={}
+    for v in V:
+        if v in rows: b.setdefault('13.10' if str(rows[v]['c2']).startswith('13') else '15.00',[]).append(v)
+    with open(sys.argv[2],'w') as f:
+        for k,vs in b.items():
+            with ProcessPoolExecutor(J,initializer=init,initargs=(k,)) as ex:
+                for o in ex.map(one,vs,chunksize=8): f.write(json.dumps(o)+'\n')

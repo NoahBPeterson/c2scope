@@ -55,6 +55,6 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 - A change to those symkeys commands in symkeys.py has to be made in `crates/symkeys` too (the diff test fails
   otherwise). Text constants are in `crates/symkeys/src/text.rs`, generated from symkeys.py's tables.
 - If pyo3 cannot build (no Python on the machine), `cargo build --release --workspace --exclude c2scope-py` builds
-  the rest; release/setup.py does that by itself.
+  the rest; setup.py does that by itself.
 
 docs/c2/symkeys.md section 12 has the measured speedups.

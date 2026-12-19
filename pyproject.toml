@@ -8,3 +8,6 @@ dependencies = [
     "capstone==5.0.7",
     "pefile==2024.8.26",
 ]
+
+[project.optional-dependencies]
+ghidra = ["pyghidra==3.0.2"]   # tools/ghidra_analyze.py: uv run --extra ghidra tools/ghidra_analyze.py

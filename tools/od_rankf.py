@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rank candidate /Od slot names from a cl /FAs listing (vs2005-cpp's odslots companion).
+"""Rank candidate /Od slot names from a cl /FAs listing (odslots.py's companion).
 
 The /Od walk orders named automatics by a name hash (frame.md's /Od rules). This tool
 reads the list of `_name$ = -offset` lines a cl /FAs listing emits for a compiled probe

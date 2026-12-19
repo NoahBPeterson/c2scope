@@ -5,3 +5,6 @@ __pycache__/
 *.obj
 *.asm
 tools/c2rs/target/
+src/
+.DS_Store
+.claude/

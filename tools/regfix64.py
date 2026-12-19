@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """regfix64: a lifted function whose code is right but whose registers are not -> source edits that give the
-original's registers (the x64 allocator NColor, through vs2005-cpp's c2ncol / ncolsim / realize).
+original's registers (the x64 allocator NColor, through c2ncol / ncolsim / realize).
 
     python3 tools/regfix64.py VA --binary EXE [--index FILE] [--src FILE] [--flags /O2,/GS-,...] [--max-compiles 40]
                               [--work DIR]
