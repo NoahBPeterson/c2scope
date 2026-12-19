@@ -2078,6 +2078,8 @@
   }
  },
  "absent_functions": [
+  "LgoEvaluateZero",
+  "LoptRewriteUnfoldableCmp",
   "BuildLiveOnEntryAndExitSets",
   "FbvSetBit",
   "FgDFOReorderLoopRecog",

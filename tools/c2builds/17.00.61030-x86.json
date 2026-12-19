@@ -67,6 +67,18 @@
   "ffncol": "1"
  },
  "functions": {
+  "@LgoEvaluateZero@12": [
+   "67550",
+   7153,
+   "pdb",
+   "?LgoEvaluateZero@@YIXPAUtagBLOCK@@PAUtagBlkInfo@@PAUtagBV@@@Z"
+  ],
+  "@LoptRewriteUnfoldableCmp@12": [
+   "1d3590",
+   102,
+   "pdb",
+   "?LoptRewriteUnfoldableCmp@@YIXPAVTuple@@0PAUtagGOPTLIST@@@Z"
+  ],
   "@HandleCurrUncolorable@8": [
    "1c86b0",
    251,

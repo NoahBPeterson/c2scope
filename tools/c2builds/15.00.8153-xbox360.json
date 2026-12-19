@@ -692,6 +692,8 @@
  },
  "symkeys_sort_ret": "10b89a00",
  "absent_functions": [
+  "LgoEvaluateZero",
+  "LoptRewriteUnfoldableCmp",
   "AddStackElement",
   "AddrModes",
   "AlignmentWins",

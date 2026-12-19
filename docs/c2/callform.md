@@ -25,7 +25,7 @@ where the original spells `__imp_X`).
 
 | form | what | example |
 |---|---|---|
-| `call [reg] (slot N)` | memory-indirect, displacement / 8 = vtable entry | `call qword ptr [rax]` → slot 0 (the scalar-deleting dtor), `[r8 + 0x18]` → slot 3 |
+| `call [reg] (slot N)` | memory-indirect, displacement / pointer size = vtable entry | `call qword ptr [rax]` → slot 0 (the scalar-deleting dtor), `[r8 + 0x18]` → slot 3 |
 | `call [reg+d] (other)` | displacement that is not a vtable slot | base+index, not 8-aligned |
 | `call [rip] (thunk)` | rip-relative indirect: IAT thunks and function-pointer globals | `call [rip -> __imp_TlsGetValue]`, `[rip]` unresolved |
 | `direct` | a direct call, named or not | `call ?slowBlockFree@@QEAAXPEAXH@Z`, `call FUN_180507190` |
@@ -77,8 +77,9 @@ with the 121-byte residue confirmed as the allocator wall (§9.2), not structure
   map — printing the resolved name in parentheses; a pair whose sides resolve to
   one callee is marked *confirmed* instead of artifact, and a mangled destructor
   (`??1...`) is never treated as an artifact: it is a finding.
-- **Slot numbers assume 8-byte vtable entries** (x64). A non-8-aligned
-  displacement is reported raw, without a slot claim.
+- **Slot numbers divide by the pointer size:** 8 for x64, 4 for 32-bit x86. Without
+  `--ptr-size 4|8` it is read from each call (`dword ptr` 4, `qword ptr` 8), else 8.
+  A displacement that is not a multiple of it is reported raw, without a slot claim.
 - **Equal census does not prove equal structure** — two different blocks can call
   the same set. It is a discriminator (structure changed or not), not a proof of
   placement; follow a nonzero delta with the aligned diff and the address search

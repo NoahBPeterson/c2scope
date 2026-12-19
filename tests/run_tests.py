@@ -5,6 +5,7 @@ Each test compiles tests/data/*.cpp with the traced c2 (game flags /TP /MT /GS /
 number the tools report with the value measured when the tools were validated. A failure means the setup is
 wrong (another c2.dll, a wine problem) or a tool regressed.
 """
+import io
 import json, os, re, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(HERE, "tests", "data", "eh_helpers.cpp")
@@ -4502,6 +4503,20 @@ def build_table_names_tests():
 
 
 build_table_names_tests()
+
+
+def unittest_files_tests():
+    """tests/test_*.py: unittest files (contributors' tests, c2scope PRs #15-#17), each run as one check."""
+    import glob, unittest
+    for f in sorted(glob.glob(os.path.join(HERE, "tests", "test_*.py"))):
+        suite = unittest.defaultTestLoader.discover(os.path.dirname(f), pattern=os.path.basename(f),
+                                                    top_level_dir=os.path.dirname(f))
+        r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        bad = [str(t) for t, _ in r.failures + r.errors]
+        check("%s: all %d unittest cases pass" % (os.path.basename(f), r.testsRun), bad, [])
+
+
+unittest_files_tests()
 
 
 def unit_tests():

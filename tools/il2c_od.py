@@ -1035,11 +1035,20 @@ def selfcheck(src, flags="/Od /Ob1 /MD /Gy /TP /EHsc", only=()):
         d = bytes(sec["data"][off:off + msz] if msz else sec["data"][off:]).rstrip(b"\xcc")
         if not d:
             continue
+        # an unlinked object's call targets are placeholders (each one the next instruction, the function's own
+        # code): regcallee would read the rest of the function as the callee and invent register arguments for it
+        rc = os.environ.get("L2C_REGCALLEE")
+        os.environ["L2C_REGCALLEE"] = "0"
         try:
             text, _lf = il2c_lift.unit(_FakeImage(d, 0x401000), 0x401000, len(d), set(), flags=flags)
         except Exception as ex:
             out[nm] = "LIFT-ERR %s %s" % (type(ex).__name__, ex)
             continue
+        finally:
+            if rc is None:
+                os.environ.pop("L2C_REGCALLEE", None)
+            else:
+                os.environ["L2C_REGCALLEE"] = rc
         p = os.path.join(scratch, "gen_%s.cpp" % hashlib.md5(nm.encode()).hexdigest()[:8])
         # a lift that had a goto: its structured rewrites in order until one matches (lift2il.md "No goto")
         cands = [t_ for _n, t_ in getattr(_lf, "goto_variants", None) or getattr(_lf, "alt_variants", None) or []] or [text]

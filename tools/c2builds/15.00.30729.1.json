@@ -53,6 +53,12 @@
   "pas_ovl": "51254334"
  },
  "functions": {
+  "@LoptRewriteUnfoldableCmp@12": [
+   "65400",
+   102,
+   "pdb",
+   "?LoptRewriteUnfoldableCmp@@YIXPAUtagTUPLE@@0PAUtagGOPTLIST@@@Z"
+  ],
   "@HandleCurrUncolorable@8": [
    "30190",
    371,
@@ -2033,6 +2039,7 @@
   }
  },
  "absent_functions": [
+  "LgoEvaluateZero",
   "FgDFOReorderLoopRecogEx",
   "GetReg",
   "GoptOptimizeInstr",

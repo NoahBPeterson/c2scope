@@ -1367,6 +1367,8 @@
   "5": "b"
  },
  "absent_functions": [
+  "LgoEvaluateZero",
+  "LoptRewriteUnfoldableCmp",
   "AddStackElement",
   "AddrModes",
   "AlignmentWins",
