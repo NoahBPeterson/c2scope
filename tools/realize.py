@@ -3817,6 +3817,7 @@ class X64Ctx:
                 out += list(self.eqif())
             if "box" in fams or not self.a.constructs:
                 out += list(self.box())
+                out += list(self.unbox())
             if "fpleaf" in fams or not self.a.constructs:
                 out += list(self.fpleaf())
             if "store" in fams or (not self.a.constructs and (self.a.cmd == "edit" and not (self.a.from_ncol or
@@ -3896,6 +3897,21 @@ class X64Ctx:
             ed += [(B.toks[i][1], B.toks[i][2], "%s.rz_v" % v) for i in B.uses[v]]
             yield ("box", "%s held in a one-member struct (line %d)" % (v, self.line_of(B.toks[st][1])), ed)
 
+    def unbox(self):
+        """The box undone: `struct { T rz_v; } V` -> `T V`, `= { E }` -> `= E`, every `V.rz_v` -> `V`
+        (`bucket:V=int`). A caller that keeps box answers keeps a boxed V in list 0 / 1 ahead of every int
+        candidate: one boxed candidate held rbx where the original has it in r14."""
+        t, b, e = self.text, self.B.b, self.B.e
+        for m in re.finditer(r"struct\s*\{\s*([^{};]*?)\s+rz_v\s*;\s*\}\s*(\w+)", t[b:e]):
+            ty, v = m.group(1).strip(), m.group(2)
+            s_, e_ = b + m.start(), b + m.end()
+            ed = [(s_, e_, "%s %s" % (ty, v))]
+            mi = re.match(r"\s*=\s*\{\s*(.*?)\s*\}\s*;", t[e_:e], re.S)
+            if mi:
+                ed.append((e_ + mi.group(0).index("="), e_ + mi.group(0).rindex("}") + 1, "= " + mi.group(1)))
+            ed += [(b + u.start(), b + u.end(), v) for u in re.finditer(r"\b%s\s*\.\s*rz_v\b" % re.escape(v), t[b:e])]
+            yield ("unbox", "%s out of its one-member struct (line %d)" % (v, self.line_of(s_)), ed)
+
     def fpleaf(self):
         """`float rz_f = 0.0f; (void)rz_f;` before the body's first statement: a float leaf that the optimiser
         removes before code generation, but OtlScanFuncLeaves has already set FUNC+0xe4 & 0x80 ("uses floating
@@ -3946,7 +3962,7 @@ class X64Ctx:
             lines = self.text_lines(b)
             sel = [c for c in self.constructs()
                    if self.mentions(c, [v]) and any(self.line_of(s_) in lines for s_, _e, _r in c[2])
-                   and c[0] != "box"
+                   and c[0] not in ("box", "unbox")
                    and (c[0] not in ("eqif", "store") or re.match(r"(eqif |rz_keep\()%s\b" % re.escape(v), c[1]))]
             # a source line shared by several blocks (`if (m) { g(u); }` on one line, a for header): lines of B alone
             # first; on a line B shares with an earlier block the later positions, with a later block the earlier
@@ -3963,9 +3979,10 @@ class X64Ctx:
             fam = ("swap", "ordercalls", "split", "alias", "condsplit", "eqif", "wrap", "scopeend", "singleexit")
             return sorted([c for c in self.constructs() if c[0] in fam and self.mentions(c, f[1:3])],
                           key=lambda c: fam.index(c[0]))
-        if f[0] == "bucket":                     # bucket:V=..: the box of V
-            v = f[1].split("=")[0]
-            return [c for c in self.constructs() if c[0] == "box" and c[1].split()[0] == v]
+        if f[0] == "bucket":                     # bucket:V=..: the box of V (bucket:V=int: the unbox)
+            v, _, to = f[1].partition("=")
+            kind = "unbox" if to == "int" else "box"
+            return [c for c in self.constructs() if c[0] == kind and c[1].split()[0] == v]
         if f[0] == "fpflag":
             return [c for c in self.constructs() if c[0] == "fpleaf"]
         return []
@@ -4229,10 +4246,16 @@ def x64_pipeline(c, a):
             f = e.split(":")
             units.append(("%s:%s:%s:1" % (f[0], f[1], f[2]), int(f[3])) if f[0] in ("+app", "-app") else (e, 1))
         real = {}
+        # a box / unbox / order unit first, and at most 4 constructs a unit: one function spent all 30 compiles on
+        # the `touch` rewrites of answer 0's +app:v1015 (none realised it) and never built the box of v1020 that the
+        # answer also needed (alone it gives v1020=rbx, code-neutral)
+        eu = sorted(zip(ed, units), key=lambda x: x[1][0][:5] in ("+app:", "-app:"))   # ed and units stay aligned
+        ed, units = [x[0] for x in eu], [x[1] for x in eu]
         for u, _n in units:
             real[u] = []
-            for k in c.select(u):
-                if len(real[u]) >= 3 or any(v_ == "exact" and m_["shape"] == 0 for _k, m_, _g, v_ in real[u]):
+            for nk, k in enumerate(c.select(u)):
+                if len(real[u]) >= 3 or any(v_ == "exact" and m_["shape"] == 0 for _k, m_, _g, v_ in real[u]) or \
+                        nk >= 4:
                     break                    # realised (exactly and code-neutrally, or three times): the budget goes
                     #                          to the next unit and the combination
                 c.n += 1

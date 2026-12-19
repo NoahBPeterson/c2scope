@@ -35,7 +35,8 @@ usage: ncolsim.py prio   EXPORT.json [EXPORT.json ..]      the priority formula 
        ncolsim.py whatif EXPORT.json --func F EDIT [EDIT..] the registers after an edit, against the unedited run:
                                                            +app:VAR:B[:N] / -app:VAR:B[:N] (N more / fewer
                                                            appearances of VAR in block B), prio:VAR=P,
-                                                           bucket:VAR=local|global|aggr|const|N (another list),
+                                                           bucket:VAR=local|global|aggr|const|int|N (another list;
+                                                           int: a boxed int candidate back to the int lists),
                                                            split:VAR=T1[,T2..] / split:VAR@blocks (the candidate's
                                                            lifetime cut into pieces that each get their own
                                                            order-walk choice: what the original's allocator does
@@ -1752,6 +1753,22 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
     else:
         bk = buckets(f["cands"])
         order = sorted(range(len(f["cands"])), key=lambda i: (bk[i], -pr[i], f["cands"][i].get("index", i)))
+    # the priorities matter only through this order: one simulation per distinct order (need(): 2849 predictions on
+    # one function had 204 orders). The key holds the objects whose ids it names, so an id is never
+    # reused while its entry lives; a hit replays the last fold relist, leaving f's lists as a run would
+    memo = None
+    if watch is None:
+        fs0, ps0 = f.get("_foldsim"), f.get("prefs_src")
+        memo = (id(f["cands"]), id(st), id(fs0), id(ps0), prefs_of is not None,
+                tuple(sorted(walk_of(f))), tuple(order))
+        hit = _SIM_MEMO.get(memo)
+        if hit is not None and hit[0] is f["cands"] and hit[1] is st and hit[2] is fs0 and \
+                hit[5] is ps0:
+            if fs0 is not None:
+                fs0["order"] = [f["cands"][i].get("sym") for i in order]
+                _foldsim_relist(f, hit[4])
+            return dict(hit[3])
+    last = frozenset()                          # the fold set of the last relist (what a memo hit replays)
     got = {}
     done = {}                                   # root -> [[register, ranges]] (fold_extend)
     ext = "extend" in walk_of(f)
@@ -1770,6 +1787,7 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
         if fs is not None:
             if pending and c.get("sym") in pending:   # a fold made before changed its lists: rebuild them
                 _foldsim_relist(f, made)
+                last = frozenset(made)
                 pending = set()
             T = c.get("sym")
             if T in fc and c.get("ranges") and c.get("useable"):
@@ -1860,9 +1878,14 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
         restore_extra(av, extra)
         if c.get("prefwin"):
             pw_drop(pw, tuple(c["prefwin"]), hidden, ghost)
+    if memo is not None:
+        if len(_SIM_MEMO) > 4096:
+            _SIM_MEMO.clear()
+        _SIM_MEMO[memo] = (f["cands"], st, fs0, dict(got), last, ps0)
     return got
 
 
+_SIM_MEMO = {}
 CONST_ALU = ("add", "sub", "and", "or", "xor", "adc", "sbb", "cmp", "test", "imul")
 
 
@@ -2617,6 +2640,10 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
     stg = (g or f)["state"]
     singles = []
     ns = [n for n in (1, 2, 3, 4, 6, 8, 12) if n <= maxn]
+    try:
+        lists0 = lists_of(g or f)
+    except (Exception, SystemExit):
+        lists0 = {}
     for c in cands:
         v = short(c["name"])
         if not named(v) or not c.get("ranges") or prio(c, stg) is None:
@@ -2630,6 +2657,11 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
                     singles.append(["-app:%s:%d:%d" % (v, b, n)])
         if klass(c) == "int":
             singles.append(["bucket:%s=aggr" % v])
+            # the unbox: an int candidate in list 0 / 1 is a boxed one (`struct { T rz_v; } V`, an earlier realize
+            # answer a caller kept): back to the int lists. A boxed candidate took rbx ahead of every int and no
+            # appearance edit could move it
+            if lists0.get(c["name"], 3) < 2:
+                singles.append(["bucket:%s=int" % v])
     # a named LOCAL candidate's priority is nTuples - its length (no appearance term): the source lever is its live
     # range (declared / first used later or earlier, a copy nearer its uses). prio:V=N just past each neighbour of
     # the same register class within 8 (two float locals at 288 / 291 around a candidate at 290)
@@ -2692,6 +2724,13 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
             sum(wt.get(k, 1) for k, _b, _a in side)
     h0 = hits(base)
     boxes = []                       # every box that moves a register: a box alone rarely gives a wanted register
+    # an exchange of registers (a swap or a cycle: rbx / r15 / rsi / r12 in one function, rbx / r14 / rdi in
+    # another) has no single edit that gains: each one moves a wanted variable to a third register or moves a partner
+    # that is right (gain <= 0), so `near` stayed empty, the pairs saw only the boxes and need() gave nothing
+    # (0 answers for every such want). Kept for the pairs and as the last partial answers:
+    # weak = more wanted registers at a cost (gain <= 0), movers = a wanted variable moved without a hit (the first
+    # half of an exchange: A raised above B takes a third register until B is moved too)
+    weak, movers = [], []
     for ed in singles:               # (it shifts a whole run of callee-saved registers), two or three do (Ff602a7)
         r = score(ed)
         if r is None:
@@ -2706,11 +2745,29 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
             near.append((gain(got, side), cost(ed), len(side), ed, got, side))
         elif ed[0].startswith("bucket:") and got != base:
             boxes.append((gain(got, side), cost(ed), len(side), ed, got, side))
+        elif h > h0:
+            weak.append((gain(got, side), cost(ed), len(side), ed, got, side))
+        elif any(got.get(k) != base.get(k) for k in want):
+            moved = sum(got.get(k) != base.get(k) for k in want)
+            movers.append((moved - len(side), cost(ed), len(side), ed, got, side))
     key = lambda x: (-x[0], x[2], x[1])                                       # noqa: E731
-    near.sort(key=key)
+
+    def distinct(xs):
+        """xs sorted (key), one entry per predicted outcome (the cheapest edit of each): +app N = 1..12 in each
+        block mostly predict the same registers"""
+        seen, res = set(), []
+        for x in sorted(xs, key=key):
+            sig = tuple(sorted((k, v) for k, v in x[4].items() if named(k) or k in want))
+            if sig not in seen:
+                seen.add(sig)
+                res.append(x)
+        return res
+    near = distinct(near)
+    weak, movers, boxes = distinct(weak), distinct(movers), distinct(boxes)
     if pairs and not out:
         for k, top in ((2, 30), (3, 8)):
-            pool = near[:top] + [b for b in boxes if b not in near[:top]]
+            extra = weak[:top // 2] + movers[:top // 2] + (boxes if k == 2 else boxes[:top])
+            pool = near[:top] + [b for b in extra if b not in near[:top]]
             for xs in itertools.combinations(pool, k):
                 if _time.time() - t0 > budget:
                     break
@@ -2729,14 +2786,17 @@ def need(f, want, maxn=12, pairs=True, limit=12, partial=True, budget=120.0, mod
                     out.append((cost(ed), sum(wt.get(k, 1) for k, _b, _a in r[1]), ed, r[0], r[1]))
                 elif h > h0 and gain(r[0], r[1]) > 0:
                     near.append((gain(r[0], r[1]), cost(ed), len(r[1]), ed, r[0], r[1]))
+                elif h > h0:
+                    weak.append((gain(r[0], r[1]), cost(ed), len(r[1]), ed, r[0], r[1]))
             if out:
                 break
     out.sort(key=lambda x: (x[0], x[1], x[2]))
     res = [(ed, got, side) for _c, _n, ed, got, side in out[:limit]]
-    if not res and partial and near:
-        near.sort(key=key)
+    if not res and partial and (near or weak):
+        # the most wanted registers first (the caller keeps a variant only when its rows drop), then the gain
+        allp = sorted(near + weak, key=lambda x: (-hits(x[4]), -x[0], x[2], x[1]))
         seen = set()
-        for _h, _c, _n, ed, got, side in near:
+        for _h, _c, _n, ed, got, side in allp:
             t = tuple(sorted(ed))
             if t not in seen:
                 seen.add(t)
@@ -3018,7 +3078,24 @@ def _ops(t):
     return out
 
 
+_IL_PARSED = {}
+
+
 def il_parse(lines):
+    """The --il lines -> tuples in list order (see _il_parse). Cached per list object: need() parsed the same IL
+    about 0.4 times per prediction (lists_of, il_inputs: ~11 ms each); the tuples are read-only to every
+    caller, so the cached list is shared."""
+    hit = _IL_PARSED.get(id(lines))
+    if hit is not None and hit[0] is lines and hit[1] == len(lines):
+        return hit[2]
+    tups = _il_parse(lines)
+    if len(_IL_PARSED) > 32:
+        _IL_PARSED.clear()
+    _IL_PARSED[id(lines)] = (lines, len(lines), tups)
+    return tups
+
+
+def _il_parse(lines):
     """The --il lines -> tuples in list order: dict(n = tuple number (1-based, every tuple of the stream counts),
     kind 'B' / 'L' / 'K' / 'I', op, dst / src = [(leaf kind, text)], words = the tuple's raw words, leafwords)."""
     tups = []
@@ -3519,11 +3596,24 @@ def il_lists(f, tups=None):
     return out
 
 
+_LISTS = {}
+
+
 def lists_of(f):
     """The lists of a run: from the IL (il_lists) when the record has it, else the class from the IL of NColor's
     entry (NRun: `il_fn`) with the traced locality, else the traced-order inference."""
     if f.get("il"):
-        return il_lists(f)
+        # cached per IL, candidate list and state (each `bucket:` prediction of need() rebuilt them: ~17 ms); the
+        # caller edits its copy
+        k = (id(f["il"]), id(f["cands"]), id(f.get("state")), f.get("partlive"), f.get("defgap"), f.get("swlive"))
+        hit = _LISTS.get(k)
+        if hit is not None and hit[0] is f["il"] and hit[1] is f["cands"] and hit[2] is f.get("state"):
+            return dict(hit[3])
+        out = il_lists(f)
+        if len(_LISTS) > 64:
+            _LISTS.clear()
+        _LISTS[k] = (f["il"], f["cands"], f.get("state"), dict(out))
+        return out
     out = traced_lists(f)
     if f.get("il_fn"):
         tu = il_parse(f["il_fn"])
@@ -3620,7 +3710,8 @@ def bucket_edit(f, lists, e):
     if to.isdigit():
         return c["name"], int(to)
     base = 0 if cur < 2 else 2
-    return c["name"], dict(local=base, global_=base + 1, aggr=0 + (not loc), struct=0 + (not loc),
+    # int: a boxed int candidate unboxed (list 2 / 3 by locality; the constant-defined lists 4 / 5 are not known here)
+    return c["name"], dict(local=base, global_=base + 1, aggr=0 + (not loc), struct=0 + (not loc), int=2 + (not loc),
                            const=4 + (not loc))[to if to != "global" else "global_"]
 
 
@@ -5285,9 +5376,34 @@ def _foldsim_relist(f, made):
     """foldsim: the lists of every candidate with only the folds `made` (simulate's own decisions, in its order)."""
     fs = f["_foldsim"]
     use = fs["use"]
-    folds = [v for v in fs["folds"] if v[0] in made]
-    xf, _e, _m = il_apply_folds(fs["base"], folds, fs["order"], None, fs["tups"] if "foldaddr" in use else None)
-    _il_relist(f, fs["tups"], fs["x"], fs["base"], xf, use, True, pre=fs["pre"])
+    # the same folds in the same order on the same candidate list as the last relist: its lists are still in place
+    # (need(): most simulations start from no fold and end on the same fold set)
+    cur = (f["cands"], f.get("prefs_src"), frozenset(made), tuple(fs["order"] or ()))
+    last = fs.get("_cur")
+    if last is not None and last[0] is cur[0] and last[1] is cur[1] and last[2:] == cur[2:]:
+        return
+    # a relist done before for these folds and this order: its lists written back (the fold copies and preference
+    # sources are ~3 ms a relist; need() asks for a few hundred distinct ones thousands of times)
+    memo = fs.setdefault("_relists", {})
+    key = (id(cur[0]), cur[2], cur[3])
+    hit = memo.get(key)
+    ps = f.get("prefs_src")
+    if hit is not None and hit[0] is cur[0] and isinstance(ps, dict):
+        for c, (rg, ap, an) in zip(cur[0], hit[1]):
+            c["ranges"], c["apps"], c["anti_r"] = rg, ap, an
+        ps.clear()
+        ps.update(hit[2])
+        f.update(hit[3])
+    else:
+        folds = [v for v in fs["folds"] if v[0] in made]
+        xf, _e, _m = il_apply_folds(fs["base"], folds, fs["order"], None, fs["tups"] if "foldaddr" in use else None)
+        _il_relist(f, fs["tups"], fs["x"], fs["base"], xf, use, True, pre=fs["pre"])
+        if isinstance(f.get("prefs_src"), dict) and all("anti_r" in c for c in cur[0]):
+            if len(memo) > 2048:
+                memo.clear()
+            memo[key] = (cur[0], [(c.get("ranges"), c.get("apps"), c["anti_r"]) for c in cur[0]],
+                         dict(f["prefs_src"]), {k: f[k] for k in ("prefs_by_region",) if k in f})
+    fs["_cur"] = (f["cands"], f.get("prefs_src"), cur[2], cur[3])
 
 
 def _fold_ext(g, x, order):
