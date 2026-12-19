@@ -3385,7 +3385,7 @@ profile acts on c2 in a few places; each is set directly, in an ordinary compile
 | block order, hot and cold sections | `layout FUNC ORDER` (`blocks FUNC` lists the blocks) |
 | a function compiled for size or for speed | `speed FUNC on|off` |
 | calls inlined or not | `inline FUNC CALLEE[#k] yes|no` |
-| the double-aligned frame (`and esp, -8`) in a function with no 8-byte floating locals (x86) | `frame FUNC align on|off` |
+| the double-aligned frame (`and esp, -8`) in a function with no 8-byte floating locals, or the frame rounded up to a multiple of 8 (an unused 4-byte slot, `push ecx` / `pop ecx`) (x86) | `frame FUNC align on|off|pad` |
 | registers, spills, pop order | the ordinary kinds |
 
 **Layout.** ORDER names the blocks in their new order, separated by commas; `*` is every block not named, in its own
@@ -3407,7 +3407,7 @@ has a cold piece (the check cannot compare those yet). Several orders can give t
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.
 
-**Frame alignment** (x86 only; `--force frame:align=on|off`, 2026-12-18). `frame FUNC align on` gives the function
+**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19). `frame FUNC align on` gives the function
 the double-aligned frame: `push ebp / mov ebp, esp / and esp, -8`, locals addressed from esp, arguments from ebp.
 `off` takes it away. 475 functions of the x86-hosted c2.dll 17.00.61030 start that way, most of them with no `double`
 in sight. The decision is MdmDetermineDoubleAlignAndFpo (0x50e48f70 in the x86 compiler), which runs twice for a
@@ -3438,6 +3438,62 @@ Checked: `tiny` (two int arrays, tests/data/c2f17/al.cpp) gets `and esp, -8` at 
 the forced program prints the same; `dbl` (two doubles in a loop, aligned by c2 itself) loses it with `off`.
 MSVC-2012-Decomp's LgoEvaluateZero (0x1006d150), compiled `/O2 /Oy-`: the prologue matches the original's to the frame
 size, and 20% of its 3,353 instructions are the original's in order, from 6%.
+
+**The padded frame: `frame FUNC align pad`** (2026-12-19). c2 has a second aligned outcome: no `and esp, -8`, but
+the frame is rounded up so that the function's own stack arguments, the return address, the saved registers and the
+locals come to a multiple of 8. When they do not, one unused 4-byte slot is added: a `sub esp` 4 larger, or
+`push ecx` after the entry and `pop ecx` before the return when there is no `sub esp`. The MSVC-2012-Decomp session
+found this from c2.dll's own code: 721 of its functions under 600 bytes that make a call have an unused top slot, and
+86% of them reach a multiple of 8 that way; their notes read "reserves a stack slot it never uses". Their repro,
+compiled `/O1 /Oy-` with `/GL` and linked `/LTCG`, gives `Tuple::AppendSdsuDst` (two pointer arguments in registers,
+a call to a function with a `double` loop, called from a loop that has doubles too) the 22 bytes of the original at
+0x10181380: `push ecx / push esi / push edi ... pop edi / pop esi / pop ecx / ret`.
+
+Where c2 decides it (x86 compiler 17.00.61030, image base 0x50d60000):
+
+1. Only in a whole-program link. CgFinalDoubleAlignDecision (0x50e48750) walks the call graph, callers first. A
+   function all of whose callers are aligned already (their node info has bit 4: they have `and esp, -8` or are padded
+   themselves), and that has at least one such call edge marked bit 5 of +0x1c, gets 0x400000 in its node's +0x104
+   (and loses the "align yourself" bit 0x100000); each of its callers gets 0x200000 ("a callee relies on my
+   alignment"). CgRecursiveNodeDoubleAlign (0x50f1b130) does the same for recursion. In a plain `/c` compile none of
+   this runs, so a single compile never pads.
+2. Lower reads the bit (at 0x50dcd38e) and sets FUNC+0x4c, the stack alignment at entry, to 8; StkSetStackAlignment
+   (0x50e7c810) keeps the 8 instead of storing 4; MdmDetermineDoubleAlignAndFpo skips (at 0x50e49029) the weighing, so
+   no `and esp, -8` unless the hint bit is also set.
+3. MdmInsertEntryExit calls (at 0x50e7cfc9) MdmFixFrameAlignment (0x50ecb810) when the bit is set and the frame is not
+   aligned at run time (FUNC+0x56 bit 0). That function adds the sizes up from FUNC+0x4c's 8 and, when the sum is
+   4 mod 8, grows the frame (FUNC+0x80 and the `sub esp` operand) or inserts `push ecx` / `pop ecx`. It goes on only
+   for a function with 8-byte data (the TLS word +0x11368, set by MdmComputeReferenceWeights) or with a call
+   (FUNC+0xbc 0x4000) whose node has 0x200000. AppendSdsuDst is the second kind: node flags 0x600404.
+4. The bit also changes calls: RdrEntry and RdrFunction (at 0x50e8152a, 0x50eae084) may reorder the stack parameters of
+   a padded function and of every call to it (MscCanReorderParams), and MdmAlignCallTree (at 0x50dab4e0), run by Lower
+   for a function with 0x200000, keeps the stack 8-aligned at its calls to padded functions with stack arguments.
+
+`frame FUNC align pad` gives the function this outcome in a plain compile and under `/LTCG` alike. It does what the
+node bit does without setting it: at MdmDetermineDoubleAlignAndFpo it acts as `off` (no `and esp, -8`); in Lower
+and StkSetStackAlignment the stack alignment becomes 8; in MdmInsertEntryExit it calls MdmFixFrameAlignment itself;
+and inside that call a function without 8-byte data is treated as having a callee that relies on the alignment.
+Parameter order (step 4) is never changed, since other modules' calls would not follow. The events: `entered` twice
+(MdmDetermineDoubleAlignAndFpo), then `applied` with c2's own answer and the bytes added to the frame (0 when the sum
+is a multiple of 8 already; the code then usually does not change), `same` when c2 pads the function itself, or
+`refused` when the frame is aligned at run time (`__declspec(align)` locals) or the function has no 8-byte data and
+no call (c2 never pads one). `on` and `off` are unchanged; `off` does not take away the pad c2 gives a function in a
+whole-program link, as it never did. Table key `force.frame`, after the eight words above: the points in Lower,
+StkSetStackAlignment and MdmInsertEntryExit, MdmFixFrameAlignment, its node test (0x50ecbb2e), and the TLS word of
+8-byte data.
+
+Checked: AppendSdsuDst in a plain `/O1 /Oy- /Gr` compile gets `push ecx` and `pop ecx` and is then the original's 22
+bytes (only the call's target differs); under `/LTCG`, with the callee's loop changed to `int` so that c2 gives it
+nothing, `pad` gives the same bytes, and on the original repro c2 pads it by itself (`same`). In tests/data/c2f17/al.cpp,
+`two` (8 bytes of arguments, return address, two saved registers: 20) gets the slot at `/O2 /Oy`, `one` (16) is
+`applied` with nothing added and no code changed; at `/O1 /Oy-` the saved ebp adds 4 to each, so `one` gets the slot
+and `two` does not, and `dbl` loses `and esp, -8` and gets a frame of
+the right size instead. The forced programs print what the unforced ones print.
+
+The same machinery is in cl 14.00 (Visual C++ 2005): CgFinalDoubleAlignDecision 0x10b06b00, MdmFixFrameAlignment
+0x10c54070, called at 0x10c54045 when the node (SYM+0x88) has 0x200000 in its dword at +0xb3 and FUNC+0x52 bit 0 is
+clear. So the `push ecx` pads and `and esp, -8` frames around calls in c2.dll 14.00 are the two outcomes of its
+whole-program double alignment; `pad` is not ported to 14.00.
 
 **Known problem: `spill` of a temporary that is an address** (17.00 x86, found 2026-12-18, not fixed). `spill`
 takes the register away from a region and c2 then uses the value's home as a memory operand or recomputes it. For a

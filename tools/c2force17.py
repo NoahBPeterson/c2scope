@@ -9,7 +9,7 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
           ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse
           what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]'; what the whole link decides
-          (x86): frame:align=on|off; lists only: blocks: flowlog: inlinelog: countslog:
+          (x86): frame:align=on|off|pad; lists only: blocks: flowlog: inlinelog: countslog:
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
 import collections
@@ -313,6 +313,8 @@ def points():
     out.update({"flow_" + k: v[0] for k, v in f["flow"].items()})
     out.update({"inline_" + k: f["inline"][k] for k in ("top", "sict", "icgd", "cc", "nodeat") if f["inline"].get(k)})
     out.update({"counts_%d" % p[1]: p[0] for p in f.get("counts", {}).get("points", [])})
+    if f.get("frame"):                                # frame alignment: points 1, 2 and `pad`'s 3 to 6
+        out.update({"frame_%d" % (k + 1): v for k, v in enumerate(f["frame"][:2] + f["frame"][8:11] + f["frame"][12:13])})
     return {k: int(v, 16) for k, v in out.items()}
 
 
