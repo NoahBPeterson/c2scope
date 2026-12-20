@@ -1,13 +1,14 @@
 """Name the Xbox 360 c2's machine opcodes: the IL at EncEmitFunc (one tuple per emitted instruction) against the
 /FAsc listing of the same compile, function by function; votes opcode -> mnemonic.
-usage: python opnamer.py SRC.cpp... > votes.json      (C2_BUILD=xbox360, compiles locally)"""
+usage: python opnamer.py SRC.cpp... > votes.json      (C2_BUILD=xbox360 or 6251, compiles locally)"""
 import collections, json, os, re, sys, tempfile
-ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 os.environ.setdefault("C2_BUILD", "15.00.8153-xbox360")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import c2trace
 
-SPEC = "@EncEmitFunc@4=g10c38108>0>0>4$,g10c38108>0>8>0>0x1c%"
+_CF = (c2trace.c2build.get("dll") or {}).get("curfunc", "10c38108")     # _CurFunc of the selected Xbox build
+SPEC = "@EncEmitFunc@4=g{0}>0>0>4$,g{0}>0>8>0>0x1c%".format(_CF)
 LST = re.compile(r"^\s+([0-9a-f]{5})\t([0-9a-f]{8})\t\s*(\S+)(.*)$")
 
 

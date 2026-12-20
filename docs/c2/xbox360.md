@@ -31,3 +31,18 @@ uv run python tools/x360check.py game.pe 82123450 16 f.cpp   # one function, wor
 ```
 
 A game matches this compiler only if `info` reports build 8153. Left 4 Dead 2 does; Xbox Live Indie Games are .NET.
+
+## The XDK 6274 compiler (cl 14.00.6251)
+
+The older XDK 6274 (`XDKSetupXenon6274.3.exe`, 2007) has the VS2005 compiler with the same PowerPC back end one
+version earlier: build `6251`. Everything above works the same way with `--c2 6251` / `C2_BUILD=6251`:
+
+```
+uv run python tools/x360img.py stage /path/to/XDK work/xdk/6274/stage
+uv run python tools/c2build.py setup --c2 6251
+C2_BUILD=6251 uv run python tools/c2trace.py regs f.cpp --func F -- /O2
+uv run python tools/x360check.py game.pe 82123450 16 f.cpp --c2 6251
+```
+
+A game matches it if `x360img.py info` reports C/C++ build 6251. docs/c2/port-x360-6251.md has the measurements
+and how this build differs (one scheduling run before register allocation, no counted-loop IL branch).

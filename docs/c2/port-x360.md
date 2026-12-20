@@ -2,7 +2,8 @@
 
 The build `15.00.8153-xbox360` of `tools/c2builds/` (aliases `xbox360`, `xenon`, `8153`) is the back end of the
 Xbox 360 XDK 2.0.9328 (June 2009): cl 15.00.8153, the Visual C++ 2008 compiler with a PowerPC (Xenon) code
-generator. The compiler itself is a 32-bit x86 Windows program, so the tracer patches and hooks it exactly as it does
+generator (the XDK 6274 compiler, 14.00.6251, is the build `14.00.6251-xbox360`: docs/c2/port-x360-6251.md). The
+compiler itself is a 32-bit x86 Windows program, so the tracer patches and hooks it exactly as it does
 the desktop builds; only its output is PowerPC. This file records the binaries, how every address was found, what
 works, what was measured and what is not ported.
 

@@ -2,10 +2,11 @@
 """x360check: compile one C++ function with the Xbox 360 cl and compare it with the same function in a game image,
 word by word and relocation by relocation.  Doc: docs/c2/port-x360.md
 
-usage: x360check.py IMAGE.pe VA SIZE SOURCE.cpp [--flags /O2] [--diff] [--func NAME]
+usage: x360check.py IMAGE.pe VA SIZE SOURCE.cpp [--flags /O2] [--diff] [--func NAME] [--c2 xbox360|6251]
 
 IMAGE is a PE image (x360img.py pe GAME.xex OUT.pe); VA its virtual address (0x82..., as the game sees it); SIZE in
-bytes (a multiple of 4). The compiler is the c2 build 15.00.8153-xbox360 (tools/c2builds), run by msvc.py.
+bytes (a multiple of 4). The compiler is the c2 build 15.00.8153-xbox360 (tools/c2builds), run by msvc.py; with
+`--c2 6251` (or C2_BUILD=6251) the XDK 6274 compiler 14.00.6251-xbox360 instead (`x360img.py info` names a game's).
 
 What counts as the same: every 32-bit instruction word is equal, except the words a relocation patches, which must
 resolve to what the original uses:
@@ -21,7 +22,14 @@ import os, re, struct, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-if not os.environ.get("C2_BUILD", "").startswith(("15.00.8153", "xbox360", "8153", "xenon")):
+XBOX_BUILDS = {"15.00.8153-xbox360": ("15.00.8153", "xbox360", "8153", "xenon"),
+               "14.00.6251-xbox360": ("14.00.6251", "6251", "xbox360-6251", "xenon-6251", "xdk6274")}
+if "--c2" in sys.argv[:-1]:                             # --c2 BUILD: c2build would take it too; one of the Xbox builds
+    _i = sys.argv.index("--c2")
+    os.environ["C2_BUILD"] = sys.argv[_i + 1]
+    del sys.argv[_i:_i + 2]
+if not any(os.environ.get("C2_BUILD", "") in names or os.environ.get("C2_BUILD", "") == b
+           for b, names in XBOX_BUILDS.items()):
     os.environ["C2_BUILD"] = "15.00.8153-xbox360"      # before msvc / c2build are imported: they read it then
 
 PLACEHOLDER = re.compile(r"(?:^|[?@_])(?:FUN|DAT|PTR|LAB|g)_([0-9a-fA-F]{8})(?![0-9a-fA-F])")

@@ -7,12 +7,13 @@ usage: x360img.py stfs PKG [--out DIR]               list (or extract) an STFS p
        x360img.py pe XEX OUT.pe                     the PE image inside a decrypted XEX2 (basic or no compression;
                                                     LZX is refused; an encrypted XEX must be decrypted first, with
                                                     your own tools: this one carries no keys)
-       x360img.py stage XDK OUT                     a compiler stage for `c2build.py setup --c2 xbox360 --from OUT`:
+       x360img.py stage XDK OUT                     a compiler stage for `c2build.py setup --c2 BUILD --from OUT`:
                                                     OUT/bin, include, lib -> XDK/bin/win32, include/xbox, lib/xbox
                                                     (XDK = the XDK directory of an extracted XDK installer)
        x360img.py info FILE                         a XEX's XDK library versions and file format, or a PE's Rich
                                                     header (the compiler build of every object the linker saw:
-                                                    build 8153 = the XDK 9328 cl, tools/c2builds/15.00.8153-xbox360)
+                                                    build 8153 = the XDK 9328 cl, tools/c2builds/15.00.8153-xbox360;
+                                                    build 6251 = the XDK 6274 cl, 14.00.6251-xbox360)
 
 A game is a byte-matching target for a compiler only if its Rich header names that compiler's build: XBLIG
 (XNA) packages hold .NET assemblies, no native code. Nothing here writes outside the given output paths.
@@ -22,6 +23,23 @@ import os, struct, sys
 RICH_TOOLS = {0x6d: "C 14.00", 0x6e: "C++ 14.00", 0x83: "C 15.00", 0x84: "C++ 15.00", 0x91: "linker 9.00", 0x92: "export 9.00", 0x93: "implib 9.00", 0x94: "cvtres 9.00",
               0x95: "masm 9.00", 0xaa: "C 16.00", 0xab: "C++ 16.00", 0x78: "linker 8.00", 0x7d: "masm 8.00",
               0x7b: "implib 8.00", 0x01: "imports"}
+
+
+# the Xbox 360 compilers with a build table (tools/c2builds): Rich header build -> the --c2 alias
+XBOX_CL = {8153: "xbox360", 6251: "6251"}
+
+
+def _stage_build(c2):
+    """The --c2 alias of the c2.dll in a stage, from its sha256 against the build tables; None if no table has it."""
+    import hashlib, json
+    if not os.path.isfile(c2):
+        return None
+    h = hashlib.sha256(open(c2, "rb").read()).hexdigest()
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2builds")
+    for n in sorted(os.listdir(d)):
+        if n.endswith(".json") and json.load(open(os.path.join(d, n))).get("c2_sha256") == h:
+            return {"15.00.8153-xbox360": "xbox360", "14.00.6251-xbox360": "6251"}.get(n[:-5], n[:-5])
+    return None
 
 
 # ---------------------------------------------------------------- STFS
@@ -211,7 +229,8 @@ def main(argv):
             if os.path.lexists(dst):
                 os.remove(dst)
             os.symlink(src, dst)
-        print("stage %s; next: uv run tools/c2build.py setup --c2 xbox360 --from %s" % (out, out))
+        b = _stage_build(os.path.join(out, "bin", "c2.dll"))
+        print("stage %s; next: uv run tools/c2build.py setup --c2 %s --from %s" % (out, b or "BUILD", out))
     elif cmd == "pe":
         pe = xex_pe(open(a[0], "rb").read())
         open(a[1], "wb").write(pe)
@@ -220,9 +239,13 @@ def main(argv):
         d = open(a[0], "rb").read()
         if d[:4] == b"XEX2":
             print("XDK library versions:", ", ".join(sorted({v for _n, v in xex_libs(d)})))
-            d = xex_pe(d)
+            try:
+                d = xex_pe(d)
+            except RuntimeError as e:           # encrypted: the Rich header is inside the image
+                sys.exit("no compiler build: %s" % e)
         for prod, build, cnt in rich(d):
-            print("  %-12s (prodid 0x%02x) build %5d: %d objects" % (RICH_TOOLS.get(prod, "?"), prod, build, cnt))
+            print("  %-12s (prodid 0x%02x) build %5d: %d objects%s" % (RICH_TOOLS.get(prod, "?"), prod, build, cnt,
+                  "  -> --c2 %s" % XBOX_CL[build] if build in XBOX_CL and prod in (0x6d, 0x6e, 0x83, 0x84) else ""))
 
 
 if __name__ == "__main__":
