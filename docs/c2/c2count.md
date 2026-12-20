@@ -188,13 +188,15 @@ merged into another, or inside an inlined helper whose code the original does no
 branches fit (copies made by tail duplication), and jump tables (their hits per target are printed; `switch@L` keys
 need the case values, which the table slots give only with the index bias).
 
-**Results (2026-12-20).** MSVC-2012-Decomp's 15 smallest `forced` functions that carry a marker on its main branch
-(the test list of 20 less five whose markers are on unmerged branches), counted over the corpus below (O1, O2 and GL
+**Results (2026-12-20).** 15 of MSVC-2012-Decomp's 20-function test list of small `forced` functions
+(the other five were skipped because the run read a stale local `main`; all 20 are on its origin/main), counted over the corpus below (O1, O2 and GL
 summed), each compiled with nothing but its `counts` line and `speed FUNC off` (the project builds /O1; under a
 profile c2 compiles a function with counts for speed, which gave 2 to 28 bytes more code in every case): **8 of 15
 byte-exact with no `layout` line** (WpaSSAIsConstValidForGlobProp, LpAddNewChildLoop, MdmIsFirstInstruction,
-MscAvoidGlobalRefetching, SSSetIsWpaNoConst, AcquireShared, ECGGetEscapingTypesFromEntryPoints, FbvCmp). Controls:
-`speed off` alone leaves all four functions tried in the wrong block order. The other 7 have the right code in
+MscAvoidGlobalRefetching, SSSetIsWpaNoConst, AcquireShared, ECGGetEscapingTypesFromEntryPoints, FbvCmp). Controls
+(MSVC-2012-Decomp's run over the same 15): `speed off` alone gives 0 exact; a flat profile,
+`counts FUNC entry=1000 fill` + `speed off` (every branch even), gives 3 (0x101a7b80, 0x1011b030, 0x10052dc0) against
+the measured counts' 8. The other 7 have the right code in
 another block order: the corpus's branch odds are not the training run's at some branch (FindNextEntryMarkedForInstantiation:
 `sym` is null at 164 of 245 first tests here, and the original's order needs the non-null arm at 51% or more), or a
 branch is unmapped (RgnFindContainingKind, ItfUseOrDefInRange, ExceptPrevInstrOrLab, which never ran here, and
