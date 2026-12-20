@@ -185,8 +185,8 @@ and the classes; `-` = both variants give the same code on that build (no row to
 
 | probe | 13.00.9044 | 13.00.9466 | 13.10 | 14.00 / 15.00 | 17.00 x86 | 17.00 x64 | 15.00.8153 Xbox | 14.00.6251 Xbox |
 |---|---|---|---|---|---|---|---|---|
-| cse | -1 CSE | -1 CSE | -1 CSE | -1 CSE | - (one load both sides) | - | -1 CSE | - |
-| alias | +1 kept:path | +1 kept:alias | +1 kept:alias | +1 kept:alias | - | - | +1 kept:path | - |
+| cse | -1 CSE | -1 CSE | -1 CSE | -1 CSE | -1 Mul2Shift / AddrModes (one load both sides: `add` against `lea` + `mov`) | - | -1 CSE | - |
+| alias | +1 kept:path | +1 kept:alias | +1 kept:alias | +1 kept:alias | +1 Lower / Mul2Shift (one load both sides) | - | +1 kept:path | - |
 | kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +1 kept:kill |
 | range | -5 range-check | -5 range-check | -5 range-check | 0 | -1 range-check | -2 range-check | -3 range-check | -3 range-check |
 | dead | -1 DeadStores | -1 DeadStores | -1 DeadStores | -1 DeadStores | -1 DeadStores | -1 DeadStores | -2 DeadStores | -2 DeadStores |
