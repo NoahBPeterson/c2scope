@@ -8,3 +8,4 @@ tools/c2rs/target/
 src/
 .DS_Store
 .claude/
+!tests/data/c2count/*.asm
