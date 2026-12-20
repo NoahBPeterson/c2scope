@@ -180,7 +180,16 @@ FORCE14["frame"] = {"points": [["10c3e6b3", "esi"], ["10bed0ca", "edx"], ["10c54
                                ["10c585f9", "esi"]],
                     "fix": "10c54070", "conv": "s", "data": "g10d0f870", "func7": "s3c",
                     "dda": "s20,s1c,s10|10d195cc+454|10d0dd9c",
-                    "layout": ["48", "74", "52", "1", "ac", "800", "88", "b3", "200000", "100000"]}
+                    "layout": ["48", "74", "52", "1", "ac", "800", "88", "b3", "200000", "100000"],
+                    "onoff": {"entry": "10c57f80", "join": ["10c5404a", "esi"], "undo": ["10c53eb8", "edi", "ecx"],
+                              "aflags": "b0", "abit": "80", "lalign": "20000000", "oy": "10d0d70c",
+                              "gates": ["10d0d708", "!10d07a24", "10d0d71c"]}}
+# frame `on` / `off` (onoff): MdmDetermineDoubleAlignAndFpo's entry (point 8; the FUNC is its stack argument), the
+# join after MdmInsertEntryExit's MdmFixFrameAlignment call (point 9) [VA, the FUNC's register], its test of the node's
+# hint before it takes the alignment away from a function without locals (point 10) [VA, the SYM's register, the
+# node's register], the FUNC's second flags word and its aligned bit (0x180 is set there for `and esp, -8`), the
+# first word's over-aligned-locals bit, the /Oy global and the three speed gates the routine tests before it weighs
+# (! = must be 0)
 
 
 def force_file(force=None):
@@ -4304,18 +4313,51 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
  * `and esp, -8`; points 1 and 2 of 17.00). Their layout comes in one more line, which replaces 17.00's in `dal`:
  * fframel <8-byte data: tHEX (TLS) | gHEX (global VA)> <f|s: MdmFixFrameAlignment __fastcall | __stdcall> <FUNC: stack
  * alignment> <frame size> <run-time aligned byte> <its bit> <flags word> <has-a-call bit> <SYM: node> <node: flags>
- * <padded bit> <relies bit> <the FUNC's register at points 3, 4, 5, 6, the SYM's at 7 (- none)>. */
-static struct { int n, mode; char func[FNMAX]; char own[64]; } daldir[256];   /* mode: 0 off, 1 on, 2 pad */
+ * <padded bit> <relies bit> <the FUNC's register at points 3, 4, 5, 6, the SYM's at 7 (- none)>.
+ * `on` and `off` on 14.00 and 15.00 (their MdmDetermineDoubleAlignAndFpo weighs, reads the hint, the node's 0x80000,
+ * and decides the frame pointer in one routine): point 8, its entry (the FUNC: its stack argument), hands the routine
+ * a stand-in call-graph node for the function (SYM+0x88) until it returns (an exit frame): for `on` one with the
+ * hint, which takes c2's own code past the /Oy and speed gates to `and esp, -8` wherever its legality tests pass (as
+ * a whole-program link's hint does); for `off` a copy of the real node, which point 7 makes a padded node without the
+ * hint, so the routine returns before it aligns or keeps a score for register allocation (CmdSetDoubleAlignFlags in
+ * InitialSplitPoints aligns only on that score). Point 7 works out c2's own answer from the real node for the report;
+ * the exit reads the outcome (the aligned bit of the FUNC's second flags word) and gives the event. `off` also takes
+ * away the pad a whole-program link gives the function (its node's padded bit, which stays set: callers and the
+ * function itself still order the stack parameters for it, MscMustReorderParamsForDblAlign): point 3 puts back
+ * the 0 Lower leaves in an unmarked function's stack alignment, point 4 stores the 4 an unpadded function gets,
+ * point 5 makes MdmInsertEntryExit skip MdmFixFrameAlignment (the run-time-aligned bit, set there and cleared at point
+ * 9: the join after the call). Point 10, for `on`: MdmInsertEntryExit takes the alignment back from a function with
+ * no locals on the stack unless its node has the hint; there the node's register is given a hinted copy, so `on`
+ * keeps `and esp, -8` there as a whole-program hint does. One more cfg line, for 14.00 / 15.00:
+ * fframeo <FUNC: second flags word> <its aligned bit> <first flags word: over-aligned locals bit> <global: /Oy>
+ * <three globals: the speed gates, ! = must be 0> <the FUNC's register at point 9> <the SYM's and the node's register
+ * at point 10>. */
+static struct { int n, mode, al; char func[FNMAX]; char own[64]; } daldir[256];   /* mode: 0 off, 1 on, 2 pad; al: on
+                                                      * was given at point 8's exit (checked at point 5) */
 static int ndaldir, dalpoint[MAXHOOK], dalcur = -1, dalhint;
 static DWORD dalold, dalfunc;   /* point 3: the FUNC whose stack alignment it set, and the value it had */
 static DWORD dalv[8], dalnode[0x110 / 4];   /* dalnode: a call-graph node with only the relies bit set (point 6) */
 static DWORD dalpnode[0x110 / 4], dalsym[0x100 / 4];   /* point 7: a SYM whose node has only the padded bit */
+static DWORD dalonode[0x110 / 4], daljoin;   /* point 8: the stand-in node (on / off); point 5: the FUNC to put back */
+static DWORD dalhnode[0x110 / 4];             /* point 10: a hinted copy of the node's flags (on) */
+static struct {                 /* one run of MdmDetermineDoubleAlignAndFpo with an on / off line (point 8 to its exit) */
+    int q, p7, own; DWORD func, sym, real, sc; char why[96];
+} dalr = { -1 };
 static struct {
-    DWORD data, align, size, rt, rtbit, call, callbit, node, nflags, padded, relies; int datatls, stdcall, reg[8];
+    DWORD data, align, size, rt, rtbit, call, callbit, node, nflags, padded, relies; int datatls, stdcall, reg[11];
     int f7reg; DWORD f7sp;
     char sc[3]; long so[3]; DWORD speed, speedoff, scoreg;   /* point 7: c2's own weighing, read (see dalown) */
+    DWORD aflags, abit, lalign, oy, gate[3]; int gneg[3], nreg;   /* `on` / `off` (14.00, 15.00): the fframeo line */
 } dal = { 0, 0x4c, 0x80, 0x56, 1, 0xbc, 0x4000, 0x5c, 0x104, 0x400000, 0x200000, 1, 0,
-          { -1, -1, -1, 0, 1, 1, 5, -1 }, -1, 0 };   /* 17.00.61030 x86 (data: dalv[7]); reg: Regs index (0 edi) */
+          { -1, -1, -1, 0, 1, 1, 5, -1, -1, -1, -1 }, -1, 0 };   /* 17.00.61030 x86 (data: dalv[7]); reg: Regs index (0 edi) */
+static int dalregn(const char *s) { int q; for (q = 0; q < 8 && strcmp(s, regn[q]); q++) ; return q < 8 ? q : -1; }
+static void dallayouto(char *line) {
+    char g[3][16], rg[3][8]; int k;
+    if (sscanf(line, "fframeo %lx %lx %lx %lx %15s %15s %15s %7s %7s %7s", &dal.aflags, &dal.abit, &dal.lalign, &dal.oy,
+               g[0], g[1], g[2], rg[0], rg[1], rg[2]) != 10) { out("# c2force fframeo bad\n"); dal.aflags = 0; return; }
+    for (k = 0; k < 3; k++) { dal.gneg[k] = g[k][0] == '!'; dal.gate[k] = strtoul(g[k] + dal.gneg[k], NULL, 16); }
+    dal.reg[9] = dalregn(rg[0]); dal.reg[10] = dalregn(rg[1]); dal.nreg = dalregn(rg[2]);
+}
 static void dallayout(char *line) {
     char d[32], cv[4], rg[6][8], dd[96]; int k, q;
     rg[5][0] = dd[0] = 0;
@@ -4365,7 +4407,8 @@ static void dalload(char *line, int n) {
     if (ndaldir < 256 && sscanf(line, "frame %1023s %15s %7s", fn, what, oo) == 3 && !strcmp(what, "align"))
         for (m = 0; m < 3 && strcmp(oo, DALMODE[m]); m++) ;
     if (m == 3) { out("# c2force %d bad (frame FUNC align on|off|pad)\n", n); return; }
-    daldir[ndaldir].n = n; daldir[ndaldir].mode = m; daldir[ndaldir].own[0] = 0; strcpy(daldir[ndaldir++].func, fn);
+    daldir[ndaldir].n = n; daldir[ndaldir].mode = m; daldir[ndaldir].al = 0; daldir[ndaldir].own[0] = 0;
+    strcpy(daldir[ndaldir++].func, fn);
     out("# c2force %d directive frame %s align %s\n", n, fn, oo);
 }
 static int dalfindsym(DWORD sym, char *fn, int size) {   /* the line for SYM (its name in fn), or -1 */
@@ -4378,14 +4421,93 @@ static int dalfindsym(DWORD sym, char *fn, int size) {   /* the line for SYM (it
 static int dalfind(DWORD func, char *fn, int size) {   /* the line for FUNC (its name in fn), or -1 */
     return func ? dalfindsym(rd(func), fn, size) : -1;
 }
+/* 14.00 / 15.00 `on` / `off`, point 8: MdmDetermineDoubleAlignAndFpo's entry (FUNC: its stack argument). 1 when the
+ * routine runs with the stand-in node (its exit, dalexit, puts the real one back and gives the event). */
+static int dalentry(DWORD *stk) {
+    char fn[1024]; int q; DWORD func = stk[1], sym, real, fl, hint = dal.relies >> 1;
+    dalr.q = -1;
+    if (!ndaldir || !func || !dal.aflags || !(sym = rd(func)) || (q = dalfindsym(sym, fn, sizeof fn)) < 0 ||
+        daldir[q].mode == 2) return 0;
+    if (rd(func + dal.call) & dal.lalign) {   /* over-aligned locals: the frame is aligned at run time, another path */
+        out("# c2force %d %s %s frame align %s (the frame is aligned for a local's own alignment: not this decision)\n",
+            daldir[q].n, daldir[q].mode ? "same" : "refused", fn, DALMODE[daldir[q].mode]);
+        return 0;
+    }
+    real = rd(sym + dal.node); fl = real ? rd(real + dal.nflags) : 0;
+    memset(dalonode, 0, sizeof dalonode);       /* the routine reads only the node's flags */
+    *(DWORD *)((BYTE *)dalonode + dal.nflags) = daldir[q].mode == 1 ? fl | hint : fl;   /* off: changed at point 7 */
+    dalr.q = q; dalr.p7 = 0; dalr.own = 0; dalr.func = func; dalr.sym = sym; dalr.real = real; dalr.sc = 0;
+    strcpy(dalr.why, "off"); daldir[q].own[0] = 0;
+    *(DWORD *)(sym + dal.node) = (DWORD)dalonode;
+    out("# c2force %d entered %s frame align %s\n", daldir[q].n, fn, DALMODE[daldir[q].mode]);
+    return 1;
+}
+static void dalexit(void) {
+    char fn[1024]; int q = dalr.q, on, al; DWORD func = dalr.func;
+    if (q < 0) return;
+    dalr.q = -1;
+    if (rd(dalr.sym + dal.node) == (DWORD)dalonode) *(DWORD *)(dalr.sym + dal.node) = dalr.real;
+    if (!rstr(rd(dalr.sym + CFNAME), fn, sizeof fn)) strcpy(fn, daldir[q].func);
+    on = daldir[q].mode == 1; al = daldir[q].al = (rd(func + dal.aflags) & dal.abit) != 0;
+    if (al != on)
+        out("# c2force %d refused %s frame align %s (%s)\n", daldir[q].n, fn, DALMODE[on], on ? (dalr.p7 ? dalr.why :
+            "c2 cannot drop this function's frame pointer: _alloca, setjmp, __try, inline asm or exception handling, "
+            "and the aligned frame needs that") : "c2 aligned it after all");
+    else
+        out("# c2force %d %s %s frame align %s (c2's own: %s)\n", daldir[q].n, (dalr.own > 0) == on ? "same" : "applied",
+            fn, DALMODE[on], daldir[q].own[0] ? daldir[q].own : "off");
+}
+/* 14.00 / 15.00 `on` / `off` at points 3 to 7 and 9 (q: the line, func: point 7's SYM) */
+static void dalonoff(int pt, int q, char *fn, DWORD func, DWORD sym, Regs *r) {
+    DWORD hint = dal.relies >> 1, real = dalr.q == q && dalr.sym == sym ? dalr.real : rd(sym + dal.node),
+        rf = real ? rd(real + dal.nflags) : 0, sc = 0;
+    int off = daldir[q].mode == 0, k, gates = 1, oy, own;
+    if (pt == 10 && !off && dal.nreg >= 0) {          /* the alignment kept for a function without locals */
+        *(DWORD *)((BYTE *)dalhnode + dal.nflags) = rf | hint;
+        ((DWORD *)r)[dal.nreg] = (DWORD)dalhnode;
+    } else if (pt == 5 && !off && daldir[q].al && !(rb(func + dal.rt) & dal.rtbit))
+        out("# c2force %d refused %s frame align on (MdmInsertEntryExit took the alignment away)\n", daldir[q].n, fn);
+    else if (pt == 3 && off && (rf & (dal.padded | hint))) *(DWORD *)(func + dal.align) = 0;   /* Lower's 8 taken back */
+    else if (pt == 4 && off && (rf & dal.padded)) { *(DWORD *)(func + dal.align) = 4; r->edi = 4; }
+    else if (pt == 5 && off && (rf & dal.padded) && !(rb(func + dal.rt) & dal.rtbit)) {
+        *(BYTE *)(func + dal.rt) |= (BYTE)dal.rtbit; daljoin = func;   /* MdmFixFrameAlignment is skipped */
+    } else if (pt == 9 && daljoin == func) {
+        *(BYTE *)(func + dal.rt) &= (BYTE)~dal.rtbit; daljoin = 0;
+        out("# c2force %d applied %s frame align off (c2's own: padded by the whole-program link; the pad taken away, "
+            "the stack parameters keep the padded order)\n", daldir[q].n, fn);
+    } else if (pt == 7 && dalr.q == q && dalr.sym == sym) {
+        dalr.p7 = 1;
+        for (k = 0; k < 3; k++) if ((rd(dal.gate[k] + delta) != 0) == dal.gneg[k]) gates = 0;
+        oy = rd(dal.oy + delta) != 0;
+        if ((rf & dal.padded) && !(rf & hint)) { own = 0; strcpy(daldir[q].own, "padded by the whole-program link"); }
+        else if (!(rf & hint) && !(oy && gates)) {
+            own = 0;
+            strcpy(daldir[q].own, !oy ? "off: no /Oy" : "off: not weighed, not optimised for speed");
+        } else {
+            own = dalown(r, real, &sc);
+            if (own == 1 && (rf & hint)) strcpy(daldir[q].own, "aligned, the call graph's hint");
+            else sprintf(daldir[q].own, own == 1 ? "aligned at run time, and esp, -8 (score %lu)" : own == 2 ?
+                         "a score of %lu left to register allocation" : "off (score %lu)", (unsigned long)sc);
+        }
+        dalr.own = own;
+        if ((r->eax & 0x40000) && (r->ebx & 0x40000))
+            strcpy(dalr.why, "c2's frame test refuses it: bit 0x40000 in both of the FUNC's flags words");
+        else if (dal.speed && (rd(rd(dal.speed + delta) + dal.speedoff) & 2))
+            strcpy(dalr.why, "the compile's options turn the weighing off (bit 1 of the option word c2 tests)");
+        else strcpy(dalr.why, "c2 did not align it");
+        if (off) *(DWORD *)((BYTE *)dalonode + dal.nflags) = (rf & ~hint) | dal.padded;   /* the routine returns here */
+    }
+}
 static void force_frame(int pt, Regs *r) {
     char fn[1024]; int q, v17 = dal.reg[7] < 0; DWORD tls = tlsblock(), sym, *f2, node, data,
-        func = pt == 1 ? r->ecx : pt == 2 ? r->esi : pt <= 7 && dal.reg[pt] >= 0 ? ((DWORD *)r)[dal.reg[pt]] : 0;
+        func = pt == 1 ? r->ecx : pt == 2 ? r->esi : pt <= 10 && dal.reg[pt] >= 0 ? ((DWORD *)r)[dal.reg[pt]] : 0;
     if (!ndaldir || !func || (!tls && (pt < 3 || dal.datatls))) return;
     f2 = (DWORD *)(func + 0xc0);
     if (pt >= 3) {                                    /* `pad`: what the call-graph node's bit does */
-        sym = pt == 7 ? func : rd(func);              /* point 7 has the SYM */
-        if ((q = dalfindsym(sym, fn, sizeof fn)) < 0 || daldir[q].mode != 2) return;
+        sym = pt == 7 || pt == 10 ? func : rd(func);  /* points 7 and 10 have the SYM */
+        if ((q = dalfindsym(sym, fn, sizeof fn)) < 0) return;
+        if (daldir[q].mode != 2) { if (!v17) dalonoff(pt, q, fn, func, sym, r); return; }   /* 14.00 / 15.00 on, off */
+        if (pt > 7) return;                           /* points 9, 10: on / off only */
         node = sym ? rd(sym + dal.node) : 0;
         data = dal.datatls ? (dal.data ? dal.data : dalv[7]) + tls : dal.data + delta;   /* the word "8-byte data" */
         if (node && (rd(node + dal.nflags) & dal.padded)) {   /* c2's own: its code does all of it */
@@ -5606,6 +5728,18 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (cvpoint[i]) { if (cvpoint[i] == 4) force_convend17(); else if (cvpoint[i] == 3) force_conv17(r); else if (cvpoint[i] == 2) force_convend(); else force_conv(r, stk); return; }   /* T41 */
     if (sppoint[i]) { force_speed(r, stk); return; }             /* c2force size or speed */
     if (cnpoint[i]) { force_counts(i, r, stk); return; }        /* c2force profile counts */
+    if (dalpoint[i] == 8) {                            /* c2force frame alignment on / off (14.00, 15.00): the
+                                                      * routine's entry, then its return */
+        if (dalentry(stk)) {
+            for (k = 0; k < MAXDEPTH && frames[k].tid; k++) ;
+            if (k == MAXDEPTH) { dalexit(); return; }  /* no exit slot: the real node back at once (c2's own code) */
+            f = &frames[k];
+            f->hook = i; f->esp = esp0; f->ret = stk[0]; f->tid = tid; f->d = tdep[me];
+            stk[0] = (DWORD)(exits + 10 * k);
+            tdep[me]++;
+        }
+        return;
+    }
     if (dalpoint[i]) { force_frame(dalpoint[i], r); return; }      /* c2force frame alignment */
     if (lypoint[i]) { force_layout(i, r, stk); return; }   /* c2force block layout */
     if (flpoint[i]) { force_flow(i, r, stk); return; }   /* c2force cross-block placement */
@@ -5654,6 +5788,7 @@ static void __cdecl on_exit2(Regs *r) {
     d = f->d;
     if (f->tid) { f->tid = 0; tdep[me] = d; }
     if (f->hook == FEHOOK) { force_elem_exit(); return; }   /* c2force colour membership: no event line */
+    if (dalpoint[f->hook] == 8) { dalexit(); return; }   /* c2force frame alignment on / off: the real node back */
     if (f->hook == FGHOOK) { force_getreg_exit(r); if (!h->ne && !h->nx) return; }   /* c2force riscify */
     if (flpoint[f->hook]) { flexit(f, k, r); return; }   /* c2force cross-block placement: a skippable call's result */
     if (inpt[f->hook]) { inexit(f->hook, r); return; }   /* c2force inline decisions: a site's answers */
@@ -5893,6 +6028,8 @@ static void install(BYTE *base) {
             }
         } else if (!strcmp(a, "fframel")) {        /* c2force frame alignment: another build's layout (14.00, 15.00) */
             dallayout(line);
+        } else if (!strcmp(a, "fframeo")) {        /* c2force frame alignment on / off (14.00, 15.00) */
+            dallayouto(line);
         } else if (!strcmp(a, "fframe")) {         /* c2force frame alignment (cl 17.00 x86; `pad` 14.00, 15.00) */
             int id, q, pt = 0;
             if (sscanf(line, "fframe %d %d %lx %lx %lx %lx %lx %lx %lx %lx", &id, &pt, dalv, dalv + 1, dalv + 2, dalv + 3, dalv + 4, dalv + 5, dalv + 6, dalv + 7) >= 8)
@@ -6772,6 +6909,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                 f.write("fflow %d %d %d %s\n" % (k, pt, rn, " ".join(locs)))
             if h.get("fframel"):                # c2force frame alignment: another build's layout (14.00, 15.00)
                 f.write("fframel %s\n" % h["fframel"])
+            if h.get("fframeo"):                # c2force frame alignment on / off: their layout (14.00, 15.00)
+                f.write("fframeo %s\n" % h["fframeo"])
             if h.get("fframe"):                 # c2force frame alignment: the point, the hint bit, the flags
                 f.write("fframe %d %s\n" % (k, " ".join(str(x) for x in h["fframe"])))
             if h.get("fcounts"):                # c2force profile counts: the point, FUNC's location; c2's functions
@@ -7016,16 +7155,24 @@ def force_hooks(img, hooks, fhooks, ff):
                                for p in np["points"]]
     ap = force_point("frame")       # frame alignment (cl 17.00 x86; `pad` 14.00, 15.00): only with a frame line
     if isinstance(ap, dict) and re.search(r"(?m)^\s*frame\s", open(ff, errors="replace").read()):
-        # 14.00 / 15.00: `pad` only, points 3 to 7 [VA, register]; the layout goes in one fframel line
-        clash = [at for at, _r in ap["points"] if [h for h in hooks if h.get("va") is not None and
-                                                    abs(h["va"] - int(at, 16)) < 7]]
+        # 14.00 / 15.00: points 3 to 7 [VA, register]; the layout goes in one fframel line; `on` / `off` (the
+        # table's onoff): point 8, MdmDetermineDoubleAlignAndFpo's entry, 9, MdmInsertEntryExit's join after its
+        # MdmFixFrameAlignment call, and 10, its test that keeps a frameless function's alignment, with one fframeo line
+        oo = ap.get("onoff")
+        pts = [(k + 3, at) for k, (at, _r) in enumerate(ap["points"])] + ([(8, oo["entry"]), (9, oo["join"][0]),
+                                                                           (10, oo["undo"][0])] if oo else [])
+        clash = [at for _k, at in pts if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(at, 16)) < 7]]
         if clash:
             print("c2force: the frame point(s) %s overlap a traced hook; frame lines are off in this compile" %
                   ", ".join(clash), file=sys.stderr)
         else:
             lay = " ".join([ap["data"], ap["conv"]] + ap["layout"] + [r for _at, r in ap["points"]] + [ap["func7"], ap["dda"]])
-            fhooks = fhooks + [dict(parse_hook(img, at), fframe=[k + 3, 0, 0, 0, 0, 0, 0, ap["fix"], 0],
-                                    **({"fframel": lay} if k == 0 else {})) for k, (at, _r) in enumerate(ap["points"])]
+            more = {"fframel": lay}
+            if oo:
+                more["fframeo"] = " ".join([oo["aflags"], oo["abit"], oo["lalign"], oo["oy"]] + oo["gates"] +
+                                           [oo["join"][1]] + oo["undo"][1:])
+            fhooks = fhooks + [dict(parse_hook(img, at), fframe=[k, 0, 0, 0, 0, 0, 0, ap["fix"], 0],
+                                    **(more if k == 3 else {})) for k, at in pts]
     elif ap and re.search(r"(?m)^\s*frame\s", open(ff, errors="replace").read()):
         # [entry, after MdmCanDoubleAlign, hint bit, 4 TLS words, global(, `pad`: Lower's, StkSetStackAlignment's and
         # MdmInsertEntryExit's points, MdmFixFrameAlignment, its call-graph test, the TLS word "8-byte data")]:
