@@ -17,6 +17,10 @@ usage: c2count.py setup [--c2 BUILD]               copy the stock toolchain's VC
                                                    per block hits, per branch taken / not taken, per jump table the
                                                    hits of each target, summed over every count file under OUTDIR;
                                                    --check: flow conservation (block hits = entries + incoming edges)
+       c2count.py counts --plan PLANDIR OUTDIR.. --va VA --func DECORATED --asm FORCED.asm --log COUNTSLOG.log [--mix M]
+                                                   a c2force `counts` line for the function: the original's branches
+                                                   mapped through a byte-exact forced build's listing to c2's
+                                                   counter rows (docs/c2/c2count.md "From counts to a counts line")
 
 The counting compiler is work/c2count/<build>/ (VC/Bin copied from work/toolchain/c2-<build>, INCLUDE, LIB and SDK
 linked). Its c2.dll differs from the stock one only in the entry-point cave (tools/c2trace.py cave), which loads
@@ -1043,6 +1047,195 @@ def cmd_show(args):
             print("  %06x %-24s %s %s" % (i.address, i.bytes.hex(), i.mnemonic, i.op_str))
 
 
+# ----------------------------------------------------------------------------------------- counts lines (c2force)
+LST_INSN = re.compile(r"^  ([0-9a-f]{5,8})\t")
+LST_LINE = re.compile(r"^; (\d+)\s+:")
+LST_LABEL = re.compile(r"^(\$\w+@\w+):")
+ROW = re.compile(r"counter (\S+) branch L(\d+)#(\d+) @(\d+),@(\d+) status \S+ taken->L(\d+) falls->L(\d+)")
+
+
+def read_listing(path, func):
+    """The function's instructions in a /FAs listing: [(piece, offset, text, source line)], {label: index}. Piece 0
+    is the function, 1.. the pieces after each `; Scenario dead code` mark (the cold section)."""
+    out, labels, inside, piece, line, pend = [], {}, False, 0, None, None
+    for ln in open(path, encoding="latin-1"):
+        ln = ln.rstrip("\n")
+        if not inside:
+            inside = ln.startswith(func + " PROC")
+            continue
+        if ln.startswith(func + " ENDP"):
+            break
+        if ln.startswith("; Scenario dead code"):
+            piece += 1
+            continue
+        m = LST_LINE.match(ln)
+        if m:
+            line = int(m.group(1))
+            continue
+        m = LST_LABEL.match(ln)
+        if m:
+            labels[m.group(1)] = len(out)
+            continue
+        m = LST_INSN.match(ln)
+        parts = ln.split("\t")
+        if m:
+            text = " ".join(x.strip() for x in parts[2:] if x.strip())
+            out.append([piece, int(m.group(1), 16), text, line])
+            pend = None if text else out[-1]
+        elif pend is not None and ln.startswith("\t"):
+            text = " ".join(x.strip() for x in parts[2:] if x.strip())
+            if text:
+                pend[2], pend = text, None
+    return out, labels
+
+
+def cmd_counts(args):
+    """One c2force `counts` line for a function from its counts, through a byte-exact forced build's listing."""
+    meta, sums, nfiles, bad = load_counts(args.plan, args.dirs)
+    if not sums:
+        sys.exit("no count files for plan %08x under %s" % (meta["plan_id"], " ".join(args.dirs)))
+    c = sums.get(args.mix) if args.mix else [sum(v[k] for v in sums.values()) for k in range(meta["n_counters"])]
+    if c is None:
+        sys.exit("no mix %s (mixes: %s)" % (args.mix, " ".join(sorted(sums))))
+    va = int(args.va, 16)
+    fj = next((f for f in meta["functions"] if f["va"] == va), None)
+    if not fj:
+        sys.exit("%08x is not in the plan" % va)
+    rows, loops = [], set()
+    for ln in open(args.log, encoding="latin-1"):
+        m = re.search(r"counts (\S+) filled: loop test L\d+ @(\d+)", ln)
+        if m and m.group(1) == args.func:
+            loops.add(int(m.group(2)))
+        m = ROW.search(ln)
+        if m and m.group(1) == args.func:
+            rows.append(dict(line=int(m.group(2)), k=int(m.group(3)), a=int(m.group(4)), taken=int(m.group(6)),
+                             falls=int(m.group(7))))
+    if not rows:
+        sys.exit("no `branch` counter rows for %s in %s (compile with `counts %s entry=1 fill` and `countslog %s`)"
+                 % (args.func, args.log, args.func, args.func))
+    ins, labels = read_listing(args.asm, args.func)
+    if not ins:
+        sys.exit("%s has no %s PROC" % (args.asm, args.func))
+    at = {(p, o): k for k, (p, o, _t, _l) in enumerate(ins)}
+    # original VA -> (piece, offset): the hot range at 0; the cold pieces one after another in the cold section
+    starts, cum = [], 0
+    for lo, hi in fj["ranges"][1:]:
+        starts.append((lo, hi, cum))
+        cum += hi - lo
+    ncold = max(p for p, _o, _t, _l in ins)
+
+    def place(v):
+        lo, hi = fj["ranges"][0]
+        if lo <= v < hi:
+            return (0, v - lo)
+        for lo, hi, base in starts:
+            if lo <= v < hi:
+                return (1, base + v - lo) if ncold <= 1 else (1 + starts.index((lo, hi, base)), v - lo)
+        return None
+
+    def tline(op):
+        lab = op.split()[-1]
+        k = labels.get(lab)
+        return ins[k][3] if k is not None and k < len(ins) else None
+
+    jccs, unmapped = [], []
+    for b in fj["blocks"]:
+        if b["kind"] != "jcc":
+            continue
+        k = at.get(place(b["jcc"]) or ())
+        T, F = c[b["taken"]], c[b["nt"]]
+        if k is None or not ins[k][2].startswith("j") or ins[k][2].startswith("jmp"):
+            unmapped.append("jcc %08x (taken %d / %d): no jcc at that place in the listing (%s)" % (
+                b["jcc"], T, F, ins[k][2] if k is not None else "no instruction there"))
+            continue
+        nxt = ins[k + 1][3] if k + 1 < len(ins) and ins[k + 1][0] == ins[k][0] else None
+        jccs.append(dict(va=b["jcc"], to=b["taken_to"], T=T, F=F, line=ins[k][3], tl=tline(ins[k][2]), fl=nxt))
+    if not jccs:
+        sys.exit("none of the function's branches lines up with the listing: is it the byte-exact forced build?")
+
+    def fits(j, r, d):
+        """+1: the jcc's taken arm is the row's taken arm, -1: the row's falls arm, 0: no."""
+        if j["line"] is None or j["line"] - d != r["line"]:
+            return 0
+        t, f = (j["tl"] or 0) - d, (j["fl"] or 0) - d
+        if (t, f) == (r["taken"], r["falls"]) and t != f:
+            return 2
+        if (t, f) == (r["falls"], r["taken"]) and t != f:
+            return -2
+        if t == r["taken"] and t != r["falls"] or f == r["falls"] and f != r["taken"]:
+            return 1                         # one arm only (a rotated loop's copy enters the body elsewhere)
+        if t == r["falls"] and t != r["taken"] or f == r["taken"] and f != r["falls"]:
+            return -1
+        return 0
+    deltas = collections.Counter(j["line"] - r["line"] for j in jccs for r in rows if j["line"] is not None)
+    d = max(deltas, key=lambda x: (sum(any(fits(j, r, x) for r in rows) for j in jccs), deltas[x]))
+    by_row = collections.defaultdict(list)
+    for j in jccs:
+        hit = [(r, fits(j, r, d)) for r in rows if fits(j, r, d)]
+        if any(abs(o) == 2 for _r, o in hit):
+            hit = [(r, o) for r, o in hit if abs(o) == 2]       # both arms fit before one arm
+        if not hit and j["to"] <= j["va"] and j["line"] is not None:
+            # a rotated loop's bottom test: the listing gives it the line of the code before it, so only its arms
+            # are compared, with the loop tests' rows
+            hit = [(r, o) for r in rows if r["a"] in loops
+                   for o in [fits(dict(j, line=r["line"] + d), r, d)] if abs(o) == 2]
+        if len(hit) != 1:
+            unmapped.append("jcc %08x (taken %d / %d) at source line %s (L%s): %s" % (
+                j["va"], j["T"], j["F"], j["line"], j["line"] - d if j["line"] else "?",
+                "no counter row with these arms" if not hit else "%d counter rows fit (%s)" % (
+                    len(hit), ", ".join("L%d#%d" % (r["line"], r["k"]) for r, _ in hit))))
+            continue
+        r, o = hit[0]
+        by_row[(r["line"], r["k"])].append((j, o))
+    keys, notes = [], []
+    for r in rows:
+        js = by_row.get((r["line"], r["k"]), [])
+        if len(js) == 1:
+            j, o = js[0]
+            t, f = (j["T"], j["F"]) if o > 0 else (j["F"], j["T"])
+            keys.append("L%d#%d=%d/%d" % (r["line"], r["k"], t, f) if sum(x["line"] == r["line"] for x in rows) > 1
+                        else "L%d=%d/%d" % (r["line"], t, f))
+            if r["a"] in loops and j["to"] > j["va"]:
+                keys.append("bi@%d.0=0:0:0" % r["a"])  # a loop test the original keeps as one copy: not rotated
+        elif js:
+            def oriented(xs):
+                return (sum(j["T"] if o > 0 else j["F"] for j, o in xs), sum(j["F"] if o > 0 else j["T"] for j, o in xs))
+            back = [x for x in js if x[0]["to"] <= x[0]["va"]]
+            if r["a"] in loops and len(back) == 1:
+                # a rotated loop: the bottom test jumps back (later visits, @ID / @ID+1); the guard above the loop
+                # (first visits, @ID+2 / @ID+3), its copies summed
+                for xs, n in ((back, 0), ([x for x in js if x is not back[0]], 2)):
+                    t, f = oriented(xs)
+                    keys += ["@%d=%d" % (r["a"] + n, t), "@%d=%d" % (r["a"] + n + 1, f)]
+            else:
+                # copies of one branch (an unrolled loop's body, tail duplication): one counter counts them all
+                t, f = oriented(js)
+                keys.append("L%d#%d=%d/%d" % (r["line"], r["k"], t, f))
+                notes.append("L%d#%d: %d copies of the branch in the original (%s), summed" % (
+                    r["line"], r["k"], len(js), ", ".join("%08x" % x[0]["va"] for x in js)))
+        else:
+            unmapped.append("L%d#%d (@%d): no branch of the original (folded, merged or made by c2 later); fill "
+                            "derives it" % (r["line"], r["k"], r["a"]))
+    for b in fj["blocks"]:
+        if b["kind"] == "table":
+            per = collections.Counter()
+            for _s, tg, k in b["slots"]:
+                per[tg] += c[k]
+            unmapped.append("table %08x: %s (give switch@L<line>=VAL:CNT by the case values)" % (
+                b["table"], " ".join("%08x:%d" % kv for kv in sorted(per.items()))))
+    blocks = {b["va"]: b for b in fj["blocks"]}
+    entry = c[blocks[fj["va"]]["ext"]]
+    print("# %s %08x: %d of %d branches of the original mapped; line delta %d (listing line = L + %d)" % (
+        args.func, va, len(jccs) - sum(1 for u in unmapped if u.startswith("jcc ")), len(jccs), d, d))
+    if not entry:
+        notes.append("the function never ran in these counts (entry 0): the line says every block is dead")
+    for u in notes:
+        print("# note: " + u)
+    for u in unmapped:
+        print("# unmapped: " + u)
+    print("counts %s entry=%d fill %s" % (args.func, entry, " ".join(keys)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -1076,10 +1269,20 @@ def main():
     p.add_argument("--by-mix", action="store_true")
     p.add_argument("--check", action="store_true")
     p.add_argument("--json")
+    p = sp.add_parser("counts")
+    p.add_argument("--plan", required=True)
+    p.add_argument("dirs", nargs="+")
+    p.add_argument("--va", required=True, help="the original function's VA (in the plan)")
+    p.add_argument("--func", required=True, help="its decorated name in the forced build")
+    p.add_argument("--asm", required=True, help="the byte-exact forced build's /FAs listing")
+    p.add_argument("--log", required=True, help="a c2trace log of a compile with `counts FUNC entry=1 fill` and "
+                   "`countslog FUNC` (the counter rows and which are loop tests)")
+    p.add_argument("--mix", help="one mix's counts (an OUTDIR subdirectory name); default all summed")
     a = ap.parse_args()
     if a.cmd == "run" and a.cl and a.cl[0] == "--":
         a.cl = a.cl[1:]
-    {"setup": lambda a: setup(), "plan": cmd_plan, "run": cmd_run, "batch": cmd_batch, "report": cmd_report, "show": cmd_show}[a.cmd](a)
+    {"setup": lambda a: setup(), "plan": cmd_plan, "run": cmd_run, "batch": cmd_batch, "report": cmd_report, "show": cmd_show,
+     "counts": cmd_counts}[a.cmd](a)
 
 
 if __name__ == "__main__":

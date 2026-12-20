@@ -118,10 +118,12 @@ mid-way. A jcc block also reports when `taken + not-taken != hits`.
 - **Output unchanged.** Every compile of the corpus below, counted and stock, gave the same object bytes (COFF time
   stamp masked), and every `/GL` + `/LTCG` link the same image (PE time stamp and checksum masked): 195 of 195 with
   the 24 functions below; with every function of MSVC-2012-Decomp's data/functions.csv counted (10,292 functions,
-  484,917 counters; 34 skipped as above) RESULT_ALL.
-- **Flow conserved.** In every block of the 24 functions over the whole corpus. With all 10,292 functions on
-  deflate.c and inflate.c: every block except two, both explained: `__security_check_cookie`'s `rep ret` (counted as
-  a fall-through until `rep ret` was treated as a return; fixed) and the thread pool's worker loop above.
+  484,917 counters; 34 skipped as above) 130 of 130 (zlib and jpeg-6b under /O2 and /O2 /GL, the C++ files
+  under /O2 /EHsc and /O2 /GL /EHsc).
+- **Flow conserved.** In every block of the 24 functions over the whole corpus. With all 10,292 functions over the
+  130 compiles: in every block but one, `ThreadPool::Thread::Main`'s wait (101aa715: its workers are killed at exit
+  inside the block before it, as described above). An earlier run also caught `__security_check_cookie`'s `rep ret`,
+  then decoded as a fall-through; it is a return now.
 - **Against a known run.** On zlib's deflate.c with /O2: `dop2_Codegen` (100971a0) and `dop2_PreLowerGlobalOpts`
   (1004ef00) entered 22 times each, which is the number of functions in the listing (22 `PROC`s); c2trace hooks on
   the same compile (`c2trace.py --c2 17.00 -H @dop2_Codegen@4 -H 100e5600`, `C2TRACE_FUNC=` empty) count 22 entries
@@ -134,7 +136,73 @@ lambdas; a matrix class with a switch and Gaussian elimination), each under /O1,
 
 ## Overhead
 
-OVERHEAD_TEXT
+Times are wall-clock under wine on an Apple silicon Mac (x86 code translated by Rosetta), counted against stock
+compiles of the same files in the same batch, with `--jobs 2`:
+
+| functions counted | counters | zlib + jpeg-6b (C) | C++ files |
+|---|---|---|---|
+| 24 (MSVC-2012-Decomp's test list) | 1,203 | 458.6 s against 458.4 s, x1.00 (186 compiles) | 45.6 s against 45.3 s, x1.01 (9) |
+| all 10,292 of data/functions.csv | 484,917 | 389.4 s against 170.1 s, x2.29 (124: /O2 x2.20, /GL x2.34) | 29.6 s against 13.2 s, x2.24 (6) |
+
+With every function counted, each process pays about 0.8 s up front (reading the 18 MB plan, writing 3.9 MB of
+counts at exit; an empty file compiles in 1.6 s against 0.9 s). The rest is the counter code itself: a counter is
+three instructions where the flags are dead (`lock add`, `jnc`, and the rarely taken `lock inc`), five where they are
+live. A /GL mix pays the fixed cost twice (cl and link). There is no int3 or exception per hit and no
+self-modifying code.
+
+## From counts to a `counts` line
+
+`counts` turns the counts of one function into a c2force `counts` line (docs/c2/c2force.md "Profile counts") for the
+source of that function, so a decompiled function can be compiled under the profile the corpus gave:
+
+```sh
+# 1. a forced build of the source that is byte-exact with the original (its /FAs listing): prove_layout or c2force
+uv run tools/prove_layout.py --repo DECOMP --keep K 0x1009b080           # K/1009b080/forced/queries.asm
+# 2. the counter rows of the same source: a compile with any counts line and countslog
+uv run tools/prove_layout.py --repo DECOMP --keep K2 0x1009b080 --force 'counts:entry=1 fill' --force countslog:
+# 3. the line
+uv run tools/c2count.py counts --plan plan counts --va 1009b080 --func '?MscAvoidGlobalRefetching@@YIEPAVTuple@@@Z' \
+    --asm K/1009b080/forced/queries.asm --log K2/forced/c2trace.log [--mix O2]
+# ?MscAvoidGlobalRefetching@@YIEPAVTuple@@@Z 1009b080: 3 of 3 branches of the original mapped; line delta 55 ...
+counts ?MscAvoidGlobalRefetching@@YIEPAVTuple@@@Z entry=49102 fill L2=49102/0 L3=0/0 L5=0/0
+```
+
+How it maps: each conditional branch of the original (from the plan) is at the same offset in the forced build's
+listing (the function's hot range at 0, the cold pieces one after another after `; Scenario dead code`); the
+listing's `; NN :` comments give the branch's source line and the source lines of its two arms. Each counter row
+(`branch L<l>#k @a,@b taken->L<t> falls->L<f>`) is c2's branch before layout, with function-relative lines; the line
+offset between the two is the one under which most branches fit. A branch fits a row on the same line whose arms go
+to the same two lines, either way round (c2's layout often inverts a branch: the original's taken arm is the row's
+`falls`). The line is:
+
+- `entry=N`: the function's entries from outside; `fill`, so every counter the line does not give is derived;
+- `L<l>[#k]=T/F` per row that one branch of the original fits (with `fill` these are weights);
+- a loop test (countslog's `filled: loop test`) that one branch fits: the original kept the loop as written, so the
+  line adds `bi@a.0=0:0:0` (without it, `fill` tells c2 the loop was rotated and c2 copies the test);
+- a row two branches fit, one jumping backwards: a rotated loop, the bottom test's counts in `@a` / `@a+1` (later
+  visits), the guard's in `@a+2` / `@a+3` (first visits).
+
+What it does not fill in, each named on a `# unmapped:` line: a branch of the original no row fits (both arms on one
+line, a branch c2 made after the counters: a switch's range check, a peephole), a row no branch fits (folded,
+merged into another, or inside an inlined helper whose code the original does not have apart), a row more than two
+branches fit (copies made by tail duplication), and jump tables (their hits per target are printed; `switch@L` keys
+need the case values, which the table slots give only with the index bias).
+
+**Results (2026-12-20).** MSVC-2012-Decomp's 15 smallest `forced` functions that carry a marker on its main branch
+(the test list of 20 less five whose markers are on unmerged branches), counted over the corpus below (O1, O2 and GL
+summed), each compiled with nothing but its `counts` line and `speed FUNC off` (the project builds /O1; under a
+profile c2 compiles a function with counts for speed, which gave 2 to 28 bytes more code in every case): **8 of 15
+byte-exact with no `layout` line** (WpaSSAIsConstValidForGlobProp, LpAddNewChildLoop, MdmIsFirstInstruction,
+MscAvoidGlobalRefetching, SSSetIsWpaNoConst, AcquireShared, ECGGetEscapingTypesFromEntryPoints, FbvCmp). Controls:
+`speed off` alone leaves all four functions tried in the wrong block order. The other 7 have the right code in
+another block order: the corpus's branch odds are not the training run's at some branch (FindNextEntryMarkedForInstantiation:
+`sym` is null at 164 of 245 first tests here, and the original's order needs the non-null arm at 51% or more), or a
+branch is unmapped (RgnFindContainingKind, ItfUseOrDefInRange, ExceptPrevInstrOrLab, which never ran here, and
+LurGetRotateOpcode, a switch c2 lowered to compares). Per mix (`--mix`): O1 alone 7, O2 alone 7, GL alone 8;
+10 of 15 are exact under at least one mix. RgnFindContainingKind and LpAddNewChildLoop are exact under O1 and O2
+but not GL. DD_SubscriptNotCanonical, WpaSSAIsConstValidForGlobProp and SSSetIsWpaNoConst are exact only under GL
+(the last two run only in an /LTCG link; with O1 or O2 alone their entry count is 0). So the mix matters, function by
+function, and no one mix explains all of them.
 
 ## Files
 
