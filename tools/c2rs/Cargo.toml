@@ -1,9 +1,10 @@
 # c2scope: the Rust side of the c2 tools (docs/c2/symkeys.md section 12, README.md here).
-# `cargo build --release` here builds target/release/c2scope, the `rasim` alias and the Python extension.
+# `cargo build --release` here builds target/release/c2scope, the `rasim` alias, `rasim128` (rasim with 128-bit
+# register masks: the Xbox 360 vector class) and the Python extension.
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
-default-members = ["crates/core", "crates/rasim", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
+members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
+default-members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
 
 [workspace.package]
 version = "0.1.0"

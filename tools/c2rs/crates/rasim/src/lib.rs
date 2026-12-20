@@ -58,7 +58,8 @@
 //!                                          Xbox 360 builds: class 1, fp0 .. fp31) gets both checks again for that
 //!                                          class, under a `class 1 (float registers):` line (classview.rs)
 //!   rasim CMD SNAP --class 1 ...           any command on that class instead of the integer one (need reg:V=fp31,
-//!                                          want, regs, check): the snapshot seen with class 1 as class 0
+//!                                          want, regs, check): the snapshot seen with class 1 as class 0; --class 5
+//!                                          the vector class (vr0 .. vr127), run by the wide build rasim128
 //!   rasim scratch SSNAP want:TEMP=REG... | --want REGMAP.txt
 //!                                          for a scratch pick or a Riscify temp: how it got its register and the
 //!                                          single edits that give it REG; a temp no modelled phase assigned is named
@@ -532,6 +533,19 @@ fn parse_edit(s: &str) -> Result<Edit, String> {
 fn check_views(path: &str, predict_only: bool, verbose: bool) {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
     for (c, label) in classview::classes(&text) {
+        if classview::needs_wide(&text, c) {
+            // the vector class (128 registers): the same checks in the wide build (crate rasim128)
+            println!("class {} ({} registers):", c, label);
+            let mut a = vec!["check".to_string(), path.to_string(), "--class".into(), c.to_string()];
+            if predict_only {
+                a.push("--predict".into());
+            }
+            if verbose {
+                a.push("-v".into());
+            }
+            run_wide(&a, false);
+            continue;
+        }
         let Some(v) = classview::view(&text, c) else { continue };
         regset::reinit(&v, label);
         println!("class {} ({} registers):", c, label);
@@ -548,6 +562,26 @@ fn check_views(path: &str, predict_only: bool, verbose: bool) {
             predict::main(&tp, false, true);
         }
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Run the wide build (`rasim128` beside this executable) with `args`; its output is printed. `exit`: end this process
+/// with its status (a command given with `--class 5`).
+fn run_wide(args: &[String], exit: bool) {
+    let me = std::env::current_exe().unwrap_or_default();
+    let wide = me.with_file_name(if cfg!(windows) { "rasim128.exe" } else { "rasim128" });
+    if !wide.exists() {
+        println!("  (not checked: the vector class needs {}, the wide build: cargo build --release in tools/c2rs)", wide.display());
+        if exit {
+            std::process::exit(2);
+        }
+        return;
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let st = std::process::Command::new(&wide).args(args).status();
+    if exit {
+        std::process::exit(st.ok().and_then(|s| s.code()).unwrap_or(1));
     }
 }
 
@@ -1363,13 +1397,17 @@ pub fn run(args: Vec<String>) {
     let mut args = args;
     if let Some(i) = args.iter().position(|a| a == "--class") {
         let c: i64 = args.get(i + 1).and_then(|x| x.parse().ok()).unwrap_or_else(|| die("--class N"));
+        let given = args.clone();
         args.drain(i..i + 2);
         if c != 0 {
             let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| die(&format!("{}: {}", args[1], e)));
+            if classview::needs_wide(&text, c) {
+                run_wide(&given, true);
+            }
             let v = classview::view(&text, c).unwrap_or_else(|| die(&format!("{}: no class {} in this snapshot", args[1], c)));
             let tmp = std::env::temp_dir().join(format!("rasim-class{}-{}.json", c, std::process::id()));
             std::fs::write(&tmp, &v).unwrap_or_else(|e| die(&format!("{}: {}", tmp.display(), e)));
-            regset::reinit(&v, if c == 1 { "float" } else { "other" });
+            regset::reinit(&v, classview::label(c));
             VIEW_TMP.with(|t| *t.borrow_mut() = Some(tmp.clone()));
             args[1] = tmp.to_string_lossy().to_string();
         }

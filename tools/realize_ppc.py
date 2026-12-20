@@ -22,8 +22,9 @@ compiled and what it is compared with:
   - `--from-rasim auto` needs no listing of the original: the wanted registers are read off the word compare (each
     differing word whose instruction is the game's up to registers votes ours -> the game's register; a variable that
     has that register gets it as its want; --want-regs overrides), then `rasim need SNAP reg:V=R ..` on the base
-    compile's snapshot answers, and realize.py's pipeline realises the answers. Wanted float registers (fp..) are
-    printed with the `rasim need --class 1` command and not realised (the catalogue maps the integer pass's blocks).
+    compile's snapshot answers, and realize.py's pipeline realises the answers. Wanted float registers (fp..) and
+    vector registers (vr..) are printed with the `rasim need --class 1` / `--class 5` command and not realised (the
+    catalogue maps the integer pass's blocks).
 
 Variants are kept in work/realize/<tu>-<dirhash>@<build>/ (or --keep DIR), each with its object, listing and trace.
 """
@@ -150,7 +151,7 @@ def wanted_from_image(c):
             if p != q:
                 votes.setdefault(p, {}).setdefault(q, 0)
                 votes[p][q] += 1
-    fpname = lambda r: re.sub(r"^f(\d+)$", r"fp\1", r)
+    fpname = lambda r: re.sub(r"^v(\d+)$", r"vr\1", re.sub(r"^f(\d+)$", r"fp\1", r))
     out = {}
     for ours, vs in votes.items():
         theirs = max(vs, key=vs.get)
@@ -171,11 +172,11 @@ def ppc_answers(c, a):
     wants.update(c.wantregs)
     if not wants:
         sys.exit("realize_ppc: --from-rasim auto needs --want-regs or --image (no register differs from the game's)")
-    ints = {v: r for v, r in wants.items() if not r.startswith("fp")}
+    ints = {v: r for v, r in wants.items() if not r.startswith(("fp", "vr"))}
     for v, r in wants.items():
-        if r.startswith("fp"):
-            print("# float register wanted: %s=%s; ask `rasim need %s --class 1 reg:%s=%s` (not realised here)"
-                  % (v, r, snap, v, r))
+        if r.startswith(("fp", "vr")):
+            print("# %s register wanted: %s=%s; ask `rasim need %s --class %d reg:%s=%s` (not realised here)"
+                  % ("float" if r.startswith("fp") else "vector", v, r, snap, 1 if r.startswith("fp") else 5, v, r))
     c.wantregs = dict(ints)
     print("# wanted: %s%s" % (" ".join("%s=%s" % kv for kv in ints.items()) or "-",
                               " (read off the word compare)" if not a.want_regs else ""))

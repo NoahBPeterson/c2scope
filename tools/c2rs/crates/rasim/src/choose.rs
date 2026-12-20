@@ -23,7 +23,7 @@
 
 use super::*;
 
-pub use crate::regset::{mask_names, order, rname, rnum, RMask, NREG};
+pub use crate::regset::{mask_names, order, order_for, rname, rnum, RMask, NREG, R0};
 use crate::regset::mask;
 
 fn prefs_names(p: &[i64; NREG]) -> String {
@@ -57,6 +57,7 @@ pub struct Web {
     ins_prefs: Option<[i64; NREG]>, // PREF list when first queued (cross-check of the event model)
     pub imm: Option<String>,        // an immediate candidate: its constant ("0", "&g_x")
     pub byte: bool,                 // queued needing a byte register (GLOBREG fl5 & 0x80)
+    pub fl6: u32,                   // GLOBREG byte +6 when queued (8153's vector class: which order, regset::order_for)
 }
 
 pub struct TNbr {
@@ -568,6 +569,9 @@ impl Model {
                     byte: s.inserts.iter().flatten().filter(|e| e.gr.as_deref() == Some($gr) && e.npass == $np)
                         .find_map(|e| e.x.as_ref().and_then(|x| x.get("fl5")).and_then(|f| f.as_u64()))
                         .map_or(false, |f| f & 0x80 != 0),
+                    fl6: s.inserts.iter().flatten().filter(|e| e.gr.as_deref() == Some($gr) && e.npass == $np)
+                        .find_map(|e| e.x.as_ref().and_then(|x| x.get("fl6")).and_then(|f| f.as_u64()))
+                        .map_or(0, |f| f as u32),
                 });
                 done.push(false);
                 inited.push(false);
@@ -913,7 +917,7 @@ impl Model {
             if *ben <= 0 {
                 continue;
             }
-            for r in 1..NREG {
+            for r in R0..NREG {
                 if avail >> r & 1 == 1 {
                     w[r] += prefs[r];
                 }
@@ -922,7 +926,7 @@ impl Model {
                 w[avail.trailing_zeros() as usize] += 100 * ben;
             }
         }
-        for r in 1..NREG {
+        for r in R0..NREG {
             w[r] -= own[r];
         }
         w
@@ -932,7 +936,7 @@ impl Model {
     /// from its head and replaced only by a strictly higher count, so an equal count goes to the PREF created last.
     pub fn restrict(avail: RMask, prefs: &[i64; NREG], born: &[u64; NREG]) -> Option<u32> {
         let mut best: Option<u32> = None;
-        for r in 1..NREG as u32 {
+        for r in R0 as u32..NREG as u32 {
             if avail >> r & 1 == 0 || prefs[r as usize] <= 0 {
                 continue;
             }
@@ -946,9 +950,9 @@ impl Model {
         best
     }
 
-    fn pick(avail: RMask, w: &[i64; NREG]) -> Option<u32> {
+    fn pick(avail: RMask, w: &[i64; NREG], ord: &[u32]) -> Option<u32> {
         let mut best: Option<u32> = None;
-        for &r in order() {
+        for &r in ord {
             if avail >> r & 1 == 1 && best.map_or(true, |b| w[r as usize] < w[b as usize]) {
                 best = Some(r);
             }
@@ -1136,7 +1140,7 @@ impl Model {
         }
         {
             let xs = st.get(x);
-            for r in 1..NREG {
+            for r in R0..NREG {
                 w[r] -= xs.prefs[r];
                 if xs.prefs[r] != 0 && mods.explain.contains(&x) {
                     why.push(WhyW { reg: r as u32, amount: -xs.prefs[r], web: x, kind: WhyK::Own });
@@ -1147,7 +1151,7 @@ impl Model {
             out.why(x, std::mem::take(&mut why));
         }
         let xav = st.get(x).avail;
-        let Some(r) = Self::pick(xav, &w) else {
+        let Some(r) = Self::pick(xav, &w, order_for(self.webs[x].fl6)) else {
             sc.mbuf = merged;
             if mods.ext_of(x).is_some() {
                 // the extended web is uncolourable at its turn: c2 splits it (HandleCurrUncolorable).
@@ -1522,14 +1526,14 @@ impl Model {
                     // the formula on exactly what c2 had
                     let tnb: Vec<(i64, RMask, [i64; NREG])> = t.nbrs.iter().map(|q| (q.ben, q.avail, q.prefs)).collect();
                     let lw = Self::weights(&tnb, &t.prefs);
-                    if Self::pick(t.avail, &lw) == Some(t.reg) {
+                    if Self::pick(t.avail, &lw, order_for(self.webs[x].fl6)) == Some(t.reg) {
                         ck.local += 1;
                     } else {
                         ck.lines.push(format!(
                             "pop {} {}: the formula on the traced inputs gives {} but c2 chose {}",
                             pop.pop,
                             pop.name,
-                            Self::pick(t.avail, &lw).map_or("none", rname),
+                            Self::pick(t.avail, &lw, order_for(self.webs[x].fl6)).map_or("none", rname),
                             rname(t.reg)
                         ));
                     }
@@ -1569,7 +1573,7 @@ impl Model {
                         ));
                     }
                     let w = Self::weights(&nb, &prefs[x]);
-                    let got = Self::pick(avail[x], &w);
+                    let got = Self::pick(avail[x], &w, order_for(self.webs[x].fl6));
                     if got == Some(t.reg) {
                         ck.sim += 1;
                     } else {
@@ -1663,7 +1667,7 @@ pub fn show(m: &Model, o: &Outcome, base: Option<&Outcome>) {
 /// it may have, and 100 x its benefit on its only register; nothing if its benefit is <= 0. `sign` -1 takes it away.
 fn contrib(s: &WebSt, w: &mut [i64; NREG], sign: i64) {
     if s.ben > 0 {
-        for r in 1..NREG {
+        for r in R0..NREG {
             if s.avail >> r & 1 == 1 {
                 w[r] += sign * s.prefs[r];
             }
@@ -1679,7 +1683,7 @@ fn why_terms(s: &WebSt, y: usize, out: &mut Vec<WhyW>) {
     if s.ben <= 0 {
         return;
     }
-    for r in 1..NREG {
+    for r in R0..NREG {
         if s.avail >> r & 1 == 1 && s.prefs[r] != 0 {
             out.push(WhyW { reg: r as u32, amount: s.prefs[r], web: y, kind: WhyK::NbrPref(s.ben) });
         }
@@ -1733,7 +1737,7 @@ fn eqv(c: &WebSt, b: &WebSt) -> bool {
     {
         return false;
     }
-    for r in 1..NREG {
+    for r in R0..NREG {
         if c.prefs[r] <= 0 {
             continue;
         }
@@ -2500,7 +2504,7 @@ impl<'a, 't> Dr<'a, 't> {
             return false;
         }
         let mut w = bp.w;
-        for r in 1..NREG {
+        for r in R0..NREG {
             w[r] += xb.prefs[r] - xc.prefs[r];
         }
         let xav = xc.avail;
@@ -2555,7 +2559,7 @@ impl<'a, 't> Dr<'a, 't> {
             ldiff |= l.line_c != l.line_b || l.pline_c != l.pline_b;
             look.push(l);
         }
-        let ok = match Model::pick(xav, &w) {
+        let ok = match Model::pick(xav, &w, order_for(m.webs[x].fl6)) {
             Some(rc) if rc == rb => !look.iter().any(|l| {
                 l.inc_c
                     && mods.ext_of(l.y).is_some()

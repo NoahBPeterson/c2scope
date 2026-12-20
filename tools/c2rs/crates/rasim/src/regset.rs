@@ -9,9 +9,21 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// A set of registers: bit r = register number r (numbers below 64).
+#[cfg(not(rasim_wide))]
 pub type RMask = u64;
 /// Register numbers 0 .. NREG - 1 index the weight and PREF arrays (x86 uses 1..8, the Xbox 360 integers 1..32).
+#[cfg(not(rasim_wide))]
 pub const NREG: usize = 33;
+/// The wide build (crate rasim128, `rasim128`): the same models over 128 registers, for a class view of the Xbox 360
+/// vector class (vr0 .. vr127 renumbered 1 .. 128, classview.rs).  `rasim` runs it for that class; the x86 and
+/// integer models keep their 64-bit masks and 33-entry arrays.
+#[cfg(rasim_wide)]
+pub type RMask = u128;
+#[cfg(rasim_wide)]
+pub const NREG: usize = 129;
+/// The lowest register number the models look at: 1 (number 0 is no register: x86's, the Xbox 360 integers'); 0 in
+/// the wide build, whose vector view numbers vr0 .. vr127 0 .. 127 to fit a u128 (classview.rs).
+pub const R0: usize = if cfg!(rasim_wide) { 0 } else { 1 };
 
 const X86_ORDER: [u32; 7] = [1, 2, 3, 7, 8, 4, 6];
 const X86_NAMES: [&str; 9] = ["r0", "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
@@ -22,6 +34,13 @@ struct Regs {
     names: Vec<&'static str>, // by number; "r?" where the snapshot names none
     x86: bool,
     label: &'static str, // the class the models look at: "int", or "float" in a class view (classview.rs)
+    alt: Option<(u32, Vec<u32>)>, // a second order for webs whose fl6 has none of these bits (8153's vector class)
+}
+
+#[derive(Deserialize)]
+struct AltOrder {
+    fl6_clear: u32,
+    order: Vec<u32>,
 }
 
 // Set once from the first snapshot read (`init`); a class view (classview.rs) replaces it (`reinit`).  Leaked:
@@ -36,10 +55,12 @@ struct RegsOnly {
     regorder: Option<HashMap<String, Vec<u32>>>,
     #[serde(default)]
     regclobber: Option<Vec<u32>>,
+    #[serde(default)]
+    regorder_alt: Option<HashMap<String, AltOrder>>,
 }
 
 fn x86() -> Regs {
-    Regs { order: X86_ORDER.to_vec(), clobber: 0xe, names: X86_NAMES.to_vec(), x86: true, label: "int" }
+    Regs { order: X86_ORDER.to_vec(), clobber: 0xe, names: X86_NAMES.to_vec(), x86: true, label: "int", alt: None }
 }
 
 /// Read the register model from a snapshot's text (keys `regnames`, `regorder`); x86's when it has no `regorder`.
@@ -76,6 +97,9 @@ fn parse(snapshot_text: &str, label: &'static str) -> Regs {
                 names,
                 x86: false,
                 label,
+                alt: r.regorder_alt.as_ref().and_then(|a| a.get("0")).map(|a| {
+                    (a.fl6_clear, a.order.iter().copied().filter(|&r| (r as usize) < NREG).collect())
+                }),
             }
         }
         _ => x86(),
@@ -100,6 +124,16 @@ pub fn order() -> &'static [u32] {
     &regs().order
 }
 
+/// ChoosePhysReg's walk for a web with GLOBREG byte +6 `fl6`: the class's order, or on 15.00.8153's vector class
+/// the second one (vr63 .. vr32, vr0, vr13 .. vr1, vr31 .. vr14, vr127 .. vr64) when fl6 has no 0x80 (the target
+/// hook 0x10bf3e0c swaps _RegOrders[5] per web; docs/c2/port-x360.md 5.2).
+pub fn order_for(fl6: u32) -> &'static [u32] {
+    match &regs().alt {
+        Some((bits, o)) if fl6 & bits == 0 => o,
+        _ => order(),
+    }
+}
+
 /// True for x86 (the default): its rules about byte registers and ebx / ebp apply.
 pub fn is_x86() -> bool {
     regs().x86
@@ -110,7 +144,7 @@ pub fn rname(r: u32) -> &'static str {
 }
 
 pub fn rnum(s: &str) -> Option<u32> {
-    (1..regs().names.len() as u32).find(|&r| rname(r) == s && rname(r) != "r?")
+    (R0 as u32..regs().names.len() as u32).find(|&r| rname(r) == s && rname(r) != "r?")
 }
 
 /// The highest register number of the integer class (x86: 8, edi; Xbox 360: 32, r31).
@@ -129,7 +163,7 @@ pub fn clobber_mask() -> RMask {
 }
 
 pub fn mask(v: &[u32]) -> RMask {
-    v.iter().filter(|&&r| r < 64).fold(0, |m, r| m | 1 << r)
+    v.iter().filter(|&&r| r < RMask::BITS).fold(0, |m, r| m | 1 << r)
 }
 
 /// The order's register names in a mask, "none" for an empty one.
