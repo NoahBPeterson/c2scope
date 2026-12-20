@@ -15,7 +15,7 @@ has no table: every tool was written for it first.
 | Tool (what it answers) | VC6 13.00.9044 | VS2002 13.00.9466 | VS2003 13.10 (3052, 3077) | VS2005 14.00.50727.762 | VS2008 15.00.30729.1 | VS2012 x86 17.00.61030 | VS2012 x64 17.00.61030 | Xbox 360 14.00.6251 (XDK 6274) | Xbox 360 15.00.8153 (XDK 9328) |
 |---|---|---|---|---|---|---|---|---|---|
 | **`c2force`**: force one compiler choice; "only the choices differ" proofs | — | ✅ | ✅ (+ `riscify`) | ✅ | ✅ (+ `frame`) | ✅ (`layout`, `counts`, `frame`, `shrinkwrap`, `speed`, `inline`, `reg`; registers derived by `derive17.py`) | ✅ | — | — |
-| **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ◐ pop order and priorities only (rasim check: 0 mismatches on 14 zlib functions); no register-choice model | ◐ same |
+| **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ as `c2ncol` / `ncolsim` (this compiler runs NColor, not Color): 97.0% of zlib's choices replayed, 98.6% simulated; Python only | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ◐ every integer pick predicted (zlib 1,424 / 1,424, GTA IV 121 / 121), `--why`, `need`, `want`; no float check, no `check --predict`, no `realize` | ◐ same (zlib 1,304 / 1,304) |
 | **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ◐ counts, no pass attribution | ? | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
 | **IL dump** (`c2trace il`, `il --diff`): the compiler's internal code at each pass | ◐ plain dump only | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (16 passes) | ✅ (16 passes) |
 | **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ◐ edges: every node height; issue model 8,096 / 26,509 slots on GTA IV code (a load held back after a store to the same place is not modelled) |
@@ -30,10 +30,8 @@ has no table: every tool was written for it first.
 
 ## In progress (2026-12-20)
 
-- Xbox 360, both builds: the register-choice model for `regs --why` and `rasim want` / `need` / `check --predict`.
-- VS2012 x86: register tools (`c2ncol` / `ncolsim` if it runs NColor, else `regs` + `rasim`).
-- `icount`: checked and fixed on every build marked **?** (13.00.9466, 17.00 x86, both Xbox builds), and pass
-  attribution on 13.00.9044.
+- None. `icount` on every build marked **?** was stopped half-way (branch worktree-agent-ae599644330a1578f, one
+  commit); the lifter's copy rules likewise (worktree-agent-ac2c4b2a3931cd3ef).
 
 ## Biggest gaps not yet started
 
@@ -46,3 +44,5 @@ has no table: every tool was written for it first.
 
 - 2026-12-20: first version (c2scope 3f4195e2).
 - 2026-12-20: Xbox 360 `c2sched` edges and issue model, `schedwant` on both Xbox builds (dded4d25).
+- 2026-12-20: PR #25 (6251 two-slot replay, ready-list fields) merged (04ef8b4b).
+- 2026-12-20: Xbox 360 register-choice model (da9a137b); VS2012 x86 register tools as `c2ncol` / `ncolsim` (3c72394b).
