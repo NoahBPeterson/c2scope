@@ -105,6 +105,7 @@ class PCtx(realize.Ctx):
             self.img = bytes(mem[self.va - base: self.va - base + self.size])
         a.asm_vs = None
         super().__init__(a, cl)
+        self.no_auto = True                    # MSVC 14.00/15.00 Xbox 360 lack C++11 auto type deduction
         self.orig = self.img                   # realize prints and stops on scores when orig is set
 
     def build(self, tag, edits, tail):
@@ -141,36 +142,220 @@ class PCtx(realize.Ctx):
         return sum(1 for o, k, x, y in d if k in ("word", "register") and PPCREG.sub("r", x) == PPCREG.sub("r", y))
 
 
-def wanted_from_image(c):
-    """{variable: the game's register} from the base's word compare: register-only differences vote ours -> theirs."""
-    votes = {}
+_PPC_COMM_DEST_OPS = frozenset((
+    "add", "add.", "addo", "addo.", "and", "and.", "or", "or.", "xor", "xor.",
+    "mullw", "mullw.", "mulhw", "mulhwu", "eqv", "nand", "nor",
+    "fadd", "fadds", "fmul", "fmuls",
+    "lwzx", "lbzx", "lhzx", "lhax", "lfsx", "lfdx", "lvx",
+))
+_PPC_COMM_STORE_OPS = frozenset(("stwx", "stbx", "sthx", "stfsx", "stfdx", "stvx"))
+_PPC_COMM_CMP_OPS = frozenset(("cmpw", "cmplw", "fcmpu", "fcmpo"))
+
+
+def _fpname(r):
+    return re.sub(r"^v(\d+)$", r"vr\1", r) if r.startswith("v") else re.sub(r"^f(\d+)$", r"fp\1", r)
+
+
+def _is_temp_name(v):
+    return bool(re.match(r"^(?:t|imm|k\d+_|local)\d+$", v)) or v == "?"
+
+
+def _is_comm_operand_swap(ours_ins, theirs_ins):
+    """True if ours_ins and theirs_ins differ only by swapping two commutative source/index operands in place."""
+    mp = (ours_ins + " ").split(" ", 1)
+    tp = (theirs_ins + " ").split(" ", 1)
+    mnem = mp[0].lower()
+    if mnem != tp[0].lower():
+        return False
+    ops_a = [x.strip() for x in mp[1].split(",") if x.strip()]
+    ops_b = [x.strip() for x in tp[1].split(",") if x.strip()]
+    if len(ops_a) != len(ops_b):
+        return False
+    diff_idx = [i for i, (a, b) in enumerate(zip(ops_a, ops_b)) if a != b]
+    if len(diff_idx) != 2:
+        return False
+    i1, i2 = diff_idx
+    if ops_a[i1] != ops_b[i2] or ops_a[i2] != ops_b[i1]:
+        return False
+    if mnem in _PPC_COMM_DEST_OPS or mnem in _PPC_COMM_STORE_OPS:
+        return i1 >= 1 and i2 >= 1 and len(ops_a) >= 3
+    if mnem in _PPC_COMM_CMP_OPS:
+        # Either `cmpw rA, rB` (2 ops) or `cmpw crN, rA, rB` (3 ops)
+        if len(ops_a) == 2:
+            return (i1, i2) == (0, 1)
+        if len(ops_a) == 3:
+            return (i1, i2) == (1, 2)
+    return False
+
+
+def _asm_offset_lines(c):
+    """{byte_offset: 1-based source line in the compiled file} from base.asm's PROC..ENDP block, if available."""
+    asm_path = getattr(c.base, "asm_path", None)
+    if not asm_path or not os.path.exists(asm_path):
+        return {}
+    try:
+        with open(asm_path, errors="replace") as stream:
+            txt = stream.read()
+    except OSError:
+        return {}
+    func = getattr(c, "func", "") or getattr(c.base, "name", "")
+    m = None
+    if func:
+        m = re.search(r"^%s\s+PROC\b(.*?)^%s\s+ENDP" % (re.escape(func), re.escape(func)), txt, re.M | re.S)
+    if m is None and func:
+        # Fallback: match PROC line whose symbol contains the undecorated name.
+        short = func.split("@@")[0].lstrip("?")
+        if short:
+            m = re.search(r"^(\S*%s\S*)\s+PROC\b(.*?)^\1\s+ENDP" % re.escape(short), txt, re.M | re.S)
+    if m is None:
+        return {}
+    body = m.group(m.lastindex)
+    cur_line = None
+    out = {}
+    for ln in body.splitlines():
+        lm = re.match(r";\s*(\d+)\s*:", ln)
+        if lm:
+            cur_line = int(lm.group(1))
+        om = re.match(r"\s+([0-9a-fA-F]+)\t", ln)
+        if om and cur_line is not None:
+            out[int(om.group(1), 16)] = cur_line
+    return out
+
+
+def _snap_regs_by_class(snap, cls):
+    """{var_name: [reg, ...]} from a rasim snapshot's pops for the given register class (0=int, 1=float)."""
+    regs = {}
+    for p in (snap or {}).get("pops", []):
+        if p.get("cls", 0) != cls:
+            continue
+        r = p.get("reg")
+        if not r or r in ("spill", "defer", "none"):
+            continue
+        nm = p.get("name", "?").split("@p")[0].split("#")[0]
+        regs.setdefault(nm, []).append(r)
+    return regs
+
+
+def _unique_temp_for_reg(snap, ours):
+    """Return temp name `tN` if it is the sole int-class pop holding register `ours`, else None."""
+    hits = [
+        p for p in (snap or {}).get("pops", [])
+        if p.get("cls", 0) == 0 and p.get("reg") == ours
+    ]
+    if len(hits) != 1:
+        return None
+    nm = hits[0].get("name", "?").split("@p")[0].split("#")[0]
+    if re.match(r"^t\d+$", nm) and hits[0].get("kind") == "temp":
+        return nm
+    return None
+
+
+def analyze_image_diffs(c):
+    """Analyze register-only word diffs against the game image.
+    Returns dict with int_wants, fp_wants, int_notes, fp_notes, swaps.
+    """
+    snap = getattr(c.base, "snap", None) or {}
+    off_line = _asm_offset_lines(c)
+    src_lines = (getattr(c, "prelude", "") + getattr(c, "text", "")).splitlines()
+    int_votes, fp_votes, swaps = {}, {}, []
     for o, k, x, y in c.diffs(c.base) or []:
         if k not in ("word", "register") or PPCREG.sub("r", x) != PPCREG.sub("r", y):
             continue
-        for p, q in zip(PPCREG.findall(x), PPCREG.findall(y)):
-            if p != q:
-                votes.setdefault(p, {}).setdefault(q, 0)
-                votes[p][q] += 1
-    fpname = lambda r: re.sub(r"^v(\d+)$", r"vr\1", re.sub(r"^f(\d+)$", r"fp\1", r))
-    out = {}
-    for ours, vs in votes.items():
-        theirs = max(vs, key=vs.get)
-        for v, regs in c.base.regs.items():
-            if re.match(r"(t|imm|k\d+_|local)\d+$", v) or v == "?":
-                continue
-            if fpname(ours) in regs and len(set(regs)) == 1:
-                out[v] = fpname(theirs)
-    return out
+        if _is_comm_operand_swap(x, y):
+            swaps.append((o, x, y))
+            continue
+        pairs = [(_fpname(p), _fpname(q)) for p, q in zip(PPCREG.findall(x), PPCREG.findall(y)) if p != q]
+        for p, q in pairs:
+            if p.startswith("fp") or q.startswith("fp"):
+                fp_votes.setdefault(p, {}).setdefault(q, []).append(o)
+            else:
+                int_votes.setdefault(p, {}).setdefault(q, []).append(o)
+
+    def pick_vars(regs, ours, offs):
+        cands = sorted(v for v, rs in regs.items() if not _is_temp_name(v) and ours in rs and len(set(rs)) == 1)
+        if len(cands) <= 1:
+            return cands, "exact" if cands else "unmapped"
+        lines = {off_line[o] for o in offs if o in off_line}
+        if not lines or not src_lines:
+            return [], "ambig_noline:%s" % ",".join(cands)
+        direct = [v for v in cands if any(re.search(r"\b%s\b" % re.escape(v), src_lines[ln - 1])
+                                          for ln in lines if 0 < ln <= len(src_lines))]
+        if direct:
+            return direct, "direct_line"
+        near_lines = {ln + d for ln in lines for d in (-2, -1, 0, 1, 2)}
+        near = [v for v in cands if any(re.search(r"\b%s\b" % re.escape(v), src_lines[ln - 1])
+                                        for ln in near_lines if 0 < ln <= len(src_lines))]
+        if near:
+            return near, "near_line"
+        return [], "ambig:%s" % ",".join(cands)
+
+    int_wants, int_notes = {}, []
+    for ours in sorted(int_votes):
+        vs = int_votes[ours]
+        theirs = max(sorted(vs), key=lambda q: len(vs[q]))
+        chosen, why = pick_vars(c.base.regs, ours, vs[theirs])
+        if chosen:
+            for v in chosen:
+                int_wants[v] = theirs
+        else:
+            tname = _unique_temp_for_reg(snap, ours) if why == "unmapped" else None
+            if tname:
+                int_wants[tname] = theirs
+            else:
+                int_notes.append("%s->%s (%s)" % (ours, theirs, why))
+
+    fp_regs = _snap_regs_by_class(snap, 1)
+    fp_wants, fp_notes = {}, []
+    for ours in sorted(fp_votes):
+        vs = fp_votes[ours]
+        theirs = max(sorted(vs), key=lambda q: len(vs[q]))
+        chosen, why = pick_vars(fp_regs, ours, vs[theirs])
+        if chosen:
+            for v in chosen:
+                fp_wants[v] = theirs
+        else:
+            fp_notes.append("%s->%s (%s)" % (ours, theirs, why))
+
+    return dict(int_wants=int_wants, fp_wants=fp_wants, int_notes=int_notes, fp_notes=fp_notes, swaps=swaps)
+
+
+def wanted_from_image(c):
+    """{variable: the game's register} from the base's word compare: register-only differences vote ours -> theirs,
+    scoped to differing source lines when multiple variables share a register."""
+    return analyze_image_diffs(c)["int_wants"]
 
 
 def ppc_answers(c, a):
     """The answers file for the pipeline: `rasim need SNAP reg:V=R ..` for the wanted integer registers."""
     import json
     snap = os.path.join(c.out, "base.json")
-    json.dump(c.base.snap, open(snap, "w"))
-    wants = dict(wanted_from_image(c)) if c.img is not None else {}
-    wants.update(c.wantregs)
+    with open(snap, "w") as stream:
+        json.dump(c.base.snap, stream)
+    if c.wantregs:
+        # --want-regs explicitly overrides register inference from --image.
+        wants = {v: _fpname(r) for v, r in c.wantregs.items()}
+        info = None
+    elif c.img is not None:
+        info = analyze_image_diffs(c)
+        wants = dict(info["int_wants"])
+        for v, r in info["fp_wants"].items():
+            wants.setdefault(v, r)
+    else:
+        wants, info = {}, None
+    if info:
+        for n in info["fp_notes"]:
+            print("# float register diff (unmapped/ambiguous): %s; inspect with `rasim need %s --class 1 ...`" % (n, snap))
+        for n in info["int_notes"]:
+            print("# integer register diff (unmapped/ambiguous): %s" % n)
+        if info["swaps"]:
+            print("# operand-order swap diff(s): %d instruction(s) only swap commutative operands in place" % len(info["swaps"]))
     if not wants:
+        if info and info["fp_notes"]:
+            sys.exit("realize_ppc: no integer register to realise (float register diff only; see --class 1 note above)")
+        if info and info["swaps"] and not info["int_notes"]:
+            sys.exit("realize_ppc: no integer register to realise (operand-order swap only)")
+        if info and info["int_notes"]:
+            sys.exit("realize_ppc: no unambiguous integer register to realise (pass --want-regs V=rN)")
         sys.exit("realize_ppc: --from-rasim auto needs --want-regs or --image (no register differs from the game's)")
     ints = {v: r for v, r in wants.items() if not r.startswith(("fp", "vr"))}
     for v, r in wants.items():
@@ -179,7 +364,7 @@ def ppc_answers(c, a):
                   % ("float" if r.startswith("fp") else "vector", v, r, snap, 1 if r.startswith("fp") else 5, v, r))
     c.wantregs = dict(ints)
     print("# wanted: %s%s" % (" ".join("%s=%s" % kv for kv in ints.items()) or "-",
-                              " (read off the word compare)" if not a.want_regs else ""))
+                              " (read off the word compare)" if not a.want_regs else " (--want-regs override)"))
     if not ints:
         sys.exit("realize_ppc: no integer register to realise")
     r = subprocess.run([realize.RASIM, "need", snap] + ["reg:%s=%s" % kv for kv in ints.items()],
@@ -188,7 +373,8 @@ def ppc_answers(c, a):
     if "nothing found" in text and not a.no_partial:
         text += realize.partial_answers(c, snap, text)
     p = os.path.join(c.out, "answers.txt")
-    open(p, "w").write(text)
+    with open(p, "w") as stream:
+        stream.write(text)
     return p
 
 
