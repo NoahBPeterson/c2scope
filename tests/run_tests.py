@@ -5190,6 +5190,16 @@ def x360_tests():
           "perturbations (dep, barrier, slot) tried",
           ("(= traced)" in r.stdout, "(the last of" in r.stdout, bool(re.search(r"of (\d{3,}) perturbations", r.stdout))),
           (True, True, True))
+    lb = os.path.join(d, "lbl.cpp")
+    open(lb, "w").write("struct O { int a, b, c; };\nextern void g(O*, int);\n"
+                        "void f(O* o, int x, int y) { o->a = x; unused: o->b = y; o->c = x + y; g(o, y); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), lb, "--func", "?f@@", "--all", "--",
+                        "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    r2 = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), lb, "--func", "?f@@", "--asm-vs",
+                         lb, "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    check("x360 c2sched: an unused C label is a code-less OPUSERLABEL node (an issue slot, no code; LSC4 829F9A40 / "
+          "82696690); schedwant --asm-vs refuses (x86 listings only)" ,
+          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "--want-lex" in r2.stderr), (True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
@@ -5286,6 +5296,16 @@ def x360_6251_tests():
           "perturbations (dep, barrier, slot) tried",
           ("(= traced)" in r.stdout, "(the last of" in r.stdout, bool(re.search(r"of (\d{3,}) perturbations", r.stdout))),
           (True, True, True))
+    lb = os.path.join(d, "lbl.cpp")
+    open(lb, "w").write("struct O { int a, b, c; };\nextern void g(O*, int);\n"
+                        "void f(O* o, int x, int y) { o->a = x; unused: o->b = y; o->c = x + y; g(o, y); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), lb, "--func", "?f@@", "--all", "--",
+                        "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    r2 = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), lb, "--func", "?f@@", "--asm-vs",
+                         lb, "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    check("x360-6251 c2sched: an unused C label is a code-less OPUSERLABEL node (an issue slot, no code; LSC4 829F9A40 / "
+          "82696690); schedwant --asm-vs refuses (x86 listings only)" ,
+          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "--want-lex" in r2.stderr), (True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)

@@ -133,12 +133,28 @@ def parse(log, funcpat):
     return funcs
 
 
-def instr_text(il):
+# Code-less scheduler nodes a build table names (key sched_codeless: {"opcode hex": name}). The Xbox 360 builds
+# give an unused C label's marker a node: OPUSERLABEL (6251 0x314, 8153 0x317), left by TupRemoveLabel when the
+# label's last reference goes. It has no predecessor, unit 0, and takes an issue slot (port-x360-6251.md 8).
+# `__annotation` makes the same opcode but with edges. On 6251 every opcode >= 0x293 (past OpSchedInfo's rows)
+# emitted no word in LSC4's sample (191 of 191), every one below emitted one (7,318).
+CODELESS = dict((int(k, 16), v) for k, v in (c2trace.c2build.get("sched_codeless") or {}).items())
+
+
+def instr_text(il, regions=None):
+    """tuple -> instruction text; with regions, a code-less node of an opcode in CODELESS gets `NAME | (no code)`."""
     out = {}
     for l in il:
         if l.startswith("I "):
             p = l.split(None, 2)
             out[int(p[1], 16)] = p[2]
+    for r in regions or ():
+        for t, n in r["nodes"].items():
+            if t and t not in out and n.get("op") in CODELESS:
+                # 6251's 0x314 is also what `__annotation(...)` leaves (an ordinary node with edges, not a free
+                # slot): research-6251 in the alliebyte/c2scope fork, markers.md
+                out[t] = "%s | (no code: an unused C label, or __annotation)" % CODELESS[n["op"]] \
+                    if CODELESS[n["op"]] == "OPUSERLABEL" else "%s | (no code)" % CODELESS[n["op"]]
     return out
 
 
@@ -165,7 +181,7 @@ def verify(funcs, verbose=False):
     """Check sched.md rules 5 (height), 6 (static priority) and 7 (selection) against every scheduled region."""
     np_ = nbad_p = nsel = nbad_sel = nbad_noest = 0
     for name, pre, post, regions in funcs:
-        txt = instr_text(pre)
+        txt = instr_text(pre, regions)
         for k, r in enumerate(regions):
             N = r["nodes"]
             for t, n in N.items():
@@ -207,7 +223,7 @@ def verify(funcs, verbose=False):
     from collections import Counter
     lat_by_type = Counter()
     for name, pre, post, regions in funcs:
-        txt = instr_text(pre)
+        txt = instr_text(pre, regions)
         for k, r in enumerate(regions):
             N = r["nodes"]
             succ = {}
@@ -646,7 +662,7 @@ def report(funcs, show_all=False):
         seen[name] = seen.get(name, 0) + 1          # Schedule can run more than once per function (Xbox 360: around
         many = sum(1 for f in funcs if f[0] == name) > 1   # Globregs and Color, and in CodegenFinish)
         print("== %s%s: %d regions scheduled" % (name, " (Schedule run %d)" % seen[name] if many else "", len(regions)))
-        txt = instr_text(pre)
+        txt = instr_text(pre, regions)
         for k, r in enumerate(regions):
             order = sorted((n for t, n in r["nodes"].items() if t), key=lambda n: n["lex"])
             tups = sorted((t for t in r["nodes"] if t), key=lambda t: r["nodes"][t]["lex"])
