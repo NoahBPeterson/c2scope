@@ -1,5 +1,6 @@
-/* c2force `frame FUNC align pad` on cl 14.00 / 15.00 (docs/c2/c2force.md "Frame alignment"): the frame rounded up
- * so that arguments + return address + saved registers + locals come to a multiple of 8 */
+/* c2force `frame FUNC align on|off|pad` on cl 14.00 / 15.00 (docs/c2/c2force.md "Frame alignment"): `pad`, the frame
+ * rounded up so that arguments + return address + saved registers + locals come to a multiple of 8; `on` / `off`, the
+ * double-aligned frame (push ebp / mov ebp, esp / and esp, -8) */
 __declspec(noinline) int g(int *p, int *q) { return p[1] * 3 + q[2]; }
 __declspec(noinline) void h(double *a, double *b) { *a += *b / 8; }
 
@@ -38,4 +39,14 @@ __declspec(noinline) int al16(int *p)
     struct v4 v; int i;
     for (i = 0; i < 4; i++) v.x[i] = p[i] * 2;
     return g(v.x, p);
+}
+
+/* no 8-byte local, a frame of int arrays: c2 does not align it; `on` gives it `and esp, -8` */
+__declspec(noinline) int tiny(int a, int b)
+{
+    int x[4], y[4], i, s = 0;
+    for (i = 0; i < 4; i++) { x[i] = a + i; y[i] = b * i; }
+    s = g(x, y);
+    for (i = 0; i < 4; i++) s += x[i] ^ y[i];
+    return s + g(y, x);
 }

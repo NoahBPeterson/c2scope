@@ -40,10 +40,11 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     `A#i/B#j/CALLEE#k`; `inlinelog FUNC` lists the sites; `--force inline:[CALLER,]PATH=yes|no`,
                     `--force inlinelog:`): `no` keeps a call, `yes` overrides only the cost model and is refused
                     where another test of c2 stops it (docs/c2/c2force.md "Inline decisions"; derived first, kind
-                    `inline`, and every later compile of the run has these lines), and `frame FUNC align pad`
-                    (cl 14.00 and 15.00: the frame a whole-program link gives a function whose callers keep the stack
-                    8-aligned, rounded up to a multiple of 8; `--force frame:align=pad`; docs/c2/c2force.md "Frame
-                    alignment"; every compile of the run has it, as the flow lines)
+                    `inline`, and every later compile of the run has these lines), and `frame FUNC align on|off|pad`
+                    (cl 14.00 and 15.00: `on` / `off` the double-aligned frame, `and esp, -8`; `pad` the frame a
+                    whole-program link gives a function whose callers keep the stack 8-aligned, rounded up to a
+                    multiple of 8; `--force frame:align=on|off|pad`; docs/c2/c2force.md "Frame alignment"; every
+                    compile of the run has it, as the flow lines)
 
                     A `scratch` line names the final code's temp (`[temp tN in the final code]` in `c2trace.py
                     scratch`); a line naming the IL name before it is mapped to that temp (one scratch trace).
@@ -3628,7 +3629,7 @@ FLLINE = re.compile(r"^# c2force (\d+) (applied|same) (\S+) (%s) (\S+) (on|off):
 FLSITE = re.compile(r"^# c2force flow (\S+) (%s) (\S+) (walk (\d+)|size (-?\d+) limit (\d+)|call ([0-9a-f]+))$" %
                     "|".join(FLOW_KINDS))
 FLDIR = re.compile(r"^# c2force (\d+) directive ((?:%s|flowlog|frame) .*)$" % "|".join(FLOW_KINDS))
-# frame alignment (`frame FUNC align pad`, 14.00 / 15.00; docs/c2/c2force.md "Frame alignment"): its events
+# frame alignment (`frame FUNC align on|off|pad`, 14.00 / 15.00; docs/c2/c2force.md "Frame alignment"): its events
 FRLINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) frame align (\S+) \((.*)\)$")
 
 
@@ -3636,21 +3637,20 @@ def frame_line(f, where):
     """Check the fields of a `frame FUNC align MODE` line against the build (sys.exit when it cannot be forced)."""
     fp = c2trace.force_point("frame")
     if len(f) != 3 or f[1] != "align" or f[2] not in ("on", "off", "pad"):
-        sys.exit("c2force: %s: want `frame FUNC align pad`" % where)
+        sys.exit("c2force: %s: want `frame FUNC align on|off|pad`" % where)
     if not fp:
-        sys.exit("c2force: %s: frame alignment is not ported to c2 %s (14.00, 15.00: pad; 17.00 x86: on, off, pad; "
+        sys.exit("c2force: %s: frame alignment is not ported to c2 %s (14.00, 15.00, 17.00 x86: on, off, pad; "
                  "docs/c2/c2force.md \"Frame alignment\")" % (where, c2trace.c2build.name()))
-    if isinstance(fp, dict) and f[2] != "pad":
-        sys.exit("c2force: %s: `frame FUNC align %s` is not ported to c2 %s, only `pad` (its "
-                 "MdmDetermineDoubleAlignAndFpo is another function than 17.00's; docs/c2/c2force.md \"Frame "
-                 "alignment\")" % (where, f[2], c2trace.c2build.name()))
+    if isinstance(fp, dict) and f[2] != "pad" and not fp.get("onoff"):
+        sys.exit("c2force: %s: `frame FUNC align %s` is not ported to c2 %s, only `pad` (its table has no "
+                 "force.frame.onoff; docs/c2/c2force.md \"Frame alignment\")" % (where, f[2], c2trace.c2build.name()))
 
 
 def parse_frame(text, fname):
-    """--force frame:align=pad -> `frame FUNC align pad`."""
+    """--force frame:align=on|off|pad -> `frame FUNC align MODE`."""
     m = re.fullmatch(r"frame:align=(\w+)", text)
     if not m:
-        sys.exit("c2force: --force %r: want frame:align=pad" % text)
+        sys.exit("c2force: --force %r: want frame:align=on|off|pad" % text)
     frame_line([fname, "align", m.group(1)], "--force %r" % text)
     return "frame %s align %s" % (fname, m.group(1))
 
@@ -5879,13 +5879,14 @@ def hookchk_more(build):
                     row = _im.func(int(v[0], 16))
                     v = v + [row["symbol"] if row else None, fn]
                 pts["flow_" + nm] = {"at": v[0], "flow": v}
-            fr = c2trace.force_point("frame")          # 14.00 / 15.00 `pad`: points 3 to 7 ("Frame alignment"), each
-            if isinstance(fr, dict):                    # with what its first instructions must read
-                lay = fr["layout"]
+            fr = c2trace.force_point("frame")          # 14.00 / 15.00: points 3 to 7 ("Frame alignment") and `on` /
+            if isinstance(fr, dict):                    # `off`'s 8 to 10: displaced bytes here, shapes in frame_shape
                 for k, (at, rg) in enumerate(fr["points"]):
-                    pts["frame_%d" % (k + 3)] = {"at": at, "frame": (
-                        "+ 0x%s]" % lay[6], ", 0x20000000", "byte ptr [%s + 0x%s]" % (rg, lay[2]),
-                        "dword ptr [eax + 0x%s], 0x%s" % (lay[7], lay[9]), "+ 0x%s]" % lay[6])[k]}
+                    pts["frame_%d" % (k + 3)] = {"at": at}
+                oo = fr.get("onoff")
+                if oo:
+                    pts.update({"frame_8": {"at": oo["entry"]}, "frame_9": {"at": oo["join"][0]},
+                                "frame_10": {"at": oo["undo"][0]}})
             xp = pts["fpreg"]
             if xp and xp.get("cls"):                  # 14.00 / 15.00: Color's class 1 at the spill point: the function
                 _im = _im or _Image("c2")             # that holds it (SpillObvious) and its entry, for the class check
@@ -5955,8 +5956,6 @@ def hookchk_more(build):
                     probs.append("colour64: a branch / return within the displaced bytes at %x" % ins[k2].address)
                 n2 += ins[k2].size
                 k2 += 1
-        if kind.startswith("frame_") and not any(fp["frame"] in i.op_str for i in ins[:3]):
-            probs.append("%s: no `%s` within 3 instructions of %x" % (kind, fp["frame"], at))
         if kind == "slot" and not any(i.mnemonic == "ret" and i.op_str == "8" for i in ins[:8]):
             probs.append("slot: no `ret 8` within 8 instructions of %x (not ColorStackElements' exit?)" % at)
         if kind == "sched_pick" and not any(i.mnemonic == "cmp" and i.op_str.endswith(", edi") for i in ins[:4]):
@@ -6048,6 +6047,208 @@ def hookchk_more(build):
         for kind, at, n in spans:
             if tg is not None and at < tg < at + n and _insn_start(build, md, img, base, base + o):
                 probs.append("%s: %x may branch into the displaced bytes %x..%x" % (kind, base + o, at, at + n))
+    return probs
+
+
+# cl 17.00 x86's frame layout, as c2trace.dll's `dal` defaults have it (FUNC: stack alignment, run-time-aligned byte,
+# the hint word; SYM: the call-graph node; node: flags, padded bit, relies bit)
+FRAME17 = dict(align=0x4c, rt=0x56, hintw=0xc0, node=0x5c, nflags=0x104, padded=0x400000, relies=0x200000)
+
+
+def frame_shape(build, fr=None):
+    """hookchk of every frame point (docs/c2/c2force.md "Frame alignment") of BUILD's table (or FR, a table to check
+    instead): each point must be the instruction the hook expects, in the function it expects (when the index covers
+    it), with the registers and field offsets the DLL reads there. 14.00 / 15.00 (a dict): points 3 to 7, and
+    `on` / `off`'s 8 to 10; 17.00 x86 (a list): points 1 to 6. -> problems."""
+    import capstone, pefile
+    from image import Image as _Image
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = build
+    try:
+        fr = c2trace.force_point("frame") if fr is None else fr
+        if not fr or c2trace.c2build.get("arch") == "x64":
+            return []
+        im = _Image("c2")
+        rows = bool(im.rows)
+        path = c2trace.c2build.orig_c2() if c2trace.c2build.table() else os.path.join(c2trace.ROOT, "Bin", "c2.dll")
+    finally:
+        if old is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old
+    pe = pefile.PE(path, fast_load=True)
+    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    probs = []
+
+    def txt(i):
+        return ("%s %s" % (i.mnemonic, i.op_str)).strip()
+
+    def fwd(va, n=12):
+        return [txt(i) for i in md.disasm(img[va - base:va - base + 16 * n], va)][:n]
+
+    def before(va, want):
+        """True when the instructions ending at va are WANT (last first; each a string or a compiled regex): every
+        decode backwards is tried, as the bytes before an address decode more than one way."""
+        if not want:
+            return True
+        ok = lambda t: want[0].fullmatch(t) if hasattr(want[0], "fullmatch") else t == want[0]
+        for b in range(1, 16):
+            i = next(md.disasm(img[va - b - base:va - base], va - b), None)
+            if i is not None and i.size == b and ok(txt(i)) and before(va - b, want[1:]):
+                return True
+        return False
+
+    def sweep(lo_, hi_):
+        """Instructions from lo_ (a function's entry or a known boundary) up to hi_, by a linear decode."""
+        return [i for i in md.disasm(img[lo_ - base:hi_ - base], lo_)]
+
+    def where(nm, va, name, entry=False):
+        """The index's function there must be NAME (its entry, with entry); no index row: not checked."""
+        r = c2trace.containing(im, va) if rows else None
+        if r and r.get("flags") in (None, "function", "") and name not in r["symbol"]:
+            probs.append("%s: %x is in %s, not %s" % (nm, va, r["symbol"], name))
+        elif r and entry and r["va"] != va:
+            probs.append("%s: %x is not %s's entry (%x)" % (nm, va, name, r["va"]))
+        elif entry and (rows and not r or fwd(va, 1)[0] in ("int3", "nop") or      # the end of the function or
+                        not before(va, [re.compile(r"(ret|jmp|int3|nop)\b.*")])):   # padding before it
+            probs.append("%s: %x is not a function entry (%s)" % (nm, va, "the index has no function there" if rows
+                                                                    and not r else "no return, jump or padding before it"))
+
+    def need(nm, va, cond, what):
+        if not cond:
+            probs.append("%s: %x is not %s" % (nm, va, what))
+
+    h = lambda x: int(x, 16) if isinstance(x, str) else x
+    if isinstance(fr, dict):                         # 14.00 / 15.00
+        L = [h(x) for x in fr["layout"]]             # align size rt rtbit flags callbit node nflags padded relies
+        (p3, r3), (p4, r4), (p5, r5), (p6, r6), (p7, r7) = [(h(a), r) for a, r in fr["points"]]
+        fix, oo = h(fr["fix"]), fr.get("onoff") or {}
+        join = h(oo["join"][0]) if oo else None
+        where("frame_3", p3, "Lower@")
+        need("frame_3", p3, before(p3, ["mov dword ptr [%s + 0x%x], 8" % (r3, L[0])]) and
+             re.fullmatch(r"mov \w+, dword ptr \[\w+ \+ 0x%x\]" % L[6], fwd(p3)[0]),
+             "Lower's join after its padded node's `mov [%s+0x%x], 8` (then a node read, +0x%x)" % (r3, L[0], L[6]))
+        where("frame_4", p4, "StkSetStackAlignment")
+        need("frame_4", p4, before(p4, ["mov dword ptr [%s + 0x%x], edi" % (r4, L[0]), "jmp 0x%x" % p4,
+                                        "mov edi, dword ptr [%s + 0x%x]" % (r4, L[0])]) and
+             fwd(p4)[0].startswith("test dword ptr [%s + 0x%x], " % (r4, L[4])),
+             "StkSetStackAlignment's join after it stored the alignment (`mov [%s+0x%x], edi`; the padded path's "
+             "`mov edi, [%s+0x%x]; jmp`), then the flags test" % (r4, L[0], r4, L[0]))
+        where("frame_5", p5, "MdmInsertEntryExit")
+        f5 = fwd(p5)
+        need("frame_5", p5, f5[0].startswith("test byte ptr [%s + 0x%x], " % (r5, L[2])) and f5[1].startswith("jne ") and
+             "test dword ptr [eax + 0x%x], 0x%x" % (L[7], L[8]) in f5 and "call 0x%x" % fix in f5 and
+             (join is None or f5[1] == "jne 0x%x" % join),
+             "MdmInsertEntryExit's run-time-aligned test (`test byte [%s+0x%x]; jne` past the padded node's call "
+             "0x%x)" % (r5, L[2], fix))
+        where("frame_6", p6, "MdmFixFrameAlignment")
+        where("frame fix", fix, "MdmFixFrameAlignment", entry=True)
+        f6 = fwd(p6)
+        pre6 = [txt(i) for i in sweep(fix, p6)]
+        need("frame_6", p6, before(p6, ["mov eax, dword ptr [eax + 0x%x]" % L[6], "mov eax, dword ptr [%s]" % r6]) and
+             len(f6) > 2 and f6[0].startswith(("cmp eax, ", "test eax, eax")) and
+             f6[2] == "test dword ptr [eax + 0x%x], 0x%x" % (L[7], L[9]) and
+             any("[0x%x]" % h(fr["data"][1:]) in t for t in pre6) and
+             any(t.startswith("test dword ptr [%s + 0x%x], 0x%x" % (r6, L[4], L[5])) for t in pre6),
+             "MdmFixFrameAlignment's relies test (node from `[%s]`, then `test [eax+0x%x], 0x%x`; the 8-byte-data "
+             "global %s and the has-a-call bit read before it)" % (r6, L[7], L[9], fr["data"]))
+        where("frame_7", p7, "MdmDetermineDoubleAlignAndFpo")
+        f7 = fwd(p7, 40)
+        dd = fr.get("dda", "")
+        slots = []
+        for t in (dd.split("|")[0].split(",") if dd else []):
+            m = re.fullmatch(r"([se])(-?)([0-9a-f]+)", t)
+            if m:
+                n = int(m.group(3), 16)                 # (capstone writes a displacement under 10 in decimal)
+                slots.append("dword ptr [%s %s %s]" % ("esp" if m.group(1) == "s" else "ebp", m.group(2) or "+",
+                                                       n if n < 10 else "0x%x" % n))
+        g = dd.split("|")[1:] if dd else []
+        need("frame_7", p7, re.fullmatch(r"mov \w+, dword ptr \[%s \+ 0x%x\]" % (r7, L[6]), f7[0]) and
+             any("+ 0x%x]" % L[7] in t for t in f7[1:5]) and any(t.endswith(", 0x%x" % L[8]) for t in f7[1:6]) and
+             all(any(x in t for t in f7) for x in slots) and
+             all(any("0x%x" % int(y, 16) in t for t in f7) for x in g for y in re.findall(r"[0-9a-f]+", x)),
+             "MdmDetermineDoubleAlignAndFpo's node read before the weighing (`mov ..., [%s+0x%x]`, its padded test, "
+             "then the score slots %s and the globals %s)" % (r7, L[6], ", ".join(slots), "|".join(g)))
+        if oo:
+            ent = h(oo["entry"])
+            where("frame_8", ent, "MdmDetermineDoubleAlignAndFpo", entry=True)
+            body = [txt(i) for i in sweep(ent, p7)]
+            ok8 = (p7 in {i.address for i in sweep(ent, p7 + 16)} and
+                   any(re.fullmatch(r"mov (\w+), dword ptr \[e[sb]p \+ (?:0x)?[0-9a-f]+\]", t) for t in body[:12]) and
+                   any(re.fullmatch(r"and dword ptr \[\w+ \+ 0x%x\], 0xffffffbf" % L[4], t) for t in body[:14]) and
+                   any(re.fullmatch(r"and dword ptr \[\w+ \+ 0x%x\], 0x[0-9a-f]+" % h(oo["aflags"]), t) for t in body[:14])
+                   and any("[0x%x]" % h(oo["oy"]) in t for t in body) and
+                   all(any("[0x%x]" % h(x.lstrip("!")) in t for t in body) for x in oo["gates"]) and
+                   any(t.startswith("test ") and t.endswith(", 0x%x" % h(oo["lalign"])) for t in body))
+            need("frame_8", ent, ok8, "MdmDetermineDoubleAlignAndFpo's entry (the FUNC read from the stack, the FPO "
+                 "bit and the +0x%s word cleared, the /Oy global %s, the gates %s and the over-aligned-locals test "
+                 "0x%s before point 7)" % (oo["aflags"], oo["oy"], ",".join(oo["gates"]), oo["lalign"]))
+            fa = [txt(i) for i in sweep(p7, p7 + 0x140)]
+            need("frame_8", ent, any(re.fullmatch(r"or \w+, 0x%x" % (h(oo["abit"]) | 0x100), t) for t in fa) and
+                 any("+ 0x%x], " % h(oo["aflags"]) in t and t.startswith("mov dword ptr") for t in fa),
+                 "followed by the aligned path (`or ..., 0x%x` stored to +0x%s)" % (h(oo["abit"]) | 0x100, oo["aflags"]))
+            where("frame_9", join, "MdmInsertEntryExit")
+            need("frame_9", join, before(join, ["call 0x%x" % fix]) and fwd(join)[0].endswith("dword ptr [%s]" % oo["join"][1]),
+                 "the join after MdmInsertEntryExit's `call 0x%x` (then a read of [%s])" % (fix, oo["join"][1]))
+            un, rs, rn = h(oo["undo"][0]), oo["undo"][1], oo["undo"][2]
+            where("frame_10", un, "MdmInsertEntryExit")
+            fu = fwd(un, 8)
+            need("frame_10", un, fu[0] == "test dword ptr [%s + 0x%x], 0x%x" % (rn, L[7], L[9] >> 1) and
+                 before(un, [re.compile(r"je 0x[0-9a-f]+"), re.compile(r"cmp %s, \w+" % rn),
+                             "mov %s, dword ptr [%s + 0x%x]" % (rn, rs, L[6])]) and
+                 any(t == "and byte ptr [%s + 0x%x], 0x%x" % (r5, L[2], 0xff ^ L[3]) for t in fu) and
+                 0 < p5 - un < 0x400,
+                 "MdmInsertEntryExit's hint test before it takes a frameless function's alignment away (`mov %s, "
+                 "[%s+0x%x]; cmp; je; test [%s+0x%x], 0x%x`, then `and byte [%s+0x%x]`)" % (rn, rs, L[6], rn, L[7],
+                                                                                         L[9] >> 1, r5, L[2]))
+        return probs
+    F = FRAME17                                      # 17.00 x86: [entry, after MdmCanDoubleAlign, hint, 4 TLS words,
+    v = [h(x) for x in fr]                           # global, Lower, StkSetStackAlignment, MdmInsertEntryExit, fix,
+    ent, p2, hint = v[0], v[1], v[2]                 # its node test, TLS 8-byte data]
+    where("frame_1", ent, "MdmDetermineDoubleAlignAndFpo", entry=True)
+    f1 = fwd(ent, 30)
+    need("frame_1", ent, "mov esi, ecx" in f1[:12] and "and dword ptr [edi + 0x%x], 0" % v[6] in f1[:12] and
+         any(t.startswith("and dword ptr [esi + 0x%x], " % F["hintw"]) for t in f1[:14]) and
+         any("[edi + 0x%x]" % v[3] in t for t in f1),
+         "MdmDetermineDoubleAlignAndFpo's entry (FUNC in ecx, the TLS word +0x%x cleared, the hint word +0x%x "
+         "cleared, the /Oy word +0x%x read)" % (v[6], F["hintw"], v[3]))
+    where("frame_2", p2, "MdmDetermineDoubleAlignAndFpo")
+    f2 = fwd(p2, 10)
+    need("frame_2", p2, f2[0] == "test ebx, 0x%x" % hint and "mov eax, dword ptr [ebp - 4]" in f2 and
+         "imul eax, eax, 3" in f2 and before(p2, [re.compile(r"je 0x[0-9a-f]+"), "test eax, eax",
+                                                  re.compile(r"call 0x[0-9a-f]+")]) and ent < p2 < ent + 0x200,
+         "the hint test after MdmCanDoubleAlign (`call; test eax, eax; je`, then `test ebx, 0x%x` and the weights "
+         "at ebp-4..)" % hint)
+    if len(v) >= 14:
+        p3, p4, p5, fix, p6 = v[8], v[9], v[10], v[11], v[12]
+        where("frame_3", p3, "Lower@")
+        need("frame_3", p3, fwd(p3)[0] == "test dword ptr [edi + 0x%x], 0x%x" % (F["hintw"], hint) and
+             before(p3, [re.compile(r"jne 0x[0-9a-f]+"), "test ecx, ecx", "mov ecx, dword ptr [eax + 0x%x]" % F["node"]]),
+             "Lower's hint test after its node test (`mov ecx, [eax+0x%x]; test; jne`, then `test [edi+0x%x], 0x%x`)"
+             % (F["node"], F["hintw"], hint))
+        where("frame_4", p4, "StkSetStackAlignment")
+        need("frame_4", p4, before(p4, ["mov dword ptr [esi + 0x%x], edi" % F["align"]]) and
+             fwd(p4)[0] == "test byte ptr [esi + 0x%x], 8" % F["hintw"],
+             "StkSetStackAlignment after it stored 4 (`mov [esi+0x%x], edi`, then `test byte [esi+0x%x], 8`)"
+             % (F["align"], F["hintw"]))
+        where("frame_5", p5, "MdmInsertEntryExit")
+        f5 = fwd(p5, 6)
+        tg = re.fullmatch(r"jne 0x([0-9a-f]+)", f5[3]) if len(f5) > 3 else None
+        need("frame_5", p5, f5[:2] == ["mov eax, dword ptr [esi]", "mov eax, dword ptr [eax + 0x%x]" % F["node"]] and
+             before(p5, [re.compile(r"jne 0x[0-9a-f]+"), "test byte ptr [esi + 0x%x], 1" % F["rt"]]) and tg and
+             "test dword ptr [eax + 0x%x], 0x%x" % (F["nflags"], F["padded"]) in fwd(int(tg.group(1), 16), 6) and
+             "call 0x%x" % fix in fwd(int(tg.group(1), 16), 6),
+             "MdmInsertEntryExit's node read after its run-time-aligned test (the padded path calling 0x%x)" % fix)
+        where("frame_6", p6, "MdmFixFrameAlignment")
+        where("frame fix", fix, "MdmFixFrameAlignment", entry=True)
+        f6 = fwd(p6, 4)
+        need("frame_6", p6, before(p6, ["mov eax, dword ptr [eax + 0x%x]" % F["node"], "mov eax, dword ptr [edx]"]) and
+             len(f6) > 2 and f6[0] == "test eax, eax" and
+             f6[2] == "test dword ptr [eax + 0x%x], 0x%x" % (F["nflags"], F["relies"]) and
+             any("+ 0x%x]" % v[13] in txt(i) for i in sweep(fix, p6)),
+             "MdmFixFrameAlignment's relies test (node from `[edx]`, then `test [eax+0x%x], 0x%x`; the TLS word "
+             "+0x%x read before it)" % (F["nflags"], F["relies"], v[13]))
     return probs
 
 
@@ -8231,9 +8432,9 @@ def _main(argv):
         for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "17.00-x86", "13.00.9466"]:
             if b in ("17.00", "17.00-x86"):           # every point of both 2012 compilers
                 import c2force17
-                p = c2force17.hookchk(b) + (hookchk(b) + hookchk_more(b) if b == "17.00" else [])
+                p = c2force17.hookchk(b) + (hookchk(b) + hookchk_more(b) if b == "17.00" else frame_shape(b))
             else:
-                p = hookchk(b) + hookchk_more(b)      # (T32 M2/M4: the slot and schedule points)
+                p = hookchk(b) + hookchk_more(b) + frame_shape(b)   # (T32 M2/M4: the slot and schedule points)
             print("%-12s %s" % (b, "ok" if not p else "; ".join(p)))
             bad += bool(p)
         return int(bad > 0)

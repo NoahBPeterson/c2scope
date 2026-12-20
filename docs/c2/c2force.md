@@ -3485,8 +3485,8 @@ None needs PogoOptBranchPairPeep's reorder of two jccs on the same flags.
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.
 
-**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19, and on cl 14.00 and 15.00:
-see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
+**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; on cl 14.00 and 15.00
+all three: see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
 the double-aligned frame: `push ebp / mov ebp, esp / and esp, -8`, locals addressed from esp, arguments from ebp.
 `off` takes it away. 475 functions of the x86-hosted c2.dll 17.00.61030 start that way, most of them with no `double`
 in sight. The decision is MdmDetermineDoubleAlignAndFpo (0x50e48f70 in the x86 compiler), which runs twice for a
@@ -3588,8 +3588,8 @@ What differs from 17.00: the 8-byte-data word is a global, not a TLS word; MdmFi
 stack; the frame size is FUNC+0x74. And MdmDetermineDoubleAlignAndFpo is another function: the weighing, the hint
 (here the node's 0x80000, not a bit of the FUNC) and the FPO decision are one routine, so 17.00's points 1 and 2 have
 no counterpart. Instead a fifth point sits where it reads the node before the weighing: the SYM there is swapped for
-one whose node has only the padded bit, so c2's own code skips `and esp, -8` as it does for a padded function. `on` and
-`off` are not ported to these builds (c2force refuses them before compiling); `pad` gives the same events as on 17.00
+one whose node has only the padded bit, so c2's own code skips `and esp, -8` as it does for a padded function. (`on`
+and `off`: the next section.) `pad` gives the same events as on 17.00
 (`applied` with the bytes added, `same` when c2 pads the function itself, `refused` with the reason), and works in a
 plain compile and in an `/LTCG` link. The bytes added are c2's own count (FUNC+0x74): a function whose frame was
 aligned at run time before (`dbl` below) can report 8 for a `sub esp` 4 larger than an unaligned frame would have.
@@ -3608,6 +3608,82 @@ added and its code unchanged; `dbl`, which c2 gives `and esp, -8`, loses it and 
 no 8-byte data) and `al16` (a local aligned to 16) are refused. Every forced program prints what the unforced one
 prints. In an `/LTCG` link of frame.c with its driver (whose `main` aligns its stack), c2 pads `dbl` and `al16` itself
 (`same`), and `pad` gives `one` and `two` their `push ecx` / `pop ecx`.
+
+**cl 14.00 and 15.00: `frame FUNC align on|off`** (2026-12-19). On these builds MdmDetermineDoubleAlignAndFpo (14.00
+0x10c57f80, 15.00 0x5122f170) does in one routine what 17.00 splits over two points: it clears the frame-pointer and
+alignment bits, weighs the function (3 x conversions + 8-byte locals + 8-byte arguments), then tests in order: `/Oy`
+(a global; without it only the hint goes on), the frame-pointer-omission conditions (`_alloca`, `setjmp`, `__try`,
+over-aligned locals and the like), three speed gates (optimising, not disabled, optimised for speed; without them
+only the hint goes on), the padded node (no alignment), the option word, the hint (the node's 0x80000: aligned), and
+the score (250 or more, or more than 15 with no stack argument read: aligned; from 15 up: kept for register
+allocation, where CmdSetDoubleAlignFlags in InitialSplitPoints aligns the function if ebp stays free). Aligned means
+0x180 in the FUNC's second flags word (FUNC+0xb0 on 14.00, +0xb4 on 15.00). The routine runs twice per function, as
+on 17.00.
+
+The hint is a bit of the call-graph node, which other functions' compiles read too (the inliner), so the line does
+not set it. Instead:
+
+- point 8, the routine's entry (its stack argument is the FUNC), gives the function's SYM a stand-in node until the
+  routine returns (an exit frame): for `on` a copy of the real node's flags with the hint, so c2's own code passes the
+  `/Oy` and speed gates and aligns wherever its legality tests pass, as a whole-program hint makes it; for `off` a
+  plain copy;
+- point 7 (already there for `pad`) works out c2's own answer from the real node, the `/Oy` global and the three gates
+  for the report, and for `off` makes the stand-in a padded node without the hint, so the routine returns before it
+  aligns or keeps a score for register allocation;
+- point 10, MdmInsertEntryExit's test before it takes the alignment away from a function with no locals on the stack
+  (SYM+0x60 = 0) unless its node has the hint (14.00 0x10c53eb8, 15.00 0x5122ab38; ecx is the node): for `on` the
+  register gets a hinted copy, so `on` keeps `and esp, -8` there too, as the hint does. Stock c2 never aligns such a
+  function on its own;
+- `off` also takes away the pad a whole-program link gives the function: point 3 puts back the 0 Lower leaves in an
+  unmarked function's stack alignment (FUNC+0x48), point 4 stores the 4 an unpadded function gets, point 5 sets the
+  run-time-aligned bit so MdmInsertEntryExit skips MdmFixFrameAlignment, and point 9, the join after that call (14.00
+  0x10c5404a, 15.00 0x5122acca), clears it again. The node's padded bit stays set: the function's stack parameters
+  keep the order MscMustReorderParamsForDblAlign gives a padded function and its callers (changing it would break
+  calls compiled before). Only `off` touches the pad; `on` on a padded function is c2's own padded-and-hinted path.
+
+Table key `force.frame.onoff`: `entry`, `join` [VA, the FUNC's register], `undo` [VA, the SYM's register, the node's
+register], `aflags` / `abit` (the aligned bit), `lalign` (the over-aligned-locals bit of the first flags word,
+0x20000000: such a function is aligned at run time on another path; `on` is `same` and `off` `refused` there, as on
+17.00), `oy` and `gates` (`!` = must be 0). The events, per run of the routine: `entered`, then at its return `applied` or
+`same` with c2's own answer (`off (score N)`, `aligned at run time, and esp, -8 (score N)`, `a score of N left to
+register allocation`, `aligned, the call graph's hint`, `padded by the whole-program link`, `off: no /Oy`, `off: not
+weighed, not optimised for speed`), or `refused`: `on` where c2 cannot drop the frame pointer (the alignment needs
+it) or where its frame test or option word stops the weighing. `off` that took a whole-program pad away adds an
+`applied ... the pad taken away` line from point 9.
+
+Checked (tests/data/c2force/frame.c with framedrv.c, probe tests/probes/c2force_frame.py; every forced program prints
+what the unforced one prints), on both builds at `/O2`: `tiny` (int arrays, no 8-byte data; c2 leaves it unaligned)
+gets `push ebp / mov ebp, esp / and esp, -8` with `on`; `dbl` (c2's score 82, left to register allocation, which
+aligns it) loses `and esp, -8` with `off` and gets `sub esp, 16`; `one` (no locals) gets `push ebp` / `and esp, -8`
+with `on` (point 10); `two` with `off` is `same` and unchanged; `al16` is `same` / `refused` with its `and esp, -16`
+kept. `on` needs neither `/O2` nor `/Oy` (the hint passes those gates in c2): on 14.00 `tiny` at `/O1` (`c2's own:
+off: not weighed, not optimised for speed`) and at `/O2 /Oy-` (`off: no /Oy`; c2 then addresses the arguments from
+ebx and pushes ebp after `and esp, -8`) is aligned too. In an `/LTCG` link of frame.c and framedrv.c on 14.00, c2 pads
+`dbl` itself (`sub esp, 20`); `off` takes the pad away (`sub esp, 16`, the `applied ... the pad taken away` line), and
+`on` aligns `tiny` there too.
+hookchk checks points 8 to 10 with the others (below).
+
+**hookchk of the frame points** (`c2force.py --hookchk`, function `frame_shape`; 14.00, 15.00 and 17.00 x86). Each
+point must be the instruction its hook expects, read with the registers and offsets the DLL uses there, inside the
+function the index names (when the index covers it; the table's builds always): 14.00 / 15.00 point 3 Lower's join
+right after the padded path's `mov [FUNC+0x48], 8`, then a node read; 4 StkSetStackAlignment's join after
+`mov [FUNC+0x48], edi` (with the padded path's `mov edi, [FUNC+0x48]; jmp` before it), then its flags test; 5
+MdmInsertEntryExit's `test byte [FUNC+0x52]` whose `jne` goes past the padded node's `call MdmFixFrameAlignment` to
+point 9; 6 the relies test right after `mov eax, [FUNC]; mov eax, [eax+0x88]`, with the 8-byte-data global and the
+has-a-call bit read between MdmFixFrameAlignment's entry (`fix`, checked as an entry) and it; 7 the node read before the
+weighing, with the padded test, the score slots and the globals of `dda` after it; 8 the routine's entry (the FUNC
+read from the stack, the FPO bit and the second flags word cleared, the `/Oy` global, the gates and the
+over-aligned-locals test before point 7, the aligned path's `or ..., 0x180` stored after it); 9 the join after
+`call MdmFixFrameAlignment`, reading [FUNC]; 10 `test [node+0xb3], 0x80000` after `mov node, [SYM+0x88]; cmp; je`,
+followed by the `and byte [FUNC+0x52], 0xfe` that takes the alignment away. 17.00 x86: point 1 MdmDetermineDouble
+AlignAndFpo's entry (FUNC in ecx, the TLS word of stack arguments and the hint word cleared, the `/Oy` word read); 2
+`test ebx, HINT` after `call; test eax, eax; je`, then the weights; 3 Lower's `test [edi+0xc0], HINT` after its node
+test; 4 StkSetStackAlignment's `test byte [esi+0xc0], 8` after `mov [esi+0x4c], edi`; 5 MdmInsertEntryExit's node
+read after `test byte [esi+0x56], 1; jne`, its padded path calling `fix`; 6 the relies test after `mov eax, [edx];
+mov eax, [eax+0x5c]`, the TLS 8-byte-data word read before it. An entry point must also follow a return, jump or
+padding. Checked: every point moved to the instruction after it, the one after that, the one before it and 0x40 on
+(100 wrong addresses over the three builds) and every register of the 14.00 / 15.00 points changed (96) is reported;
+the probe tries the next and the previous instruction of each point (the check `c2force hookchk frame points`).
 
 Spore (15.00, 2026-12-19): 85 non-matching rows whose original's frame is 4 bytes larger than ours, or has a `push ecx`
 / `pop ecx` ours lacks (from compiling every row the project's notes call a frame difference), plus the rows the notes
