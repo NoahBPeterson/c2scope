@@ -6688,6 +6688,8 @@ def dll_builder():
     for b in ([db] if isinstance(db, str) else db):
         if os.path.isfile(c2build.tcpath(root(b), "VC", "Bin", "cl.exe")):
             return b, root(b)
+    if _vcvars32_bat():                   # fallback: no listed build is set up, but the host has a Visual Studio x86 cl
+        return "vcvars32", None
     sys.exit("c2trace.dll is compiled by cl %s, and none is set up here (tools/c2build.py setup --c2 BUILD)" %
              " or ".join([db] if isinstance(db, str) else db))
 
@@ -6739,6 +6741,9 @@ def install():
         src = os.path.join(d, "c2trace.c")
         open(src, "w").write(DLL_SRC)
         db, root = dll_builder()              # a cross compiler (17.00 x64) builds c2trace.dll with an x86 cl
+        if db == "vcvars32":                  # none set up (no 14.00 / 15.00 x86 cl): the host's Visual Studio x86 cl
+            _host_dll(src, d)
+            return _installed()
         env = {"C2_BUILD": db} if db else None
         cl = ["/nologo", "/O2", "/MT", "/LD", "/W2", src, "/Fo" + os.path.join(d, "c2trace.obj"),
               "/Fe" + os.path.join(d, "c2trace.dll")]
@@ -6752,6 +6757,36 @@ def install():
         if rc:
             sys.exit(out)
         _replace(os.path.join(TBIN, "c2trace.dll"), open(os.path.join(d, "c2trace.dll"), "rb").read())
+    _installed()
+
+
+def _vcvars32_bat():
+    """The host Visual Studio's vcvars32.bat (Windows only): C2TRACE_VCVARS32, else vswhere's latest install with the VC
+    tools. None when there is none."""
+    bat = os.environ.get("C2TRACE_VCVARS32")
+    if not bat and os.name == "nt":
+        vsw = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft Visual Studio",
+                           "Installer", "vswhere.exe")
+        p = subprocess.run([vsw, "-latest", "-products", "*", "-requires",
+                            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+                           capture_output=True, text=True) if os.path.isfile(vsw) else None
+        inst = p.stdout.strip().splitlines()[0] if p and p.stdout.strip() else ""
+        bat = os.path.join(inst, "VC", "Auxiliary", "Build", "vcvars32.bat") if inst else None
+    return bat if bat and os.path.isfile(bat) else None
+
+
+def _host_dll(src, d):
+    """c2trace.dll built by the host's x86 cl through vcvars32.bat (the dll_builder fallback)."""
+    script = os.path.join(d, "build.cmd")
+    open(script, "w").write('@call "%s" >nul\r\ncl /nologo /O2 /MT /LD /W2 "%s" /Fo"%s" /Fe"%s"\r\n' % (
+        _vcvars32_bat(), src, os.path.join(d, "c2trace.obj"), os.path.join(d, "c2trace.dll")))
+    p = subprocess.run(["cmd", "/c", script], capture_output=True, text=True, errors="replace", cwd=d)
+    if p.returncode or not os.path.isfile(os.path.join(d, "c2trace.dll")):
+        sys.exit(p.stdout + p.stderr)
+    _replace(os.path.join(TBIN, "c2trace.dll"), open(os.path.join(d, "c2trace.dll"), "rb").read())
+
+
+def _installed():
     print("patched %s (entry -> cave at rva %x), built %s" % (os.path.join(TBIN, "c2.dll"), CAVE_RVA,
                                                              os.path.join(TBIN, "c2trace.dll")))
     # local to this checkout (work/ is never shared): e.g. copy the new DLLs to a compile server. Per checkout, not
