@@ -54,6 +54,11 @@
 //!                                          scratch-register picks (scratch.rs): predict them from a
 //!                                          `c2trace.py scratch --export` snapshot; with edits, which picks change;
 //!                                          on cl 13.10 also Riscify's GetReg calls (riscify.rs; rdrop/rins)
+//!                                          A snapshot with pops of another class Color models the same way (the
+//!                                          Xbox 360 builds: class 1, fp0 .. fp31) gets both checks again for that
+//!                                          class, under a `class 1 (float registers):` line (classview.rs)
+//!   rasim CMD SNAP --class 1 ...           any command on that class instead of the integer one (need reg:V=fp31,
+//!                                          want, regs, check): the snapshot seen with class 1 as class 0
 //!   rasim scratch SSNAP want:TEMP=REG... | --want REGMAP.txt
 //!                                          for a scratch pick or a Riscify temp: how it got its register and the
 //!                                          single edits that give it REG; a temp no modelled phase assigned is named
@@ -80,6 +85,7 @@
 use serde::Deserialize;
 
 mod choose;
+mod classview;
 mod regset;
 mod combo;
 mod fpcolor;
@@ -521,6 +527,34 @@ fn parse_edit(s: &str) -> Result<Edit, String> {
     }
 }
 
+/// `check` on the snapshot's other register classes (classview.rs: the Xbox 360 float class), after class 0: the
+/// same checks on a view where that class is class 0; each block starts with `class N (LABEL registers):`.
+fn check_views(path: &str, predict_only: bool, verbose: bool) {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
+    for (c, label) in classview::classes(&text) {
+        let Some(v) = classview::view(&text, c) else { continue };
+        regset::reinit(&v, label);
+        println!("class {} ({} registers):", c, label);
+        let tmp = std::env::temp_dir().join(format!("rasim-view-{}-{}.json", std::process::id(), c));
+        std::fs::write(&tmp, &v).unwrap_or_else(|e| die(&format!("{}: {}", tmp.display(), e)));
+        let tp = tmp.to_string_lossy().to_string();
+        if predict_only {
+            predict::main_with(&tp, verbose, false, None);
+        } else {
+            let s: Snap = serde_json::from_str(&v).unwrap_or_else(|e| die(&format!("{} (class {} view): {}", path, c, e)));
+            cmd_check(&s);
+            choose::cmd_check(&s);
+            combo::cmd_check(&s);
+            predict::main(&tp, false, true);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+thread_local! {
+    static VIEW_TMP: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn load(path: &str) -> Snap {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
     regset::init(&text);
@@ -955,9 +989,9 @@ fn cmd_check(s: &Snap) {
         println!("order: {}", m);
     }
     println!(
-        "{}: {} terms, {} pop totals checked; {} mismatches; colouring order: {} of {} int pops predicted \
+        "{}: {} terms, {} pop totals checked; {} mismatches; colouring order: {} of {} {} pops predicted \
          ({} re-pops after deferral)",
-        s.func, nterms, ntot, bad, agree, npops, nrepop
+        s.func, nterms, ntot, bad, agree, npops, regset::class_label(), nrepop
     );
 }
 
@@ -1324,6 +1358,22 @@ pub fn run(args: Vec<String>) {
     if args[0] == "fold" {
         return fold::main(&args[1], args.get(2).map(|x| x.as_str()).unwrap_or_else(|| die("fold: give SNAP VAR")));
     }
+    // --class N: the snapshot seen with class N as class 0 (classview.rs), written to a temporary file that every
+    // later reader of args[1] (predict, fpcolor) opens instead
+    let mut args = args;
+    if let Some(i) = args.iter().position(|a| a == "--class") {
+        let c: i64 = args.get(i + 1).and_then(|x| x.parse().ok()).unwrap_or_else(|| die("--class N"));
+        args.drain(i..i + 2);
+        if c != 0 {
+            let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| die(&format!("{}: {}", args[1], e)));
+            let v = classview::view(&text, c).unwrap_or_else(|| die(&format!("{}: no class {} in this snapshot", args[1], c)));
+            let tmp = std::env::temp_dir().join(format!("rasim-class{}-{}.json", c, std::process::id()));
+            std::fs::write(&tmp, &v).unwrap_or_else(|e| die(&format!("{}: {}", tmp.display(), e)));
+            regset::reinit(&v, if c == 1 { "float" } else { "other" });
+            VIEW_TMP.with(|t| *t.borrow_mut() = Some(tmp.clone()));
+            args[1] = tmp.to_string_lossy().to_string();
+        }
+    }
     let s = load(&args[1]);
     let mut n = None;
     let mut top = 30usize;
@@ -1375,6 +1425,7 @@ pub fn run(args: Vec<String>) {
             predict::main_with(&args[1], rest.iter().any(|a| a == "-v"), false, pm);
             fpcolor::cmd_check(&args[1], true, rest.iter().any(|a| a == "-v"));
             x87stack::cmd_check(&args[1], rest.iter().any(|a| a == "-v"));
+            check_views(&args[1], true, rest.iter().any(|a| a == "-v"));
         }
         "check" => {
             cmd_check(&s);
@@ -1382,6 +1433,7 @@ pub fn run(args: Vec<String>) {
             combo::cmd_check(&s);
             predict::main(&args[1], false, true);
             fpcolor::cmd_check(&args[1], false, rest.iter().any(|a| a == "-v"));
+            check_views(&args[1], false, false);
         }
         "regs" => combo::cmd_regs(&s, &rest),
         "need" if rest.iter().any(|c| c.starts_with("reg:")) => {
@@ -1423,4 +1475,9 @@ pub fn run(args: Vec<String>) {
         c => die(&format!("unknown command {}", c)),
     }
     let _ = (s.pops.first().map(|p| (&p.reg, p.cls)),);
+    VIEW_TMP.with(|t| {
+        if let Some(p) = t.borrow().as_ref() {
+            let _ = std::fs::remove_file(p);
+        }
+    });
 }

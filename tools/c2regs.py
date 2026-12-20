@@ -99,7 +99,9 @@ if HOOKS is _HOOKS14:
 # table (hooks.regs_dec; DEC0 is None when a table has none, and the snapshot then has no `decisions`).  Event k
 # below is hook DEC0 + k.
 _GX = "%s>4,%s>0x24,%s>0x28,%s>0x2c,%s>0x34"      # kind/fl5/fl6 dword, nrefs, firstBlk, lastBlk, nEnter
-_FREEL = lambda g: ",".join("g%s>0%s>0x1c" % (g, ">0x30" * k) for k in range(11))   # first 11 ids of a free list
+# first 11 ids of a free list; the offsets decimal (>48, not >0x30): c2trace reads a spec of at most 63 characters, and
+# the 11th written in hex (66) lost its last offset, so it read the record's first word instead of its id
+_FREEL = lambda g: ",".join("g%s>0%s>28" % (g, ">48" * k) for k in range(11))
 DEC_HOOKS = [
     "10b115b2=eax,eax>0x1c,eax>0x24,eax>0x40,eax>0x3c>4,eax>4," + _NAME % (("eax",) * 3),
                                                 # 0 SpillObvious looks at one new globreg: nrefs, benefit, lastDef op
@@ -147,6 +149,7 @@ PIECE_HOOK = None if isinstance(HOOKS, c2trace.c2build.Unported) else \
 PIECE_COST_HOOKS = ["10b109b7=eax,ebp>0x1c,s17", "10b10ff9=eax,ebp>0x1c,esi"] \
     if c2trace.c2build.name() == c2trace.c2build.DEFAULT else (c2trace.c2build.get("hooks") or {}).get("regs_pieces", [])
 DEC0 = None
+DECK = {}          # ported build with "-" entries in regs_dec: {hook index: decision event}
 DECX = {}          # ported build: {regs hook index: decision event} for an event read at that hook's exit
 if len(HOOKS) == len(_HOOKS14) + len(CHOICE_HOOKS) and HOOKS[len(_HOOKS14):] == CHOICE_HOOKS:   # 14.00
     DEC0 = len(HOOKS)
@@ -154,8 +157,13 @@ if len(HOOKS) == len(_HOOKS14) + len(CHOICE_HOOKS) and HOOKS[len(_HOOKS14):] == 
 elif (c2trace.c2build.get("hooks") or {}).get("regs_dec"):
     # Another c2 build: the same 28 events at its own addresses (table key hooks.regs_dec, in DEC_HOOKS order;
     # docs/c2/port-1310.md, port-1500.md), after its regs list (and its build-table events, regs_events).
+    # An entry "-" is an event the build has no code for (the Xbox 360 builds: no byte registers, no CmdSubstDef in
+    # SpillObvious); it takes no hook, and DECK maps each hook that is there to its event number.  Entries past the
+    # 28 are build events: 28 = RestrictToReg's load cost, 29 = ProcessFoldableDefs' fold test (port-x360-6251.md 5.2).
     DEC0 = len(HOOKS)
-    HOOKS = HOOKS + c2trace.c2build.get("hooks")["regs_dec"]
+    _dec = c2trace.c2build.get("hooks")["regs_dec"]
+    DECK = {DEC0 + j: k for j, k in enumerate(k for k, h in enumerate(_dec) if h != "-")}
+    HOOKS = HOOKS + [h for h in _dec if h != "-"]
     DECX = {int(k): v for k, v in (c2trace.c2build.get("hooks").get("regs_dec_exit") or {}).items()}
 OPS = {k: int(v, 16) for k, v in (c2trace.c2build.get("regs_ops") or {}).items()}   # build's opcode numbers
 # 13.10: FPColor's costing and list (docs/c2/port-1310.md section 12): table key hooks.regs_fp, after regs_dec.
@@ -223,6 +231,15 @@ def _decision(cur, ev, k, f, v):
         dec.append(dict(at, t="btd", gr=v[0], cls=v[1]))
     elif k in (9, 10, 11, 15):
         dec.append(dict(at, t="mark", site={9: "isp", 10: "nbr8", 11: "nbr", 15: "needlives"}[k], gr=v[0]))
+    elif k == 17 and len(v) == 3:
+        # Xbox 360: the probe sits before CmdUpdateCost's _Speed test (its `inc` is followed by `ret`, which a detour
+        # cannot move) and logs the globreg, _Speed and a marker; it counts only when _Speed is 0 (else event 16 does)
+        if v[1] == 0:
+            dec.append(dict(at, t="bencost", gr=v[0], delta=1))
+    elif k == 28:                       # Xbox 360: RestrictToReg's CmdLoadCost (the globreg, the cost)
+        dec.append(dict(at, t="loadcost", gr=v[0], delta=s32(v[1])))
+    elif k == 29:                       # Xbox 360: ProcessFoldableDefs' fold test on a queued web (its fl5 after it)
+        dec.append(dict(at, t="nofold", gr=v[0], delta=(v[1] >> 8 & 0xff) if isinstance(v[1], int) else 0))
     elif k in (16, 17, 18, 19):
         # 17 adds 1 (14.00 logs it in ebx; 13.10 and 15.00 use `inc`, so their probe logs the globreg only)
         dec.append(dict(at, t="bencost", gr=v[0], delta=2 if k == 18 else 1 if k == 17 and len(v) < 2 else s32(v[1])))
@@ -349,6 +366,20 @@ def _bits(base, lo, hi):
         return []
     w = (lo if isinstance(lo, int) else 0) | ((hi if isinstance(hi, int) else 0) << 32)
     return [base + i for i in range(64) if w >> i & 1]
+
+
+# A build whose registers pass 64 (Xbox 360: fp0 .. fp31 are 33 .. 64) logs the avail set's second SBV chunk too:
+# {regs hook index: position of its base, lo, hi} (table key regs_avail2).
+AVAIL2 = {int(k): o for k, o in (c2trace.c2build.get("regs_avail2") or {}).items()}
+
+
+def _avail(hk, v):
+    """The avail set logged at regs hook hk (its first chunk at v[2:5], a second one where AVAIL2 says)."""
+    out = _bits(*v[2:5])
+    o = AVAIL2.get(hk)
+    if o is not None and len(v) >= o + 3 and v[o] != v[2]:
+        out += [r for r in _bits(*v[o:o + 3]) if r not in out]
+    return out
 
 
 def _prefs(v):
@@ -610,9 +641,9 @@ def parse(log, funcpat):
         if FP0 is not None and hk >= FP0:             # 13.10: FPColor's costing, list and colourability
             _fpev(cur, ev, hk - FP0, v, grs)
             continue
-        if DEC0 is not None and hk >= DEC0:           # spill / defer / split decisions
+        if DEC0 is not None and hk >= DEC0 and (not DECK or hk in DECK):   # spill / defer / split decisions
             cur["_npass"] = npass
-            _decision(cur, ev, hk - DEC0, f, v)
+            _decision(cur, ev, DECK.get(hk, hk - DEC0), f, v)
             continue
         x = FPEV.get(hk) if ev == "E" else None      # build-table events (13.10: x87 values go through FPColor)
         if x and x[0] == "out":
@@ -728,28 +759,28 @@ def parse(log, funcpat):
             if c is None:
                 pass
             elif hk == 13:
-                c["nbrs"].append(dict(gr=v[0], num=v[1], avail=_bits(*v[2:5]), ben=s32(v[5]),
+                c["nbrs"].append(dict(gr=v[0], num=v[1], avail=_avail(13, v), ben=s32(v[5]),
                                       coloured=bool(v[6]) if isinstance(v[6], int) else None,
                                       name=_grname(*v[7:10]), prefs=[]))
             elif hk == 14:
                 if c["nbrs"] and isinstance(v[1], int) and isinstance(v[2], int):
                     c["nbrs"][-1]["prefs"].append([v[1], s32(v[2])])
             elif hk == 15:
-                c["avail"] = _bits(*v[2:5])
+                c["avail"] = _avail(15, v)
             elif hk == 16:
                 if isinstance(v[0], int) and isinstance(v[1], int):
                     c["prefs"].append([v[0], s32(v[1])])
             else:
                 c["partners"].append(dict(gr=v[0], num=v[1], coloured=bool(v[2]) if isinstance(v[2], int) else None))
         elif ev == "E" and hk == 13 and ch is not None and "choice" in ch:
-            ch["choice"]["nbrs"].append(dict(gr=v[0], num=v[1], avail=_bits(*v[2:5]), ben=s32(v[5]),
+            ch["choice"]["nbrs"].append(dict(gr=v[0], num=v[1], avail=_avail(13, v), ben=s32(v[5]),
                                              coloured=bool(v[6]) if isinstance(v[6], int) else None,
                                              name=_grname(*v[7:10]), prefs=[]))
         elif ev == "E" and hk == 14 and ch is not None and ch.get("choice", {}).get("nbrs"):
             if isinstance(v[1], int) and isinstance(v[2], int):
                 ch["choice"]["nbrs"][-1]["prefs"].append([v[1], s32(v[2])])
         elif ev == "E" and hk == 15 and ch is not None and "choice" in ch:
-            ch["choice"]["avail"] = _bits(*v[2:5])
+            ch["choice"]["avail"] = _avail(15, v)
         elif ev == "E" and hk == 16 and ch is not None and "choice" in ch:
             if isinstance(v[0], int) and isinstance(v[1], int):
                 ch["choice"]["prefs"].append([v[0], s32(v[1])])
@@ -758,8 +789,8 @@ def parse(log, funcpat):
         elif ev == "E" and hk in (18, 19):
             ins = cur.setdefault("inserts", [])
             if hk == 18:
-                ins.append(dict(npass=npass, after_pop=len(cur["rows"]), gr=v[0], num=v[1], avail=_bits(*v[2:5]),
-                                ben=s32(v[5]), prefs=_prefs(v[6:]), _more=len(_prefs(v[6:])) == 3))
+                ins.append(dict(npass=npass, after_pop=len(cur["rows"]), gr=v[0], num=v[1], avail=_avail(18, v),
+                                ben=s32(v[5]), prefs=_prefs(v[6:12]), _more=len(_prefs(v[6:12])) == 3))
             elif ins and ins[-1]["gr"] == v[0] and ins[-1].pop("_more", False):
                 ins[-1]["prefs"] += _prefs(v[1:])
         elif ev == "E" and hk in PREF_SITE:

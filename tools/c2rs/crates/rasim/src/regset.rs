@@ -6,7 +6,7 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// A set of registers: bit r = register number r (numbers below 64).
 pub type RMask = u64;
@@ -21,9 +21,12 @@ struct Regs {
     clobber: RMask, // the registers a call overwrites (x86: eax ecx edx)
     names: Vec<&'static str>, // by number; "r?" where the snapshot names none
     x86: bool,
+    label: &'static str, // the class the models look at: "int", or "float" in a class view (classview.rs)
 }
 
-static REGS: OnceLock<Regs> = OnceLock::new();
+// Set once from the first snapshot read (`init`); a class view (classview.rs) replaces it (`reinit`).  Leaked:
+// order() and the names hand out &'static borrows, and a process makes one or two of these.
+static REGS: AtomicPtr<Regs> = AtomicPtr::new(std::ptr::null_mut());
 
 #[derive(Deserialize, Default)]
 struct RegsOnly {
@@ -36,14 +39,29 @@ struct RegsOnly {
 }
 
 fn x86() -> Regs {
-    Regs { order: X86_ORDER.to_vec(), clobber: 0xe, names: X86_NAMES.to_vec(), x86: true }
+    Regs { order: X86_ORDER.to_vec(), clobber: 0xe, names: X86_NAMES.to_vec(), x86: true, label: "int" }
 }
 
 /// Read the register model from a snapshot's text (keys `regnames`, `regorder`); x86's when it has no `regorder`.
 /// Only the first call counts.
 pub fn init(snapshot_text: &str) {
+    if REGS.load(Ordering::Acquire).is_null() {
+        set(parse(snapshot_text, "int"));
+    }
+}
+
+/// Replace the register model (a class view of another class: its registers renumbered 1..32, label "float").
+pub fn reinit(snapshot_text: &str, label: &'static str) {
+    set(parse(snapshot_text, label));
+}
+
+fn set(r: Regs) {
+    REGS.store(Box::into_raw(Box::new(r)), Ordering::Release);
+}
+
+fn parse(snapshot_text: &str, label: &'static str) -> Regs {
     let r: RegsOnly = serde_json::from_str(snapshot_text).unwrap_or_default();
-    REGS.get_or_init(|| match (r.regorder.as_ref().and_then(|o| o.get("0")), r.regnames.as_ref()) {
+    match (r.regorder.as_ref().and_then(|o| o.get("0")), r.regnames.as_ref()) {
         (Some(o), Some(nm)) if !o.is_empty() => {
             let top = nm.keys().filter_map(|k| k.parse::<usize>().ok()).max().unwrap_or(0).max(NREG - 1);
             let mut names = vec!["r?"; top + 1];
@@ -57,14 +75,24 @@ pub fn init(snapshot_text: &str) {
                 clobber: mask(r.regclobber.as_deref().unwrap_or(&[])),
                 names,
                 x86: false,
+                label,
             }
         }
         _ => x86(),
-    });
+    }
 }
 
 fn regs() -> &'static Regs {
-    REGS.get_or_init(x86)
+    if REGS.load(Ordering::Acquire).is_null() {
+        set(x86());
+    }
+    // SAFETY: set() stores a leaked Box and nothing frees it
+    unsafe { &*REGS.load(Ordering::Acquire) }
+}
+
+/// The register class the models look at: "int" (class 0), "float" in a class view.
+pub fn class_label() -> &'static str {
+    regs().label
 }
 
 /// The colouring order of the integer class (ChoosePhysReg's walk: ties go to the earlier register).

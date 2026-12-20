@@ -65,8 +65,12 @@ struct PBuild {
 struct POps {
     enterload: i64, // OPENTERLOAD: 14.00 0x295, 13.10 0x26a, 15.00 0x2e0 (SpillObvious)
     last: i64,      // first opcode past the machine opcodes: 0x273, 0x249, 0x2be (RestrictToReg's Opcode_dope bound)
+    // Xbox 360 (1): RestrictToReg's CmdLoadCost is 1 for a register candidate at /O1 and /O2, and the constant's
+    // instruction count for an immediate (read from the trace, `loadcost`); its nrefs == 3 test is absent (last 0)
+    #[serde(default)]
+    ppcload: i64,
 }
-const OPS14: POps = POps { enterload: 0x295, last: 0x273 };
+const OPS14: POps = POps { enterload: 0x295, last: 0x273, ppcload: 0 };
 #[derive(Deserialize)]
 struct PPass {
     n: u32,
@@ -376,16 +380,20 @@ impl Sim {
         self.list.insert(i, w);
     }
     /// RestrictToReg 10b1b430: the register it would pin the web to.
-    fn restrict(&self, w: usize, x: Option<&PX>) -> Option<u32> {
+    fn restrict(&self, w: usize, x: Option<&PX>, traced_load: Option<i64>) -> Option<u32> {
         let g = &self.webs[w];
         // CmdLoadCost 10c23740.  /O2: 1 for an immediate, else 2.  /O1: 2, 3 or 5 for an immediate (by value; 2
         // is used here), fa08 + 3 for a frame variable (3 is used), 6 otherwise: approximate, see regalloc.md 3.6
         let speed = x.and_then(|x| x.speed).unwrap_or(1) != 0;
-        let load = match (speed, g.imm) {
-            (true, true) => 1,
-            (true, false) => 2,
-            (false, true) => 2,
-            (false, false) => 3,
+        let load = if self.ops.ppcload != 0 {
+            traced_load.unwrap_or(1)
+        } else {
+            match (speed, g.imm) {
+                (true, true) => 1,
+                (true, false) => 2,
+                (false, true) => 2,
+                (false, false) => 3,
+            }
         };
         if load + g.ben <= 0 {
             return None;
@@ -445,12 +453,12 @@ impl Sim {
     }
     /// The model's decision for the globreg just popped (Color 10b0d350..10b0d3c5, SpillOrDefer 10b0d690).
     /// `btd`: what BetterToDefer returned in the trace (replayed), if it ran.
-    fn decide(&self, w: usize, x: Option<&PX>, btd: Option<bool>, nbrs: Option<&[usize]>) -> Kind {
+    fn decide(&self, w: usize, x: Option<&PX>, btd: Option<bool>, nbrs: Option<&[usize]>, load: Option<i64>) -> Kind {
         let g = &self.webs[w];
         let speed = x.and_then(|x| x.speed).unwrap_or(1) != 0;
         if g.ben < 1 && (g.ben != 0 || !g.single || g.imm || g.nrefs < 3 || !speed) {
             if g.fl6 & 1 == 0 {
-                if let Some(r) = self.restrict(w, x) {
+                if let Some(r) = self.restrict(w, x, load) {
                     return Kind::Restrict(r);
                 }
             }
@@ -531,6 +539,9 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
         .chain(s.npasses)
         .max()
         .unwrap_or(n0);
+    // the class's passes end where another class's first pass starts (Xbox 360: classes 7 .. 0, so a float view's
+    // class is followed by the integer passes, classview.rs)
+    let nmax = s.passes.iter().filter(|p| p.n > n0 && p.cls.map_or(false, |c| c != 0)).map(|p| p.n - 1).min().map_or(nmax, |m| m.min(nmax));
     // indexes
     let mut dec_at: HashMap<(u32, usize), Vec<&PDec>> = HashMap::new();
     let mut so_at: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -879,7 +890,8 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
             let nb: Option<Vec<usize>> = p.choice.as_ref().map(|c| {
                 c.nbrs.iter().filter_map(|x| sim.live_web(&x.gr)).collect()
             });
-            let pred = sim.decide(w, p.x.as_ref(), btd, nb.as_deref());
+            let load = evs.iter().find(|e| e.t == "loadcost" && e.gr == p.gr).and_then(|e| e.delta);
+            let pred = sim.decide(w, p.x.as_ref(), btd, nb.as_deref(), load);
             if traced == Kind::Requeue || pred == Kind::Requeue {
                 t.requeue += 1; // BetterToDefer's answer is replayed
             } else {
@@ -1138,6 +1150,13 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
                     bencost += (e.delta.unwrap_or(0) != 0) as usize;
                 }
             }
+            // replayed (Xbox 360): ProcessFoldableDefs' fold test failed for a queued web's def, which sets its fl5 & 4
+            // (ComputeFoldLegalityAndWorth), so it is not offered to BetterToDefer when popped
+            for e in evs.iter().filter(|e| e.t == "nofold") {
+                if let Some(y) = sim.live_web(&e.gr) {
+                    sim.webs[y].fl5 |= (e.delta.unwrap_or(0) as u32) & 4;
+                }
+            }
             for e in evs.iter().filter(|e| e.t == "mark" && e.site.as_deref() == Some("needlives")) {
                 need_lives = true;
                 if let Some(y) = sim.live_web(&e.gr) {
@@ -1199,10 +1218,11 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
         return;
     }
     println!(
-        "predict: {}: {} int pops in {} rounds; each decision is predicted from the model's own state and checked \
+        "predict: {}: {} {} pops in {} rounds; each decision is predicted from the model's own state and checked \
          against the trace{}",
         s.func,
         tot.pops,
+        crate::regset::class_label(),
         rounds.len(),
         s.c2.as_ref().map_or(String::new(), |b| format!(" (c2 {})", b.build))
     );
