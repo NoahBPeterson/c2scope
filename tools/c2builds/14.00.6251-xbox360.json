@@ -199,6 +199,18 @@
    "near",
    "8153 dba9c by the call-graph walk from the driver (callee lists aligned) and c2port match from 8153 (they agree)"
   ],
+  "@DagBuildGraph@12": [
+   "2aa2f",
+   0,
+   "near",
+   "[I] Schedule, per region before SchComputeStaticPriority (24 callees, in dag.obj's range near 2a68f)"
+  ],
+  "@SchBlockTail@4": [
+   "d08a5",
+   0,
+   "near",
+   "[C] Schedule's region cut: stops at tuple kinds 0x12/0x14/0x17 (opcode 0x30c)/0x19/0x1b, or after 0x50 tuples (81, sched.md rule 2)"
+  ],
   "@SchSchedGraph@4": [
    "d0d6a",
    0,
@@ -398,9 +410,10 @@
   "sched": [
    "@Schedule@8=g10922df0>0>0>4$,g10922df0>0>8>0>0x1c%",
    "@SchSchedGraph@4",
-   "@SchAddToReadyList@4=ecx>0x1c,ecx>0x38,ecx>0x48,ecx>0x44,ecx>0x26,ecx>0x24,ecx>0x4e,ecx>0x40,ecx>0x1c>4",
+   "@SchAddToReadyList@4=ecx>0x1c,ecx>0x38,ecx>0x48,ecx>0x44,ecx>0x26,ecx>0x24,ecx>0x4e,ecx>0x40,ecx>0x1c>4,ecx>0x4c,ecx>0x3c",
    "@SchSelectInstrs@4=ecx/xeax,g1091fd58>0>0x1c,g1091fd5c>0>0x1c,g1091fd60>0>0x1c",
-   "@Globregs@4=g10922df0>0>0>4$,g10922df0>0>8>0>0x1c%"
+   "@Globregs@4=g10922df0>0>0>4$,g10922df0>0>8>0>0x1c%",
+   "108d0989=eax>0x1c,ecx>0xc>0x1c,ecx>0x14,ecx>0x10,eax>0x1c>4"
   ],
   "symkeys": {
    "init": "@SymInit@0",
@@ -636,7 +649,9 @@
   "np",
   "fl",
   "est",
-  "op"
+  "op",
+  "unit",
+  "key"
  ],
  "sched_cyc_entry": true,
  "sched_hwt": [
