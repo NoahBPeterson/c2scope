@@ -27,7 +27,8 @@ RVAs (image base 0x10b00000) unless written as VAs.
   issue). On zlib inflate_table the static priority rule holds for 1786 of 1786 nodes with this build's row, and the
   simple selection rule (max (prio, −lex) among ready nodes with est ≤ cycle) predicts 1241 of 1249 picks. The
   DAG edges are logged (rule 5: every node's height reproduced) and `--verify` replays the slots with a Xenon issue
-  model (section 6.2; x360_ops.cpp 981 of 1140 slots, but 40 GTA IV sources only 8096 of 26509: the load-hit-store waits are not modelled); `schedwant --want-lex` replays a region with it. **[C]**
+  model (section 6.2; x360_ops.cpp 981 of 1140 slots, but 40 GTA IV sources only 8096 of 26509: the load-hit-store waits are not modelled); `schedwant --want-lex` replays a region with it, and `schedwant
+  --asm-vs` / `--image` read the original's order with alliebyte's PowerPC aligner (section 6.3). **[C]**
 - `x360check` compiles one function and compares it with a game image word by word, relocations resolved against
   `FUN_` / `g_` placeholders (REL24, REFHI / REFLO, ADDR32). Seven small Left 4 Dead 2 functions written from
   their code match (engine_360: leaf stores and a global's address, then calls: a call and a virtual call through
@@ -38,7 +39,7 @@ RVAs (image base 0x10b00000) unless written as VAs.
 - `symkeys` replays every symbol key (27,233 of 27,233 on o_loop and 7 zlib functions) and lists the commutative
   operand sorts (`sites`): two allocators, five pools, SymInit's frame key (section 6.1). **[C]**
 - Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, `rasim check --predict` (the
-  decision events), the load-hit-store stalls of the issue model (section 6.2), `schedwant --asm-vs`, `realize`,
+  decision events), the load-hit-store stalls of the issue model (section 6.2), `realize`,
   `lift2il` (x86 only).
 
 ## 2. Which binaries
@@ -241,6 +242,20 @@ issue rate and slot test. **[C: read in code, checked by trace]**
   it from the trace; the stall window itself is not modelled, so `--verify` matches most picks, not all (x360_ops.cpp
   981 of 1140; o_div and o_mod's misses are stalls). On real code it is much worse: on 40 GTA IV sources (a 6251 game, compiled with 8153) 8096 of 26509 slots, almost all in waits where c2 holds a load back for a store's window while the model issues it at once, and every slot of the wait counts as a miss. Use the 8153 replay for heights, priorities and the order of regions without loads after stores. A `schedwant` replay of a perturbed DAG follows the traced rates while it still issues the traced order, then assumes 2.
 
+### 6.3 The original's order: the PowerPC aligner (by alliebyte)
+
+`schedwant --asm-vs ORIG` / `--image GAME.pe --va VA` place each region of the last Schedule run in our listing
+and read the original's order from the words that differ there, with the PowerPC aligner by alliebyte (LSC4),
+adapted from alliebyte/c2scope research/6251/alignment (`tools/x360/ppcalign.py`; the method, its abstentions and
+the measurements are in port-x360-6251.md 5.2). On 8153: the code-less boundary is this table's
+`sched_xenon.rows` (0x295; OPUSERLABEL is 0x317), and it holds on 30 GTA IV sources compiled with 8153 (199
+code-less nodes, none emitted; 6,615 named nodes below it, all emitted, one `addi` folded into a frame address the
+exception). 8153's last run schedules some regions twice (the same tuples again; the second order is emitted): the
+aligner takes the last. Its pseudo-ops sit one or two numbers above 6251's: 0x281 / 0x282 lea (0x282 a slot's
+address plus a constant), 0x283 loffs, 0x286 lau, 0x287 lal, 0x28c lcarry, 0x293 vmr; 52 machine opcodes were named
+from votes (vector, FP, record forms). 827 of 837 regions placed right, 10 abstained, 0 wrong. No 8153 game image
+was checked: the order verdicts are from controls on our own words. **[C]**
+
 ### 6.1 Symbol keys
 
 SymAlloc (0xc7b5b) takes the kind in cl; temporaries have their own allocator (0xc7ea9, SymAlloc's tmp path as a
@@ -275,7 +290,6 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
   than read); plain `rasim check` covers every register pick (section 5.1). `realize` (block to source line through an
   x86 listing).
 - The issue model's load-hit-store stall window (section 6.2): the rate is read from the trace, not predicted, so a
-  `schedwant` replay on 8153 is exact only in regions without stalls. `schedwant --asm-vs` (it matches an x86
-  listing): give the original's order with `--want-lex`.
+  `schedwant` replay on 8153 is exact only in regions without stalls.
 - `lift2il` / `il2c_lift`: x86 only. `x360check` is the comparison half of a PowerPC lifter.
 - The c2s compile server has no Xbox toolchain: traced compiles of this build run locally under wine.

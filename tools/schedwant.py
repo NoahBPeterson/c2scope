@@ -5,6 +5,9 @@ usage: schedwant.py <src> --func F --asm-vs ORIG.s [--asm-func F] [--region K] [
        schedwant.py <src> --func F --asm-vs ORIG.s --dagdiff [--region K] [-- <cl args>]    our DAG against the
             original's order: the edges that block it (memory edges first), and whether cutting them gives it (sched.md)
        schedwant.py <src> --func F --region K --want-lex 1,2,4,3,... [-- <cl args>]
+       schedwant.py <src> --func F --image GAME.pe --va VA [--size N] [-- <cl args>]     Xbox 360: the original's
+            words from a game image (--asm-vs ORIG: a /FAsc listing or `ADDRESS WORD` rows), placed by the PowerPC
+            aligner (tools/x360/ppcalign.py, by alliebyte)
 
 c2sched.py prints what the list scheduler did (heights, successor counts, priorities, issue order). This tool runs
 the other way. For each scheduled region whose issue order differs from the original's, it:
@@ -16,6 +19,12 @@ the other way. For each scheduled region whose issue order differs from the orig
      registers, esp left out); or --want-lex. The pre-schedule IL alone does not find the regions: `_jcc`, a load
      that a broken dependence or a fold into a cmp rewrites later (Mount & Blade, cl 13.10: no region found in any
      function). The last line counts the regions: in the original's order, differing (printed), not located;
+     Xbox 360 builds (--c2 6251, --c2 xbox360): the PowerPC aligner by alliebyte (LSC4), adapted from
+     alliebyte/c2scope research/6251/alignment (tools/x360/ppcalign.py; docs/c2/port-x360-6251.md 5.2) places
+     each region's issue sequence in our listing (opcode, registers, immediates, displacement, symbol; at one place
+     only) and reads the original's order off the words that differ there (one permutation, no repeated word,
+     relocated words checked, no data dependence turned round). Anything uncertain is an abstention, printed with
+     its reason (`-- region K: abstained: ...`); the original must have our word count;
   2. replays the scheduler with sched.md rules 5-8 (height = 1 + max(successor height + edge latency), priority =
      (height + successors) << 10 | reads memory << 15 | sets the branch flags << 23, then cycle by cycle the
      unit / busy / earliest-cycle selection c2sched.simulate_p6 checks; a breakable dependence, read off the trace,
@@ -209,6 +218,13 @@ class Region:
         r2 = copy.copy(self)
         r2.N = {t: dict(n, lex=n["lex"] + (1 if n["lex"] > pos else 0)) for t, n in self.N.items()}
         r2.N[PSEUDO] = dict(prio=0, ht=0, lex=pos + 1, ns=0, np=0, fl=0, est=0, rdy=0, lat=0, unit=0, op=0x2f5)
+        return r2
+
+    def without(self, t):
+        """A copy without node t (an Xbox 360 perturbation: noslot:X, a code-less node removed)."""
+        import copy
+        r2 = copy.copy(self)
+        r2.N = {u: n for u, n in self.N.items() if u != t}
         return r2
 
     def replay(self, edges, nsd=None):
@@ -731,6 +747,9 @@ MEANING = {
             "a later node of another unit would have had there (port-x360-6251.md 5.1). In source: an unused C label "
             "after X's statement (`skip:` with no goto; its OPUSERLABEL marker is such a node, GTA IV 829F9A40 72/72); "
             "a slot too many in ours: remove an unused label (82696690 343/343)",
+    "noslot": "(Xbox 360) the code-less OPUSERLABEL node X removed: delete the unused C label it marks (a label whose "
+              "goto is gone; a tail merge can carry its marker into another block). GTA IV 82696690: 341 -> 343 of "
+              "343 words (LSC4)",
     "move": "(x64) the statement of X moved to just before (<) / after (>) Y in the source: the DAG is rebuilt "
             "from the moved IL; only moves that cross none of X's register dependences are tried",
 }
@@ -827,7 +846,8 @@ def xenon_edits(reg, nodes, istore):
        slot@X[>Y]  a pseudo-op (unit 0, no code) after X with no predecessor (and Y waiting for it): it cannot issue
                    in the region's first cycle (unit 0 has no capacity there) and takes the first free slot after it,
                    so a later node of another unit goes a cycle later; Y gives it the height of Y's path. Source:
-                   an unused C label after X's statement leaves such a node (OPUSERLABEL); removing one removes it"""
+                   an unused C label after X's statement leaves such a node (OPUSERLABEL); removing one removes it
+       noslot:X    the code-less node X (an OPUSERLABEL: an unused C label) removed: the label deleted"""
     L = lambda t: reg.N[t]["lex"]
     memop = lambda t: any((e[0] == t or e[1] == t) and e[3] & MEM for e in reg.edges) or istore(t)
     have = {(e[0], e[1]) for e in reg.edges}
@@ -847,6 +867,10 @@ def xenon_edits(reg, nodes, istore):
         for y in nodes:
             if L(y) > pos:
                 out.append(("slot@%s>%d" % (name, L(y)), "slot", [], {}, [(PSEUDO, y, 0, 0x80000)], (r2,)))
+    for x in nodes:
+        if c2sched.CODELESS.get(reg.N[x].get("op")) == "OPUSERLABEL":
+            out.append(("noslot:%d" % L(x), "noslot", [e for e in reg.edges if x in (e[0], e[1])], {}, [],
+                        (reg.without(x), x)))
     return out
 
 
@@ -914,13 +938,16 @@ def analyse(reg, want, a):
             for k, v in x[3].items():
                 nsd[k] = nsd.get(k, 0) + v
         node = next((x[5] for x in c if len(x) > 5), None)
+        w = want
         if node:                         # an extra pseudo node (Xbox 360): replayed on a copy, left out of the order
-            r2 = node[0]
+            r2 = node[0]                 # (noslot: a copy without the node, compared without it)
             o, _ = r2.replay([e for e in reg.edges if e not in drop] + extra, nsd)
             o = [t for t in o if t != PSEUDO]
+            if len(node) > 1:
+                w = [t for t in want if t != node[1]]
         else:
             o, _ = reg.replay([e for e in reg.edges if e not in drop] + extra, nsd)
-        res.append((o == want, prefix(o, want), -len(c), c, o))
+        res.append((o == w, prefix(o, w), -len(c), c, o))
     for label, o in (reg.moves() if hasattr(reg, "moves") else []):
         res.append((o == want, prefix(o, want), -1, ((label, "move", [], {}),), o))
     res.sort(key=lambda r: (not r[0], -r[1], -r[2]))
@@ -1322,12 +1349,76 @@ def main17(a, cl):
     return rc
 
 
+def main_ppc(a, funcs, ours, ppcalign):
+    """Xbox 360 --asm-vs / --image: the original's order per region from the PowerPC aligner (tools/x360/ppcalign.py,
+    by alliebyte, adapted from alliebyte/c2scope research/6251/alignment), then the replay and perturbation search."""
+    if isinstance(ours, str):
+        sys.exit("schedwant: our listing / object of %s cannot be read: %s" % (a.func, ours))
+    code, (words, relocs) = ours
+    name, pre, post, regions = funcs[-1]
+    try:
+        if a.image:
+            orig, base = ppcalign.orig_words(image=a.image, va=a.va, size=a.size or 4 * len(words))
+        else:
+            orig, base = ppcalign.orig_words(a.asm_vs, a.asm_func or name, va=a.va)
+    except (OSError, ValueError) as e:
+        sys.exit("schedwant: the original's words: %s" % e)
+    full = c2sched.instr_text(pre, regions)                       # with the extended dump's ` ; ` notes
+    txt = {t: v.partition(" ; ")[0] for t, v in full.items()}
+    regs = ppcalign.from_c2sched(regions, full)
+    res = ppcalign.align(ppcalign.Case(name, regs, code, words, relocs, orig, base))
+    print("== %s: %d regions%s; the original: %d words%s, ours %d (PowerPC aligner by alliebyte, tools/x360/ppcalign.py)"
+          % (name, len(regions), " (the last of %d Schedule runs)" % len(funcs) if len(funcs) > 1 else "", len(orig),
+             " at %08x" % base if base else "", len(words)))
+    if len(orig) != len(words):
+        print("   the word counts differ: every region abstains. Match the instruction count first (x360check --diff)")
+    stats, why = dict(same=0, differ=0, lost=0), {}
+    for k, r in enumerate(regions):
+        if a.region is not None and k != a.region or k not in res:
+            continue
+        reg = Region(r, txt)
+        p, v = res[k]
+        if v.status == "same":
+            stats["same"] += 1
+            if a.region is not None:
+                print("-- region %d: the original has the traced order (placed at +0x%x, %s)" % (
+                    k, 4 * min(p.lines.values()), p.how))
+            continue
+        if v.status == "abstain":
+            stats["lost"] += 1
+            why[v.why] = why.get(v.why, 0) + 1
+            print("-- region %d: abstained: %s%s" % (k, v.why, "; differing words at %s" % " ".join(
+                "+0x%x" % (4 * i) for i in v.lines) if v.lines else ""))
+            continue
+        stats["differ"] += 1
+        want = [reg.bylex[x] for x in v.wanted]
+        lo = min(p.lines.values())
+        print("-- region %d (%d instrs; placed at +0x%x..+0x%x, %s; %d words moved; lex pairs the other way round: %s)" % (
+            k, len(reg.N), 4 * lo, 4 * max(p.lines.values()), p.how, len(v.lines),
+            " ".join("%d<%d" % (b, x) for x, b in v.pairs)))
+        for t in sorted(reg.N, key=lambda t: reg.N[t]["lex"]):
+            n = reg.N[t]
+            print("   %3d ht %2d ns %d %-4s %6x  %s" % (n["lex"], n["ht"], n["ns"], c2sched.flags(n["fl"]), n["prio"],
+                                                    c2sched.short(txt.get(t, "?"))))
+        if a.dagdiff:
+            dagdiff(reg, want)
+        else:
+            analyse(reg, want, a)
+    print("# %d regions with 2+ instructions: %d in the original's order, %d differ%s, %d abstained%s" % (
+        sum(stats.values()), stats["same"], stats["differ"], " (above)" if stats["differ"] else "", stats["lost"],
+        " (%s)" % "; ".join("%d %s" % (n, w) for w, n in sorted(why.items(), key=lambda x: -x[1])) if why else ""))
+    return 0
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="schedwant.py", usage=__doc__)
     ap.add_argument("src")
     ap.add_argument("--func", required=True)
     ap.add_argument("--asm-vs")
     ap.add_argument("--asm-func")
+    ap.add_argument("--image", help="Xbox 360: the original's words from this game image (x360img.py pe), at --va")
+    ap.add_argument("--va", type=lambda x: int(x, 16), help="Xbox 360: the function's address in --image (hex)")
+    ap.add_argument("--size", type=lambda x: int(x, 0), help="Xbox 360: its size in bytes (default: ours)")
     ap.add_argument("--want-src", help="take the wanted order from this variant's compile instead of ORIG.s")
     ap.add_argument("--region", type=int)
     ap.add_argument("--want-lex")
@@ -1344,15 +1435,15 @@ def main(argv):
         k = argv.index("--")
         argv, cl = argv[:k], argv[k + 1:]
     a = ap.parse_args(argv)
-    if not a.asm_vs and not a.want_lex and not a.want_src:
-        ap.error("need --asm-vs ORIG.s, --want-src VARIANT.cpp or --region K --want-lex ...")
-    if a.asm_vs and c2trace.c2build.get("sched_model") == "xenon":
-        # The listing aligner reads x86 rows and x86 register names: on a PowerPC listing it finds no instructions of
-        # ours, this build logs no final-IL offsets, and the fallback (unordered mnemonic / register keys) placed 1 of
-        # 23 windows right on GTA IV drafts (LSC4, 2026-12-20). Refuse rather than print plausible wrong windows.
-        ap.error("--asm-vs reads x86 listings and gives wrong windows on the Xbox 360 builds; give the original's "
-                 "order with --region K --want-lex LEX,LEX,... (x360check shows the differing words; c2sched lists "
-                 "each region's nodes and lex numbers)")
+    if a.image and a.va is None:
+        ap.error("--image needs --va VA")
+    if a.image and not XENON:
+        ap.error("--image is for the Xbox 360 builds (--c2 6251, --c2 xbox360); x86: --asm-vs ORIG.s")
+    if not a.asm_vs and not a.want_lex and not a.want_src and not a.image:
+        ap.error("need --asm-vs ORIG.s, --image GAME --va VA (Xbox 360), --want-src VARIANT.cpp or --region K --want-lex ...")
+    # Xbox 360: x86's listing aligner reads x86 rows and register names (it placed 1 of 23 windows right on GTA IV
+    # drafts); the original's order comes from the PowerPC aligner instead (ppcalign, by alliebyte)
+    ppc = XENON and bool(a.asm_vs or a.image) and not a.want_lex and not a.want_src
     # the build first: without --c2 / C2_BUILD this is 14.00, and another build's order differs (spore-decomp ran
     # 15.00 rows through 14.00 without noticing)
     print("# schedwant: c2 %s (%s)" % (c2trace.c2build.name(), "--c2 / C2_BUILD" if os.environ.get("C2_BUILD") else
@@ -1363,6 +1454,11 @@ def main(argv):
     # the final IL at @Encode@4 too (scratch's hook 3): it places every scheduled tuple at its offset in our listing
     enc = [h for h in c2scratch.HOOKS if h.startswith("@Encode@")]
     hooks = c2sched.HOOKS + enc[:1]
+    if ppc:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "x360"))
+        import ppcalign
+        hooks = [ppcalign.extended(hooks[0])] + hooks[1:]      # call symbols and branch conditions for the match
+    ppc_ours = None
     if a.from_keep:
         kd, rc, out = a.from_keep, 0, ""
         log = open(os.path.join(kd, "c2trace.log"), errors="replace").read()
@@ -1375,13 +1471,22 @@ def main(argv):
                                      a.asm_func or a.func)
     except (KeyError, OSError):
         pass
+    funcs = c2sched.parse(log, a.func)
+    if ppc and funcs:
+        stem = os.path.join(kd, os.path.splitext(os.path.basename(a.src))[0])
+        try:
+            ppc_ours = (ppcalign.listing(open(stem + ".asm", errors="replace").read(), funcs[-1][0]),
+                        ppcalign.coff(stem + ".obj", funcs[-1][0]))
+        except (OSError, ValueError, SystemExit) as e:
+            ppc_ours = str(e) or "no listing or object"
     if not a.keep and not a.from_keep:
         shutil.rmtree(kd, ignore_errors=True)
     if rc:
         sys.stdout.write(out)
-    funcs = c2sched.parse(log, a.func)
     if not funcs:
         sys.exit("function %r never reached Schedule" % a.func)
+    if ppc:
+        return main_ppc(a, funcs, ppc_ours, ppcalign)
     orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
     if a.want_src:
         import tempfile

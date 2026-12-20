@@ -5103,6 +5103,38 @@ def x64_compile_tests():
 x64_compile_tests()
 
 
+def x360_schedwant_swap(tag, src, d):
+    """schedwant --asm-vs on the Xbox 360 builds (the PowerPC aligner, tools/x360/ppcalign.py, by alliebyte): our own
+    words as the original (`ADDRESS WORD` rows) are every region's order; with two independent neighbouring words of
+    one region swapped, that region and that pair are found and the swapped order is replayed and searched."""
+    sys.path.insert(0, os.path.join(HERE, "tools", "x360"))
+    import ppcalign as A, ppcalign_bench as B
+    case, _log, _name = B.traced_case(src, "w", ["/O2"])
+    places = A.place(case.regions, case.code)
+    pick = None
+    for r in case.regions:
+        lines = sorted((places[r.index].lines or {}).values())
+        for i in lines[:-1]:
+            if i + 1 in lines and i not in case.relocs and i + 1 not in case.relocs and case.words[i] != case.words[i + 1]:
+                v = A.compare(r, places[r.index], case.words, case.relocs, B.swapped(case.words, i, i + 1), 0x82000000)
+                if v.status == "reordered" and len(v.pairs) == 1:
+                    pick = pick or (r.index, i, v.pairs[0])
+    sw = [sys.executable, os.path.join(HERE, "tools", "schedwant.py"), src, "--func", "w"]
+    outs = []
+    for k, words in enumerate((case.words, B.swapped(case.words, pick[1], pick[1] + 1) if pick else case.words)):
+        f = os.path.join(d, "orig%d.txt" % k)
+        open(f, "w").write("".join("%08x %08x\n" % (0x82000000 + 4 * j, x) for j, x in enumerate(words)))
+        outs.append(subprocess.run(sw + ["--asm-vs", f, "--", "/O2"], capture_output=True, text=True, cwd=HERE).stdout)
+    a, b = pick[2] if pick else (0, 0)
+    check("%s schedwant --asm-vs: our own words = every region in order; two swapped words: the region, the pair, "
+          "the wanted order replayed and searched" % tag,
+          (bool(pick), bool(re.search(r"in the original's order, 0 differ, 0 abstained", outs[0])),
+           "-- region %d (" % (pick[0] if pick else -1) in outs[1],
+           "lex pairs the other way round: %d<%d" % (b, a) in outs[1],
+           "(= traced)" in outs[1], bool(re.search(r"of \d+ perturbations give the wanted order", outs[1]))),
+          (True, True, True, True, True, True))
+
+
 def x360_tests():
     """The Xbox 360 cross c2 (15.00.8153, PowerPC; docs/c2/port-x360.md): IL names, the regs report against the
     listing, rasim check, the scheduler's rules, x360check's word compare. tests/data/x360_ops.cpp; no game image."""
@@ -5166,8 +5198,9 @@ def x360_tests():
     r2 = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), lb, "--func", "?f@@", "--asm-vs",
                          lb, "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
     check("x360 c2sched: an unused C label is a code-less OPUSERLABEL node (an issue slot, no code; LSC4 829F9A40 / "
-          "82696690); schedwant --asm-vs refuses (x86 listings only)" ,
-          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "--want-lex" in r2.stderr), (True, True))
+          "82696690); schedwant --asm-vs with no words of the original in the file says so",
+          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "the original's words" in r2.stderr), (True, True))
+    x360_schedwant_swap('x360', w, d)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
@@ -5266,8 +5299,9 @@ def x360_6251_tests():
     r2 = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), lb, "--func", "?f@@", "--asm-vs",
                          lb, "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
     check("x360-6251 c2sched: an unused C label is a code-less OPUSERLABEL node (an issue slot, no code; LSC4 829F9A40 / "
-          "82696690); schedwant --asm-vs refuses (x86 listings only)" ,
-          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "--want-lex" in r2.stderr), (True, True))
+          "82696690); schedwant --asm-vs with no words of the original in the file says so",
+          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "the original's words" in r2.stderr), (True, True))
+    x360_schedwant_swap('x360-6251', w, d)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
@@ -5300,6 +5334,55 @@ def x360_6251_tests():
 
 
 x360_6251_tests()
+
+
+def x360_ppcalign_tests():
+    """The PowerPC aligner (tools/x360/ppcalign.py: by alliebyte (LSC4), adapted from alliebyte/c2scope
+    research/6251/alignment, test_alignment.py's synthetic cases): two instructions around a code-less marker, the
+    original reversed; a dependence, repeated code, a damaged issue order, a damaged listing, an unrelated original;
+    their benchmark's controls and the emission stream reader. No compiler: every build."""
+    sys.path.insert(0, os.path.join(HERE, "tools", "x360"))
+    import random
+    import ppcalign as A, ppcalign_bench as B
+    lst = "demo PROC\n  00000\t7c642a14\tadd r3,r4,r5\n  00004\t7ce64278\txor r6,r7,r8\ndemo ENDP"
+    nodes = {1: A.Node(1, None, "add | r3:1004 <- r4:1004 r5:1004"), 2: A.Node(2, 0x314, None),
+             3: A.Node(3, None, "xor | r6:1004 <- r7:1004 r8:1004")}
+    region = A.Region(0, nodes, [1, 2, 3], [])
+    code = A.listing(lst, "demo")
+    words = tuple(i.word for i in code)
+    ex = lambda r=region, orig=words[::-1]: A.align(A.Case("demo", [r], code, words, {}, orig, 0))[0]
+    p, v = ex()
+    check("ppcalign: two words reversed around a code-less marker: placed, the marker keeps its slot",
+          (p.lines, v.status, v.wanted, v.pairs), ({1: 0, 3: 1}, "reordered", [3, 2, 1], [(1, 3)]))
+    check("ppcalign: the original's order = ours: same", ex(orig=words)[1].status, "same")
+    check("ppcalign abstains: a node of unknown kind; a dependence turned round",
+          (ex(region._replace(nodes={**nodes, 2: A.Node(2, None, None)}))[0].lines,
+           ex(region._replace(edges=[(1, 3, 1)]))[1].status), (None, "abstain"))
+    check("ppcalign abstains: repeated code; an issue order missing or repeating a node",
+          (A.place([region], code + code)[0].lines,
+           [ex(region._replace(order=o))[0].lines for o in ([1, 2], [1, 2, 4], [1, 1, 3])]), (None, [None] * 3))
+    try:
+        A.listing(lst.replace("00004", "00008"), "demo")
+        bad = False
+    except ValueError:
+        bad = True
+    check("ppcalign: a listing whose rows are not consecutive words is an error; an unrelated original abstains",
+          (bad, [ex(orig=w)[1].status for w in (words[:1], (words[0], 0))]), (True, ["abstain"] * 2))
+    case = A.Case("demo", [region], code, words, {}, words[::-1], 0)
+    spots = {0: {1: 0, 2: None, 3: 1}}
+    rows = [(True, "add", "xor"), (True, "xor", "add")]
+    pl, order, _ = B.evaluate([region], spots, rows, case)
+    counts = B.controls(case, spots, random.Random(6251))
+    check("ppcalign_bench: scored right; controls: neighbours exchanged found, doubled code abstains, nothing WRONG",
+          (pl["correct, unique"], order["reordered: correct"], counts["neighbours exchanged: correct"],
+           counts["code doubled: abstain"], any("WRONG" in k for k in counts)), (1, 1, 1, 1, False))
+    st = B.check_stream("E 0 0 6\nT I a add\nT I c xor", words, {})
+    check("ppcalign_bench: the emission stream (EncEmitFunc): one tuple per word, P lines emit nothing",
+          (st["tuples"] == st["words"], B.reversed_pairs({1: 0, 2: None, 3: 1}, rows),
+           B.emission("E 0 0 6\nT I a add\nT P b marker\nT I c xor")[0]), (True, {(1, 3)}, ["a", "c"]))
+
+
+x360_ppcalign_tests()
 
 
 def x360_image_tests():
