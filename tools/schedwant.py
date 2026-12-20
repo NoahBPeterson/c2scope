@@ -54,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace
 import c2sched
 import tsweep
+REGMAP = []     # every located region: its instructions' original listing indices / our offsets (schedil --json)
 
 REG = r"\b(e[a-d]x|e[sd]i|ebp|[a-d][lhx]|[sd]il?|bp|xmm\d+|mm\d|st\(?\d?\)?|r[a-d]x|r[sd]i|rbp|r(?:8|9|1[0-5])[dwb]?|bpl)\b"
 #        ^ the x64 names (r8..r15 and their d / w / b parts, rbp, ...) never occur in 32-bit code
@@ -593,6 +594,10 @@ def want_from_listing(reg, offmap, ours, orig, amap, near=8, loose=False):
     if k0 >= 0 and k1 < len(anchors) and p0 - anchors[k0] <= 4 and anchors[k1] - p1 <= 4:
         a0, a1 = anchors[k0], anchors[k1]
         reg.window = (a1 - a0 + 1, amap[a1] - amap[a0] + 1)
+    # each matched node's (our instruction, the original's): schedil.py renames the IL registers per node (gamereg)
+    reg.pair = {t: (ours.cs[pos[t]], orig[j]) for t, j in match.items()}
+    reg.match = dict(match)
+    reg.opos = {t: ours.addrs[pos[t]] for t in pos}
     slots = [k for k, t in enumerate(reg.order) if t in match]
     order = list(reg.order)
     for k, t in zip(slots, sorted(match, key=lambda t: match[t])):
@@ -1162,6 +1167,9 @@ def main17(a, cl):
                     print("-- region %d: no window of the original matches its instructions" % k)
                 continue
             want, s, sc = w
+            REGMAP.append(dict(k=k, region=next((reg.tid[t] for t in sorted(reg.tid)), None), n=len(reg.N),
+                               same=want == reg.order, orig=getattr(reg, "match", {}), offs=getattr(reg, "opos", {}),
+                               how=how))
             if want == reg.order:
                 stats["same"] += 1
                 if a.region is not None:
