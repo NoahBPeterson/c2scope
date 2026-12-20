@@ -100,8 +100,15 @@ class Obj:
 
 
 def image(path):
+    """-> (image base, bytes indexed by RVA). A XEX's PE (x360img.py pe) is the loaded image itself: every byte sits at
+    its RVA, whatever the section headers' PointerToRawData say (GTA IV's .text: raw 0x118c00, RVA 0x120000; the file
+    also ends before SizeOfImage, the XEX's own image size), so an Xbox 360 (POWERPCBE) image is read flat; pefile's
+    mapping would move such sections by the difference. Other PEs (raw file layout) go through pefile."""
     import pefile
     pe = pefile.PE(path, fast_load=True)
+    d = open(path, "rb").read()
+    if pe.FILE_HEADER.Machine == 0x1F2:
+        return pe.OPTIONAL_HEADER.ImageBase, d
     return pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
 
 

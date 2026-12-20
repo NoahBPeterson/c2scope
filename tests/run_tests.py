@@ -5226,6 +5226,43 @@ def x360_6251_tests():
 x360_6251_tests()
 
 
+def x360_image_tests():
+    """x360check's image reader and x360img's Rich names, on a synthetic image (no compiler, no game). A XEX's PE
+    (x360img.py pe) is the loaded image: bytes sit at their RVA even where a section's PointerToRawData says otherwise
+    (GTA IV: .text raw 0x118c00, RVA 0x120000); pefile's mapping moved such code by the difference."""
+    import struct
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import x360check, x360img
+    size = 0x3000
+    img = bytearray(size)
+    img[0:2] = b"MZ"
+    struct.pack_into("<I", img, 0x3c, 0x80)
+    img[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", img, 0x84, 0x1F2, 1, 0, 0, 0, 0xE0, 0x102)       # one section, PE32 header
+    struct.pack_into("<H", img, 0x98, 0x10B)
+    struct.pack_into("<I", img, 0x98 + 28, 0x82000000)                           # ImageBase
+    struct.pack_into("<II", img, 0x98 + 32, 0x1000, 0x200)                       # section / file alignment
+    struct.pack_into("<I", img, 0x98 + 56, size + 0x4000)                        # SizeOfImage: past the file's end (GTA IV)
+    struct.pack_into("<I", img, 0x98 + 60, 0x1000)                               # SizeOfHeaders
+    struct.pack_into("<I", img, 0x98 + 92, 16)
+    sh = 0x98 + 0xE0
+    img[sh:sh + 8] = b".text\0\0\0"
+    struct.pack_into("<IIII", img, sh + 8, 0x1000, 0x2000, 0x1000, 0x1800)       # raw 0x1800 != RVA 0x2000
+    struct.pack_into("<I", img, sh + 36, 0x60000020)
+    struct.pack_into(">I", img, 0x2000, 0x4E800020)                              # blr at its RVA
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "flat.pe")
+    open(p, "wb").write(img)
+    base, mem = x360check.image(p)
+    check("x360check image: a XEX's flat PE is read by RVA (blr at 0x82002000)",
+          (hex(base), bytes(mem[0x2000:0x2004]).hex()), ("0x82000000", "4e800020"))
+    check("x360img info: LTCG C++ objects (prodid 0x72) named, and they name the --c2 build",
+          (x360img.RICH_TOOLS.get(0x72), 0x72 in x360img.CL_PRODS), ("C++ 14.00 /GL", True))
+
+
+x360_image_tests()
+
+
 def inline_order_tests():
     """c2inline --order and the body column (docs/c2/inline.md "Compile order"): the callee-first bottom-up order,
     a cycle's back edge (the callee is not compiled yet: body no), a virtual call (no edge: caller first), and

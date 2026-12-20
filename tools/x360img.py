@@ -22,7 +22,13 @@ import os, struct, sys
 
 RICH_TOOLS = {0x6d: "C 14.00", 0x6e: "C++ 14.00", 0x83: "C 15.00", 0x84: "C++ 15.00", 0x91: "linker 9.00", 0x92: "export 9.00", 0x93: "implib 9.00", 0x94: "cvtres 9.00",
               0x95: "masm 9.00", 0xaa: "C 16.00", 0xab: "C++ 16.00", 0x78: "linker 8.00", 0x7d: "masm 8.00",
-              0x7b: "implib 8.00", 0x01: "imports"}
+              0x7b: "implib 8.00", 0x7c: "cvtres 8.00", 0x01: "imports",
+              # the same compilers' /GL (LTCG) and PGO objects: GTA IV's 76 objects of prodid 0x72 are C++ /GL, build 6251
+              0x71: "C 14.00 /GL", 0x72: "C++ 14.00 /GL", 0x74: "C 14.00 PGI", 0x75: "C++ 14.00 PGI",
+              0x76: "C 14.00 PGO", 0x77: "C++ 14.00 PGO", 0x87: "C 15.00 /GL", 0x88: "C++ 15.00 /GL",
+              0x8a: "C 15.00 PGI", 0x8b: "C++ 15.00 PGI", 0x8c: "C 15.00 PGO", 0x8d: "C++ 15.00 PGO"}
+# prodids whose objects the compiler itself made (plain, /GL, PGO): a build of XBOX_CL among them names the --c2 build
+CL_PRODS = {0x6d, 0x6e, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x83, 0x84, 0x87, 0x88, 0x8a, 0x8b, 0x8c, 0x8d}
 
 
 # the Xbox 360 compilers with a build table (tools/c2builds): Rich header build -> the --c2 alias
@@ -244,8 +250,8 @@ def main(argv):
             except RuntimeError as e:           # encrypted: the Rich header is inside the image
                 sys.exit("no compiler build: %s" % e)
         for prod, build, cnt in rich(d):
-            print("  %-12s (prodid 0x%02x) build %5d: %d objects%s" % (RICH_TOOLS.get(prod, "?"), prod, build, cnt,
-                  "  -> --c2 %s" % XBOX_CL[build] if build in XBOX_CL and prod in (0x6d, 0x6e, 0x83, 0x84) else ""))
+            print("  %-14s (prodid 0x%02x) build %5d: %d objects%s" % (RICH_TOOLS.get(prod, "?"), prod, build, cnt,
+                  "  -> --c2 %s" % XBOX_CL[build] if build in XBOX_CL and prod in CL_PRODS else ""))
 
 
 if __name__ == "__main__":
