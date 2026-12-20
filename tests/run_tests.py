@@ -5359,7 +5359,12 @@ def x360_image_tests():
     (GTA IV: .text raw 0x118c00, RVA 0x120000); pefile's mapping moved such code by the difference."""
     import struct
     sys.path.insert(0, os.path.join(HERE, "tools"))
-    import x360check, x360img
+    old_b = os.environ.get("C2_BUILD")
+    import x360check, x360img          # x360check sets C2_BUILD to an Xbox build when imported: put it back, or every
+    if old_b is None:                  # later test of an x86 run (the probes) compiles with the Xbox cl
+        os.environ.pop("C2_BUILD", None)
+    else:
+        os.environ["C2_BUILD"] = old_b
     size = 0x3000
     img = bytearray(size)
     img[0:2] = b"MZ"
