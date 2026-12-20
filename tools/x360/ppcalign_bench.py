@@ -61,9 +61,26 @@ def placement(log):
     return {k: r for k, r in enumerate(regs) if len(r) > 1}
 
 
+class ScoreRows(list):
+    """rows_of()'s tuple-compatible rows plus the raw data used by the independent truth oracle."""
+    def __init__(self, rows=(), words=None, orig=None, relocs=None, base=0):
+        super().__init__(rows)
+        self.words = None if words is None else tuple(words)
+        self.orig = None if orig is None else tuple(orig)
+        self.relocs = dict(relocs or {})
+        self.base = base
+
+
 def reversed_pairs(spot, rows):
     """{(lex, lex)} issued the other way round in the original, for a region's true placement. [] when the region has no
-    differing line; None when the differing text inside it is not one permutation without repeats."""
+    differing line; None when the differing text inside it is not one permutation without repeats.
+
+    rows_of() returns ScoreRows carrying the raw words, relocations and base. For those rows the truth check is
+    relocation-aware: every changed word is matched with its own relocation mask against the placed original words,
+    and the mapping must be unique (a repeated/ambiguous match, a word-count mismatch, or a moved relocated word whose
+    target cannot be verified is None, never a success). Plain tuple rows keep the original text-equality path."""
+    if isinstance(rows, ScoreRows) and rows.words is not None and rows.orig is not None:
+        return _reversed_pairs_reloc(spot, rows)
     at = {i: x for x, i in spot.items() if i is not None}
     bad = [i for i in at if rows[i][0]]
     ours, theirs = defaultdict(list), defaultdict(list)
@@ -76,6 +93,71 @@ def reversed_pairs(spot, rows):
         return None
     to = {ours[t][0]: theirs[t][0] for t in ours}
     return {(at[i], at[j]) for i, j in combinations(sorted(at), 2) if to.get(i, i) > to.get(j, j)}
+
+
+def _truth_mask(reloc):
+    """Independent copy of the relocation mask: the word bits the linker does not fill in."""
+    if not reloc:
+        return 0xFFFFFFFF
+    return {0x06: 0xFC000003, 0x07: 0xFFFF0003, 0x02: 0}.get(reloc[0], 0xFFFF0000)
+
+
+def _truth_target_ok(word, at, reloc, base, addend=0):
+    """Independent relocation-target check (same rule as the aligner's contract, not its function)."""
+    typ, sym = reloc
+    m = re.match(r'\??(?:[A-Za-z]\w*?)_([0-9A-F]{8})(?:@|$)', sym)
+    if not m or addend:
+        return None
+    addr = int(m[1], 16)
+    if typ == 0x06:
+        li = (word & 0x3FFFFFC) - (0x4000000 if word & 0x2000000 else 0)
+        return base + 4 * at + li == addr
+    if typ in (0x10, 0x11):
+        return (word & 0xFFFF) == ((((addr + 0x8000) >> 16) if typ == 0x10 else addr) & 0xFFFF)
+    return None
+
+
+def _reversed_pairs_reloc(spot, rows):
+    words, orig, relocs, base = rows.words, rows.orig, rows.relocs, rows.base
+    if len(words) != len(orig):
+        return None
+    at = {i: x for x, i in spot.items() if i is not None}
+    placed = sorted(at)
+    if not placed or len(set(placed)) != len(placed):
+        return None
+    if any(i < 0 or i >= len(words) or i >= len(orig) for i in placed):
+        return None
+    bad = []
+    for i in placed:
+        rel = relocs.get(i)
+        if (words[i] ^ orig[i]) & _truth_mask(rel):
+            bad.append(i)
+        elif rel and words[i] != orig[i]:
+            # unmoved relocated word whose original word resolves to a different symbol
+            ok = _truth_target_ok(orig[i], i, rel, base, 0 if rel[0] == 0x06 else words[i] & 0xFFFF)
+            if ok is False:
+                return None
+    if not bad:
+        return set()
+    to = {}
+    for i in bad:
+        m = _truth_mask(relocs.get(i))
+        cand = [j for j in placed if not ((words[i] ^ orig[j]) & m)]
+        if len(cand) != 1:                       # not a permutation, or an ambiguous relocation-masked match
+            return None
+        to[i] = cand[0]
+    if set(to.values()) != set(bad):              # collisions or a changed word landing on an unmoved slot
+        return None
+    if any(words[i] == words[j] and relocs.get(i) == relocs.get(j)
+           for i in bad for j in placed if i != j):
+        return None                                # identical twin stayed put: which copy moved is unknown
+    for i in bad:
+        rel = relocs.get(i)
+        if rel:
+            ok = _truth_target_ok(orig[to[i]], to[i], rel, base, 0 if rel[0] == 0x06 else words[i] & 0xFFFF)
+            if ok is not True:                     # wrong target or uncheckable symbol: never a verified success
+                return None
+    return {(at[i], at[j]) for i, j in combinations(placed, 2) if to.get(i, i) > to.get(j, j)}
 
 
 def check_stream(log, words, relocs):
@@ -112,7 +194,8 @@ def score_order(v, spot, rows):
     real = reversed_pairs(spot, rows)
     said = v.status if v.status != 'abstain' else 'abstain (%s)' % v.why
     if real is None:
-        return 'original not a plain permutation here: ' + ('abstain' if v.status == 'abstain' else 'WRONG ' + said)
+        return 'original not a plain permutation here: ' + (
+            'abstain (%s)' % v.why if v.status == 'abstain' else 'WRONG ' + said)
     kind = 'reordered' if real else 'same order'
     if v.status == 'abstain':
         return '%s: %s' % (kind, said)
@@ -246,8 +329,10 @@ def traced_case(src, func, cl, keep=None, orig=None, base=0):
 
 
 def rows_of(case):
-    """truth.py's verifier rows from the words: (differs, our word, the original's word), relocated fields masked."""
-    out = []
+    """truth.py's verifier rows from the words: (differs, our word, the original's word), relocated fields masked.
+    The returned ScoreRows also keeps the raw words, relocations and base for the relocation-aware truth check:
+    each moved word's own relocation mask applies to the original candidate, never the destination slot's mask."""
+    out = ScoreRows(words=case.words, orig=case.orig, relocs=case.relocs, base=case.base)
     for i, w in enumerate(case.words):
         o = case.orig[i] if i < len(case.orig) else None
         m = A.mask(case.relocs.get(i))
