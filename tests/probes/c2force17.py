@@ -25,6 +25,11 @@ _F17 = [
     ("f.cpp", "cm", ["layout:0,3,4,5,1,2,6,7,8"], "applied", "", 64),
     ("f.cpp", "cm", ["layout:*/4,7"], "applied", "", 0),
     ("t.cpp", "tj", ["layout:*/2,3,5"], "applied", "", 0),
+    # blocks 1 and 3 end in a call that does not return: FgCodeMotion moves them to the end, except in a laid-out
+    # function (a profile-use build never does)
+    ("m.cpp", "nr", ["layout:0,1,2,3,4"], "applied", "", 86),
+    # in this order FgCodeMotion pulls block 6 up behind block 4's jmp (pass 2); `blockmove off` at that jmp keeps it
+    ("m.cpp", "fi", ["layout:0,1,2,3,4,7,5,6", "blockmove:L8#1=off"], "applied applied", "", 86),
     ("f.cpp", "tm", ["codemotion:L2=off"], "applied", "", 86),
     ("f.cpp", "tm", ["codemotion:L2=on"], "applied", "", 64),
     ("t.cpp", "tj", ["tailmerge:L3,L4=off"], "applied", "", 86),

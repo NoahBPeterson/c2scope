@@ -19,6 +19,10 @@ a jump has no place of its own: every place for it is tried (at most --tries com
 A block whose conditional jump the original has the other way round (`je 8; jmp 4` where ours would be `jne 4; jmp 8`:
 neither successor follows it, and c2 decides which one gets the jcc) is written `B~` in the order (c2force.md "cl 17.00",
 "Layout"): the pairing says which of our jcc the original inverts.
+Our blocks are lined up with the code of our own order pinned, as FgCodeMotion leaves it: a block it pulls up behind a
+jmp is lined up where the layout's events put it, and a block that ends in a call that does not return is pinned last
+(the pairing ends a path at such a call only where an `int 3` or the function's end follows). A return block is also
+tried at each place where the original has a copy of it (FgCodeMotion copies small returns over the jumps to them).
 A function marked `forced` is checked with the order and lines its marker gives, and only those. A `// build: ltcg` file is
 built as the project builds it, its /LTCG link run by the traced toolchain's link.exe (c2 works in the link). Exit status 1: a `forced` marker
 is not true. Needs the 17.00-x86 compiler set up (docs/c2/c2force.md "cl 17.00", "Setup").
@@ -28,6 +32,7 @@ import concurrent.futures as cf
 import itertools
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -195,6 +200,49 @@ def lineups_by_jumps(code, rows, tg):
     return out
 
 
+def end_of(starts, lo, code):
+    """Where the block that starts at lo ends in our code: the next block's start (blocks need not be in number order:
+    FgCodeMotion pulls some up after the layout)."""
+    return min((x for x in starts if x is not None and lo is not None and x > lo), default=len(code.bytes))
+
+
+def pulled(log, seq, rows):
+    """Our blocks in the order of our code, and their rows there: seq, the order forced, with each block FgCodeMotion
+    pulled up behind a jmp after the layout (the layout's events, `block 3 pulled up behind block 6's jmp`) moved there
+    (the jmp is gone, which lineups allow); a block the layout gave a jmp (`block 3 jumps to 4`, a `~`) ends with it."""
+    seq, rows = list(seq), list(rows)
+    for b in re.findall(r"^# c2force \d+ layout .*: block (\d+) (?:jumps to \d+|'s jcc inverted to \d+, its jmp)", log, re.M):
+        rows[int(b)] = (rows[int(b)][0] + 1, "jmp")
+    for t, j in re.findall(r"^# c2force \d+ layout .*: block (\d+) pulled up behind block (\d+)'s jmp", log, re.M):
+        t, j = int(t), int(j)
+        if t in seq and j in seq and t != j:
+            seq.remove(t)
+            seq.insert(seq.index(j) + 1, t)
+    return seq, rows
+
+
+def copies(image, f, code, lo, hi):
+    """The original's other places for our block at lo..hi when it ends in a return: every instruction start, in the
+    main piece or a cold one, where the original has the same bytes. FgCodeMotion copies a small return over a jmp to
+    it, so the original's own return block may be any of its copies (the one the jmp before it falls into)."""
+    m, a, want, last = compare.Mine(code, compare.Names(None)), lo, b"", None
+    while lo is not None and a < hi:
+        i = m.insn(a)
+        if i is None or m.rels(a, i[1]):
+            return []
+        want, last = want + bytes(i[2]), i[2][0]
+        a += i[1]
+        if last in (0xC2, 0xC3):
+            break
+    if last not in (0xC2, 0xC3):
+        return []
+    out = []
+    for va, n in [(f.va, f.size)] + list(f.cold):
+        raw = bytes(image.bytes(va, n))
+        out += [i.address for i in compare.MD.disasm(raw, va) if raw[i.address - va:i.address - va + len(want)] == want]
+    return out
+
+
 def places(image, f, code, starts, gone=(), rows=()):
     """Where the original has each of our blocks: ([address or None], the blocks whose conditional jump the original
     has inverted); starts: their offsets in our code (lineups). gone: blocks of one instruction the original may lack
@@ -221,7 +269,7 @@ def places(image, f, code, starts, gone=(), rows=()):
         at.setdefault(x, []).append(y)
     out = []
     for k, lo in enumerate(starts):
-        hi = next((x for x in starts[k + 1:] if x is not None), len(code.bytes))
+        hi = end_of(starts, lo, code)
         hit = [min(at[x]) for x in sorted(at) if lo is not None and lo <= x < hi]
         out.append(hit[0] if hit else None)
     inv = set()
@@ -315,25 +363,43 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
             return dict(r, result="proven" if not e else "NOT TRUE", line="; ".join(lines), order=given, first=e[:2])
         log, _ = compile_(repo, path, pre + ["blocks " + code.name], os.path.join(keep, "blocks"))
         rows = [x.split() for x in c2force17.events(log)[1] if x.startswith("block ")]
-        tg = {k: int(x[-1]) for k, x in enumerate(rows) if x[-2] == "->"}
+        tg = {k: int(x[x.index("->") + 1]) for k, x in enumerate(rows) if "->" in x}
+        ends = [k for k, x in enumerate(rows) if x[-1] == "end"]       # a jump to the end, after a no-return call
         jcc = {k: t for k, t in tg.items() if rows[k][rows[k].index("instrs") + 2] == "jcc"}
         rows = [(int(x[x.index("instrs") + 1]), x[x.index("instrs") + 2]) for x in rows]
         r.update(blocks=len(rows))
-        # our own order pinned: without a line c2 may still move or merge a block after it counted them
-        _, o = compile_(repo, path, pre + ["layout %s %s" % (code.name, ",".join(map(str, range(len(rows)))))],
-                        os.path.join(keep, "pinned"))
+        # our own order pinned: without a line c2 may still move or merge a block after it counted them; what
+        # FgCodeMotion still pulls up behind a jmp, the layout's events say (pulled). A block that ends in a call that
+        # does not return (its jump to the end is c2's `int 3` at a section's end, else nothing) goes last: the
+        # project's pairing ends a path at such a call only where the code ends or an `int 3` follows
+        out = [k for k in ends if k] if rows[-1][1] != "falls" else []
+        pin = [k for k in range(len(rows)) if k not in out] + out
+        plog, o = compile_(repo, path, pre + ["layout %s %s" % (code.name, ",".join(map(str, pin)))],
+                           os.path.join(keep, "pinned"))
         mine = check.pick(image, o, f)
-        cands = []
+        seq, prow = pulled(plog, pin, rows)
+        pos = {b: i for i, b in enumerate(seq)}
+        ups = lineups(mine, [prow[b] for b in seq]) or lineups_by_jumps(
+            mine, [prow[b] for b in seq], {pos[b]: pos.get(t, t) for b, t in tg.items()})
+        ups = [[s[pos[b]] for b in range(len(rows))] for s in ups]
+        cands, more = [], []
         ones = [k for k, (n, end) in enumerate(rows) if k and n == 1 and end == "falls"]
-        ups = lineups(mine, rows) or lineups_by_jumps(mine, rows, tg)
         for many in range(3):
             for st in ups:
                 for gone in itertools.combinations([k for k in ones if st[k] is not None], many):
                     at = places(image, f, mine, st, gone, rows)
                     if at and at not in cands:
                         cands.append(at)
+                        # a return block at the place of one of its copies in the original (copies)
+                        for k, (n, end) in enumerate(rows):
+                            if end == "ends" and at[0][k] is not None:
+                                for y in copies(image, f, mine, st[k], end_of(st, st[k], mine)):
+                                    alt = (at[0][:k] + [y] + at[0][k + 1:], at[1])
+                                    if y != at[0][k] and alt not in more:
+                                        more.append(alt)
             if cands:
                 break
+        cands += [x for x in more if x not in cands]
         if not cands:
             return dict(r, result="our blocks do not line up with our code")
         r.update(places=[["%x" % a if a else None for a in at] for at, _inv in cands])

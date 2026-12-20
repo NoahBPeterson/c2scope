@@ -2249,7 +2249,7 @@ of identical instructions or one; a `jmp` or the code it reaches), made by a siz
 |---|---|---|
 | `tailmerge FUNC L<a>,L<b>[#k] on\|off` | FgDoCommonTailMerge, the pair of jumps on lines a, b (il_fg 7.2): merge the matched tail when size + credit > 20 (/O2) | off: the backward walk's match count becomes 0 at the walk's end (107ac90f / 10b30a1f): no merge; on: at the size rule (107afab8 / 10b30b6a) size + credit set to the limit + 1: merged |
 | `codemotion FUNC L<a>[#k] on\|off` | FgCodeMotion pass 2: copy the code at a `jmp`'s target (up to its branch or return) over the jmp when its size is <= 20 | the copy test `cmp size, limit; jg` (107ac40a / 10b31866): off sets the size above the limit, on sets it to 0 |
-| `blockmove FUNC L<a>[#k] off` | FgCodeMotion pass 1: move the block a jump reaches (entered only by jumps) to the jump | FgCanMoveCode (1079af16 / 10b319b0) returns 0 |
+| `blockmove FUNC L<a>[#k] off` | FgCodeMotion pass 1: move the block a jump reaches (entered only by jumps) to the jump. cl 17.00 x86 also pass 2's move: a `jmp` whose target block is not entered by falling into it (an unconditional jmp elsewhere before its label, no label inside it) gets that block pulled up behind it, whatever its size (flowlog: `blockmove L<a>#k pull`) | FgCanMoveCode (1079af16 / 10b319b0) returns 0; the pull (17.00.61030 x86 0x50de26c9, before the move test): the "a label inside" flag is set, so c2 takes its no-move path (its copy test, `codemotion`) |
 | `headmerge FUNC L<a>[,L<b>][#k] off` | FgTryHeadMerge (the jcc on line a) / FgDoCommonHeadMerge (jumps a, b): hoist the instructions both successors start with | the call returns 0 (1078ceb5, 107ac958 / 10b2eb00, 10b31050) |
 | `ftail FUNC L<a>[#k] off` | FgTryTailMerge: the jmp's block against the code falling into its label, no size rule | the call returns 0 (1079aa64 / 10b2e1b0) |
 | `crossjump FUNC L<a>[#k] off` | FgCrossJumpRemove: `jcc; d = s1; jmp; L: d = s2` -> `d = s1; j!cc; d = s2` | the call returns 0 (1079adde / 10b2e700) |
@@ -3396,6 +3396,27 @@ block moves are off in a laid-out function (they undid an order once, tests: `cm
 profile-guided build of tests/data/c2f17/p.c by 17.00.50727 x86 tools: the same blocks, inverted
 branches and cold pieces in both functions compared. Not compared with a profiled x64 build.
 
+`blocks F` says how each block ends: `jcc -> T`, `jmp -> T`, `falls`, `ends` (a return). `jmp -> -1 end` is the jump
+to the function's end that follows a call that does not return (c2 writes it as `int 3` at the end of a section and
+drops it elsewhere); `jmp -> -1 out` is a tail call.
+
+**What FgCodeMotion does after the layout** (x86, 2026-12-19). FgCodeMotion (0x50de2230 in the x86 compiler
+17.00.61030) runs after the layout point, in a profiled build too (after PogoOptCodeMotion). Three parts of it move
+blocks; the layout's events say what each did:
+
+| part | in a laid-out function |
+|---|---|
+| pass 1: FgCanMoveCode, a block entered only by jumps moved to one of them | off, as before (`blockmove`'s pass-1 sites never reached) |
+| pass 2's move (0x50de2906): a `jmp` whose target block is not entered by falling into it, because the instruction before the target's label is an unconditional jmp elsewhere, gets the block pulled up behind it and is deleted, whatever the block's size. Not when a label lies inside the range from the target's label to its jump or return (then c2 only copies it, and only up to the size limit: `codemotion`), and once a cold section exists, not across sections | on, as in a profiled build. Each pull is an event of the layout line, `block 3 pulled up behind block 6's jmp (FgCodeMotion)`, and a `blockmove` site (`flowlog`: `blockmove L8#1 pull`); `blockmove FUNC L8 off` keeps the block where it is (tests: `fi`) |
+| the last part (0x50de22db): every block that ends in a call that does not return moved to the end of the function | off: it runs only when TLS+0x10700, the profile mode, is 0 (0x50de22e0), so a profile-use build never moves them. Event: `FgCodeMotion's move of blocks that end in a call that does not return to the end is off, as in a profiled build` (tests: `nr`) |
+
+So a pull is part of what the original's build did, and the order that gives the original may name a block where the
+pull then takes it from: in MSVC-2012-Decomp's 0x100fecb0 the order is `0,1,2,8,9,4,7,5,6,3`, and block 3 ends up
+behind block 6's `jmp` (which goes). A return block may stand where the original has a copy of it: FgCodeMotion copies a
+return of one or two bytes over a `jmp` to it (the copy test), and the label of a return block that a block falls into
+keeps the block before it from being pulled. In 0x100bfeb0 the original's `mov eax, ecx; ret` is block 8 falling into
+the return block 10, with block 10 placed right after 8 (`0,1,3,4,6,7,8,10,5~,2,9`); the `ret` at the end is the copy.
+
 **Which successor gets the jcc: `B~`** (x86, 2026-12-19). A block that ends with a conditional jump and has neither
 of its successors after it in the new order ends with two jumps. By default the layout keeps c2's own conditional
 jump and adds a jump to the block it fell into: `jcc T; jmp B+1`. A `~` after the block's number swaps the two, with
@@ -3443,6 +3464,23 @@ return block, up behind it). Of the 24 the tool could not line up, 19 are proven
 two end in a call that does not return followed by c2's `int 3` (which the pairing passes over as padding), and in
 0x100fecb0 c2 pulls a block up behind the jmp that reaches it even in our own order, as in 0x100bfeb0. Not proven, and not for the jcc sense: sizes that differ (9: an instruction one side has), cold pieces of
 another size (2), and two functions whose jumps reach another copy of the same `pop esi; ret` return.
+
+2026-12-19, later: 50 of the 57 proven (none of the 42 lost). The tool now lines our blocks up with the code as
+FgCodeMotion leaves it after the layout (the pull events, section "What FgCodeMotion does after the layout"), pins
+blocks that end in a call that does not return last (each then ends where the original's `int 3` or end follows), and
+also tries a return block at each place where the original has a copy of it. New: 0x100bfeb0 (the return block
+placed after the block that falls into it; the `ret` at the end is FgCodeMotion's copy), 0x100fecb0 (the pull is the
+original's too), 0x100a3000 and 0x10184140 (no-return calls), 0x101b40a0 (a jump to a copy of the return), and
+0x101087a0, 0x100e7200, 0x100e71d0. The seven left, none for the block order alone:
+
+| function | what differs |
+|---|---|
+| 0x101f2bd0 | the original's `jmp` to a block that is only `jle`, replaced by a copy of that jcc, inverted (`jg`, falling into the jcc's other successor). FgCodeMotion copies no jcc and no flow kind makes this; not covered |
+| 0x100e5f70 | the loop's back jump goes to the entry's own `test eax, eax` in the original; ours tests again at the bottom (the loop's shape, decided before the layout point) |
+| 0x100f2b70, 0x10069170, 0x100e6460 | sizes differ: an instruction one side has (0x100e6460: a `mov edx, 0x9d8; jmp` stub in the hot part where the original enters its cold call directly) |
+| 0x1019d1f0, 0x10120180 | a cold piece of another size |
+
+None needs PogoOptBranchPairPeep's reorder of two jccs on the same flags.
 
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.

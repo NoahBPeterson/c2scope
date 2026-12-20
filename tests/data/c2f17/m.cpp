@@ -1,5 +1,7 @@
-/* one program with its own main: a head merge and a cross-jumped assignment (sk), a block moved to its only jump (fi) */
+/* one program with its own main: a head merge and a cross-jumped assignment (sk), a block moved to its only jump (fi),
+   blocks that end in a call that does not return (nr) */
 #include <stdio.h>
+#include <stdlib.h>
 extern "C" {
 struct Nd { Nd *next; void *data; };
 static unsigned H = 3; int g1, g2, g3, g5; int g4 = 11, g6 = 23;
@@ -40,6 +42,16 @@ __declspec(noinline) int sk(int x)
         r = g6;
     return r;
 }
+__declspec(noreturn) __declspec(noinline) void die(int c) { printf("die %d\n", c); exit(c); }
+__declspec(noinline) int nr(int x)
+{
+    if (x > 1000)
+        die(x);
+    g1 += x;
+    if (x < -1000)
+        die(-x);
+    return g1 * 3 + x;
+}
 }
 int main()
 {
@@ -48,6 +60,7 @@ int main()
     for (i = -2; i < 14; i++) H = H * 31 + sk(i);
     for (i = 0; i < 5; i++) { int r = fi(n, &d[i], &o); H = H * 31 + r + (int)((int *)o - d); }
     H = H * 31 + fi(0, d, &o);
+    for (i = -3; i < 4; i++) H = H * 31 + nr(i);
     printf("%u\n", H);
     return 0;
 }

@@ -152,7 +152,8 @@ def force_point(kind="reg"):
 
 # the flow points' numbers in c2trace.dll (force_flow)
 FLOW_POINTS = (("tail", 1), ("walk", 2), ("size", 3), ("copy", 4), ("move", 5), ("jcchead", 6), ("dohead", 7),
-               ("ftail", 8), ("cross", 9), ("cv", 10), ("cantcse", 11), ("copylim", 12), ("cseat", 13))
+               ("ftail", 8), ("cross", 9), ("cv", 10), ("cantcse", 11), ("copylim", 12), ("cseat", 13), ("pull", 14),
+               ("noret", 15))
 # c2force inline decisions (docs/c2/c2force.md "Inline"): the points' numbers in c2trace.dll (force_inline). Table key
 # force.inline: top (Inline's entry), sict (ShouldInlineCallTuple's entry), icgd (InlCallGraphDecision's entry), cc
 # (ConsiderCandidate's entry), cand (where SICT has the CANDIDATES), node / nfl (the callee SYM's call-graph node and
@@ -2997,7 +2998,8 @@ static void force_getreg_exit(Regs *r) {          /* GetReg's return: eax the re
  *   codemotion FUNC L<a>[#k] on|off       FgCodeMotion pass 2, the `jmp` on line a: off = the join's code is not copied
  *                                         over the jump (its size set above the limit), on = copied at any size
  *   blockmove FUNC L<a>[#k] off           FgCodeMotion pass 1 at the branch on line a: FgCanMoveCode returns 0 (the block
- *                                         at the target stays where it is)
+ *                                         at the target stays where it is); cl 17.00 x86 also pass 2's move of the block
+ *                                         at the jmp's target up behind it (force_pull)
  *   headmerge FUNC L<a>[,L<b>][#k] off    FgTryHeadMerge at the jcc on line a, or FgDoCommonHeadMerge of the jumps a, b
  *   ftail FUNC L<a>[#k] off               FgTryTailMerge (a jump against fall-through, no size rule) at the jmp on line a
  *   crossjump FUNC L<a>[#k] off           FgCrossJumpRemove at the jmp on line a
@@ -3009,7 +3011,8 @@ static void force_getreg_exit(Regs *r) {          /* GetReg's return: eax the re
  * FgCanMoveCode's entry: two tuples, the branch is the one of kind 0x12; 6 FgTryHeadMerge's entry: the jcc; 7
  * FgDoCommonHeadMerge's entry: two jumps; 8 FgTryTailMerge's entry: the jmp; 9 FgCrossJumpRemove's entry: the jmp;
  * 10 GoptFindCopyValue's entry: the use instruction, the leaf (copyprop, T40); 11 GoptCantCse's entry: the tuple (cse,
- * T40: skipped with eax 1, "cannot CSE", where the others return 0). A
+ * T40: skipped with eax 1, "cannot CSE", where the others return 0); 14 FgCodeMotion pass 2's move, 15 the end of its
+ * walks (force_pull). A
  * point with ret N >= 0 is a function entry that is skipped for a site turned off: its trampoline ends in `jmp [jt]`,
  * pointed at a `ret N` stub with eax 0 (the function's "nothing done") instead of the displaced instructions. */
 #define MAXFL 512
@@ -3111,15 +3114,21 @@ static void flexit(Frame *f, int slot, Regs *r) {   /* a skippable call returned
     if (i < 0 || i >= nflsite) return;
     out("# c2force flow %s %s %s call %x\n", flfunc, flkn[flsite[i].kind], flname(i, nm), r->eax);
 }
+static int flbegin(const char *fn) {              /* a flow line names fn: its sites are numbered afresh per function */
+    int q, any = 0;
+    if (strcmp(fn, flfunc)) { strcpy(flfunc, fn); nflsite = 0; flfull = 0; memset(nflkind, 0, sizeof nflkind); fltm1 = fltm2 = 0; }
+    for (q = 0; q < nfldir; q++) if (flmine(&fldir[q], fn)) any = 1;
+    return any;
+}
+static void force_pull(int h, Regs *r, DWORD *stk);   /* points 14, 15: FgCodeMotion after a layout, below */
 static void force_flow(int h, Regs *r, DWORD *stk) {
-    char fn[1024], nm[48]; int q, any = 0, pt = flpoint[h], i = -1, kind = -1; FLDir *d = NULL;
+    char fn[1024], nm[48]; int pt = flpoint[h], i = -1, kind = -1; FLDir *d = NULL;
     DWORD *l1 = flocp(&flloc[h][0], r, stk), *l2 = flocp(&flloc[h][1], r, stk), *l3 = flocp(&flloc[h][2], r, stk);
     if (flret[h] >= 0) fljt[h] = flcopy[h];       /* by default the call runs */
     if (pt == 5 && lylaid[0] && fcurname(fn, sizeof fn) && !strcmp(fn, lylaid)) { fljt[h] = flstub[h]; r->eax = 0; return; }
+    if (pt == 14 || pt == 15) { force_pull(h, r, stk); return; }
     if (!nfldir || !fcurname(fn, sizeof fn)) return;
-    if (strcmp(fn, flfunc)) { strcpy(flfunc, fn); nflsite = 0; flfull = 0; memset(nflkind, 0, sizeof nflkind); fltm1 = fltm2 = 0; }
-    for (q = 0; q < nfldir; q++) if (flmine(&fldir[q], fn)) any = 1;
-    if (!any) return;
+    if (!flbegin(fn)) return;
     switch (pt) {
     case 1: fltm1 = *l1; fltm2 = *l2; return;
     case 2: case 3: kind = 0; i = flsiteof(0, fltm1, fltm2); break;
@@ -3184,7 +3193,8 @@ static void force_flow(int h, Regs *r, DWORD *stk) {
 /* c2force block layout (cl 17.00; docs/c2/c2force.md "Layout"): the block order and the cold section a profile gives,
  * set directly in an ordinary compile. The point is dop2_FinalFlowOpts after FgDoLateFlowOpts and before FgCodeMotion,
  * where c2's own PogoOptCodeMotion runs in a profiled build.
- *   blocks FUNC           every block at the point is listed: number, line, instructions, how it ends
+ *   blocks FUNC           every block at the point is listed: number, line, instructions, how it ends (`jmp -> -1 end`:
+ *                         to the function's end label, after a call that does not return; `-> -1 out`: a tail call)
  *   layout FUNC ORDER     ORDER: the block numbers in their new order, ',' between them; `*` = all blocks not named, in
  *                         their own order; what follows a '/' goes to the cold section (`.text$zy`...). Block 0 is first.
  *                         `B~`: block B ends with a conditional jump and neither of its successors follows it, so it
@@ -3204,6 +3214,7 @@ static FLoc lyloc; static DWORD lyop, lycnt, lyfn[15];
 typedef DWORD (__fastcall *Fc2)(DWORD a, DWORD b);
 #define LYF(i) ((Fc2)(lyfn[i] + delta))
 static struct { DWORD first, last, ins; int cnt, fall; } bl[MAXBL];
+static int lynb, lyn; static char lyblk[1024];    /* the laid-out function whose blocks bl[] holds, how many, its line */
 static void lyload(char *line, int n) {
     char kw[16], fn[FNMAX], *p; static char o[8192]; LYDir *d = &lydir[nlydir]; int na, pos = 0;
     o[0] = 0;
@@ -3312,7 +3323,11 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
         int line = 0, k2 = bl[i].ins ? rb(bl[i].ins + LKIND) : 0;
         for (e = bl[i].first; e && !line; e = rd(e + LNEXT)) { if (rb(e + LFLG) & 1) line = rd(e + LLINE) & 0xffff; if (e == bl[i].last) break; }
         out("# c2force block %s %d line %d instrs %d ", fn, i, line, bl[i].cnt);
-        if (k2 == 0x11) { out("%s", bl[i].fall ? "jcc" : "jmp"); out(" -> %d", lyat(lytarget(bl[i].ins), nb)); }
+        if (k2 == 0x11) {                          /* -1: to no block, the function's end label (the jump after a call
+                                                    * that does not return: `int 3` at a section's end) or no label */
+            DWORD tj = lytarget(bl[i].ins); int tb = lyat(tj, nb);
+            out("%s -> %d%s", bl[i].fall ? "jcc" : "jmp", tb, tb >= 0 ? "" : tj ? " end" : " out");
+        }
         else out("%s kind %x", bl[i].fall ? "falls" : "ends", k2);
         out("\n");
     }
@@ -3385,8 +3400,63 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
         LYF(3)(bl[ord[cold]].first, pr);
         if (tls) ++*(DWORD *)(tls + lycnt);
     }
-    strcpy(lylaid, fn);
+    strcpy(lylaid, fn); strcpy(lyblk, fn); lynb = nb; lyn = d->n;   /* force_pull names the blocks moved next */
     out("# c2force %d applied %s layout: %d blocks, %d cold\n", d->n, fn, nb, cold > 0 ? nb - cold : 0);
+}
+
+/* What FgCodeMotion does to the order after the layout point (cl 17.00 x86; docs/c2/c2force.md "Layout"). Two flow
+ * points (force_flow's table, `pull` and `noret`):
+ *  14 FgCodeMotion pass 2, before its move test (0x50de26c9 in 17.00.61030 x86). A `jmp` whose target block is not
+ *     entered by falling into it gets that block pulled up behind it and is deleted, whatever the block's size. c2's
+ *     test, read here: no label inside the range from the target's label to its jump or return ([ebp-0x24]; one there
+ *     sends c2 to the copy test, `codemotion`), the instruction before the target's label a plain unconditional jmp to
+ *     another label, and once a cold section exists (TLS+0x107c4) the jmp and the label in the same section (their
+ *     +0x24, PogoFgSetSegmentLoc). A profiled build does this too (FgCodeMotion runs after PogoOptCodeMotion), so a
+ *     layout keeps it and says what moved; `blockmove FUNC L<a> off` sets the label flag, so the block stays put and
+ *     c2 goes on to its copy test. Locations: the flag, the instruction before the label (FindPrevLabelOrInstrBB's
+ *     result), the jmp.
+ *  15 the end of FgCodeMotion's tuple walks (0x50de2337): with bl set, its last part moves every block that ends in a
+ *     call that does not return to the end of the function. A profile-use build never runs it (TLS+0x10700 != 0
+ *     clears bl), and neither does a laid-out function: the layout's order stands. Location: ebx. */
+static int flplain(DWORD t) {                     /* an unconditional jump of a kind FgCodeMotion moves code to */
+    DWORD op;
+    if (!t || rb(t + LKIND) != 0x11 || rd(t + 0x38)) return 0;
+    op = rd(t + LOP);
+    return op != 0x57e && (op <= 0x5ed || op >= 0x74f || op == 0x659 || op == 0x671 || op == 0x6e0 || op == 0x6e1);
+}
+static void force_pull(int h, Regs *r, DWORD *stk) {
+    char fn[1024], nm[48]; int i, b, j; FLDir *d; DWORD jmp, lab, prev, tls;
+    DWORD *l1 = flocp(&flloc[h][0], r, stk), *l2 = flocp(&flloc[h][1], r, stk), *l3 = flocp(&flloc[h][2], r, stk);
+    if (!fcurname(fn, sizeof fn)) return;
+    if (flpoint[h] == 15) {
+        if ((*l1 & 0xff) && lylaid[0] && !strcmp(fn, lylaid)) {
+            *l1 &= ~0xffu;
+            out("# c2force %d layout %s: FgCodeMotion's move of blocks that end in a call that does not return to the "
+                "end is off, as in a profiled build\n", lyn, fn);
+        }
+        return;
+    }
+    jmp = *l3; prev = *l2; lab = jmp ? lytarget(jmp) : 0;
+    if (*l1 || !lab || !flplain(prev) || lytarget(prev) == lab) return;           /* not moved: c2's own test */
+    if (lycnt && (tls = tlsblock()) != 0 && rd(tls + lycnt) && rb(lab + 0x24) != rb(jmp + 0x24)) return;
+    if (nfldir && flbegin(fn) && (i = flsiteof(2, jmp, 0)) >= 0) {
+        flname(i, nm);
+        out("# c2force flow %s blockmove %s pull\n", fn, nm);
+        if ((d = flfind(2, i)) != NULL && !d->on) {
+            *l1 = 1;
+            out("# c2force %d applied %s blockmove %s off: the block at the jump's target is not pulled up behind it\n",
+                d->n, fn, nm);
+            return;
+        }
+    }
+    if (lyblk[0] && !strcmp(fn, lyblk)) {
+        b = lyat(lab, lynb);
+        for (j = 0; j < lynb && bl[j].ins != jmp && bl[j].last != jmp; j++) ;
+        if (j < lynb) out("# c2force %d layout %s: block %d pulled up behind block %d's jmp (FgCodeMotion)\n", lyn, fn,
+                          b, j);
+        else out("# c2force %d layout %s: block %d pulled up behind a jmp on line %d (FgCodeMotion)\n", lyn, fn, b,
+                 (int)(rd(jmp + LLINE) & 0xffff));
+    }
 }
 
 /* c2force size or speed (cl 17.00; docs/c2/c2force.md "Speed"): `speed FUNC on|off`, the flag /Ot and /Os set and a
