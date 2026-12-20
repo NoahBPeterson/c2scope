@@ -21,6 +21,7 @@ has no table: every tool was written for it first.
 | **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ◐ edges: every node height; issue model 8,096 / 26,509 slots on GTA IV code (a load held back after a store to the same place is not modelled) |
 | **`schedwant`**: the source edit that gives the original's order | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | ✅ `--want-lex`, `--dagdiff`, Xbox perturbations `dep:`, `barrier@`, `slot@`; `--asm-vs` refused (x86 listings only) | ◐ same, trust only regions without the store-to-load wait |
 | **`symkeys`**: operand order and the edits that flip it | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ (27,226 / 27,226 keys) | ✅ (27,233 / 27,233 keys) |
+| **`addrwhy`**: which decision fixes base and index of an address (NColor or the folded add's sort) | — | — | — | — | — | — | ✅ | — | — |
 | **`slots` / `slotwant`**: stack-slot layout | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
 | **`scratch`**: eax / ecx / edx picks | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
 | **Lifter** (`il2c_lift.py`, `lift2il64.py`): machine code to a first C++ draft | — | — | ✅ (Havok) | ✅ | ✅ | — | ✅ (`lift2il64`) | — | — |
@@ -48,3 +49,5 @@ has no table: every tool was written for it first.
 - 2026-12-20: Xbox 360 register-choice model (da9a137b); VS2012 x86 register tools as `c2ncol` / `ncolsim` (3c72394b).
 - 2026-12-20: Xbox 360 `schedwant --asm-vs` refused (it read x86 listings and placed 1 of 23 windows right, found by
   the LSC4 team); `c2sched` names unused-label nodes (`OPUSERLABEL`).
+- 2026-12-20: `addrwhy` (x64 base / index, symkeys.md 14), `realize --from-c2force` (x64), opsites reads x64 folded
+  addresses.

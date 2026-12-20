@@ -793,9 +793,14 @@ def fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing):
             # the final IL names the address's temps with their registers (`[ecx=t138:1004+eax=t67:1004*1+0]`;
             # tuple memory is reused after codegen, so the codegen tuple is no key): every instruction with it
             pat = re.compile(r"\[(\w+)=%s:[0-9a-f]+\+(\w+)=%s:[0-9a-f]+\*1\+" % (re.escape(a), re.escape(b)))
+            # x64 (17.00): NColor renumbers the temps after codegen (`[t224+t190]` is `[rdi=t218+rdx=t220]` in the
+            # final IL), but the instruction keeps its codegen tuple: the address of that tuple, by position
+            any2 = re.compile(r"\[(\w+)=\w+:[0-9a-f]+\+(\w+)=\w+:[0-9a-f]+\*1\+")
             sites = []
             for k, j in sorted(al.items()):
                 fm = pat.search(final[j][2])
+                if not fm and X64 and final[j][0] == q:
+                    fm = any2.search(final[j][2])
                 if not fm:
                     continue
                 for x in by_k.get(k, []):

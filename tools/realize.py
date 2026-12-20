@@ -4163,6 +4163,52 @@ def x64_cmd_edit(c, a):
     return stats
 
 
+def c2force_wants(a):
+    """--from-c2force FILE: read a c2force / derive17 directive file into the pipeline's inputs. `reg FUNC VAR[#k] REG`
+    -> a wanted register (VAR without its web number; a temporary's name belongs to the compile the file was derived
+    on, so derive it on this source); `prio FUNC V before:W` / `after:W` -> a lifetime-index answer `before:V:W` (NColor
+    takes the lower index first among equal priorities: the source order of first references), tried before need()'s.
+    Other kinds have no NColor want and are listed with the tool that explains them."""
+    want, before, other = {}, [], []
+    for ln in open(a.from_c2force, errors="replace"):
+        t = re.sub(r"\s#.*$", "", ln).split()     # a comment starts with ` #`; `VAR#k` is a web number
+        if not t or t[0].startswith("#"):
+            continue
+        if a.func and len(t) > 1 and a.func not in t[1] and t[1] not in a.func:
+            continue
+        if t[0] == "reg" and len(t) >= 4:
+            v = re.sub(r"\$\d+$", "", t[2].split("#", 1)[0])     # c2ncol's `ptr$1` is the source's `ptr`
+            if v in want and want[v] != t[3]:
+                other.append(" ".join(t) + "  (a second web of %s; only the first line's register is wanted)" % v)
+                continue
+            want[v] = t[3]
+        elif t[0] == "prio" and len(t) >= 4:
+            v, mode = re.sub(r"\$\d+$", "", t[2].split("#", 1)[0]), t[3]
+            if mode.startswith("before:"):
+                before.append("before:%s:%s" % (v, re.sub(r"\$\d+$", "", mode.split(":", 1)[1].split("#", 1)[0])))
+            elif mode.startswith("after:"):
+                before.append("before:%s:%s" % (re.sub(r"\$\d+$", "", mode.split(":", 1)[1].split("#", 1)[0]), v))
+            else:
+                other.append(" ".join(t))
+        else:
+            other.append(" ".join(t))
+    if a.want_regs:
+        want.update(dict(x.split("=", 1) for x in a.want_regs.split(",") if "=" in x))
+    if not want:
+        sys.exit("realize (x64): %s has no `reg` line for %s (prio lines alone: give the registers with --want-regs)"
+                 % (a.from_c2force, a.func or "the function"))
+    a.want_regs = ",".join("%s=%s" % kv for kv in want.items())
+    a.c2force_before = before
+    print("from-c2force %s: wants %s%s" % (a.from_c2force, a.want_regs,
+                                          ("; order answer " + " ".join(before)) if before else ""))
+    hints = {"order": "schedwant.py --c2 17.00 (scheduler order)", "hold": "schedwant.py --c2 17.00",
+             "swap": "symkeys.py levers --site (operand sort) / addrwhy.py (an address)",
+             "slot": "c2trace.py slots --search / slotwant.py", "sswap": "slotwant.py",
+             "spill": "ncolsim why (a value kept in memory)", "unspill": "ncolsim why", "inline": "c2inline17.py"}
+    for o in other:
+        print("  not a register want: %-40s -> %s" % (o, hints.get(o.split()[0], "c2force.md")))
+
+
 def x64_pipeline(c, a):
     """--from-ncol: ncolsim.need's answers for --want-regs, each realised by the constructs of its edits (singles,
     then the realising variants of every unit of the answer combined), until a code-neutral variant has the wanted
@@ -4188,6 +4234,15 @@ def x64_pipeline(c, a):
     # code-neutrally and ncolsim predicts them exactly, while an appearance edit (+app / -app) had no code-neutral
     # construct in the lever benchmarks (docs/c2/ncolor.md 10.3); need() ranks by edit count alone
     answers = N.need(c.base.f, want, limit=8 * max(a.max_answers, 12))
+    seeds = getattr(a, "c2force_before", None) or []
+    if seeds:
+        # c2force's prio lines (`prio F V before:W`): the pop order the forced compile used, as a lifetime-index
+        # order edit; tried first, with the model's prediction for it (it may need need()'s other edits too)
+        try:
+            got = N.predict_best(c.base.f, list(seeds))
+        except (Exception, SystemExit):
+            got = {}
+        answers = [(list(seeds), got, [])] + [x for x in answers if list(x[0]) != list(seeds)]
     # partial answers (need(partial=True), 2026-12-05): the most wanted registers first, then order / box edits
     fam = lambda r: N.ALIAS.get(r, r) if r else r                             # noqa: E731
     nhit = lambda got: sum(fam(got.get(k)) == fam(v) for k, v in want.items())  # noqa: E731
@@ -4528,8 +4583,10 @@ def main_x64(a, cl):
         return x64_cmd_measure(a, cl)
     if a.cmd == "pairs":
         return x64_cmd_pairs(a, cl)
+    if a.from_c2force:
+        c2force_wants(a)
     c = X64Ctx(a, cl)
-    if a.from_ncol or a.from_rasim:
+    if a.from_ncol or a.from_rasim or a.from_c2force:
         return x64_pipeline(c, a)
     return x64_cmd_edit(c, a)
 
@@ -4588,6 +4645,9 @@ def main():
     ap.add_argument("--constructs", help="comma-separated construct names (default: all catalogued for the edit kind)")
     ap.add_argument("--from-ncol", action="store_true", help="x64 (cl 17.00, NColor): the pipeline with ncolsim's "
                     "answers for --want-regs")
+    ap.add_argument("--from-c2force", metavar="FILE", help="x64: the wants of a c2force / derive17 directive file "
+                    "(reg lines -> --want-regs, prio lines -> before: answers tried first), then the --from-ncol "
+                    "pipeline (realize.md, `--from-c2force`)")
     ap.add_argument("--all-variants", action="store_true", help="x64 edit: also print variants that did nothing")
     a = ap.parse_intermixed_args(argv)
     import ncolsim
