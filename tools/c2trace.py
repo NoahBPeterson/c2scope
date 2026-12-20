@@ -6397,7 +6397,10 @@ BOOL WINAPI DllMain(HINSTANCE hi, DWORD reason, LPVOID res) {
 }
 '''
 
-def cave():
+def cave(dll="c2trace.dll"):
+    """The entry-point cave: LoadLibrary(dll) once at process attach, then c2's own entry. `dll` (c2trace.dll, or
+    tools/c2count.py's c2count.dll) must be 11 characters, so the 0x40 bytes the patch checks hold it."""
+    assert len(dll) == 11
     c = CAVE_RVA
     ex = LOADLIB_EXW                       # LoadLibraryExW(name, 0, 0): two more pushes (the Xbox 360 c2 imports no
     n = 0x21 + (4 if ex else 0)            # other loader); n = the cave's code length, the string follows it
@@ -6413,13 +6416,13 @@ def cave():
     if NAME_RVA:                                           # the name lives elsewhere (patch.name_rva): code only
         return code
     if LOADLIB_W or ex:
-        out = code + "c2trace.dll\0".encode("utf-16-le")   # 0x21 + 24 / 0x25 + 24: inside the 0x40 the patch checks
+        out = code + (dll + "\0").encode("utf-16-le")   # 0x21 + 24 / 0x25 + 24: inside the 0x40 the patch checks
         assert len(out) <= 0x40
         return out
-    return code + b"c2trace.dll\0"
+    return code + (dll + "\0").encode()
 
 
-def patch_c2(data):
+def patch_c2(data, dll="c2trace.dll"):
     data = bytearray(data)
     lfanew = struct.unpack_from("<I", data, 0x3C)[0]
     opt = lfanew + 24
@@ -6430,7 +6433,7 @@ def patch_c2(data):
         c2build.get("version", "50727.762"))
     assert struct.unpack_from("<I", data, shdr + 8)[0] == TEXT_HDR_VSIZE
     co = CAVE_RVA - FILE_DELTA                                             # 14.00 .text: file offset == RVA
-    cv = cave()
+    cv = cave(dll)
     room = 0x40 if not NAME_RVA else len(cv)
     assert data[co:co + room] == bytes(room)
     data[co:co + len(cv)] = cv
@@ -6439,7 +6442,7 @@ def patch_c2(data):
     if NAME_RVA:
         # the DLL name in another section's file-backed slack (17.00.50727 RTM: .text has 0x24 bytes past its
         # VirtualSize, the code alone fits; a .text grown on disk made c2 fail with an internal error)
-        name = "c2trace.dll\0".encode("utf-16-le") if LOADLIB_W or LOADLIB_EXW else b"c2trace.dll\0"
+        name = (dll + "\0").encode("utf-16-le") if LOADLIB_W or LOADLIB_EXW else (dll + "\0").encode()
         for k in range(nsec):
             h = shdr + 40 * k
             vs, va, rs, rp = struct.unpack_from("<IIII", data, h + 8)

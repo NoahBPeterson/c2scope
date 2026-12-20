@@ -3823,6 +3823,10 @@ separation, loop rotation, `speed`, switch expansion and register allocation's w
 It needs no `.pgd` and no profiled link; any `/GL` or plain `/c` compile works. Both 17.00.61030 compilers (x86 code
 and x64 code) have it.
 
+Counts measured rather than guessed: `tools/c2count.py` counts the blocks and branches of c2.dll's own functions while
+it compiles a corpus, and `c2count.py counts` writes this line for one of them through a byte-exact forced build
+(docs/c2/c2count.md).
+
 ### Keys
 
 | key | meaning |
