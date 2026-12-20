@@ -5107,7 +5107,7 @@ def x360_tests():
     """The Xbox 360 cross c2 (15.00.8153, PowerPC; docs/c2/port-x360.md): IL names, the regs report against the
     listing, rasim check, the scheduler's rules, x360check's word compare. tests/data/x360_ops.cpp; no game image."""
     if ARCH != "ppc" or _c2b.name() != "15.00.8153-xbox360":
-        skip("Xbox 360 c2 15.00.8153 (6 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
+        skip("Xbox 360 c2 15.00.8153 (8 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5130,6 +5130,24 @@ def x360_tests():
     m7 = re.search(r"rule 7, simplified .*: (\d+) of (\d+)", r.stdout)
     check("x360 sched: static priority with this build's row on every node; simple selection on >= 95% of picks",
           (m6 and m6.group(1) == m6.group(2), m7 and int(m7.group(1)) >= 0.95 * int(m7.group(2))), (True, True))
+    m5 = re.search(r"rule 5 .*: (\d+) of (\d+) nodes", r.stdout)
+    ms = re.search(r"rule 7 with the unit/busy model \(simulate\): (\d+) of (\d+)", r.stdout)
+    check("x360 sched: the DAG-edge probe's edges give every node's height (rule 5); the Xenon issue model "
+          "(sched_model xenon) predicts most picks (8153's load-hit-store stalls are not modelled: >= 80%)",
+          (m5 and m5.group(1) == m5.group(2) and int(m5.group(2)) > 100,
+           ms and int(ms.group(1)) >= 0.8 * int(ms.group(2))), (True, True))
+    w = os.path.join(d, "w.cpp")             # a stack object filled field by field, then passed to two calls
+    open(w, "w").write("struct Big { void* f0; int f4; void* f8; int fc; int f10; char buf[64]; };\n"
+                       "void use(void*);\nvoid use2(void*, void*);\nextern char g_tab[];\n"
+                       "void w(void* m) { Big b; b.f4 = 4; b.fc = 0; b.f10 = 0; b.f8 = &b.fc; b.f0 = g_tab; "
+                       "use2(b.buf, m); use(&b); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), w, "--func", "w", "--region", "0",
+                        "--want-lex", "5,1,2,3,4,6,7,12,8,9,10,11,13,14,15", "--", "/O2"],
+                       capture_output=True, text=True, cwd=HERE)
+    check("x360 schedwant: the last Schedule run's region replayed by the Xenon model as traced; the Xbox "
+          "perturbations (dep, barrier, slot) tried",
+          ("(= traced)" in r.stdout, "(the last of" in r.stdout, bool(re.search(r"of (\d{3,}) perturbations", r.stdout))),
+          (True, True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
@@ -5167,7 +5185,7 @@ def x360_6251_tests():
     """The XDK 6274 Xbox 360 c2 (14.00.6251, PowerPC; docs/c2/port-x360-6251.md): IL names, the regs report against
     the listing, rasim check, the scheduler's rules, symkeys, x360check with this compiler. tests/data/x360_ops.cpp."""
     if ARCH != "ppc" or _c2b.name() != "14.00.6251-xbox360":
-        skip("Xbox 360 c2 14.00.6251 (6 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
+        skip("Xbox 360 c2 14.00.6251 (8 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5192,6 +5210,24 @@ def x360_6251_tests():
     m7 = re.search(r"rule 7, simplified .*: (\d+) of (\d+)", r.stdout)
     check("x360-6251 sched: static priority on every node; simple selection on >= 95% of picks",
           (m6 and m6.group(1) == m6.group(2), m7 and int(m7.group(1)) >= 0.95 * int(m7.group(2))), (True, True))
+    m5 = re.search(r"rule 5 .*: (\d+) of (\d+) nodes", r.stdout)
+    ms = re.search(r"rule 7 with the unit/busy model \(simulate\): (\d+) of (\d+)", r.stdout)
+    check("x360-6251 sched: the DAG-edge probe's edges give every node's height (rule 5); the Xenon issue model "
+          "(sched_model xenon) predicts every pick",
+          (m5 and m5.group(1) == m5.group(2) and int(m5.group(2)) > 100,
+           ms and int(ms.group(1)) >= 1 * int(ms.group(2))), (True, True))
+    w = os.path.join(d, "w.cpp")             # a stack object filled field by field, then passed to two calls
+    open(w, "w").write("struct Big { void* f0; int f4; void* f8; int fc; int f10; char buf[64]; };\n"
+                       "void use(void*);\nvoid use2(void*, void*);\nextern char g_tab[];\n"
+                       "void w(void* m) { Big b; b.f4 = 4; b.fc = 0; b.f10 = 0; b.f8 = &b.fc; b.f0 = g_tab; "
+                       "use2(b.buf, m); use(&b); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), w, "--func", "w", "--region", "0",
+                        "--want-lex", "5,1,2,3,4,6,7,12,8,9,10,11,13,14,15", "--", "/O2"],
+                       capture_output=True, text=True, cwd=HERE)
+    check("x360-6251 schedwant: the last Schedule run's region replayed by the Xenon model as traced; the Xbox "
+          "perturbations (dep, barrier, slot) tried",
+          ("(= traced)" in r.stdout, "(the last of" in r.stdout, bool(re.search(r"of (\d{3,}) perturbations", r.stdout))),
+          (True, True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)

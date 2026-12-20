@@ -32,6 +32,12 @@ the other way. For each scheduled region whose issue order differs from the orig
        cut:X>Y          one DAG edge removed (memory: aliasing as above; anti/output: a register reuse, i.e.
                         allocation; true: a different value)
        ns:X+1, ns:X-1   one more / fewer successor of X (a use added or removed, a value that feeds a push)
+       Xbox 360 builds (--c2 6251, --c2 xbox360; the Xenon issue model, docs/c2/port-x360-6251.md 5.1) also:
+       dep:X>Y          one more memory edge, latency 0, from the memory operation X to a later one Y
+       barrier@X        `_ReadWriteBarrier();` after X: a code-less pseudo-op (op2f5, unit 0) between the region's
+                        earlier and later memory operations
+       slot@X[>Y]       a code-less unit-0 pseudo-op after X with no predecessor (Y waiting on it): it cannot issue in
+                        the region's first cycle and takes a slot in the second
      --depth 2 also tries pairs (unalias, alias and ns edits only);
   4. prints, for each one that works, what it means in source and the constructs that are known to do it.
 
@@ -64,6 +70,7 @@ ETYPE = {1: "true", 2: "anti", 4: "output", 0x20: "mem-true", 0x40: "mem-anti", 
          0x2000: "volatile", 0x80000: "control"}
 MEM = 0xe0
 DELAY_CMP = [int(x, 16) for x in c2trace.c2build.get("sched_delay_cmp", [])]
+XENON = c2trace.c2build.get("sched_model") == "xenon"      # the Xbox 360 builds: c2sched.Xenon's issue model
 
 
 def tkey(text):
@@ -185,9 +192,21 @@ class Region:
             self.brk = {(a, b) for (a, b), ty in self.ekind.items() if ty and a in self.N and b in self.N}
         # the cycle model needs every node's unit and op (13.00.9044 replays its P5 pairing / AGI model too)
         self.cycles = all("unit" in n and "op" in n for n in self.N.values())
+        # Xbox 360: the traced issue rate per cycle (8153 stalls by setting it to 0); a replay of another DAG keeps it
+        # only while it still issues the traced order (_simulate_xenon), then 2
+        self.rates = r.get("rates", {})
 
     def name(self, t):
         return "%d:%s" % (self.N[t]["lex"], c2sched.short(self.txt.get(t, "?")).split("<-")[0].strip()[:28])
+
+    def with_pseudo(self, pos):
+        """A copy whose DAG has one more node, PSEUDO: a code-less pseudo-op (op2f5, unit 0) at lex pos + 1, the
+        nodes after it moved one lex up (an Xbox 360 perturbation: barrier@X, slot@X)."""
+        import copy
+        r2 = copy.copy(self)
+        r2.N = {t: dict(n, lex=n["lex"] + (1 if n["lex"] > pos else 0)) for t, n in self.N.items()}
+        r2.N[PSEUDO] = dict(prio=0, ht=0, lex=pos + 1, ns=0, np=0, fl=0, est=0, rdy=0, lat=0, unit=0, op=0x2f5)
+        return r2
 
     def replay(self, edges, nsd=None):
         """Issue order under rules 5-7 for this edge list (nsd: extra successor counts)."""
@@ -219,7 +238,60 @@ class Region:
                 lat_in.setdefault(b, []).append((a, lat))
         if self.p5:
             return self._simulate_p5(pred, lat_in, prio), prio
+        if XENON:
+            return self._simulate_xenon(pred, lat_in, prio), prio
         return self._simulate(pred, lat_in, prio), prio
+
+    def _simulate_xenon(self, pred, lat_in, prio):
+        """The Xbox 360 replay (c2sched.Xenon, the model c2sched.simulate_xenon checks pick by pick): each cycle the
+        dynamic priorities of the ready list are set (static + the unit bonus for a node whose est <= cycle), then
+        up to `rate` slots each take the first node of the list (dynamic priority descending, lex ascending) whose
+        unit passes the slot test and whose est <= cycle + max(busy, 0); a node made ready by an earlier slot joins
+        the walk at its static priority. Costs land after the cycle's picks; every cycle subtracts 1 from every
+        unit's busy counter. The rate is the trace's per cycle while the replay still issues the traced order,
+        then 2 (8153's stalls, which set it to 0, are not modelled: port-x360.md 6.2)."""
+        X = c2sched.xenon()
+        N = self.N
+        busy, count = {u: 0 for u in range(X.nunits)}, {}
+        issued, beff, out, dynv, cyc = {}, {}, [], {}, 0
+        follow = True                   # the traced rates hold while the replay issues the traced order
+
+        def est(x):
+            ps = [issued[a] + beff[a] + lat for a, lat in lat_in.get(x, ()) if a in issued]
+            return max(ps) if ps else N[x]["est"]
+
+        while len(out) < len(N) and cyc < 100000:
+            for x in N:
+                if x not in issued and pred.get(x, set()) <= issued.keys():
+                    dynv[x] = prio[x] + (X.bonus(busy.get(X.unit(N[x]["op"]), 0)) if est(x) <= cyc else 0)
+            used, picks = [], []
+            follow = follow and out == list(self.order[:len(out)])
+            for _slot in range(self.rates.get(cyc, 2) if follow else 2):
+                pool = sorted((x for x in N if x not in issued and pred.get(x, set()) <= issued.keys()),
+                              key=lambda x: (-dynv.get(x, prio[x]), N[x]["lex"]))
+                pick = None
+                for x in pool:
+                    u = X.unit(N[x]["op"])
+                    if X.slot_ok(u, used, busy, count) and est(x) <= cyc + max(busy.get(u, 0), 0):
+                        pick = (x, u)
+                        break
+                if pick is None:
+                    break
+                x, u = pick
+                issued[x] = cyc
+                beff[x] = max(busy.get(u, 0), 0)
+                out.append(x)
+                used.append(u)
+                picks.append(x)
+            for x in picks:
+                cst = X.cost(N[x]["op"])
+                if cst is not None:
+                    u = X.unit(N[x]["op"])
+                    busy[u] = max(busy.get(u, 0), 0) + cst
+                    count[u] = count.get(u, 0) + 1
+            cyc += 1
+            busy = {u: b - 1 for u, b in busy.items()}
+        return out
 
     def _shortcut(self, pred, prio):
         """sched.md rule 7's shortcut: repeatedly the ready node with the highest (priority, -lex)."""
@@ -647,6 +719,13 @@ MEANING = {
             "`unsigned char r[4] = {0};`, whose tail is a memset of &r[1], gives every r[1..3] reload latency 0)",
     "ns+1": "one more use of X's result inside the region (or X feeding a push)",
     "ns-1": "one use fewer of X's result inside the region",
+    "dep": "(Xbox 360) Y waits for X: a memory dependence the disambiguation cannot rule out (both through one pointer "
+           "it cannot place, a volatile access, an operand of a call), latency 0",
+    "barrier": "(Xbox 360) `_ReadWriteBarrier();` after X's statement: a code-less pseudo-op (op2f5) every earlier "
+               "memory operation of the region precedes and every later one waits for",
+    "slot": "(Xbox 360) a code-less pseudo-op after X with no predecessor (>Y: Y waits for it, which gives it Y's "
+            "height): unit 0 has no capacity in a region's first cycle, so it issues in the second and takes a slot "
+            "a later node of another unit would have had there (port-x360-6251.md 5.1)",
     "move": "(x64) the statement of X moved to just before (<) / after (>) Y in the source: the DAG is rebuilt "
             "from the moved IL; only moves that cross none of X's register dependences are tried",
 }
@@ -665,6 +744,8 @@ RUST_MIN_NODES = 8      # smaller regions: a few hundred replays, less than star
 
 def rust_engine():
     if c2trace.c2build.rust_bin(RUST_BIN) is None:   # (also a binary this host cannot run)
+        return None
+    if c2trace.c2build.get("sched_model") == "xenon":   # the Xbox 360 issue model (Xenon) is Python only
         return None
     return RUST_BIN
 
@@ -729,6 +810,40 @@ def analyse_rust(reg, want, a):
     return True
 
 
+PSEUDO = -1      # the tuple key of an extra node the Xbox 360 perturbations add
+
+
+def xenon_edits(reg, nodes, istore):
+    """The Xbox 360 perturbations (sched_model xenon), single edits only:
+       dep:X>Y     one more memory edge (latency 0) between two memory operations X before Y (loads, stores, calls):
+                   Y waits for X's issue; a pointer the disambiguation cannot separate, a volatile, a call's operands
+       barrier@X   `_ReadWriteBarrier()` after X's statement: the pseudo-op op2f5 (unit 0, no code), with memory edges
+                   from every memory operation up to X and to every one after it
+       slot@X[>Y]  a pseudo-op (unit 0, no code) after X with no predecessor (and Y waiting for it): it cannot issue
+                   in the region's first cycle (unit 0 has no capacity there) and takes the first free slot after it,
+                   so a later node of another unit goes a cycle later; Y gives it the height of Y's path"""
+    L = lambda t: reg.N[t]["lex"]
+    memop = lambda t: any((e[0] == t or e[1] == t) and e[3] & MEM for e in reg.edges) or istore(t)
+    have = {(e[0], e[1]) for e in reg.edges}
+    out = []
+    mem = [t for t in nodes if memop(t)]
+    for i, x in enumerate(mem):
+        for y in mem[i + 1:]:
+            if (x, y) not in have:
+                out.append(("dep:%d>%d" % (L(x), L(y)), "dep", [], {}, [(x, y, 0, 0x80)]))
+    for k, x in enumerate([None] + nodes[:-1]):
+        pos = L(x) if x is not None else 0
+        name = "%d" % pos if x is not None else "start"
+        r2 = reg.with_pseudo(pos)
+        bar = [(t, PSEUDO, 0, 0x80) for t in mem if L(t) <= pos] + [(PSEUDO, t, 0, 0x80) for t in mem if L(t) > pos]
+        out.append(("barrier@%s" % name, "barrier", [], {}, bar or [(PSEUDO, 0, 0, 0x80000)], (r2,)))
+        out.append(("slot@%s" % name, "slot", [], {}, [(PSEUDO, 0, 0, 0x80000)], (r2,)))
+        for y in nodes:
+            if L(y) > pos:
+                out.append(("slot@%s>%d" % (name, L(y)), "slot", [], {}, [(PSEUDO, y, 0, 0x80000)], (r2,)))
+    return out
+
+
 def analyse(reg, want, a):
     if rust_engine() and len(reg.N) >= RUST_MIN_NODES and analyse_rust(reg, want, a):
         return
@@ -776,6 +891,8 @@ def analyse(reg, want, a):
             if e[3] & 0x20 and e[2] > 0 and not isinstance(reg, Region17):
                 # a store -> reload edge with latency 0 (a variable also referenced through its address)
                 edits.append(("lat0:%d>%d" % (L(e[0]), L(e[1])), "lat0", [e], {}, [(e[0], e[1], 0, e[3])]))
+    if XENON and isinstance(reg, Region):
+        edits += xenon_edits(reg, nodes, istore)
     combos = [(e,) for e in edits]
     if a.depth >= 2:
         combos += [c for c in itertools.combinations(singles, 2)
@@ -790,7 +907,13 @@ def analyse(reg, want, a):
             extra += x[4] if len(x) > 4 else []
             for k, v in x[3].items():
                 nsd[k] = nsd.get(k, 0) + v
-        o, _ = reg.replay([e for e in reg.edges if e not in drop] + extra, nsd)
+        node = next((x[5] for x in c if len(x) > 5), None)
+        if node:                         # an extra pseudo node (Xbox 360): replayed on a copy, left out of the order
+            r2 = node[0]
+            o, _ = r2.replay([e for e in reg.edges if e not in drop] + extra, nsd)
+            o = [t for t in o if t != PSEUDO]
+        else:
+            o, _ = reg.replay([e for e in reg.edges if e not in drop] + extra, nsd)
         res.append((o == want, prefix(o, want), -len(c), c, o))
     for label, o in (reg.moves() if hasattr(reg, "moves") else []):
         res.append((o == want, prefix(o, want), -1, ((label, "move", [], {}),), o))
@@ -1263,9 +1386,12 @@ def main(argv):
     amap = anchor_map(ours.cs, orig) if ours and orig else None
     offmap = final_offsets(log, a.func, len(c2sched.HOOKS)) if enc and ours and getattr(ours, "addrs", None) else {}
     stats = dict(same=0, differ=0, lost=0)
-    for name, pre, post, regions in funcs[:1]:
+    # x86: one Schedule run per function. The Xbox 360 builds schedule twice (before allocation and from
+    # dop2_CodegenFinish); the listing's order is the last run's
+    for name, pre, post, regions in (funcs[-1:] if XENON else funcs[:1]):
         txt = c2sched.instr_text(pre)
-        print("== %s: %d regions" % (name, len(regions)))
+        print("== %s: %d regions%s" % (name, len(regions), " (the last of %d Schedule runs)" % len(funcs)
+                                       if XENON and len(funcs) > 1 else ""))
         for k, r in enumerate(regions):
             if a.region is not None and k != a.region:
                 continue

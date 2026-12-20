@@ -399,8 +399,9 @@
    "@Schedule@8=g10922df0>0>0>4$,g10922df0>0>8>0>0x1c%",
    "@SchSchedGraph@4",
    "@SchAddToReadyList@4=ecx>0x1c,ecx>0x38,ecx>0x48,ecx>0x44,ecx>0x26,ecx>0x24,ecx>0x4e,ecx>0x40,ecx>0x1c>4",
-   "@SchSelectInstrs@4=ecx/xeax,g1091fd58>0>0x1c,g1091fd5c>0>0x1c,g1091fd60>0>0x1c",
-   "@Globregs@4=g10922df0>0>0>4$,g10922df0>0>8>0>0x1c%"
+   "@SchSelectInstrs@4=ecx,g1091fb9c>0/xeax,g1091fd58>0>0x1c,g1091fd5c>0>0x1c,g1091fd60>0>0x1c",
+   "@Globregs@4=g10922df0>0>0>4$,g10922df0>0>8>0>0x1c%",
+   "108d0989=eax>0x1c,ecx>0xc>0x1c,ecx>0x14,ecx>0x10"
   ],
   "symkeys": {
    "init": "@SymInit@0",
@@ -639,6 +640,8 @@
   "op"
  ],
  "sched_cyc_entry": true,
+ "sched_model": "xenon",
+ "sched_xenon": {"units": "1091eb94", "caps": "1091eb98", "optab": "10819db0", "rows": "293", "variant": "6251"},
  "sched_hwt": [
   -1,
   13,
