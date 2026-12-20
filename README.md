@@ -131,6 +131,7 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 | `tools/il2c_lift.py lift` | lift one function of a retail x86 binary to C++ that cl should compile back to its bytes (`--partial` drafts, `--outline` per block) | docs/c2/lift2il.md |
 | `tools/l2c_search.py` | a lifted function that compiles close but not exact: compiles every semantics-keeping rewrite (statement swaps, operand order, declarations, signedness, symbol-key aliases) and keeps the closest | docs/c2/lift2il.md |
 | `tools/lift2il64.py` | the same for x64 (MSVC 2012 / cl 17.00): `il`, `unit`, `check` (compile with `C2_CL64` and compare), `bench`; `tidy64.py` / `tidycheck64.py` make the result readable | docs/c2/lift2il64.md |
+| `tools/roundtrip.py` | a known source against a lift of its own binary through the optimiser: per pass up to the end of GlobalOptimize, which anchors (calls, returns, stores, branch compares) converge and which pass made each one that differs; the final listings compared | |
 | `tools/x64check.py` | compile one C++ function with an x64 cl and compare it with the executable, byte by byte and relocation by relocation | docs/c2/lift2il64.md |
 | `tools/x360img.py` | Xbox 360 game files to PE images (STFS packages, disc images, XEX2) and which XDK / compiler build made a game | docs/c2/port-x360.md |
 | `tools/x360check.py` | compile one function with the Xbox 360 cl and compare it with a game image, word by word and relocation by relocation | docs/c2/port-x360.md |
