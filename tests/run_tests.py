@@ -3866,19 +3866,29 @@ def icount_tests():
     hints = {}
 
     old13 = BUILD.startswith(("13.10", "13.00"))      # 13.00.9044: no /fp option either
+    g17 = bool(_c2b.get("gen17"))                     # 17.00 x86 (VS2012): x64's pipeline (icount.md 3.1)
+    # 13.00.9044 has the plain IL dump only (no branch targets): loadcse reads the alias probe's reload as R6
+    alias_cls = "kept:path" if BUILD == "13.00.9044" else "kept:alias"
     if lacking("gopt"):
         skip("icount: pass attribution (cse, alias, kill, range, dead, tail: 6 checks)", lacking("gopt"))
     else:
-        check("icount: one load where the original reloads: removed-by:GlobalOptimize/CSE", classes("cse"),
-              (-1, ["removed-by:GlobalOptimize/CSE"]))
-        dl, cl = classes("alias")
-        check("icount: a reference used twice keeps a reload: kept:alias", (dl, cl == ["kept:alias"]), (1, True))
+        if g17:     # one load on both sides (as on x64); the counts differ by an add / lea and a copy only
+            skip("icount: cse and alias probes (2 checks)", "17.00 loads p->q once in both variants")
+        else:
+            check("icount: one load where the original reloads: removed-by:GlobalOptimize/CSE", classes("cse"),
+                  (-1, ["removed-by:GlobalOptimize/CSE"]))
+            dl, cl = classes("alias")
+            check("icount: a reference used twice keeps a reload: %s" % alias_cls, (dl, cl == [alias_cls]), (1, True))
         dl, cl = classes("kill")
         check("icount: a store through a loaded pointer between two reads: kept:kill", (dl, "kept:kill" in cl), (2, True))
         dl, cl = classes("range")
-        check("icount: the struct copy's field tested twice: %s" % ("folded:range-check (13.10)" if old13 else
-              "folded in both variants (14.00, 15.00)"), (dl, "folded:range-check" in cl) if old13 else (dl, cl),
-              (-5, True) if old13 else (0, []))
+        if g17:
+            check("icount: the struct copy's field tested twice: folded:range-check (17.00 x86: the jl)",
+                  (dl, "folded:range-check" in cl), (-1, True))
+        else:
+            check("icount: the struct copy's field tested twice: %s" % ("folded:range-check (13.10)" if old13 else
+                  "folded in both variants (14.00, 15.00)"), (dl, "folded:range-check" in cl) if old13 else (dl, cl),
+                  (-5, True) if old13 else (0, []))
         check("icount: the first of two stores is dead: removed-by:GlobalOptimize/DeadStores", classes("dead"),
               (-1, ["removed-by:GlobalOptimize/DeadStores"]))
         dl, cl = classes("tail")
@@ -3887,8 +3897,8 @@ def icount_tests():
     check("icount: a statement the original has: structure", classes("stmt"), (-1, ["structure"]))
     classes("fp")
     check("icount: a float rounded through its home where the original keeps it: %s" % (
-          "no /fp hint (13.10)" if old13 else "flags hint /fp:fast"),
-          [("/fp:fast" in h) for h in hints.get("fp", [])], [] if old13 else [True])
+          "no /fp hint (13.10)" if old13 else "no hint (17.00: SSE2 floats)" if g17 else "flags hint /fp:fast"),
+          [("/fp:fast" in h) for h in hints.get("fp", [])], [] if old13 or g17 else [True])
     # the function filter: with C2TRACE_FUNC the DLL logs only while that function is compiled
     env = dict(os.environ, C2TRACE_FUNC="?dead_ours@@")
     kd = os.path.join(d, "ff")
@@ -5261,6 +5271,70 @@ def x360_image_tests():
 
 
 x360_image_tests()
+
+
+def x360_icount_tests():
+    """icount on the Xbox 360 builds (PowerPC listings, pass hooks from the table's icount_passes; docs/c2/icount.md
+    3.2): the probes of tests/data/icount.cpp, the PowerPC listing reader, and a Grand Theft Auto IV near miss when
+    its image and source are on hand (6251)."""
+    if ARCH != "ppc":
+        skip("icount on the Xbox 360 builds (9 checks)", "Xbox 360 builds only (C2_BUILD=xbox360 / 6251)")
+        return
+    b8153 = _c2b.name() == "15.00.8153-xbox360"
+    d = tempfile.mkdtemp()
+
+    def ic(src, *args):
+        js = os.path.join(d, "r.json")
+        if os.path.exists(js):
+            os.remove(js)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "icount.py"), src] + list(args[:-1]) +
+                           ["--json", js, "--"] + args[-1], capture_output=True, text=True, cwd=HERE)
+        if VERBOSE:
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        j = json.load(open(js)) if os.path.exists(js) else {}
+        return j.get("ours", 0) - j.get("orig", 0), sorted(j.get("classes", {}))
+    src = os.path.join(HERE, "tests", "data", "icount.cpp")
+
+    def classes(p):
+        return ic(src, "--func", "::%s_ours" % p, "--vs-func", "::%s_orig" % p, ["/TP", "/O2"])
+    if b8153:
+        check("icount x360: one load where the original reloads: removed-by:GlobalOptimize/CSE", classes("cse"),
+              (-1, ["removed-by:GlobalOptimize/CSE"]))
+        check("icount x360: a reference used twice keeps a reload: kept:path (plain IL dump: no branch targets)",
+              classes("alias"), (1, ["kept:path"]))
+    else:       # 6251 loads p->q once in both variants
+        check("icount x360-6251: cse and alias probes: the same code on both sides", (classes("cse"), classes("alias")),
+              ((0, []), (0, [])))
+    dl, cl = classes("kill")
+    check("icount x360: a reload after a store through another pointer: kept:kill (the load Lower splits off)",
+          (dl, "kept:kill" in cl), (2 if b8153 else 1, True))
+    dl, cl = classes("range")
+    check("icount x360: the struct copy's field tested twice: folded:range-check", (dl, "folded:range-check" in cl),
+          (-3, True))
+    dl, cl = classes("dead")
+    check("icount x360: the first of two stores is dead (li + stw): removed-by:GlobalOptimize/DeadStores",
+          (dl, "removed-by:GlobalOptimize/DeadStores" in cl), (-2, True))
+    dl, cl = classes("tail")
+    check("icount x360: equal arm tails merged: merged:FgDoLateFlowOpts", (dl, "merged:FgDoLateFlowOpts" in cl),
+          (-3, True))
+    check("icount x360: a statement the original has (li + stw): structure", classes("stmt"), (-2, ["structure"]))
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import icount
+    k = icount.ppc_key(("lwz", "r10, 0xc(r31)", False, False)), icount.ppc_key(("bl", "0x82001000", False, False)), \
+        icount.ppc_kind("stwu", "r1, -0x60(r1)"), icount.ppc_kind("lfs", "f0, 8(r3)")
+    check("icount x360: PowerPC keys and kinds (d(rN) as [rN+d], a call target T, stwu r1 the frame)",
+          k, (("lwz", "r10", "[r31+12]"), ("bl", "T"), "stack", "load"))
+    gta = os.path.join(HERE, "work", "xdk", "gta4", "gta4_tu8.pe")
+    nm = os.path.join(HERE, "work", "xdk", "gta4", "lsc4cpp", "near-misses", "82A23E10.cpp")
+    if b8153 or not (os.path.exists(gta) and os.path.exists(nm)):
+        skip("icount x360-6251: GTA IV 0x82A23E10 (1 check)", "6251 with work/xdk/gta4 (image and near misses)")
+        return
+    check("icount x360-6251: GTA IV 0x82A23E10 near miss: one instruction fewer, the bool's OPQUESTION lowered "
+          "(lower:LoFinalLower)", ic(nm, "--func", "Sub_82A23E10", "--image", gta, "--va", "0x82A23E10", "--size",
+                                     "240", ["/O1"]), (-1, ["lower:LoFinalLower"]))
+
+
+x360_icount_tests()
 
 
 def inline_order_tests():

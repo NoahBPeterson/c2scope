@@ -31,6 +31,8 @@ RVAs (image base 0x10b00000) unless written as VAs.
   decrypt first; basic compression), and reads which XDK and compiler build made a game (Rich header). **[C]**
 - `symkeys` replays every symbol key (27,233 of 27,233 on o_loop and 7 zlib functions) and lists the commutative
   operand sorts (`sites`): two allocators, five pools, SymInit's frame key (section 6.1). **[C]**
+- `icount` (icount.md 3.2): counts and pass attribution on PowerPC; the passes in the table's `icount_passes`
+  (37 entries mapped by call-list position against 15.00.30729.1's PDB names). **[C]**
 - Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, `regs --why` neighbour /
   preference events (ChoosePhysReg's inputs: 13..17), the scheduler's DAG-edge probe (rule 5), a Xenon issue model
   for `c2sched --verify` rule 7, `lift2il` (x86 only).
@@ -173,8 +175,9 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
 - `slots`: ColorStackElements (loose 0x61f41) and colorElemental are found, but the x86 packer's 18 probe roles
   encode x86 frames (ESP / EBP frames, parameter homes on the stack, the T >= 112 undo); PowerPC passes arguments in
   registers and addresses its frame from r1, so the roles need their own reading, not new addresses.
-- `icount`, `loadcse`, `realize`, `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a
-  PowerPC alignment (x360check has the word compare) come first.
+- `loadcse` (its own report), `realize`, `merges`, `regmap`, `tsweep`: they compare x86 listings. `icount` is
+  ported (icount.md 3.2: a PowerPC listing reader and alignment keys, `--image GAME.pe --va VA --size N` for the
+  original, the passes in the table's `icount_passes`); it runs loadcse's rules on the IL internally.
 - ChoosePhysReg's inputs for `rasim`'s register-choice model (x86 events 13..17), the DAG-edge probe (c2sched rule
   5), a Xenon issue model (rule 7 with units: the P6 model matches 1235 of 1760 picks, by chance).
 - `lift2il` / `il2c_lift`: x86 only. `x360check` is the comparison half of a PowerPC lifter.

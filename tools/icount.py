@@ -188,6 +188,8 @@ REMOVERS = {
     "jmp": ["FgDoLateFlowOpts (tail merge, branch chains)", "FgCodeMotion"],
 }
 ALLOW_LOCAL = []
+# the Xbox 360 builds (table "arch": "ppc"; docs/c2/port-x360.md): PowerPC listings, one 4-byte word per instruction
+PPC = c2build.get("arch") == "ppc"
 
 
 def build_key():
@@ -196,11 +198,21 @@ def build_key():
 
 # ---------------------------------------------------------------- passes and the trace
 def resolve(img, names):
-    """[(short name, va, symbol)] of the names this build has (one function per base name) and can hook."""
+    """[(short name, va, symbol)] of the names this build has (one function per base name) and can hook. A build
+    without a PDB names its passes in its table's `icount_passes` (base name -> RVA, read in the code: 13.00.9044,
+    the Xbox 360 builds); those win over a name in the index."""
     out, seen = [], set()
+    base = int(c2build.get("image_base", "0"), 16)
+    own = c2build.get("icount_passes") or {}
     for n in names:
-        pat = re.compile(r"^[@_?]%s@" % re.escape(n))
-        hit = sorted({r["va"]: k for k, r in img.by_sym.items() if pat.match(k)}.items())
+        if n in own:
+            va = base + int(own[n].split()[0], 16)
+            hit = [(va, "icount_passes:%s" % n)]
+            # (c2build.index_rows makes each a function row: 8153's loose index has guessed sizes around them)
+        else:
+            pat = re.compile(r"^[@_?]%s@" % re.escape(n))
+            hit = sorted({r["va"]: k for k, r in img.by_sym.items() if pat.match(k) and "+" not in k}.items())
+            # (`@Color@4+entry`: a table probe inside the function, not another function of that name)
         if len(hit) != 1:
             continue
         va, sym = hit[0]
@@ -246,7 +258,7 @@ def run(src, func, cl, fine=False, keep=None):
     img = Image("c2")
     names = PIPE + (FINE if fine else [])
     passes = resolve(img, names)
-    if c2build.get("arch") == "x64":
+    if c2build.get("gen17"):                     # cl 17.00, x64 and x86: the same GlobalOptimize and NColor
         passes = resolve_x64(img, passes)
     spec = il_spec()
     # the late flow optimiser's own events first (tools/c2merges.py: which tuples a merge matched), hook ids
@@ -469,6 +481,8 @@ def norm(i):
 
 def kind_of(mn, ops):
     """instruction kind of a machine instruction (mnemonic, capstone operand text)"""
+    if PPC:
+        return ppc_kind(mn, ops)
     o = ops.lower()
     if mn == "mov" or mn in ("movzx", "movsx"):
         a, _, b = o.partition(",")
@@ -509,6 +523,8 @@ IL_KIND = {"OPCMP": "cmp", "OPBRANCH": "jcc", "OPGOTO": "jmp", "OPCALL": "call",
 
 def il_kind(i):
     op = i["op"]
+    if PPC and not op.startswith("OP"):                 # a PowerPC machine tuple (after Lower): `lis_286`, `bc`
+        return ppc_il_kind(i)
     if op in IL_KIND:
         return IL_KIND[op]
     if op.startswith("j"):
@@ -545,6 +561,9 @@ NOCODE_OPS = {"OPPHI"}
 # ---------------------------------------------------------------- alignment
 def _mask(k):
     """bdiff key with registers masked: mnemonic and operand kinds"""
+    if PPC:
+        return tuple([k[0]] + [("m" + re.sub(r"\b(?:r|f|v|cr)\d+", "r", o)) if o.startswith("[") else
+                               "r" if PPC_REG.fullmatch(o) else o if o in ("A", "T", "L") else "i" for o in k[1:]])
     out = [k[0]]
     for o in k[1:]:
         if "[" in o:
@@ -562,14 +581,21 @@ def _nodisp(k):
                  for x in k)
 
 
+def _bshape(k):
+    """mnemonic and the registers of each operand (tsweep._bshape; PowerPC registers on the Xbox builds)"""
+    if PPC:
+        return (k[0],) + tuple(tuple(PPC_REG_IN.findall(o)) for o in k[1:])
+    return tsweep._bshape(k)
+
+
 def align(a, b, kinds_a=None, kinds_b=None):
     """pairs [(i, j)] of a global alignment of bdiff key lists a, b that maximises the summed similarity: exact key
     4, same registers 3, registers masked 2, stack slots masked too 1.5, the same mnemonic and kind 0.5; anything
     else does not pair. Unlike difflib's longest-block-first matching this pairs a whole register-exchanged region
     instead of anchoring on a few equal instructions elsewhere."""
     n, m = len(a), len(b)
-    fa = [(x, tsweep._bshape(x), _mask(x), _nodisp(_mask(x)), x[0]) for x in a]
-    fb = [(x, tsweep._bshape(x), _mask(x), _nodisp(_mask(x)), x[0]) for x in b]
+    fa = [(x, _bshape(x), _mask(x), _nodisp(_mask(x)), x[0]) for x in a]
+    fb = [(x, _bshape(x), _mask(x), _nodisp(_mask(x)), x[0]) for x in b]
     ka = kinds_a or [None] * n
     kb = kinds_b or [None] * m
 
@@ -630,6 +656,230 @@ def listing_lines(asm, func):
     return out
 
 
+# ---------------------------------------------------------------- PowerPC (the Xbox 360 builds)
+PPC_REG = re.compile(r"(?:r|f|v|cr)\d+|lr|ctr|xer|r1|sp")
+PPC_REG_IN = re.compile(r"\b(?:r|f|v|cr)\d+\b")
+_PCS = None
+
+
+def _ppc_cs():
+    global _PCS
+    if _PCS is None:
+        import capstone
+        _PCS = capstone.Cs(capstone.CS_ARCH_PPC, capstone.CS_MODE_32 | capstone.CS_MODE_BIG_ENDIAN)
+    return _PCS
+
+
+def ppc_listing_instrs(path, func):
+    """our PowerPC /FAsc listing of func (`  00010\t2f030000\t cmpwi        cr6,r3,0`) as tsweep.listing_instrs
+    gives an x86 one: [(mnemonic, operands)] as the listing prints them, `decoded` = capstone's text of each word
+    (the form of the original's orig.s) and which field holds a relocation: an operand naming a symbol that is not a
+    frame variable (`lis r10,?g_n@@3HA`: the immediate; `lwz r10,?g_n@@3HA(r10)`: the displacement; `ir$(r1)` is a
+    frame slot whose offset the word has), `addrs` the offsets"""
+    text = open(path, errors="replace").read()
+    i, j = c2trace.listing_proc(text, func)
+    out, dec, addrs = tsweep.Instrs(), [], []
+    for ln in text[i:j].splitlines():
+        m = re.match(r"\s+([0-9a-f]{5})\t([0-9a-f]{8})\t+ (\S+)\s*(.*)$", ln)
+        if not m:
+            continue
+        off, word, mn, ops = int(m.group(1), 16), bytes.fromhex(m.group(2)), m.group(3), re.sub(r"\s*;.*", "", m.group(4))
+        g = next(_ppc_cs().disasm_lite(word, off), None)
+        cmn, cops = (g[2], g[3]) if g else (".long", "0x" + m.group(2))
+        imm_sym = mem_sym = False
+        num = re.compile(r"-?[0-9][0-9a-f]*h?", re.I)
+        for o in ops.split(","):
+            o = o.strip()
+            if not o or PPC_REG.fullmatch(o) or num.fullmatch(o):
+                continue
+            mm = re.fullmatch(r"(.+)\((r\d+)\)", o)
+            if mm:
+                if "$" not in mm.group(1) and not num.fullmatch(mm.group(1)):
+                    mem_sym = True                 # a global's low half: `?g_n@@3HA(r10)`
+            elif "$" not in o or o.startswith("$"):
+                imm_sym = True                     # a symbol as an immediate or a branch target
+        out.append((mn, ops))
+        dec.append((cmn, cops, imm_sym, mem_sym))
+        addrs.append(off)
+    out.decoded, out.addrs, out.listing = dec, addrs, True
+    return out
+
+
+def _ppc_branch(mn):
+    m = mn.rstrip("+-")
+    return m in ("b", "ba", "bl", "bla", "bc", "bcl") or (m.startswith("b") and not m.endswith(("lr", "ctr", "lrl",
+                                                                                                  "ctrl")) and
+                                                        m not in ("bctr", "blr") and len(m) <= 6 and m.isalpha())
+
+
+def ppc_key(d):
+    """the bdiff-style key of one PowerPC instruction (capstone text): registers as they are, `d(rN)` as `[rN+d]`
+    (`[rN+A]` a relocated displacement), a relocated or address immediate `A`, a call target `T`, a branch target
+    `L`"""
+    mn, ops, imm_sym, mem_sym = d[:4]
+    out = [mn]
+    for o in [x.strip() for x in ops.split(",")] if ops.strip() else []:
+        m = re.fullmatch(r"(-?(?:0x[0-9a-f]+|\d+))\((r\d+)\)", o)
+        if m:
+            v = int(m.group(1), 16) if "0x" in m.group(1) else int(m.group(1))
+            out.append("[%s%s]" % (m.group(2), "+A" if mem_sym else "%+d" % v if v else ""))
+        elif PPC_REG.fullmatch(o):
+            out.append(o)
+        elif re.fullmatch(r"-?(?:0x[0-9a-f]+|\d+)", o):
+            if _ppc_branch(mn):
+                out.append("T" if mn.rstrip("+-") in ("bl", "bla", "bcl") else "L")
+            else:
+                out.append("A" if imm_sym else "%#x" % (int(o, 16) & 0xffffffff if "0x" in o else int(o) & 0xffffffff))
+        else:
+            out.append(o)
+    return tuple(out)
+
+
+def ppc_side(lst):
+    """(keys, {address: key index}, {key index: jump target}) of one PowerPC side (tsweep._bside's shape)"""
+    dec = getattr(lst, "decoded", None) or [tuple(x) + (False, False) for x in lst]
+    addrs = getattr(lst, "addrs", None) or [None] * len(dec)
+    out, at, tg = [], {}, {}
+    hi = set()              # registers holding a `lis` of an address: the original's halves of a global (REFHI /
+    for d, va in zip(dec, addrs):          # REFLO), relocated in our object: an address on both sides
+        mn, ops = d[0], d[1]
+        o = [x.strip() for x in ops.split(",")]
+        rd = o[0] if o and re.fullmatch(r"r\d+", o[0]) and not re.match(r"st", mn) else None
+        imm_sym, mem_sym = d[2], d[3]
+        if mn == "lis" and len(o) == 2:
+            v = int(o[1], 16) if "0x" in o[1] else int(o[1]) if re.fullmatch(r"-?\d+", o[1]) else 0
+            imm_sym = imm_sym or 0x8000 <= (v & 0xffff) < 0x9000      # an Xbox 360 image lives at 0x82000000+
+        elif mn in ("addi", "ori") and len(o) == 3 and o[1] in hi:
+            imm_sym = True
+        else:
+            m = re.search(r"\((r\d+)\)", ops)
+            if m and m.group(1) in hi:
+                mem_sym = True
+        if rd:
+            hi.discard(rd)
+            if mn == "lis" and imm_sym:
+                hi.add(rd)
+        k = ppc_key((mn, ops, imm_sym, mem_sym))
+        out.append(k)
+        if va is not None:
+            at.setdefault(va, len(out) - 1)
+            if k[-1:] == ("L",):
+                try:
+                    tg[len(out) - 1] = int(d[1].split(",")[-1].strip(), 16)
+                except ValueError:
+                    pass
+    return out, at, tg
+
+
+def ppc_kind(mn, ops):
+    """instruction kind of a PowerPC instruction (capstone text)"""
+    m = mn.rstrip("+-.")
+    o = ops.replace(" ", "")
+    if m in ("stwu", "stdu") and o.startswith("r1,"):
+        return "stack"
+    if m == "addi" and o.startswith("r1,r1,"):
+        return "stack"
+    if re.fullmatch(r"l(?:bz|hz|ha|wz|wa|d|fs|fd|vx|vlx|wbrx|hbrx)[ux]*|lmw|lvx\w*|lwarx|ldarx", m):
+        return "load"
+    if re.fullmatch(r"st(?:b|h|w|d|fs|fd|fiwx|vx|wbrx|hbrx)[ux]*|stmw|stvx\w*|stwcx|stdcx", m):
+        return "store"
+    if m in ("mr", "fmr", "vor") and (m != "vor" or len(set(o.split(",")[1:])) == 1):
+        return "copy"
+    if m in ("li", "lis"):
+        return "const"
+    if m.startswith(("cmp", "fcmp")):
+        return "cmp"
+    if m in ("bl", "bla", "bctrl", "blrl"):
+        return "call"
+    if m == "blr":
+        return "ret"
+    if m in ("b", "ba", "bctr"):
+        return "jmp"
+    if _ppc_branch(m) or m.startswith("bd"):
+        return "jcc"
+    if m in ("mflr", "mtlr"):
+        return "push" if m == "mflr" else "pop"
+    return "alu"
+
+
+def ppc_il_kind(i):
+    """instruction kind of a PowerPC machine tuple (the IL after Lower)"""
+    op = re.sub(r"_\d+$", "", i["op"])
+    if op == "bc":
+        return "jcc"
+    if op in ("b", "bctr"):
+        return "jmp"
+    if op in ("bl", "bctrl"):
+        return "call"
+    if op == "blr":
+        return "ret"
+    if op.startswith(("cmp", "fcmp")):
+        return "cmp"
+    if op in ("mr", "fmr"):
+        return "copy"
+    if op in ("li", "lis"):
+        return "const"
+    if i["dsts"] and i["dsts"][0].startswith("[") or op.startswith("st"):
+        return "store"
+    if any(x.startswith("[") for x in i["srcs"]) or re.fullmatch(r"l(?:bz|hz|ha|wz|wa|d|fs|fd)\w*", op):
+        return "load"
+    return "alu"
+
+
+STACK_OPS = re.compile(r"\(r1\)|\[r1\b" if PPC else r"\[(?:esp|ebp)\b")
+STACK_KEY = re.compile(r"\[r1[+\]-]" if PPC else r"\[(?:esp|ebp)[+\]-]")
+
+
+def callee_saved(kind, ops, j, n):
+    """the original's instruction j of n saves or restores a callee-saved register (x86 push / pop of ebx, esi, edi,
+    ebp; PowerPC std / ld (stfd / lfd) of r14..r31 (f14..f31) against r1, near the entry or an exit)"""
+    if PPC:
+        m = re.match(r"\s*([rf])(\d+),\s*-?(?:0x[0-9a-f]+|\d+)\(r(?:1|12)\)", ops)
+        return kind in ("store", "load") and bool(m) and int(m.group(2)) >= 14
+    return kind in ("push", "pop") and bool(re.fullmatch(r"e(?:bx|si|di|bp)", ops.strip())) and (j < 8 or j > n - 10)
+
+
+def read_sides(an, asm, orig_path, func, asm_func=None):
+    """our listing and the original's instructions, their keys and the offset maps (Analysis and Listing)"""
+    if PPC:
+        an.ours = ppc_listing_instrs(asm, asm_func or func)
+        an.orig = ppc_listing_instrs(asm, orig_path[8:]) if orig_path.startswith("listing:") else \
+            tsweep.orig_instrs(orig_path)
+        an.ka, an.at_a, _ = ppc_side(an.ours)
+        an.kb, an.at_b, _ = ppc_side(an.orig)
+    else:
+        an.ours = tsweep.listing_instrs(asm, asm_func or func)
+        an.orig = tsweep.listing_instrs(asm, orig_path[8:]) if orig_path.startswith("listing:") else \
+            tsweep.orig_instrs(orig_path)
+        an.ka, an.at_a, _ = tsweep._bside(an.ours, getattr(an.orig, "va0", None))
+        an.kb, an.at_b, _ = tsweep._bside(an.orig, getattr(an.orig, "va0", None))
+    an.srcl = listing_lines(asm, asm_func or func)
+    an.off_of = {k: va for va, k in sorted(an.at_a.items(), reverse=True)}
+    an.va_of = {k: va for va, k in sorted(an.at_b.items(), reverse=True)}
+    main_end = len(an.ka)
+    if an.ours.addrs:                    # EH funclets after the body: their offsets restart
+        for k in range(1, len(an.ka)):
+            o0, o1 = an.off_of.get(k - 1), an.off_of.get(k)
+            if o0 is not None and o1 is not None and o1 < o0:
+                main_end = k
+                break
+    an.main_end = main_end
+    an.pairs = align(an.ka[:main_end], an.kb, [kind_of(*an.mn_ops_a(k)) for k in range(main_end)],
+                     [kind_of(*an.mn_ops_b(k)) for k in range(len(an.kb))])
+
+
+def ppc_orig_s(image, va, size, out):
+    """write the original's code (a PowerPC game image, x360img.py pe) as orig.s: `VA mnemonic operands` per word"""
+    import x360check
+    base, mem = x360check.image(image)
+    code = bytes(mem[va - base:va - base + size])
+    with open(out, "w") as f:
+        for k in range(0, len(code) - len(code) % 4, 4):
+            t = x360check.dis_word(code[k:k + 4], va + k).split(None, 1)
+            f.write("%08x  %s  %s\n" % (va + k, t[0], t[1] if len(t) > 1 else ""))
+    return out
+
+
 # ---------------------------------------------------------------- analysis
 class Analysis:
     def __init__(self, func, snaps, asm, orig_path, asm_func=None):
@@ -641,30 +891,15 @@ class Analysis:
         self.final = max(enc, key=lambda s: len(s.ins))
         self.final_idx = self.final.idx
         off, self.tup_at = 0, {}
+        # PowerPC: one word per machine tuple; the Xbox builds dump the final IL at EncEmitFunc, before
+        # EncSetOffsets has written the lengths (every `len` 0)
+        word = 4 if PPC and not any(i["len"] for i in self.final.ins) else None
         for i in self.final.ins:
-            if i["len"]:
+            n = word if word and not i["op"].startswith("OP") else i["len"]
+            if n:
                 self.tup_at.setdefault(off, i["tup"])
-            off += i["len"]
-        self.ours = tsweep.listing_instrs(asm, asm_func or func)
-        if orig_path.startswith("listing:"):           # --vs-func: another function of the same compile
-            self.orig = tsweep.listing_instrs(asm, orig_path[8:])
-        else:
-            self.orig = tsweep.orig_instrs(orig_path)
-        self.srcl = listing_lines(asm, asm_func or func)
-        self.ka, self.at_a, _ = tsweep._bside(self.ours, getattr(self.orig, "va0", None))
-        self.kb, self.at_b, _ = tsweep._bside(self.orig, getattr(self.orig, "va0", None))
-        self.off_of = {k: va for va, k in sorted(self.at_a.items(), reverse=True)}
-        self.va_of = {k: va for va, k in sorted(self.at_b.items(), reverse=True)}
-        main_end = len(self.ka)
-        if self.ours.addrs:                    # EH funclets after the body: their offsets restart
-            for k in range(1, len(self.ka)):
-                o0, o1 = self.off_of.get(k - 1), self.off_of.get(k)
-                if o0 is not None and o1 is not None and o1 < o0:
-                    main_end = k
-                    break
-        self.main_end = main_end
-        self.pairs = align(self.ka[:main_end], self.kb, [kind_of(*self.mn_ops_a(k)) for k in range(main_end)],
-                           [kind_of(*self.mn_ops_b(k)) for k in range(len(self.kb))])
+            off += n or 0
+        read_sides(self, asm, orig_path, func, asm_func)      # --vs-func: orig_path "listing:G"
         self.base = self._line_base()
         self.lc = None
 
@@ -999,7 +1234,7 @@ class Analysis:
         initialisation `_a <- t130` whose load is `t130 <- [_p+0]` until GoptCleanUp folds it back)"""
         out = {t}
         v = next((x for x in self.snaps if x.name == "GdfInsertArtificialAssigns"), None)
-        if v is not None and t not in v.by_tup and c2build.get("arch") == "x64":
+        if v is not None and t not in v.by_tup and (c2build.get("gen17") or PPC):
             for u in self._split_from(t, v):          # 17.00: a load re-made after V (SizeOpt: `a <- [p]` becomes
                 out |= self.ancestors(u)              # `t137 <- [p]; a <- t137`): the lineage of its consumer
             return out
@@ -1108,8 +1343,7 @@ class Analysis:
             if kind == "store" and last_copy:            # load + store: one memory-to-memory copy of the IL
                 best, last_copy = last_copy[0], None
                 used.discard((best[1], best[2]["tup"], best[3]))
-            if kind in ("push", "pop") and re.fullmatch(r"e(?:bx|si|di|bp)", ops.strip()) and \
-                    (j < 8 or j > len(self.kb) - 10):
+            if callee_saved(kind, ops, j, len(self.kb)) and (j < 8 or j > len(self.kb) - 10):
                 cands_ = []                                  # a prologue save / epilogue restore: the frame
             else:
                 cands_ = cands
@@ -1164,7 +1398,11 @@ class Analysis:
                                                                cls.split(":", 1)[-1]))
                         cls = "folded:expr"
                 r["verdict"] = cls
-            elif kind in ("load", "store") and re.search(r"\[(?:esp|ebp)\b", ops):
+            elif PPC and callee_saved(kind, ops, j, len(self.kb)):
+                r["verdict"] = "regalloc:callee-saved"
+                r["why"] = "the original saves one more callee-saved register: it uses %s where ours does not" % (
+                    ops.split(",")[0])
+            elif kind in ("load", "store") and STACK_OPS.search(ops):
                 r["verdict"] = "regalloc:spill"
                 r["why"] = ("the original %s a stack slot here and nothing of ours was removed: it spills or reloads "
                             "a value ours keeps in a register (or reads a local ours holds in one): `c2trace.py regs "
@@ -1217,7 +1455,7 @@ class Analysis:
         """our name of the stack slot the original's instruction j addresses ([esp + 0x44] -> `_t`), read off our
         listing near the run (the same esp-relative operand in an instruction of ours), or None"""
         mn, ops = self.mn_ops_b(j)
-        m = re.search(r"\[(?:esp|ebp)[^\]]*\]", ops)
+        m = re.search(r"-?(?:0x[0-9a-f]+|\d+)\(r1\)" if PPC else r"\[(?:esp|ebp)[^\]]*\]", ops)
         if not m or not self.ours.decoded:
             return None
         want = m.group(0).replace(" ", "")
@@ -1286,7 +1524,7 @@ class Analysis:
         return out
 
     def refine_removed(self, cls, i, k, kind, how):
-        regs = re.findall(r"\b(e[a-ds][xip])=", i["text"])
+        regs = re.findall(r"\b([rf]\d+)=" if PPC else r"\b(e[a-ds][xip])=", i["text"])
         if il_kind(i) == "copy" and how == "removed" and len(i["dsts"]) == 1 and len(i["srcs"]) == 1 and \
                 len(regs) == 2 and regs[0] == regs[1]:
             self._why = ("a copy between two values that register allocation gave the same register (%s): removed as "
@@ -1416,7 +1654,8 @@ def moved_pairs(an, runs, window=48):
                 break
         return (best if best is not None else 0) + 0.5
     cands = []
-    stack = lambda k: any(isinstance(o, str) and re.search(r"\[(?:esp|ebp)[+\]-]", o) for o in k[1:])
+    stack = lambda k: any(isinstance(o, str) and STACK_KEY.search(o) for o in k[1:])
+    isreg = PPC_REG.fullmatch if PPC else tsweep.REG.fullmatch
     for i in ex:
         for j in mi:
             if abs(opos(i) - j) > window:
@@ -1427,8 +1666,8 @@ def moved_pairs(an, runs, window=48):
                 cands.append((1000 + abs(opos(i) - j), i, j))     # another stack slot: after exact shapes
             elif an.ka[i][0] == an.kb[j][0] and len(an.ka[i]) == len(an.kb[j]) and abs(opos(i) - j) <= 12 and \
                     an.ka[i][0] in ("cmp", "test", "push", "add", "sub", "and", "or", "xor", "inc", "dec") and \
-                    [o for o in an.ka[i][1:] if not tsweep.REG.fullmatch(o) and "[" not in o] == \
-                    [o for o in an.kb[j][1:] if not tsweep.REG.fullmatch(o) and "[" not in o]:
+                    [o for o in an.ka[i][1:] if not isreg(o) and "[" not in o] == \
+                    [o for o in an.kb[j][1:] if not isreg(o) and "[" not in o]:
                 cands.append((2000 + abs(opos(i) - j), i, j))     # the same operation, register vs memory operand
     out, ui, uj = {}, set(), set()
     for d, i, j in sorted(cands):
@@ -1446,26 +1685,7 @@ class Listing(Analysis):
     only. --suggest judges each source edit with it (a stock compile with a listing, no trace)."""
     def __init__(self, func, asm, orig_path, asm_func=None):
         self.func = func
-        self.ours = tsweep.listing_instrs(asm, asm_func or func)
-        if orig_path.startswith("listing:"):
-            self.orig = tsweep.listing_instrs(asm, orig_path[8:])
-        else:
-            self.orig = tsweep.orig_instrs(orig_path)
-        self.srcl = listing_lines(asm, asm_func or func)
-        self.ka, self.at_a, _ = tsweep._bside(self.ours, getattr(self.orig, "va0", None))
-        self.kb, self.at_b, _ = tsweep._bside(self.orig, getattr(self.orig, "va0", None))
-        self.off_of = {k: va for va, k in sorted(self.at_a.items(), reverse=True)}
-        self.va_of = {k: va for va, k in sorted(self.at_b.items(), reverse=True)}
-        main_end = len(self.ka)
-        if self.ours.addrs:
-            for k in range(1, len(self.ka)):
-                o0, o1 = self.off_of.get(k - 1), self.off_of.get(k)
-                if o0 is not None and o1 is not None and o1 < o0:
-                    main_end = k
-                    break
-        self.main_end = main_end
-        self.pairs = align(self.ka[:main_end], self.kb, [kind_of(*self.mn_ops_a(k)) for k in range(main_end)],
-                           [kind_of(*self.mn_ops_b(k)) for k in range(len(self.kb))])
+        read_sides(self, asm, orig_path, func, asm_func)
 
 
 def run_lines(an):
@@ -1519,6 +1739,8 @@ def report(an, show_il=False, show_all=False):
             ent["src"] = (ln or ln2 or (None, ""))[1]
             if show_il:
                 ent["cands"] = ["%s %s %s %s" % (an.snaps[k].label, how, i["tup"], norm(i)) for k, i, how, _, _d in cands]
+        if PPC:
+            ppc_constants(ent["items"])
         vs = collections.Counter(x["verdict"] for x in ent["items"])
         inf = [(n, v) for v, n in vs.items() if v not in ("structure", "unknown")]
         ent["verdict"] = max(inf)[1] if inf else vs.most_common(1)[0][0]
@@ -1536,6 +1758,31 @@ def report(an, show_il=False, show_all=False):
                     for m in moved if m["kind"] == "extra"]
     rep["unexplained"] = sum(len(r["items"]) for r in rep["runs"] if r["verdict"] in ("structure", "unknown"))
     return rep
+
+
+def ppc_constants(items):
+    """PowerPC has no store or compare of a wide immediate: `li r9, 2` then `stw r9, 0(r3)` is one IL tuple
+    (`[p] <- 2`). A `li` / `lis` of a run whose register a later instruction of the run reads takes that
+    instruction's tuple and verdict (the store, the compare or the add it materialises the constant for)."""
+    for n, x in enumerate(items):
+        if x.get("kind") != "const":
+            continue
+        m = re.match(r"\s*(?:li|lis)\s+(r\d+)\s*,\s*(\S+)", x.get("ins", ""))
+        if not m:
+            continue
+        rd = m.group(1)
+        for y in items[n + 1:]:
+            mn, _, ops = y.get("ins", "").partition(" ")
+            if y.get("kind") == "const" and ops.split(",")[0].strip() == rd:
+                break                                   # rd redefined first
+            if re.search(r"\b%s\b" % rd, ops):
+                for f in ("tuple", "il", "line", "how", "removed_after", "by", "born", "born_as", "origin", "history"):
+                    if f in y:
+                        x[f] = y[f]
+                x["verdict"] = y["verdict"]
+                x["why"] = "the constant %s for `%s` (PowerPC: no immediate operand there; one IL tuple)" % (
+                    m.group(2), y.get("ins", ""))
+                break
 
 
 def lever(v):
@@ -1642,7 +1889,7 @@ def lift_view(snaps, asm, a):
 def fp_hints(an, cl):
     """Flag-level causes the IL cannot show. /fp:precise rounds every float assignment through its home: `fstp m`
     and `fld m` of the same slot, where /fp:fast keeps the value on the stack and stores a copy (`fst m`)."""
-    if any(c.lower().startswith(("/fp:fast", "-fp:fast")) for c in cl) or c2build.v13(build_key()):
+    if any(c.lower().startswith(("/fp:fast", "-fp:fast")) for c in cl) or c2build.v13(build_key()) or PPC:
         return []                                   # 13.10 (and VC7.0) has no /fp switch
     def trips(ins):
         out = []
@@ -1673,6 +1920,10 @@ def main(argv=None):
     ap.add_argument("--vs-func", help="compare with this function of the same compile instead of --asm-vs (probes, "
                                       "two drafts in one TU)")
     ap.add_argument("--asm-func")
+    ap.add_argument("--image", help="Xbox 360: the game's PE image (x360img.py pe); with --va and --size it gives the "
+                                    "original's code instead of --asm-vs (written next to the report as orig.s)")
+    ap.add_argument("--va")
+    ap.add_argument("--size")
     ap.add_argument("--fine", action="store_true", help="also a snapshot per GoptOptimizeBlock / GoptOptimizeLoop")
     ap.add_argument("--json")
     ap.add_argument("--keep")
@@ -1686,8 +1937,16 @@ def main(argv=None):
     ap.add_argument("--suggest-compiles", type=int, default=30, help="--suggest: at most N compiles (default 30)")
     argv, cl = c2trace.split_cl(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(argv)
+    if a.image and not a.orig:
+        if not (a.va and a.size):
+            ap.error("--image needs --va and --size")
+        if not PPC:
+            ap.error("--image reads a PowerPC image (an Xbox 360 build: --c2 xbox360 / 6251); x86: --asm-vs ORIG.s")
+        import tempfile
+        a.orig = ppc_orig_s(a.image, int(a.va, 16), int(a.size, 0),
+                            os.path.join(a.keep or tempfile.mkdtemp(), "orig_%s.s" % a.va.lower().replace("0x", "")))
     if not a.orig and not a.vs_func:
-        ap.error("--asm-vs ORIG.s or --vs-func G is required")
+        ap.error("--asm-vs ORIG.s, --vs-func G or (Xbox 360) --image PE --va VA --size N is required")
     if a.vs_func:
         a.orig = "listing:" + a.vs_func
     if a.allow_local:
@@ -1704,7 +1963,7 @@ def main(argv=None):
     rep = report(an, a.show_il)
     rep["hints"] = fp_hints(an, cl)
     try:
-        rep["lift"] = lift_view(snaps, asm, a)
+        rep["lift"] = lift_view(snaps, asm, a) if not PPC else None   # the lifter reads x86 code
     except Exception as e:                            # a second opinion: never the reason a report fails
         rep["lift"] = dict(error=str(e)[:200])
     show(rep)
