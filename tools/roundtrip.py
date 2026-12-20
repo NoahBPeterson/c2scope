@@ -141,7 +141,7 @@ def snaps_of(src, func, cl):
     try:
         import tsweep
         raw = [(m, o) for m, o in tsweep.listing_instrs(asm, proc_name(asm, func))]
-        ins = [(m, re.sub(r"\?[?\w@$]+|\$LN\d+@[?\w@$]+", "SYM", o)) for m, o in raw]   # names differ in mangled types only
+        ins = [(m, re.sub(r"\?[?\w@$]+|\$L[A-Z]*\d+@[?\w@$]+", "SYM", o)) for m, o in raw]   # names differ in mangled types only
     except Exception:                            # noqa: BLE001
         raw, ins = [], []
     seq.asm = ins

@@ -6936,7 +6936,8 @@ def func_match(pat, name):
     name = anon_ns(name.strip('"'))  # some callers pass the logged value with its quotes (c2scratch)
     # an EH funclet (?dtor$14@?0??Parent@@...@4HA) contains its parent's decorated name: it is not the function a
     # pattern naming the parent selects (effectmine took a parent's ?dtor$14 funclet for the parent itself)
-    if pat and _FUNCLET.match(name) and not _FUNCLET.match(p or ""):
+    # a pattern that names a funclet itself (`?dtor$14@...`, or `dtor$14` without the `?`) selects it
+    if pat and _FUNCLET.match(name) and not re.search(r"(?:dtor|catch|fin|filt|catchall|unwind)\$", p or ""):
         return False
     # a c2trace.dll before FNMAX logged names cut to 79 characters (today's logs up to 1023): a full decorated name
     # longer than that contains the cut name
