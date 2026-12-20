@@ -1,5 +1,8 @@
 # NColor: static map of the x64 register allocator in c2 17.00.61030 (x86_amd64 c2.dll)
 
+(The x86 compiler 17.00.61030 runs the same NColor for every function, with its own register order and two other
+walk rules: section 15.)
+
 Binary: `work/vs2012/bin/c2_x64_1700.dll` (PE32, base 0x10000000). All addresses are VAs in that image.
 Method: static reading only (capstone disassembly via `work/port1700/c2dis.py`). Nothing was run.
 Disassembly dumps of the ~60 functions read are in `work/port1700/t/*.s`; `work/port1700/regtab.py` dumps
@@ -1629,3 +1632,80 @@ tests/run_tests.py). Wall clock over the 31 exports with candidates at once (one
 0.35 s -> 0.14 s, replay 1.18 s -> 0.28 s, sim 1.12 s -> 0.30 s, ilin 0.61 s -> 0.22 s; one export 0.10 s ->
 0.02 s (Python's start-up and JSON loading are most of it; the Rust side is mostly JSON loading). A change to these
 commands, or to anything they call, in ncolsim.py has to be made in the crate too (the diff test fails otherwise).
+
+## 15. cl 17.00 x86 (17.00.61030-x86): the same NColor, other machine tables (2026-12-20)
+
+**Which allocator.** The x86 compiler of Visual C++ 2012 (`--c2 17.00-x86`, c2.dll 17.00.61030 at 0x50d60000) still
+contains the old graph colourer (Color 0x50f269a0, Spillcosts, ChoosePhysReg), but it never runs it. **[C]**
+`dop2_GlobalRegAlloc` (0x50e491c0) calls `NColor` (0x50e56830) when the word 0x51170880 is non-zero and Color (from the
+cold block 0x5102807d) when it is zero; `dop2` sets that word to 1 at its entry (0x50e28873) and only the static
+initializer (0x50fde450) ever writes 0. So every function is allocated by NColor, as on x64. Before it, FPColor
+(0x50fc8d50, the 13.10-style x87 colourer) takes the x87 values unless bit 0x8000000 of 0x51170778 is set; FPColor
+itself does nothing for a function without floating point (FUNC+0xbc bit 0x80). The rest of this document applies:
+ncolor.obj is the same code; what differs is ncolormd.obj (the machine-dependent half) and two tests in
+NColDeterminePhysregAvail.
+
+**What differs from x64 [C: read in the x86 c2.dll; measured below]:**
+
+| | x64 (sections 4.2, 4.3) | x86 |
+|---|---|---|
+| register order (NColMdGetPrefRegOrder 0x50e58bb0) | rax rcx rdx r8 r9 r10 r11 rbx rdi rsi rbp r14 r15 r12 r13 | eax ecx edx ebx ebp esi edi (tables 0x50d61e2c = eax ecx edx and 0x50d64c54 = ebx ebp esi edi, the same four passes; T1 has no callee-saved register, so "used" changes nothing) |
+| ebx, ebp in the order walk | ordinary callee-saved registers | **last resort**: a covering ebx or ebp whose physreg is wider than 8 bits (physreg+0x24 = 32 or 16; bl is 8) becomes fallback A, the walk goes on (0x50e57f50, 0x50e58077). So esi, edi, then a scratch register in a preference window, then ebx, then ebp |
+| a scratch register free just before the range | the gap rule: returned only when free 1 tuple (int) / 3 (xmm) before, else fallback C | no gap rule, no fallback C: the first covering register is returned. End of the order: fallback B, else A, else NColBestCoverage |
+| xmm | xmm0..15 by number, xmm6..15 callee-saved (fallback A for ymm6..15) | xmm0..7 by number (XMMX32RegOrder / XMMX64RegOrder), all scratch |
+| anti-preference sets (NColMdAddToPreferences 0x50deb4b0) | three: r12 / rbp, r13 / all three (TLS+0x119c8 / cc / d0) | one: TLS+0x113cc = {ebp} (NColMdInitialize: a memory base without a displacement) |
+| useable registers per function (NColMdPerFuncInit 0x50e5a570) | rbp reserved by the frame score; EH frames | ebx and ebp kept out of the useable sets of an EH function (FUNC+0xbc & 0x4a00000) unless FUNC+0xc0 & 8 (ebp) / FUNC+0xbc & 0x200 (ebx); the trace exports the sets, the model reads them |
+| TLS words of NColor | 0xf640 lifetimes, 0xf65c availability, 0xf6a0 windows, 0xf698 maxLive, current FUNC 0xdccc | every word from 0xf600 on 0x38 lower (0xf608, 0xf624, 0xf668, 0xf660), current FUNC 0xdcc0 |
+| register numbers (_RegName 0x50d7eea8) | 1..16 rax..r15, 17..32 eax..r15d, ... | 1..8 eax..edi, 9..16 ax..di, 17..24 al..bh, 85..92 ymm0..7, 101..108 xmm0..7, 189..196 fxmm0l..7l, 197..204 fxmm0s..7s |
+
+The priority formula, the six lists and their order, preferences, preference windows, splitting (NColBestCoverage) and
+the rest are the shared code. A candidate's name carries the x86 C decoration: `c2ncol.py` prints `_buf$1` where x64
+prints `buf$1`, and c2force lines take that name; ncolsim drops the underscore (`buf$1` in whatif and why).
+
+**Tools.**
+
+```
+uv run tools/c2ncol.py SRC --func F --why --c2 17.00-x86 -- /O2          # the traced choices, priorities per block
+uv run tools/c2ncol.py SRC --export F.json --il --c2 17.00-x86 -- /O2    # every function, for ncolsim
+uv run tools/ncolsim.py whatif F.json --func F '+app:buf$1:3:2' 'prio:len$1=900'
+uv run tools/ncolsim.py why F.json --func F 'buf$1' ebx                  # what kept buf out of ebx, and the levers
+uv run tools/ncolsim.py replay F.json        # the model against the trace (also prio, sim)
+```
+
+`c2ncol.py` reads the build table (`is_x86()`, `tls()`, `state_export_specs()`): the x86 availability lists (eax..edi
+and the two xmm banks), the preference windows (eax..edi, ymm0..7) and the one anti-preference set. `--absent`, `--cov`
+and `--dpa`, and `--il`'s extra probes (the IL before NColSubsumption, the REGSET sets, NColMdPerFuncInit's inputs),
+sit inside the x64-target code and are refused or left out on x86; plain `--il` (the IL after prioritization) works.
+`ncolsim.py` reads an x86 export (its `c2` field ends in `-x86`) into the x64 numbering (eax..edi as rax..rdi, every
+other register by name: al as al, xmm0 as xmm0, fxmm0l as fxmm0l), switches to the x86 tables above (`set_arch`) and
+prints x86 register names. prio, replay, sim, whatif and why run in Python for x86 exports (the Rust engine of
+section 14 has the x64 tables only; ncolsim.py does not hand x86 exports to it); the il* commands refuse x86 exports.
+`c2trace.py regs`, `scratch` and `regmap` refuse `--c2 17.00-x86` and point here. `tools/derive17.py` prints, under
+the `reg` lines it derives, `# why VAR:` lines: ncolsim's explanation of the unforced choice (who held the wanted
+register, a window, ebx / ebp as last resort) and its levers (one more traced compile; `--no-why` skips it).
+realize / rwsweep / effectmine still take NColor's model on x64 only (`ncolsim.is_x64`); their traced runs (NRun) read
+x86 records already, untested.
+
+**Measured** (`ncolsim.py replay / sim / prio`, traced inputs; the zlib exports are in work/port1700/corpus_x86, made
+with `c2ncol.py --c2 17.00-x86 ZLIB/X.c --export X.json --il -- /O2` for the 12 library files of zlib 1.2.1 (the x64
+corpus' set), 95 functions, 2484 candidates):
+
+| | priority | replay int | replay xmm | sim |
+|---|---|---|---|---|
+| zlib 1.2.1 /O2, x64 tables and walk as they were (order eax ecx edx ebx ebp esi edi) | 2454 / 2484 | 1825 / 2132 (85.6%) | | |
+| zlib, x86 order walk (ebx / ebp last resort, no gap rule) | 2454 / 2484 | **2069 / 2132 (97.0%)** | | **2102 / 2132 (98.6%)** |
+| tests/data/ncol_x86 (c1, c2, fp, sum: the x64 fixtures compiled for x86) | 228 / 229 | 90 / 90 | 108 / 111 | 198 / 201 |
+
+For comparison, x64 (sections 9, 12): replay 2669 / 2669, sim 2670 / 2690 on zlib. Reordering alone (esi edi ebx ebp
+after the scratch registers, the x64 walk otherwise) gives 2028 / 2132: ebx / ebp are a fallback, not a place in the
+order (a scratch register held back by another lifetime's preference window, fallback B, still wins over them).
+Misses left: 48 of the 63 replay misses are in inflate and inflateBack (big switch functions with split candidates,
+where replay's availability after earlier split pieces is approximate, as on x64 before section 4.9's rules); 7 of
+the other 15 are short temporaries the trace puts in eax where the model takes ecx / edx or finds nothing covering. The
+priority misses are of the x64 kind (an appearance listed twice for one tuple, section 9).
+
+Tests: `tests/probes/ncol17x86.py` (offline: the numbering, the tables, the fixtures' numbers, the x86 walk on made-up
+inputs, zlib when work/port1700/corpus_x86 is there, x64 restored after an x86 load; live with the traced x86
+toolchain: c2ncol's export of c1.c and a whatif). Not done: the il* commands (they need the IL before NColSubsumption
+and the REGSET probe at x86 addresses: NColSubsumption 0x50eb8680, NColBuildInfo's REGSET test at 0x50e0d836 with the
+leaf in ebx), --cov / --dpa probes, x87 values (FPColor, not modelled here), the Rust engine's x86 tables.

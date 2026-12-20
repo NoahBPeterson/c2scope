@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The x64 register allocator NColor (cl 17.00 x86_amd64), traced: which register every candidate got, and in which
-order.  Doc: docs/c2/ncolor.md
+"""The register allocator NColor of cl 17.00 (x64, and x86: 17.00-x86 runs it for every function too), traced:
+which register every candidate got, and in which order.  Doc: docs/c2/ncolor.md (x86: section 15)
 
-usage: c2ncol.py SRC --func F [--why] [--absent] [--raw] [--keep DIR] [-- <cl args>]     (needs --c2 17.00)
+usage: c2ncol.py SRC --func F [--why] [--absent] [--raw] [--keep DIR] [-- <cl args>]   (--c2 17.00 or 17.00-x86)
 
 NColor is not the x86 back end's graph colourer (Color / Spillcosts / ChoosePhysReg, docs/c2/regalloc.md): it takes
 the candidates (lifetimes of temporaries and variables) one at a time in priority order, and gives each the first
@@ -74,13 +74,59 @@ AVAIL_REGS = list(range(1, 17)) + list(range(320, 352))
 PREFWIN_REGS = list(range(1, 17)) + list(range(112, 128))
 NAPP, NRNG, NBLK, NTUP = 400, 64, 640, 4000   # appearances and ranges read per candidate; blocks / tuples of the state
 
+# cl 17.00 x86 (17.00.61030-x86): the same NColor (ncolor.obj is shared; dop2_GlobalRegAlloc calls NColor for every
+# function: the `fNColor` word 0x51170880 is set to 1 by dop2's entry and never cleared, so Color is dead code; x87
+# values go through FPColor first). Its register numbers are the x86 _RegName's (1..8 eax..edi, 9..16 the 16-bit,
+# 17..24 the 8-bit names, 85..92 ymm0..7, 101..108 xmm0..7, 189..196 fxmm0l..7l, 197..204 fxmm0s..7s), and NColor's
+# TLS words from 0xf600 on sit 0x38 lower than in the x64-target c2.dll (read off NColor, NColCreateAvailabilityBlock-
+# Maps and the build table's ncol_state). One anti-preference set (TLS+0x113cc = {ebp}: NColMdInitialize, a base
+# without a displacement; NColMdAddToPreferences 0x50deb4b0).
+AVAIL_REGS_X86 = list(range(1, 9)) + list(range(189, 205))
+PREFWIN_REGS_X86 = list(range(1, 9)) + list(range(85, 93))
+
+
+def is_x86():
+    """The selected build is the x86-target cl 17.00 (arch x86 with NColor hooks)."""
+    return c2build.get("arch") == "x86" and "ncol" in (c2build.get("hooks") or {})
+
+
+def tls(off):
+    """NColor's TLS word `off` (an x64-target c2.dll offset, as the docs give them) in the selected build: the words
+    from 0xf600 on move with the build table's ncol_state (its first word is maxLive, x64 0xf698)."""
+    if off < 0xf600 or off >= 0x10000:
+        return off
+    m = re.search(r"=tf([0-9a-f]+)>0", c2build.hooks("ncol_state", "") or "")
+    return off - (0xf698 - int(m.group(1), 16)) if m else off
+
+
+def avail_regs():
+    return AVAIL_REGS_X86 if is_x86() else AVAIL_REGS
+
+
+def prefwin_regs():
+    return PREFWIN_REGS_X86 if is_x86() else PREFWIN_REGS
+
+
+def state_export_specs():
+    """The STATE event's --export words after ncol_state: each register's initial availability list, the preference
+    windows, the anti-preference sets (x64: TLS+0x119c8 / cc / d0, r12 / rbp, r13 / all three; x86: TLS+0x113cc, ebp)."""
+    sp = ["tf%x>0>%d*%d" % (tls(0xf65c), 4 * r, NAVAIL) for r in avail_regs()]
+    sp += ["tf%x>0>%d*%d" % (tls(0xf6a0), 4 * r, NAVAIL) for r in prefwin_regs()]
+    sp += ["t113cc>0"] if is_x86() else ["t119c8>0", "t119cc>0", "t119d0>0"]
+    return sp
+
+
+def curfunc():
+    """The TLS word of the current FUNC (x64-target 0xdccc, x86 0xdcc0: the build table's dll.curfunctls)."""
+    return (c2build.get("dll") or {}).get("curfunctls") or "dccc"
+
 
 def why_specs():
     """Extra entry specs of the candidate hook: the appearance list (tup#s) and the range list (begin, end)."""
     return ["ecx>0x1c*%d:4" % NAPP, "ecx>0x10*%d" % NRNG,
             "ecx>0x3c>8", "ecx>0x3c>0xc", "ecx>0x38>0x20",   # its own preference window; the tied physreg
             "ecx>4>0x44",                                     # the anti-preference set (TLS+0x119c8 / cc / d0)
-            "ecx", "tf640>0",                                 # its record and the array: lifetime index (ties)
+            "ecx", "tf%x>0" % tls(0xf640),                    # its record and the array: lifetime index (ties)
             "ecx>4"]                                          # its SYM (--il: the root of the IL leaves' symbols)
 
 
@@ -102,7 +148,7 @@ def absent_hooks():
 def hooks():
     h = c2build.hooks("ncol", None)
     if h is None:
-        sys.exit("c2ncol: the selected c2 build has no NColor hooks (cl 17.00 x64 only: --c2 17.00)")
+        sys.exit("c2ncol: the selected c2 build has no NColor hooks (cl 17.00 only: --c2 17.00 or --c2 17.00-x86)")
     return h
 
 
@@ -273,18 +319,19 @@ def parse_all(text, fn_flags=False, absent0=None):
             cur["regions"].append(dict(reg=unq(v[0]), first=hx(v[1]), last=hx(v[2]), benefit=v[3]))
         elif kind == STATE:
             st = dict(maxlive=hx(v[0]), ntup=hx(v[1]), live=arr(v[2]), blk=arr(v[3]), info=arr(v[4]), speed=hx(v[5]))
-            if len(v) >= 6 + len(AVAIL_REGS):
+            ar, pr, nanti = avail_regs(), prefwin_regs(), (1 if is_x86() else 3)
+            if len(v) >= 6 + len(ar):
                 st["avail"], st["prefwin"] = {}, {}
-                for r, t in zip(AVAIL_REGS, v[6:6 + len(AVAIL_REGS)]):
+                for r, t in zip(ar, v[6:6 + len(ar)]):
                     x = arr(t) if t.startswith("[") else []
                     st["avail"][r] = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
-                np_ = 6 + len(AVAIL_REGS)
-                for r, t in zip(PREFWIN_REGS, v[np_:np_ + len(PREFWIN_REGS)]):
+                np_ = 6 + len(ar)
+                for r, t in zip(pr, v[np_:np_ + len(pr)]):
                     x = arr(t) if t.startswith("[") else []
                     st["prefwin"][r] = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
-                na = np_ + len(PREFWIN_REGS)
-                if len(v) >= na + 3:
-                    st["anti"] = [hx(x) if x != "?" else None for x in v[na:na + 3]]
+                na = np_ + len(pr)
+                if len(v) >= na + nanti:
+                    st["anti"] = [hx(x) if x != "?" else None for x in v[na:na + nanti]]
             rec["state"] = st
             ilrec[th] = rec       # --il: the IL as NColDoLiveness numbered it follows (T lines)
         elif kind == GIVEBACK:
@@ -523,24 +570,25 @@ def main(argv):
     a = ap.parse_args(argv)
     if not a.func and not a.export:
         sys.exit("c2ncol: --func is required (or --export)")
+    if is_x86() and (a.absent or a.cov or a.dpa):
+        sys.exit("c2ncol: --absent, --cov and --dpa are x64 only (their probes sit inside NColor's x64-target code); "
+                 "on 17.00-x86 --why, --export and --export --il work")
     hk = list(hooks())
     absent0 = None
     if a.why or a.export or a.absent:
         hk[CAND] += "," + ",".join(why_specs())
         st = c2build.hooks("ncol_state", None) % dict(nblk=NBLK, ntup=NTUP, ninfo=13 * NBLK)
         if a.export:
-            st += "," + ",".join("tf65c>0>%d*%d" % (4 * r, NAVAIL) for r in AVAIL_REGS)
-            st += "," + ",".join("tf6a0>0>%d*%d" % (4 * r, NAVAIL) for r in PREFWIN_REGS)  # preference windows
-            st += ",t119c8>0,t119cc>0,t119d0>0"     # the anti-preference sets: r12 / rbp, r13 / all three
+            st += "," + ",".join(state_export_specs())     # availability, preference windows, anti sets
             if a.il:          # the whole tuple stream (NColDoLiveness numbers every tuple from 1), raw words
-                st += ",tdccc>0>8>0>0x1c%"
+                st += ",t%s>0>8>0>0x1c%%" % curfunc()
                 os.environ.setdefault("C2TRACE_ILRAW", "12")
                 os.environ.setdefault("C2TRACE_ILSYMW", "11")    # each leaf's symbol: +0xc root, +0x24 / +0x28
                 os.environ.setdefault("C2TRACE_ILPAS", "28")
         hk.append(st)
         hk.append(c2build.hooks("ncol_fn", None) + (FN_FLAGS if a.export and a.il else ""))
         hk.append(c2build.hooks("ncol_pref", None))
-        if a.export and a.il and c2build.name().startswith("17.00"):
+        if a.export and a.il and c2build.name().startswith("17.00") and not is_x86():   # x86: the IL only
             hk.append(PRE_HOOK)
             hk.append(REGSET_HOOK)
             hk.append(PERFUNC_HOOK)
