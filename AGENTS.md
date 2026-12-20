@@ -202,6 +202,17 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # with every push in its prologue usually wants `frame FUNC align pad` (which
                                     # also explains a push ecx slot); `off` when the frame is not padded
                                     # (docs/c2/c2force.md "Shrink-wrapping")
+    recalc  FUNC VAR on|off         # cl 17.00 x86 NColor: a constant (or a one-definition value such as d*4) in a
+                                    # register or rebuilt at each use: on folds the region (immediate / lea at each
+                                    # use), off keeps its register; both size tests (step 6, and step 7 that /O1
+                                    # runs for a register lost at calls). VAR may be k<value> (k0, k1357, k0x54d),
+                                    # also in reg / spill / unspill / prio lines; `ncollog FUNC` lists every
+                                    # region's benefit, cost and answer. Refused: not recalculable, no register
+    recalcload FUNC VAR[#k|@POS] on|off  # cl 17.00 x86: one reload of a spilled value rebuilt from its definition
+                                    # (NColLoadCanBeRecalcd, a legality test). off: loaded from its home (always
+                                    # legal); on: never overrides c2, reports the failed test (`source _d$1 has no
+                                    # register at tuple 497`: give d a register, `prio FUNC d first`)
+                                    # (docs/c2/c2force.md "Constants and recomputation")
 
 Workflow:
 

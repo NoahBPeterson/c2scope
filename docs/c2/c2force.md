@@ -3887,6 +3887,59 @@ and an argument register left), 0x1019f360 its `push edi` (21 against 23), 0x101
 0x101a7ba0 is proven with its marker's order and `frame align pad`.
 
 
+### Constants and recomputation: `recalc`, `recalcload`, `ncollog`, k-names (x86, 2026-12-20)
+
+```
+recalc     FUNC VAR on|off           # NColor's size tests: VAR's region rebuilt at each use (on) or kept in its register
+recalcload FUNC VAR[#k|@POS] on|off  # one reload of a spilled value: rebuilt from its definition (on) or loaded (off)
+ncollog    FUNC                      # list: every region's register, benefit, recalculable flag, cost, step 6 / 7 answer
+spill / unspill / reg / prio FUNC k<value> ...   # a constant's lifetime: k0, k-1, k1357 or k0x54d (one definition
+                                                 # whose source is that immediate); `ncollog` prints `t693 (k1357)`
+```
+
+**Where the constant's register is decided [C]** (x86 c2.dll 17.00.61030, base 0x50d60000). Globregs makes each constant
+a lifetime of its own before NColor (CmdIdentifyImmedCandidates 50e31a30, an `OPENTERLOAD k0 <- 1357` per constant at
+the entry); from then on it is a variable with one definition, and NColProcessCandidateRegion (50e576e0) decides per
+region:
+
+1. *step 6* (50e57980..50e579d8): a recalculable region (one definition NColMdIsFoldableDef / NColCanRecalc accept:
+   a constant, `lea r,[d*4+2]` of a register value) whose `MdmDefCost(def) << 2*depth * nDefs` is not below its
+   use benefit is folded (NColFoldAwayRegion 50eb8560: the immediate, or the lea, at each use). With full cover and
+   no optimisation it goes to the cold path 510501c7 instead. A use that cannot take an immediate (`cmp word [m],
+   k0` has no imm16 form here) makes the benefit INF: never folded.
+2. *step 7* (50e57a90..50e57ac6, only when sizing: TLS dce8 != 0): a kept region that will have loads is weighed
+   again: MdmDefCost times the definitions' and loads' count against NColBenefitOfUsesInRange (50eb37a0) summed over
+   its ranges; `cmp eax, ebx; jl` keeps, else fold. This is the test that folds most constants under /O1: a constant
+   whose register is lost at a call (eax..edx) costs a reload after it. ncollog prints a `step 7` row for each.
+3. A reload of a spilled value is rebuilt from its definition where NColLoadCanBeRecalcd (50eb3860; ecx = lifetime,
+   edx = the NCOLLOAD, [esp+4] = the definition) returns 1. It is a legality test only (no cost): NColMdLoadCanBeRecalcd
+   (50eb3b00), the instruction at the load not defining an unallocated candidate, each register source having a
+   register at the load (NColGetPhysregAssignedAtAppear 50eb3f70, not NColInSpillRange 50eb4410, else
+   NColCanExtendAlreadyProcessed 50eb4480), HasLoadAtPoint, flags 8, the try region. NColCalcFixupCodeForLifetime
+   (50e586cb, 50e58783) marks the load (`+0x1c |= 4`) on 1.
+
+**The lines.** `recalc` hooks step 6 at the existing register point (50e577bb: the benefit word is set to fold or
+keep) and step 7 at 50e57ab9 (the use sum, in ebx); it is refused for a region c2 does not consider recalculable (the
+reason is printed), `same` where c2 already answers so, and a region with no register cannot be kept (refused
+`no-register`: `reg` / `prio` first). `recalcload` hooks NColLoadCanBeRecalcd's entry and return: `off` turns a 1 into 0
+(always legal: the value is in its home); `on` never overrides a 0, it reports which of c2's tests failed (`source
+_d$1 has no register at tuple 497`), so the lever is the source's register (`prio d first`, `reg`, `unspill`). `#k`
+counts the loads asked about (one load may be asked several times), `@POS` names the load's tuple (hex, as printed).
+k-names work with reg, spill, unspill, prio and recalc (the guard that gives a region asking twice its register back
+is now per region, so `spill k0` takes the zero from every region that does not need it).
+
+**Probe** (`tests/probes/c2force17.py`, k.c and rl.c): kc's 0x54d folded, its zero kept, kd's 0x5bb kept over a call
+(step 7), kz's zero spilled, a refused `recalc on`; rl's x = d*4+3 reloaded at every, the second and one named load,
+and a refused `recalcload on` with its reason. Each changes the code and the program prints the same.
+
+**MSVC-2012-Decomp (2026-12-20).**
+
+| function | forced | left |
+|---|---|---|
+| 0x10215e90 PogoOptShouldSeparateDeadTrace (`// build: ltcg`, /O1) | `spill k0`: 46 differing lines -> 38, the entry is the original's (`and [ebp-0x14], 0`, `xor ebx, ebx`), 771 bytes (781) | the zero comes back as `xor edi, edi` in the label loop: `cmp word [eax+0x24], k0` (line 28, `SepOffset(sw)`) has no immediate form here, so the region asks for a register (INF); the original loads the word (`movzx eax, word [ecx+0x24]; test ax, ax`) and never compares memory with the zero. A source shape, not a NColor choice (a named `unsigned short` local alone does not change it) |
+| 0x10197990 FgTailMergeWithoutCheck (/O1) | `recalc k0 on`, `prio k1357 first`, `reg k1357 ebx`, `reg t esi`, `reg p edi`, `reg k1467 edx`: 0x54d in ebx for the whole function as in the original, `mov edx, 0x5bb` at the entry; 112 differing lines (163) | the original derives 0x5bb as `lea edx, [ebx+0x6e]` and ours as `lea ebx, [edx-0x6e]` the other way round: **[I]** LateGlobalOptimize's SSA peepholes (immcand.md 7.3; PpSsaAddImmed 50e3c020) write a constant defined after another as that one plus a delta, so the base is the constant whose `mov` comes first at the entry: the original's source defines 0x54d's first, ours 0x5bb's (an `order` line at the entry, or the comparison order of the first test, is the next thing to try). The block order (three cold opcode-range tails) is unchanged |
+| 0x1006d150 LgoEvaluateZero (/O2, docs/forced/1006d150.txt) | `recalcload` on the D = d*4 reloads: every one is refused `source _d$1 has no register at tuple 497` (d's lifetime be..fae is cut into partial covers 393..80e); with `prio d first` and `prio s1 first` added each keeps one register for the whole function and the D regions rebuild: `lea r,[r*4+k]` 59 -> 71 (original 66), `lea r,[r+k]` 149 -> 129 (135), 6542 bytes (6626 before, original 6774) | the 125 earlier lines were derived for the old allocation; derive again on top of the two prio lines. Which path makes the per-use `lea` **[C]**: probes on NColFoldAwayRegion's four call sites in that compile: all 57 folds come from step 6 (50e579d8), none from 50e57d68, NColFoldRecalcs (50f0e788) or NColSpillAllocatedReg; `recalcload ... off` on the D temps finds 6 rebuilt loads (t4640) and takes the lea count only 71 -> 70. So it is neither NColFoldRecalcs (its cost rule, uses against loads, refuses D's regions) nor reload recalculation. **[I]** The IL computes d*4+k at most uses itself (the `D` macro), and those are `lea` only while d has a register there |
+
 ### Every kind on the two compilers
 
 "run" = in `tests/probes/c2force17.py`: the line applies, the code changes and the forced program prints what the
@@ -3902,6 +3955,7 @@ unforced one prints.
 | cwidth | run | applies and changes the code (colours64.cpp), not run |
 | conv sse | applies; by hand against a callee written for xmm0: same output | no such convention |
 | fpreg | run, `/arch:IA32` | no x87 code |
+| recalc (steps 6 and 7), recalcload, k-names | run | not ported |
 | headmerge | run | run |
 | crossjump | no site c2 itself takes in our test sources (0 of 647) | run |
 | blockmove | run | no site c2 itself takes in our test sources (0 of 324) |

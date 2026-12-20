@@ -8,9 +8,12 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
   --force reg:VAR=REG slot:VAR=OFF corder:A<B cwidth:VAR=N csplit:VAR cjoin:A=B prio:VAR=first|last|N spill:VAR
           unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
           ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse
+          recalc:VAR=on|off (a region rebuilt at its uses or kept in its register; VAR may be a constant, k0, k0x54d)
+          recalcload:VAR[#k|@POS]=on|off (a spilled value's load rebuilt from its definition, or loaded; x86)
           what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]'; what the whole link decides
           (x86): frame:align=on|off|pad; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
-          shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog:
+          shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncollog: (NColor's regions: name,
+          constant, register, benefit, cost)
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
 import collections
@@ -28,8 +31,8 @@ import msvc  # noqa: E402
 
 ONE = ("csplit", "spill", "unspill", "swap")                              # KIND:ARG -> KIND FUNC ARG
 TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge", "codemotion", "blockmove", "headmerge",
-       "ftail", "crossjump", "copyprop", "cse", "frame")                  # KIND:A=B -> KIND FUNC A B
-LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap")      # nothing forced
+       "ftail", "crossjump", "copyprop", "cse", "frame", "recalc", "recalcload")   # KIND:A=B -> KIND FUNC A B
+LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap", "ncollog")   # nothing forced
 PROFILE = ("layout", "speed", "counts")
 KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap", "shrinkwrap")
 X64_DRIVER = {"reg", "slot", "corder", "cwidth", "inline", "inlinelog"}   # c2force.main64's own kinds
@@ -226,7 +229,7 @@ def events(log):
         m = re.match(r"# c2force (\d+) (\S+) ?(.*)$", ln)
         if m and m.group(2) != "directive":
             ev[int(m.group(1))].append((m.group(2), m.group(3)))
-        elif re.match(r"# c2force (?:block|flow|inline-\w+|counter|counts) ", ln):
+        elif re.match(r"# c2force (?:block|flow|inline-\w+|counter|counts|ncol) ", ln):
             rows.append(ln[len("# c2force "):])
     return ev, rows
 
@@ -323,7 +326,7 @@ def points():
     out = {"reg": f["reg"]["at"], "slot": f["slot"]["at"], "colour": f["slot"]["colour"], "elem": f["slot"]["elem"]["at"],
            "layout": f["layout"][0], "speed": f["speed"][0], "conv": f["conv"][0], "order": f["order"]["at"],
            "swap": f["swap"]["at"], "pick": f["sched"]["pick"], "region": f["sched"]["region"]}
-    for k in ("spill", "fpreg"):
+    for k in ("spill", "fpreg", "recalcload", "recalc7"):
         if f.get(k):
             out[k] = f[k]["at"]
     if f.get("shrinkwrap"):                           # shrink-wrapping: MdmGenProlog's entry, its answer, the locations
