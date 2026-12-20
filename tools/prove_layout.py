@@ -97,7 +97,9 @@ def compile_ltcg(repo, path, lines, keep):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    return (open(log, errors="replace").read() if os.path.exists(log) else ""), image
+    text = open(log, errors="replace").read() if os.path.exists(log) else ""
+    c2force17.check_supported(text)
+    return text, image
 
 
 def lineups(code, rows):

@@ -200,7 +200,19 @@ def compile17(src, cl, keep, lines):
         if path:
             os.environ["C2FORCE"] = path
         c2force.compile_failed(out, rc or 1, keep)
+    check_supported(log)
     return log, obj
+
+
+def check_supported(log):
+    """Stop when the traced c2 did not know a line's kind (`# c2force N unsupported LINE`): the installed c2trace.dll is
+    older than the tools, and a compile without that line would be judged as if it had applied (a prove_layout run
+    reported `proven` for a countsmap line the DLL had skipped)."""
+    bad = re.findall(r"^# c2force \d+ unsupported (.*)$", log or "", re.M)
+    if bad:
+        sys.exit("c2force: the traced c2 does not know %s; its c2trace.dll is older than these tools: run "
+                 "`uv run tools/c2build.py setup --c2 %s` (or `C2_BUILD=%s uv run tools/c2trace.py install`) and try "
+                 "again" % ("; ".join(sorted(set(x.strip() for x in bad))), c2trace.c2build.name(), c2trace.c2build.name()))
 
 
 def events(log):

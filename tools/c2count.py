@@ -740,8 +740,17 @@ def parse_funcs(args, img):
     return out
 
 
+def stock_c2():
+    """The stock c2.dll the plan decodes (the counted DLL's untouched copy), with a clear error when it is missing."""
+    p = os.path.join(STOCK, "VC", "Bin", "c2.dll")
+    if not os.path.exists(p):
+        sys.exit("c2count: no stock c2.dll at %s: set up the %s toolchain first (`uv run tools/c2build.py setup --c2 %s`;"
+                 " for 17.00 stage it with tools/c2stage_vs2012.py, docs/c2/port-1700.md)" % (p, BUILD, BUILD))
+    return p
+
+
 def cmd_plan(args):
-    img = Image(os.path.join(STOCK, "VC", "Bin", "c2.dll"))
+    img = Image(stock_c2())
     funcs, bad = [], []
     bt = img.branch_targets()
     specs = parse_funcs(args, img)
@@ -1401,7 +1410,7 @@ def cmd_counts(args):
                  "and `countslog %s`)" % (args.func, args.log, args.func, args.func, args.func))
     res = None
     if final is not None and args.map in ("auto", "code", "approx"):
-        img = Image(os.path.join(STOCK, "VC", "Bin", "c2.dll"))
+        img = Image(stock_c2())
         why = "--map approx"
         if args.map != "approx":
             res, why = map_code(fj, c, rows, final, ins, img, unmapped, notes)
