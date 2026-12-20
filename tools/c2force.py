@@ -40,7 +40,10 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     `A#i/B#j/CALLEE#k`; `inlinelog FUNC` lists the sites; `--force inline:[CALLER,]PATH=yes|no`,
                     `--force inlinelog:`): `no` keeps a call, `yes` overrides only the cost model and is refused
                     where another test of c2 stops it (docs/c2/c2force.md "Inline decisions"; derived first, kind
-                    `inline`, and every later compile of the run has these lines)
+                    `inline`, and every later compile of the run has these lines), and `frame FUNC align pad`
+                    (cl 14.00 and 15.00: the frame a whole-program link gives a function whose callers keep the stack
+                    8-aligned, rounded up to a multiple of 8; `--force frame:align=pad`; docs/c2/c2force.md "Frame
+                    alignment"; every compile of the run has it, as the flow lines)
 
                     A `scratch` line names the final code's temp (`[temp tN in the final code]` in `c2trace.py
                     scratch`); a line naming the IL name before it is mapped to that temp (one scratch trace).
@@ -421,7 +424,7 @@ def read_directives(path):
             continue
         name_limits(path, ln)
         if f[0] in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap", "fpreg",
-                    "spill", "unspill", "pad", "prio", "riscify") + FLOW_KINDS + ("flowlog",):   # read_more
+                    "spill", "unspill", "pad", "prio", "riscify", "frame") + FLOW_KINDS + ("flowlog",):   # read_more
             continue
         if f[0] != "reg" or len(f) != 4:
             sys.exit("c2force: %s: %r: want `reg FUNC VAR REG`, `slot FUNC VAR OFF`, `corder FUNC A < B`, `cwidth FUNC "
@@ -904,7 +907,8 @@ def ebp_frame(instrs):
 FRAME_WHY = ("an EBP frame comes from _alloca, a stack aligned beyond 4 (`and esp, -8`: an 8-byte or __declspec(align) "
              "local), __try / setjmp, inline asm that names ebp, or /Oy-; c2force cannot change the frame kind "
              "(docs/c2/frame.md; the source construct is the lever), except the double-aligned frame on cl 17.00 x86: "
-             "`frame FUNC align on|off|pad` (docs/c2/c2force.md \"Frame alignment\")")
+             "`frame FUNC align on|off|pad`, and on 14.00 / 15.00 a frame rounded up to a multiple of 8 (one unused "
+             "4-byte slot, push ecx / pop ecx): `frame FUNC align pad` (docs/c2/c2force.md \"Frame alignment\")")
 
 
 # The classes of what is left after forcing (residual(); --json `residual.class`: the first that applies, in this
@@ -933,11 +937,19 @@ def residual(ours, orig, fname=None):
                 return int(m.group(1), 0)
         return 0
     fa, fb = frame(a), frame(b)
+    # the original 4 bytes larger, or with a push ecx / pop ecx ours has not: c2's whole-program pad (14.00, 15.00,
+    # 17.00 x86), which `frame FUNC align pad` gives in one compile (docs/c2/c2force.md "Frame alignment")
+    pcx = lambda x: any(i[0] == "push" and str(i[1]).strip() == "ecx" for i in x[:6]) and \
+        any(i[0] == "pop" and str(i[1]).strip() == "ecx" for i in x)
+    pad = ("; 4 bytes more in the original may be c2's whole-program pad: `--force frame:align=pad`"
+           if c2trace.force_point("frame") and (fb == fa + 4 or (pcx(b) and not pcx(a))) else "")
     if fa != fb:
         out.append(("frame", "frame size: ours %d bytes, the original %d (an element more or fewer, or another size): "
                     "`slotwant.py SRC --func F --asm-vs ORIG --diag` then `--want` (scope, share, size levers); "
-                    "elements c2 made but coloured apart or together are `csplit` / `cjoin` (`--derive colour`)"
-                    % (fa, fb)))
+                    "elements c2 made but coloured apart or together are `csplit` / `cjoin` (`--derive colour`)%s"
+                    % (fa, fb, pad)))
+    elif pad:
+        out.append(("frame", "the original has push ecx / pop ecx around the body and ours not%s" % pad))
     ea, eb = ebp_frame(a), ebp_frame(b)
     if ea != eb:
         out.append(("frame-kind", "frame kind: %s uses ebp as its frame pointer and %s does not: %s" % (
@@ -1944,7 +1956,7 @@ def read_more(path):
         f = ln.split()
         if not f or f[0] not in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin",
                                  "swap", "fpreg", "spill", "unspill", "pad", "inline", "inlinelog",
-                                 "prio", "riscify") + FLOW_KINDS + ("flowlog",):
+                                 "prio", "riscify", "frame") + FLOW_KINDS + ("flowlog",):
             continue
         out[f[0]].append(f[1:])
     for f in out["inline"]:
@@ -1992,6 +2004,8 @@ def read_more(path):
     for f in out["cjoin"]:
         if len(f) != 3:
             sys.exit("c2force: %s: %r: want `cjoin FUNC A B` (A and B share a colour)" % (path, " ".join(["cjoin"] + f)))
+    for f in out["frame"]:
+        frame_line(f, "%s: %r" % (path, " ".join(["frame"] + f)))
     for k in FLOW_KINDS:
         for f in out[k]:
             if len(f) == 3 and f[2] == "on" and k in FLOW_NO_ON:
@@ -3613,7 +3627,32 @@ FLOW_NO_ON = {
 FLLINE = re.compile(r"^# c2force (\d+) (applied|same) (\S+) (%s) (\S+) (on|off): (.*)$" % "|".join(FLOW_KINDS))
 FLSITE = re.compile(r"^# c2force flow (\S+) (%s) (\S+) (walk (\d+)|size (-?\d+) limit (\d+)|call ([0-9a-f]+))$" %
                     "|".join(FLOW_KINDS))
-FLDIR = re.compile(r"^# c2force (\d+) directive ((?:%s|flowlog) .*)$" % "|".join(FLOW_KINDS))
+FLDIR = re.compile(r"^# c2force (\d+) directive ((?:%s|flowlog|frame) .*)$" % "|".join(FLOW_KINDS))
+# frame alignment (`frame FUNC align pad`, 14.00 / 15.00; docs/c2/c2force.md "Frame alignment"): its events
+FRLINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) frame align (\S+) \((.*)\)$")
+
+
+def frame_line(f, where):
+    """Check the fields of a `frame FUNC align MODE` line against the build (sys.exit when it cannot be forced)."""
+    fp = c2trace.force_point("frame")
+    if len(f) != 3 or f[1] != "align" or f[2] not in ("on", "off", "pad"):
+        sys.exit("c2force: %s: want `frame FUNC align pad`" % where)
+    if not fp:
+        sys.exit("c2force: %s: frame alignment is not ported to c2 %s (14.00, 15.00: pad; 17.00 x86: on, off, pad; "
+                 "docs/c2/c2force.md \"Frame alignment\")" % (where, c2trace.c2build.name()))
+    if isinstance(fp, dict) and f[2] != "pad":
+        sys.exit("c2force: %s: `frame FUNC align %s` is not ported to c2 %s, only `pad` (its "
+                 "MdmDetermineDoubleAlignAndFpo is another function than 17.00's; docs/c2/c2force.md \"Frame "
+                 "alignment\")" % (where, f[2], c2trace.c2build.name()))
+
+
+def parse_frame(text, fname):
+    """--force frame:align=pad -> `frame FUNC align pad`."""
+    m = re.fullmatch(r"frame:align=(\w+)", text)
+    if not m:
+        sys.exit("c2force: --force %r: want frame:align=pad" % text)
+    frame_line([fname, "align", m.group(1)], "--force %r" % text)
+    return "frame %s align %s" % (fname, m.group(1))
 
 
 def parse_flow(text, fname):
@@ -3899,6 +3938,19 @@ def report_flow(ldirs, log, dead):
             print(head + " BAD directive (the DLL could not read it%s)" % (": %d bad line(s)" % bad if bad else ""))
             counts["bad"] += 1
             dead.add(k)
+            continue
+        if f[0] == "frame":                     # one event: applied (bytes added), same (c2 pads it) or refused
+            fe = [m for m in (FRLINE.match(x) for x in log.splitlines()) if m and int(m.group(1)) == n]
+            kind = fe[-1].group(2) if fe else None
+            if kind:
+                print("  %-10s %-14s %-3s %-8s (%s)" % ("frame", "align", f[3], kind, fe[-1].group(5)))
+                counts[kind] += 1
+            else:
+                print("  %-10s %-14s %-3s not reached (c2 never laid out %s's frame: no such function compiled)" % (
+                    "frame", "align", f[3], f[1]))
+                counts["not reached"] += 1
+            if kind != "applied":
+                dead.add(k)
             continue
         es = ev.get(n, [])
         ap = [e for e in es if e[0] == "applied"]
@@ -5827,6 +5879,13 @@ def hookchk_more(build):
                     row = _im.func(int(v[0], 16))
                     v = v + [row["symbol"] if row else None, fn]
                 pts["flow_" + nm] = {"at": v[0], "flow": v}
+            fr = c2trace.force_point("frame")          # 14.00 / 15.00 `pad`: points 3 to 7 ("Frame alignment"), each
+            if isinstance(fr, dict):                    # with what its first instructions must read
+                lay = fr["layout"]
+                for k, (at, rg) in enumerate(fr["points"]):
+                    pts["frame_%d" % (k + 3)] = {"at": at, "frame": (
+                        "+ 0x%s]" % lay[6], ", 0x20000000", "byte ptr [%s + 0x%s]" % (rg, lay[2]),
+                        "dword ptr [eax + 0x%s], 0x%s" % (lay[7], lay[9]), "+ 0x%s]" % lay[6])[k]}
             xp = pts["fpreg"]
             if xp and xp.get("cls"):                  # 14.00 / 15.00: Color's class 1 at the spill point: the function
                 _im = _im or _Image("c2")             # that holds it (SpillObvious) and its entry, for the class check
@@ -5896,6 +5955,8 @@ def hookchk_more(build):
                     probs.append("colour64: a branch / return within the displaced bytes at %x" % ins[k2].address)
                 n2 += ins[k2].size
                 k2 += 1
+        if kind.startswith("frame_") and not any(fp["frame"] in i.op_str for i in ins[:3]):
+            probs.append("%s: no `%s` within 3 instructions of %x" % (kind, fp["frame"], at))
         if kind == "slot" and not any(i.mnemonic == "ret" and i.op_str == "8" for i in ins[:8]):
             probs.append("slot: no `ret 8` within 8 instructions of %x (not ColorStackElements' exit?)" % at)
         if kind == "sched_pick" and not any(i.mnemonic == "cmp" and i.op_str.endswith(", edi") for i in ins[:4]):
@@ -8451,11 +8512,13 @@ def _main(argv):
     score_mode(a, asm0, fname, deriving)
     wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "hold:", "scratch:", "corder:", "cwidth:",
                                                                   "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:", "prio:", "riscify:",
-                                                                  "csplit:", "cjoin:", "flowlog:", "inline:", "inlinelog:") +
+                                                                  "csplit:", "cjoin:", "flowlog:", "inline:", "inlinelog:",
+                                                                  "frame:") +
                                                                  tuple(k + ":" for k in FLOW_KINDS))]
     # cross-block placement (docs/c2/c2force.md "Flow"): whole lines, applied to every compile of the run (C2FORCE_MORE)
     ldirs = [parse_flow(x, fname) for x in a.force if x.split(":")[0] in FLOW_KINDS]
     ldirs += ["flowlog %s" % fname for x in a.force if x.startswith("flowlog:")]
+    ldirs += [parse_frame(x, fname) for x in a.force if x.startswith("frame:")]   # frame alignment: as a flow line
     kdirs = [(fname,) + parse_colour(x) for x in a.force if x.startswith(("corder:", "cwidth:", "csplit:", "cjoin:"))]
     dirs = [(fname, v, r) for v, r in wants]
     sdirs = [(fname,) + parse_slot(x) for x in a.force if x.startswith("slot:")]      # T32 M2
@@ -8485,7 +8548,7 @@ def _main(argv):
         xdirs += [(f[0], int(f[1]), "riscify", f[2]) for f in more.get("riscify", [])]
         pdirs += [(f[0], int(f[1], 0), int(f[2]), None) for f in more.get("pad", [])]
         wdirs += [tuple(f) for f in more.get("sswap", [])]
-        ldirs += ["%s %s" % (k, " ".join(f)) for k in FLOW_KINDS + ("flowlog",) for f in more.get(k, [])]
+        ldirs += ["%s %s" % (k, " ".join(f)) for k in FLOW_KINDS + ("flowlog", "frame") for f in more.get(k, [])]
         kdirs += [(f[0], "corder", " < ".join(re.split(r" *< *", " ".join(f[1:])))) for f in more.get("corder", [])]
         kdirs += [(f[0], "cwidth", "%s %s" % (f[1], f[2])) for f in more.get("cwidth", [])]
         kdirs += [(f[0], "csplit", f[1]) for f in more.get("csplit", [])]
@@ -9199,7 +9262,8 @@ def _main(argv):
         r0_, r1_ = tsweep.rdiff(L0, orig), tsweep.rdiff(L1, orig)
         print("# against %s: unforced bdiff %d rdiff %d; forced bdiff %d rdiff %d" % (a.asm_vs, b0_, r0_, b1_, r1_))
         what = " and ".join(x for x, on in (("inline decisions", [x for k, x in enumerate(ireal) if k not in idead]),
-                                            ("cross-block placements", fl_real),
+                                            ("cross-block placements", [x for x in fl_real if not x.startswith("frame ")]),
+                                            ("frame alignments", [x for x in fl_real if x.startswith("frame ")]),
                                             ("operand sorts", [d for d in xdirs if len(d) == 2]),
                                             ("x87 stack choices", [d for d in xdirs if is_fpreg(d)]),
                                             ("spills", [d for d in xdirs if is_spill(d)]),
@@ -9215,8 +9279,8 @@ def _main(argv):
         elif b1_ == 0:
             print("# oracle: with these %s forced the code is the original's (bdiff 0): %s choice is the only "
                   "difference. Next: find the source edit that makes stock c2 choose them (rasim need/want, slotwant)."
-                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("priorities", "pop-order").replace("Riscify registers", "Riscify-register").replace("cross-block placements", "cross-block placement").replace("inline decisions", "inline-decision")))
-            if fl_real:
+                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("priorities", "pop-order").replace("Riscify registers", "Riscify-register").replace("cross-block placements", "cross-block placement").replace("frame alignments", "frame-alignment").replace("inline decisions", "inline-decision")))
+            if [x for x in fl_real if not x.startswith("frame ")]:
                 print("# the cross-block placements: `c2trace.py merges` says why each tail / head pair merged or not "
                       "(a register, a call target, the size rule), docs/c2/il_fg.md sections 7-8 the rules")
             if a.minimize:

@@ -3447,7 +3447,8 @@ another size (2), and two functions whose jumps reach another copy of the same `
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.
 
-**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19). `frame FUNC align on` gives the function
+**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19, and on cl 14.00 and 15.00:
+see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
 the double-aligned frame: `push ebp / mov ebp, esp / and esp, -8`, locals addressed from esp, arguments from ebp.
 `off` takes it away. 475 functions of the x86-hosted c2.dll 17.00.61030 start that way, most of them with no `double`
 in sight. The decision is MdmDetermineDoubleAlignAndFpo (0x50e48f70 in the x86 compiler), which runs twice for a
@@ -3530,10 +3531,58 @@ nothing, `pad` gives the same bytes, and on the original repro c2 pads it by its
 and `two` does not, and `dbl` loses `and esp, -8` and gets a frame of
 the right size instead. The forced programs print what the unforced ones print.
 
-The same machinery is in cl 14.00 (Visual C++ 2005): CgFinalDoubleAlignDecision 0x10b06b00, MdmFixFrameAlignment
-0x10c54070, called at 0x10c54045 when the node (SYM+0x88) has 0x200000 in its dword at +0xb3 and FUNC+0x52 bit 0 is
-clear. So the `push ecx` pads and `and esp, -8` frames around calls in c2.dll 14.00 are the two outcomes of its
-whole-program double alignment; `pad` is not ported to 14.00.
+**cl 14.00 and 15.00: `frame FUNC align pad`** (2026-12-19). Visual C++ 2005 (14.00.50727.762) and 2008 SP1
+(15.00.30729.1, Spore's compiler) have the same machinery with every bit one lower. The call-graph node is SYM+0x88
+and its flags are the dword at +0xb3: 0x200000 the function is padded (17.00's 0x400000), 0x100000 a callee relies on
+the caller's alignment (17.00's 0x200000), 0x80000 the function aligns itself (`and esp, -8`). In a whole-program
+link CgFinalDoubleAlignDecision (14.00 0x10b06b00, 15.00 0x51059120 in the 15.00 table's addresses) sets them as in
+17.00, and the padded bit is read in the same four places:
+
+| | 14.00.50727.762 | 15.00.30729.1 |
+|---|---|---|
+| Lower: stack alignment at entry (FUNC+0x48) = 8 | 0x10c3e690 (hooked at 0x10c3e6b3, esi = FUNC) | 0x51214322 (hooked at 0x51214345, edi = FUNC) |
+| StkSetStackAlignment keeps the 8 | 0x10bed0b6 (hooked at 0x10bed0ca, edx = FUNC) | 0x5113bb5b (hooked at 0x5113bb6f, edx = FUNC) |
+| MdmInsertEntryExit calls MdmFixFrameAlignment unless FUNC+0x52 bit 0 (aligned at run time) | 0x10c54038, call at 0x10c54045 (hooked at 0x10c54027) | 0x5122acb8, call at 0x5122acc5 (hooked at 0x5122aca6) |
+| MdmFixFrameAlignment (`__stdcall`): goes on with 8-byte data, or with a call (FUNC flags 0x800) and the relies bit | 0x10c54070; data 0x10d0f870, flags FUNC+0xac, node test 0x10c540d7 (hooked at 0x10c540cf) | 0x5122acf0; data 0x512558bc, flags FUNC+0xb0, node test 0x5122ad50 (hooked at 0x5122ad48) |
+| MdmDetermineDoubleAlignAndFpo: a padded node never gets `and esp, -8` | 0x10c58603 (hooked at 0x10c585f9, esi = SYM, FUNC at [esp+0x3c]; score 3*[esp+0x20] + [esp+0x1c] + [esp+0x10]) | 0x5122f7e1 (hooked at 0x5122f7d7, edx = SYM, esi = FUNC; score 3*[ebp-0x14] + [ebp-0x10] + [ebp-0xc]) |
+
+What differs from 17.00: the 8-byte-data word is a global, not a TLS word; MdmFixFrameAlignment takes the FUNC on the
+stack; the frame size is FUNC+0x74. And MdmDetermineDoubleAlignAndFpo is another function: the weighing, the hint
+(here the node's 0x80000, not a bit of the FUNC) and the FPO decision are one routine, so 17.00's points 1 and 2 have
+no counterpart. Instead a fifth point sits where it reads the node before the weighing: the SYM there is swapped for
+one whose node has only the padded bit, so c2's own code skips `and esp, -8` as it does for a padded function. `on` and
+`off` are not ported to these builds (c2force refuses them before compiling); `pad` gives the same events as on 17.00
+(`applied` with the bytes added, `same` when c2 pads the function itself, `refused` with the reason), and works in a
+plain compile and in an `/LTCG` link. The bytes added are c2's own count (FUNC+0x74): a function whose frame was
+aligned at run time before (`dbl` below) can report 8 for a `sub esp` 4 larger than an unaligned frame would have.
+
+A padded node also ends the weighing before its score is read, so a function c2 would have aligned (`c2's own:
+aligned at run time, and esp, -8 (score N)`) or whose score of 0xf or more it leaves to register allocation (`c2's own:
+a score of N left to register allocation`; register allocation can then keep ebp free and align after all) is
+allocated as a function that never weighs: an `applied` line with `0 bytes added` can still change registers. The
+fifth point reads that weighing's own tests (the FUNC's flags, the speed word, the score slots; `func7` and `dda` in
+the table) for the report, and it changes nothing for a function that has neither 8-byte data nor a call, so a
+`refused` line leaves the code as stock c2 makes it.
+
+Checked on both builds (tests/data/c2force/frame.c, probe tests/probes/c2force_frame.py): at `/O2`, `one` (8 bytes of
+arguments and the return address: 12) gets `push ecx` / `pop ecx`; `two` (16, esi saved) is `applied` with nothing
+added and its code unchanged; `dbl`, which c2 gives `and esp, -8`, loses it and gets `sub esp, 24`; `leaf` (no call,
+no 8-byte data) and `al16` (a local aligned to 16) are refused. Every forced program prints what the unforced one
+prints. In an `/LTCG` link of frame.c with its driver (whose `main` aligns its stack), c2 pads `dbl` and `al16` itself
+(`same`), and `pad` gives `one` and `two` their `push ecx` / `pop ecx`.
+
+Spore (15.00, 2026-12-19): 85 non-matching rows whose original's frame is 4 bytes larger than ours, or has a `push ecx`
+/ `pop ecx` ours lacks (from compiling every row the project's notes call a frame difference), plus the rows the notes
+name. Each was forced with `--force frame:align=pad` alone, against the original's listing: 26 closer, 17 unchanged, 27
+further away, 15 refused (no 8-byte data and no call; the code then stays stock c2's), none exact. Each closer row
+still differs in instructions (icount), so the pad is at most one of its differences. Derived on top of the pad
+(`--derive` with the default kinds) against the default derive alone, six of the closer rows: 008024e0 37 against 43
+differing instructions, 00a6d7b0 43 against 55, 00bc98f0 20 against 23, 00faf140 24 against 25; 00bdaea0 27 against 21
+and 00bdc8a0 45 against 40 are worse with it. Most of the rows further away have `0 bytes added` (their frame was a
+multiple of 8 already): the 4 bytes the original has more there are an element or a save, not the pad, and the pad
+only changes registers (a padded function keeps the stack 8-aligned from its entry, which Lower uses, and a save that
+c2 would push late moves into the prologue: 00a232a0's `push ebx`). Read `0 bytes added` as "not the pad" for that
+row. Directives with `--derive` need the kinds named: `--force` alone turns the default derive off.
 
 **Known problem: `spill` of a temporary that is an address** (17.00 x86, found 2026-12-18, not fixed). `spill`
 takes the register away from a region and c2 then uses the value's home as a memory operand or recomputes it. For a
