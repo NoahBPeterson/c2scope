@@ -21,7 +21,7 @@ has no table: every tool was written for it first.
 | **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ✅ edges: every node height; issue model 299,626 / 299,662 slots on 40 vector-heavy GTA IV sources (x360_ops.cpp 1,139 / 1,140); the load-hit-store window is read from the trace, not predicted |
 | **`schedwant`**: the source edit that gives the original's order | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | ✅ `--want-lex`, `--dagdiff`, `--asm-vs` / `--image` (alliebyte's PowerPC aligner: 1,783 / 1,787 GTA IV regions placed, 0 wrong), Xbox perturbations `dep:`, `barrier@`, `slot@`, `noslot:` | ◐ same (aligner: 827 / 837 regions placed on own compiles, 0 wrong), trust the replay only in regions without the store-to-load wait |
 | **`symkeys`**: operand order and the edits that flip it | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ (27,226 / 27,226 keys) | ✅ (27,233 / 27,233 keys) |
-| **`addrwhy`**: which decision fixes base and index of an address (NColor or the folded add's sort) | — | — | — | — | — | — | ✅ | — | — |
+| **`addrwhy`**: which decision fixes base and index of an address (the allocator or the folded add's sort) | — | ✅ | ✅ (3077 traced) | ✅ | ✅ | — | ✅ | ✅ (X-form rA / rB; no c2force: levers lines) | ✅ (same) |
 | **`slots` / `slotwant`**: stack-slot layout | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
 | **`scratch`**: eax / ecx / edx picks | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
 | **Lifter** (`il2c_lift.py`, `lift2il64.py`): machine code to a first C++ draft | — | — | ✅ (Havok) | ✅ | ✅ | — | ✅ (`lift2il64`) | — | — |
@@ -56,3 +56,6 @@ has no table: every tool was written for it first.
 - 2026-12-20: `addrwhy` (x64 base / index, symkeys.md 14), `realize --from-c2force` (x64), opsites reads x64 folded
   addresses.
 - 2026-12-20: Xbox 360 vector registers (vr0 .. vr127): `tools/ppcvmx.py` decoder in x360check, vector opcode names, the third avail chunk, `rasim` class 5 through the 128-bit build `rasim128` (6251 2,186 / 2,186, 8153 2,528 / 2,528 with its second vector order); the 8153 `c2sched --verify` replay counted repeated ready-list adds (8,096 / 26,509 -> 299,626 / 299,662): c2sched cell ✅.
+- 2026-12-20: `addrwhy` on the x86 builds (13.00.9466, 13.10, 14.00, 15.00: RegAssign / Color for scaled addresses, the sort
+  for unscaled; opsites pairs an optimiser-made folded add by a named operand) and both Xbox 360 builds (X-form rA / rB
+  from the folded add's sort), symkeys.md 14.3, 14.4.
