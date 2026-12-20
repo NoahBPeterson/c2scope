@@ -1,0 +1,12 @@
+*
+!*/
+!*.py
+!README.md
+!.gitignore
+!summary.json
+**/work/
+**/cache/
+**/results/
+**/cases/
+**/out/
+**/toolchain/
