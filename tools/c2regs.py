@@ -58,8 +58,8 @@ HOOKS = [
 ]
 _HOOKS14 = HOOKS
 HOOKS = c2trace.c2build.hooks("regs", HOOKS)     # another c2 build: the same 13 events at its addresses
-# Register choice (regalloc.md section 4): what ChoosePhysReg reads, per colouring.  14.00.50727.762 only; a ported
-# build's table has only the 13 events above, and parse/export then simply leave the choice fields out.
+# Register choice (regalloc.md section 4): what ChoosePhysReg reads, per colouring.  A ported build lists them in its
+# table after the 13 events above (15.00, the Xbox 360 builds); one without them has no choice fields in its export.
 _NAME = "%s>0>0>4$,%s>0>0x1c,%s>0>4"
 _AV = "%s>0x1c,%s>0x20>0>0,%s>0x20>0>4,%s>0x20>0>8"          # web number; avail SBV first chunk: base, lo, hi
 _PF = lambda b, n: ",".join("%s>0x38%s>4>0x1c,%s>0x38%s>8" % (b, ">0" * k, b, ">0" * k) for k in n)
@@ -88,6 +88,10 @@ CHOICE_HOOKS = [
 CHOICE_HOOKS = ["@Spillcosts@12+0x%x=%s" % (o, h) if h.startswith("e") else h
                 for o, h in zip([0] * 8 + [0x40d, 0x463, 0x811, 0x97c, 0xa3f, 0xe18], CHOICE_HOOKS)]
 PREF_SITE = {21: "mov G,gr", 22: "lea G,[gr]", 23: "mov G,reg", 24: "lea gr,[G]", 25: "mov gr,G", 26: "mov reg,G"}
+# A build whose Spillcosts has other copy sites names them per hook index (Xbox 360: four copy sites, no lea; a site
+# hooked before c2's test that the copy's other side G is a globreg logs G's kind word as an 8th value, docs/c2/port-x360.md 5)
+if c2trace.c2build.get("regs_pref_sites"):
+    PREF_SITE = {int(k): v for k, v in c2trace.c2build.get("regs_pref_sites").items()}
 if HOOKS is _HOOKS14:
     HOOKS = HOOKS + CHOICE_HOOKS
 # Spill / defer / split decisions (regalloc.md section 3.6) and record numbers (3.6.9), for `--export` and `rasim
@@ -278,6 +282,14 @@ IMMPOS = {}
 if c2trace.c2build.get("regs_imm", True):
     HOOKS, IMMPOS = _imm_specs(HOOKS)
 REGNUM = {1: "eax", 2: "ecx", 3: "edx", 4: "ebx", 5: "esp", 6: "ebp", 7: "esi", 8: "edi"}   # _RegName 10cec7b8
+# Another target's registers (Xbox 360: r0 .. r31, fp0 .. fp31): _RegName's first entries and _RegOrders per class, from
+# the build table (regs_model); exported as the snapshot's regnames / regorder, which rasim reads instead of x86's.
+REGMODEL = c2trace.c2build.get("regs_model") or None
+if REGMODEL:
+    REGNUM = {k: n for k, n in enumerate(REGMODEL["names"]) if k}
+# ChoosePhysReg's colour read after the call (the Xbox builds: hook 3 is Color's probe after it), so the choice events
+# 13..17 of a colouring come before its event 3: they go to the row just popped (event 2) and move to it at event 3
+POSTCHOICE = bool(HOOKS) and not HOOKS[3].startswith("@ChoosePhysReg")
 FPEV = {int(k): e for k, e in (c2trace.c2build.get("regs_events") or {}).items()}   # hook index -> extra event
 KIND = {3: "temp", 4: "local", 5: "param", 0xd: "imm"}
 CLASS = {0: "int", 1: "x87 (GFx)"}
@@ -638,6 +650,9 @@ def parse(log, funcpat):
             grs[gp] = row
             cur["rows"].append(row)
             pend = row
+            if POSTCHOICE:
+                ch = row
+                row["_ch"] = dict(nbrs=[], prefs=[], partners=[], avail=None)
             if x:                                     # an FPColor pop or drop: its terms come from FPSpillcosts
                 fp = cur.get("fp")
                 if fp is not None:
@@ -701,9 +716,31 @@ def parse(log, funcpat):
         elif ev == "E" and hk == 3:
             ch = grs.get(v[0])
             if ch is not None:
-                ch["choice"] = dict(nbrs=[], prefs=[], partners=[], avail=None)
+                if POSTCHOICE:
+                    if ch.get("_ch") and ch["_ch"]["avail"] is not None:
+                        ch["choice"] = ch.pop("_ch")
+                else:
+                    ch["choice"] = dict(nbrs=[], prefs=[], partners=[], avail=None)
                 if len(v) > 1 and isinstance(v[1], str) and v[1].startswith('"'):
                     ch["out"] = v[1].strip('"')      # a probe after the call (Xbox 360: the colour, read there)
+        elif POSTCHOICE and ev == "E" and 13 <= hk <= 17:
+            c = ch.get("_ch") if ch is not None else None
+            if c is None:
+                pass
+            elif hk == 13:
+                c["nbrs"].append(dict(gr=v[0], num=v[1], avail=_bits(*v[2:5]), ben=s32(v[5]),
+                                      coloured=bool(v[6]) if isinstance(v[6], int) else None,
+                                      name=_grname(*v[7:10]), prefs=[]))
+            elif hk == 14:
+                if c["nbrs"] and isinstance(v[1], int) and isinstance(v[2], int):
+                    c["nbrs"][-1]["prefs"].append([v[1], s32(v[2])])
+            elif hk == 15:
+                c["avail"] = _bits(*v[2:5])
+            elif hk == 16:
+                if isinstance(v[0], int) and isinstance(v[1], int):
+                    c["prefs"].append([v[0], s32(v[1])])
+            else:
+                c["partners"].append(dict(gr=v[0], num=v[1], coloured=bool(v[2]) if isinstance(v[2], int) else None))
         elif ev == "E" and hk == 13 and ch is not None and "choice" in ch:
             ch["choice"]["nbrs"].append(dict(gr=v[0], num=v[1], avail=_bits(*v[2:5]), ben=s32(v[5]),
                                              coloured=bool(v[6]) if isinstance(v[6], int) else None,
@@ -726,7 +763,9 @@ def parse(log, funcpat):
             elif ins and ins[-1]["gr"] == v[0] and ins[-1].pop("_more", False):
                 ins[-1]["prefs"] += _prefs(v[1:])
         elif ev == "E" and hk in PREF_SITE:
-            if v[6] == 0 and isinstance(v[2], int):
+            if len(v) > 7 and not (isinstance(v[7], int) and v[7] & 0xff == 2):
+                pass                                 # hooked before c2's test: the copy's other side is no globreg
+            elif v[6] == 0 and isinstance(v[2], int):
                 k = v[4] & 0xff if isinstance(v[4], int) else None
                 cur.setdefault("prefev", []).append(dict(
                     npass=npass, after_pop=len(cur["rows"]), gr=v[0], num=v[1], reg=v[2], site=PREF_SITE[hk],
@@ -808,6 +847,9 @@ def export(fn):
         snap["pref_events"] = [dict(e, gr="%x" % e["gr"], src="%x" % e["src"] if e["src"] is not None else None)
                                for e in fn.get("prefev", [])]
         snap["regnames"] = {str(k): v for k, v in REGNUM.items()}
+        if REGMODEL:                       # another target's colouring order per class (rasim: x86's when absent)
+            snap["regorder"] = {k: list(v) for k, v in REGMODEL["order"].items()}
+            snap["regclobber"] = list(REGMODEL.get("clobber", []))   # the registers a call overwrites
         for e in snap["inserts"] + snap["pref_events"]:
             e["after_pop"] -= nfp
     if fn.get("dec") is not None or any("x" in r for r in fn["rows"]):
@@ -911,6 +953,78 @@ def _immnote(im):
         return ""
     kn = kname(im)
     return "   = %s (%s, %s bytes)%s" % (im["text"], im["kind"], im["size"], " " + kn if kn else "")
+
+
+def _choicewhy(fn, r):
+    """`regs --why`: why ChoosePhysReg gave the row its register (regalloc.md 4), from what c2 read at the colouring:
+    w[R] = sum over uncoloured neighbours with benefit > 0 of their PREF count for R (if R is still theirs)
+    + 100 x benefit where R is a neighbour's last register - the row's own PREF count for R; the lowest w among
+    the registers still allowed wins, ties to the earlier one in the colouring order."""
+    c = r.get("choice")
+    if not c or c.get("avail") is None:
+        return []
+    order = [int(x) for x in (REGMODEL["order"]["0"] if REGMODEL else (1, 2, 3, 7, 8, 4, 6))]
+    nm = lambda q: REGNUM.get(q, "reg%d" % q)
+    av = set(c["avail"])
+    w, why = {}, {}
+    for n in c["nbrs"]:
+        if n["ben"] <= 0:
+            continue
+        for q, k in n["prefs"]:
+            if q in n["avail"]:
+                w[q] = w.get(q, 0) + k
+                why.setdefault(q, []).append("+%d neighbour %s prefers it (%d cop%s)" % (k, n["name"], k, "y" if k == 1 else "ies"))
+        if len(n["avail"]) == 1:
+            q = n["avail"][0]
+            w[q] = w.get(q, 0) + 100 * n["ben"]
+            why.setdefault(q, []).append("+%d it is neighbour %s's last register (100 x benefit %d)" % (100 * n["ben"], n["name"], n["ben"]))
+    own = {}
+    for q, k in c["prefs"]:
+        own[q] = own.get(q, 0) + k
+    src = {}                         # where the row's own PREFs came from: Spillcosts' copies, coloured partners
+    for e in fn.get("prefev", []):
+        if e["gr"] == r["gr"] and e["after_pop"] < r["pop"] and e["npass"] <= r["npass"]:
+            src.setdefault(e["reg"], []).append(e["site"].replace("G", r["name"]))
+    for o in fn["rows"]:
+        if o["pop"] < r["pop"] and o.get("choice") and any(t["gr"] == r["gr"] and not t.get("coloured")
+                                                            for t in o["choice"]["partners"]):
+            q = next((k for k, v in REGNUM.items() if v == o.get("out")), None)
+            if q is not None:
+                src.setdefault(q, []).append("copy partner %s coloured %s" % (o["name"], o["out"]))
+    for q, k in own.items():
+        w[q] = w.get(q, 0) - k
+        hs = src.get(q, [])
+        hs = ", ".join("%s%s" % (h, " x%d" % hs.count(h) if hs.count(h) > 1 else "") for h in dict.fromkeys(hs))
+        why.setdefault(q, []).append("-%d its own preference (%d cop%s with %s%s)" % (
+            k, k, "y" if k == 1 else "ies", nm(q), ": " + hs if hs else ""))
+    best = None
+    for q in order:
+        if q in av and (best is None or w.get(q, 0) < w.get(best, 0)):
+            best = q
+    if best is None:
+        return []
+    got = (r.get("out") or "").strip()
+    out = ["      register %s: weight %d, the lowest of %d registers still allowed%s" % (
+        nm(best), w.get(best, 0), len(av), "" if got in ("", nm(best)) else "  (MISMATCH: c2 gave %s)" % got)]
+    before = [nm(q) for q in order[:order.index(best)] if q in av and w.get(q, 0) == w.get(best, 0)]
+    ties = [nm(q) for q in order[order.index(best) + 1:] if q in av and w.get(q, 0) == w.get(best, 0) and q in why]
+    if ties:
+        out[0] += "; ties with %s go to the earlier register in the order" % " ".join(ties)
+    first = next(q for q in order if q in av)
+    if first != best:
+        lost = [q for q in order[:order.index(best)] if q in av]
+        out.append("        earlier in the order (%s) and allowed: %s" % (
+            " ".join(nm(q) for q in order[:3]) + " ..", " ".join("%s %+d" % (nm(q), w.get(q, 0)) for q in lost[:8])
+            + (" .." if len(lost) > 8 else "")))
+    elif not before:
+        out.append("        the first allowed register in the order (%s ..)" % " ".join(nm(q) for q in order[:3]))
+    gone = [nm(q) for q in order if q not in av]
+    if gone:
+        out.append("        not allowed: %s" % " ".join(gone))
+    for q in sorted(why, key=lambda q: order.index(q) if q in order else 99):
+        if q in av or q in own:
+            out.append("        %-5s %+5d = %s" % (nm(q), w.get(q, 0), "; ".join(why[q])))
+    return out
 
 
 def _whysel(r, why):
@@ -1170,6 +1284,7 @@ def report(funcs, all_classes, why=()):
             if r.get("fpass") is not None:
                 out.extend(_fpwhy(fn, r))
                 continue
+            out.extend(_choicewhy(fn, r))
             if r["npass"] and r["npass"] > 1 and r["terms"]:
                 out.append("      (block numbers of Spillcosts pass %d, as rasim and --block use them; [p1 block K] = the "
                            "number --blocks lists)" % r["npass"])

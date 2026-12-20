@@ -11,7 +11,8 @@
 //!           this web was uncoloured (_UpdatePrefsBv, 10b15152).
 //! Choice for web g with uncoloured interfering neighbours N (the nbrs set InsertSplitPoints builds):
 //!   w[r] = sum over n in N with benefit > 0 of (n.prefs[r] if r in n.avail) + (100 * n.benefit if n.avail == {r})
-//!          - g.prefs[r];   the lowest w among g.avail wins, ties to the earlier of eax ecx edx esi edi ebx ebp.
+//!          - g.prefs[r];   the lowest w among g.avail wins, ties to the earlier of eax ecx edx esi edi ebx ebp
+//!          (another target's order from the snapshot: regset.rs; Xbox 360 r11 r10 .. r3 r31 .. r14).
 //!
 //! What a snapshot cannot tell (reported, never guessed silently):
 //!   - N and the partner list are recorded as c2 built them, at the moment each web was coloured.  When a what-if
@@ -22,43 +23,12 @@
 
 use super::*;
 
-pub const ORDER: [u32; 7] = [1, 2, 3, 7, 8, 4, 6]; // _IntRegOrder 10ce59a0
-const NREG: usize = 9;
-
-pub fn rname(r: u32) -> &'static str {
-    match r {
-        1 => "eax",
-        2 => "ecx",
-        3 => "edx",
-        4 => "ebx",
-        5 => "esp",
-        6 => "ebp",
-        7 => "esi",
-        8 => "edi",
-        _ => "r?",
-    }
-}
-
-pub fn rnum(s: &str) -> Option<u32> {
-    (1..=8).find(|&r| rname(r) == s)
-}
-
-fn mask(v: &[u32]) -> u32 {
-    v.iter().filter(|&&r| r < 32).fold(0, |m, r| m | 1 << r)
-}
-
-fn mask_names(m: u32) -> String {
-    let v: Vec<&str> = ORDER.iter().filter(|&&r| m >> r & 1 == 1).map(|&r| rname(r)).collect();
-    if v.is_empty() {
-        "none".into()
-    } else {
-        v.join(" ")
-    }
-}
+pub use crate::regset::{mask_names, order, rname, rnum, RMask, NREG};
+use crate::regset::mask;
 
 fn prefs_names(p: &[i64; NREG]) -> String {
     let v: Vec<String> =
-        ORDER.iter().filter(|&&r| p[r as usize] != 0).map(|&r| format!("{}:{}", rname(r), p[r as usize])).collect();
+        order().iter().filter(|&&r| p[r as usize] != 0).map(|&r| format!("{}:{}", rname(r), p[r as usize])).collect();
     if v.is_empty() {
         "-".into()
     } else {
@@ -91,14 +61,14 @@ pub struct Web {
 
 pub struct TNbr {
     web: usize,
-    avail: u32,
+    avail: RMask,
     ben: i64,
     prefs: [i64; NREG],
 }
 
 /// What the trace recorded at one colouring (for `check`).
 pub struct Traced {
-    avail: u32,
+    avail: RMask,
     prefs: [i64; NREG],
     nbrs: Vec<TNbr>,
     partners: Vec<usize>,
@@ -106,10 +76,10 @@ pub struct Traced {
 }
 
 pub enum Item {
-    Init { web: usize, avail: u32, ben: i64 },
+    Init { web: usize, avail: RMask, ben: i64 },
     Ben { web: usize, ben: i64 },
     Pref { web: usize, reg: u32, src: Option<usize>, site: String },
-    Requeue { web: usize, avail: u32, prefs: [i64; NREG] },
+    Requeue { web: usize, avail: RMask, prefs: [i64; NREG] },
     /// SpillOrDefer -> RestrictToReg (10b1b430): a web with benefit <= 0 whose load cost outweighs that, and which
     /// has a PREF for a register still in its avail set, gets avail = {its most-preferred available register} and
     /// benefit = 1, and goes back to the head of the list (10b0d6a9), so it is coloured next.
@@ -211,8 +181,8 @@ pub struct Mods {
     /// colouring the trace does not have (a web that was split away in the trace and now outranks the split)
     pub order: Option<Vec<usize>>,
     pub ben: Vec<(usize, i64)>,   // benefit deltas (a reference more or fewer)
-    pub kills: Vec<(usize, u32)>, // registers a longer range loses to the calls it now crosses
-    pub gives: Vec<(usize, u32)>, // registers a shorter range gets back
+    pub kills: Vec<(usize, RMask)>, // registers a longer range loses to the calls it now crosses
+    pub gives: Vec<(usize, RMask)>, // registers a shorter range gets back
     /// a web whose range was extended, with the webs it newly overlaps. If it runs out of registers before it is
     /// coloured, c2 splits it; the model keeps the piece that covers the extension (see `run`).
     pub ext: Vec<(usize, Vec<usize>)>,
@@ -224,10 +194,10 @@ impl Mods {
     fn dben(&self, w: usize) -> i64 {
         self.ben.iter().filter(|x| x.0 == w).map(|x| x.1).sum()
     }
-    fn kill(&self, w: usize) -> u32 {
+    fn kill(&self, w: usize) -> RMask {
         self.kills.iter().filter(|x| x.0 == w).fold(0, |k, x| k | x.1)
     }
-    fn give(&self, w: usize) -> u32 {
+    fn give(&self, w: usize) -> RMask {
         self.gives.iter().filter(|x| x.0 == w).fold(0, |k, x| k | x.1)
     }
     fn ext_of(&self, w: usize) -> Option<&Vec<usize>> {
@@ -275,7 +245,7 @@ fn merge_into(a: &[(usize, bool)], add: impl Iterator<Item = (usize, bool)>, out
 #[derive(Clone, PartialEq)]
 pub struct PopOut {
     pub web: usize,
-    pub avail: u32,
+    pub avail: RMask,
     pub w: [i64; NREG],
     pub reg: Option<u32>,
 }
@@ -290,7 +260,7 @@ pub enum Inf {
     Nb(usize, usize),               // (y, x): y is taken as a neighbour of x
     Pt(usize, usize),               // (y, x): y is taken as a copy partner of x
     NoReg(usize),                   // an extended web has no register left at its turn
-    RunOut(usize, usize, u32, u32), // (y, x, r, left): an extended web runs out when x takes r
+    RunOut(usize, usize, u32, RMask), // (y, x, r, left): an extended web runs out when x takes r
 }
 
 impl Inf {
@@ -321,21 +291,27 @@ pub struct WhyW {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WhyK {
     NbrPref(i64),  // an uncoloured neighbour's PREF count for the register (it may still take it); its benefit
-    NbrLast(i64, u32), // the register is an uncoloured neighbour's only one left: 100 x its benefit; its first avail set
+    NbrLast(i64, RMask), // the register is an uncoloured neighbour's only one left: 100 x its benefit; its first avail set
     Own,           // the value's own PREF count, subtracted
 }
 
 /// The free simulation's state of one web.
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq)]
 struct WebSt {
-    avail: u32,
-    init_av: u32,
+    avail: RMask,
+    init_av: RMask,
     piece: bool, // an extended web after its split: only the extension's overlaps remain
     live: bool,  // queued and not coloured
     colour: Option<u32>,
     ben: i64,
     prefs: [i64; NREG],
     born: [u64; NREG], // creation order of each PREF node (only the order within one web is ever read)
+}
+
+impl Default for WebSt {
+    fn default() -> Self {
+        WebSt { avail: 0, init_av: 0, piece: false, live: false, colour: None, ben: 0, prefs: [0; NREG], born: [0; NREG] }
+    }
 }
 
 /// One PREF node more (TICK apart: `run_diff` numbers its own nodes in between, see `Ov::stamp`).
@@ -564,12 +540,12 @@ impl Model {
         // timeline: (after_pop, pass, 0 = preference event / 1 = InsertInList, index)
         let mut tl: Vec<(usize, u32, u8, usize)> = vec![];
         for (i, e) in s.pref_events.iter().flatten().enumerate() {
-            if e.reg <= 8 {
+            if e.reg <= crate::regset::max_reg() {
                 tl.push((e.after_pop, e.npass, 0, i));
             }
         }
         for (i, e) in s.inserts.iter().flatten().enumerate() {
-            if e.gr.is_some() && e.avail.as_ref().map_or(true, |a| a.iter().all(|&r| r <= 8)) {
+            if e.gr.is_some() && e.avail.as_ref().map_or(true, |a| a.iter().all(|&r| r <= crate::regset::max_reg())) {
                 tl.push((e.after_pop, e.npass, 1, i));
             }
         }
@@ -879,8 +855,8 @@ impl Model {
                 Change::Pref(a, r, n) => m.prefs.push((self.find(a)?, *r, *n)),
                 Change::Copy(a, b) => m.copies.push((self.find(a)?, self.find(b)?)),
                 Change::NoCopy(a, b) => m.del_c.push((self.find(a)?, self.find(b)?)),
-                Change::NoReg(a, r) => m.kills.push((self.find_any(a)?, 1 << r)),
-                Change::CanReg(a, r) => m.gives.push((self.find_any(a)?, 1 << r)),
+                Change::NoReg(a, r) => m.kills.push((self.find_any(a)?, 1 << *r)),
+                Change::CanReg(a, r) => m.gives.push((self.find_any(a)?, 1 << *r)),
             }
         }
         Ok(m)
@@ -931,7 +907,7 @@ impl Model {
         Ok(o)
     }
 
-    fn weights(nb: &[(i64, u32, [i64; NREG])], own: &[i64; NREG]) -> [i64; NREG] {
+    fn weights(nb: &[(i64, RMask, [i64; NREG])], own: &[i64; NREG]) -> [i64; NREG] {
         let mut w = [0i64; NREG];
         for (ben, avail, prefs) in nb {
             if *ben <= 0 {
@@ -954,7 +930,7 @@ impl Model {
 
     /// RestrictToReg's register: the highest PREF count among the available registers; the PREF list is scanned
     /// from its head and replaced only by a strictly higher count, so an equal count goes to the PREF created last.
-    pub fn restrict(avail: u32, prefs: &[i64; NREG], born: &[u64; NREG]) -> Option<u32> {
+    pub fn restrict(avail: RMask, prefs: &[i64; NREG], born: &[u64; NREG]) -> Option<u32> {
         let mut best: Option<u32> = None;
         for r in 1..NREG as u32 {
             if avail >> r & 1 == 0 || prefs[r as usize] <= 0 {
@@ -970,9 +946,9 @@ impl Model {
         best
     }
 
-    fn pick(avail: u32, w: &[i64; NREG]) -> Option<u32> {
+    fn pick(avail: RMask, w: &[i64; NREG]) -> Option<u32> {
         let mut best: Option<u32> = None;
-        for &r in &ORDER {
+        for &r in order() {
             if avail >> r & 1 == 1 && best.map_or(true, |b| w[r as usize] < w[b as usize]) {
                 best = Some(r);
             }
@@ -1471,7 +1447,7 @@ impl Model {
     /// predict the register from the simulated state, then continue from the traced state.
     pub fn check(&self, s: &Snap) -> Check {
         let n = self.webs.len();
-        let mut avail = vec![0u32; n];
+        let mut avail = vec![0 as RMask; n];
         let mut prefs = vec![[0i64; NREG]; n];
         let mut colour: Vec<Option<u32>> = vec![None; n];
         let mut ck = Check::default();
@@ -1544,7 +1520,7 @@ impl Model {
                     let x = *web;
                     ck.pops += 1;
                     // the formula on exactly what c2 had
-                    let tnb: Vec<(i64, u32, [i64; NREG])> = t.nbrs.iter().map(|q| (q.ben, q.avail, q.prefs)).collect();
+                    let tnb: Vec<(i64, RMask, [i64; NREG])> = t.nbrs.iter().map(|q| (q.ben, q.avail, q.prefs)).collect();
                     let lw = Self::weights(&tnb, &t.prefs);
                     if Self::pick(t.avail, &lw) == Some(t.reg) {
                         ck.local += 1;
@@ -1665,7 +1641,7 @@ pub fn show(m: &Model, o: &Outcome, base: Option<&Outcome>) {
     println!("  pop  {:<24} {:<5} {:<5}  cands (weight)", "var", "reg", "trace");
     for p in &o.pops {
         let x = &m.webs[p.web];
-        let c: Vec<String> = ORDER
+        let c: Vec<String> = order()
             .iter()
             .filter(|&&r| p.avail >> r & 1 == 1)
             .map(|&r| format!("{}:{}", rname(r), p.w[r as usize]))
@@ -1732,7 +1708,7 @@ impl Model {
                     format!("its only register from the start (avail {} when queued: the others are killed where it is live)", rname(r))
                 } else {
                     format!("the others it had ({}) were taken by values coloured before",
-                            ORDER.iter().filter(|&&q| q != r && init >> q & 1 == 1).map(|&q| rname(q)).collect::<Vec<_>>().join(" "))
+                            order().iter().filter(|&&q| q != r && init >> q & 1 == 1).map(|&q| rname(q)).collect::<Vec<_>>().join(" "))
                 }),
             WhyK::NbrPref(_) => format!("+{} {} (an uncoloured neighbour) prefers {} ({} PREF)", w.amount, who(w.web), rname(r), w.amount),
             WhyK::Own => format!("{} its own preference for {} ({} PREF: copies with {})", w.amount, rname(r), -w.amount, rname(r)),

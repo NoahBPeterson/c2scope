@@ -32,6 +32,12 @@ pub struct Layout {
     pub cand_xclass: i64,
     pub build: String,
     pub nhooks: usize,
+    /// Spillcosts' preference sites by hook index (x86: 21..26; a build table's regs_pref_sites names its own)
+    pub pref_sites: BTreeMap<i64, String>,
+    /// hook 3 is a probe after ChoosePhysReg (the Xbox 360 builds): choice events 13..17 come before it
+    pub postchoice: bool,
+    /// another target's registers (build table regs_model): names by number, the order per class, the call-clobbered
+    pub regmodel: Option<serde_json::Value>,
 }
 
 // 14.00's hooks 2, 9, 10, 11 (c2regs.HOOKS), the ones _imm_specs extends
@@ -93,6 +99,13 @@ impl Layout {
             die(&format!("c2 {}: no 'regs' hooks in the build table (not ported; see docs/c2/port-1310.md)", b.name));
         }
         let nregs = list.len();
+        l.postchoice = list.len() > 3 && !list[3].is_empty() && !list[3].starts_with("@ChoosePhysReg");
+        l.pref_sites = ["mov G,gr", "lea G,[gr]", "mov G,reg", "lea gr,[G]", "mov gr,G", "mov reg,G"]
+            .iter().enumerate().map(|(i, s)| (21 + i as i64, s.to_string())).collect();
+        if let Some(ps) = b.get("regs_pref_sites").and_then(|v| v.as_object()) {
+            l.pref_sites = ps.iter().map(|(k, v)| (k.parse().unwrap_or(-1), v.as_str().unwrap_or("").to_string())).collect();
+        }
+        l.regmodel = b.get("regs_model").filter(|v| !v.is_null()).cloned();
         if default {
             l.dec0 = Some(nregs as i64);
             list.extend(std::iter::repeat(String::new()).take(N14_DEC));
@@ -955,6 +968,7 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
             None => continue,
         };
         let ch_ok = ch.map(|(cf, cr)| funcs[cf].rows[cr].has("choice")).unwrap_or(false);
+        let ch_pend = ch.map(|(cf, cr)| funcs[cf].rows[cr].has("_ch")).unwrap_or(false);
         let c = &mut funcs[ci];
         if let Some(p0) = l.pc0 {
             if hk == p0 && ev == "E" {
@@ -1051,6 +1065,11 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
             c.rows.push(row);
             let ri = c.rows.len() - 1;
             grs.insert(gp.clone(), ri);
+            if l.postchoice {
+                ch = Some((ci, ri));
+                c.rows[ri].set("_ch", jobj! {"nbrs" => J::List(vec![]), "prefs" => J::List(vec![]),
+                                             "partners" => J::List(vec![]), "avail" => J::Null});
+            }
             if let Some((_, _, ref x2)) = x {
                 if let Some(fp) = c.fp.as_mut() {
                     c.rows[ri].set("fpass", J::Int(fp.n));
@@ -1135,17 +1154,25 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
         } else if ev == "E" && hk == 3 {
             ch = grs.get(at(&v, 0)).map(|&r| (ci, r));
             if let Some(&r) = grs.get(&v[0]) {
-                c.rows[r].set("choice", jobj! {"nbrs" => J::List(vec![]), "prefs" => J::List(vec![]),
-                                               "partners" => J::List(vec![]), "avail" => J::Null});
+                if l.postchoice {
+                    let done = c.rows[r].get("_ch").map(|p| p.get("avail").map_or(false, |a| *a != J::Null)).unwrap_or(false);
+                    if done {
+                        let p = c.rows[r].remove("_ch").unwrap();
+                        c.rows[r].set("choice", p);
+                    }
+                } else {
+                    c.rows[r].set("choice", jobj! {"nbrs" => J::List(vec![]), "prefs" => J::List(vec![]),
+                                                   "partners" => J::List(vec![]), "avail" => J::Null});
+                }
                 if let Some(Val::Str(s)) = v.get(1) {
                     if s.starts_with('"') {
                         c.rows[r].set("out", J::Str(strip_q(s).to_string()));
                     }
                 }
             }
-        } else if ev == "E" && (13..=17).contains(&hk) && ch_ok {
+        } else if ev == "E" && (13..=17).contains(&hk) && (ch_ok || (l.postchoice && ch_pend)) {
             let (cf, cr) = ch.unwrap();
-            let choice = funcs[cf].rows[cr].get_mut("choice").unwrap();
+            let choice = funcs[cf].rows[cr].get_mut(if l.postchoice { "_ch" } else { "choice" }).unwrap();
             match hk {
                 13 => {
                     let n = jobj! {"gr" => vj(at(&v, 0)), "num" => vj(at(&v, 1)), "avail" => bits(&v, 2), "ben" => s32v(at(&v, 5)),
@@ -1190,10 +1217,11 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
                     last.get_mut("prefs").unwrap().list_mut().extend(more);
                 }
             }
-        } else if ev == "E" && (21..=26).contains(&hk) {
-            if *at(&v, 6) == Val::Int(0) && at(&v, 2).is_int() {
+        } else if ev == "E" && l.pref_sites.contains_key(&hk) {
+            let notgr = v.len() > 7 && !matches!(v[7], Val::Int(x) if x & 0xff == 2);
+            if !notgr && *at(&v, 6) == Val::Int(0) && at(&v, 2).is_int() {
                 let k = v[4].int().map(|x| x & 0xff);
-                let site = ["mov G,gr", "lea G,[gr]", "mov G,reg", "lea gr,[G]", "mov gr,G", "mov reg,G"][(hk - 21) as usize];
+                let site = l.pref_sites[&hk].as_str();
                 c.prefev.push(jobj! {"npass" => J::Int(npass), "after_pop" => J::Int(c.rows.len() as i64), "gr" => vj(&v[0]),
                     "num" => vj(at(&v, 1)), "reg" => vj(&v[2]), "site" => J::Str(site.into()),
                     "src" => if k == Some(2) { vj(&v[3]) } else { J::Null }, "src_num" => if k == Some(2) { vj(&v[5]) } else { J::Null }});
@@ -1607,7 +1635,17 @@ pub fn export(f: &Func, l: &Layout) -> J {
         }
         extra.push(("inserts", J::List(ins)));
         extra.push(("pref_events", J::List(pe)));
-        extra.push(("regnames", J::Obj(REGNUM.iter().map(|(k, v)| (k.to_string(), J::Str(v.to_string()))).collect())));
+        match l.regmodel.as_ref() {
+            Some(m) => {
+                let names: Vec<String> = m.get("names").and_then(|n| n.as_array())
+                    .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+                extra.push(("regnames", J::Obj(names.iter().enumerate().skip(1)
+                    .map(|(k, v)| (k.to_string(), J::Str(v.clone()))).collect())));
+                extra.push(("regorder", m.get("order").map(jv).unwrap_or(J::Null)));
+                extra.push(("regclobber", m.get("clobber").map(jv).unwrap_or(J::List(vec![]))));
+            }
+            None => extra.push(("regnames", J::Obj(REGNUM.iter().map(|(k, v)| (k.to_string(), J::Str(v.to_string()))).collect()))),
+        }
         decided = true;
     }
     let _ = decided;

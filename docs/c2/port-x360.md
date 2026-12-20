@@ -19,6 +19,10 @@ RVAs (image base 0x10b00000) unless written as VAs.
   0 priority mismatches and every colouring order predicted. The x86 Spillcosts formula (cost·P·w per referencing
   block, −P·w per live-through block, w = 2 per loop level) and pop order (prio desc, defOrd desc) hold unchanged.
   **[C]**
+- Register choice (section 5.1): ChoosePhysReg is x86's rule with this target's registers. `rasim check` predicts
+  1,304 of 1,304 integer register picks on the 54 zlib functions with a colouring (714 of 714 on the 14 above), every
+  one from the simulated state, 0 state divergences. `regs --why` prints each pick's weights and where they come
+  from; `rasim regs`, `need reg:V=rN` and `want` search source edits with PowerPC registers. **[C]**
 - `c2sched` reports the list scheduler per region (DAG data, issue cycle; two instructions per cycle: Xenon's dual
   issue). On zlib inflate_table the static priority rule holds for 1786 of 1786 nodes with this build's row, and the
   simple selection rule (max (prio, −lex) among ready nodes with est ≤ cycle) predicts 1241 of 1249 picks. The
@@ -33,9 +37,9 @@ RVAs (image base 0x10b00000) unless written as VAs.
   decrypt first; basic compression), and reads which XDK and compiler build made a game (Rich header). **[C]**
 - `symkeys` replays every symbol key (27,233 of 27,233 on o_loop and 7 zlib functions) and lists the commutative
   operand sorts (`sites`): two allocators, five pools, SymInit's frame key (section 6.1). **[C]**
-- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, `regs --why` neighbour /
-  preference events (ChoosePhysReg's inputs: 13..17), the load-hit-store stalls of the issue model (section 6.2),
-  `schedwant --asm-vs`, `lift2il` (x86 only).
+- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, `rasim check --predict` (the
+  decision events), the load-hit-store stalls of the issue model (section 6.2), `schedwant --asm-vs`, `realize`,
+  `lift2il` (x86 only).
 
 ## 2. Which binaries
 
@@ -136,6 +140,77 @@ edx = class), UpdateAffectedGlobregs. GLOBREG fields are x86's (prio +0xc, benef
 Every probe was checked: no branch target inside its stolen bytes (0x27e1b, the first choice for event 11, has one).
 The register order of the integer class is r11 r10 .. r3 r31 .. r14 (ChoosePhysReg's candidate walk on o_loop).
 
+### 5.1 Register choice
+
+ChoosePhysReg (0x28860) is x86's code with this target's registers **[C: read against x86 0x2b2f0]**: for every
+register R still in the value's set, w[R] = Σ over its uncoloured neighbours with benefit > 0 of their PREF count for
+R (if R is still in their set) + 100·benefit when R is a neighbour's last register, minus the value's own PREF count
+for R. The lowest w wins; a tie goes to the earlier register in the order (`_RegOrders[class]`, the same on 14.00.6251
+and 15.00.8153):
+
+| class | order |
+|---|---|
+| 0 int | r11 r10 r9 r8 r7 r6 r5 r4 r3 r31 r30 .. r14 |
+| 1 float | fp0 fp13 fp12 .. fp1 fp31 fp30 .. fp14 |
+
+After the pick, UpdateAffectedGlobregs takes the register out of every neighbour's set, and `_UpdatePrefsBv` gives
+each uncoloured copy partner one more PREF for it (x86's loop). 8153 has one call more (0xf3e0c), which only switches
+class 5's (VMX) order. Calls clobber r3 .. r12. The register numbers are `_RegName`'s: 1 r0, 2 sp, 3 toc, 4 .. 32 =
+r3 .. r31, 33 .. 64 = fp0 .. fp31. The build table carries these as `regs_model` (names, order per class, the call
+clobbers), and `regs --export` writes them into the snapshot (`regnames`, `regorder`, `regclobber`), from which
+`rasim` takes its registers (x86's when a snapshot has none).
+
+Where the PREFs come from: Spillcosts counts a copy between a value and a coloured value or a physical register
+(AddPref 0x25d00, `ecx` = the value, `edx` = the register's symbol). PowerPC Spillcosts has four such sites and no
+`lea` sites (x86 has six); the copy opcodes are 0x272, 0x7b, 0x293 and 0x270 (6251: 0x291 for 0x293). The build
+table names them in `regs_pref_sites`.
+
+The 12 events added to hooks.regs (13 .. 24; 6251's addresses in port-x360-6251.md section 5):
+
+| event | site | logs |
+|---|---|---|
+| 13 neighbour | 0x28892 | a neighbour: gr, id, its register set, benefit, coloured, name |
+| 14 its PREF | 0x2889f | the neighbour's PREF count for one register |
+| 15 the set | 0x28901 | the value's own register set |
+| 16 own PREF | 0x28908 | the value's PREF count for one register |
+| 17 partner | 0x28a7e | a copy partner given one more PREF (coloured or not) |
+| 18, 19 insert | InsertInList, 0x258ab | a value put back in the pop list: set, benefit, its PREFs (3 + 4) |
+| 20 | InsertByBenefit | the same list, by benefit (the PowerPC build calls it where x86 has the inlined loop) |
+| 21 `mov G,gr` | 0x27877 | use side: G copied from a coloured value |
+| 22 `mov G,reg` | 0x27a1e | use side: G copied from a physical register; the 8th value is the source's kind, and only kind 2 (a register) counts |
+| 23 `mov gr,G` | 0x27ae2 | def side: a coloured value copied from G (G new) |
+| 24 `mov reg,G` | 0x27ce3 | def side: a physical register copied from G (G's last use, or the register is G's own symbol) |
+
+The x86 probe for event 3 sits on ChoosePhysReg's entry; here it is in Color after the call (0x2bf7b), so events
+13 .. 17 of a pick arrive before its event 3. c2regs (and the Rust parser behind `regs --log`) keeps them with the
+popped value (event 2) and attaches them at event 3 (`POSTCHOICE`: hook 3 is not `@ChoosePhysReg`). Every probe was
+checked with `portmatch.py probe`: it starts on an instruction boundary and no branch lands in its stolen bytes.
+
+Measured **[C]** (/O2, `rasim check`, `registers: N of N int colourings predicted from the simulated state`):
+
+| build | zlib 1.2.1, 54 functions | the 14 functions of section 1 | o_loop | GTA IV (6251) |
+|---|---|---|---|---|
+| 15.00.8153 | 1,304 of 1,304 | 714 of 714 | 14 of 14 | |
+| 14.00.6251 | 1,424 of 1,424 | 795 of 795 | 6 of 6 | 121 of 121 (9 functions) |
+
+0 state divergences everywhere: every value's register set and PREF counts at its pick, rebuilt by rasim from the
+pops, the inserts and the Spillcosts events, are the ones c2 read. Only the integer class is checked (x86's
+`rasim` model covers that class only); the float class has the order above and goes through the same ChoosePhysReg.
+
+`regs --why V` prints the pick under the priority terms:
+
+    why n (pop 5): prio 10 = 10
+        register r11: weight -1, the lowest of 25 registers still allowed; ties with r4 go to the earlier register in the order
+          the first allowed register in the order (r11 r10 r9 ..)
+          not allowed: r10 r3
+          r11      -1 = -1 its own preference (1 copy with r11: copy partner t88 coloured r11)
+          r4       -1 = -1 its own preference (1 copy with r4: mov n,reg)
+
+(6251, tests/data/x360_ops.cpp o_loop.) `rasim need SNAP reg:V=rN` and `rasim want` search the same edits as on
+x86 (references per block, live ranges, colouring order, interference, preferences, copies); `noreg` / `pref` speak
+of r3 .. r12 for calls and r3 .. r10 for arguments. `realize` cannot apply the answers yet: it maps blocks to
+source lines through the x86 listing.
+
 ## 6. Scheduling
 
 Schedule (0xdba9c) runs before register allocation and again after Color, from dop2_GlobalRegAlloc, when
@@ -196,7 +271,9 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
   registers and addresses its frame from r1, so the roles need their own reading, not new addresses.
 - `icount`, `loadcse`, `realize`, `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a
   PowerPC alignment (x360check has the word compare) come first.
-- ChoosePhysReg's inputs for `rasim`'s register-choice model (x86 events 13..17).
+- `rasim check --predict` (Color's decision events, x86 hooks.regs_dec: deferrals, splits, spills predicted rather
+  than read); plain `rasim check` covers every register pick (section 5.1). `realize` (block to source line through an
+  x86 listing).
 - The issue model's load-hit-store stall window (section 6.2): the rate is read from the trace, not predicted, so a
   `schedwant` replay on 8153 is exact only in regions without stalls. `schedwant --asm-vs` (it matches an x86
   listing): give the original's order with `--want-lex`.
