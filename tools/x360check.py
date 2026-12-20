@@ -22,6 +22,7 @@ import os, re, struct, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import ppcvmx
 XBOX_BUILDS = {"15.00.8153-xbox360": ("15.00.8153", "xbox360", "8153", "xenon"),
                "14.00.6251-xbox360": ("14.00.6251", "6251", "xbox360-6251", "xenon-6251", "xdk6274")}
 if "--c2" in sys.argv[:-1]:                             # --c2 BUILD: c2build would take it too; one of the Xbox builds
@@ -46,7 +47,12 @@ def md():
 
 
 def dis_word(w, addr):
-    """One instruction word as text; VMX128 (Xbox 360 vector, primary opcode 4/5/6) and unknown words as .long."""
+    """One instruction word as text. Vector instructions (VMX and the Xenon's VMX128: primary opcodes 4, 5, 6 and the
+    vector loads / stores of 31) are decoded by ppcvmx.py with vr0 .. vr127 (capstone reads no VMX128 word, and reads
+    some as POWER8 instructions: lvx128 as vcmpequd); the rest by capstone; unknown words as .long."""
+    v = ppcvmx.text(struct.unpack(">I", w)[0]) if len(w) == 4 else None
+    if v:
+        return v
     g = next(md().disasm_lite(w, addr), None)
     return "%s %s" % (g[2], g[3]) if g else ".long 0x%08x" % struct.unpack(">I", w)[0]
 

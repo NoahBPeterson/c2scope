@@ -400,7 +400,7 @@ impl Sim {
         }
         let mut best: Option<(u32, i64)> = None;
         for &(r, c) in &g.prefs {
-            if r < 64 && g.avail >> r & 1 == 1 && best.map_or(true, |b| b.1 < c) {
+            if r < RMask::BITS && g.avail >> r & 1 == 1 && best.map_or(true, |b| b.1 < c) {
                 best = Some((r, c));
             }
         }
@@ -417,12 +417,12 @@ impl Sim {
     }
     /// ChoosePhysReg 10b14b70 on the model's state.
     fn choose(&self, w: usize, nbrs: &[usize]) -> Option<u32> {
-        let mut wt = [0i64; 64];
+        let mut wt = [0i64; RMask::BITS as usize];
         for &y in nbrs {
             let n = &self.webs[y];
             if n.ben > 0 {
                 for &(r, c) in &n.prefs {
-                    if r < 64 && n.avail >> r & 1 == 1 {
+                    if r < RMask::BITS && n.avail >> r & 1 == 1 {
                         wt[r as usize] += c;
                     }
                 }
@@ -432,12 +432,12 @@ impl Sim {
             }
         }
         for &(r, c) in &self.webs[w].prefs {
-            if r < 64 {
+            if r < RMask::BITS {
                 wt[r as usize] -= c;
             }
         }
         let mut best: Option<u32> = None;
-        for &r in order() {
+        for &r in crate::regset::order_for(self.webs[w].fl6) {
             if self.webs[w].avail >> r & 1 == 1 && best.map_or(true, |b| wt[r as usize] < wt[b as usize]) {
                 best = Some(r);
             }

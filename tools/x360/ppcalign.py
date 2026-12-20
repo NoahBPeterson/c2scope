@@ -172,7 +172,16 @@ def listed(mn):
     mn = mn.rstrip('.')
     if mn[:2] == 'tw' and mn != 'tw':
         return 'twi' if mn.endswith('i') else 'tw'
-    return re.sub(r'^(v.*|[sl]tv.*|lv.*|stv.*)128$', r'\1', LISTED.get(mn, mn)) + dot
+    return vmx_base(re.sub(r'^(v.*|[sl]tv.*|lv.*|stv.*)128$', r'\1', LISTED.get(mn, mn))) + dot
+
+
+# c2scope: one c2 opcode is emitted as the AltiVec form or the VMX128 one by its registers, and four VMX128 forms have
+# names of their own (vcsxwfp128 is vcfsx with vr32 and up): the AltiVec name for both
+VMX128_NAMES = {'vcsxwfp': 'vcfsx', 'vcuxwfp': 'vcfux', 'vcfpsxws': 'vctsxs', 'vcfpuxws': 'vctuxs'}
+
+
+def vmx_base(mn):
+    return VMX128_NAMES.get(mn, mn)
 
 
 TEXT_NAMES = {'cmpw': 'cmp', 'cmpwi': 'cmpi', 'cmplw': 'cmpl', 'cmplwi': 'cmpli', 'mflr': 'mfspr', 'tw': 'twi',
@@ -264,7 +273,7 @@ def frame_register(code):
 def mismatch(node, i, frame='r1'):
     """None when the instruction can be this node, else what differs. frame: the register of frame_register()."""
     name = traced_name(node)
-    if SAME.get(name, re.sub(r'^(v.*|lv.*|stv.*)128$', r'\1', name)) != listed(i.mn):
+    if SAME.get(name, vmx_base(re.sub(r'^(v.*|lv.*|stv.*)128$', r'\1', name))) != listed(i.mn):
         return 'opcode'
     if name in ('blr', 'ret', 'bctr', 'bctrl'):
         return None

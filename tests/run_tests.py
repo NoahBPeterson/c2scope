@@ -5137,21 +5137,22 @@ def x360_schedwant_swap(tag, src, d):
 
 def _x360_predict(tag, srcs):
     """`rasim check` and `rasim check --predict` on every function of the sources (regs --export), per register class
-    (the float class's block after `class 1 (float registers):`): (functions, [int, float] colourings predicted /
-    total, decisions predicted / total, state differences)."""
+    (the float class's block after `class 1 (float registers):`, the vector class's after `class 5 (vector
+    registers):`, run by rasim128): (functions, {int, float, vector: colourings predicted / total, decisions
+    predicted / total, state differences})."""
     import glob
     d = tempfile.mkdtemp()
     for src in srcs:
         tool("regs", src, "--export", os.path.join(d, os.path.basename(src) + "-%s.json"), "--", "/O2")
     rasim = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
-    tot = {"int": [0, 0, 0, 0, 0], "float": [0, 0, 0, 0, 0]}   # colourings ok / all, decisions ok / all, state
+    tot = {c: [0, 0, 0, 0, 0] for c in ("int", "float", "vector")}  # colourings ok / all, decisions ok / all, state
     nf = 0
     for f in sorted(glob.glob(os.path.join(d, "*.json"))):
         nf += 1
         for args in (["check", f], ["check", f, "--predict"]):
             out = subprocess.run([rasim] + args, capture_output=True, text=True).stdout
-            parts = re.split(r"^class 1 \(float registers\):\n", out, flags=re.M)
-            for cls, txt in zip(("int", "float"), parts):
+            parts = re.split(r"^class \d+ \((\w+) registers\):\n", out, flags=re.M)
+            for cls, txt in [("int", parts[0])] + list(zip(parts[1::2], parts[2::2])):
                 t = tot[cls]
                 for m in re.finditer(r"registers: (\d+) of (\d+) \w+ colourings predicted", txt):
                     t[0] += int(m.group(1))
@@ -5167,11 +5168,62 @@ def _x360_predict(tag, srcs):
     return nf, tot
 
 
+def _x360_vec(tag, build):
+    """The vector registers (VMX / VMX128, vr0 .. vr127) on an Xbox 360 build, tests/data/x360_vec.cpp: every vector
+    row of the /FAsc listing decodes to the listing's text (tools/ppcvmx.py); x360check names the words capstone
+    misreads; no vector opcode of the IL is unnamed; rasim check / --predict predicts the vector class (class 5, the
+    wide build rasim128) and c2sched --verify replays every vector region."""
+    import struct
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import ppcvmx, x360check, msvc
+    src = os.path.join(HERE, "tests", "data", "x360_vec.cpp")
+    d = tempfile.mkdtemp()
+    asm = os.path.join(d, "v.asm")
+    rc, _o = msvc.run("cl", ["/nologo", "/c", "/O2", "/FAsc", "/Fa" + asm, "/Fo" + os.path.join(d, "v.obj"), src],
+                      capture=True)
+    row = re.compile(r"^\s+[0-9a-f]{5}\t([0-9a-f]{8})\t\s*(\S+)\s*(.*)$")
+    ok, bad, forms, top = 0, [], set(), 0
+    for ln in open(asm, errors="replace") if rc == 0 else ():
+        m = row.match(ln.rstrip("\r\n"))
+        if not m or not (m.group(2).startswith(("v", "lv", "stv")) or int(m.group(1), 16) >> 26 in (4, 5, 6)):
+            continue
+        want = (m.group(2) + " " + m.group(3).split("\t")[0].strip().rstrip(";").strip()).strip()
+        got = ppcvmx.listing(int(m.group(1), 16), "8153" if build == "8153" else "6251")
+        if got == want or (m.group(2) == "vmr" and got and got.startswith("vor ")):
+            ok += 1
+            forms.add(m.group(2))
+            top = max([top] + [int(r) for r in re.findall(r"\bvr(\d+)", want)])
+        else:
+            bad.append((m.group(1), want, got))
+    check("%s vector decode: every vector row of x360_vec.cpp's listing is ppcvmx's text (VMX128 fields, the "
+          "listing's operand order), up to vr127" % tag,
+          (rc, ok > 300, len(forms) >= 45, top, bad[:3]), (0, True, True, 127, []))
+    dis = [x360check.dis_word(struct.pack(">I", w), 0x82000000) for w in (0x13e058c7, 0x100c1d07, 0x119f5cb0)]
+    check("%s x360check: VMX128 words capstone reads as vcmpequd / vcmpnezb. / maddhd are named" % tag, dis,
+          ["lvx128 vr63, r0, r11", "stvlx128 vr32, r12, r3", "vsldoi128 vr12, vr127, vr11, 2"])
+    out = tool("il", src, "--func", "v_", "--at", "@EncEmitFunc@4", "--", "/O2")
+    check("%s il: no vector opcode of x360_vec.cpp is unnamed at EncEmitFunc" % tag,
+          (len(re.findall(r"\bv\w+ \d", out)) > 100, sorted(set(re.findall(r" (op[0-9a-f]{2,3}) \d", out)))), (True, []))
+    nf, tot = _x360_predict(tag, [src])
+    check("%s rasim check --predict: every vector colouring and decision of x360_vec.cpp predicted (class 5, "
+          "vr0 .. vr127, rasim128), no state difference" % tag,
+          (tot["vector"][1] >= 80, tot["vector"][0] == tot["vector"][1], tot["vector"][2] == tot["vector"][3],
+           tot["int"][0] == tot["int"][1], sum(t[4] for t in tot.values())), (True, True, True, True, 0))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), src, "--func", "v_", "--verify",
+                        "--", "/O2"], capture_output=True, text=True, cwd=HERE)
+    m6 = re.search(r"rule 6 \(static priority\): (\d+) of (\d+)", r.stdout)
+    ms = re.search(r"rule 7 with the unit/busy model \(simulate\): (\d+) of (\d+)", r.stdout)
+    check("%s c2sched --verify on vector code: static priority on every node, the Xenon model predicts every pick "
+          "(8153: a node added twice in one select is one ready-list entry)" % tag,
+          (bool(m6) and m6.group(1) == m6.group(2) and int(m6.group(2)) > 1000,
+           bool(ms) and ms.group(1) == ms.group(2)), (True, True))
+
+
 def x360_tests():
     """The Xbox 360 cross c2 (15.00.8153, PowerPC; docs/c2/port-x360.md): IL names, the regs report against the
     listing, rasim check, the scheduler's rules, x360check's word compare. tests/data/x360_ops.cpp; no game image."""
     if ARCH != "ppc" or _c2b.name() != "15.00.8153-xbox360":
-        skip("Xbox 360 c2 15.00.8153 (9 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
+        skip("Xbox 360 c2 15.00.8153 (14 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5207,9 +5259,9 @@ def x360_tests():
     m5 = re.search(r"rule 5 .*: (\d+) of (\d+) nodes", r.stdout)
     ms = re.search(r"rule 7 with the unit/busy model \(simulate\): (\d+) of (\d+)", r.stdout)
     check("x360 sched: the DAG-edge probe's edges give every node's height (rule 5); the Xenon issue model "
-          "(sched_model xenon) predicts most picks (8153's load-hit-store stalls are not modelled: >= 80%)",
+          "(sched_model xenon) predicts >= 99% of picks (1,139 of 1,140: one slot-1 pick in o_loop's first cycle missed)",
           (m5 and m5.group(1) == m5.group(2) and int(m5.group(2)) > 100,
-           ms and int(ms.group(1)) >= 0.8 * int(ms.group(2))), (True, True))
+           ms and int(ms.group(1)) >= 0.99 * int(ms.group(2))), (True, True))
     w = os.path.join(d, "w.cpp")             # a stack object filled field by field, then passed to two calls
     open(w, "w").write("struct Big { void* f0; int f4; void* f8; int fc; int f10; char buf[64]; };\n"
                        "void use(void*);\nvoid use2(void*, void*);\nextern char g_tab[];\n"
@@ -5267,6 +5319,7 @@ def x360_tests():
     kinds = [k for _o2, k, _a, _b in x360check.compare(code, rel, bytes(bad), 0x82000000)]
     check("x360check: our own words with g_82001234's halves match; one changed field is reported",
           (rc, same, len(kinds) == 1), (0, [], True))
+    _x360_vec("x360", "8153")
 
 
 x360_tests()
@@ -5276,7 +5329,7 @@ def x360_6251_tests():
     """The XDK 6274 Xbox 360 c2 (14.00.6251, PowerPC; docs/c2/port-x360-6251.md): IL names, the regs report against
     the listing, rasim check, the scheduler's rules, symkeys, x360check with this compiler. tests/data/x360_ops.cpp."""
     if ARCH != "ppc" or _c2b.name() != "14.00.6251-xbox360":
-        skip("Xbox 360 c2 14.00.6251 (10 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
+        skip("Xbox 360 c2 14.00.6251 (15 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5382,6 +5435,7 @@ def x360_6251_tests():
     check("x360check (6251): our own words with g_82001234's halves match; one changed field is reported",
           (rc, os.path.basename(str(msvc.TC)), same, len(kinds) == 1),
           (0, "c2-14.00.6251-xbox360", [], True))
+    _x360_vec("x360-6251", "6251")
 
 
 x360_6251_tests()

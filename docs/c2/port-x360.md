@@ -27,7 +27,7 @@ RVAs (image base 0x10b00000) unless written as VAs.
   issue). On zlib inflate_table the static priority rule holds for 1786 of 1786 nodes with this build's row, and the
   simple selection rule (max (prio, −lex) among ready nodes with est ≤ cycle) predicts 1241 of 1249 picks. The
   DAG edges are logged (rule 5: every node's height reproduced) and `--verify` replays the slots with a Xenon issue
-  model (section 6.2; x360_ops.cpp 981 of 1140 slots, but 40 GTA IV sources only 8096 of 26509: the load-hit-store waits are not modelled); `schedwant --want-lex` replays a region with it, and `schedwant
+  model (section 6.2; x360_ops.cpp 1,139 of 1,140 slots, 40 vector-heavy GTA IV sources 299,626 of 299,662; the replay counted 8153's repeated ready-list adds twice until 2026-12-20, which looked like unmodelled stalls); `schedwant --want-lex` replays a region with it, and `schedwant
   --asm-vs` / `--image` read the original's order with alliebyte's PowerPC aligner (section 6.3). **[C]**
 - `x360check` compiles one function and compares it with a game image word by word, relocations resolved against
   `FUN_` / `g_` placeholders (REL24, REFHI / REFLO, ADDR32). Seven small Left 4 Dead 2 functions written from
@@ -42,8 +42,10 @@ RVAs (image base 0x10b00000) unless written as VAs.
   pass and /O1 87, 0 misses; the float class (fp0 .. fp31) is checked as well: on 80 float-heavy GTA IV
   reconstruction sources compiled with this cl, 1,829 of 1,829 float picks and 2,300 of 2,300 integer picks. **[C]**
 - `realize_ppc.py` (docs/c2/realize.md "Xbox 360") realises rasim's answers with this cl and x360check's compare.
-- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, the vector class in `rasim`, the
-  load-hit-store stalls of the issue model (section 6.2), `lift2il` (x86 only).
+- The vector registers (vr0 .. vr127): decoded (`tools/ppcvmx.py`), coloured and checked by `rasim` (section 5.2;
+  2,528 of 2,528 picks on 283 GTA IV sources with this build's second vector order). **[C]**
+- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, the load-hit-store stall window of the
+  issue model (section 6.2), `lift2il` (x86 only).
 
 ## 2. Which binaries
 
@@ -159,7 +161,7 @@ and 15.00.8153):
 
 After the pick, UpdateAffectedGlobregs takes the register out of every neighbour's set, and `_UpdatePrefsBv` gives
 each uncoloured copy partner one more PREF for it (x86's loop). 8153 has one call more (0xf3e0c), which only switches
-class 5's (VMX) order. Calls clobber r3 .. r12. The register numbers are `_RegName`'s: 1 r0, 2 sp, 3 toc, 4 .. 32 =
+class 5's (VMX) order (section 5.2). Calls clobber r3 .. r12. The register numbers are `_RegName`'s: 1 r0, 2 sp, 3 toc, 4 .. 32 =
 r3 .. r31, 33 .. 64 = fp0 .. fp31. The build table carries these as `regs_model` (names, order per class, the call
 clobbers), and `regs --export` writes them into the snapshot (`regnames`, `regorder`, `regclobber`), from which
 `rasim` takes its registers (x86's when a snapshot has none).
@@ -227,6 +229,24 @@ x86 (references per block, live ranges, colouring order, interference, preferenc
 of r3 .. r12 for calls and r3 .. r10 for arguments. `realize_ppc.py` applies the answers (docs/c2/realize.md
 "Xbox 360"): blocks map to source lines through the PowerPC IL (Spillcosts' block probe logs the BB since 2026-12-20).
 
+### 5.2 The vector registers
+
+The vector class (5, vr0 .. vr127; `_RegName` 229 .. 356 here) is coloured by the same Color; port-x360-6251.md
+section 5.5 has the decoder (`tools/ppcvmx.py`), the walk, the call clobbers (vr0 .. vr63), the 128-bit rasim build
+and the measurements of both builds. What is this build's own **[C]**:
+
+- **Two orders.** Before its walk ChoosePhysReg calls a target hook (0x10bf3e0c, `ecx` = the class, `edx` = the
+  web): for class 5, when the register count `[0x10c2696c]` is 0x80, it sets `_RegOrders[5]` (0x10c304f8) to
+  0x10c2ff50 (vr0, vr13 .. vr1, vr31 .. vr14, vr63 .. vr32, vr127 .. vr64; 6251's only order) if the web's byte +6
+  (`fl6`, the `x` record of `regs --export`) has bit 0x80, else to 0x10c30158 (vr63 .. vr32 first, then vr0, vr13 ..
+  vr1, vr31 .. vr14, vr127 .. vr64). The table key `regs_model.order_alt` carries the second order and the bit;
+  `regs --export` writes it as `regorder_alt`, and rasim walks it for a web without the bit (`regset::order_for`).
+  On 283 vector-heavy GTA IV sources: 2,528 of 2,528 vector picks with it, 1,950 without (a web without the bit
+  lands in vr32 .. vr63 587 times of 644; with it in vr0 .. vr31 1,852 of 1,884).
+- **Fewer vector webs.** Some vector values never reach Color here: x360_vec.cpp's v_add has no Color pass at all,
+  and v_keep's 40 vectors (live across a call, in vr88 .. vr127 in the listing) are not webs; 102 vector pops on
+  that file against 6251's 136. Those registers are assigned elsewhere and not checked.
+
 ## 6. Scheduling
 
 Schedule (0xdba9c) runs before register allocation and again after Color, from dop2_GlobalRegAlloc, when
@@ -254,8 +274,13 @@ issue rate and slot test. **[C: read in code, checked by trace]**
 - **Issue rate** `[0x10c34ea0]`: 2, or 4 when `[0x10c35040]` and `[0x10c262ae]` are set, and 0 while a
   load-hit-store window is open (0x10c133b3 / 0x10c1331e: a load after a store to the same place waits 0x28 cycles,
   +0xf for the ops in the list 0x10c33ec0). The SchSelectInstrs hook logs the rate each cycle and the replay takes
-  it from the trace; the stall window itself is not modelled, so `--verify` matches most picks, not all (x360_ops.cpp
-  981 of 1140; o_div and o_mod's misses are stalls). On real code it is much worse: on 40 GTA IV sources (a 6251 game, compiled with 8153) 8096 of 26509 slots, almost all in waits where c2 holds a load back for a store's window while the model issues it at once, and every slot of the wait counts as a miss. Use the 8153 replay for heights, priorities and the order of regions without loads after stores. A `schedwant` replay of a perturbed DAG follows the traced rates while it still issues the traced order, then assumes 2.
+  it from the trace; the stall window itself is not modelled. `--verify` matches x360_ops.cpp's picks 1,139 of 1,140
+  (one slot-1 pick in o_loop's first cycle) and 299,626 of 299,662 on 40 vector-heavy GTA IV sources (heights
+  81,006 of 81,006; static priorities 80,886 of 81,006). Until 2026-12-20 the replay read 981 of 1,140 and, on 40
+  GTA IV sources, 8,096 of 26,509, blamed on stalls: 8153 logs a node's ready-list add more than once inside one
+  select, the replay kept one entry per add and removed one at the issue, and the stale copy was "picked" in every
+  later cycle. A `schedwant` replay of a perturbed DAG follows the traced rates while it still issues the traced
+  order, then assumes 2 (its ready set comes from the DAG, so the double add never reached it).
 
 ### 6.3 The original's order: the PowerPC aligner (by alliebyte)
 
@@ -301,8 +326,7 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
   registers and addresses its frame from r1, so the roles need their own reading, not new addresses.
 - `icount`, `loadcse`, `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a PowerPC
   alignment (x360check has the word compare) come first. `realize` has its PowerPC tool, `realize_ppc.py`.
-- The vector class (5, vr0 .. vr127) in `rasim`: 128 registers do not fit the model's 64-bit register masks.
 - The issue model's load-hit-store stall window (section 6.2): the rate is read from the trace, not predicted, so a
-  `schedwant` replay on 8153 is exact only in regions without stalls.
+  `schedwant` replay of a changed DAG on 8153 assumes rate 2 once it leaves the traced order.
 - `lift2il` / `il2c_lift`: x86 only. `x360check` is the comparison half of a PowerPC lifter.
 - The c2s compile server has no Xbox toolchain: traced compiles of this build run locally under wine.

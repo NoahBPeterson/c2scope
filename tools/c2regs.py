@@ -368,17 +368,19 @@ def _bits(base, lo, hi):
     return [base + i for i in range(64) if w >> i & 1]
 
 
-# A build whose registers pass 64 (Xbox 360: fp0 .. fp31 are 33 .. 64) logs the avail set's second SBV chunk too:
-# {regs hook index: position of its base, lo, hi} (table key regs_avail2).
-AVAIL2 = {int(k): o for k, o in (c2trace.c2build.get("regs_avail2") or {}).items()}
+# A build whose registers pass 64 (Xbox 360: fp0 .. fp31 are 33 .. 64, vr0 .. vr127 228 .. 355) logs the avail set's
+# next SBV chunks too: {regs hook index: [position of each later chunk's base, lo, hi]} (table key regs_avail2; an int
+# is one later chunk). The vector class spans three chunks (192, 256, 320).
+AVAIL2 = {int(k): (o if isinstance(o, list) else [o]) for k, o in (c2trace.c2build.get("regs_avail2") or {}).items()}
 
 
 def _avail(hk, v):
-    """The avail set logged at regs hook hk (its first chunk at v[2:5], a second one where AVAIL2 says)."""
-    out = _bits(*v[2:5])
-    o = AVAIL2.get(hk)
-    if o is not None and len(v) >= o + 3 and v[o] != v[2]:
-        out += [r for r in _bits(*v[o:o + 3]) if r not in out]
+    """The avail set logged at regs hook hk (its first chunk at v[2:5], the later ones where AVAIL2 says)."""
+    out, seen = _bits(*v[2:5]), {v[2]}
+    for o in AVAIL2.get(hk, ()):
+        if len(v) >= o + 3 and v[o] not in seen:
+            seen.add(v[o])
+            out += [r for r in _bits(*v[o:o + 3]) if r not in out]
     return out
 
 
@@ -881,6 +883,10 @@ def export(fn):
         if REGMODEL:                       # another target's colouring order per class (rasim: x86's when absent)
             snap["regorder"] = {k: list(v) for k, v in REGMODEL["order"].items()}
             snap["regclobber"] = list(REGMODEL.get("clobber", []))   # the registers a call overwrites
+            if REGMODEL.get("order_alt"):
+                # 8153's vector class: ChoosePhysReg's target hook (0x10bf3e0c) gives a web whose GLOBREG byte +6
+                # (fl6) has none of the bits fl6_clear this order instead (vr63 .. vr32 first); docs/c2/port-x360.md 5.2
+                snap["regorder_alt"] = {k: dict(v) for k, v in REGMODEL["order_alt"].items()}
         for e in snap["inserts"] + snap["pref_events"]:
             e["after_pop"] -= nfp
     if fn.get("dec") is not None or any("x" in r for r in fn["rows"]):

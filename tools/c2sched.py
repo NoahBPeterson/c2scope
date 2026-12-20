@@ -375,7 +375,8 @@ def simulate_xenon(funcs, verbose=False):
                 j = i + 1
                 mid = []
                 while j < len(ev) and ev[j][0] == "add":
-                    if ev[j][1] and ev[j][1] not in added:
+                    # 8153 logs a node's add more than once in one select: one ready-list entry each
+                    if ev[j][1] and ev[j][1] not in added and ev[j][1] not in mid:
                         mid.append(ev[j][1])
                     j += 1
                 picks = [t for t in (ev[j][2] if j < len(ev) and ev[j][0] == "iss" else []) if t]
