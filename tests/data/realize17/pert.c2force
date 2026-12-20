@@ -1,0 +1,5 @@
+# c2force directives (hand-written in derive17's format) that turn pert.cpp's pr2 into orig.cpp's registers
+reg ?pr2@@YAHPEAHHH@Z p rdi
+reg ?pr2@@YAHPEAHHH@Z s rsi
+reg ?pr2@@YAHPEAHHH@Z q r14
+reg ?pr2@@YAHPEAHHH@Z t r15

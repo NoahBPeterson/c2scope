@@ -4650,6 +4650,16 @@ def x64_mine_pairs_tests():
           (bool(re.search(r"^  pr\d+\s+code \d+ regs \d+  rdiff 0 bdiff 0  pred ok ", r.stdout, re.M)),
            "FOUND (pair search)" in r.stdout), (True, True))
 
+    # realize --from-c2force (realize.md "--from-c2force"): the reg lines of a c2force file as the wanted registers
+    r = subprocess.run(rz + ["edit", os.path.join(RZ, "pert.cpp"), "--func", "pr2", "--from-c2force",
+                             os.path.join(RZ, "pert.c2force"), "--constructs", "swap,split", "--asm-vs", orig,
+                             "--keep", os.path.join(d, "k2"), "--", "/O2", "/EHsc"], capture_output=True, text=True,
+                       cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("realize --from-c2force x64: the directive file's reg lines are the wants; the pair search finds bdiff 0",
+          ("wants p=rdi,s=rsi,q=r14,t=r15" in r.stdout, "FOUND (pair search)" in r.stdout), (True, True))
+
 
 x64_mine_pairs_tests()
 
@@ -4674,6 +4684,45 @@ def x64_merges_tests():
 
 
 x64_merges_tests()
+
+
+def addrwhy17_tests():
+    """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
+    priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each
+    against our own listing with base and index exchanged (verdict swap)."""
+    if not X64:
+        skip("addrwhy x64: base / index decisions", "x64 builds only (C2_BUILD=17.00)")
+        return
+    D = os.path.join(HERE, "tests", "data", "addr17")
+    aw = [sys.executable, os.path.join(HERE, "tools", "addrwhy.py")]
+    d = tempfile.mkdtemp(prefix="aw17_")
+    out = {}
+    for name, a_, b_ in (("scaled", "[rax + rcx*8]", "[rcx + rax*8]"), ("unscaled", "[rdi + rdx + 0x10]",
+                                                                        "[rdx + rdi + 0x10]")):
+        k = os.path.join(d, name)
+        r = subprocess.run(aw + [os.path.join(D, name + ".cpp"), "--func", "f1", "--keep", k, "--no-sorts", "--",
+                                 "/O2", "/GS-", "/MD", "/GR"], capture_output=True, text=True, cwd=HERE)
+        txt = open(os.path.join(k, "ours.s")).read()
+        sw = os.path.join(d, name + "_orig.s")
+        open(sw, "w").write(txt.replace(a_, b_))
+        r = subprocess.run(aw + [os.path.join(D, name + ".cpp"), "--func", "f1", "--asm-vs", sw, "--keep", k, "--",
+                                 "/O2", "/GS-", "/MD", "/GR"], capture_output=True, text=True, cwd=HERE)
+        if VERBOSE:
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        out[name] = r.stdout
+    s_ = out["scaled"]
+    check("addrwhy x64 scaled: NColor decides; the base (shorter range) is processed first and takes rax",
+          (bool(re.search(r"\[swap\]", s_)), "decision: NColor" in s_,
+           bool(re.search(r"^  base  \S+\s+local, .*-> rax$", s_, re.M)),
+           bool(re.search(r"^  index \S+\s+local, .*-> rcx$", s_, re.M))), (True, True, True, True))
+    u = out["unscaled"]
+    check("addrwhy x64 unscaled: the folded OPADD's sort K25 decides (swap line), the load operand's address is codegen's",
+          (bool(re.search(r"cmp dword ptr \[rdi \+ rdx \+ 0x10\], 0\n.*\[swap\]", u)),
+           bool(re.search(r"^    c2force \(oracle, not a match\): `swap \S+ 25`", u, re.M)),
+           bool(re.search(r"^  K 20 line 7 OPADD memory", u, re.M))), (True, True, True))
+
+
+addrwhy17_tests()
 
 
 def c2force_x64_tests():
@@ -4814,8 +4863,10 @@ def opsites17_tests():
           bool(re.search(r"^10/10 sites .*swap:b,a swap:y,x", out, re.M)), True)
     # the SWAP probe: x64 (SSE registers) and 14.00 (x87; operands held on the stack are reported, not read)
     # (17.00: since e0e6ca3 compare pairs a subtree by its weight tree, so one more verdict of acc3 and iacc is paired)
-    for build, tag, cases in (("17.00", "probe17", (("acc2", (1, 0), "1/1", "swap:t,s"),
-                                                     ("acc3", (9, 0), "2/2", "swap:t,s"),
+    # (17.00, 2026-12-20: 4 more each in acc2 / acc3, all right: x64 folded addresses are paired by the instruction's
+    # codegen tuple since NColor renumbers the temps, symkeys.md 14.2)
+    for build, tag, cases in (("17.00", "probe17", (("acc2", (5, 0), "1/1", "swap:t,s"),
+                                                     ("acc3", (13, 0), "2/2", "swap:t,s"),
                                                      ("iacc", (3, 0), "2/2", "swap:v,u"))),
                               # 14.00: one more verdict each since an OPADD folded into an address is read off its
                               # SIB pair (opsites.fold_addresses, c2force.md "Address-folded adds")

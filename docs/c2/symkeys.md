@@ -1300,7 +1300,7 @@ differ; levers from the listing alone):
 | zlib adler32 vs s2 declared before s1 | 17.00 | 1 (1 + 0) | 0 | 0 of 17 | nothing to do: the 17 flips are `s2 += s1` / `s1 += buf[i]` (forced); the code differs only in registers |
 | symkeys17_levers kdead, kparams (no order changes) | 17.00 | 5 (5 + 0) | 0 | - | - |
 | symkeys17_levers kx87 (two added parameters move s to the stack) | 17.00 | 0 | 0 | 0 of 1 | the flip is a memory operand; s's value differs (unpaired) |
-| tests/data/opsites/opsites_probe.cpp base vs SWAP: acc2, acc3, iacc | 17.00 | 1, 8, 2 | 0 | 1/1, 2/2, 2/2 | `swap:t,s`, `swap:t,s`, `swap:v,u` first |
+| tests/data/opsites/opsites_probe.cpp base vs SWAP: acc2, acc3, iacc | 17.00 | 5, 13, 3 (folded addresses read since 2026-12-20; before 1, 9, 3) | 0 | 1/1, 2/2, 2/2 | `swap:t,s`, `swap:t,s`, `swap:v,u` first |
 | the same | 14.00 | 11, 12, 2 | 0 | 1/1, 1/2, 2/2 | the same, first |
 | the same | 15.00 | 11, 12, 2 | 0 | 1/1, 1/2, 2/2 | |
 | the same | 13.10 | 6, 12, 2 | 0 | 0/1, 0/2, 2/2 | (acc2's product: loop-carried x87 operands, hidden) |
@@ -1366,3 +1366,58 @@ singles, which on a large function are edits that change nothing (jp18: 308 of 3
 fix whose first edit alone breaks read orders is not combined; one fix was needed in levers itself, in Python and in
 the Rust engine: two `swap:` edits were never combined (the "same edit with another n" filter took `swap` for the
 edit's stem), so `swap:b,a swap:y,x` could not be found (tests/symkeys_rs_diff.py 162/162 after it).
+
+## 14. Base and index of an x64 address (`tools/addrwhy.py`, cl 17.00, 2026-12-20)
+
+Which register is the base and which the index of `[A + B*s + d]` is decided in two different places, and which one
+depends on the scale. `addrwhy.py` names the decision for every two-register address of a function and the lines that
+would flip it:
+
+```sh
+uv run tools/addrwhy.py SRC --func F [--asm-vs ORIG.s] [--at +0x6d,..] [--no-sorts] [--keep DIR] --c2 17.00 -- FLAGS
+```
+
+Per address: our instruction, the original's at the same place (registers masked alignment; verdict `same`, `swap`
+or other registers), the decision, the values behind base and index, the c2force line(s) that force the other choice
+(an oracle, not a match) and the source levers. `DIR/ours.s` is our listing in ORIG.s form.
+
+### 14.1 Scaled index (`[rcx + rax*8]`): NColor's local priority [C]
+
+Codegen puts the scaled value in the index, always; the registers are NColor's (ncolor.md). In the common shape
+(a member array read through an accessor: `mov rcx,[r15]; movzx eax,r12w; mov rbp,[rcx+rax*8]`) both values are
+local candidates of one block: the zero-extended index (`OPCONVERT t85 <- i`) and the loaded base pointer, which is
+materialised (an OPLOAD) right before its consumer, i.e. after the convert. A local's priority is
+nTuples - (last - first), so the base, one tuple long, comes before the index (two tuples) and takes the first free
+register of rax rcx rdx ..: ours `[rax + rcx*8]`. Fallout 4's `[rcx + rax*8]`
+(ConvertBSDynamicTriShapeToBSTriShape +0x6c0) needs the base's range to be the longer one.
+
+Traced on tests/data/addr17/scaled.cpp (`ncolsim why`: "rax held by t202 ... lever: t202 processed before t85";
+`c2force --force reg:t202=rcx --force reg:t85=rax` gives the original's instruction, 3 edits). About 30 code-neutral
+spellings change nothing: argument orders, casts, an accessor or not, `i[data]`, `*(data + i)`, uint64 / int indices,
+the index copied into a 64-bit local before or after the lock. What flips it changes code as well: a later use of
+the base pointer (`if (!d) e = 0;`), an equal-arms test on the base (`if ((__int64)d & 1) return e; return e;`, 101
+of 103 lines different in the kit-header version), an explicit unlock in both arms. No code-neutral lever is known
+[I: the game's source probably reads the array pointer for something else after the load].
+
+### 14.2 Unscaled index (`[rdx + rdi + 0x10]`): the sort of the folded OPADD [C]
+
+An add folded into the address is ordered by OptLeftWeightTree in pass 2 (section 13's `sib` sites): the operand
+sorted first is the base. With two value-numbering temporaries the weight's low half is the hash, 64 * key mod
+65536, so the later-made temp sorts after the earlier one. Keys are creation order: the optimiser's walk, then the
+assignment tail, then later phases; the loop phase's induction values come last. On tests/data/addr17/unscaled.cpp
+(TESQuest::FillAliases' shape, `aliases[i].fill` in a loop): K25 sorts `$o194` (the IV `i*24`, key 224) before `$o131`
+(the aliases pointer, key 190): ours `[rdi + rdx + 0x10]`, the game's `[rdx + rdi + 0x10]` (+0x167). `swap F 25` gives
+the game's instruction (2 rows). `symkeys levers --site '11:$o131>$o194'` finds nothing: a key added before both
+shifts both. The hash wraps: a temp whose key passes 1024 hashes below one made just before the boundary
+(`symkeys whatif add:hash@$o100:800` predicts the flip here). In a function the size of the game's (2,324 bytes) the
+order is set by where the two keys fall modulo 1024, not by which was made first [C on the synthetic, I on the game].
+
+An OPADD with a load operand (`forms[i]`: `mov r15, [r14 + rax]`) is no sort: codegen puts the load in the index of
+a 4- or 8-byte mov (section 13 `memory`; addrwhy prints the sort's row with that status).
+
+Before this, opsites read no x64 folded address: NColor renumbers temps after codegen, so the final IL's
+`[rdi=t218+rdx=t220]` never matched the codegen IL's `[t224+t190]`; it now matches by the instruction's codegen tuple
+(`K 25 ... swap ours: $o194 (key 224), $o131 (key 190)`, the sort row of a former `n-ary ... 0 sites`).
+
+Tests: `addrwhy17_tests` (tests/run_tests.py, C2_BUILD=17.00): both fixtures against our own listing with base and
+index exchanged.

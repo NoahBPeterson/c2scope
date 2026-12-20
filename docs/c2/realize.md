@@ -902,6 +902,23 @@ names (`ncolsim.regs_as`: a temporary is matched by its defining tuple). need() 
 lifetimes tied to one register with preference windows (the index orders that register's window list), and
 predict rebuilds the lists for index edits. tests/data/ncol_temp/late.cpp: FOUND by a declaration swap, bdiff 0.
 
+### `--from-c2force FILE`: a forced derive back to source (2026-12-20)
+
+`realize.py edit SRC --func F --from-c2force F.c2force --asm-vs ORIG.s --c2 17.00 -- FLAGS` reads a c2force /
+derive17 directive file and runs the `--from-ncol` pipeline on it: `reg FUNC VAR[#k] REG` lines are the wanted
+registers (`ptr$1` is the source's `ptr`; a second web of one name wanting another register is listed and left out),
+`prio FUNC V before:W` / `after:W` lines a lifetime-index answer `before:V:W` tried before need()'s, and the other
+kinds are listed with the tool that explains them (`order`: schedwant, `swap`: symkeys levers / addrwhy, `slot`:
+slotwant). `--want-regs` adds to or overrides the file's wants.
+
+Fallout 4 (cl 17.00 x64): the eight smallest records of f4decomp's c2force-equivalent set with `reg` lines (2 or 3
+each), against the game's code, 30 compiles each at most: 2 FOUND, stock matches checked with f4check (match):
+0x140f6b920 and 0x140b32870, each by `bucket:V=aggr` realised as `box`: the variable held in a one-member struct
+(`struct { unsigned int v; } value3;`), which NColor colours as an aggregate. 6 not found: need()'s answers were
+`prio:V=N` (no construct realises a priority directly: a local's priority is its range length, a global's its
+weighted appearances) or `+app` units none of the constructs realised. tests: `realize --from-c2force x64`
+(realize17/pert.c2force: the pair search finds both declaration swaps, bdiff 0).
+
 ### `pairs` and the pair search on x64 (2026-11-22)
 
 `realize.py pairs PROBES.cpp -- FLAGS` works on x64: one compile of the probe file with ncolsim's hooks (every
