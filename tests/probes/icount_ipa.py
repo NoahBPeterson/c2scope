@@ -6,7 +6,8 @@ import json, os, subprocess, sys, tempfile
 
 
 def icount_ipa_tests():
-    why = lacking("gopt") or ("x64 builds: not probed" if X64 else None)
+    why = lacking("gopt") or ("x64 builds: not probed" if X64 else None) or \
+        ("VC6's cl has no __declspec(noinline), which the probe's callees need" if BUILD == "13.00.9044" else None)
     if why:
         skip("icount ipa: callee-summary hint (5 checks)", why)
         return
