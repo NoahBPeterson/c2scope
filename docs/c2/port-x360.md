@@ -21,7 +21,9 @@ RVAs (image base 0x10b00000) unless written as VAs.
   **[C]**
 - `c2sched` reports the list scheduler per region (DAG data, issue cycle; two instructions per cycle: Xenon's dual
   issue). On zlib inflate_table the static priority rule holds for 1786 of 1786 nodes with this build's row, and the
-  simple selection rule (max (prio, −lex) among ready nodes with est ≤ cycle) predicts 1241 of 1249 picks. **[C]**
+  simple selection rule (max (prio, −lex) among ready nodes with est ≤ cycle) predicts 1241 of 1249 picks. The
+  DAG edges are logged (rule 5: every node's height reproduced) and `--verify` replays the slots with a Xenon issue
+  model (section 6.2; x360_ops.cpp 981 of 1140 slots, but 40 GTA IV sources only 8096 of 26509: the load-hit-store waits are not modelled); `schedwant --want-lex` replays a region with it. **[C]**
 - `x360check` compiles one function and compares it with a game image word by word, relocations resolved against
   `FUN_` / `g_` placeholders (REL24, REFHI / REFLO, ADDR32). Seven small Left 4 Dead 2 functions written from
   their code match (engine_360: leaf stores and a global's address, then calls: a call and a virtual call through
@@ -32,8 +34,8 @@ RVAs (image base 0x10b00000) unless written as VAs.
 - `symkeys` replays every symbol key (27,233 of 27,233 on o_loop and 7 zlib functions) and lists the commutative
   operand sorts (`sites`): two allocators, five pools, SymInit's frame key (section 6.1). **[C]**
 - Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, `regs --why` neighbour /
-  preference events (ChoosePhysReg's inputs: 13..17), the scheduler's DAG-edge probe (rule 5), a Xenon issue model
-  for `c2sched --verify` rule 7, `lift2il` (x86 only).
+  preference events (ChoosePhysReg's inputs: 13..17), the load-hit-store stalls of the issue model (section 6.2),
+  `schedwant --asm-vs`, `lift2il` (x86 only).
 
 ## 2. Which binaries
 
@@ -143,7 +145,26 @@ fields: DAGNODE prio +0x38 (x86 +0x2c), sort key +0x3c (+0x30), height +0x48 (+0
 the row at `[0x10c69cac]`, read at runtime: B −1, height 13, nsucc 8, C −1, −2, L 10, x87 store 0
 (`sched_hwt`). SchSelectInstrs takes the cycle as its argument and returns how many it issued (two per cycle at
 most: Xenon's dual issue). Latencies: OpSchedInfo word 2 is an instruction class 0..10, and a class × class
-matrix at 0x10c340b8 gives producer → consumer latencies (not modelled yet).
+matrix at 0x10c340b8 gives producer → consumer latencies; they are logged per edge (6.2), not predicted.
+
+### 6.2 The DAG edges and the issue model
+
+The 14.00.6251 port (port-x360-6251.md 5.1) has the full description; 8153 has the same edge layout and a different
+issue rate and slot test. **[C: read in code, checked by trace]**
+
+- **Edge probe** `10bdb565` (in SchComputeStaticPriority 0xdb52b, the height loop; the same instruction pair as
+  6251's d0989 and x86 15.00's 511d9ea1, found with `tools/x360/portmatch.py`): from, to, latency, type. Height = 1 +
+  max(successor height + edge latency) holds for every node (x360_ops.cpp 392 of 392; 40 GTA IV sources 9010 of 9010). There is no
+  producer latency: `c2sched --verify` prints each type's latencies as `latN`.
+- **Units** as on 6251 (OpSchedInfo's second table `[0x10c69cb0]` = 0x10b1a478: word 2 the unit, word 1 the cost;
+  unit count 0x10c33e7c, capacities 0x10c33e80). The slot callback (0x10c13921) differs: unit 0 (pseudo-ops) always
+  passes, at most two nodes of nonzero units a cycle, and a unit is available when its busy count is <= 0
+  (0x10c13393).
+- **Issue rate** `[0x10c34ea0]`: 2, or 4 when `[0x10c35040]` and `[0x10c262ae]` are set, and 0 while a
+  load-hit-store window is open (0x10c133b3 / 0x10c1331e: a load after a store to the same place waits 0x28 cycles,
+  +0xf for the ops in the list 0x10c33ec0). The SchSelectInstrs hook logs the rate each cycle and the replay takes
+  it from the trace; the stall window itself is not modelled, so `--verify` matches most picks, not all (x360_ops.cpp
+  981 of 1140; o_div and o_mod's misses are stalls). On real code it is much worse: on 40 GTA IV sources (a 6251 game, compiled with 8153) 8096 of 26509 slots, almost all in waits where c2 holds a load back for a store's window while the model issues it at once, and every slot of the wait counts as a miss. Use the 8153 replay for heights, priorities and the order of regions without loads after stores. A `schedwant` replay of a perturbed DAG follows the traced rates while it still issues the traced order, then assumes 2.
 
 ### 6.1 Symbol keys
 
@@ -175,7 +196,9 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
   registers and addresses its frame from r1, so the roles need their own reading, not new addresses.
 - `icount`, `loadcse`, `realize`, `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a
   PowerPC alignment (x360check has the word compare) come first.
-- ChoosePhysReg's inputs for `rasim`'s register-choice model (x86 events 13..17), the DAG-edge probe (c2sched rule
-  5), a Xenon issue model (rule 7 with units: the P6 model matches 1235 of 1760 picks, by chance).
+- ChoosePhysReg's inputs for `rasim`'s register-choice model (x86 events 13..17).
+- The issue model's load-hit-store stall window (section 6.2): the rate is read from the trace, not predicted, so a
+  `schedwant` replay on 8153 is exact only in regions without stalls. `schedwant --asm-vs` (it matches an x86
+  listing): give the original's order with `--want-lex`.
 - `lift2il` / `il2c_lift`: x86 only. `x360check` is the comparison half of a PowerPC lifter.
 - The c2s compile server has no Xbox toolchain: traced compiles of this build run locally under wine.

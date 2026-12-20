@@ -77,7 +77,9 @@ def parse(log, funcpat):
         elif hk == 5:
             if pend_edges is None:
                 pend_edges = []
-            a, b, lat, typ, plat = [int(x, 16) if x != "?" else 0 for x in v[:5]]
+            # from, to, latency word (+0x16 above it), type, producer latency; the Xbox 360 tables log the first
+            # four (their latencies come from a class x class matrix, not a per-node field): plat 0
+            a, b, lat, typ, plat = ([int(x, 16) if x != "?" else 0 for x in v[:5]] + [0] * 5)[:5]
             pend_edges.append((a, b, lat & 0xffff, typ, plat & 0xff, lat >> 16 & 0xff))
         elif hk == 6:
             # 13.00.9044 only: the edge's break kind after SchComputeStaticPriority's marking pass (the hk-5 probe
@@ -91,15 +93,19 @@ def parse(log, funcpat):
             if pend_marks:
                 edges = [(a, b, lat, typ, plat, pend_marks.get((a, b), eb)) for a, b, lat, typ, plat, eb in edges]
             region = dict(nodes={}, issue=[], ready=[], events=[], edges=edges)
+            sel_cyc = None                                    # (a stale cycle of the last region otherwise)
             pend_edges = pend_marks = None
             cur[3].append(region)
         elif hk == 2 and region is not None and READY:     # a build table's own field layout (sched_ready)
             d = dict(zip(READY, [int(x, 16) if x != "?" else 0 for x in v]))
             t = d.get("t", 0)
+            first = region["nodes"].get(t, {}).get("rdy")
             region["nodes"][t] = dict(prio=d.get("prio", 0), ht=d.get("ht", 0) & 0xffff, lex=d.get("lex", 0) & 0xffff,
                                       ns=d.get("ns", 0) & 0xffff, np=d.get("np", 0) & 0xffff, fl=d.get("fl", 0) & 0xff,
                                       est=d.get("est", 0), rdy=sel_cyc if sel_cyc is not None else d.get("cyc", 0),
                                       lat=d.get("lat", 0) & 0xff, unit=d.get("unit", 0), op=d.get("op", 0))
+            if first is not None:              # re-added (the Xbox scheduler re-sorts its list every cycle)
+                region["nodes"][t]["rdy"] = first
             region["ready"].append(t)
             region["events"].append(("add", t))
         elif hk == 2 and region is not None:
@@ -114,6 +120,8 @@ def parse(log, funcpat):
             region["events"].append(("sel", int(v[0], 16)))
             if CYC_ENTRY:
                 sel_cyc = int(v[0], 16)
+                if len(v) > 1 and v[1] != "?":      # the Xbox 360 tables: this cycle's issue rate (a word)
+                    region.setdefault("rates", {})[sel_cyc] = int(v[1], 16) & 0xffff
         elif hk == 3 and ev == "X" and region is not None:
             n = int(v[0], 16)
             if CYC_ENTRY:                            # the cycle is SchSelectInstrs' argument (Xbox 360), not a global
@@ -195,6 +203,7 @@ def verify(funcs, verbose=False):
                             nbad_noest += 1
                     issued.update(e[2])
     nh = nbad_h = 0
+    XENON_LOG = c2trace.c2build.get("sched_model") == "xenon"     # edges logged without a producer latency
     from collections import Counter
     lat_by_type = Counter()
     for name, pre, post, regions in funcs:
@@ -204,8 +213,8 @@ def verify(funcs, verbose=False):
             succ = {}
             for a, b, lat, typ, plat, eb in r["edges"]:
                 succ.setdefault(a, []).append((b, lat))
-                lat_by_type[("type %x" % typ, "0" if lat == 0 else "=prod" if lat == plat else
-                             "prod%+d" % (lat - plat))] += 1
+                lat_by_type[("type %x" % typ, "0" if lat == 0 else "lat%d" % lat if XENON_LOG else
+                             "=prod" if lat == plat else "prod%+d" % (lat - plat))] += 1
             for t, n in N.items():
                 if not t or t not in succ:
                     continue
@@ -217,7 +226,8 @@ def verify(funcs, verbose=False):
                         print("HT   %s r%d lex %d: ht %d want %d  %s" % (name, k, n["lex"], n["ht"], want,
                                                                     short(txt.get(t, "?"))))
     print("rule 5 (height = 1 + max(succ height + edge latency)): %d of %d nodes match" % (nh - nbad_h, nh))
-    print("edge latency by dep type (0 / = producer latency / other):")
+    print("edge latency by dep type (0 / latN: the edge's own latency, no producer latency on Xbox 360)" if XENON_LOG
+          else "edge latency by dep type (0 / = producer latency / other):")
     for ty in sorted({a for a, b in lat_by_type}):
         print("   %-12s %s" % (ty, "  ".join("%s:%d" % (b, c) for (a, b), c in sorted(lat_by_type.items()) if a == ty)))
     print("rule 6 (static priority): %d of %d nodes match" % (np_ - nbad_p, np_))
@@ -245,7 +255,167 @@ def op_cost(op):
 def simulate_check(funcs, verbose=False):
     if c2trace.c2build.get("sched_model") == "p5":
         return simulate_p5(funcs, verbose)
+    if c2trace.c2build.get("sched_model") == "xenon":
+        return simulate_xenon(funcs, verbose)
     return simulate_p6(funcs, verbose)
+
+
+class Xenon:
+    """The Xbox 360 back ends' issue model (table key sched_xenon; docs/c2/port-x360-6251.md 5.1, port-x360.md 6.2).
+    SchSelectInstrs fills up to `rate` slots per cycle (2; 8153: 4 under a flag, 0 in a load-hit-store stall; hook 3
+    logs each cycle's rate at its entry). Each slot walks the ready list, sorted by the dynamic priority (descending; ties: the lower lex),
+    and takes the first node that (1) its unit test passes: 6251 (callback 0x109023c2): no node of the same unit in an
+    earlier slot of this cycle, and the unit free: busy < cap or cap > the region's issues on that unit so far (or a
+    unit number past the table); 8153 (0x10c13921): unit 0 always passes, else not the unit of an earlier slot, fewer
+    than 2 earlier slots with a unit, and busy <= 0; (2) est <= cycle + max(busy[unit], 0). The unit is OpSchedInfo's
+    third word (the node's +0x4c), the cost its second; an issue sets busy = max(busy, 0) + cost once the cycle's
+    picks are made, every cycle subtracts 1 from every unit. The dynamic priority, set at each SchSelectInstrs entry:
+    the static priority, plus (for a node whose est <= cycle) 7 when its unit's busy <= 0, (6 - busy) >> 1 up to busy
+    12, 0 above, shifted by the priority row's 8th entry (0 on both builds). A successor's est becomes the issuing
+    cycle + max(busy[unit], 0) + the edge latency."""
+
+    def __init__(self):
+        import struct
+        from image import Image
+        t = c2trace.c2build.get("sched_xenon")
+        im = Image("c2")
+        self.variant = t.get("variant", "6251")
+        self.nunits = struct.unpack("<h", im.read(int(t["units"], 16), 2))[0]
+        self.caps = [struct.unpack("<h", im.read(int(t["caps"], 16) + 4 * u, 2))[0] for u in range(self.nunits)]
+        self.rows = int(t["rows"], 16)
+        tab = im.read(int(t["optab"], 16), 12 * self.rows)
+        self.tab = [struct.unpack_from("<iii", tab, 12 * k) for k in range(self.rows)]
+        self.bonus_shift = int(t.get("bonus_shift", 0))
+
+    def unit(self, op):
+        return self.tab[op][2] if 0 < op < self.rows else 0
+
+    def cost(self, op):
+        return self.tab[op][1] if 0 < op < self.rows else None      # None: no busy update (pseudo-ops)
+
+    def bonus(self, b):
+        c = 7 if b <= 0 else 0 if b > 12 else (6 - b) >> 1
+        return _sh(c, self.bonus_shift)
+
+    def slot_ok(self, u, used, busy, count):
+        """Does unit u pass the slot test, given the units of this cycle's earlier picks?"""
+        if self.variant == "8153":
+            if u == 0:
+                return True
+            if u in used or sum(1 for x in used if x) >= 2:
+                return False
+            return busy.get(u, 0) <= 0 or u > self.nunits
+        if u in used:
+            return False
+        cap = self.caps[u] if u < self.nunits else 0
+        return busy.get(u, 0) < cap or cap > count.get(u, 0) or u > self.nunits
+
+
+_XENON = None
+
+
+def xenon():
+    global _XENON
+    if _XENON is None:
+        _XENON = Xenon()
+    return _XENON
+
+
+def simulate_xenon(funcs, verbose=False):
+    """Replay every pick (both slots) of each traced cycle with the Xenon model (class Xenon), on the trace's ready
+    lists: a node is in the walk of a cycle once its first add precedes the cycle's select, or, added during the
+    select, from the slot after the one that issued its last predecessor. est is the traced first est of a node with
+    no predecessor in the region, else the latest of its issued predecessors' cycle + max(busy, 0) + edge latency.
+    A slot the trace leaves empty counts as a pick of nothing. -> (matching picks, picks)"""
+    X = xenon()
+    n = bad = 0
+    for name, pre, post, regions in funcs:
+        for k, r in enumerate(regions):
+            N = r["nodes"]
+            preds, lat_in = {}, {}
+            for a, b, lat, typ, plat, eb in r["edges"]:
+                if a and b and a in N and b in N:
+                    preds.setdefault(b, set()).add(a)
+                    lat_in.setdefault(b, []).append((a, lat))
+            busy, count, ready, issued, beff = {u: 0 for u in range(X.nunits)}, {}, [], {}, {}
+            added, cyc, i = set(), None, 0
+            ev = r["events"]
+            while i < len(ev):
+                e = ev[i]
+                if e[0] == "add":
+                    if e[1] not in added and e[1]:
+                        added.add(e[1])
+                        ready.append(e[1])
+                    i += 1
+                    continue
+                if e[0] != "sel":
+                    i += 1
+                    continue
+                c = e[1]
+                if cyc is not None:
+                    for _ in range(c - cyc):
+                        busy = {u: b - 1 for u, b in busy.items()}
+                cyc = c
+                j = i + 1
+                mid = []
+                while j < len(ev) and ev[j][0] == "add":
+                    if ev[j][1] and ev[j][1] not in added:
+                        mid.append(ev[j][1])
+                    j += 1
+                picks = [t for t in (ev[j][2] if j < len(ev) and ev[j][0] == "iss" else []) if t]
+                for t in mid:
+                    added.add(t)
+                slot_of = {t: s for s, t in enumerate(picks)}
+
+                def est(x):
+                    ps = [issued[a] + beff[a] + lat for a, lat in lat_in.get(x, ()) if a in issued]
+                    return max(ps) if ps else N[x]["est"]
+
+                dyn = {}
+                for x in ready:
+                    dyn[x] = N[x]["prio"] + (X.bonus(busy.get(X.unit(N[x]["op"]), 0)) if est(x) <= cyc else 0)
+                used, done = [], set()
+                rate = r.get("rates", {}).get(cyc, 2)
+                for s in range(min(len(picks) + 1, rate)):
+                    pool = [x for x in ready if x not in done]
+                    pool += [x for x in mid if x not in done and
+                             max([slot_of.get(p, -1) for p in preds.get(x, ())] or [-1]) < s]
+                    pool.sort(key=lambda x: (-dyn.get(x, N[x]["prio"]), N[x]["lex"]))
+                    best = None
+                    for x in pool:
+                        u = X.unit(N[x]["op"])
+                        if not X.slot_ok(u, used, busy, count):
+                            continue
+                        if est(x) <= cyc + max(busy.get(u, 0), 0):
+                            best = x
+                            break
+                    want = picks[s] if s < len(picks) else None
+                    n += 1
+                    if best != want:
+                        bad += 1
+                        if verbose:
+                            print("SIM  %s r%d cyc %d slot %d: issued %s, model says %s" % (
+                                name, k, cyc, s, "lex %d (prio %x)" % (N[want]["lex"], N[want]["prio"]) if want
+                                else "nothing", "lex %d (prio %x)" % (N[best]["lex"], N[best]["prio"]) if best
+                                else "nothing"))
+                    if want is None:
+                        break
+                    u = X.unit(N[want]["op"])
+                    used.append(u)
+                    done.add(want)
+                    issued[want] = cyc
+                    beff[want] = max(busy.get(u, 0), 0)
+                for t in picks:
+                    if t in ready:
+                        ready.remove(t)
+                    cst = X.cost(N[t]["op"])
+                    if cst is not None:
+                        u = X.unit(N[t]["op"])
+                        busy[u] = max(busy.get(u, 0), 0) + cst
+                        count[u] = count.get(u, 0) + 1
+                ready += [t for t in mid if t not in done]
+                i = j + 1
+    return n - bad, n
 
 
 def _p5_pairable(f, s):
@@ -500,12 +670,15 @@ def report(funcs, show_all=False):
 # parse, verify and report run in Rust when tools/c2rs/target/release/c2scope is built: the same output
 # (tests/sched_rs_diff.py diffs the two on every kept trace). C2SCOPE_PY=1 keeps the Python code. The build's
 # parameters go in a file (the OpSchedInfo rows are read from the c2 image here). A change to parse, verify,
-# simulate_p5 / p6 or report must be made in tools/c2rs/crates/sched/src/c2sched.rs too.
+# simulate_p5 / p6 or report must be made in tools/c2rs/crates/sched/src/c2sched.rs too. The Xbox 360 builds
+# (sched_model xenon: per-cycle rates, re-adds, 4-field edges, simulate_xenon) run in Python only.
 RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
 
 
 def rust_engine():
     if c2trace.c2build.rust_bin(RUST_BIN) is None:   # (also a binary this host cannot run)
+        return None
+    if c2trace.c2build.get("sched_model") == "xenon":   # the Xbox 360 issue model (Xenon) is Python only
         return None
     return RUST_BIN
 
