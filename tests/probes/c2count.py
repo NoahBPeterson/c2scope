@@ -47,4 +47,37 @@ def c2count_tests():
            all(b["taken"] + b["not_taken"] == b["hits"] for b in f["blocks"] if "taken" in b)), (True, True))
 
 
+def c2count_converter_tests():
+    # tools/c2count.py counts: three of MSVC-2012-Decomp's functions, each with its counts (tests/data/c2count: a plan
+    # of these functions, one count file), the listing of a `countsmap FUNC` + `speed FUNC off` compile that is
+    # byte-exact with the original, and that compile's countslog lines (counter rows, countscode, countsjump). The
+    # converter reads the original's code from the x64 toolchain's c2.dll.
+    tc = os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-x64", "VC", "Bin", "c2.dll")
+    if not os.path.isfile(tc):
+        skip("c2count counts", "no work/toolchain/c2-17.00.61030-x64 (tools/c2build.py setup --c2 17.00)")
+        return
+    d = os.path.join(HERE, "tests", "data", "c2count")
+    def conv(va, mode):
+        fn = open(os.path.join(d, va + ".asm")).readline().split()[0]
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2count.py"), "counts", "--plan",
+                     os.path.join(d, "plan"), os.path.join(d, "counts", "all"), "--va", va, "--func", fn, "--asm",
+                     os.path.join(d, va + ".asm"), "--log", os.path.join(d, va + ".log"), "--map", mode],
+                    capture_output=True, text=True, cwd=HERE, env=dict(os.environ, C2_BUILD="17.00.61030-x64"))
+        return next((ln.split(" ", 2)[2] for ln in r.stdout.splitlines() if ln.startswith("counts ")), None)
+    # BtIsSunflower: two copies of one source line's test; the line method cannot tell them apart (it mapped none)
+    check("c2count counts: by the counters' places, two copies of one line (BtIsSunflower)",
+          conv("100425d0", "auto"), "entry=34 fill L2#1=30/4 L2#2=0/4")
+    # ExternalQueryInterface: three counters on one line, a loop; the line method gave `fill` alone
+    check("c2count counts: by the counters' places, a loop of three copies (ExternalQueryInterface)",
+          conv("10119740", "auto"), "entry=68 fill L2#1=0/68 L2#2=0/68 L2#3=0/0")
+    # IsPointerToPointerToVoid: c2 placed L4's target label right after another jcc too: the condition codes decide
+    # the orientation, then the label (the label-after-the-jcc rule first gave L4=56/0)
+    check("c2count counts: orientation by label and condition code (IsPointerToPointerToVoid)",
+          conv("101a0e90", "auto"), "entry=97 fill L2=41/56 L4=0/56 L5=56/0 L7=56/0")
+    # --map approx on the same build: the alignment finds every block, so the same line
+    check("c2count counts: --map approx on a byte-exact build gives the exact line (ExternalQueryInterface)",
+          conv("10119740", "approx"), "entry=68 fill L2#1=0/68 L2#2=0/68 L2#3=0/0")
+
+
 c2count_tests()
+c2count_converter_tests()

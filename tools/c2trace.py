@@ -1119,7 +1119,7 @@ static void fload(void) {
             w += strcspn(w, " \t\r\n");               /* and every later word (a VAR, corder's chain) up to VNMAX - 1;
                                                          * not counts' keys: cnload reads them in place (a switch@L key
                                                          * of a 271-case switch is 1,862 characters) */
-            if (!strcmp(kw, "counts") || !strcmp(kw, "countslog")) w += strlen(w);
+            if (!strcmp(kw, "counts") || !strcmp(kw, "countslog") || !strcmp(kw, "countsmap")) w += strlen(w);
             while (*(w += strspn(w, " \t\r\n")) && *w != '#') {
                 if (strcspn(w, " \t\r\n") > VNMAX - 1) break;
                 w += strcspn(w, " \t\r\n");
@@ -1146,7 +1146,7 @@ static void fload(void) {
         if (!strcmp(kw, "layout") || !strcmp(kw, "blocks")) { lyload(line, nfdir); nfdir++; continue; }  /* block layout */
         if (!strcmp(kw, "speed")) { spload(line, nfdir); nfdir++; continue; }  /* size or speed */
         if (!strcmp(kw, "frame")) { dalload(line, nfdir); nfdir++; continue; }  /* frame alignment */
-        if (!strcmp(kw, "counts") || !strcmp(kw, "countslog")) { cnload(line, nfdir); nfdir++; continue; }  /* profile counts */
+        if (!strcmp(kw, "counts") || !strcmp(kw, "countslog") || !strcmp(kw, "countsmap")) { cnload(line, nfdir); nfdir++; continue; }  /* profile counts */
         if (strcmp(kw, "reg")) { strtok(line, "\r\n"); out("# c2force %d unsupported %s\n", nfdir, line); nfdir++; continue; }
         h = c && c > line ? c : NULL;             /* '#k' after VAR is not a comment: a comment starts after a blank */
         while (h && !(h > line && (h[-1] == ' ' || h[-1] == '\t'))) h = strchr(h + 1, '#');
@@ -3520,7 +3520,7 @@ typedef struct { int kind, id, line, nth, ha, hb, used; __int64 a, b; } CKey;   
                                                                           * 5 v@VID (pairs cnv[line..], nth of them), 6 vflags@VID,
                                                                           * 7 bi@, 8 switch@L (pairs cnv[id..], a of
                                                                           * them; b the default's count) */
-typedef struct { int n, log, fill, inl, sw; char func[FNMAX]; int nk; CKey k[MAXCK]; } CNDir;
+typedef struct { int n, log, fill, inl, sw, map; char func[FNMAX]; int nk; CKey k[MAXCK]; } CNDir;
 static CNDir cndir[32]; static int ncndir, cnpoint[MAXHOOK];
 static FLoc cnloc[MAXHOOK];
 typedef DWORD (__fastcall *Fc4b)(DWORD a, DWORD b, DWORD c, DWORD d);
@@ -3549,13 +3549,13 @@ static int cnnum(char **p, __int64 *v, int *have) {   /* a count, or '-' (unknow
     while (**p >= '0' && **p <= '9') { x = x * 10 + (**p - '0'); (*p)++; any = 1; }
     *v = x; *have = any; return any;
 }
-static void cnload(char *line, int n) {           /* counts FUNC KEY=VALUE ... | countslog FUNC */
+static void cnload(char *line, int n) {           /* counts FUNC KEY=VALUE ... | countslog FUNC | countsmap FUNC */
     char kw[16], fn[FNMAX], *p, *w; CNDir *d = &cndir[ncndir]; int na, off = 0;
     na = sscanf(line, "%15s %1023s %n", kw, fn, &off);
     if (ncndir >= 32) { out("# c2force %d bad (too many counts lines: at most 32)\n", n); return; }
     if (na < 2) { out("# c2force %d bad\n", n); return; }
     memset(d, 0, sizeof *d);
-    d->n = n; d->log = !strcmp(kw, "countslog"); strcpy(d->func, fn);
+    d->n = n; d->map = !strcmp(kw, "countsmap"); d->log = d->map || !strcmp(kw, "countslog"); strcpy(d->func, fn);
     for (p = line + off; *p && *p != '#' && !d->log;) {
         CKey *k = &d->k[d->nk];
         while (*p == ' ' || *p == '\t') p++;
@@ -3668,7 +3668,7 @@ static void cnlist(const char *fn, DWORD f, DWORD tls, int vals) {   /* countslo
                 if (v == -1) out("%s-", i ? "/" : " "); else out("%s%I64d", i ? "/" : " ", v);
             }
             if (vals && fl) out(" flags %x,%x", rd(fl + 4 * k), rd(fl + 4 * k + 4));
-            out("\n");
+            out(" cc %x lab %x\n", rb(t + LBRCC), lab);   /* the condition and target label (countsjump's) */
         } else if (rd(pi + 4) == 0x15) {
             continue;                                /* a value table: listed by cnvlist, before the expansion */
         } else {
@@ -4103,6 +4103,34 @@ static void cnfilllist(const char *fn, DWORD f) {   /* countslog: what `fill` ga
         }
     }
 }
+static void cnfinal(const char *fn) {   /* countslog at EmitFunction, encoded: the final code, so a counter can be
+                                         * placed in it (tools/c2count.py counts). `countscode`: every instruction
+                                         * tuple's length in emission order, `l<id>` a label, `p<op>` a pragma (a
+                                         * section switch); `countsjump`: each jump, its instruction number (from 0), its
+                                         * branch probe's counters (PROBEINFO type 0x13: @ID + 2 x sub) and condition
+                                         * code (+LBRCC), its target label */
+    DWORD f = rd(CURFUNCTLS ? tlsblock() + CURFUNCTLS : CURFUNC + delta), fg, t, last, pi, lab; int n = 0, w = 0;
+    if (!f || !(fg = rd(f + 8)) || !rd(fg) || !rd(fg + 4)) { out("# c2force countscode %s: no tuple list\n", fn); return; }
+    last = rd(rd(fg + 4) + 0x20);
+    out("# c2force countscode %s", fn);
+    for (t = rd(rd(fg) + 0x1c); t && t != last && n < 100000; t = rd(t + LNEXT)) {
+        if (++w % 64 == 0) out("\n# c2force countscode+ %s", fn);
+        if (rb(t + LFLG) & 1) { out(" %d", rb(t + LLEN)); n++; }
+        else if (rb(t + LKIND) == 0x1a) out(" l%x", t);
+        else if (rb(t + LKIND) == 0x16) out(" p%x", rd(t + LOP));
+    }
+    out("\n");
+    for (n = 0, t = rd(rd(fg) + 0x1c); t && t != last && n < 100000; t = rd(t + LNEXT)) {
+        if (!(rb(t + LFLG) & 1)) continue;
+        if (rb(t + LKIND) == 0x11) {
+            pi = rd(t + CPI); lab = lytarget(t);
+            out("# c2force countsjump %s i%d cc %x to %x", fn, n, rb(t + LBRCC), lab);
+            if (pi && rd(pi + 4) == 0x13) out(" @%d sub %d", (int)rd(pi + 8) + 2 * rb(pi + 0x14), rb(pi + 0x14));
+            out("\n");
+        }
+        n++;
+    }
+}
 static void force_counts(int h, Regs *r, DWORD *stk) {
     char fn[FNMAX]; int q, pt = cnpoint[h], log = 0, nid, i, set = 0; CNDir *d = NULL;
     DWORD tls = tlsblock(), f, ctx, fg, t, last, pi, *m = (DWORD *)(cnglob[0] + delta);
@@ -4113,6 +4141,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         if (!sym || !rstr(rd(sym + CFNAME), fn, sizeof fn)) return;
     } else if (!fcurname(fn, sizeof fn)) return;
     if (pt == 2) {                                   /* EmitFunction, encoded: the master flag back */
+        for (q = 0; q < ncndir; q++) if (cndir[q].log && cnmine(&cndir[q], fn)) { cnfinal(fn); break; }
         if (cnlive[0] && !strcmp(fn, cnlive)) {
             *m = cnmaster; *(DWORD *)(cnglob[2] + delta) = cndb; cnlive[0] = 0;
             *(DWORD *)(tls + cntls[CT_FLAG]) = 0;
@@ -4227,7 +4256,8 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         return;
     }
     if (pt == 5) {                                   /* ReadFunction before the reader, a compile with no profile */
-        if (*m || !d) return;
+        for (q = 0; !d && q < ncndir; q++) if (cndir[q].map && cnmine(&cndir[q], fn)) break;
+        if (*m || (!d && q == ncndir)) return;       /* (countsmap too: the counters of a profiled read) */
         for (i = 0; i < ncnzero; i++) *(DWORD *)(tls + cnzero[i]) = 0;
         *(DWORD *)(tls + cntls[CT_FLAG]) = 2;        /* the reader builds the profiled IL: switches with a value */
         cnmaster = *m; *m = 2;                       /* probe (PogoSwMakeSwitch), ?: kept as branches (RdrQuestionOp) */
@@ -4284,7 +4314,39 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
                    "its own values are changed at the end of PogoDecorateFG\n", d->n, fn, (int)*m);
         return;
     }
-    if (!d) { out("# c2force counts %s: no profile in this compile (a `counts` line gives one)\n", fn); return; }
+    if (!d) {
+        for (q = 0; q < ncndir; q++) if (cndir[q].map && cnmine(&cndir[q], fn)) break;
+        if (q < ncndir) {                            /* countsmap: the counters only, the compile stays unprofiled */
+            DWORD oldctx = rd(tls + cntls[CT_CTX]), ctx1 = tls + cntls[CT_ICTX];
+            if (strcmp(cnread, fn)) for (i = 0; i < ncnzero; i++) *(DWORD *)(tls + cnzero[i]) = 0;
+            *(DWORD *)(tls + cntls[CT_CTX]) = ctx1;
+            *(DWORD *)ctx1 = 0; *(DWORD *)(ctx1 + 4) = f; *(DWORD *)(ctx1 + 0x10) = 0;
+            *(DWORD *)(ctx1 + 0x1c) = 0; *(DWORD *)(ctx1 + 0x20) = 0; *(DWORD *)(ctx1 + 0x38) &= ~2u;
+            *(DWORD *)(tls + cntls[CT_TOL]) = rd(cnglob[1] + delta);
+            *(DWORD *)(tls + cntls[CT_FLAG]) = 2;
+            ((Fc2)(cnfn[0] + delta))(f, 0);          /* PogoAnnotateTuples: each probed tuple gets its PROBEINFO */
+            if (rd(tls + cntls[CT_FLAG]) == 2) {
+                fg = rd(f + 8); last = rd(rd(fg + 4) + 0x20);
+                for (t = rd(rd(fg) + 0x1c); t && t != last; t = rd(t + LNEXT))
+                    if ((pi = cnbranch(t)))
+                        ((Fc6)(cnfn[1] + delta))(ctx1, rd(pi + 8) & 0xffff, rb(pi + 0x14), rd(pi + 0x10), 0, 0);
+                out("# c2force %d applied %s countsmap: %d counters placed, the compile unprofiled\n", cndir[q].n, fn,
+                    (int)(rd(ctx1 + 0x24) & 0xffff));
+                cnlist(fn, f, tls, 0);
+                cnvalues(tls, NULL);                 /* as a profiled compile's: the value probes' tables, their */
+                ((Fc2)(cnfn[2] + delta))(f, 0);      /* expansion (PogoExpandValueProbes), PogoRemoveIllegalTuples */
+                ((Fc2)(cnfn[3] + delta))(f, 0);
+            } else out("# c2force %d refused %s countsmap: PogoAnnotateTuples gave up (too many counters)\n", cndir[q].n, fn);
+            for (i = 0; i < ncnzero; i++) *(DWORD *)(tls + cnzero[i]) = 0;   /* the profile off again: flag, */
+            *(DWORD *)(tls + cntls[CT_FLAG]) = 0;    /* context and the TLS words PogoFunctionInit zeroes; the */
+            *(DWORD *)(tls + cntls[CT_CTX]) = oldctx; /* PROBEINFOs stay on their tuples (countsjump at point 2) */
+            if (!strcmp(cnread, fn)) *m = cnmaster;  /* point 5's profiled read: master back, no inlinee contexts */
+            cnread[0] = 0; cnlive[0] = 0;
+            cnnoent = 1;                             /* (point 4: nothing to report) */
+            return;
+        }
+        out("# c2force counts %s: no profile in this compile (a `counts` line gives one)\n", fn); return;
+    }
     if (strcmp(cnread, fn)) {                        /* point 5 did not see the function: PogoFunctionInit's zeroing */
         for (i = 0; i < ncnzero; i++) *(DWORD *)(tls + cnzero[i]) = 0;
         cnmaster = *m; cndb = rd(cnglob[2] + delta);
@@ -7224,8 +7286,8 @@ def force_hooks(img, hooks, fhooks, ff):
     sp = force_point("speed")       # size or speed per function (cl 17.00): only with a speed line
     if sp and re.search(r"(?m)^\s*speed\s", open(ff, errors="replace").read()):
         fhooks = fhooks + [dict(parse_hook(img, sp[0]), fspeed=sp[1:])]
-    np = force_point("counts")      # profile counts (cl 17.00): only with a counts / countslog line
-    if np and re.search(r"(?m)^\s*counts(?:log)?\s", open(ff, errors="replace").read()):
+    np = force_point("counts")      # profile counts (cl 17.00): only with a counts / countslog / countsmap line
+    if np and re.search(r"(?m)^\s*counts(?:log|map)?\s", open(ff, errors="replace").read()):
         for p in np["points"]:          # [at, point, FUNC's location(, ret N: a skippable function entry)]
             if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(p[0], 16)) < 7]:
                 print("c2force: the counts point %s overlaps a traced hook; counts lines are off in this compile" % p[0],

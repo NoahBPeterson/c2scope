@@ -28,7 +28,7 @@ import msvc  # noqa: E402
 ONE = ("csplit", "spill", "unspill", "swap")                              # KIND:ARG -> KIND FUNC ARG
 TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge", "codemotion", "blockmove", "headmerge",
        "ftail", "crossjump", "copyprop", "cse", "frame")                  # KIND:A=B -> KIND FUNC A B
-LISTS = ("blocks", "flowlog", "inlinelog", "countslog")                   # nothing forced
+LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap")      # nothing forced
 PROFILE = ("layout", "speed", "counts")
 KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap")
 X64_DRIVER = {"reg", "slot", "corder", "cwidth", "inline", "inlinelog"}   # c2force.main64's own kinds

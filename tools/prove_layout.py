@@ -352,11 +352,11 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
         if parts is None:
             return dict(r, result="NOT TRUE: the project's markers.py cannot read this marker (%s)" % given)
         order, extra = parts
-        if state != "layout" and not extra:
+        if state != "layout" and not extra and not (given and pre):
             return dict(r, result="not a layout function in this build: %s" % "; ".join(why[:2]))
         if given:
             lines = (["layout %s %s" % (code.name, order)] if order else []) + [
-                "%s %s %s" % (x.split()[0], code.name, x.split(None, 1)[1] if " " in x else "") for x in extra]
+                "%s %s %s" % (x.split()[0], code.name, x.split(None, 1)[1] if " " in x else "") for x in extra] + pre
             _, o = compile_(repo, path, lines, os.path.join(keep, "forced"))
             c = check.pick(image, o, f)
             e = compare.exact(image, f, c) if c else ["the function is gone"]
@@ -483,7 +483,9 @@ def main():
     ap.add_argument("--tries", type=int, default=200)
     ap.add_argument("--force", action="append", default=[], metavar="KIND:ARGS")
     ap.add_argument("--with", dest="withs", action="append", default=[], metavar="KIND:ARGS",
-                    help="a line in every compile of the order search (e.g. derive17.py's reg lines); recorded with the order")
+                    help="a line in every compile of the order search (e.g. derive17.py's reg lines); recorded with the "
+                    "order. A `forced` marker is checked with its lines and these (c2count.py counts: the counters' "
+                    "places in a byte-exact build, --with countsmap: --with speed:off)")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--json")
     ap.add_argument("--keep")

@@ -1,0 +1,14 @@
+# c2force counter ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z branch L2#1 @1,@2 status 0 taken->L2 falls->L2 cc 1 lab 87ef10
+# c2force counter ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z probe type 12 op 576 kind e L2 @5
+# c2force counter ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z branch L2#2 @9,@10 status 0 taken->L2 falls->L2 cc 22 lab 888448
+# c2force counter ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z probe type 12 op 576 kind e L2 @13
+# c2force counter ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z probe type 12 op 576 kind e L2 @17
+# c2force counter ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z branch L2#3 @21,@22 status 0 taken->L2 falls->L2 cc 22 lab 883350
+# c2force counter ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z probe type 12 op 576 kind e L2 @25
+# c2force countscode ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z 1 2 5 1 1 2 p5c6 2 l87a0c8 2 6 2 1 3 5 3 2 2 7 3 2 l890de0 2 3 1 6 2 1 l888e08 1 1 p5c8 1 3 l8836d0 7 1 2 p5d0 l87ef10 2 5 3 5 3 2 3 2 3 5 l883350 3 2 5
+# c2force countsjump ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z i8 cc 4 to 87ef10 @1 sub 0
+# c2force countsjump ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z i15 cc 25 to 8836d0 @9 sub 0
+# c2force countsjump ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z i31 cc 0 to 87a0c8
+# c2force countsjump ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z i39 cc 25 to 883350 @21 sub 0
+# c2force countsjump ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z i41 cc 0 to 890de0
+# c2force countsjump ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z i44 cc 0 to 888e08

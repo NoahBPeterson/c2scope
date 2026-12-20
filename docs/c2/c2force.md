@@ -3843,7 +3843,19 @@ it compiles a corpus, and `c2count.py counts` writes this line for one of them t
 | `fill` | every branch counter no key gave, from the flow graph (below); a loop test also gets the zero-trip counters and record of an instrumented build |
 
 A key is accepted only if the function has the counter; `countslog FUNC` (or `countslog *`) lists every counter with
-its branch line, targets, values and flags, every branch record and value table, then what c2 ended with.
+its branch line, targets, values and flags, every branch record and value table, then what c2 ended with. Each
+branch row ends with `cc C lab X`: the branch's condition code in the IL and its target label (a tuple address, the
+same compile's `countsjump` names it). At EmitFunction, once the code is encoded, `countslog` also lists the final
+code: `countscode FUNC` every instruction's length in emission order (`lX` a label, `pOP` a pragma) and one
+`countsjump FUNC iN cc C to X [@ID sub S]` per jump, with the counter of its branch probe where it still has one (c2
+keeps the PROBEINFO on the tuple through layout and encoding; a loop test's guard copy reads @ID+2: `sub 1`).
+
+`countsmap FUNC` gives the same rows and final code in a compile that stays unprofiled: the reader reads as a
+profiled read (the counter numbering is that of a `counts` line's compile), PogoAnnotateTuples places the counters,
+the value probes are expanded, and then the profile is switched off again. So a build that is byte-exact without a
+profile stays byte-exact with `countsmap` (and `speed FUNC off`, which the profiled read needs: 88 of 90 of
+MSVC-2012-Decomp's forced functions sampled), and `tools/c2count.py counts` reads which original branch each counter
+belongs to off it (docs/c2/c2count.md "From counts to a counts line").
 
 c2 checks the counts the way it checks a real profile (PogoFgCheckCountsAux: every block's count equals what enters
 and what leaves it). A profile that does not add up is dropped and the line reports `refused ... inconsistent`.

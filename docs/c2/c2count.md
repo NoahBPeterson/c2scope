@@ -156,39 +156,134 @@ self-modifying code.
 source of that function, so a decompiled function can be compiled under the profile the corpus gave:
 
 ```sh
-# 1. a forced build of the source that is byte-exact with the original (its /FAs listing): prove_layout or c2force
-uv run tools/prove_layout.py --repo DECOMP --keep K 0x1009b080           # K/1009b080/forced/queries.asm
-# 2. the counter rows of the same source: a compile with any counts line and countslog
-uv run tools/prove_layout.py --repo DECOMP --keep K2 0x1009b080 --force 'counts:entry=1 fill' --force countslog:
-# 3. the line
-uv run tools/c2count.py counts --plan plan counts --va 1009b080 --func '?MscAvoidGlobalRefetching@@YIEPAVTuple@@@Z' \
-    --asm K/1009b080/forced/queries.asm --log K2/forced/c2trace.log [--mix O2]
-# ?MscAvoidGlobalRefetching@@YIEPAVTuple@@@Z 1009b080: 3 of 3 branches of the original mapped; line delta 55 ...
-counts ?MscAvoidGlobalRefetching@@YIEPAVTuple@@@Z entry=49102 fill L2=49102/0 L3=0/0 L5=0/0
+# 1. one compile of the source that is byte-exact with the original, with the counters placed but no profile:
+#    the project's forced lines (prove_layout's marker, or a c2force directive file) plus countsmap and speed off
+uv run tools/prove_layout.py --repo DECOMP --keep K 0x10119740 --with countsmap: --with speed:off
+# 2. the line, from that compile's listing and log
+uv run tools/c2count.py counts --plan plan counts --va 10119740 \
+    --func '?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z' \
+    --asm K/10119740/forced/interface_queries.asm --log K/10119740/forced/c2trace.log [--mix O2] [--json map.json]
+# ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z 10119740: 3 of 3 branches of the original mapped
+#   by the counters' places in the byte-exact build
+counts ?ExternalQueryInterface@CObjectContrib@@QAEHPBU_GUID@@PAPAX@Z entry=68 fill L2#1=0/68 L2#2=0/68 L2#3=0/0
 ```
 
-How it maps: each conditional branch of the original (from the plan) is at the same offset in the forced build's
-listing (the function's hot range at 0, the cold pieces one after another after `; Scenario dead code`); the
-listing's `; NN :` comments give the branch's source line and the source lines of its two arms. Each counter row
-(`branch L<l>#k @a,@b taken->L<t> falls->L<f>`) is c2's branch before layout, with function-relative lines; the line
-offset between the two is the one under which most branches fit. A branch fits a row on the same line whose arms go
-to the same two lines, either way round (c2's layout often inverts a branch: the original's taken arm is the row's
-`falls`). The line is:
+`countsmap FUNC` (docs/c2/c2force.md "Profile counts") makes c2 place its branch counters (PogoAnnotateTuples) and
+then compile without a profile, so a byte-exact build stays byte-exact; `countslog` output then ends with the final
+code: every instruction's length (`countscode`) and each jump with its target label, condition and counter
+(`countsjump`). c2 keeps a branch's counter on its jump through layout, so a counter is tied to an instruction of the
+final code, not to a source line. `speed FUNC off` is needed because the counters are read as for a profiled compile
+(so their numbers are those of the later `counts` compile) and a profiled function is otherwise compiled for speed.
+On MSVC-2012-Decomp's 90-function sample the countsmap build was byte-exact for 88; the other two (0x101b1ed0, 0x1015d190) are
+exact with the project's forced lines alone and differ with countsmap (not examined; the converter then says the
+listing is not the original's code and aligns approximately).
 
-- `entry=N`: the function's entries from outside; `fill`, so every counter the line does not give is derived;
-- `L<l>[#k]=T/F` per row that one branch of the original fits (with `fill` these are weights);
-- a loop test (countslog's `filled: loop test`) that one branch fits: the original kept the loop as written, so the
-  line adds `bi@a.0=0:0:0` (without it, `fill` tells c2 the loop was rotated and c2 copies the test);
-- a row two branches fit, one jumping backwards: a rotated loop, the bottom test's counts in `@a` / `@a+1` (later
-  visits), the guard's in `@a+2` / `@a+3` (first visits).
+How it maps (`--map code`, the default when the log has a `countscode` line and the listing is the original's code):
 
-What it does not fill in, each named on a `# unmapped:` line: a branch of the original no row fits (both arms on one
-line, a branch c2 made after the counters: a switch's range check, a peephole), a row no branch fits (folded,
-merged into another, or inside an inlined helper whose code the original does not have apart), a row more than two
-branches fit (copies made by tail duplication), and jump tables (their hits per target are printed; `switch@L` keys
-need the case values, which the table slots give only with the index bias).
+1. Our instructions: the `countscode` lengths are paired with the listing's instructions in order (the listing's
+   `npad` has no tuple), and each piece's bytes are checked against the original's (base relocations and rel32
+   operands masked). Not the same code: `--map approx` (below).
+2. Each conditional jump of the original (from the plan) is the listing instruction at its offset; its tuple's
+   `countsjump` names the counter (a rotated loop's guard copy reads `@a+2`, `sub 1`).
+3. Orientation, the original's taken arm against the counter row's taken arm: the jump goes to the label the row
+   names (`lab`); else the condition codes (the row's IL code against the jump's x86 code, either signedness); else
+   the row's label right after the jump (it falls there) or after a `jcc; jmp label` pair. On the sample the label and
+   the condition codes agreed at all 120 jumps both decided; the label-after-the-jump rule disagreed once (c2 reused
+   the label at another place), so it comes last.
+4. Counts: a row one jump maps gets `L<l>[#k]=T/F`; a rotated loop (two jumps of one row, one backward or a guard
+   counter) gets the bottom test in `@a`/`@a+1` and the guard in `@a+2`/`@a+3`.
 
-**Results (2026-12-20).** 15 of MSVC-2012-Decomp's 20-function test list of small `forced` functions
+`--map line` is the older method (each original branch to a counter row by source line and the lines of its two
+arms); it is still used when the log has no final code (a log from before countsmap, or a function c2 did not
+compile). It cannot tell copies of one line apart (inlined helpers, loops c2 copied): on the sample it gave no key
+for ExternalQueryInterface's three counters (all on one line) and summed an inlined `wcslen` loop's jump into a
+counter of check_file.
+
+A loop the original keeps as written, which `fill` marks rotatable (`filled: loop test` in the log of a
+`counts FUNC entry=1 fill` compile, passed with `--loops LOG`), gets `bi@a.0=0:0:0` (an instrumented build's record of
+a loop that was not rotated) only on a second line, `# alt:`: on the sample, adding it unconditionally made 7
+functions that are exact without it differ, while 3 needed it (0x101a61e0, 0x10156350, 0x101b0bf0). Compile both
+when the first is not exact.
+
+What it does not fill in, each named on a `# unmapped:` line with the reason:
+
+- `c2 made this jcc after the counters, it has none`: a switch lowered to compares, an intrinsic's loop (`wcslen`),
+  or a test c2 added after PogoAnnotateTuples. 30 jumps in 11 of the sample's 90 functions. `fill` derives them.
+- `a compare c2 made from a switch (counter 0)`: the jump carries the switch's range-check probe. 4 jumps, 1 function.
+- `no branch of the original (folded, merged or made by c2 later)`: a counter row no jump of the original maps to
+  (the branch was folded or merged before the code was final). 12 rows in 11 functions.
+- jump tables: their hits per target are printed; `switch@L` keys need the case values (the sample had none).
+
+**Open functions (`--map approx`).** Without a byte-exact build (`--map auto` falls back to this when the listing's
+code is not the original's), the converter aligns the original's basic blocks with the listing's. Each block's
+instructions are normalised: registers, frame offsets and relocated values masked, calls by callee name (a callee
+the plan does not name is `?` on both sides). Anchors are the entry and blocks that alone on each side hold one call
+target, constant or displacement. From each matched pair the alignment spreads to the successors: a jcc's two arms
+either way round, scored by their similarity and by the condition (the same jcc or its negation); a switch's cases
+by index (the plan's table slots against the listing's `DD` entries); `jmp`-only blocks are passed through; a pair
+of dissimilar blocks is moved one block further on either side when that pair is clearly more alike (a block one
+build split or added). A jump of the original gets a key only when:
+
+- its block is matched and its similarity is at least `--strict` (default 0.6);
+- the arms' match is decided, and it agrees with the condition codes. When the codes do not pair (another compare),
+  the arms' scores must be 0.5 or more apart. A condition that contradicts the arms is never enough.
+
+Every other jump is a `# unmapped:` line with the reason and its numbers (`not sure enough`, `its block is not
+matched to one of ours`, `our matching jcc has no counter`). `--json FILE` also lists every candidate with its
+similarity, margin and condition agreement (`candidates`), for tuning `--strict`.
+
+Measured on the sample by degrading the byte-exact builds and checking the approximate mapping against the exact one.
+Each of the 86 functions with a byte-exact countsmap build and counts had 325 branches with a truth. A: the
+crude build, a flat profile (`counts FUNC entry=1000 fill`) compiled for speed, so other instructions and another
+block order. B: the build without the project's forced lines, so another block order:
+
+| | precision | recall | under 60 bytes | 60 to 119 | 120 or more |
+|---|---|---|---|---|---|
+| A, `--strict 0.6` | 317 / 317 | 317 / 325 (98%) | 137 / 137 | 162 / 169 | 18 / 19 |
+| A, `--strict 0` | 320 / 320 | 320 / 325 | | | |
+| B, `--strict 0.6` | 320 / 320 | 320 / 325 (98%) | 135 / 137 | 167 / 169 | 18 / 19 |
+
+(A also maps 13 jumps that have no counter in the exact build, which cannot be checked.) Before the condition rule
+above, 5 keys over the two builds were wrong, all of them orientation: 3 where c2 reused a label tuple at another place
+(now the condition codes decide orientation before the label), 2 where the arms' scores contradicted the condition.
+`--strict` hardly matters on functions this small: the condition codes carry the decision.
+
+Limits. These builds are of the same source; an open function's draft differs more. On LgoEvaluateZero (0x1006d150,
+an open function of 4,471 instructions and 453 jumps; its draft has 3,355 instructions against the original's 3,291
+in the hot range) the alignment matches 492 of the original's 628 blocks and maps 221 of the 453 jumps (10 s);
+the rest are 145 `not sure enough` (most with a similarity of 0.5 to 0.6), 77 in blocks it could not match and
+245 counter rows no jump maps. There is no truth to check those 221 against. `fill` derives what is not given, so
+a partial line is still consistent, but an unmapped hot branch gets fill's even split. The converter needs a /FAs
+listing: an /LTCG-only function such as NColBestCoverage (0x1006a030) has none, and `counts` cannot map it.
+
+
+**Results on 90 functions (2026-12-20).** MSVC-2012-Decomp's `forced` functions (a 90-function sample, each
+byte-exact with its project lines), counted over the corpus below. Each was compiled with nothing but the converter's
+`counts` line and `speed FUNC off`, and compared with the original. 73 ran in the corpus (17 never ran: entry 0):
+
+| | flat `entry=1000 fill` | line method | counters' places |
+|---|---|---|---|
+| byte-exact, of 73 | 11 | 30 | 37 (40 with the `# alt:` line) |
+| under 60 bytes (32) | 8 | 21 | 20 (23) |
+| 60 to 119 bytes (38) | 3 | 9 | 15 |
+| 120 bytes or more (3) | 0 | 0 | 2 |
+| with a cold piece (11) | 0 | 1 | 7 |
+| original branches mapped (of 379) | | 265 | 341 |
+| functions with no `# unmapped` line | | 35 (22 exact) | 61 (34 exact) |
+
+Two that the line method got exact are not: it left out keys the counters' places give (0x10197690's second copy
+of a test, 2120/0; eight more keys in 0x10134fd0), and with them the line no longer gives the original's order,
+so there the corpus counts and the original's profile disagree. What is left: 29 have the right code in another block order and 6 differ in code (DIFFERS; not examined). Three of the cold-piece functions that are not exact were read by hand, and in each the
+original's order contradicts the corpus counts, not the mapping: CoffGetOffset's first test is taken 937 times and
+falls 806 times in the corpus, and the original lays out the falling arm first (the same line with the two counts
+swapped gives the original); PtInlCGPathMixesSegments's first test is taken 103 of 126 times here, and the original
+treats the taken arm as the rare one; InlSetConsts's `flag & 2` arm never ran here, and the original keeps it in the
+hot piece. The fourth, WillEmitWarning, is refused as inconsistent: a switch c2 lowered to compares, whose counter
+needs a `switch@L` key. The line method failed on cold-piece functions for another reason: most of them are copies
+of one source line (ExternalQueryInterface's loop of three tests on one line, 5 functions), which only the
+counters' places tell apart.
+
+**Results (2026-12-20), an earlier run.** 15 of MSVC-2012-Decomp's 20-function test list of small `forced` functions
 (the other five were skipped because the run read a stale local `main`; all 20 are on its origin/main), counted over the corpus below (O1, O2 and GL
 summed), each compiled with nothing but its `counts` line and `speed FUNC off` (the project builds /O1; under a
 profile c2 compiles a function with counts for speed, which gave 2 to 28 bytes more code in every case): **8 of 15
@@ -208,11 +303,13 @@ function, and no one mix explains all of them.
 
 ## Files
 
-- tools/c2count.py: setup, plan, run, batch, report, show
+- tools/c2count.py: setup, plan, run, batch, report, show, counts
 - tools/c2count_dll.c: the DLL (no CRT; built by `setup` with the x86 cl c2trace.dll uses, `dll_build` in the table)
 - work/c2count/BUILD/: the counting toolchain (VC/Bin copied, c2.dll patched, c2count.dll; INCLUDE, LIB, SDK linked)
 - tests/probes/c2count.py: setup, a plan, a counted compile identical to the stock one, flow conserved, the entry
-  count of dop2_Codegen equal to the listing's function count
+  count of dop2_Codegen equal to the listing's function count; the converter on three functions
+  (tests/data/c2count: their plan entries and counts, countsmap listings and logs): copies of one line, a loop of
+  three copies, orientation by label and condition code, `--map approx` on an exact build
 
 Debugging switches for `plan` (environment): `C2COUNT_BARE=1` writes the copies without counter code (all counts 0:
 tells a relocation problem from a counter problem), `C2COUNT_SAVEALL=1` (or a list of counter kinds, `block,nt,
