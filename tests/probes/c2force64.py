@@ -70,6 +70,14 @@ def c2force64_tests():
     check("c2force64 --asm-vs: the directives found from a forced listing reproduce it (edits 0)",
           (bool(m and "s$1=rbx" in m.group(1)), bool(_re.search(r"^# forced against the original: edits 0 ", out, _re.M))),
           (True, True))
+    # --derive KINDS (issue #13): only the kinds named; an unknown kind stops the run before any compile
+    out = _c2force64(src, "--func", "sum64", "--asm-vs", orig, "--derive", "slot,colour", "--", "/EHsc")
+    bad = _c2force64(src, "--func", "sum64", "--asm-vs", orig, "--derive", "reg,scratch", "--", "/EHsc")
+    check("c2force64 --derive slot,colour: no reg lines derived; --derive reg,scratch: an error naming scratch",
+          (bool(_re.search(r"^# reg not derived \(--derive slot,colour\)", out, _re.M)),
+           bool(_re.search(r"^# directives derived from the original", out, _re.M)),
+           "--derive scratch: no such kind on x64" in bad),
+          (True, False, True))
     out = _c2force64(src, "--func", "across64", "--force", "reg:x=r10", "--force", "reg:y=rbx", "--", "/EHsc")
     check("c2force64 across64: x=r10 interferes (a call's clobber), y=rbx interferes (r$1 holds ebx)",
           (_dirs64(out), bool(_re.search(r"reg x .*interferes: no candidate holds it: a call's clobber", out)),

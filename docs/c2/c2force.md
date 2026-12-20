@@ -37,7 +37,8 @@ Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Con
 decisions" below),
 `--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,prio,slot,colour,unspill,scratch,order,fpreg,spill`; `prio` under its guard ("Pop order"), `riscify` opt-in ("Riscify"); given with `--directives` /
 `--force` it
-derives a second round on the compile forced with them), `--write-directives FILE`, `--minimize`, `--directives FILE`
+derives a second round on the compile forced with them; cl 17.00 x64: the kinds `inline,reg,slot,colour` only, in that
+order, no second round; cl 17.00 x86 (c2force17.py): not taken, it compares with `--asm-vs` and derives nothing; tools/derive17.py derives there), `--write-directives FILE`, `--minimize`, `--directives FILE`
 (the C2FORCE format below), `--asm-vs ORIG.s` (`--asm-func DEC`, default: the decorated name c2 compiled), `--run
 DRIVER.c`, `--keep DIR` (`--slim`: each trial compile's trace log deleted once read, only `base/` and `forced/` keep theirs; C2FORCE_SLIM=1 the same), `--c2 BUILD`, and cl arguments after `--`. A derive trial that crashes c2 (C1001) is a failed trial, not the end of the run: `# trial crashed c2 ...` names its directive file, no search keeps its lines (--json `trial_crashes`); a crash in the base or the final forced compile still ends the run (exit 2). M&B NavData::find_path 0x4b6b40 (13.10.3052): `fpreg F df+8#2 st` with other lines jumps to address 0 inside c2's register allocation, in some hook layouts only; root cause not found. A trace log past C2TRACE_MAXLOG_MB (default 4096) ends with `# log cap reached` and its compile is stopped (exit status 194): one fpreg trial of M&B Agent::shoot 0x44e2b0 left c2 looping until its log was 33 GB; in a derive search that is a failed trial like a crash. Every traced compile's log ends with up to four `# exception CODE at ADDR ... seq N` lines for exceptions raised outside c2trace.dll (a vectored handler that only records; subtract the log's base delta for a c2 VA). A disk under C2_MIN_FREE_GB (default 2) free stops every traced compile with `# ERROR disk full` (exit 28) before and after it runs, and a trace log cl wrote without its closing line is an error: a full disk truncates output without one (M&B's RunPod run, 26 garbage rows). Compiles run locally (a compile server's
 c2trace.dll may predate the force code).
@@ -2890,7 +2891,8 @@ iterator `operator-` that lowered bdiff to 82 with two calls more: the reasons f
 - **cl 17.00 x64** (main64): inline lines are given as on x86 (`--force inline:...`, `inlinelog:`, a directive file),
   or derived first when nothing is given and there is an original (`--image` / `--asm-vs`; derive_inline64: the x86
   candidates, scored by (calls apart, x64metrics' shape, edits), no source lines); the registers, slots and colours
-  are then derived on the compile with the inline lines (C2FORCE_MORE). There is no `--derive KINDS` on x64 and no
+  are then derived on the compile with the inline lines (C2FORCE_MORE). `--derive KINDS` names which of `inline,reg,slot,colour`
+  run (issue #13; a kind left out prints `# reg not derived`, an unknown kind stops the run); there is no
   `--minimize` / `--rounds`; a site's `line` is the call's line relative to the function as on x86.
 - `yes` on an `il-path` site (a call-graph back edge) is refused: forcing it would mean entering SICT's IL-size path
   past its budget while keeping its dllimport test.

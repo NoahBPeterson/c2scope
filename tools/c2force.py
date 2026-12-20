@@ -7307,6 +7307,9 @@ def search_colours64(src, cl, keep, fname, regdirs, sdirs, m0, score, ins, max_c
     return kd, sl, cm, n[0], notes
 
 
+DERIVE64 = ("inline", "reg", "slot", "colour")     # the x64 derive's kinds, in the order it runs them
+
+
 def main64(argv):
     import x64check
     ap = argparse.ArgumentParser(prog="c2force.py", usage=USAGE64)
@@ -7332,8 +7335,17 @@ def main64(argv):
                     "try the top N moves no step kept in pairs on top of the kept ones (default 6; 0 = off), and a "
                     "move refused `interferes` with the move of the candidate that holds its register; within "
                     "--max-compiles")
+    ap.add_argument("--derive", metavar="KINDS", help="deriving: only these kinds, comma-separated, of %s (default: all, "
+                    "in that order; issue #13)" % ",".join(DERIVE64))
     tool, cl = c2trace.split_cl(argv)
     a = ap.parse_args(tool)
+    dk = set(DERIVE64)
+    if a.derive is not None:
+        dk = {k.strip() for k in a.derive.split(",") if k.strip()}
+        bad = sorted(dk - set(DERIVE64))
+        if bad:
+            sys.exit("c2force: --derive %s: no such kind on x64 (the x64 derive has %s)" % (",".join(bad),
+                                                                                         ",".join(DERIVE64)))
     set_pairs(a.pairs)
     keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force64_")
     set_slim(a.slim, keep)
@@ -7364,7 +7376,8 @@ def main64(argv):
     inl_given = bool(iforce or imore.get("inline") or imore.get("inlinelog"))
     others = [x for x in a.force if not x.startswith(("inline:", "inlinelog:"))] or \
         (a.directives and [x for x in file_lines(a.directives) if not is_inline(x)])
-    inl_derive = bool(orig is not None and not inl_given and not others and c2trace.force_point("inline"))
+    inl_derive = bool(orig is not None and not inl_given and not others and c2trace.force_point("inline")
+                      and "inline" in dk)
     if inl_given and not c2trace.force_point("inline"):
         sys.exit("c2force: c2 %s has no inline decision points in its build table (\"force\": \"inline\")" %
                  c2trace.c2build.name())
@@ -7431,11 +7444,18 @@ def main64(argv):
     derived = None
     if not dirs and not sdirs and not kdirs and orig is not None:
         say = lambda t: print(t if not isinstance(t, dict) else line("#   ", t))
-        derived, ms, n = search64(src, cl, keep, fname, rec0, m0, score, a.max_compiles, say=say)
-        print("# directives derived from the original (x64metrics' register map, tried one move at a time, then in "
-              "pairs, %d compile(s)): %s" % (n, " ".join("%s=%s" % (v, r) for _, v, r in dirs_of(fname, derived)) or "none"))
-        dirs = dirs_of(fname, derived)
-        if ms["edits"] or ms.get("errors"):            # then the slots, on the register-forced compile (T32 M2 x64)
+        if "reg" in dk:
+            derived, ms, n = search64(src, cl, keep, fname, rec0, m0, score, a.max_compiles, say=say)
+            print("# directives derived from the original (x64metrics' register map, tried one move at a time, then "
+                  "in pairs, %d compile(s)): %s" % (n, " ".join("%s=%s" % (v, r) for _, v, r in dirs_of(fname, derived))
+                                                    or "none"))
+            dirs = dirs_of(fname, derived)
+        else:
+            derived, ms, n = {}, m0, 0
+            print("# reg not derived (--derive %s)" % a.derive)
+        if (ms["edits"] or ms.get("errors")) and "slot" not in dk:
+            print("# slot and colour not derived (--derive %s)" % a.derive)
+        elif ms["edits"] or ms.get("errors"):            # then the slots, on the register-forced compile (T32 M2 x64)
             ins = orig_ins64(orig, a.image, va if pe else None)
             sdirs, ms2, n2, notes = search_slots64(src, cl, keep, fname, dirs, ms, score, ins,
                                                    max(a.max_compiles - n, 0), say=say)
@@ -7444,7 +7464,8 @@ def main64(argv):
             print("# slot directives derived from the original (c2slots' map of its frame, tried one move at a time on "
                   "the register-forced compile, %d compile(s)): %s" % (
                       n2, " ".join("%s=%s" % (v, o) for _, v, o in sdirs) or "none"))
-            if (ms2["edits"] or ms2.get("errors")) and (c2trace.force_point("slot") or {}).get("colour"):
+            if (ms2["edits"] or ms2.get("errors")) and (c2trace.force_point("slot") or {}).get("colour") \
+                    and "colour" in dk:
                 # then the colours (order and width of whole local colours), after the registers and the slots
                 kdirs, sdirs, ms3, n3, knotes = search_colours64(src, cl, keep, fname, dirs, sdirs, ms2, score, ins,
                                                                   max(a.max_compiles - n - n2, 0), say=say)
