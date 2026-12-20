@@ -354,9 +354,21 @@
    77,
    "explored",
    "MscUpdateSeenDynInitializers: c2port match from 8153 79c7b (sig 1.00)"
+  ],
+  "@InsertByBenefit@8": [
+   "23b46",
+   0,
+   "near",
+   "SpillOrDefer 295ca's call for a deferred web (8153 25921's code: `and [edx+14h], 0 / and [edx+18h], 0`, the gr in edx)"
   ]
  },
  "partial": true,
+ "regs_pref_sites": {"21": "mov G,gr", "22": "mov G,reg", "23": "mov gr,G", "24": "mov reg,G"},
+ "regs_model": {
+  "names": ["noreg", "r0", "sp", "toc", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31", "fp0", "fp1", "fp2", "fp3", "fp4", "fp5", "fp6", "fp7", "fp8", "fp9", "fp10", "fp11", "fp12", "fp13", "fp14", "fp15", "fp16", "fp17", "fp18", "fp19", "fp20", "fp21", "fp22", "fp23", "fp24", "fp25", "fp26", "fp27", "fp28", "fp29", "fp30", "fp31"],
+  "clobber": [4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+  "order": {"0": [12, 11, 10, 9, 8, 7, 6, 5, 4, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15], "1": [33, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47]}
+ },
  "hooks": {
   "default": [
    "@dop2_Codegen@4=ecx"
@@ -393,7 +405,19 @@
    "10825fd2=eax,eax>0x18,esi,eax>0>0>4$,eax>0>0x1c,eax>0>4",
    "10826001=eax,eax>0x18,esi,eax>0>0>4$,eax>0>0x1c,eax>0>4",
    "1082600f=eax,esi,eax>0>0>4$,eax>0>0x1c,eax>0>4",
-   "10823c16=esi"
+   "10823c16=esi",
+   "10826a51=eax,eax>0x1c,eax>0x20>0>0,eax>0x20>0>4,eax>0x20>0>8,eax>0x40,eax>0x10,eax>0>0>4$,eax>0>0x1c,eax>0>4",
+   "10826a5e=esi,edi>4>0x1c,edi>8",
+   "10826ac0=ebx,ebx>0x1c,ebx>0x20>0>0,ebx>0x20>0>4,ebx>0x20>0>8",
+   "10826ac7=eax>4>0x1c,eax>8",
+   "10826c34=eax,eax>0x1c,eax>0x10",
+   "@InsertInList@8=ecx,ecx>0x1c,ecx>0x20>0>0,ecx>0x20>0>4,ecx>0x20>0>8,ecx>0x40,ecx>0x38>4>0x1c,ecx>0x38>8,ecx>0x38>0>4>0x1c,ecx>0x38>0>8,ecx>0x38>0>0>4>0x1c,ecx>0x38>0>0>8",
+   "10823ad0=ecx,ecx>0x38>0>0>0>4>0x1c,ecx>0x38>0>0>0>8,ecx>0x38>0>0>0>0>4>0x1c,ecx>0x38>0>0>0>0>8,ecx>0x38>0>0>0>0>0>4>0x1c,ecx>0x38>0>0>0>0>0>8,ecx>0x38>0>0>0>0>0>0>4>0x1c,ecx>0x38>0>0>0>0>0>0>8",
+   "@InsertByBenefit@8",
+   "10825a7a=eax,eax>0x1c,esi>0x10>0x1c,esi,esi>4,esi>0x1c,eax>0x10",
+   "10825c13=eax,eax>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,eax>0x10,eax>4",
+   "10825cd2=edi,edi>0x1c,esi>0x10>0x1c,esi,esi>4,esi>0x1c,edi>0x10",
+   "10825ee7=ebx,ebx>0x1c,esi>0x1c,esi,esi>4,esi>0x1c,ebx>0x10"
   ],
   "sched": [
    "@Schedule@8=g10922df0>0>0>4$,g10922df0>0>8>0>0x1c%",
@@ -783,7 +807,6 @@
   "InlCallGraphDecision",
   "Inline",
   "InlineInlinee",
-  "InsertByBenefit",
   "InsertColoredLifetimeEndSplit",
   "InsertNewGlobregs",
   "ItfBuildCallInterf",

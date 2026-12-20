@@ -34,25 +34,7 @@
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const ORDER: [u32; 7] = [1, 2, 3, 7, 8, 4, 6]; // _IntRegOrder 10ce59a0
-
-fn rname(r: u32) -> &'static str {
-    ["r0", "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"].get(r as usize).copied().unwrap_or("r?")
-}
-fn rnum(s: &str) -> Option<u32> {
-    (1..=8).find(|&r| rname(r) == s)
-}
-fn mask(v: &[u32]) -> u32 {
-    v.iter().filter(|&&r| r < 32).fold(0, |m, r| m | 1 << r)
-}
-fn mnames(m: u32) -> String {
-    let v: Vec<&str> = ORDER.iter().filter(|&&r| m >> r & 1 == 1).map(|&r| rname(r)).collect();
-    if v.is_empty() {
-        "none".into()
-    } else {
-        v.join(" ")
-    }
-}
+use crate::regset::{mask, mask_names as mnames, order, rname, rnum, RMask};
 
 #[derive(Deserialize)]
 struct PSnap {
@@ -205,7 +187,7 @@ struct Web {
     fl6: u32,
     single: bool,
     nenter: i64,
-    avail: u32,
+    avail: RMask,
     prefs: Vec<(u32, i64)>,
     pmark: bool, // the model says: this web is in the split set (fl5 |= 2)
     nmark: bool, // replayed: Spill deleted a dead def that used this web (_NeedNewLives, fl5 |= 2)
@@ -410,7 +392,7 @@ impl Sim {
         }
         let mut best: Option<(u32, i64)> = None;
         for &(r, c) in &g.prefs {
-            if r < 32 && g.avail >> r & 1 == 1 && best.map_or(true, |b| b.1 < c) {
+            if r < 64 && g.avail >> r & 1 == 1 && best.map_or(true, |b| b.1 < c) {
                 best = Some((r, c));
             }
         }
@@ -427,12 +409,12 @@ impl Sim {
     }
     /// ChoosePhysReg 10b14b70 on the model's state.
     fn choose(&self, w: usize, nbrs: &[usize]) -> Option<u32> {
-        let mut wt = [0i64; 32];
+        let mut wt = [0i64; 64];
         for &y in nbrs {
             let n = &self.webs[y];
             if n.ben > 0 {
                 for &(r, c) in &n.prefs {
-                    if r < 32 && n.avail >> r & 1 == 1 {
+                    if r < 64 && n.avail >> r & 1 == 1 {
                         wt[r as usize] += c;
                     }
                 }
@@ -442,12 +424,12 @@ impl Sim {
             }
         }
         for &(r, c) in &self.webs[w].prefs {
-            if r < 32 {
+            if r < 64 {
                 wt[r as usize] -= c;
             }
         }
         let mut best: Option<u32> = None;
-        for &r in &ORDER {
+        for &r in order() {
             if self.webs[w].avail >> r & 1 == 1 && best.map_or(true, |b| wt[r as usize] < wt[b as usize]) {
                 best = Some(r);
             }
@@ -521,6 +503,7 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
     let model = pieces.and_then(|c| super::pieces::model_pieces(path, c));
     let mut used = (0usize, 0usize); // (piece records taken from the model, new globregs of split rounds)
     let txt = std::fs::read_to_string(path).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)));
+    crate::regset::init(&txt);
     let s: PSnap = serde_json::from_str(&txt).unwrap_or_else(|e| super::die(&format!("{}: {}", path, e)));
     let Some(dec) = s.decisions.as_ref() else {
         if brief {
@@ -617,7 +600,7 @@ pub fn main_with(path: &str, verbose: bool, brief: bool, pieces: Option<bool>) {
         let so_idx: &[usize] = so_at.get(&n).map(|v| v.as_slice()).unwrap_or(&[]);
         let fresh: BTreeSet<&str> = so_idx.iter().map(|&i| dec[i].gr.as_str()).collect();
         if n > n0 {
-            for e in s.pref_events.iter().filter(|e| e.npass == n && e.reg <= 8) {
+            for e in s.pref_events.iter().filter(|e| e.npass == n && e.reg <= crate::regset::max_reg()) {
                 if fresh.contains(e.gr.as_str()) {
                     continue;
                 }

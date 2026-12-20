@@ -5107,7 +5107,7 @@ def x360_tests():
     """The Xbox 360 cross c2 (15.00.8153, PowerPC; docs/c2/port-x360.md): IL names, the regs report against the
     listing, rasim check, the scheduler's rules, x360check's word compare. tests/data/x360_ops.cpp; no game image."""
     if ARCH != "ppc" or _c2b.name() != "15.00.8153-xbox360":
-        skip("Xbox 360 c2 15.00.8153 (6 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
+        skip("Xbox 360 c2 15.00.8153 (8 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5124,6 +5124,16 @@ def x360_tests():
     m = re.search(r"(\d+) pop totals checked; (\d+) mismatches; colouring order: (\d+) of (\d+)", r)
     check("x360 rasim check: x86's priority formula, 0 mismatches, every pop predicted",
           (m.group(2), m.group(3) == m.group(4)) if m else None, ("0", True))
+    m = re.search(r"registers: (\d+) of (\d+) int colourings predicted from the simulated state .*; (\d+) state div", r)
+    check("x360 rasim check: ChoosePhysReg's register model (regs events 13..24) predicts every register pick",
+          (m.group(1) == m.group(2), int(m.group(2)) >= 5, m.group(3)) if m else None, (True, True, "0"))
+    w = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "regs", src, "--func", "o_loop",
+                        "--why", "n", "--", "/O2"], capture_output=True, text=True, cwd=HERE).stdout
+    nd = subprocess.run([rasim, "need", snap, "reg:n=r5"], capture_output=True, text=True).stdout
+    check("x360 regs --why names n's register and its terms; rasim need finds edits with PowerPC registers",
+          (bool(re.search(r"register r4: weight -1, the lowest of \d+ registers", w)),
+           "its own preference" in w, bool(re.search(r"[1-9]\d* give every target its register", nd))),
+          (True, True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), src, "--func", "o_", "--verify",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m6 = re.search(r"rule 6 \(static priority\): (\d+) of (\d+)", r.stdout)
@@ -5167,7 +5177,7 @@ def x360_6251_tests():
     """The XDK 6274 Xbox 360 c2 (14.00.6251, PowerPC; docs/c2/port-x360-6251.md): IL names, the regs report against
     the listing, rasim check, the scheduler's rules, symkeys, x360check with this compiler. tests/data/x360_ops.cpp."""
     if ARCH != "ppc" or _c2b.name() != "14.00.6251-xbox360":
-        skip("Xbox 360 c2 14.00.6251 (6 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
+        skip("Xbox 360 c2 14.00.6251 (8 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5186,6 +5196,16 @@ def x360_6251_tests():
     m = re.search(r"(\d+) pop totals checked; (\d+) mismatches; colouring order: (\d+) of (\d+)", r)
     check("x360-6251 rasim check: x86's priority formula, 0 mismatches, every pop predicted",
           (m.group(2), m.group(3) == m.group(4)) if m else None, ("0", True))
+    m = re.search(r"registers: (\d+) of (\d+) int colourings predicted from the simulated state .*; (\d+) state div", r)
+    check("x360-6251 rasim check: ChoosePhysReg's register model (regs events 13..24) predicts every register pick",
+          (m.group(1) == m.group(2), int(m.group(2)) >= 5, m.group(3)) if m else None, (True, True, "0"))
+    w = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "regs", src, "--func", "o_loop",
+                        "--why", "n", "--", "/O2"], capture_output=True, text=True, cwd=HERE).stdout
+    nd = subprocess.run([rasim, "need", snap, "reg:n=r10"], capture_output=True, text=True).stdout
+    check("x360-6251 regs --why names n's register and its terms; rasim need finds edits with PowerPC registers",
+          (bool(re.search(r"register r11: weight -1, the lowest of \d+ registers", w)),
+           "its own preference" in w, bool(re.search(r"[1-9]\d* give every target its register", nd))),
+          (True, True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), src, "--func", "o_", "--verify",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m6 = re.search(r"rule 6 \(static priority\): (\d+) of (\d+)", r.stdout)

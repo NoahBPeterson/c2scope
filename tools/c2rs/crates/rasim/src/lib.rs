@@ -80,6 +80,7 @@
 use serde::Deserialize;
 
 mod choose;
+mod regset;
 mod combo;
 mod fpcolor;
 mod fold;
@@ -522,6 +523,7 @@ fn parse_edit(s: &str) -> Result<Edit, String> {
 
 fn load(path: &str) -> Snap {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
+    regset::init(&text);
     serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("{}: {}", path, e)))
 }
 

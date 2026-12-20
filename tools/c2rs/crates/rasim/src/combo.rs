@@ -24,7 +24,8 @@
 //! register (`var:` only raises P); preferences created by the edit (give `pref:` / `copy:` as well).
 
 use super::*;
-use choose::{rname, rnum, Change, DiffOut, Inf, Item, Model, Mods, Outcome, PopOut, ORDER};
+use crate::regset::{all_mask, clobber_mask};
+use choose::{order, rname, rnum, Change, DiffOut, Inf, Item, Model, Mods, Outcome, PopOut, RMask};
 
 /// A source edit resolved to a globreg of the first int pass (index into Uni::base.vars).
 #[derive(Clone, Debug)]
@@ -51,8 +52,8 @@ pub struct Uni {
     tail: Vec<usize>,
     pub exact: Result<(), String>,
     // Precomputed for the fast path of `Ctx::eval` (same results as the direct computations they replace):
-    init_av: Vec<Option<u32>>,                 // per web: init_avail
-    kill_tab: BTreeMap<u32, Vec<(usize, bool, u32)>>, // per block k: the first-pass vars spanning k (var, lives through k, initial avail)
+    init_av: Vec<Option<RMask>>,                 // per web: init_avail
+    kill_tab: BTreeMap<u32, Vec<(usize, bool, RMask)>>, // per block k: the first-pass vars spanning k (var, lives through k, initial avail)
     pres: BTreeMap<u32, Vec<usize>>,           // per block: the first-pass vars present there, ascending
     prio0: Vec<i64>,                           // per var: its unedited priority
     elig: Vec<usize>,                          // the vars `steps` can pop, ascending
@@ -62,7 +63,7 @@ pub struct Uni {
     ord0: Vec<usize>,      // elig indices in colouring order (unedited priorities)
     rank: Vec<u32>,        // per elig index: its place in ord0
     tiek: Vec<Option<(std::cmp::Reverse<u32>, std::cmp::Reverse<u32>, i64)>>, // per elig index: sort_order's tie key
-    kall: Vec<u32>,        // per block: `kills_fast` for a var that does not span it
+    kall: Vec<RMask>,        // per block: `kills_fast` for a var that does not span it
     pw: Vec<i64>,          // pw[k]: sum of P_b * w_b over the first-pass blocks b < k
     p1vars: Vec<usize>,    // the first-pass vars, ascending
     rnew: Vec<Vec<usize>>, // per round: the vars that `steps_ord` can pop from it on (empty: rounds not ascending)
@@ -478,7 +479,7 @@ impl Uni {
                     let mut seen = BTreeSet::new();
                     over.retain(|&w| seen.insert(w));
                 }
-                let mut kills = 0u32;
+                let mut kills: RMask = 0;
                 for k in k0..k1 {
                     kills |= self.kall[k as usize];
                 }
@@ -746,12 +747,12 @@ impl Uni {
     /// Registers killed in block k (by a call), estimated [I] from the other values of the first pass:
     ///   - if some value lives through k without a reference, the registers none of those may use (they are live
     ///     across everything in the block);
-    ///   - otherwise, which of eax ecx edx a value lacks whose range starts before k and ends after it (it may
+    ///   - otherwise, which of the call-clobbered registers (x86: eax ecx edx) a value lacks whose range starts before k and ends after it (it may
     ///     lack them because of another block: an over-estimate).
     /// 0 when no value spans the block.
-    fn kills(&self, m: &Model, v: usize, k: u32) -> u32 {
-        let mut through: Option<u32> = None;
-        let mut around = 0u32;
+    fn kills(&self, m: &Model, v: usize, k: u32) -> RMask {
+        let mut through: Option<RMask> = None;
+        let mut around: RMask = 0;
         for u in 0..self.base.vars.len() {
             let y = &self.base.vars[u];
             let spans = range(y).map_or(false, |(a, z)| a < k && k < z) && present(y, k);
@@ -760,9 +761,9 @@ impl Uni {
             }
             if let Some(av) = self.web_of[u].and_then(|w| init_avail(m, w)) {
                 if y.live.contains(&k) {
-                    through = Some(through.unwrap_or(0x1de) & !av & 0x1de);
+                    through = Some(through.unwrap_or(all_mask()) & !av & all_mask());
                 } else {
-                    around |= !av & 0xe;
+                    around |= !av & clobber_mask();
                 }
             }
         }
@@ -770,23 +771,23 @@ impl Uni {
     }
 
     /// `kills` from the precomputed table.
-    fn kills_fast(&self, v: usize, k: u32) -> u32 {
-        let mut through: Option<u32> = None;
-        let mut around = 0u32;
+    fn kills_fast(&self, v: usize, k: u32) -> RMask {
+        let mut through: Option<RMask> = None;
+        let mut around: RMask = 0;
         for &(u, thr, av) in self.kill_tab.get(&k).map_or(&[][..], |l| &l[..]) {
             if u == v {
                 continue;
             }
             if thr {
-                through = Some(through.unwrap_or(0x1de) & !av & 0x1de);
+                through = Some(through.unwrap_or(all_mask()) & !av & all_mask());
             } else {
-                around |= !av & 0xe;
+                around |= !av & clobber_mask();
             }
         }
         through.unwrap_or(around)
     }
 
-    fn kill_est(&self, m: &Model, v: usize, k: u32, fast: bool) -> u32 {
+    fn kill_est(&self, m: &Model, v: usize, k: u32, fast: bool) -> RMask {
         if fast {
             self.kills_fast(v, k)
         } else {
@@ -794,7 +795,7 @@ impl Uni {
         }
     }
 
-    fn iav(&self, m: &Model, w: usize, fast: bool) -> Option<u32> {
+    fn iav(&self, m: &Model, w: usize, fast: bool) -> Option<RMask> {
         if fast {
             self.init_av[w]
         } else {
@@ -878,7 +879,7 @@ impl Uni {
                         gone.push(k);
                     }
                 }
-                let mut back = 0u32;
+                let mut back: RMask = 0;
                 for k in &gone {
                     if let Some(c0) = st.vm(v).cost.remove(k) {
                         st.bump(self.p1, *k, -1);
@@ -938,7 +939,7 @@ impl Uni {
                 let between: Vec<u32> = if *b < lo { (*b + 1..lo).collect() } else { (hi + 1..*b).collect() };
                 let chain: Vec<u32> = if *b < lo { (*b..=lo).collect() } else { (hi..=*b).collect() };
                 let mut over: Vec<usize> = vec![];
-                let mut kills = 0u32;
+                let mut kills: RMask = 0;
                 // the first-pass vars present in a block in between, or in two neighbouring blocks of the chain
                 let meet: Vec<usize> = if fast {
                     let at = |k: &u32| self.pres.get(k).map_or(&[][..], |l| &l[..]);
@@ -1128,11 +1129,11 @@ fn is_user(name: &str) -> bool {
     !(digits("imm") || digits("t") || name == "?")
 }
 
-fn regs_of(mask: u32) -> String {
-    ORDER.iter().filter(|&&r| mask >> r & 1 == 1).map(|&r| rname(r)).collect::<Vec<_>>().join(" ")
+fn regs_of(mask: RMask) -> String {
+    order().iter().filter(|&&r| mask >> r & 1 == 1).map(|&r| rname(r)).collect::<Vec<_>>().join(" ")
 }
 
-fn init_avail(m: &Model, w: usize) -> Option<u32> {
+fn init_avail(m: &Model, w: usize) -> Option<RMask> {
     m.items.iter().find_map(|it| match it {
         Item::Init { web, avail, .. } if *web == w => Some(*avail),
         _ => None,
@@ -1511,6 +1512,30 @@ const KINDS: [&str; 6] = [
     "register excluded or allowed (noreg:V:REG = V lives across something that overwrites REG: a call for eax ecx edx, a shift count for ecx, a division for eax edx, an argument loaded into ecx or edx; canreg: it no longer does)",
 ];
 
+/// KINDS[k], with the Xbox 360's registers where x86 names its own (the snapshot's register model, regset.rs).
+fn kind_text(k: usize) -> String {
+    if crate::regset::is_x86() {
+        return KINDS[k].to_string();
+    }
+    match k {
+        2 => "preference added or removed (pref:V:REG = one more copy between V and that register, e.g. a call result in \
+              r3, an argument passed in r3 .. r10)".into(),
+        5 => "register excluded or allowed (noreg:V:REG = V lives across something that overwrites REG: a call for r3 .. r12, \
+              an argument loaded into r3 .. r10; canreg: it no longer does)".into(),
+        _ => KINDS[k].to_string(),
+    }
+}
+
+/// The colouring order of the integer registers, shortened (`eax ecx edx esi edi ebx ebp`, `r11 r10 .. r14`).
+fn order_text() -> String {
+    let o = order();
+    if o.len() <= 8 {
+        o.iter().map(|&r| rname(r)).collect::<Vec<_>>().join(" ")
+    } else {
+        format!("{} {} {} .. {}", rname(o[0]), rname(o[1]), rname(o[2]), rname(o[o.len() - 1]))
+    }
+}
+
 pub struct Opts {
     pub top: usize,
     pub pool: usize,
@@ -1558,7 +1583,7 @@ fn search(cx: &Ctx, tg: &[(usize, u32)], given: &[Cand], opts: &Opts) {
             m.webs[w].prio,
             base.colour(w).map_or("-", rname),
             rname(r),
-            p.map_or("?".into(), |p| ORDER
+            p.map_or("?".into(), |p| order()
                 .iter()
                 .filter(|&&q| p.avail >> q & 1 == 1)
                 .map(|&q| format!("{}:{}", rname(q), p.w[q as usize]))
@@ -1574,7 +1599,7 @@ fn search(cx: &Ctx, tg: &[(usize, u32)], given: &[Cand], opts: &Opts) {
             let mut said = false;
             for &(w, r) in tg {
                 let (Some(p), Some((_, terms))) = (base.first_pop(w), ex.why.iter().find(|(v, _)| *v == w)) else { continue };
-                let lines: Vec<String> = ORDER.iter().filter(|&&q| p.avail >> q & 1 == 1 && p.w[q as usize] != 0).map(|&q| {
+                let lines: Vec<String> = order().iter().filter(|&&q| p.avail >> q & 1 == 1 && p.w[q as usize] != 0).map(|&q| {
                     let t = cx.m.weight_text(terms, q);
                     format!("    {}:{} = {}", rname(q), p.w[q as usize], if t.is_empty() { "?".into() } else { t })
                 }).collect();
@@ -1588,9 +1613,9 @@ fn search(cx: &Ctx, tg: &[(usize, u32)], given: &[Cand], opts: &Opts) {
                 said = true;
             }
             if said {
-                println!("  (weight: ChoosePhysReg's cost per register, the lowest available wins, ties to eax ecx edx esi edi ebx ebp; \
+                println!("  (weight: ChoosePhysReg's cost per register, the lowest available wins, ties to the earlier in {}; \
                           an uncoloured neighbour adds its PREF counts and 100 x its benefit on its last register, the value's own PREFs \
-                          subtract; regalloc.md 4)");
+                          subtract; regalloc.md 4)", order_text());
             }
         }
     }
@@ -1623,7 +1648,7 @@ fn search(cx: &Ctx, tg: &[(usize, u32)], given: &[Cand], opts: &Opts) {
                 cands.push((3, 2, Cand::Abs(Change::NoCopy(m.label(a), m.label(b)))));
             }
         }
-        for &r in &ORDER {
+        for &r in order() {
             cands.push((2, 2, Cand::Abs(Change::Pref(m.label(a), r, 1))));
             match init_avail(m, a) {
                 Some(av) if av >> r & 1 == 1 => cands.push((5, 2, Cand::Abs(Change::NoReg(m.label(a), r)))),
@@ -1806,7 +1831,7 @@ fn search(cx: &Ctx, tg: &[(usize, u32)], given: &[Cand], opts: &Opts) {
         if k == 4 {
             nsrc = mine.len();
         }
-        println!("{}: {} single changes tried, {} give every target its register", KINDS[k as usize], tried[k as usize], mine.len());
+        println!("{}: {} single changes tried, {} give every target its register", kind_text(k as usize), tried[k as usize], mine.len());
         // answers that extend the same value the same way (same side effects) are one line; the nearest block first
         let gkey = |x: &(&Res, String)| -> (String, Vec<String>) {
             match (x.1.starts_with("extend:"), x.1.rfind(':')) {
