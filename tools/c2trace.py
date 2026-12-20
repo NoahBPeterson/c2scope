@@ -1082,6 +1082,7 @@ static void flload(char *line, int n);        /* c2force cross-block placement, 
 static void lyload(char *line, int n);        /* c2force block layout, below */
 static void spload(char *line, int n);        /* c2force size or speed, below */
 static void dalload(char *line, int n);       /* c2force frame alignment, below */
+static void swload(char *line, int n);        /* c2force shrink-wrapping, below */
 static void cnload(char *line, int n);        /* c2force profile counts, below */
 static void inload(char *line, int n);        /* c2force inline decisions, below */
 static void cvload(char *line, int n);        /* c2force callee conventions (T41), below */
@@ -1146,6 +1147,7 @@ static void fload(void) {
         if (!strcmp(kw, "layout") || !strcmp(kw, "blocks")) { lyload(line, nfdir); nfdir++; continue; }  /* block layout */
         if (!strcmp(kw, "speed")) { spload(line, nfdir); nfdir++; continue; }  /* size or speed */
         if (!strcmp(kw, "frame")) { dalload(line, nfdir); nfdir++; continue; }  /* frame alignment */
+        if (!strcmp(kw, "shrinkwrap")) { swload(line, nfdir); nfdir++; continue; }  /* shrink-wrapping */
         if (!strcmp(kw, "counts") || !strcmp(kw, "countslog") || !strcmp(kw, "countsmap")) { cnload(line, nfdir); nfdir++; continue; }  /* profile counts */
         if (strcmp(kw, "reg")) { strtok(line, "\r\n"); out("# c2force %d unsupported %s\n", nfdir, line); nfdir++; continue; }
         h = c && c > line ? c : NULL;             /* '#k' after VAR is not a comment: a comment starts after a blank */
@@ -4732,6 +4734,130 @@ static void force_frame(int pt, Regs *r) {
     }
 }
 
+/* c2force shrink-wrapping (cl 17.00 x86; docs/c2/c2force.md "Shrink-wrapping"): where the prolog saves the callee-saved
+ * registers. MdmGenProlog asks MdmCanShrinkWrap whether the function may save them later than at its entry; if it may,
+ * MscShrinkWrap places each register's saves and restores by where the register is live (MscSWSaveRestoreLoc: a list of
+ * save locations and a list of restore locations per register number), and SaveCallees saves the others at the entry.
+ *   shrinkwrap FUNC off         MdmCanShrinkWrap's answer becomes 0: every register is saved at the entry (always legal)
+ *   shrinkwrap FUNC on          nothing is forced: `same` where c2 shrink-wraps, `refused` with c2's reason where it does
+ *                               not (each test MdmCanShrinkWrap makes is one c2 relies on: an aligned frame, EH, /GS ...)
+ *   shrinkwrap FUNC REG entry   REG (ebx esi edi ebp) saved at the entry, the others where MscShrinkWrap puts them: its
+ *                               locations for REG are dropped each time MscSWSaveRestoreLoc returns, so SaveCallees
+ *                               saves REG and the epilog restores it, as for a register c2 places nowhere
+ * Points: 1 MdmGenProlog's entry (ecx: FUNC), `entered`; 2 after its call of MdmCanShrinkWrap (ebx: FUNC, eax: the
+ * answer); 3 MscShrinkWrap after MscSWSaveRestoreLoc (esi: FUNC; the lists at ebp+<save> and ebp+<restore>, indexed by
+ * register number: 4 ebx, 6 ebp, 7 esi, 8 edi; a list node: +0 next, +4 the block (0: an arc at +0xc); BLOCK +0x17c
+ * its number, 1 the entry block).
+ * The cfg: fshrink <hook id> <point> <TLS: the optimising word> <TLS: the module> <TLS: the /GS word> <TLS: the
+ * registers MscShrinkWrap places> <FWvmSafe> <the /GS global> <the /GS byte global> <save lists' ebp offset, decimal>
+ * <restore lists' ebp offset, decimal>. */
+static struct { int n, mode, reg, seen; char func[FNMAX]; } swdir[256];   /* mode: 0 off, 1 on, 2 REG entry */
+static int nswdir, swpoint[MAXHOOK];
+static struct { DWORD opt, mod, gs, used, wvm, gsg, gsb; long save, restore; } sw =
+    { 0xdce8, 0x830, 0x11c38, 0xf5c4, 0x5117f178, 0x51170894, 0x5117077a, -0x68, -0x8c };   /* 17.00.61030 x86 */
+static const char *SWMODE[] = { "off", "on", "entry" };
+static const char *SWREG[9] = { 0, 0, 0, 0, "ebx", 0, "ebp", "esi", "edi" };
+static void swload(char *line, int n) {
+    char fn[FNMAX], a[16], b[16]; int m = -1, k = 0, nf;
+    a[0] = b[0] = 0;
+    nf = nswdir < 256 ? sscanf(line, "shrinkwrap %1023s %15s %15s", fn, a, b) : 0;
+    if (nf == 2) {
+        for (m = 0; m < 2 && strcmp(a, SWMODE[m]); m++) ;
+        if (m == 2) m = -1;
+    } else if (nf == 3 && !strcmp(b, "entry")) {
+        for (k = 4; k < 9 && !(SWREG[k] && !strcmp(a, SWREG[k])); k++) ;
+        m = k < 9 ? 2 : -1;
+    }
+    if (m < 0) { out("# c2force %d bad (shrinkwrap FUNC off|on, or shrinkwrap FUNC ebx|esi|edi|ebp entry)\n", n); return; }
+    swdir[nswdir].n = n; swdir[nswdir].mode = m; swdir[nswdir].reg = m == 2 ? k : 0; swdir[nswdir].seen = 0;
+    strcpy(swdir[nswdir++].func, fn);
+    out("# c2force %d directive shrinkwrap %s %s%s\n", n, fn, a, m == 2 ? " entry" : "");
+}
+static int swmatch(int q, const char *fn) {
+    return !strcmp(swdir[q].func, fn) || (fn[0] == '_' && !strcmp(swdir[q].func, fn + 1));
+}
+/* why MdmCanShrinkWrap (17.00.61030 x86, 0x50e7dd70) says no: its tests in its order; "" when they all pass */
+static const char *swwhy(DWORD func, DWORD tls, char *buf) {
+    DWORD f1 = rd(func + 0xbc), f2 = rd(func + 0xc0), sym = rd(func), mod;
+    int gs;
+    if (!rd(tls + sw.opt)) return "the function is not optimised: TLS+0xdce8, the word that also gates loop recognition, is 0";
+    if (rd(sw.wvm + delta)) return "FWvmSafe is set";
+    if ((long)rd(func + 0x4c) > 0) {
+        sprintf(buf, "the frame is aligned to %ld bytes (FUNC+0x4c: `frame align pad`, the whole-program link's pad, or "
+                "an 8-byte local c2 aligns): a push after the entry would misalign it", (long)rd(func + 0x4c));
+        return buf;
+    }
+    if (f1 & 0x4000000) return "an exception-handling frame (FUNC+0xbc bit 0x4000000)";
+    if (f2 & 0xc00000) { sprintf(buf, "FUNC+0xc0 has bit(s) %lx of 0xc00000", (unsigned long)(f2 & 0xc00000)); return buf; }
+    if (f1 & 0x801800) { sprintf(buf, "FUNC+0xbc has bit(s) %lx of 0x801800", (unsigned long)(f1 & 0x801800)); return buf; }
+    if (sym && (rd(sym + 0x20) & 0x400)) return "the function's symbol has bit 0x400 at +0x20";
+    if (f2 & 0x80000000) return "FUNC+0xc0 has bit 31";
+    if (!rd(sw.gsg + delta)) {
+        mod = rd(tls + sw.mod);
+        gs = mod ? (rb(mod + 0x392) & 1) && !rd(tls + sw.gs) : rb(sw.gsb + delta) & 1;
+        if (gs && (f1 & 0x200000)) return "the /GS security cookie guards a buffer of this function (FUNC+0xbc bit 0x200000)";
+    }
+    if ((f2 & 8) && !(rb(func + 0x56) & 1) && (f2 & 0x100))
+        return "a local is aligned beyond 4 bytes and the frame is not aligned at run time (FUNC+0xc0 bits 8 and 0x100)";
+    return "";
+}
+static void force_shrink(int pt, Regs *r) {
+    char fn[1024], buf[320]; int q, own, off = 0; DWORD tls = tlsblock(), func = pt == 1 ? r->ecx : pt == 2 ? r->ebx : r->esi;
+    const char *why;
+    if (!nswdir || !func || !rstr(rd(rd(func) + CFNAME), fn, sizeof fn)) return;
+    for (q = 0; q < nswdir && !swmatch(q, fn); q++) ;
+    if (q == nswdir) return;
+    if (pt == 1) {                                   /* MdmGenProlog's entry: c2 may skip the question (an EH funclet) */
+        for (q = 0; q < nswdir; q++)
+            if (swmatch(q, fn)) { swdir[q].seen = 0; out("# c2force %d entered %s shrinkwrap\n", swdir[q].n, fn); }
+        return;
+    }
+    if (pt == 2) {                                   /* MdmCanShrinkWrap's answer in eax */
+        own = r->eax != 0;
+        why = own ? "" : tls ? swwhy(func, tls, buf) : "";
+        if (!own && !*why) why = "MdmCanShrinkWrap said no for a reason this check does not read";
+        for (q = 0; q < nswdir; q++) {
+            if (!swmatch(q, fn) || swdir[q].mode == 2) continue;
+            if (swdir[q].mode == 0) {
+                off = 1;
+                if (own) out("# c2force %d applied %s shrinkwrap off (c2's own: shrink-wrapped)\n", swdir[q].n, fn);
+                else out("# c2force %d same %s shrinkwrap off (c2's own: every register saved at the entry: %s)\n",
+                         swdir[q].n, fn, why);
+            } else if (own) out("# c2force %d same %s shrinkwrap on (c2's own: shrink-wrapped)\n", swdir[q].n, fn);
+            else out("# c2force %d refused %s shrinkwrap on (%s)\n", swdir[q].n, fn, why);
+        }
+        if (off) r->eax = 0;
+        for (q = 0; q < nswdir; q++)
+            if (swmatch(q, fn) && swdir[q].mode == 2 && !r->eax) {
+                swdir[q].seen = 1;
+                out("# c2force %d same %s shrinkwrap %s entry (no shrink-wrapping in this function, every register is "
+                    "saved at the entry: %s)\n", swdir[q].n, fn, SWREG[swdir[q].reg], off ? "a shrinkwrap off line" : why);
+            }
+        return;
+    }
+    for (q = 0; q < nswdir; q++) {                   /* point 3: each round of MscShrinkWrap's expansion loop */
+        DWORD *sv, *rs, x, b, n1 = 0, n2 = 0, inentry = 0; int k = swdir[q].reg;
+        if (!swmatch(q, fn) || swdir[q].mode != 2) continue;
+        sv = (DWORD *)(r->ebp + sw.save) + k; rs = (DWORD *)(r->ebp + sw.restore) + k;
+        if (!swdir[q].seen) {
+            swdir[q].seen = 1;
+            for (x = *sv; x && n1 < 4096; x = rd(x)) { n1++; b = rd(x + 4); if (b && rd(b + 0x17c) == 1) inentry = 1; }
+            for (x = *rs; x && n2 < 4096; x = rd(x)) n2++;
+            if (!n1 && !n2)
+                out("# c2force %d same %s shrinkwrap %s entry (c2's own: saved at the entry%s)\n", swdir[q].n, fn,
+                    SWREG[k], tls && !((rd(tls + sw.used) >> k) & 1) ? ": MscShrinkWrap does not place it" : "");
+            else if (!n2)
+                out("# c2force %d applied %s shrinkwrap %s entry (c2's own: no save at all: its %lu save location(s) "
+                    "reach no return)\n", swdir[q].n, fn, SWREG[k], (unsigned long)n1);
+            else
+                out("# c2force %d applied %s shrinkwrap %s entry (c2's own: saved at %lu place(s)%s, restored at %lu)\n",
+                    swdir[q].n, fn, SWREG[k], (unsigned long)n1, inentry ? ", one in the entry block after its first "
+                    "instructions" : "", (unsigned long)n2);
+        }
+        *sv = 0; *rs = 0;
+    }
+}
+
 /* c2force inline decisions (docs/c2/c2force.md "Inline", docs/c2/inline.md): per call site, before Globopt.
  *   inline FUNC PATH yes|no     FUNC: the function being compiled (as for every kind); PATH: CALLEE[#k] or
  *                               A[#i]/B[#j]/.../CALLEE[#k] (a site inside inlined copies: the chain of enclosing sites)
@@ -5873,6 +5999,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
         return;
     }
     if (dalpoint[i]) { force_frame(dalpoint[i], r); return; }      /* c2force frame alignment */
+    if (swpoint[i]) { force_shrink(swpoint[i], r); return; }       /* c2force shrink-wrapping */
     if (lypoint[i]) { force_layout(i, r, stk); return; }   /* c2force block layout */
     if (flpoint[i]) { force_flow(i, r, stk); return; }   /* c2force cross-block placement */
     if (inpt[i]) { force_inline(i, r, stk); return; }   /* c2force inline decisions */
@@ -6166,6 +6293,11 @@ static void install(BYTE *base) {
             int id, q, pt = 0;
             if (sscanf(line, "fframe %d %d %lx %lx %lx %lx %lx %lx %lx %lx", &id, &pt, dalv, dalv + 1, dalv + 2, dalv + 3, dalv + 4, dalv + 5, dalv + 6, dalv + 7) >= 8)
                 for (q = 0; q < nhooks; q++) if (hooks[q].id == id) dalpoint[q] = pt;
+        } else if (!strcmp(a, "fshrink")) {        /* c2force shrink-wrapping (cl 17.00 x86) */
+            int id, q, pt;
+            if (sscanf(line, "fshrink %d %d %lx %lx %lx %lx %lx %lx %lx %ld %ld", &id, &pt, &sw.opt, &sw.mod, &sw.gs, &sw.used,
+                       &sw.wvm, &sw.gsg, &sw.gsb, &sw.save, &sw.restore) == 11)
+                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) swpoint[q] = pt;
         } else if (!strcmp(a, "fspeed")) {         /* c2force size or speed (cl 17.00) */
             char l1[32]; int id, q;
             if (sscanf(line, "fspeed %d %lx %31s", &id, &spflag, l1) == 3 && floc(l1, &sploc))
@@ -7056,6 +7188,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                     if np.get("rec"):           # the inlined helpers' and switches' offsets (fcountsx)
                         f.write("fcountsx %s\n" % " ".join([np["rec"]] + np["inl"]))
                     counts_cfg = True
+            if h.get("fshrink"):                # c2force shrink-wrapping: the point and the fields its checks read
+                f.write("fshrink %d %s\n" % (k, " ".join(str(x) for x in h["fshrink"])))
             if h.get("fspeed"):                 # c2force size or speed: the flag's TLS offset
                 f.write("fspeed %d %s\n" % (k, " ".join(h["fspeed"])))
             if h.get("flayout"):                # c2force block layout: FUNC's location, the pragma, c2's functions
@@ -7286,6 +7420,16 @@ def force_hooks(img, hooks, fhooks, ff):
     sp = force_point("speed")       # size or speed per function (cl 17.00): only with a speed line
     if sp and re.search(r"(?m)^\s*speed\s", open(ff, errors="replace").read()):
         fhooks = fhooks + [dict(parse_hook(img, sp[0]), fspeed=sp[1:])]
+    wp = force_point("shrinkwrap")  # shrink-wrapping (cl 17.00 x86): only with a shrinkwrap line
+    if wp and re.search(r"(?m)^\s*shrinkwrap\s", open(ff, errors="replace").read()):
+        pts = [(1, wp["prolog"]), (2, wp["gate"]), (3, wp["locs"])]
+        clash = [at for _k, at in pts if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(at, 16)) < 7]]
+        if clash:
+            print("c2force: the shrinkwrap point(s) %s overlap a traced hook; shrinkwrap lines are off in this compile" %
+                  ", ".join(clash), file=sys.stderr)
+        else:
+            more = wp["tls"] + wp["glob"] + [str(int(x, 16)) for x in wp["lists"]]
+            fhooks = fhooks + [dict(parse_hook(img, at), fshrink=[k] + more) for k, at in pts]
     np = force_point("counts")      # profile counts (cl 17.00): only with a counts / countslog / countsmap line
     if np and re.search(r"(?m)^\s*counts(?:log|map)?\s", open(ff, errors="replace").read()):
         for p in np["points"]:          # [at, point, FUNC's location(, ret N: a skippable function entry)]

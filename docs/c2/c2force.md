@@ -3388,6 +3388,7 @@ profile acts on c2 in a few places; each is set directly, in an ordinary compile
 | a function compiled for size or for speed | `speed FUNC on|off` |
 | calls inlined or not | `inline FUNC CALLEE[#k] yes|no` |
 | the double-aligned frame (`and esp, -8`) in a function with no 8-byte floating locals, or the frame rounded up to a multiple of 8 (an unused 4-byte slot, `push ecx` / `pop ecx`) (x86) | `frame FUNC align on|off|pad` |
+| callee-saved registers pushed in the prologue or later, past an early return (x86; not the profile: the frame's alignment, "Shrink-wrapping" below) | `shrinkwrap FUNC off|on`, `shrinkwrap FUNC REG entry` |
 | registers, spills, pop order | the ordinary kinds |
 
 **Layout.** ORDER names the blocks in their new order, separated by commas; `*` is every block not named, in its own
@@ -3780,6 +3781,99 @@ callee compiled on its own, so `--run` is only meaningful when the callee takes 
 MscRemoveDeadArgument's first argument is the function, not the call: it names the placeholder symbol it creates from
 it. Given the call it read garbage there and c2 crashed later, in unrelated code, in some files only (fixed 2026-12-17).
 
+### Shrink-wrapping: `shrinkwrap FUNC off|on`, `shrinkwrap FUNC REG entry` (x86, 2026-12-20)
+
+c2 may save a callee-saved register later than the function's entry: past an early return, on the one path that uses
+it (the "delayed push", `push esi` after a `test; je` whose target has a `ret` of its own). The line forces where:
+
+```
+shrinkwrap FUNC off           every callee-saved register saved at the entry, as c2 does when it does not shrink-wrap
+shrinkwrap FUNC REG entry     REG (ebx, esi, edi, ebp) saved at the entry; the others where c2 puts them
+shrinkwrap FUNC on            a check, nothing forced: `same` when c2 shrink-wraps FUNC, else `refused` and c2's reason
+```
+
+`--force shrinkwrap:off`, `--force shrinkwrap:esi=entry`, `--force shrinkwrap:on`. Saving a register at the entry is
+always correct (the epilog restores it), so `off` and `REG entry` are never refused; they are `same` when c2 saves at
+the entry already. `on` cannot be forced: every test c2 makes before it shrink-wraps guards something its code relies
+on (below).
+
+**Where c2 decides** (x86 compiler 17.00.61030, image base 0x50d60000):
+
+1. MdmGenProlog (0x50e7d0e0) calls MdmCanShrinkWrap (0x50e7dd70) for the function. Its answer is 0, and every register
+   is saved at the entry by SaveCallees (0x50e7d7b0), when, in this order: the function is not optimised (TLS+0xdce8,
+   the word that also gates loop recognition, is 0); FWvmSafe (0x5117f178) is set; **the stack alignment at entry,
+   FUNC+0x4c, is above 0** (0x50e7dd98: 8 when the whole-program link pads the frame, "Frame alignment" above, or
+   `frame FUNC align pad`); an exception-handling frame (FUNC+0xbc bit 0x4000000); FUNC+0xc0 bits 0xc00000; FUNC+0xbc
+   bits 0x801800; bit 0x400 of the function symbol's +0x20; bit 31 of FUNC+0xc0; a buffer the /GS cookie guards
+   (FUNC+0xbc 0x200000, with /GS on for the module); a local aligned beyond 4 bytes in a frame not aligned at run time
+   (FUNC+0xc0 bits 8 and 0x100, FUNC+0x56 bit 0 clear). The DLL reads the same fields and names the first test that
+   fails in the `refused` / `same` events.
+2. Otherwise MscShrinkWrap (0x50edce30) places the registers. MscSWGatherLiveness marks where each register is used,
+   MscSWReachOut / MscSWReachIn spread that over the flow graph, and MscSWSaveRestoreLoc (0x50e498f0) makes, per
+   register, a list of save locations (the first blocks on each path that use it, or the arcs into them) and a list of
+   restore locations; MscExpandSaveLoc / MscExpandRestoreLoc widen them until they are consistent. A save in the
+   entry block goes after its first instructions (FUNC+0x90 has the register's bit); a register with saves and no
+   restore (its saves reach no return) is not saved at all. Registers with a location get their bit in FUNC+0x8c, and
+   SaveCallees saves the rest at the entry.
+
+**What a profile changes.** On x86 nothing in the gate reads the profile (the x64 compiler's MdmCanShrinkWrap does:
+it refuses while the profile is being collected, TLS+0x1073c == 1, and in functions not compiled for speed). The
+placement reads no block counts either. What changes under a profile:
+
+- the registers. With `counts` the register allocator weighs blocks by their counts, so another register is used on
+  the late path and the late save moves with it. GoptSingleUseCpropDef (MSVC-2012-Decomp 0x101a7ba0, `/O1`): plain,
+  ebx and edi are saved in the entry block and esi late; with `counts entry=1000 fill L2=1/999`, esi and edi in the
+  entry block and ebx late (FUNC+0x8c 0x190 both times, FUNC+0x90 0x110 against 0x180). The original saves all three
+  at the entry: its frame is padded (`frame align pad` makes it `layout`, the marker the project has).
+- one profile-only path: in a profile-use compile (TLS+0x10700 == 2, at 0x50edcf20) MscShrinkWrap first asks
+  PogoOptEntryExitTrace (0x50f85f20; PogoOptSESETrace 0x50f87720) for the hot path from the entry to the exit. When
+  that path holds at most 15 instructions and one call, carries at least 40% of the entries, and the function is
+  compiled for speed, PogoOptTailDuplicate (0x50f88750) gives it its own copy of the blocks it shares, so that the
+  saves can be placed off it. It did not fire in our tests (`counts` on tests/data/c2f17/sw.c's `early` with the
+  early return hot or cold: PogoOptSESETrace stops at its side-entry test); `shrinkwrap` does not force it.
+
+So an original that pushes everything in its prologue where a plain compile delays a push usually had a padded frame:
+try `frame FUNC align pad` first (it also explains a `push ecx` / `pop ecx` slot the original has); `shrinkwrap FUNC
+off` gives the prologue saves without the pad, and `REG entry` one register only.
+
+**Points** (table key `force.shrinkwrap`): `prolog` MdmGenProlog's entry (`entered`); `gate` the instruction after
+its `mov ecx, ebx; call MdmCanShrinkWrap` (FUNC in ebx, the answer in eax: `off` sets it to 0); `locs` the
+instruction after MscShrinkWrap's call of MscSWSaveRestoreLoc (FUNC in esi, the save lists at ebp-0x68 and the restore
+lists at ebp-0x8c, indexed by register number, 4 ebx, 6 ebp, 7 esi, 8 edi): `REG entry` empties REG's two lists there,
+on every round of the expansion loop, so MscShrinkWrap places nothing for it and SaveCallees saves it. `tls` and `glob`
+are the words the DLL's copy of MdmCanShrinkWrap's tests reads (the optimising word, the module, the /GS word, the
+registers MscShrinkWrap places; FWvmSafe and the two /GS globals). `c2force.py --hookchk 17.00-x86` checks the three
+points' shapes and that MdmCanShrinkWrap still makes those tests in that order; the probe moves each point to the next
+and the previous instruction and expects a report.
+
+The events: `entered FUNC shrinkwrap`, then for `off` `applied (c2's own: shrink-wrapped)` or `same (c2's own: every
+register saved at the entry: REASON)`; for `on` `same` or `refused (REASON)`; for `REG entry` `applied (c2's own:
+saved at N place(s)[, one in the entry block after its first instructions], restored at M)`, `applied (c2's own: no
+save at all ...)`, or `same` (c2 saves it at the entry, or the function is not shrink-wrapped). A line whose function
+MdmGenProlog never asks about (only `entered`) is `same`.
+
+Tests (tests/probes/c2force17.py, tests/data/c2f17/sw.c): `early` at `/O2` saves esi and ebp after its early return
+and ebx in the entry block; `off` and `esi entry` apply, change the code and run the same; `on` is `same`; with
+`frame:align=pad` before it, `on` is refused (the frame is aligned to 8); al.cpp's `dbl` (`/O2 /Oy`, aligned by c2
+itself) refuses `on`.
+
+MSVC-2012-Decomp (2026-12-20, its origin/main): the 162 open functions whose notes mention a callee-saved register
+saved, pushed or preserved somewhere else (a text search; 113 of them save another set of registers in the prologue
+than the original), each compiled with its own flags, once with `shrinkwrap off` and once with `frame align pad`
+alone. `off` was applied in 159 and `same` in 3. Against the original, by the project's own check: **4 byte-exact**
+with `off` alone (0x10136930, 0x1013a890, 0x101dcd70, 0x10212060; the first three also with `pad`), 9 more differ
+only in block order, and `prove_layout.py --with shrinkwrap:off` proves all 9 (0x10044ac0, 0x10098e40, 0x1009c020,
+0x100a8b70, 0x100fa2f0, 0x10178a60, 0x1018a640, 0x10191530, 0x101942a0); 59 closer (fewer differing rows), 72
+unchanged, 18 further away or as far. `pad` alone: 3 exact, 2 layout, 76 closer, 37 unchanged, 44 further away or as
+far (it also adds a slot where the original has none, and moves registers). 65 of the 113 get the original's prologue
+saves with either line; the rest differ in which registers the function uses at all (a register-allocation question).
+The functions the request named: 0x10048ab0 gets the original's `push ebx` (13 differing rows against 17; block order
+and an argument register left), 0x1019f360 its `push edi` (21 against 23), 0x101dcd70 exact, 0x102371c0 unchanged
+(the original saves ebx, which ours never uses), 0x101b5fe0 (CgAddVirtualCallee, `// build: ltcg`) gets its
+`push esi` back with `pad` alone (of the request's `counts` + `speed off` + `pad`, `pad` moves the push), and
+0x101a7ba0 is proven with its marker's order and `frame align pad`.
+
+
 ### Every kind on the two compilers
 
 "run" = in `tests/probes/c2force17.py`: the line applies, the code changes and the forced program prints what the
@@ -3789,6 +3883,7 @@ unforced one prints.
 |---|---|---|
 | layout, speed, order, hold, swap, spill, unspill, prio, reg, corder, csplit, cjoin, sswap | run | run |
 | frame align | run | no such frame |
+| shrinkwrap off, REG entry | run | not ported (the x64 MdmCanShrinkWrap has other tests) |
 | cse, copyprop, ftail, tailmerge, codemotion, inline yes / no, conv dead= | run | run |
 | slot | run (through sswap) | run (through sswap) |
 | cwidth | run | applies and changes the code (colours64.cpp), not run |

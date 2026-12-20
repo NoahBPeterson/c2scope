@@ -9,7 +9,8 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
           ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse
           what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]'; what the whole link decides
-          (x86): frame:align=on|off|pad; lists only: blocks: flowlog: inlinelog: countslog:
+          (x86): frame:align=on|off|pad; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
+          shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog:
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
 import collections
@@ -30,7 +31,7 @@ TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge",
        "ftail", "crossjump", "copyprop", "cse", "frame")                  # KIND:A=B -> KIND FUNC A B
 LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap")      # nothing forced
 PROFILE = ("layout", "speed", "counts")
-KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap")
+KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap", "shrinkwrap")
 X64_DRIVER = {"reg", "slot", "corder", "cwidth", "inline", "inlinelog"}   # c2force.main64's own kinds
 
 
@@ -63,6 +64,9 @@ def line_of(text, f):
                  "reg:tN=REG (--force 'reg:*=REG' lists every name)")
     if kind in LISTS and not arg:
         return "%s %s" % (kind, f)
+    if kind == "shrinkwrap" and arg:                   # shrinkwrap:off|on, shrinkwrap:REG=entry
+        a, eq, b = arg.partition("=")
+        return "shrinkwrap %s %s" % (f, "%s %s" % (a, b) if eq else arg)
     if kind in PROFILE + ONE and arg:
         return "%s %s %s" % (kind, f, arg)
     if kind in TWO:
@@ -265,6 +269,8 @@ def status(kind, es):
         return "refused"                                # its inlined copies were given theirs, its own body none)
     if kind == "frame" and set(got) == {"entered"}:      # the decision was never reached: no such frame for this function
         return "refused" if es[-1][1].endswith(" on") else "same"
+    if kind == "shrinkwrap" and set(got) == {"entered"}:  # MdmGenProlog did not ask MdmCanShrinkWrap (or MscShrinkWrap
+        return "same"                                    # placed nothing): every register is saved at the entry
     if "applied" in got or {"prio", "spill", "unspill", "issued"} & set(got):
         return "applied"
     return "refused" if "refused" in got else "same" if "same" in got else got[0]
@@ -320,6 +326,8 @@ def points():
     for k in ("spill", "fpreg"):
         if f.get(k):
             out[k] = f[k]["at"]
+    if f.get("shrinkwrap"):                           # shrink-wrapping: MdmGenProlog's entry, its answer, the locations
+        out.update({"shrinkwrap_" + k: f["shrinkwrap"][k] for k in ("prolog", "gate", "locs")})
     if len(f["conv"]) > 5:
         out["convend"] = f["conv"][5]
     out.update({"flow_" + k: v[0] for k, v in f["flow"].items()})
@@ -418,6 +426,9 @@ def main(argv):
     for x in lines:
         if x.split()[0] not in KINDS:
             sys.exit("c2force: %r: no such kind on cl 17.00 (%s)" % (x, " ".join(KINDS)))
+        if x.split()[0] == "shrinkwrap" and not c2trace.force_point("shrinkwrap"):
+            sys.exit("c2force: %r: shrinkwrap is not ported to c2 %s (only the x86 compiler, --c2 17.00-x86)" %
+                     (x, c2trace.c2build.name()))
     log, obj1 = compile17(src, cl, os.path.join(keep, "forced"), lines)
     f1 = functions(obj1)
     ev, rows = events(log)

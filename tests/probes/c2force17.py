@@ -1,6 +1,7 @@
 # c2force on cl 17.00.61030 (Visual C++ 2012), both compilers: every kind of line applied once (docs/c2/c2force.md
 # "cl 17.00"), the code changed, and the forced program printing what the unforced one prints. tests/data/c2f17: f.cpp,
-# t.cpp, s.cpp, p.c and their drivers. Runs once, whatever C2_BUILD is, when the two traced toolchains are set up.
+# t.cpp, s.cpp, p.c and their drivers; al.cpp, m.cpp, i.cpp and sw.c have their own main. Runs once, whatever C2_BUILD
+# is, when the two traced toolchains are set up.
 import concurrent.futures as _cf, json as _json, re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 
 # (source, function, --force lines, the status each must have, cl flags more, compilers: 86 / 64 / both[, False: the
@@ -64,6 +65,13 @@ _F17 = [
     ("s.cpp", "fr", ["sswap:u=v"], "applied applied", "", 0),
     ("s.cpp", "sh", ["csplit:d"], "applied", "", 0),
     ("s.cpp", "sh", ["cjoin:d=a"], "applied", "", 0),
+    # shrink-wrapping (x86): every save at the entry; one register at the entry; `on` a check: c2 shrink-wraps `early`,
+    # and refuses to in a frame `pad` aligns (the `pad` line changes the code) or one c2 aligns itself
+    ("sw.c", "early", ["shrinkwrap:off"], "applied", "", 86),
+    ("sw.c", "early", ["shrinkwrap:esi=entry"], "applied", "", 86),
+    ("sw.c", "early", ["shrinkwrap:on"], "same", "", 86, False),
+    ("sw.c", "early", ["frame:align=pad", "shrinkwrap:on"], "applied refused", "", 86),
+    ("al.cpp", "dbl", ["shrinkwrap:on"], "refused", "/O2 /Oy", 86, False),
 ]
 
 
@@ -71,7 +79,7 @@ def _f17(job):
     c2, (src, fn, force, want, flags, only) = job[0], job[1][:6]
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
-    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp") else os.path.join(D, "drv%s.cpp" % src[0])
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "sw.c") else os.path.join(D, "drv%s.cpp" % src[0])
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
                  fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
                 ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +
@@ -83,11 +91,50 @@ def _f17(job):
     return " ".join(x["status"] for x in j["lines"] if x["status"] != "list"), j["changed"], j["equal"]
 
 
+def _shrink_hookchk():
+    """Offline: shrink_shape passes the 17.00 x86 table's shrinkwrap points and reports each one moved to the next or the
+    previous instruction -> (points, problems with the table's own, addresses tried, missed)."""
+    import importlib
+    sys_path = list(_sys.path)
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    old = os.environ.get("C2_BUILD")
+    try:
+        c2f = importlib.import_module("c2force")
+        import capstone, pefile
+        os.environ["C2_BUILD"] = "17.00-x86"
+        sw0 = dict(c2f.c2trace.force_point("shrinkwrap"))
+        path = c2f.c2trace.c2build.orig_c2()
+    finally:
+        _sys.path[:] = sys_path
+        if old is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old
+    pe = pefile.PE(path, fast_load=True)
+    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    own = c2f.shrink_shape("17.00-x86", sw0)
+    tried = missed = 0
+    for k in ("prolog", "gate", "locs"):
+        va = int(sw0[k], 16)
+        nxt = va + next(md.disasm(img[va - base:va - base + 16], va)).size
+        prv = next(va - n for n in range(1, 16) for i in [next(md.disasm(img[va - n - base:va - base], va - n), None)]
+                   if i is not None and i.size == n)
+        for w in (nxt, prv):
+            tried += 1
+            missed += not any(x.startswith("shrinkwrap_%s:" % k) for x in c2f.shrink_shape("17.00-x86",
+                                                                                          dict(sw0, **{k: "%x" % w})))
+    return 3, own, tried, missed
+
+
 def c2force17_tests():
     need = [os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x) for x in ("x86", "x64")]
     if not all(os.path.isdir(x) for x in need):
         skip("c2force17", "the traced 17.00 toolchains are not set up (c2build.py setup --c2 17.00-x86 / 17.00)")
         return
+    n, own, tried, missed = _shrink_hookchk()
+    check("c2force17 hookchk shrinkwrap points (17.00 x86): the table's pass, and each moved to the next or the previous "
+          "instruction is reported (%d points)" % n, (own, tried, missed), ([], 2 * n, 0))
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):

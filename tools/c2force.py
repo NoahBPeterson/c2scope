@@ -6252,6 +6252,101 @@ def frame_shape(build, fr=None):
     return probs
 
 
+def shrink_shape(build, sw=None):
+    """hookchk of the shrinkwrap points (docs/c2/c2force.md "Shrink-wrapping") of BUILD's table (or SW, a table to check
+    instead): 1 is MdmGenProlog's entry (FUNC in ecx); 2 the instruction after its call of MdmCanShrinkWrap (FUNC in
+    ebx, the answer in eax, the call's `mov ecx, ebx` before it); 3 the instruction after MscShrinkWrap's call of
+    MscSWSaveRestoreLoc (FUNC in esi, the two list arrays' addresses passed to it from ebp+save and ebp+restore, the
+    register loop's `xor edi, edi; ... inc edi` after it); MdmCanShrinkWrap reads the TLS and global words and the FUNC
+    fields the DLL's own copy of its tests reads (c2trace.py swwhy), in that order. -> problems."""
+    import capstone, pefile
+    from image import Image as _Image
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = build
+    try:
+        sw = c2trace.force_point("shrinkwrap") if sw is None else sw
+        if not sw:
+            return []
+        im = _Image("c2")
+        rows = bool(im.rows)
+        path = c2trace.c2build.orig_c2()
+    finally:
+        if old is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old
+    pe = pefile.PE(path, fast_load=True)
+    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    probs = []
+    h = lambda x: int(x, 16)
+    pro, gate, locs, can, wrap = (h(sw[k]) for k in ("prolog", "gate", "locs", "can", "wrap"))
+    opt, mod, gsw, used = (h(x) for x in sw["tls"])
+    wvm, gsg, gsb = (h(x) for x in sw["glob"])
+    save, rest = (int(x, 16) for x in sw["lists"])
+
+    def txt(i):
+        return ("%s %s" % (i.mnemonic, i.op_str)).strip()
+
+    def code(lo, n):
+        return [txt(i) for i in md.disasm(img[lo - base:lo - base + n], lo)]
+
+    def disp(v):
+        return "- 0x%x" % -v if v < 0 else "+ 0x%x" % v
+
+    def where(nm, va, name):
+        r = c2trace.containing(im, va) if rows else None
+        if r and r.get("flags") in (None, "function", "") and name not in r["symbol"]:
+            probs.append("%s: %x is in %s, not %s" % (nm, va, r["symbol"], name))
+        return r
+
+    def need(nm, va, cond, what):
+        if not cond:
+            probs.append("%s: %x is not %s" % (nm, va, what))
+
+    r = where("shrinkwrap_prolog", pro, "MdmGenProlog")
+    need("shrinkwrap_prolog", pro, (not r or r["va"] == pro) and code(pro, 16)[:3] == ["push ebp", "mov ebp, esp",
+                                                                                      "and esp, 0xfffffff8"],
+         "MdmGenProlog's entry (`push ebp; mov ebp, esp; and esp, -8`)")
+    body = code(pro, gate - pro)
+    need("shrinkwrap_prolog", pro, "mov ebx, ecx" in body[:12], "a function that keeps FUNC (ecx) in ebx")
+    where("shrinkwrap_gate", gate, "MdmGenProlog")
+    need("shrinkwrap_gate", gate, body[-2:] == ["mov ecx, ebx", "call 0x%x" % can] and
+         code(gate, 16)[0] == "cmp dword ptr [esp + 0x1c], 0" and
+         any(t == "call 0x%x" % wrap for t in code(gate, 0x300)),
+         "the instruction after MdmGenProlog's `mov ecx, ebx; call MdmCanShrinkWrap` (0x%x; then MscShrinkWrap "
+         "0x%x is called)" % (can, wrap))
+    r = where("shrinkwrap can", can, "MdmCanShrinkWrap")
+    cb = code(can, 0xb6)
+    want = ["cmp dword ptr [edi + 0x%x], 0" % opt, "cmp dword ptr [0x%x], 0" % wvm, "cmp dword ptr [ecx + 0x4c], 0",
+            "mov esi, dword ptr [ecx + 0xbc]", "test esi, 0x4000000", "mov edx, dword ptr [ecx + 0xc0]",
+            "test edx, 0xc00000", "test esi, 0x801800", "test dword ptr [eax + 0x20], 0x400",
+            "cmp dword ptr [0x%x], 0" % gsg, "mov eax, dword ptr [edi + 0x%x]" % mod,
+            "test byte ptr [eax + 0x392], 1", "cmp dword ptr [edi + 0x%x], 0" % gsw, "test esi, 0x200000",
+            "test dl, 8", "test byte ptr [ecx + 0x56], 1", "test edx, 0x100", "test byte ptr [0x%x], 1" % gsb]
+    pos, ok = 0, True
+    for w in want:                                  # in this order: the tests swwhy names, one by one
+        if w not in cb[pos:]:
+            ok = False
+            break
+        pos = cb.index(w, pos) + 1
+    need("shrinkwrap can", can, (not r or r["va"] == can) and ok,
+         "MdmCanShrinkWrap with the tests the DLL names, in its order (first missing: `%s`)" % w)
+    where("shrinkwrap_locs", locs, "MscShrinkWrap")
+    pre = code(locs - 0x20, 0x20)
+    fl = code(locs, 16)
+    need("shrinkwrap_locs", locs, any(t.startswith("call 0x") for t in pre[-1:]) and "mov ecx, esi" in pre[-3:] and
+         "lea edx, [ebp %s]" % disp(save) in pre and "lea eax, [ebp %s]" % disp(rest) in pre and
+         fl[:4] == ["xor ecx, ecx", "xor edi, edi", "mov dword ptr [ebp - 0x30], ecx", "inc edi"] and
+         wrap < locs < wrap + 0x578,
+         "the instruction after MscShrinkWrap's call of MscSWSaveRestoreLoc (FUNC in esi, the save lists at ebp%s and "
+         "the restore lists at ebp%s passed to it; then the register loop `xor edi, edi; ...; inc edi`)" %
+         (disp(save).replace(" ", ""), disp(rest).replace(" ", "")))
+    need("shrinkwrap_locs", locs, "or dword ptr [ebx + 0x%x], eax" % used in code(wrap, 0xc0),
+         "in a MscShrinkWrap that gathers the registers it places at TLS+0x%x" % used)
+    return probs
+
+
 INLINE_ENTRY = {"top": "Inline@", "sict": "ShouldInlineCallTuple", "icgd": "InlCallGraphDecision",
                 "cc": "ConsiderCandidate", "nodeat": "ShouldInlineCallTuple"}
 
@@ -8453,7 +8548,8 @@ def _main(argv):
         for b in argv[1:] or ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "17.00-x86", "13.00.9466"]:
             if b in ("17.00", "17.00-x86"):           # every point of both 2012 compilers
                 import c2force17
-                p = c2force17.hookchk(b) + (hookchk(b) + hookchk_more(b) if b == "17.00" else frame_shape(b))
+                p = c2force17.hookchk(b) + (hookchk(b) + hookchk_more(b) if b == "17.00" else
+                                            frame_shape(b) + shrink_shape(b))
             else:
                 p = hookchk(b) + hookchk_more(b) + frame_shape(b)   # (T32 M2/M4: the slot and schedule points)
             print("%-12s %s" % (b, "ok" if not p else "; ".join(p)))
