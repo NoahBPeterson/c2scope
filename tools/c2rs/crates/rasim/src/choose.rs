@@ -1631,9 +1631,9 @@ pub fn cmd_check(s: &Snap) {
         println!("registers: note: {}", l);
     }
     println!(
-        "registers: {} of {} int colourings predicted from the simulated state ({} of {} with the traced inputs); \
+        "registers: {} of {} {} colourings predicted from the simulated state ({} of {} with the traced inputs); \
          {} state divergences",
-        ck.sim, ck.pops, ck.local, ck.pops, ck.diverged
+        ck.sim, ck.pops, crate::regset::class_label(), ck.local, ck.pops, ck.diverged
     );
 }
 

@@ -952,3 +952,46 @@ seven zlib perturbations of effectmine.md 8 (equal arms, head / tail duplication
 of 6 with a register change (5: no need() answer, 1: 12 answers, 60 compiles, none realised), against 7 of 7 for
 effectmine: the x64 constructs have no inverse families (uneqif, headhoist, tailhoist, unalias is there but need()
 never asks for it).
+
+## Xbox 360 (PowerPC): `tools/realize_ppc.py` (2026-12-20)
+
+A separate tool for the two Xbox 360 compilers (`--c2 6251`, XDK 6274's 14.00.6251; `--c2 xbox360`, 15.00.8153);
+`realize.py` is unchanged. It imports realize.py's catalogue, edit syntax, verdicts, `cmd_edit` and the pipeline,
+and replaces three things:
+
+- the compile: each variant is compiled and traced with the Xbox cl (`c2trace.py regs`'s hooks on that build);
+- the code columns (`code`, `bag`, `regs`): read from the traced compile's object (the function's words
+  disassembled), PowerPC registers (r, fp, cr, vr) masked;
+- the score: with `--image GAME.pe --va VA --size N`, x360check.py's word compare against the game (instruction words,
+  relocations by kind). `bdiff` is the number of differing words, 0 = MATCH; `rdiff` is the same count (there is no
+  register-insensitive PowerPC score yet); `regdiff` in brackets counts the words that differ in registers only.
+
+Blocks map to source lines through the PowerPC compile's IL: Spillcosts' block probe logs the BB on both Xbox builds
+(port-x360-6251.md 5.0). The IL's lines count from 1 at the function's first line; the catalogue's statement offsets
+(`Ctx.lineoff`) from 0, so realize_ppc subtracts 1 (0x828E9068: IL line 6 is `int v = other->Vf1();`, offset 5).
+**[C]** The x86 builds' IL counts the same way (the same source on 14.00: block 11 = line 18 = the final `return`),
+and realize.py uses the IL lines as offsets unchanged: its statements are one line late on x86 too (left as it is
+here; see the report of 2026-12-20).
+
+    uv run tools/realize_ppc.py --c2 6251 edit SRC --func F ref:i:8 extend:v:9 \
+        --image work/xdk/gta4/gta4_tu8.pe --va 828E9068 --size 244 -- /O2
+    uv run tools/realize_ppc.py --c2 6251 --from-rasim auto SRC --func F --image ... --va ... --size ... -- /O2
+
+`--from-rasim auto` needs no listing of the original: every differing word that is the game's instruction up to
+registers votes ours -> the game's register; a named variable with that register wants the game's (`--want-regs`
+overrides), then `rasim need SNAP reg:V=R ..` on the base compile's snapshot gives the answers and realize.py's
+pipeline realises them. Wanted float registers (fp..) are printed with their `rasim need --class 1` command and not
+realised (the catalogue maps the integer pass's blocks).
+
+Measured on GTA IV 0x828E9068 (6 of 61 words differ, i and v in each other's r26 / r27): auto read `i=r27 v=r26`
+off the compare, rasim answered 16 answers (`ref:i:8`, `extend:v:9`, `pref:i:r27`, `before:i:v` ..), and 44
+compiles realised none: block 8 (the latch) has no statement of its own (`++i` is in the `for` header), and `eqif`
+(`if ((int)v & 1) S; else S;`) is not merged back on 6251 (code 6, 24 words differ). NOT FOUND, as every hand search
+before it (port-x360-6251.md 8). **[C]**
+
+Constructs that are neutral on this build (LSC4's research, alliebyte/c2scope docs/c2/research-6251/markers.md, 75
+constructs on 6251): `(void)x;`, `if (1) { }`, empty inline calls, dead locals and stores give the same code, and so
+the same allocation; they are no lever. An unused label leaves an OPUSERLABEL (0x314: no code, no predecessor, an
+issue slot) that changes instruction order only, and `__annotation` makes the same opcode with edges: scheduling
+levers (c2sched names the node), not allocation ones. `_ReadWriteBarrier()` and `__assume` change operations and
+flow. **[I: their measurements]**

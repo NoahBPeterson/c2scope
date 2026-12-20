@@ -5135,11 +5135,43 @@ def x360_schedwant_swap(tag, src, d):
           (True, True, True, True, True, True))
 
 
+def _x360_predict(tag, srcs):
+    """`rasim check` and `rasim check --predict` on every function of the sources (regs --export), per register class
+    (the float class's block after `class 1 (float registers):`): (functions, [int, float] colourings predicted /
+    total, decisions predicted / total, state differences)."""
+    import glob
+    d = tempfile.mkdtemp()
+    for src in srcs:
+        tool("regs", src, "--export", os.path.join(d, os.path.basename(src) + "-%s.json"), "--", "/O2")
+    rasim = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
+    tot = {"int": [0, 0, 0, 0, 0], "float": [0, 0, 0, 0, 0]}   # colourings ok / all, decisions ok / all, state
+    nf = 0
+    for f in sorted(glob.glob(os.path.join(d, "*.json"))):
+        nf += 1
+        for args in (["check", f], ["check", f, "--predict"]):
+            out = subprocess.run([rasim] + args, capture_output=True, text=True).stdout
+            parts = re.split(r"^class 1 \(float registers\):\n", out, flags=re.M)
+            for cls, txt in zip(("int", "float"), parts):
+                t = tot[cls]
+                for m in re.finditer(r"registers: (\d+) of (\d+) \w+ colourings predicted", txt):
+                    t[0] += int(m.group(1))
+                    t[1] += int(m.group(2))
+                m = re.search(r"^\s+all\s+(.*)$", txt, re.M)
+                if m:
+                    for x in m.group(1).split()[1:]:
+                        if "/" in x:
+                            a, b = x.split("/")
+                            t[2] += int(a)
+                            t[3] += int(re.sub(r"\D.*", "", b))
+                t[4] += sum(int(x) for x in re.findall(r"state: (\d+) places", txt))
+    return nf, tot
+
+
 def x360_tests():
     """The Xbox 360 cross c2 (15.00.8153, PowerPC; docs/c2/port-x360.md): IL names, the regs report against the
     listing, rasim check, the scheduler's rules, x360check's word compare. tests/data/x360_ops.cpp; no game image."""
     if ARCH != "ppc" or _c2b.name() != "15.00.8153-xbox360":
-        skip("Xbox 360 c2 15.00.8153 (8 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
+        skip("Xbox 360 c2 15.00.8153 (9 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5206,6 +5238,12 @@ def x360_tests():
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
     check("x360 symkeys: the allocator model (two allocators, five pools, SymInit's frame key) replays every key",
           m and m.group(1) == m.group(2) and int(m.group(2)) > 100, True)
+    nf, tot = _x360_predict("x360", [src, os.path.join(HERE, "tests", "data", "x360_float.cpp")])
+    check("x360 rasim check --predict: every colouring and decision of x360_ops.cpp and x360_float.cpp, the integer "
+          "class and the float class (fp0 .. fp31, a class view), predicted; no state difference",
+          (nf >= 30, tot["int"][0] == tot["int"][1], tot["int"][2] == tot["int"][3], tot["float"][1] >= 10,
+           tot["float"][0] == tot["float"][1], tot["float"][2] == tot["float"][3], tot["int"][4] + tot["float"][4]),
+          (True, True, True, True, True, True, 0))
     sys.path.insert(0, os.path.join(HERE, "tools"))
     import x360check, msvc
     f = os.path.join(d, "f.cpp")
@@ -5238,7 +5276,7 @@ def x360_6251_tests():
     """The XDK 6274 Xbox 360 c2 (14.00.6251, PowerPC; docs/c2/port-x360-6251.md): IL names, the regs report against
     the listing, rasim check, the scheduler's rules, symkeys, x360check with this compiler. tests/data/x360_ops.cpp."""
     if ARCH != "ppc" or _c2b.name() != "14.00.6251-xbox360":
-        skip("Xbox 360 c2 14.00.6251 (8 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
+        skip("Xbox 360 c2 14.00.6251 (10 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5307,6 +5345,19 @@ def x360_6251_tests():
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
     check("x360-6251 symkeys: 8153's allocator model replays every key",
           m and m.group(1) == m.group(2) and int(m.group(2)) > 100, True)
+    nf, tot = _x360_predict("x360-6251", [src, os.path.join(HERE, "tests", "data", "x360_float.cpp")])
+    check("x360-6251 rasim check --predict: every colouring and decision of x360_ops.cpp and x360_float.cpp, the "
+          "integer class and the float class (fp0 .. fp31, a class view), predicted; no state difference",
+          (nf >= 30, tot["int"][0] == tot["int"][1], tot["int"][2] == tot["int"][3], tot["float"][1] >= 10,
+           tot["float"][0] == tot["float"][1], tot["float"][2] == tot["float"][3], tot["int"][4] + tot["float"][4]),
+          (True, True, True, True, True, True, 0))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "realize_ppc.py"), "--c2", "6251", "edit",
+                        os.path.join(HERE, "tests", "data", "x360_float.cpp"), "--func", "f_mix", "ref:n:4",
+                        "--jobs", "2", "--keep", os.path.join(d, "rz"), "--", "/O2"], capture_output=True, text=True, cwd=HERE)
+    check("x360-6251 realize_ppc: block 4 maps to f_mix's loop-body lines through the PowerPC IL; the catalogue's "
+          "constructs compiled with the Xbox cl realise ref:n:4 and name the registers that moved",
+          ("block 4 = source lines +4,5" in r.stdout, bool(re.search(r"^\s+yes\s+(eqif|store)\s+code \d+", r.stdout, re.M)),
+           bool(re.search(r"registers: .*r3\d", r.stdout))), (True, True, True))
     sys.path.insert(0, os.path.join(HERE, "tools"))
     import x360check, msvc
     f = os.path.join(d, "f.cpp")
@@ -5391,7 +5442,12 @@ def x360_image_tests():
     (GTA IV: .text raw 0x118c00, RVA 0x120000); pefile's mapping moved such code by the difference."""
     import struct
     sys.path.insert(0, os.path.join(HERE, "tools"))
-    import x360check, x360img
+    old_b = os.environ.get("C2_BUILD")
+    import x360check, x360img          # x360check sets C2_BUILD to an Xbox build when imported: put it back, or every
+    if old_b is None:                  # later test of an x86 run (the probes) compiles with the Xbox cl
+        os.environ.pop("C2_BUILD", None)
+    else:
+        os.environ["C2_BUILD"] = old_b
     size = 0x3000
     img = bytearray(size)
     img[0:2] = b"MZ"

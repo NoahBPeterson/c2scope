@@ -20,7 +20,7 @@ the other way. For each scheduled region whose issue order differs from the orig
      that a broken dependence or a fold into a cmp rewrites later (Mount & Blade, cl 13.10: no region found in any
      function). The last line counts the regions: in the original's order, differing (printed), not located;
      Xbox 360 builds (--c2 6251, --c2 xbox360): the PowerPC aligner by alliebyte (LSC4), adapted from
-     alliebyte/c2scope research/6251/alignment (tools/x360/ppcalign.py; docs/c2/port-x360-6251.md 5.2) places
+     alliebyte/c2scope research/6251/alignment (tools/x360/ppcalign.py; docs/c2/port-x360-6251.md 5.4) places
      each region's issue sequence in our listing (opcode, registers, immediates, displacement, symbol; at one place
      only) and reads the original's order off the words that differ there (one permutation, no repeated word,
      relocated words checked, no data dependence turned round). Anything uncertain is an abstention, printed with

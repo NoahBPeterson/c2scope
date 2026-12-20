@@ -6,7 +6,7 @@
 # x360check.Obj; from_c2sched() takes the regions tools/c2sched.py parsed (without 8153's superseded repeats);
 # orig_words() reads the original's words from a game image or a listing; extended() / emit_hook() give the hook
 # specs. tools/schedwant.py --asm-vs / --image uses it on the Xbox 360 builds
-# (docs/c2/port-x360-6251.md 5.2: their measurements, and ours on both Xbox builds).
+# (docs/c2/port-x360-6251.md 5.4: their measurements, and ours on both Xbox builds).
 """Place the scheduling regions of an Xbox 360 c2 trace (14.00.6251, 15.00.8153) in the emitted code, and compare
 their issue order with the original's bytes. Standard library only (the build table through tools/c2build.py), reads
 only. Anything that is not certain is an abstention with a reason.

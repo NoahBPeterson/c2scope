@@ -4,7 +4,7 @@
 # c2scope adds main(): one traced compile of SRC against a game image, scored against the emitted stream.
 """Check tools/x360/ppcalign.py on a real compile: the placement against the emitted stream (EncEmitFunc, hook 6),
 the order verdicts against the original's words, and synthetic controls (originals made from our own words, so the
-right answer is known by construction). Doc: docs/c2/port-x360-6251.md 5.2.
+right answer is known by construction). Doc: docs/c2/port-x360-6251.md 5.4.
 
 usage: uv run tools/x360/ppcalign_bench.py IMAGE.pe VA SIZE SRC.cpp [--func NAME] [--seed N] [--json OUT] [-- FLAGS]
        (C2_BUILD=6251 or xbox360; FLAGS default /O2). IMAGE `-`: no original (VA, SIZE ignored; --func required):

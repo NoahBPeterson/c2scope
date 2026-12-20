@@ -38,9 +38,12 @@ RVAs (image base 0x10b00000) unless written as VAs.
   decrypt first; basic compression), and reads which XDK and compiler build made a game (Rich header). **[C]**
 - `symkeys` replays every symbol key (27,233 of 27,233 on o_loop and 7 zlib functions) and lists the commutative
   operand sorts (`sites`): two allocators, five pools, SymInit's frame key (section 6.1). **[C]**
-- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, `rasim check --predict` (the
-  decision events), the load-hit-store stalls of the issue model (section 6.2), `realize`,
-  `lift2il` (x86 only).
+- `rasim check --predict` (Color's decisions predicted, section 5.1): zlib 1.2.1 /O2 88 functions with an integer
+  pass and /O1 87, 0 misses; the float class (fp0 .. fp31) is checked as well: on 80 float-heavy GTA IV
+  reconstruction sources compiled with this cl, 1,829 of 1,829 float picks and 2,300 of 2,300 integer picks. **[C]**
+- `realize_ppc.py` (docs/c2/realize.md "Xbox 360") realises rasim's answers with this cl and x360check's compare.
+- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, the vector class in `rasim`, the
+  load-hit-store stalls of the issue model (section 6.2), `lift2il` (x86 only).
 
 ## 2. Which binaries
 
@@ -195,8 +198,20 @@ Measured **[C]** (/O2, `rasim check`, `registers: N of N int colourings predicte
 | 14.00.6251 | 1,424 of 1,424 | 795 of 795 | 6 of 6 | 121 of 121 (9 functions) |
 
 0 state divergences everywhere: every value's register set and PREF counts at its pick, rebuilt by rasim from the
-pops, the inserts and the Spillcosts events, are the ones c2 read. Only the integer class is checked (x86's
-`rasim` model covers that class only); the float class has the order above and goes through the same ChoosePhysReg.
+pops, the inserts and the Spillcosts events, are the ones c2 read.
+
+The float class goes through the same ChoosePhysReg and is checked on a class view of the snapshot (port-x360-6251.md
+5.3: class 1 renumbered and treated as class 0; `rasim CMD SNAP --class 1`). On this build `_RegName` has `d0` at 33,
+so fp0 .. fp31 are 34 .. 65 (the table's `regs_model` had 6251's 33 .. 64 before; the float order is fp0 fp13 .. fp1
+fp31 .. fp14 by name on both). 80 float-heavy GTA IV reconstruction sources (395 functions), `check` and `check
+--predict`: 1,829 of 1,829 float picks, every float decision predicted, 0 state differences. **[C]**
+
+`rasim check --predict` runs Color's loop as a model (port-x360-6251.md 5.2 has the decision events, at both builds'
+addresses). zlib 1.2.1 /O2: 88 functions, 0 misses (list head 2,008 / 2,008, register 1,949 / 1,949, SpillObvious
+2,166 / 2,166, spill / defer 59 / 59, split rounds 9 / 9, record numbers 123 / 123); /O1: 87 functions, 0 misses
+(register 1,824 / 1,824, record numbers 74 / 74). The GTA IV sources above with this cl: 129 integer passes, one
+miss (0x822C70B0: a split round c2 starts before the pass's first pop; 20 of 21 split rounds), record numbers 416 /
+416. **[C]**
 
 `regs --why V` prints the pick under the priority terms:
 
@@ -209,8 +224,8 @@ pops, the inserts and the Spillcosts events, are the ones c2 read. Only the inte
 
 (6251, tests/data/x360_ops.cpp o_loop.) `rasim need SNAP reg:V=rN` and `rasim want` search the same edits as on
 x86 (references per block, live ranges, colouring order, interference, preferences, copies); `noreg` / `pref` speak
-of r3 .. r12 for calls and r3 .. r10 for arguments. `realize` cannot apply the answers yet: it maps blocks to
-source lines through the x86 listing.
+of r3 .. r12 for calls and r3 .. r10 for arguments. `realize_ppc.py` applies the answers (docs/c2/realize.md
+"Xbox 360"): blocks map to source lines through the PowerPC IL (Spillcosts' block probe logs the BB since 2026-12-20).
 
 ## 6. Scheduling
 
@@ -284,11 +299,9 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
 - `slots`: ColorStackElements (loose 0x61f41) and colorElemental are found, but the x86 packer's 18 probe roles
   encode x86 frames (ESP / EBP frames, parameter homes on the stack, the T >= 112 undo); PowerPC passes arguments in
   registers and addresses its frame from r1, so the roles need their own reading, not new addresses.
-- `icount`, `loadcse`, `realize`, `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a
-  PowerPC alignment (x360check has the word compare) come first.
-- `rasim check --predict` (Color's decision events, x86 hooks.regs_dec: deferrals, splits, spills predicted rather
-  than read); plain `rasim check` covers every register pick (section 5.1). `realize` (block to source line through an
-  x86 listing).
+- `icount`, `loadcse`, `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a PowerPC
+  alignment (x360check has the word compare) come first. `realize` has its PowerPC tool, `realize_ppc.py`.
+- The vector class (5, vr0 .. vr127) in `rasim`: 128 registers do not fit the model's 64-bit register masks.
 - The issue model's load-hit-store stall window (section 6.2): the rate is read from the trace, not predicted, so a
   `schedwant` replay on 8153 is exact only in regions without stalls.
 - `lift2il` / `il2c_lift`: x86 only. `x360check` is the comparison half of a PowerPC lifter.
