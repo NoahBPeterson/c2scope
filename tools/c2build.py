@@ -40,6 +40,11 @@ A non-default build is described by tools/c2builds/<build>.json:
   regs_events             {regs hook index: extra event} (13.10: the FPColor events)
   regs_ops                {enterload, last}: OPENTERLOAD and the first pseudo-opcode (hex), which the decision
                           rules compare with (copied into the snapshot as `c2.ops`)
+  regs_pref_sites         {regs hook index: site}: Spillcosts' preference sites when they are not x86's six at 21..26
+                          (Xbox 360: four, `mov G,gr` .. `mov reg,G`; docs/c2/port-x360.md 5.1)
+  regs_model              another target's registers: {names: _RegName by number, order: {class: numbers in
+                          ChoosePhysReg's order}, clobber: numbers a call kills}; `regs` names registers from it and
+                          `regs --export` writes it into the snapshot for rasim (absent: x86's)
   opsched, sched_delay_cmp  c2sched.py: [cost table VA, rows]; [cmp, test, jcc opcodes] when the build's
                           SchSelectInstrs has the cmp-delay rule (cl 15.00, docs/c2/port-1500.md)
 The toolchain lives in work/toolchain/c2-<build> (VS2005-style layout VC/Bin, VC/INCLUDE, VC/LIB, SDK/Include,

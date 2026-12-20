@@ -4660,6 +4660,16 @@ def x64_mine_pairs_tests():
           (bool(re.search(r"^  pr\d+\s+code \d+ regs \d+  rdiff 0 bdiff 0  pred ok ", r.stdout, re.M)),
            "FOUND (pair search)" in r.stdout), (True, True))
 
+    # realize --from-c2force (realize.md "--from-c2force"): the reg lines of a c2force file as the wanted registers
+    r = subprocess.run(rz + ["edit", os.path.join(RZ, "pert.cpp"), "--func", "pr2", "--from-c2force",
+                             os.path.join(RZ, "pert.c2force"), "--constructs", "swap,split", "--asm-vs", orig,
+                             "--keep", os.path.join(d, "k2"), "--", "/O2", "/EHsc"], capture_output=True, text=True,
+                       cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("realize --from-c2force x64: the directive file's reg lines are the wants; the pair search finds bdiff 0",
+          ("wants p=rdi,s=rsi,q=r14,t=r15" in r.stdout, "FOUND (pair search)" in r.stdout), (True, True))
+
 
 x64_mine_pairs_tests()
 
@@ -4684,6 +4694,45 @@ def x64_merges_tests():
 
 
 x64_merges_tests()
+
+
+def addrwhy17_tests():
+    """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
+    priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each
+    against our own listing with base and index exchanged (verdict swap)."""
+    if not X64:
+        skip("addrwhy x64: base / index decisions", "x64 builds only (C2_BUILD=17.00)")
+        return
+    D = os.path.join(HERE, "tests", "data", "addr17")
+    aw = [sys.executable, os.path.join(HERE, "tools", "addrwhy.py")]
+    d = tempfile.mkdtemp(prefix="aw17_")
+    out = {}
+    for name, a_, b_ in (("scaled", "[rax + rcx*8]", "[rcx + rax*8]"), ("unscaled", "[rdi + rdx + 0x10]",
+                                                                        "[rdx + rdi + 0x10]")):
+        k = os.path.join(d, name)
+        r = subprocess.run(aw + [os.path.join(D, name + ".cpp"), "--func", "f1", "--keep", k, "--no-sorts", "--",
+                                 "/O2", "/GS-", "/MD", "/GR"], capture_output=True, text=True, cwd=HERE)
+        txt = open(os.path.join(k, "ours.s")).read()
+        sw = os.path.join(d, name + "_orig.s")
+        open(sw, "w").write(txt.replace(a_, b_))
+        r = subprocess.run(aw + [os.path.join(D, name + ".cpp"), "--func", "f1", "--asm-vs", sw, "--keep", k, "--",
+                                 "/O2", "/GS-", "/MD", "/GR"], capture_output=True, text=True, cwd=HERE)
+        if VERBOSE:
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        out[name] = r.stdout
+    s_ = out["scaled"]
+    check("addrwhy x64 scaled: NColor decides; the base (shorter range) is processed first and takes rax",
+          (bool(re.search(r"\[swap\]", s_)), "decision: NColor" in s_,
+           bool(re.search(r"^  base  \S+\s+local, .*-> rax$", s_, re.M)),
+           bool(re.search(r"^  index \S+\s+local, .*-> rcx$", s_, re.M))), (True, True, True, True))
+    u = out["unscaled"]
+    check("addrwhy x64 unscaled: the folded OPADD's sort K25 decides (swap line), the load operand's address is codegen's",
+          (bool(re.search(r"cmp dword ptr \[rdi \+ rdx \+ 0x10\], 0\n.*\[swap\]", u)),
+           bool(re.search(r"^    c2force \(oracle, not a match\): `swap \S+ 25`", u, re.M)),
+           bool(re.search(r"^  K 20 line 7 OPADD memory", u, re.M))), (True, True, True))
+
+
+addrwhy17_tests()
 
 
 def c2force_x64_tests():
@@ -4824,8 +4873,10 @@ def opsites17_tests():
           bool(re.search(r"^10/10 sites .*swap:b,a swap:y,x", out, re.M)), True)
     # the SWAP probe: x64 (SSE registers) and 14.00 (x87; operands held on the stack are reported, not read)
     # (17.00: since e0e6ca3 compare pairs a subtree by its weight tree, so one more verdict of acc3 and iacc is paired)
-    for build, tag, cases in (("17.00", "probe17", (("acc2", (1, 0), "1/1", "swap:t,s"),
-                                                     ("acc3", (9, 0), "2/2", "swap:t,s"),
+    # (17.00, 2026-12-20: 4 more each in acc2 / acc3, all right: x64 folded addresses are paired by the instruction's
+    # codegen tuple since NColor renumbers the temps, symkeys.md 14.2)
+    for build, tag, cases in (("17.00", "probe17", (("acc2", (5, 0), "1/1", "swap:t,s"),
+                                                     ("acc3", (13, 0), "2/2", "swap:t,s"),
                                                      ("iacc", (3, 0), "2/2", "swap:v,u"))),
                               # 14.00: one more verdict each since an OPADD folded into an address is read off its
                               # SIB pair (opsites.fold_addresses, c2force.md "Address-folded adds")
@@ -5113,11 +5164,75 @@ def x64_compile_tests():
 x64_compile_tests()
 
 
+def x360_schedwant_swap(tag, src, d):
+    """schedwant --asm-vs on the Xbox 360 builds (the PowerPC aligner, tools/x360/ppcalign.py, by alliebyte): our own
+    words as the original (`ADDRESS WORD` rows) are every region's order; with two independent neighbouring words of
+    one region swapped, that region and that pair are found and the swapped order is replayed and searched."""
+    sys.path.insert(0, os.path.join(HERE, "tools", "x360"))
+    import ppcalign as A, ppcalign_bench as B
+    case, _log, _name = B.traced_case(src, "w", ["/O2"])
+    places = A.place(case.regions, case.code)
+    pick = None
+    for r in case.regions:
+        lines = sorted((places[r.index].lines or {}).values())
+        for i in lines[:-1]:
+            if i + 1 in lines and i not in case.relocs and i + 1 not in case.relocs and case.words[i] != case.words[i + 1]:
+                v = A.compare(r, places[r.index], case.words, case.relocs, B.swapped(case.words, i, i + 1), 0x82000000)
+                if v.status == "reordered" and len(v.pairs) == 1:
+                    pick = pick or (r.index, i, v.pairs[0])
+    sw = [sys.executable, os.path.join(HERE, "tools", "schedwant.py"), src, "--func", "w"]
+    outs = []
+    for k, words in enumerate((case.words, B.swapped(case.words, pick[1], pick[1] + 1) if pick else case.words)):
+        f = os.path.join(d, "orig%d.txt" % k)
+        open(f, "w").write("".join("%08x %08x\n" % (0x82000000 + 4 * j, x) for j, x in enumerate(words)))
+        outs.append(subprocess.run(sw + ["--asm-vs", f, "--", "/O2"], capture_output=True, text=True, cwd=HERE).stdout)
+    a, b = pick[2] if pick else (0, 0)
+    check("%s schedwant --asm-vs: our own words = every region in order; two swapped words: the region, the pair, "
+          "the wanted order replayed and searched" % tag,
+          (bool(pick), bool(re.search(r"in the original's order, 0 differ, 0 abstained", outs[0])),
+           "-- region %d (" % (pick[0] if pick else -1) in outs[1],
+           "lex pairs the other way round: %d<%d" % (b, a) in outs[1],
+           "(= traced)" in outs[1], bool(re.search(r"of \d+ perturbations give the wanted order", outs[1]))),
+          (True, True, True, True, True, True))
+
+
+def _x360_predict(tag, srcs):
+    """`rasim check` and `rasim check --predict` on every function of the sources (regs --export), per register class
+    (the float class's block after `class 1 (float registers):`): (functions, [int, float] colourings predicted /
+    total, decisions predicted / total, state differences)."""
+    import glob
+    d = tempfile.mkdtemp()
+    for src in srcs:
+        tool("regs", src, "--export", os.path.join(d, os.path.basename(src) + "-%s.json"), "--", "/O2")
+    rasim = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim") + (".exe" if os.name == "nt" else "")
+    tot = {"int": [0, 0, 0, 0, 0], "float": [0, 0, 0, 0, 0]}   # colourings ok / all, decisions ok / all, state
+    nf = 0
+    for f in sorted(glob.glob(os.path.join(d, "*.json"))):
+        nf += 1
+        for args in (["check", f], ["check", f, "--predict"]):
+            out = subprocess.run([rasim] + args, capture_output=True, text=True).stdout
+            parts = re.split(r"^class 1 \(float registers\):\n", out, flags=re.M)
+            for cls, txt in zip(("int", "float"), parts):
+                t = tot[cls]
+                for m in re.finditer(r"registers: (\d+) of (\d+) \w+ colourings predicted", txt):
+                    t[0] += int(m.group(1))
+                    t[1] += int(m.group(2))
+                m = re.search(r"^\s+all\s+(.*)$", txt, re.M)
+                if m:
+                    for x in m.group(1).split()[1:]:
+                        if "/" in x:
+                            a, b = x.split("/")
+                            t[2] += int(a)
+                            t[3] += int(re.sub(r"\D.*", "", b))
+                t[4] += sum(int(x) for x in re.findall(r"state: (\d+) places", txt))
+    return nf, tot
+
+
 def x360_tests():
     """The Xbox 360 cross c2 (15.00.8153, PowerPC; docs/c2/port-x360.md): IL names, the regs report against the
     listing, rasim check, the scheduler's rules, x360check's word compare. tests/data/x360_ops.cpp; no game image."""
     if ARCH != "ppc" or _c2b.name() != "15.00.8153-xbox360":
-        skip("Xbox 360 c2 15.00.8153 (6 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
+        skip("Xbox 360 c2 15.00.8153 (9 checks)", "the Xbox 360 build 8153 only (C2_BUILD=xbox360)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5134,17 +5249,62 @@ def x360_tests():
     m = re.search(r"(\d+) pop totals checked; (\d+) mismatches; colouring order: (\d+) of (\d+)", r)
     check("x360 rasim check: x86's priority formula, 0 mismatches, every pop predicted",
           (m.group(2), m.group(3) == m.group(4)) if m else None, ("0", True))
+    m = re.search(r"registers: (\d+) of (\d+) int colourings predicted from the simulated state .*; (\d+) state div", r)
+    check("x360 rasim check: ChoosePhysReg's register model (regs events 13..24) predicts every register pick",
+          (m.group(1) == m.group(2), int(m.group(2)) >= 5, m.group(3)) if m else None, (True, True, "0"))
+    w = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "regs", src, "--func", "o_loop",
+                        "--why", "n", "--", "/O2"], capture_output=True, text=True, cwd=HERE).stdout
+    nd = subprocess.run([rasim, "need", snap, "reg:n=r5"], capture_output=True, text=True).stdout
+    check("x360 regs --why names n's register and its terms; rasim need finds edits with PowerPC registers",
+          (bool(re.search(r"register r4: weight -1, the lowest of \d+ registers", w)),
+           "its own preference" in w, bool(re.search(r"[1-9]\d* give every target its register", nd))),
+          (True, True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), src, "--func", "o_", "--verify",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m6 = re.search(r"rule 6 \(static priority\): (\d+) of (\d+)", r.stdout)
     m7 = re.search(r"rule 7, simplified .*: (\d+) of (\d+)", r.stdout)
     check("x360 sched: static priority with this build's row on every node; simple selection on >= 95% of picks",
           (m6 and m6.group(1) == m6.group(2), m7 and int(m7.group(1)) >= 0.95 * int(m7.group(2))), (True, True))
+    m5 = re.search(r"rule 5 .*: (\d+) of (\d+) nodes", r.stdout)
+    ms = re.search(r"rule 7 with the unit/busy model \(simulate\): (\d+) of (\d+)", r.stdout)
+    check("x360 sched: the DAG-edge probe's edges give every node's height (rule 5); the Xenon issue model "
+          "(sched_model xenon) predicts most picks (8153's load-hit-store stalls are not modelled: >= 80%)",
+          (m5 and m5.group(1) == m5.group(2) and int(m5.group(2)) > 100,
+           ms and int(ms.group(1)) >= 0.8 * int(ms.group(2))), (True, True))
+    w = os.path.join(d, "w.cpp")             # a stack object filled field by field, then passed to two calls
+    open(w, "w").write("struct Big { void* f0; int f4; void* f8; int fc; int f10; char buf[64]; };\n"
+                       "void use(void*);\nvoid use2(void*, void*);\nextern char g_tab[];\n"
+                       "void w(void* m) { Big b; b.f4 = 4; b.fc = 0; b.f10 = 0; b.f8 = &b.fc; b.f0 = g_tab; "
+                       "use2(b.buf, m); use(&b); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), w, "--func", "w", "--region", "0",
+                        "--want-lex", "5,1,2,3,4,6,7,12,8,9,10,11,13,14,15", "--", "/O2"],
+                       capture_output=True, text=True, cwd=HERE)
+    check("x360 schedwant: the last Schedule run's region replayed by the Xenon model as traced; the Xbox "
+          "perturbations (dep, barrier, slot) tried",
+          ("(= traced)" in r.stdout, "(the last of" in r.stdout, bool(re.search(r"of (\d{3,}) perturbations", r.stdout))),
+          (True, True, True))
+    lb = os.path.join(d, "lbl.cpp")
+    open(lb, "w").write("struct O { int a, b, c; };\nextern void g(O*, int);\n"
+                        "void f(O* o, int x, int y) { o->a = x; unused: o->b = y; o->c = x + y; g(o, y); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), lb, "--func", "?f@@", "--all", "--",
+                        "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    r2 = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), lb, "--func", "?f@@", "--asm-vs",
+                         lb, "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    check("x360 c2sched: an unused C label is a code-less OPUSERLABEL node (an issue slot, no code; LSC4 829F9A40 / "
+          "82696690); schedwant --asm-vs with no words of the original in the file says so",
+          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "the original's words" in r2.stderr), (True, True))
+    x360_schedwant_swap('x360', w, d)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
     check("x360 symkeys: the allocator model (two allocators, five pools, SymInit's frame key) replays every key",
           m and m.group(1) == m.group(2) and int(m.group(2)) > 100, True)
+    nf, tot = _x360_predict("x360", [src, os.path.join(HERE, "tests", "data", "x360_float.cpp")])
+    check("x360 rasim check --predict: every colouring and decision of x360_ops.cpp and x360_float.cpp, the integer "
+          "class and the float class (fp0 .. fp31, a class view), predicted; no state difference",
+          (nf >= 30, tot["int"][0] == tot["int"][1], tot["int"][2] == tot["int"][3], tot["float"][1] >= 10,
+           tot["float"][0] == tot["float"][1], tot["float"][2] == tot["float"][3], tot["int"][4] + tot["float"][4]),
+          (True, True, True, True, True, True, 0))
     sys.path.insert(0, os.path.join(HERE, "tools"))
     import x360check, msvc
     f = os.path.join(d, "f.cpp")
@@ -5177,7 +5337,7 @@ def x360_6251_tests():
     """The XDK 6274 Xbox 360 c2 (14.00.6251, PowerPC; docs/c2/port-x360-6251.md): IL names, the regs report against
     the listing, rasim check, the scheduler's rules, symkeys, x360check with this compiler. tests/data/x360_ops.cpp."""
     if ARCH != "ppc" or _c2b.name() != "14.00.6251-xbox360":
-        skip("Xbox 360 c2 14.00.6251 (6 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
+        skip("Xbox 360 c2 14.00.6251 (10 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
         return
     src = os.path.join(HERE, "tests", "data", "x360_ops.cpp")
     out = tool("il", src, "--func", "o_loop", "--at", "@dop2_Codegen@4,@EncEmitFunc@4", "--", "/O2")
@@ -5196,17 +5356,69 @@ def x360_6251_tests():
     m = re.search(r"(\d+) pop totals checked; (\d+) mismatches; colouring order: (\d+) of (\d+)", r)
     check("x360-6251 rasim check: x86's priority formula, 0 mismatches, every pop predicted",
           (m.group(2), m.group(3) == m.group(4)) if m else None, ("0", True))
+    m = re.search(r"registers: (\d+) of (\d+) int colourings predicted from the simulated state .*; (\d+) state div", r)
+    check("x360-6251 rasim check: ChoosePhysReg's register model (regs events 13..24) predicts every register pick",
+          (m.group(1) == m.group(2), int(m.group(2)) >= 5, m.group(3)) if m else None, (True, True, "0"))
+    w = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "regs", src, "--func", "o_loop",
+                        "--why", "n", "--", "/O2"], capture_output=True, text=True, cwd=HERE).stdout
+    nd = subprocess.run([rasim, "need", snap, "reg:n=r10"], capture_output=True, text=True).stdout
+    check("x360-6251 regs --why names n's register and its terms; rasim need finds edits with PowerPC registers",
+          (bool(re.search(r"register r11: weight -1, the lowest of \d+ registers", w)),
+           "its own preference" in w, bool(re.search(r"[1-9]\d* give every target its register", nd))),
+          (True, True, True))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), src, "--func", "o_", "--verify",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m6 = re.search(r"rule 6 \(static priority\): (\d+) of (\d+)", r.stdout)
     m7 = re.search(r"rule 7, simplified .*: (\d+) of (\d+)", r.stdout)
     check("x360-6251 sched: static priority on every node; simple selection on >= 95% of picks",
           (m6 and m6.group(1) == m6.group(2), m7 and int(m7.group(1)) >= 0.95 * int(m7.group(2))), (True, True))
+    m5 = re.search(r"rule 5 .*: (\d+) of (\d+) nodes", r.stdout)
+    ms = re.search(r"rule 7 with the unit/busy model \(simulate\): (\d+) of (\d+)", r.stdout)
+    check("x360-6251 sched: the DAG-edge probe's edges give every node's height (rule 5); the Xenon issue model "
+          "(sched_model xenon) predicts every pick",
+          (m5 and m5.group(1) == m5.group(2) and int(m5.group(2)) > 100,
+           ms and int(ms.group(1)) >= 1 * int(ms.group(2))), (True, True))
+    w = os.path.join(d, "w.cpp")             # a stack object filled field by field, then passed to two calls
+    open(w, "w").write("struct Big { void* f0; int f4; void* f8; int fc; int f10; char buf[64]; };\n"
+                       "void use(void*);\nvoid use2(void*, void*);\nextern char g_tab[];\n"
+                       "void w(void* m) { Big b; b.f4 = 4; b.fc = 0; b.f10 = 0; b.f8 = &b.fc; b.f0 = g_tab; "
+                       "use2(b.buf, m); use(&b); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), w, "--func", "w", "--region", "0",
+                        "--want-lex", "5,1,2,3,4,6,7,12,8,9,10,11,13,14,15", "--", "/O2"],
+                       capture_output=True, text=True, cwd=HERE)
+    check("x360-6251 schedwant: the last Schedule run's region replayed by the Xenon model as traced; the Xbox "
+          "perturbations (dep, barrier, slot) tried",
+          ("(= traced)" in r.stdout, "(the last of" in r.stdout, bool(re.search(r"of (\d{3,}) perturbations", r.stdout))),
+          (True, True, True))
+    lb = os.path.join(d, "lbl.cpp")
+    open(lb, "w").write("struct O { int a, b, c; };\nextern void g(O*, int);\n"
+                        "void f(O* o, int x, int y) { o->a = x; unused: o->b = y; o->c = x + y; g(o, y); }\n")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), lb, "--func", "?f@@", "--all", "--",
+                        "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    r2 = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), lb, "--func", "?f@@", "--asm-vs",
+                         lb, "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    check("x360-6251 c2sched: an unused C label is a code-less OPUSERLABEL node (an issue slot, no code; LSC4 829F9A40 / "
+          "82696690); schedwant --asm-vs with no words of the original in the file says so",
+          ("OPUSERLABEL" in r.stdout, r2.returncode != 0 and "the original's words" in r2.stderr), (True, True))
+    x360_schedwant_swap('x360-6251', w, d)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "keys", src, "--func", "o_loop",
                         "--", "/O2"], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"replay: (\d+)/(\d+) keys reproduced", r.stdout)
     check("x360-6251 symkeys: 8153's allocator model replays every key",
           m and m.group(1) == m.group(2) and int(m.group(2)) > 100, True)
+    nf, tot = _x360_predict("x360-6251", [src, os.path.join(HERE, "tests", "data", "x360_float.cpp")])
+    check("x360-6251 rasim check --predict: every colouring and decision of x360_ops.cpp and x360_float.cpp, the "
+          "integer class and the float class (fp0 .. fp31, a class view), predicted; no state difference",
+          (nf >= 30, tot["int"][0] == tot["int"][1], tot["int"][2] == tot["int"][3], tot["float"][1] >= 10,
+           tot["float"][0] == tot["float"][1], tot["float"][2] == tot["float"][3], tot["int"][4] + tot["float"][4]),
+          (True, True, True, True, True, True, 0))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "realize_ppc.py"), "--c2", "6251", "edit",
+                        os.path.join(HERE, "tests", "data", "x360_float.cpp"), "--func", "f_mix", "ref:n:4",
+                        "--jobs", "2", "--keep", os.path.join(d, "rz"), "--", "/O2"], capture_output=True, text=True, cwd=HERE)
+    check("x360-6251 realize_ppc: block 4 maps to f_mix's loop-body lines through the PowerPC IL; the catalogue's "
+          "constructs compiled with the Xbox cl realise ref:n:4 and name the registers that moved",
+          ("block 4 = source lines +4,5" in r.stdout, bool(re.search(r"^\s+yes\s+(eqif|store)\s+code \d+", r.stdout, re.M)),
+           bool(re.search(r"registers: .*r3\d", r.stdout))), (True, True, True))
     sys.path.insert(0, os.path.join(HERE, "tools"))
     import x360check, msvc
     f = os.path.join(d, "f.cpp")
@@ -5236,13 +5448,67 @@ def x360_6251_tests():
 x360_6251_tests()
 
 
+def x360_ppcalign_tests():
+    """The PowerPC aligner (tools/x360/ppcalign.py: by alliebyte (LSC4), adapted from alliebyte/c2scope
+    research/6251/alignment, test_alignment.py's synthetic cases): two instructions around a code-less marker, the
+    original reversed; a dependence, repeated code, a damaged issue order, a damaged listing, an unrelated original;
+    their benchmark's controls and the emission stream reader. No compiler: every build."""
+    sys.path.insert(0, os.path.join(HERE, "tools", "x360"))
+    import random
+    import ppcalign as A, ppcalign_bench as B
+    lst = "demo PROC\n  00000\t7c642a14\tadd r3,r4,r5\n  00004\t7ce64278\txor r6,r7,r8\ndemo ENDP"
+    nodes = {1: A.Node(1, None, "add | r3:1004 <- r4:1004 r5:1004"), 2: A.Node(2, 0x314, None),
+             3: A.Node(3, None, "xor | r6:1004 <- r7:1004 r8:1004")}
+    region = A.Region(0, nodes, [1, 2, 3], [])
+    code = A.listing(lst, "demo")
+    words = tuple(i.word for i in code)
+    ex = lambda r=region, orig=words[::-1]: A.align(A.Case("demo", [r], code, words, {}, orig, 0))[0]
+    p, v = ex()
+    check("ppcalign: two words reversed around a code-less marker: placed, the marker keeps its slot",
+          (p.lines, v.status, v.wanted, v.pairs), ({1: 0, 3: 1}, "reordered", [3, 2, 1], [(1, 3)]))
+    check("ppcalign: the original's order = ours: same", ex(orig=words)[1].status, "same")
+    check("ppcalign abstains: a node of unknown kind; a dependence turned round",
+          (ex(region._replace(nodes={**nodes, 2: A.Node(2, None, None)}))[0].lines,
+           ex(region._replace(edges=[(1, 3, 1)]))[1].status), (None, "abstain"))
+    check("ppcalign abstains: repeated code; an issue order missing or repeating a node",
+          (A.place([region], code + code)[0].lines,
+           [ex(region._replace(order=o))[0].lines for o in ([1, 2], [1, 2, 4], [1, 1, 3])]), (None, [None] * 3))
+    try:
+        A.listing(lst.replace("00004", "00008"), "demo")
+        bad = False
+    except ValueError:
+        bad = True
+    check("ppcalign: a listing whose rows are not consecutive words is an error; an unrelated original abstains",
+          (bad, [ex(orig=w)[1].status for w in (words[:1], (words[0], 0))]), (True, ["abstain"] * 2))
+    case = A.Case("demo", [region], code, words, {}, words[::-1], 0)
+    spots = {0: {1: 0, 2: None, 3: 1}}
+    rows = [(True, "add", "xor"), (True, "xor", "add")]
+    pl, order, _ = B.evaluate([region], spots, rows, case)
+    counts = B.controls(case, spots, random.Random(6251))
+    check("ppcalign_bench: scored right; controls: neighbours exchanged found, doubled code abstains, nothing WRONG",
+          (pl["correct, unique"], order["reordered: correct"], counts["neighbours exchanged: correct"],
+           counts["code doubled: abstain"], any("WRONG" in k for k in counts)), (1, 1, 1, 1, False))
+    st = B.check_stream("E 0 0 6\nT I a add\nT I c xor", words, {})
+    check("ppcalign_bench: the emission stream (EncEmitFunc): one tuple per word, P lines emit nothing",
+          (st["tuples"] == st["words"], B.reversed_pairs({1: 0, 2: None, 3: 1}, rows),
+           B.emission("E 0 0 6\nT I a add\nT P b marker\nT I c xor")[0]), (True, {(1, 3)}, ["a", "c"]))
+
+
+x360_ppcalign_tests()
+
+
 def x360_image_tests():
     """x360check's image reader and x360img's Rich names, on a synthetic image (no compiler, no game). A XEX's PE
     (x360img.py pe) is the loaded image: bytes sit at their RVA even where a section's PointerToRawData says otherwise
     (GTA IV: .text raw 0x118c00, RVA 0x120000); pefile's mapping moved such code by the difference."""
     import struct
     sys.path.insert(0, os.path.join(HERE, "tools"))
-    import x360check, x360img
+    old_b = os.environ.get("C2_BUILD")
+    import x360check, x360img          # x360check sets C2_BUILD to an Xbox build when imported: put it back, or every
+    if old_b is None:                  # later test of an x86 run (the probes) compiles with the Xbox cl
+        os.environ.pop("C2_BUILD", None)
+    else:
+        os.environ["C2_BUILD"] = old_b
     size = 0x3000
     img = bytearray(size)
     img[0:2] = b"MZ"

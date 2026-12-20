@@ -24,7 +24,8 @@ def exports():
         return [p for p in sys.argv[sys.argv.index("--exports") + 1:] if not p.startswith("-")]
     r = subprocess.run(["rg", "--files", "--no-ignore", "tests", "work"], capture_output=True, text=True, cwd=HERE)
     return sorted(p for p in r.stdout.split() if re.search(r"ncol", p, re.I) and re.search(r"\.json(\.gz)?$", p)
-                  and not p.startswith("work/cache/"))
+                  and not p.startswith("work/cache/") and "ncol_x86" not in p)   # x86 exports: Python only
+                                                                                      # (ncolsim.main, ncolor.md 15)
 
 
 def run(cmd, env):

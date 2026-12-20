@@ -105,6 +105,8 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 
 ## The tools
 
+Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/support-matrix.md).
+
 | tool | what it does | doc |
 |---|---|---|
 | `tools/msvc.py` | runs cl/link/lib/dumpbin (on Windows directly; elsewhere under this directory's own wine prefix) | |

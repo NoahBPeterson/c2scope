@@ -390,6 +390,26 @@ def round_robin(its):
                 its.remove(x)
 
 
+def given_lines(repo, func, extra):
+    """A given marker's extra parts as c2force lines. `KIND ARGS` -> `KIND FUNC ARGS`, except:
+      conv CALLEE ARGS   the line names its callee, not the function: passed through as `conv CALLEE ARGS`
+      lines PATH         a directives file in the project (repo-relative), its lines taken as they are (the function
+                         is already named in them; `#` comments and blank lines skipped): a marker too long to write
+                         inline (MSVC-2012-Decomp 0x1006d150 LgoEvaluateZero, 137 lines)"""
+    out = []
+    for x in extra:
+        kind, _, args = x.partition(" ")
+        if kind == "conv":
+            out.append(x)
+        elif kind == "lines":
+            p = args.strip()
+            p = p if os.path.isabs(p) else os.path.join(repo, p)
+            out += [l.strip() for l in open(p) if l.strip() and not l.lstrip().startswith("#")]
+        else:
+            out.append("%s %s %s" % (kind, func, args) if args else "%s %s" % (kind, func))
+    return out
+
+
 def prove(image, repo, va, path, keep, tries, given, withs=()):
     """withs: --with lines (KIND:ARGS), in every compile of the search (a derived register set, derive17.py) and in
     the marker with the order found."""
@@ -421,8 +441,7 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
             lack = len(lost)
             r.update(lacks=["%x" % a for a in lost])
         if given:
-            lines = (["layout %s %s" % (code.name, order)] if order else []) + [
-                "%s %s %s" % (x.split()[0], code.name, x.split(None, 1)[1] if " " in x else "") for x in extra] + pre
+            lines = (["layout %s %s" % (code.name, order)] if order else []) + given_lines(repo, code.name, extra) + pre
             _, o = compile_(repo, path, lines, os.path.join(keep, "forced"))
             c = check.pick(image, o, f)
             e = compare.exact(image, f, c) if c else ["the function is gone"]

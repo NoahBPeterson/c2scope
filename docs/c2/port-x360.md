@@ -19,9 +19,16 @@ RVAs (image base 0x10b00000) unless written as VAs.
   0 priority mismatches and every colouring order predicted. The x86 Spillcosts formula (cost·P·w per referencing
   block, −P·w per live-through block, w = 2 per loop level) and pop order (prio desc, defOrd desc) hold unchanged.
   **[C]**
+- Register choice (section 5.1): ChoosePhysReg is x86's rule with this target's registers. `rasim check` predicts
+  1,304 of 1,304 integer register picks on the 54 zlib functions with a colouring (714 of 714 on the 14 above), every
+  one from the simulated state, 0 state divergences. `regs --why` prints each pick's weights and where they come
+  from; `rasim regs`, `need reg:V=rN` and `want` search source edits with PowerPC registers. **[C]**
 - `c2sched` reports the list scheduler per region (DAG data, issue cycle; two instructions per cycle: Xenon's dual
   issue). On zlib inflate_table the static priority rule holds for 1786 of 1786 nodes with this build's row, and the
-  simple selection rule (max (prio, −lex) among ready nodes with est ≤ cycle) predicts 1241 of 1249 picks. **[C]**
+  simple selection rule (max (prio, −lex) among ready nodes with est ≤ cycle) predicts 1241 of 1249 picks. The
+  DAG edges are logged (rule 5: every node's height reproduced) and `--verify` replays the slots with a Xenon issue
+  model (section 6.2; x360_ops.cpp 981 of 1140 slots, but 40 GTA IV sources only 8096 of 26509: the load-hit-store waits are not modelled); `schedwant --want-lex` replays a region with it, and `schedwant
+  --asm-vs` / `--image` read the original's order with alliebyte's PowerPC aligner (section 6.3). **[C]**
 - `x360check` compiles one function and compares it with a game image word by word, relocations resolved against
   `FUN_` / `g_` placeholders (REL24, REFHI / REFLO, ADDR32). Seven small Left 4 Dead 2 functions written from
   their code match (engine_360: leaf stores and a global's address, then calls: a call and a virtual call through
@@ -33,9 +40,12 @@ RVAs (image base 0x10b00000) unless written as VAs.
   operand sorts (`sites`): two allocators, five pools, SymInit's frame key (section 6.1). **[C]**
 - `icount` (icount.md 3.2): counts and pass attribution on PowerPC; the passes in the table's `icount_passes`
   (37 entries mapped by call-list position against 15.00.30729.1's PDB names). **[C]**
-- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, `regs --why` neighbour /
-  preference events (ChoosePhysReg's inputs: 13..17), the scheduler's DAG-edge probe (rule 5), a Xenon issue model
-  for `c2sched --verify` rule 7, `lift2il` (x86 only).
+- `rasim check --predict` (Color's decisions predicted, section 5.1): zlib 1.2.1 /O2 88 functions with an integer
+  pass and /O1 87, 0 misses; the float class (fp0 .. fp31) is checked as well: on 80 float-heavy GTA IV
+  reconstruction sources compiled with this cl, 1,829 of 1,829 float picks and 2,300 of 2,300 integer picks. **[C]**
+- `realize_ppc.py` (docs/c2/realize.md "Xbox 360") realises rasim's answers with this cl and x360check's compare.
+- Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, the vector class in `rasim`, the
+  load-hit-store stalls of the issue model (section 6.2), `lift2il` (x86 only).
 
 ## 2. Which binaries
 
@@ -136,6 +146,89 @@ edx = class), UpdateAffectedGlobregs. GLOBREG fields are x86's (prio +0xc, benef
 Every probe was checked: no branch target inside its stolen bytes (0x27e1b, the first choice for event 11, has one).
 The register order of the integer class is r11 r10 .. r3 r31 .. r14 (ChoosePhysReg's candidate walk on o_loop).
 
+### 5.1 Register choice
+
+ChoosePhysReg (0x28860) is x86's code with this target's registers **[C: read against x86 0x2b2f0]**: for every
+register R still in the value's set, w[R] = Σ over its uncoloured neighbours with benefit > 0 of their PREF count for
+R (if R is still in their set) + 100·benefit when R is a neighbour's last register, minus the value's own PREF count
+for R. The lowest w wins; a tie goes to the earlier register in the order (`_RegOrders[class]`, the same on 14.00.6251
+and 15.00.8153):
+
+| class | order |
+|---|---|
+| 0 int | r11 r10 r9 r8 r7 r6 r5 r4 r3 r31 r30 .. r14 |
+| 1 float | fp0 fp13 fp12 .. fp1 fp31 fp30 .. fp14 |
+
+After the pick, UpdateAffectedGlobregs takes the register out of every neighbour's set, and `_UpdatePrefsBv` gives
+each uncoloured copy partner one more PREF for it (x86's loop). 8153 has one call more (0xf3e0c), which only switches
+class 5's (VMX) order. Calls clobber r3 .. r12. The register numbers are `_RegName`'s: 1 r0, 2 sp, 3 toc, 4 .. 32 =
+r3 .. r31, 33 .. 64 = fp0 .. fp31. The build table carries these as `regs_model` (names, order per class, the call
+clobbers), and `regs --export` writes them into the snapshot (`regnames`, `regorder`, `regclobber`), from which
+`rasim` takes its registers (x86's when a snapshot has none).
+
+Where the PREFs come from: Spillcosts counts a copy between a value and a coloured value or a physical register
+(AddPref 0x25d00, `ecx` = the value, `edx` = the register's symbol). PowerPC Spillcosts has four such sites and no
+`lea` sites (x86 has six); the copy opcodes are 0x272, 0x7b, 0x293 and 0x270 (6251: 0x291 for 0x293). The build
+table names them in `regs_pref_sites`.
+
+The 12 events added to hooks.regs (13 .. 24; 6251's addresses in port-x360-6251.md section 5):
+
+| event | site | logs |
+|---|---|---|
+| 13 neighbour | 0x28892 | a neighbour: gr, id, its register set, benefit, coloured, name |
+| 14 its PREF | 0x2889f | the neighbour's PREF count for one register |
+| 15 the set | 0x28901 | the value's own register set |
+| 16 own PREF | 0x28908 | the value's PREF count for one register |
+| 17 partner | 0x28a7e | a copy partner given one more PREF (coloured or not) |
+| 18, 19 insert | InsertInList, 0x258ab | a value put back in the pop list: set, benefit, its PREFs (3 + 4) |
+| 20 | InsertByBenefit | the same list, by benefit (the PowerPC build calls it where x86 has the inlined loop) |
+| 21 `mov G,gr` | 0x27877 | use side: G copied from a coloured value |
+| 22 `mov G,reg` | 0x27a1e | use side: G copied from a physical register; the 8th value is the source's kind, and only kind 2 (a register) counts |
+| 23 `mov gr,G` | 0x27ae2 | def side: a coloured value copied from G (G new) |
+| 24 `mov reg,G` | 0x27ce3 | def side: a physical register copied from G (G's last use, or the register is G's own symbol) |
+
+The x86 probe for event 3 sits on ChoosePhysReg's entry; here it is in Color after the call (0x2bf7b), so events
+13 .. 17 of a pick arrive before its event 3. c2regs (and the Rust parser behind `regs --log`) keeps them with the
+popped value (event 2) and attaches them at event 3 (`POSTCHOICE`: hook 3 is not `@ChoosePhysReg`). Every probe was
+checked with `portmatch.py probe`: it starts on an instruction boundary and no branch lands in its stolen bytes.
+
+Measured **[C]** (/O2, `rasim check`, `registers: N of N int colourings predicted from the simulated state`):
+
+| build | zlib 1.2.1, 54 functions | the 14 functions of section 1 | o_loop | GTA IV (6251) |
+|---|---|---|---|---|
+| 15.00.8153 | 1,304 of 1,304 | 714 of 714 | 14 of 14 | |
+| 14.00.6251 | 1,424 of 1,424 | 795 of 795 | 6 of 6 | 121 of 121 (9 functions) |
+
+0 state divergences everywhere: every value's register set and PREF counts at its pick, rebuilt by rasim from the
+pops, the inserts and the Spillcosts events, are the ones c2 read.
+
+The float class goes through the same ChoosePhysReg and is checked on a class view of the snapshot (port-x360-6251.md
+5.3: class 1 renumbered and treated as class 0; `rasim CMD SNAP --class 1`). On this build `_RegName` has `d0` at 33,
+so fp0 .. fp31 are 34 .. 65 (the table's `regs_model` had 6251's 33 .. 64 before; the float order is fp0 fp13 .. fp1
+fp31 .. fp14 by name on both). 80 float-heavy GTA IV reconstruction sources (395 functions), `check` and `check
+--predict`: 1,829 of 1,829 float picks, every float decision predicted, 0 state differences. **[C]**
+
+`rasim check --predict` runs Color's loop as a model (port-x360-6251.md 5.2 has the decision events, at both builds'
+addresses). zlib 1.2.1 /O2: 88 functions, 0 misses (list head 2,008 / 2,008, register 1,949 / 1,949, SpillObvious
+2,166 / 2,166, spill / defer 59 / 59, split rounds 9 / 9, record numbers 123 / 123); /O1: 87 functions, 0 misses
+(register 1,824 / 1,824, record numbers 74 / 74). The GTA IV sources above with this cl: 129 integer passes, one
+miss (0x822C70B0: a split round c2 starts before the pass's first pop; 20 of 21 split rounds), record numbers 416 /
+416. **[C]**
+
+`regs --why V` prints the pick under the priority terms:
+
+    why n (pop 5): prio 10 = 10
+        register r11: weight -1, the lowest of 25 registers still allowed; ties with r4 go to the earlier register in the order
+          the first allowed register in the order (r11 r10 r9 ..)
+          not allowed: r10 r3
+          r11      -1 = -1 its own preference (1 copy with r11: copy partner t88 coloured r11)
+          r4       -1 = -1 its own preference (1 copy with r4: mov n,reg)
+
+(6251, tests/data/x360_ops.cpp o_loop.) `rasim need SNAP reg:V=rN` and `rasim want` search the same edits as on
+x86 (references per block, live ranges, colouring order, interference, preferences, copies); `noreg` / `pref` speak
+of r3 .. r12 for calls and r3 .. r10 for arguments. `realize_ppc.py` applies the answers (docs/c2/realize.md
+"Xbox 360"): blocks map to source lines through the PowerPC IL (Spillcosts' block probe logs the BB since 2026-12-20).
+
 ## 6. Scheduling
 
 Schedule (0xdba9c) runs before register allocation and again after Color, from dop2_GlobalRegAlloc, when
@@ -145,7 +238,40 @@ fields: DAGNODE prio +0x38 (x86 +0x2c), sort key +0x3c (+0x30), height +0x48 (+0
 the row at `[0x10c69cac]`, read at runtime: B −1, height 13, nsucc 8, C −1, −2, L 10, x87 store 0
 (`sched_hwt`). SchSelectInstrs takes the cycle as its argument and returns how many it issued (two per cycle at
 most: Xenon's dual issue). Latencies: OpSchedInfo word 2 is an instruction class 0..10, and a class × class
-matrix at 0x10c340b8 gives producer → consumer latencies (not modelled yet).
+matrix at 0x10c340b8 gives producer → consumer latencies; they are logged per edge (6.2), not predicted.
+
+### 6.2 The DAG edges and the issue model
+
+The 14.00.6251 port (port-x360-6251.md 5.1) has the full description; 8153 has the same edge layout and a different
+issue rate and slot test. **[C: read in code, checked by trace]**
+
+- **Edge probe** `10bdb565` (in SchComputeStaticPriority 0xdb52b, the height loop; the same instruction pair as
+  6251's d0989 and x86 15.00's 511d9ea1, found with `tools/x360/portmatch.py`): from, to, latency, type. Height = 1 +
+  max(successor height + edge latency) holds for every node (x360_ops.cpp 392 of 392; 40 GTA IV sources 9010 of 9010). There is no
+  producer latency: `c2sched --verify` prints each type's latencies as `latN`.
+- **Units** as on 6251 (OpSchedInfo's second table `[0x10c69cb0]` = 0x10b1a478: word 2 the unit, word 1 the cost;
+  unit count 0x10c33e7c, capacities 0x10c33e80). The slot callback (0x10c13921) differs: unit 0 (pseudo-ops) always
+  passes, at most two nodes of nonzero units a cycle, and a unit is available when its busy count is <= 0
+  (0x10c13393).
+- **Issue rate** `[0x10c34ea0]`: 2, or 4 when `[0x10c35040]` and `[0x10c262ae]` are set, and 0 while a
+  load-hit-store window is open (0x10c133b3 / 0x10c1331e: a load after a store to the same place waits 0x28 cycles,
+  +0xf for the ops in the list 0x10c33ec0). The SchSelectInstrs hook logs the rate each cycle and the replay takes
+  it from the trace; the stall window itself is not modelled, so `--verify` matches most picks, not all (x360_ops.cpp
+  981 of 1140; o_div and o_mod's misses are stalls). On real code it is much worse: on 40 GTA IV sources (a 6251 game, compiled with 8153) 8096 of 26509 slots, almost all in waits where c2 holds a load back for a store's window while the model issues it at once, and every slot of the wait counts as a miss. Use the 8153 replay for heights, priorities and the order of regions without loads after stores. A `schedwant` replay of a perturbed DAG follows the traced rates while it still issues the traced order, then assumes 2.
+
+### 6.3 The original's order: the PowerPC aligner (by alliebyte)
+
+`schedwant --asm-vs ORIG` / `--image GAME.pe --va VA` place each region of the last Schedule run in our listing
+and read the original's order from the words that differ there, with the PowerPC aligner by alliebyte (LSC4),
+adapted from alliebyte/c2scope research/6251/alignment (`tools/x360/ppcalign.py`; the method, its abstentions and
+the measurements are in port-x360-6251.md 5.2). On 8153: the code-less boundary is this table's
+`sched_xenon.rows` (0x295; OPUSERLABEL is 0x317), and it holds on 30 GTA IV sources compiled with 8153 (199
+code-less nodes, none emitted; 6,615 named nodes below it, all emitted, one `addi` folded into a frame address the
+exception). 8153's last run schedules some regions twice (the same tuples again; the second order is emitted): the
+aligner takes the last. Its pseudo-ops sit one or two numbers above 6251's: 0x281 / 0x282 lea (0x282 a slot's
+address plus a constant), 0x283 loffs, 0x286 lau, 0x287 lal, 0x28c lcarry, 0x293 vmr; 52 machine opcodes were named
+from votes (vector, FP, record forms). 827 of 837 regions placed right, 10 abstained, 0 wrong. No 8153 game image
+was checked: the order verdicts are from controls on our own words. **[C]**
 
 ### 6.1 Symbol keys
 
@@ -175,10 +301,12 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
 - `slots`: ColorStackElements (loose 0x61f41) and colorElemental are found, but the x86 packer's 18 probe roles
   encode x86 frames (ESP / EBP frames, parameter homes on the stack, the T >= 112 undo); PowerPC passes arguments in
   registers and addresses its frame from r1, so the roles need their own reading, not new addresses.
-- `loadcse` (its own report), `realize`, `merges`, `regmap`, `tsweep`: they compare x86 listings. `icount` is
-  ported (icount.md 3.2: a PowerPC listing reader and alignment keys, `--image GAME.pe --va VA --size N` for the
-  original, the passes in the table's `icount_passes`); it runs loadcse's rules on the IL internally.
-- ChoosePhysReg's inputs for `rasim`'s register-choice model (x86 events 13..17), the DAG-edge probe (c2sched rule
-  5), a Xenon issue model (rule 7 with units: the P6 model matches 1235 of 1760 picks, by chance).
+- `loadcse` (its own report), `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a
+  PowerPC alignment (x360check has the word compare) come first. `realize` has its PowerPC tool, `realize_ppc.py`.
+  `icount` is ported (icount.md 3.2: a PowerPC listing reader and alignment keys, `--image GAME.pe --va VA --size N`
+  for the original, the passes in the table's `icount_passes`); it runs loadcse's rules on the IL internally.
+- The vector class (5, vr0 .. vr127) in `rasim`: 128 registers do not fit the model's 64-bit register masks.
+- The issue model's load-hit-store stall window (section 6.2): the rate is read from the trace, not predicted, so a
+  `schedwant` replay on 8153 is exact only in regions without stalls.
 - `lift2il` / `il2c_lift`: x86 only. `x360check` is the comparison half of a PowerPC lifter.
 - The c2s compile server has no Xbox toolchain: traced compiles of this build run locally under wine.

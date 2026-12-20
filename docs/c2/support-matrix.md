@@ -1,0 +1,57 @@
+# Which tool works on which compiler
+
+One table for every tool and every compiler build c2scope supports, ordered by how much each tool helps when matching
+a function, most useful first. Update it in the same commit as the change that moves a cell, and add the date and
+commit to the change log at the end.
+
+**Key:** ✅ works · ◐ partly (the note says what is missing) · — not ported · n/a does not apply to that compiler ·
+**?** not checked yet (not known to be broken)
+
+How the cells were filled (2026-12-20): the hook lists in each build table (`tools/c2builds/*.json`: `hooks`,
+`force`, `lacks`), the port documents (`port-1300.md`, `port-1300-9466.md`, `port-1310.md`, `port-1500.md`,
+`port-1700.md`, `port-x360.md`, `port-x360-6251.md`) and the test suites. 14.00.50727.762 is the default build and
+has no table: every tool was written for it first.
+
+| Tool (what it answers) | VC6 13.00.9044 | VS2002 13.00.9466 | VS2003 13.10 (3052, 3077) | VS2005 14.00.50727.762 | VS2008 15.00.30729.1 | VS2012 x86 17.00.61030 | VS2012 x64 17.00.61030 | Xbox 360 14.00.6251 (XDK 6274) | Xbox 360 15.00.8153 (XDK 9328) |
+|---|---|---|---|---|---|---|---|---|---|
+| **`c2force`**: force one compiler choice; "only the choices differ" proofs | — | ✅ | ✅ (+ `riscify`) | ✅ | ✅ (+ `frame`) | ✅ (`layout`, `counts`, `frame`, `shrinkwrap`, `speed`, `inline`, `reg`; registers derived by `derive17.py`) | ✅ | — | — |
+| **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ as `c2ncol` / `ncolsim` (this compiler runs NColor, not Color): 97.0% of zlib's choices replayed, 98.6% simulated; Python only | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ✅ every integer pick (zlib 1,424 / 1,424) and float pick (GTA IV 2,766 / 2,766, a class view) predicted; `check --predict` 0 misses (zlib /O2 and /O1, 243 GTA IV integer passes); `--why`, `need`, `want`, `--class 1`; `realize_ppc.py` against the game's words; vector class not checked | ✅ same (zlib 1,304 / 1,304; `--predict` 0 misses on zlib, 1 split-round miss in 2,409 GTA IV pops; float 1,829 / 1,829) |
+| **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ◐ counts, no pass attribution | ? | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
+| **IL dump** (`c2trace il`, `il --diff`): the compiler's internal code at each pass | ◐ plain dump only | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (16 passes) | ✅ (16 passes) |
+| **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ◐ edges: every node height; issue model 8,096 / 26,509 slots on GTA IV code (a load held back after a store to the same place is not modelled) |
+| **`schedwant`**: the source edit that gives the original's order | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | ✅ `--want-lex`, `--dagdiff`, `--asm-vs` / `--image` (alliebyte's PowerPC aligner: 1,783 / 1,787 GTA IV regions placed, 0 wrong), Xbox perturbations `dep:`, `barrier@`, `slot@`, `noslot:` | ◐ same (aligner: 827 / 837 regions placed on own compiles, 0 wrong), trust the replay only in regions without the store-to-load wait |
+| **`symkeys`**: operand order and the edits that flip it | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ (27,226 / 27,226 keys) | ✅ (27,233 / 27,233 keys) |
+| **`addrwhy`**: which decision fixes base and index of an address (NColor or the folded add's sort) | — | — | — | — | — | — | ✅ | — | — |
+| **`slots` / `slotwant`**: stack-slot layout | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
+| **`scratch`**: eax / ecx / edx picks | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
+| **Lifter** (`il2c_lift.py`, `lift2il64.py`): machine code to a first C++ draft | — | — | ✅ (Havok) | ✅ | ✅ | — | ✅ (`lift2il64`) | — | — |
+| **`judge`**: is a non-matching draft still equivalent? | ? | ? | ? | ✅ | ✅ | ? | — (x86 only) | — | — |
+| **Profile and block-order forcing** (`prove_layout.py`, `counts`, `c2count.py`, `shrinkwrap`) | n/a | n/a | n/a | `frame` pad only | `frame` pad only | ✅ | ◐ (`counts`, `layout`) | — | — |
+| **`x360check` / `x360img`**: compare with an Xbox 360 game image | n/a | n/a | n/a | n/a | n/a | n/a | n/a | ✅ (Grand Theft Auto IV TU8) | ✅ (Left 4 Dead 2) |
+
+## In progress (2026-12-20)
+
+- None. `icount` on every build marked **?** was stopped half-way (branch worktree-agent-ae599644330a1578f, one
+  commit); the lifter's copy rules likewise (worktree-agent-ac2c4b2a3931cd3ef).
+
+## Biggest gaps not yet started
+
+1. `c2force` on the Xbox 360 builds.
+2. `slots` / `slotwant` on the Xbox 360 builds and VS2012 x86.
+3. A PowerPC lifter.
+4. `judge` on x64 and PowerPC.
+
+## Change log
+
+- 2026-12-20: first version (c2scope 3f4195e2).
+- 2026-12-20: Xbox 360 `c2sched` edges and issue model, `schedwant` on both Xbox builds (dded4d25).
+- 2026-12-20: PR #25 (6251 two-slot replay, ready-list fields) merged (04ef8b4b).
+- 2026-12-20: Xbox 360 register-choice model (da9a137b); VS2012 x86 register tools as `c2ncol` / `ncolsim` (3c72394b).
+- 2026-12-20: Xbox 360 `schedwant --asm-vs` refused (it read x86 listings and placed 1 of 23 windows right, found by
+  the LSC4 team); `c2sched` names unused-label nodes (`OPUSERLABEL`).
+- 2026-12-20: Xbox 360 `schedwant --asm-vs` / `--image` again, through the PowerPC aligner by alliebyte (LSC4),
+  adapted from alliebyte/c2scope research/6251/alignment (0f6be228); `noslot:` perturbation; 62 / 52 more opcode
+  names in the Xbox tables (7a03f062).
+- 2026-12-20: Xbox 360 `rasim check --predict` (Color's decision events on both builds), the float class, `realize_ppc.py`: regs + rasim ✅ on both Xbox builds (a546ac32).
+- 2026-12-20: `addrwhy` (x64 base / index, symkeys.md 14), `realize --from-c2force` (x64), opsites reads x64 folded
+  addresses.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """derive17: c2force's register derive on cl 17.00 x86 (Visual C++ 2012), for MSVC-2012-Decomp's functions.
 
-usage: derive17.py --repo REPO VA [--max-compiles N] [--write FILE] [--keep DIR] [--record]
+usage: derive17.py --repo REPO VA [--max-compiles N] [--write FILE] [--keep DIR] [--record] [--no-why]
 
 c2force.py's x64 derive (search64: docs/c2/c2force.md "x64: cl 17.00 NColor") on the x86 compiler: the same NColor
 hooks and decision point (the build table 17.00.61030-x86 has both), read against the project's original (c2.dll at
@@ -9,7 +9,9 @@ VA) instead of an x64 image. Each trial is a traced compile of the function's so
 lines; the moves are read off x64metrics' register map between our listing and the original's (both spelled with
 64-bit register names, so its slot masking and register families apply unchanged; the lines go to the DLL with the
 32-bit names). The project's own compare judges byte-exactness. With --record a byte-exact set is written into the
-marker (`forced reg ...`), as prove_layout.py --record does for a block order.
+marker (`forced reg ...`), as prove_layout.py --record does for a block order. After the lines, `# why VAR:` comments
+say what NColor's model (ncolsim, docs/c2/ncolor.md 15) found decided each variable's register in the unforced compile:
+who held the wanted register, a preference window, or ebx / ebp being the x86 walk's last resort; and the levers.
 
 Forced compiles are an oracle: they say what the allocator would have to decide; a `forced` marker counts as done in
 that project (its docs/acceptance.md)."""
@@ -70,6 +72,38 @@ def ours_lines(image, code):
     return out
 
 
+def why_lines(src, cl, keep, fname, dirs):
+    """For each derived `reg FUNC VAR REG` line, what NColor's model says decided VAR's register in the unforced compile
+    (ncolsim.explain on one traced compile with c2ncol --export's hooks: docs/c2/ncolor.md 15): VAR's own line and the
+    wanted register's. -> ['#   why ...'] (empty when the compile or the record is missing)."""
+    import c2ncol
+    import ncolsim
+    try:
+        _, _, rc, _out, text = c2trace.run_trace(src, ncolsim.trace_hooks(), cl, keep=os.path.join(keep, "why"),
+                                                 quiet=True, func=fname)
+    except SystemExit:
+        return []
+    recs = [r for r in c2ncol.parse_all(text) if r["cands"] and r.get("func") == fname] if not rc else []
+    if not recs:
+        return []
+    ncolsim.set_arch("x86")
+    ncolsim.WALK = ncolsim.WALK_FULL
+    rec = ncolsim.x86_record(recs[-1])
+    out = []
+    for _fn, v, r in dirs:
+        name = v.split("#")[0]
+        name = name[1:] if name.startswith("_") and "$" in name else name
+        want = E2R.get(r, r)
+        try:
+            ex = ncolsim.explain(rec, name, want)
+        except Exception as e:                      # the model is a reading aid here, never a gate
+            ex = ["%s: the model failed (%s)" % (name, e)]
+        rows = [ex[0]] + [x for x in ex[1:] if x.strip().split(" ")[0] in (want, "lever:")]
+        out += ["#   why %s: %s" % (v, ncolsim.x86_names(rows[0]))] + \
+            ["#     " + ncolsim.x86_names(x.strip()) for x in rows[1:]]
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1])
     ap.add_argument("--repo", required=True)
@@ -78,6 +112,8 @@ def main(argv=None):
     ap.add_argument("--write")
     ap.add_argument("--keep")
     ap.add_argument("--record", action="store_true")
+    ap.add_argument("--no-why", action="store_true", help="skip the `# why` lines (one more traced compile: what "
+                    "NColor's model says decided each derived register, ncolsim.explain)")
     a = ap.parse_args(argv)
     repo = os.path.abspath(a.repo)
     load(repo)
@@ -142,6 +178,9 @@ def main(argv=None):
                                                                           ms["mapcost"], ms.get("state")))
     for x in lines:
         print(x)
+    if lines and not a.no_why:
+        for x in why_lines(src, cl, keep, fname, c2force.dirs_of(fname, d)):
+            print(x)
     if a.write:
         with open(a.write, "w") as fh:
             fh.writelines(x + "\n" for x in lines)

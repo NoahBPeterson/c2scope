@@ -23,6 +23,10 @@ fn die(msg: &str) -> ! {
 pub struct Layout {
     pub dec0: Option<i64>,
     pub decx: HashMap<i64, i64>,
+    /// a regs_dec list with "-" entries (no such code in this build): hook index -> decision event (c2regs.DECK)
+    pub deck: HashMap<i64, i64>,
+    /// the avail set's second SBV chunk: regs hook index -> position of its base (c2regs.AVAIL2, regs_avail2)
+    pub avail2: HashMap<i64, usize>,
     pub fp0: Option<i64>,
     pub cand0: Option<i64>,
     pub pc0: Option<i64>,
@@ -32,6 +36,12 @@ pub struct Layout {
     pub cand_xclass: i64,
     pub build: String,
     pub nhooks: usize,
+    /// Spillcosts' preference sites by hook index (x86: 21..26; a build table's regs_pref_sites names its own)
+    pub pref_sites: BTreeMap<i64, String>,
+    /// hook 3 is a probe after ChoosePhysReg (the Xbox 360 builds): choice events 13..17 come before it
+    pub postchoice: bool,
+    /// another target's registers (build table regs_model): names by number, the order per class, the call-clobbered
+    pub regmodel: Option<serde_json::Value>,
 }
 
 // 14.00's hooks 2, 9, 10, 11 (c2regs.HOOKS), the ones _imm_specs extends
@@ -93,12 +103,32 @@ impl Layout {
             die(&format!("c2 {}: no 'regs' hooks in the build table (not ported; see docs/c2/port-1310.md)", b.name));
         }
         let nregs = list.len();
+        l.postchoice = list.len() > 3 && !list[3].is_empty() && !list[3].starts_with("@ChoosePhysReg");
+        l.pref_sites = ["mov G,gr", "lea G,[gr]", "mov G,reg", "lea gr,[G]", "mov gr,G", "mov reg,G"]
+            .iter().enumerate().map(|(i, s)| (21 + i as i64, s.to_string())).collect();
+        if let Some(ps) = b.get("regs_pref_sites").and_then(|v| v.as_object()) {
+            l.pref_sites = ps.iter().map(|(k, v)| (k.parse().unwrap_or(-1), v.as_str().unwrap_or("").to_string())).collect();
+        }
+        l.regmodel = b.get("regs_model").filter(|v| !v.is_null()).cloned();
+        if let Some(a) = b.get("regs_avail2").and_then(|v| v.as_object()) {
+            l.avail2 = a.iter().map(|(k, v)| (k.parse().unwrap_or(-1), v.as_u64().unwrap_or(0) as usize)).collect();
+        }
         if default {
             l.dec0 = Some(nregs as i64);
             list.extend(std::iter::repeat(String::new()).take(N14_DEC));
         } else if let Some(d) = hk("regs_dec").filter(|d| d.as_array().map(|a| !a.is_empty()).unwrap_or(false)) {
             l.dec0 = Some(nregs as i64);
-            list.extend(strs(Some(d)));
+            let all = strs(Some(d));
+            if all.iter().any(|h| h == "-") {
+                let mut j = nregs as i64;
+                for (k, h) in all.iter().enumerate() {
+                    if h != "-" {
+                        l.deck.insert(j, k as i64);
+                        j += 1;
+                    }
+                }
+            }
+            list.extend(all.into_iter().filter(|h| h != "-"));
             if let Some(x) = hk("regs_dec_exit").and_then(|x| x.as_object()) {
                 for (k, v) in x {
                     l.decx.insert(k.parse().unwrap_or(-1), v.as_i64().unwrap_or(0));
@@ -271,6 +301,23 @@ fn bits(v: &[Val], i: usize) -> J {
     let hi = v[i + 2].int().unwrap_or(0) as i128;
     let w = lo | (hi << 32);
     J::List((0..64).filter(|k| w >> k & 1 != 0).map(|k| J::Int(base + k as i64)).collect())
+}
+
+/// c2regs._avail: the first chunk at v[2..5], a second one where the layout's avail2 says
+fn avail(v: &[Val], hk: i64, l: &Layout) -> J {
+    let mut out = bits(v, 2);
+    if let Some(&o) = l.avail2.get(&hk) {
+        if v.len() >= o + 3 && v[o] != v[2] {
+            if let (J::List(a), J::List(b)) = (&mut out, bits(v, o)) {
+                for x in b {
+                    if !a.contains(&x) {
+                        a.push(x);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// c2regs._prefs
@@ -553,6 +600,17 @@ fn decision(cur: &mut Func, ev: &str, k: i64, f: &[&str], v: &[Val]) {
         9 | 10 | 11 | 15 => {
             let site = match k { 9 => "isp", 10 => "nbr8", 11 => "nbr", _ => "needlives" };
             dec.push(mk(vec![("t", s("mark")), ("site", s(site)), ("gr", gr())]));
+        }
+        17 if v.len() == 3 => {
+            // Xbox 360: logged before CmdUpdateCost's _Speed test; counts only when _Speed is 0 (else event 16)
+            if *at(v, 1) == Val::Int(0) {
+                dec.push(mk(vec![("t", s("bencost")), ("gr", gr()), ("delta", J::Int(1))]));
+            }
+        }
+        28 => dec.push(mk(vec![("t", s("loadcost")), ("gr", gr()), ("delta", s32v(at(v, 1)))])),
+        29 => {
+            let d = at(v, 1).int().map(|w| w >> 8 & 0xff).unwrap_or(0);
+            dec.push(mk(vec![("t", s("nofold")), ("gr", gr()), ("delta", J::Int(d))]));
         }
         16..=19 => {
             let delta = if k == 18 { J::Int(2) } else if k == 17 && v.len() < 2 { J::Int(1) } else { s32v(at(v, 1)) };
@@ -955,6 +1013,7 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
             None => continue,
         };
         let ch_ok = ch.map(|(cf, cr)| funcs[cf].rows[cr].has("choice")).unwrap_or(false);
+        let ch_pend = ch.map(|(cf, cr)| funcs[cf].rows[cr].has("_ch")).unwrap_or(false);
         let c = &mut funcs[ci];
         if let Some(p0) = l.pc0 {
             if hk == p0 && ev == "E" {
@@ -983,9 +1042,9 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
             }
         }
         if let Some(d0) = l.dec0 {
-            if hk >= d0 {
+            if hk >= d0 && (l.deck.is_empty() || l.deck.contains_key(&hk)) {
                 c.npass_dec = Some(npass);
-                decision(c, ev, hk - d0, &f, &v);
+                decision(c, ev, l.deck.get(&hk).copied().unwrap_or(hk - d0), &f, &v);
                 continue;
             }
         }
@@ -1051,6 +1110,11 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
             c.rows.push(row);
             let ri = c.rows.len() - 1;
             grs.insert(gp.clone(), ri);
+            if l.postchoice {
+                ch = Some((ci, ri));
+                c.rows[ri].set("_ch", jobj! {"nbrs" => J::List(vec![]), "prefs" => J::List(vec![]),
+                                             "partners" => J::List(vec![]), "avail" => J::Null});
+            }
             if let Some((_, _, ref x2)) = x {
                 if let Some(fp) = c.fp.as_mut() {
                     c.rows[ri].set("fpass", J::Int(fp.n));
@@ -1135,20 +1199,28 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
         } else if ev == "E" && hk == 3 {
             ch = grs.get(at(&v, 0)).map(|&r| (ci, r));
             if let Some(&r) = grs.get(&v[0]) {
-                c.rows[r].set("choice", jobj! {"nbrs" => J::List(vec![]), "prefs" => J::List(vec![]),
-                                               "partners" => J::List(vec![]), "avail" => J::Null});
+                if l.postchoice {
+                    let done = c.rows[r].get("_ch").map(|p| p.get("avail").map_or(false, |a| *a != J::Null)).unwrap_or(false);
+                    if done {
+                        let p = c.rows[r].remove("_ch").unwrap();
+                        c.rows[r].set("choice", p);
+                    }
+                } else {
+                    c.rows[r].set("choice", jobj! {"nbrs" => J::List(vec![]), "prefs" => J::List(vec![]),
+                                                   "partners" => J::List(vec![]), "avail" => J::Null});
+                }
                 if let Some(Val::Str(s)) = v.get(1) {
                     if s.starts_with('"') {
                         c.rows[r].set("out", J::Str(strip_q(s).to_string()));
                     }
                 }
             }
-        } else if ev == "E" && (13..=17).contains(&hk) && ch_ok {
+        } else if ev == "E" && (13..=17).contains(&hk) && (ch_ok || (l.postchoice && ch_pend)) {
             let (cf, cr) = ch.unwrap();
-            let choice = funcs[cf].rows[cr].get_mut("choice").unwrap();
+            let choice = funcs[cf].rows[cr].get_mut(if l.postchoice { "_ch" } else { "choice" }).unwrap();
             match hk {
                 13 => {
-                    let n = jobj! {"gr" => vj(at(&v, 0)), "num" => vj(at(&v, 1)), "avail" => bits(&v, 2), "ben" => s32v(at(&v, 5)),
+                    let n = jobj! {"gr" => vj(at(&v, 0)), "num" => vj(at(&v, 1)), "avail" => avail(&v, 13, l), "ben" => s32v(at(&v, 5)),
                         "coloured" => at(&v, 6).int().map(|x| J::Bool(x != 0)).unwrap_or(J::Null), "name" => J::Str(grname3(&v, 7)),
                         "prefs" => J::List(vec![])};
                     choice.get_mut("nbrs").unwrap().list_mut().push(n);
@@ -1161,7 +1233,7 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
                         }
                     }
                 }
-                15 => choice.set("avail", bits(&v, 2)),
+                15 => choice.set("avail", avail(&v, 15, l)),
                 16 => {
                     if let (Some(a), Some(b)) = (at(&v, 0).int(), at(&v, 1).int()) {
                         choice.get_mut("prefs").unwrap().list_mut().push(J::List(vec![J::Int(a), J::Int(s32(b))]));
@@ -1179,10 +1251,10 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
             let nrows = c.rows.len() as i64;
             let ins = c.inserts.get_or_insert_with(Vec::new);
             if hk == 18 {
-                let p = prefs(if v.len() > 6 { &v[6..] } else { &[] });
+                let p = prefs(if v.len() > 6 { &v[6..v.len().min(12)] } else { &[] });
                 let more = p.len() == 3;
                 ins.push(jobj! {"npass" => J::Int(npass), "after_pop" => J::Int(nrows), "gr" => vj(at(&v, 0)), "num" => vj(at(&v, 1)),
-                    "avail" => bits(&v, 2), "ben" => s32v(at(&v, 5)), "prefs" => J::List(p), "_more" => J::Bool(more)});
+                    "avail" => avail(&v, 18, l), "ben" => s32v(at(&v, 5)), "prefs" => J::List(p), "_more" => J::Bool(more)});
             } else if let Some(last) = ins.last_mut() {
                 let g = last.get("gr").cloned().unwrap_or_else(|| die("KeyError: 'gr'"));
                 if g == vj(at(&v, 0)) && last.remove("_more").map(|m| m.truthy()).unwrap_or(false) {
@@ -1190,10 +1262,11 @@ pub fn parse(log: &str, funcpat: &str, l: &Layout) -> Vec<Func> {
                     last.get_mut("prefs").unwrap().list_mut().extend(more);
                 }
             }
-        } else if ev == "E" && (21..=26).contains(&hk) {
-            if *at(&v, 6) == Val::Int(0) && at(&v, 2).is_int() {
+        } else if ev == "E" && l.pref_sites.contains_key(&hk) {
+            let notgr = v.len() > 7 && !matches!(v[7], Val::Int(x) if x & 0xff == 2);
+            if !notgr && *at(&v, 6) == Val::Int(0) && at(&v, 2).is_int() {
                 let k = v[4].int().map(|x| x & 0xff);
-                let site = ["mov G,gr", "lea G,[gr]", "mov G,reg", "lea gr,[G]", "mov gr,G", "mov reg,G"][(hk - 21) as usize];
+                let site = l.pref_sites[&hk].as_str();
                 c.prefev.push(jobj! {"npass" => J::Int(npass), "after_pop" => J::Int(c.rows.len() as i64), "gr" => vj(&v[0]),
                     "num" => vj(at(&v, 1)), "reg" => vj(&v[2]), "site" => J::Str(site.into()),
                     "src" => if k == Some(2) { vj(&v[3]) } else { J::Null }, "src_num" => if k == Some(2) { vj(&v[5]) } else { J::Null }});
@@ -1607,7 +1680,17 @@ pub fn export(f: &Func, l: &Layout) -> J {
         }
         extra.push(("inserts", J::List(ins)));
         extra.push(("pref_events", J::List(pe)));
-        extra.push(("regnames", J::Obj(REGNUM.iter().map(|(k, v)| (k.to_string(), J::Str(v.to_string()))).collect())));
+        match l.regmodel.as_ref() {
+            Some(m) => {
+                let names: Vec<String> = m.get("names").and_then(|n| n.as_array())
+                    .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+                extra.push(("regnames", J::Obj(names.iter().enumerate().skip(1)
+                    .map(|(k, v)| (k.to_string(), J::Str(v.clone()))).collect())));
+                extra.push(("regorder", m.get("order").map(jv).unwrap_or(J::Null)));
+                extra.push(("regclobber", m.get("clobber").map(jv).unwrap_or(J::List(vec![]))));
+            }
+            None => extra.push(("regnames", J::Obj(REGNUM.iter().map(|(k, v)| (k.to_string(), J::Str(v.to_string()))).collect()))),
+        }
         decided = true;
     }
     let _ = decided;
