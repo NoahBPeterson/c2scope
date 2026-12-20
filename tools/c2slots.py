@@ -1402,6 +1402,8 @@ def _writes(mn, ops, reg):
 def orig_slots64(ins):
     """orig_slots for Win64 code (see FRAMEOP64): [(index into ins, [frame keys])] and the frame summary (pushed
     bytes, F, the frame registers)."""
+    if not ins:                         # no original read (an unparsed listing): nothing to map, no IndexError
+        return [], dict(reached=0, total=0, conflicts=0, frame=None, pushed=None, fregs=[], body=0, states={})
     by = {a: k for k, (a, _, _) in enumerate(ins)}
     nxt = {ins[k][0]: ins[k + 1][0] for k in range(len(ins) - 1)}
     depth = {}                          # address -> (bytes below the return-address slot, {frame reg: its depth})
