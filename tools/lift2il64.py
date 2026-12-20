@@ -337,9 +337,13 @@ class Lifter:
                 lo = T
             if any(not self.va <= t < self.va + self.size for t in tgts):
                 continue
+            # c1 lowers an int selector (also a promoted char/short or an enum) with a sign extension of the
+            # rebased index before the table load (movsxd / cdqe), an unsigned int one without (probe compiles of
+            # both; `movsxd rcx, edx` in the original): the selector's signedness is read off the dispatch
+            sgn = any(ins[x].mnemonic in ("movsxd", "cdqe") for x in range(q + 1, k))
             self.switches[i.address] = dict(idx=canon(self.md.reg_name(ins[q - 1].operands[0].reg)),
                                             cases=list(enumerate(tgts)), default=default,
-                                            cmp=ins[q - 1].address, ja=ins[q].address, skip=skip)
+                                            cmp=ins[q - 1].address, ja=ins[q].address, skip=skip, signed=sgn)
             if self.va <= lo < self.va + self.size:
                 cut = lo if cut is None else min(cut, lo)
         if cut is not None:
@@ -622,6 +626,15 @@ class Lifter:
                 elif m == "lea" and ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg) == "rbp" and \
                         ops[1].mem.base and self.md.reg_name(ops[1].mem.base) == "rsp" and not ops[1].mem.index:
                     rbp = rsp + ops[1].mem.disp
+                    out.add(k)
+                elif m == "lea" and ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg) == "rbp" and \
+                        ops[1].mem.base and self.md.reg_name(ops[1].mem.base) == self.anchor and \
+                        not ops[1].mem.index and self.reach_defs.get((k, self.anchor)) == {(0, self.anchor)}:
+                    # `mov rax, rsp; push ..; lea rbp, [rax - 0x5f]`: the frame pointer set through the entry-rsp
+                    # anchor (cl 17.00 x64, a frame over 0x80 bytes). Without it rbp was lifted as `&lframe` and every
+                    # [rbp + d] as an access beyond a one-qword frame object (one function: the lift's frame 0x70,
+                    # the original's 0xc8, no rbp frame)
+                    rbp = ops[1].mem.disp
                     out.add(k)
                 elif m == "mov" and i.op_str == "rbp, rsp":
                     rbp = rsp
@@ -913,8 +926,13 @@ class Lifter:
         arity = 0
         kinds = []
         far_x = set()
+        vthis = self.vcall_this(k)
         for p in range(4):
             r, x = ARGR[p], ARGX[p]
+            if p == 0 and vthis:
+                kinds.append("r")                # a virtual call: the object is the first argument
+                arity = 1
+                continue
             if self.explicit(k, x) and (not self.near_write(k, x) or not self.arg_only(k, x)):
                 self.argnear_diff = True         # an xmm register set long before the call, or as scratch
                 if self.opts.get("argnear", ARGNEAR):
@@ -942,7 +960,7 @@ class Lifter:
             # trailing argument registers written long before the call (another statement's value still in the
             # register) are not arguments: the call takes the ones its own block sets (opts argnear)
             last = arity
-            while last > 0 and kinds[last - 1] == "r" and not self.near_write(k, ARGR[last - 1]) and \
+            while last > (1 if vthis else 0) and kinds[last - 1] == "r" and not self.near_write(k, ARGR[last - 1]) and \
                     not self.entry_only(k, ARGR[last - 1]):
                 last -= 1
             if last < arity:
@@ -1012,6 +1030,45 @@ class Lifter:
             if r in self.acc[kk][1]:
                 return True
         return False
+
+    def _vroot(self, k, r, n=4):
+        """The definitions r's value at k comes from, followed through plain 64-bit register copies."""
+        ds = self.reach_defs.get((k, r), set())
+        if n and len(ds) == 1:
+            d = next(iter(ds))[0]
+            if isinstance(d, int):
+                i = self.ins[d]
+                if i.mnemonic == "mov" and len(i.operands) == 2 and i.operands[1].type == X.X86_OP_REG and \
+                        i.operands[0].size == 8:
+                    return self._vroot(d, canon(self.md.reg_name(i.operands[1].reg)), n - 1)
+        return frozenset(ds)
+
+    def vcall_this(self, k):
+        """`call [b + d]` where b was loaded from [s] and rcx holds the value of s: a virtual call, whose first
+        argument is the object (a `float f = 1.0f` before the call left the float in xmm0: the lift took it as the
+        call's argument and dropped `this`; a member call never takes xmm0 first)."""
+        i = self.ins[k]
+        op = i.operands[0] if i.operands else None
+        if i.mnemonic != "call" or op is None or op.type != X.X86_OP_MEM or not op.mem.base or op.mem.index:
+            return False
+        b = canon(self.md.reg_name(op.mem.base))
+        db = self.reach_defs.get((k, b), set())
+        if len(db) != 1:
+            return False
+        kb = next(iter(db))[0]
+        if not isinstance(kb, int):
+            return False
+        ib = self.ins[kb]
+        if ib.mnemonic != "mov" or len(ib.operands) != 2 or ib.operands[1].type != X.X86_OP_MEM:
+            return False
+        m = ib.operands[1].mem
+        if not m.base or m.index or m.disp:
+            return False
+        s = canon(self.md.reg_name(m.base))
+        if s in ("rip", "rsp"):
+            return False
+        vs, vc = self._vroot(kb, s), self._vroot(k, "rcx")
+        return bool(vs) and vs == vc and not any(d[0] == "undef" for d in vs)
 
     def arg_only(self, k, r):
         """Is every value of r reaching k read by calls alone (set for an argument, not left over from other work)?"""
@@ -1136,6 +1193,32 @@ class Lifter:
                      self.ins[q].operands[0].type == X.X86_OP_REG and
                      canon(self.md.reg_name(self.ins[q].operands[0].reg)) == r and "rip" in self.ins[q].op_str), None)
 
+    def imm_through_copies(self, q, r, depth=0):
+        """The one immediate register r holds at instruction q, through `mov r, r2` copies: (imm, the index of the
+        direct `mov r, imm` when it is r's only def, else None); None when any def is something else."""
+        ds = self.reach_defs.get((q, r), set())
+        if not ds or any(d[0] in ("entry", "undef") for d in ds):
+            return None
+        vals = set()
+        for d in ds:
+            i = self.ins[d[0]]
+            if i.mnemonic != "mov" or len(i.operands) != 2:
+                return None
+            if i.operands[1].type == X.X86_OP_IMM:
+                vals.add(i.operands[1].imm)
+            elif i.operands[1].type == X.X86_OP_REG and depth < 4:
+                got = self.imm_through_copies(d[0], canon(self.md.reg_name(i.operands[1].reg)), depth + 1)
+                if got is None:
+                    return None
+                vals.add(got[0])
+            else:
+                return None
+        if len(vals) != 1:
+            return None
+        d0 = next(iter(ds))[0]
+        direct = d0 if depth == 0 and len(ds) == 1 and self.ins[d0].operands[1].type == X.X86_OP_IMM else None
+        return vals.pop(), direct
+
     def find_tls(self):
         """`mov e, [rip+_tls_index]; mov b, gs:[0x58]; mov c, [b+e*8]`: c is this thread's TLS block; [c+D] is the
         __declspec(thread) variable at .tls+D."""
@@ -1177,19 +1260,18 @@ class Lifter:
             self.tls_skip |= {q, k, j}
             self.tls_base.add(j)
             # `mov c, [b + e*8]; mov r, SECREL(v); add c, r`: c = &v (0x140b38fb0: a thread variable saved, set and
-            # restored through the pointer)
+            # restored through the pointer); r may be a copy of the offset hoisted out of a loop (`mov ebx, SECREL`
+            # before it and again after each pass, `mov ecx, ebx; add c, rcx` inside)
             c = canon(self.md.reg_name(ins[j].operands[0].reg))
             for q2 in range(j + 1, min(j + 14, len(ins))):
                 i2 = ins[q2]
                 if i2.mnemonic == "add" and len(i2.operands) == 2 and i2.operands[0].type == X.X86_OP_REG and \
                         canon(self.md.reg_name(i2.operands[0].reg)) == c and i2.operands[1].type == X.X86_OP_REG:
-                    r = canon(self.md.reg_name(i2.operands[1].reg))
-                    ds = self.reach_defs.get((q2, r), set())
-                    d = next(iter(ds)) if len(ds) == 1 else None
-                    if d is not None and d[0] not in ("entry", "undef") and ins[d[0]].mnemonic == "mov" and \
-                            ins[d[0]].operands[1].type == X.X86_OP_IMM:
-                        self.tls_addr[q2] = self.img.tls_start() + ins[d[0]].operands[1].imm
-                        self.tls_skip.add(d[0])
+                    got = self.imm_through_copies(q2, canon(self.md.reg_name(i2.operands[1].reg)))
+                    if got is not None:
+                        self.tls_addr[q2] = self.img.tls_start() + got[0]
+                        if got[1] is not None:
+                            self.tls_skip.add(got[1])
                     break
                 if c in (canon(self.md.reg_name(x)) for x in i2.regs_access()[1]):
                     break                                # c written by something else first
@@ -2254,7 +2336,7 @@ class Lifter:
                     continue
                 sw = next((x for x in self.switches.values() if i.address == x["cmp"]), None)
                 if sw is not None:
-                    sw["idxtok"] = "%s:2004" % self.var_read(k, sw["idx"])
+                    sw["idxtok"] = "%s:%s" % (self.var_read(k, sw["idx"]), "1004" if sw.get("signed") else "2004")
                     continue
                 if i.address in self.switches:
                     sw = self.switches[i.address]
@@ -3359,7 +3441,7 @@ def make_emitter(il, params, ret):
                                                        self.rvalue(L["srcs"][1], L, dt),
                                                        self.rvalue(L["srcs"][2], L, dt))
             if L["op"] == "OPSWITCH":
-                idx = self.rvalue(L["srcs"][0], L, "2004")
+                idx = self.rvalue(L["srcs"][0], L, "1004" if L["srcs"][0].endswith(":1004") else "2004")
                 cases = [c.split(":") for c in L["notes"]["sw"].split(",")]
                 byt = collections.OrderedDict()
                 for v, lab in cases:
