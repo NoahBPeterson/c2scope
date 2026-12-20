@@ -3353,7 +3353,9 @@ callee-saved register is saved, shape), not the colour order or width.
 same source built twice). `tools/c2force17.py` drives them: c2force.py hands it every `17.00-x86` run, and a `17.00`
 run with a kind the older x64 driver (reg, slot, corder, cwidth, inline, and its derives) does not have. It applies
 given lines in one forced compile and derives nothing itself; `tools/derive_prio.py` (pop order, "The prio derive"
-below) and `tools/derive17.py` (registers, x86) derive lines from an original.
+below) and `tools/derive17.py` (registers, x86) derive lines from an original. derive17 prints under each `reg` line
+it derives a `# why VAR:` comment: what NColor's model says kept VAR out of that register in the unforced compile (the
+candidate holding it, a preference window, ebx / ebp as the x86 walk's last resort) and the levers (ncolor.md 15).
 
 ```
 tools/c2force.py --c2 17.00-x86 SRC.cpp --func F --force blocks: -- /O2            # list F's blocks

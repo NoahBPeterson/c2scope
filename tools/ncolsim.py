@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A model of NColor, the x64 register allocator of cl 17.00 (docs/c2/ncolor.md), checked against traces.
+"""A model of NColor, the register allocator of cl 17.00 x64 and x86 (docs/c2/ncolor.md; x86 exports: section 15),
+checked against traces.
 
 usage: ncolsim.py prio   EXPORT.json [EXPORT.json ..]      the priority formula against every traced priority
        ncolsim.py order  EXPORT.json [..]                  the processing order (buckets, sort) against the trace
@@ -94,11 +95,112 @@ def regname(n):
 def load(paths):
     out = []
     for p in paths:
-        d = json.load(open(p))
+        d = json.load(__import__("gzip").open(p, "rt") if p.endswith(".gz") else open(p))
+        x86 = is_x86_export(d)
+        if x86 or X86_ARCH:
+            set_arch("x86" if x86 else "x64")
         for f in d["functions"]:
             f["file"] = p
+            if x86:
+                x86_record(f)
             out.append(f)
     return out
+
+
+# ------------------------------------------------------------------ cl 17.00 x86 (17.00.61030-x86)
+# The x86-target c2.dll runs the same NColor (ncolor.obj; dop2_GlobalRegAlloc calls it for every function, x87
+# values going through FPColor first) with its own machine-dependent half (ncolormd.obj). The model below is the x64
+# one; an x86 export is read into the x64 register numbering (eax..edi -> rax..rdi, the byte / word / xmm names by
+# name) and the x86 machine tables replace the x64 ones (set_arch): docs/c2/ncolor.md 15.
+X86_ARCH = False
+_X64_TABLES = None
+
+
+def is_x86_export(d):
+    return str(d.get("c2", "")).endswith("-x86")
+
+
+def set_arch(arch):
+    """Switch the machine tables: 'x86' (NColMdGetPrefRegOrder 0x50e58bb0 over TupCCChain+0x44 = eax ecx edx and
+    0x50d64c54 = ebx ebp esi edi; callee-saved ebx ebp esi edi (RegAttrib & 1), no callee-saved xmm; xmm0..7 in
+    numeric order; one anti-preference set, TLS+0x113cc = {ebp}; a call clobbers eax ecx edx) or 'x64'."""
+    global INT_ORDER, SAVED, XMM_ORDER, ANTI, CALL_CLOBBER, T1_ORDER, T2_ORDER, X86_ARCH, INT_MASTERS, _X64_TABLES
+    if _X64_TABLES is None:
+        _X64_TABLES = (INT_ORDER, SAVED, XMM_ORDER, ANTI, CALL_CLOBBER, T1_ORDER, T2_ORDER, INT_MASTERS)
+    if arch == "x86":
+        T1_ORDER, T2_ORDER = ["rax", "rcx", "rdx"], ["rbx", "rbp", "rsi", "rdi"]
+        INT_ORDER = T1_ORDER + T2_ORDER
+        SAVED = {"rbx", "rbp", "rsi", "rdi"}
+        XMM_ORDER = ["xmm%d" % k for k in range(8)]
+        ANTI = {0: ("rbp",)}
+        CALL_CLOBBER = ("rax", "rcx", "rdx")
+        INT_MASTERS = ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi"]
+        X86_ARCH = True
+    else:
+        INT_ORDER, SAVED, XMM_ORDER, ANTI, CALL_CLOBBER, T1_ORDER, T2_ORDER, INT_MASTERS = _X64_TABLES
+        X86_ARCH = False
+
+
+_X86_NUM = None
+
+
+def x86_num(n):
+    """An x86 _RegName number -> the x64 one of the same register (eax..edi -> rax..rdi, the masters; every other
+    name by name: ax, al, ah, ymm0, xmm0, fxmm0l, ...), or None (x87, GF, segment registers)."""
+    global _X86_NUM
+    if _X86_NUM is None:
+        import os
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        tab = lambda b: json.load(open(os.path.join(here, "tools", "c2builds", "17.00.61030-%s.json" % b)))["regnames"]
+        x86, x64 = tab("x86"), {v: int(k) for k, v in tab("x64").items()}
+        _X86_NUM = {}
+        for k, v in x86.items():
+            k = int(k)
+            _X86_NUM[k] = k if 1 <= k <= 8 else x64.get(v)
+    return _X86_NUM.get(n) if n is not None else None
+
+
+def _x86_bv(words):
+    """A sparse BV chunk list [base, low, high, next, ...] (x86 numbers) -> its first chunk in x64 numbers."""
+    nums = []
+    for k in range(0, len(words) - 2, 4):
+        base, m = words[k], words[k + 1] | (words[k + 2] << 32)
+        nums += [base + i for i in range(64) if m >> i & 1]
+    nums = sorted(x for x in (x86_num(n) for n in nums) if x is not None)
+    if not nums:
+        return [0, 0, 0, 0]
+    base = nums[0] & ~63
+    m = sum(1 << (n - base) for n in nums if base <= n < base + 64)
+    return [base, m & 0xffffffff, m >> 32, 0]
+
+
+def x86_record(f):
+    """An x86 export record read into the x64 numbering (in place): the availability and preference-window keys,
+    the tied registers, the preference lists and the useable sets."""
+    if f.get("_x86"):
+        return f
+    f["_x86"] = True
+    for c in f["cands"]:          # the x86 C decoration: a local `buf` is `_buf$1` in the IL (`buf$1` on x64)
+        if c.get("name", "").startswith("_") and "$" in c["name"]:
+            c["name"] = c["name"][1:]
+    st = f.get("state") or {}
+    for key in ("avail", "prefwin"):
+        if key in st:
+            st[key] = {str(x86_num(int(r))): v for r, v in st[key].items() if x86_num(int(r)) is not None}
+    for c in f["cands"]:
+        if c.get("tied"):
+            c["tied"] = x86_num(c["tied"])
+        if c.get("prefs"):
+            c["prefs"] = [[(x86_num(n), t) for n, t in lst if x86_num(n) is not None] for lst in c["prefs"]]
+        if c.get("useable"):
+            c["useable"] = [_x86_bv(u) for u in c["useable"]]
+    return f
+
+
+def x86_names(text):
+    """Report text in x86 register names (rax -> eax, ...)."""
+    import re
+    return re.sub(r"\br(ax|bx|cx|dx|si|di|bp|sp)\b", r"e\1", text)
 
 
 def blockof(st, t):
@@ -199,12 +301,15 @@ ANTI = {0: ("r12",), 1: ("rbp", "r13"), 2: ("r12", "rbp", "r13")}   # TLS+0x119c
 
 
 def order_walk(av, ranges, recent=RECENT, prefwin=None, own=None, tied=None, avoid=(), use=None, order=None,
-               strict=None, cover=None):
+               strict=None, cover=None, byte=False):
     """NColDeterminePhysregAvail's order loop (docs/c2/ncolor.md 4.3) over registers that cover every range:
     a register (not the candidate's tied one) inside another lifetime's preference window overlapping the first
     range is fallback A (callee-saved) or B (scratch, first only); a callee-saved register returns fallback C if
     there is one, else itself; a scratch register free for `recent` tuples before the region returns at once, else
     it becomes fallback C when its gap is larger. At the end: C, else B, else A."""
+    if X86_ARCH:
+        return order_walk_x86(av, ranges, prefwin=prefwin, own=own, tied=tied, avoid=avoid, use=use, order=order,
+                              cover=cover, byte=byte)
     fa = fb = fc = None
     fcgap = -1
     lo, hi = ranges[0]
@@ -234,6 +339,40 @@ def order_walk(av, ranges, recent=RECENT, prefwin=None, own=None, tied=None, avo
         if gap is not None and gap > fcgap:
             fc, fcgap = r, gap
     return fc or fb or fa
+
+
+def order_walk_x86(av, ranges, prefwin=None, own=None, tied=None, avoid=(), use=None, order=None, cover=None,
+                   byte=False):
+    """cl 17.00 x86's NColDeterminePhysregAvail order loop (0x50e57e1f..0x50e57fcc, docs/c2/ncolor.md 15) [C]: for each
+    register of the order that is useable and covers every range: ebx or ebp (master number 4 / 6) whose physreg is
+    wider than 8 bits (physreg+0x24: 32 / 16; bl is 8) is fallback A (first only), continue; a register inside another
+    lifetime's preference window strictly overlapping the first range (not the candidate's tied register) is fallback A
+    (callee-saved) or B (scratch), first only, continue; else it is returned at once (no scratch-gap rule, no fallback
+    C). At the end: B, else A. So ebx and ebp are taken only when no other register covers."""
+    fa = fb = None
+    lo, hi = ranges[0]
+    tied = NUM.get(regname(tied)) if tied else None
+    order = order or INT_ORDER
+    for r in [x for x in order if x not in avoid] + [x for x in order if x in avoid]:
+        n = NUM[r]
+        if n not in av:
+            continue
+        if use is not None and r not in use:
+            continue
+        if not (cover(r) if cover is not None else covers(av[n], ranges)):
+            continue
+        if r in ("rbx", "rbp") and not byte:
+            fa = fa or r
+            continue
+        if prefwin is not None and n != tied and any(b < hi and lo < e and (b, e) != own
+                                                     for b, e in prefwin.get(n, [])):
+            if r in SAVED:
+                fa = fa or r
+            else:
+                fb = fb or r
+            continue
+        return r
+    return fb or fa
 
 
 import re as _re
@@ -1326,9 +1465,12 @@ def walk_args(c, st, pw):
     x = klass(c) == "xmm"
     if x and pw is not None:
         pw = {(144 + n - XMASTER if XMASTER <= n < XMASTER + 16 else n): v for n, v in pw.items()}
-    return dict(recent=3 if x else RECENT, prefwin=pw, own=tuple(c["prefwin"]) if c.get("prefwin") else None,
-                tied=c.get("tied"), avoid=() if x else avoid(c, st), use=useable(c),
-                order=XMM_ORDER if x else INT_ORDER)
+    wa = dict(recent=3 if x else RECENT, prefwin=pw, own=tuple(c["prefwin"]) if c.get("prefwin") else None,
+              tied=c.get("tied"), avoid=() if x else avoid(c, st), use=useable(c),
+              order=XMM_ORDER if x else INT_ORDER)
+    if X86_ARCH:
+        wa["byte"] = _byte_set(c)
+    return wa
 
 
 class Avail(dict):
@@ -2187,15 +2329,15 @@ def trace_hooks():
     hk = list(c2ncol.hooks())
     hk[c2ncol.CAND] += "," + ",".join(c2ncol.why_specs())
     st = c2build.hooks("ncol_state", None) % dict(nblk=c2ncol.NBLK, ntup=c2ncol.NTUP, ninfo=13 * c2ncol.NBLK)
-    st += "," + ",".join("tf65c>0>%d*%d" % (4 * r, c2ncol.NAVAIL) for r in c2ncol.AVAIL_REGS)
-    st += "," + ",".join("tf6a0>0>%d*%d" % (4 * r, c2ncol.NAVAIL) for r in c2ncol.PREFWIN_REGS)
-    st += ",t119c8>0,t119cc>0,t119d0>0"
-    st += ",tdccc>0>8>0>0x1c%"         # the IL after prioritization (f['il']) and before NColSubsumption (PRE_HOOK,
+    st += "," + ",".join(c2ncol.state_export_specs())
+    st += ",t%s>0>8>0>0x1c%%" % c2ncol.curfunc()   # the IL after prioritization (f['il']) and before NColSubsumption (PRE_HOOK,
     os.environ.setdefault("C2TRACE_ILPAS", "28")        # f['il_pre']): il_predict on a variant whose blocks changed
     hk.append(st)
     il = c2build.hooks("il_spec", None)
     hk.append(c2build.hooks("ncol_fn", None) + ("," + il.split(",", 1)[1] if il and "," in il else ""))
     hk.append(c2build.hooks("ncol_pref", None))
+    if c2ncol.is_x86():                   # x86: the probes inside NColor's x64-target code are not ported
+        return hk
     hk.append(c2ncol.PRE_HOOK)
     if len(hk) == c2ncol.REGSET:          # the calls' clobber sets and NColMdPerFuncInit's inputs (frame score,
         hk.append(c2ncol.REGSET_HOOK)     # FUNC+0xe4) as c2ncol --export --il logs them (records: regsets, perfunc)
@@ -2264,6 +2406,11 @@ class NRun:
             err = " ".join(re.findall(r"error C\d+:[^\n]*", out))[:200]
             raise RuntimeError(("compile error: " + err) if err else "function %s not allocated by NColor" % func)
         self.f = fns[0]
+        if c2ncol.is_x86():                   # cl 17.00 x86: read into the x64 numbering (docs/c2/ncolor.md 15)
+            set_arch("x86")
+            x86_record(self.f)
+        elif X86_ARCH:
+            set_arch("x64")
         self.func = self.f["func"]
         self.f["il_fn"] = il_fn_lines(text, self.func)
         asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
@@ -2991,6 +3138,12 @@ def explain(f, name, want=None, edits=()):
                         levers.append((r, "window", x))
             elif r == w.get("got"):
                 why.append("taken")
+            elif X86_ARCH and r in ("rbx", "rbp"):
+                why.append("free, but %s is the order walk's last resort on x86 (a 32- or 16-bit ebx / ebp is "
+                           "fallback A: taken only when no other register covers the range)" % r)
+            elif X86_ARCH:
+                why.append("free, but after %s in the order (x86 NColor takes the first register that covers, with no "
+                           "gap rule)" % w.get("got"))
             else:
                 gap = free_since([tuple(q) for q in av[n]], lo)
                 why.append("free, but only %s tuples before the range (a later register with a longer gap won)" % gap)
@@ -5564,7 +5717,26 @@ def rust_engine():
 def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
-    if argv[0] in RUST_CMDS and rust_engine():
+    paths = [x for x in argv[1:] if x.endswith((".json", ".json.gz"))]
+    if any(is_x86_export(d) for d in (json.load(__import__("gzip").open(p, "rt") if p.endswith(".gz") else open(p))
+                                      for p in paths if __import__("os").path.exists(p))):
+        if argv[0].startswith("il"):
+            sys.exit("ncolsim %s: not on cl 17.00 x86 exports (the trace-free inputs need probes inside NColor's x64-"
+                     "target code: docs/c2/ncolor.md 15); prio, replay, sim, whatif and why work" % argv[0])
+        import io                      # cl 17.00 x86: the Python model (the Rust engine has the x64 tables), and the
+        buf, out = io.StringIO(), sys.stdout          # report in x86 register names
+        sys.stdout = buf
+        try:
+            rc = _main(argv)
+        finally:
+            sys.stdout = out
+            sys.stdout.write(x86_names(buf.getvalue()))
+        return rc
+    return _main(argv, rust=True)
+
+
+def _main(argv, rust=False):
+    if rust and argv[0] in RUST_CMDS and rust_engine():
         import subprocess
         sys.stdout.flush()
         return subprocess.call([rust_engine(), "ncolsim"] + list(argv))
@@ -5583,10 +5755,10 @@ def main(argv):
         i = argv.index("--func")
         func = argv[i + 1]
         rest = argv[1:i] + argv[i + 2:]
-        fs = [f for f in load([x for x in rest if x.endswith(".json")]) if func in (f["func"] or "")]
+        fs = [f for f in load([x for x in rest if x.endswith((".json", ".json.gz"))]) if func in (f["func"] or "")]
         if not fs:
             sys.exit("why: no function %s" % func)
-        args = [x for x in rest if not x.endswith(".json")]
+        args = [x for x in rest if not x.endswith((".json", ".json.gz"))]
         name, reg = args[0], (ALIAS.get(args[1], args[1]) if len(args) > 1 and ":" not in args[1] else None)
         eds = [x for x in args[1:] if ":" in x]
         print("\n".join(explain(fs[0], name, reg, eds)))
@@ -5599,8 +5771,8 @@ def main(argv):
         i = argv.index("--func")
         func = argv[i + 1]
         rest = argv[1:i] + argv[i + 2:]
-        paths = [x for x in rest if x.endswith(".json")]
-        return cmd_whatif(load(paths), func, [x for x in rest if not x.endswith(".json")])
+        paths = [x for x in rest if x.endswith((".json", ".json.gz"))]
+        return cmd_whatif(load(paths), func, [x for x in rest if not x.endswith((".json", ".json.gz"))])
     fns = load(argv[1:])
     return {"prio": cmd_prio, "replay": lambda f: cmd_replay(f, show), "sim": lambda f: cmd_sim(f, show),
             "ilin": lambda f: cmd_ilin(f, show) and 0, "ilprio": lambda f: cmd_ilprio(f) and 0,
