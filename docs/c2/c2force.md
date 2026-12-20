@@ -3485,6 +3485,17 @@ original's too), 0x100a3000 and 0x10184140 (no-return calls), 0x101b40a0 (a jump
 
 None needs PogoOptBranchPairPeep's reorder of two jccs on the same flags.
 
+2026-12-20: an instruction the order restores. c2 drops a second `xor eax, eax` in a block that falls through from the
+`test eax, eax / je` that proved eax zero; in the original's order that block is not a fall-through, so the original
+keeps it and our unforced build is a few bytes short (not a `layout` function by the project's check). When the
+project's pairing of the two versions fails only on such instructions of the original (at most two, none a jump, call,
+return or address), the search treats them as ours too: our blocks may each be one instruction short when they are
+lined up, and a block of one instruction that has vanished from our code gets the place of the original's
+instruction. The rest is the usual search, and the forced build must be byte-exact. Of 11 MSVC-2012-Decomp
+functions with that first difference (0x10199320 WGFindLoop, `layout 0,3,1,2,4,5`, and 0x10087150, 0x1008fba0,
+0x100b4520, 0x100ff890, 0x10104e80, 0x10158390, 0x101874a0, 0x101983c0, 0x101a12c0), 10 are proven, each by the first
+order tried; 0x10049620 is not this case (the original has a second return block of its own).
+
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.
 

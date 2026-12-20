@@ -23,6 +23,10 @@ Our blocks are lined up with the code of our own order pinned, as FgCodeMotion l
 jmp is lined up where the layout's events put it, and a block that ends in a call that does not return is pinned last
 (the pairing ends a path at such a call only where an `int 3` or the function's end follows). A return block is also
 tried at each place where the original has a copy of it (FgCodeMotion copies small returns over the jumps to them).
+A function whose unforced build lacks one or two of the original's instructions (none a jump, call, return or address;
+c2 drops a second `xor eax, eax` in a block the `test eax, eax / je` before it falls into, which the original's order
+does not do) is searched too: our blocks may be one instruction short, a vanished one-instruction block takes the place
+of the original's instruction, and the forced build must still be byte-exact.
 A function marked `forced` is checked with the order and lines its marker gives, and only those. A `// build: ltcg` file is
 built as the project builds it, its /LTCG link run by the traced toolchain's link.exe (c2 works in the link). Exit status 1: a `forced` marker
 is not true. Needs the 17.00-x86 compiler set up (docs/c2/c2force.md "cl 17.00", "Setup").
@@ -102,9 +106,10 @@ def compile_ltcg(repo, path, lines, keep):
     return text, image
 
 
-def lineups(code, rows):
+def lineups(code, rows, short=0):
     """Every way our blocks can line up with our code: [start offset or None per block]. rows: (instructions, how it
-    ends) in our order. A jump c2 no longer needs is gone, and so may be a block of one instruction."""
+    ends) in our order. A jump c2 no longer needs is gone, and so may be a block of one instruction. short: at most this
+    many other blocks may also be one instruction short (an instruction c2 dropped late: missing)."""
     m, ins, a = compare.Mine(code, compare.Names(None)), [], 0
     while a < len(code.bytes):
         i = m.insn(a)
@@ -114,22 +119,25 @@ def lineups(code, rows):
             ins.append((a, i[3]))
         a += i[1]
 
-    def walk(k, at):
+    def walk(k, at, left):
         if k == len(rows):
             if at == len(ins):
                 yield []
             return
         n, end = rows[k]
-        for take, gone in [(n, False)] + ([(n - 1, True)] if end == "jmp" or n == 1 else []):
+        ways = [(n, False, 0)] + ([(n - 1, True, 0)] if end == "jmp" or n == 1 else [])
+        if left and n > 1:
+            ways.append((n - 1, False, 1))
+        for take, gone, used in ways:
             if at + take > len(ins):
                 continue
             last = ins[at + take - 1][1] if take else ""
             is_jcc = last.startswith("j") and last != "jmp"
             if not gone and ((end == "jcc") != is_jcc or (end == "jmp") != (last in ("jmp", "ret")) and end != "ends"):
                 continue
-            for rest in walk(k + 1, at + take):
+            for rest in walk(k + 1, at + take, left - used):
                 yield [ins[at][0] if take else None] + rest
-    return list(itertools.islice(walk(0, 0), 50))
+    return list(itertools.islice(walk(0, 0, short), 50))
 
 
 def lineups_by_jumps(code, rows, tg):
@@ -245,27 +253,75 @@ def copies(image, f, code, lo, hi):
     return out
 
 
-def places(image, f, code, starts, gone=(), rows=()):
-    """Where the original has each of our blocks: ([address or None], the blocks whose conditional jump the original
-    has inverted); starts: their offsets in our code (lineups). gone: blocks of one instruction the original may lack
-    (c2 drops an `xor eax, eax` where eax is already 0, which depends on the block before it): they are passed over and
-    have no place. rows: (instructions, how it ends) per block, to find each block's last instruction."""
-    m, t = compare.Mine(code, compare.Names(image)), compare.Theirs(image, f)
-    pairs, real, over = [], compare._skip, {starts[k] for k in gone}
+def pairing(image, f, code, over=(), extra=()):
+    """The project's layout comparison (compare.layout) with our instructions at `over` and the original's at `extra`
+    passed over: (its problems, the pairs it walked: (ours?, address) after each skip, two per step)."""
+    pairs, real = [], compare._skip
 
     def spy(side, x):
         r = real(side, x)
-        while isinstance(side, compare.Mine) and r in over:
+        mine = isinstance(side, compare.Mine)
+        while r in (over if mine else extra) and side.insn(r):
             r = real(side, r + side.insn(r)[1])
-        pairs.append((isinstance(side, compare.Mine), r))
+        pairs.append((mine, r))
         return r
     compare._skip = spy
     try:
-        bad = compare.layout(image, f, code)
+        return compare.layout(image, f, code), pairs
     finally:
         compare._skip = real
+
+
+def missing(image, f, code, over=(), most=2):
+    """The original's instructions our code lacks, when only that keeps the two from pairing: each the original's side of
+    the first problem the comparison meets, an instruction that neither jumps, calls nor returns and holds no address
+    (c2 drops a second `xor eax, eax` in a block the test that proved eax zero falls through to; with the original's
+    order the block is not a fall-through and keeps it). At most `most`; None when the two still do not pair."""
+    extra = []
+    while True:
+        bad, _ = pairing(image, f, code, over, extra)
+        if not bad:
+            return extra
+        h = re.match(r"\+[0-9a-f]+ / ([0-9a-f]+): ", bad[0])
+        if not h or len(extra) >= most:
+            return None
+        b = int(h.group(1), 16)
+        i = compare.Theirs(image, f).insn(b)
+        if b in extra or i is None or i[3].startswith(("j", "call", "ret", "loop", "int")) or image.relocs(b, i[1]):
+            return None
+        extra.append(b)
+
+
+def places(image, f, code, starts, gone=(), rows=(), lack=0):
+    """Where the original has each of our blocks: ([address or None], the blocks whose conditional jump the original
+    has inverted); starts: their offsets in our code (lineups). gone: blocks of one instruction the original may lack
+    (c2 drops an `xor eax, eax` where eax is already 0, which depends on the block before it): they are passed over and
+    have no place. rows: (instructions, how it ends) per block, to find each block's last instruction. lack: the reverse,
+    at most this many one-instruction blocks our code lost (no start in `starts`) whose instruction the original has
+    (missing): each such block gets the place of one of those instructions; a list of results, one per assignment."""
+    m, t = compare.Mine(code, compare.Names(image)), compare.Theirs(image, f)
+    over = {starts[k] for k in gone}
+    extra = missing(image, f, code, over, lack) if lack else []
+    if extra is None:
+        return None
+    bad, pairs = pairing(image, f, code, over, extra)
     if bad:
         return None
+    lost = [k for k, lo in enumerate(starts) if lo is None and k < len(rows) and rows[k][0] == 1 and k not in gone]
+    if lack:            # (an instruction lost from a longer block leaves the block a start of its own)
+        out = []
+        for ks in itertools.permutations(lost, min(len(lost), len(extra))):
+            at, inv = places_of(m, t, code, starts, rows, pairs)
+            for k, y in zip(ks, extra):
+                at[k] = y
+            if (at, inv) not in out:
+                out.append((at, inv))
+        return out
+    return places_of(m, t, code, starts, rows, pairs)
+
+
+def places_of(m, t, code, starts, rows, pairs):
+    """places() from the pairs the comparison walked."""
     at = {}
     for (s, x), (_o, y) in zip(pairs[::2], pairs[1::2]):
         at.setdefault(x, []).append(y)
@@ -354,10 +410,16 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
         if parts is None:
             return dict(r, result="NOT TRUE: the project's markers.py cannot read this marker (%s)" % given)
         order, extra = parts
+        lack = 0
         if state != "layout" and not extra and not given:  # a given marker: only its forced build is judged (an
             # order can also restore an instruction c2 drops in ours, e.g. a second `xor eax, eax` after the
             # test that proved eax zero falls through to it; the forced build must still be byte-exact)
-            return dict(r, result="not a layout function in this build: %s" % "; ".join(why[:2]))
+            lost = missing(image, f, code) if state == "differs" else None
+            if not lost:
+                return dict(r, result="not a layout function in this build: %s" % "; ".join(why[:2]))
+            # the search places our blocks of one instruction that lack it where the original has it (missing)
+            lack = len(lost)
+            r.update(lacks=["%x" % a for a in lost])
         if given:
             lines = (["layout %s %s" % (code.name, order)] if order else []) + [
                 "%s %s %s" % (x.split()[0], code.name, x.split(None, 1)[1] if " " in x else "") for x in extra] + pre
@@ -383,7 +445,7 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
         mine = check.pick(image, o, f)
         seq, prow = pulled(plog, pin, rows)
         pos = {b: i for i, b in enumerate(seq)}
-        ups = lineups(mine, [prow[b] for b in seq]) or lineups_by_jumps(
+        ups = lineups(mine, [prow[b] for b in seq], lack) or lineups_by_jumps(
             mine, [prow[b] for b in seq], {pos[b]: pos.get(t, t) for b, t in tg.items()})
         ups = [[s[pos[b]] for b in range(len(rows))] for s in ups]
         cands, more = [], []
@@ -391,8 +453,10 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
         for many in range(3):
             for st in ups:
                 for gone in itertools.combinations([k for k in ones if st[k] is not None], many):
-                    at = places(image, f, mine, st, gone, rows)
-                    if at and at not in cands:
+                    got = places(image, f, mine, st, gone, rows, lack)
+                    for at in (got or []) if lack else [got] if got else []:
+                        if at in cands:
+                            continue
                         cands.append(at)
                         # a return block at the place of one of its copies in the original (copies)
                         for k, (n, end) in enumerate(rows):
