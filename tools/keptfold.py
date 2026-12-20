@@ -56,6 +56,20 @@ def store_bases(text):
     return out
 
 
+_AND1 = re.compile(r"^(\s+)(t\d+) = \(int\)\((.+ & \(int\)1)\);\n\1return \(bool\)\(\2\);$", re.M)
+
+
+def and1_returns(text):
+    """`t = (int)(x & 1); return (bool)(t);` in a bool function: `return (bool)(x & 1);`. Named, the 0 / 1 is narrowed
+    to the bool's byte (`and al, 1`); in the return statement cl keeps `and eax, 1` (Spore 00edcf30). None if none."""
+    out = text
+    for m in list(_AND1.finditer(text)):
+        if len(re.findall(r"\b%s\b" % m.group(2), text)) == 3:
+            out = out.replace(m.group(0), "%sreturn (bool)(%s);" % (m.group(1), m.group(3)))
+            out = re.sub(r"(?m)^\s+int %s;\n" % m.group(2), "", out, count=1)
+    return out if out != text else None
+
+
 def fold(text, eh=False):
     """The unit with those values folded, or None. eh: also every single-use value of an EH function (off: see the
     module's note)."""

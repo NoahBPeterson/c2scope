@@ -4163,6 +4163,12 @@ def first_form(text, lf, va, flags=None):
             new = None
         if new and _compiles(new):
             text = new
+        try:
+            new = keptfold.and1_returns(text)
+        except Exception:
+            new = None
+        if new and _compiles(new):
+            text = new
     if os.environ.get("L2C_REREAD1", "1") == "1" and not (flags and "/Od" in flags.split()):
         import inplace                           # `b = a` of a value just loaded: the load again (inplace.reread)
         try:                                     # (2026-12-20: 3 gained, none lost on 1,198 solved + 4,663 benchmark texts)

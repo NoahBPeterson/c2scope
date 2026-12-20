@@ -244,6 +244,7 @@ class Lifter:
         self.call_rets = []                      # self.lines indexes of OPRETs of a call's eax (`return f();`)
         self.pop0_calls = set()                  # callees whose call left the pending pushes to a later call
         self.bool01 = set()                      # `neg; sbb; inc` (x == 0 as 0 / 1): a bool return's value too
+        self.and1_rets = 0                       # value rets of an `and eax, 1` (see run: a bool beside al rets)
         self.ret_pop = 0                   # `ret N`
         self.value_ret = False             # some OPRET returns eax
         self.od_ret = False                # /Od mode: a return value is computed right before the epilogue (od_tail);
@@ -657,12 +658,16 @@ class Lifter:
         return res
 
     def sign_bit(self, k):
-        """Whether the branch k (js / jns) reads a `test r, r` of a whole register: the source tests the sign bit."""
+        """The operand size when the branch k (js / jns) reads a `test r, r`: the source tests the sign bit (`x < 0` is
+        jl). A byte or word register too, unless L2C_SIGNBIT8=0 (`!(c & 0x80)` is `test dl, dl; jns`, where
+        `(signed char)c >= 0` is jge: Spore 009dba90). 0 when it is not such a test."""
+        sizes = (4, 2, 1) if os.environ.get("L2C_SIGNBIT8", "1") == "1" else (4,)
         for j in range(k - 1, -1, -1):
             i = self.ins[j]
             if i.mnemonic == "test":
                 o = i.operands
-                return o[0].type == X.X86_OP_REG and o[1].type == X.X86_OP_REG and o[0].reg == o[1].reg and o[0].size == 4
+                ok = o[0].type == X.X86_OP_REG and o[1].type == X.X86_OP_REG and o[0].reg == o[1].reg and o[0].size in sizes
+                return o[0].size if ok else 0
             if X.X86_REG_EFLAGS in i.regs_access()[1] or i.mnemonic.startswith(("j", "call", "ret")):
                 return False
         return False
@@ -3643,6 +3648,9 @@ class Lifter:
                             rd = self.reach_defs.get((k, "eax")) or set()
                             if w == 1 or (rd and all(d[0] in self.bool01 for d in rd)):
                                 self.byte_rets += 1         # (a 0 / 1 of `neg; sbb; inc` returned with al ones)
+                            elif rd and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "and" and
+                                            re.match(r"^e?ax, 1$", self.ins[d[0]].op_str) for d in rd):
+                                self.and1_rets += 1         # `and eax, 1`: a 0 / 1, a bool if the other rets write al
                             elif rd and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "call" for d in rd):
                                 # `return f();`: a call's eax passed through says nothing of the width (a bool
                                 # callee's al is returned as is); run() decides it from the other rets
@@ -3796,11 +3804,12 @@ class Lifter:
                         if fj_ and self.fjoin[tgt][0] == "any":
                             self.join_edge(k, tgt, flags, self.carry)
                             fj_ = False
-                        if m in ("js", "jns") and not fj_ and b2 == "0:1004" and self.sign_bit(k):
+                        sb_ = m in ("js", "jns") and not fj_ and b2 == "0:1004" and self.sign_bit(k)
+                        if sb_:
                             ty_ = a.rsplit(":", 1)[-1]         # `x & 0x80000000` (x < 0 is jl)
                             t2 = "%s:%s" % (self.temp().rsplit(":", 1)[0], ty_)
-                            self.emit(k, "and", [t2], [a, "-2147483648:1004"])
-                            self.emit(k, "OPCMP", [t], [t2, "0:1004"])
+                            self.emit(k, "and", [t2], [a, "%d:%s" % (-(1 << (8 * sb_ - 1)), "1004" if sb_ == 4 else ty_)])
+                            self.emit(k, "OPCMP", [t], [t2, b2])
                             self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (
                                 "ne" if m == "js" else "e", tgt))
                             depth.setdefault(tgt, esp)
@@ -4239,6 +4248,11 @@ class Lifter:
                 mc = re.match(r"^I ([0-9a-f]+) OPCALL (.*?\| )(\S+):1004( <-.*)$", ln)
                 if mc and int(mc.group(1), 16) in calls:
                     self.lines[j] = "I %s OPCALL %s%s:b001%s" % mc.groups()
+            self.byte_rets = self.value_rets
+        # a bool function whose other rets return `x & 1` in eax (Spore 00edcf30: `return (f >> 2) & 1;` and
+        # `xor al, al` for false): the 0 / 1 needs no conversion, so cl writes the and and nothing else
+        if self.and1_rets and self.byte_rets and self.byte_rets + self.and1_rets == self.value_rets and \
+                os.environ.get("L2C_AND1RET", "1") == "1":
             self.byte_rets = self.value_rets
         self.arg_cells |= {c[0].rsplit(":", 1)[0] for c in phi.values() if c[0]}
         if self.arg_cells and not self.eh and os.environ.get("L2C_MERGEDCALL", "1") == "1":
