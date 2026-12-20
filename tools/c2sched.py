@@ -136,6 +136,8 @@ def parse(log, funcpat):
 # Code-less scheduler nodes a build table names (key sched_codeless: {"opcode hex": name}). The Xbox 360 builds
 # give an unused C label's marker a node: OPUSERLABEL (6251 0x314, 8153 0x317), left by TupRemoveLabel when the
 # label's last reference goes. It has no predecessor, unit 0, and takes an issue slot (port-x360-6251.md 8).
+# `__annotation` makes the same opcode but with edges. On 6251 every opcode >= 0x293 (past OpSchedInfo's rows)
+# emitted no word in LSC4's sample (191 of 191), every one below emitted one (7,318).
 CODELESS = dict((int(k, 16), v) for k, v in (c2trace.c2build.get("sched_codeless") or {}).items())
 
 
@@ -149,8 +151,10 @@ def instr_text(il, regions=None):
     for r in regions or ():
         for t, n in r["nodes"].items():
             if t and t not in out and n.get("op") in CODELESS:
-                out[t] = "%s | (no code: an unused C label)" % CODELESS[n["op"]] if CODELESS[n["op"]] == "OPUSERLABEL" \
-                    else "%s | (no code)" % CODELESS[n["op"]]
+                # 6251's 0x314 is also what `__annotation(...)` leaves (an ordinary node with edges, not a free
+                # slot): research-6251 in the alliebyte/c2scope fork, markers.md
+                out[t] = "%s | (no code: an unused C label, or __annotation)" % CODELESS[n["op"]] \
+                    if CODELESS[n["op"]] == "OPUSERLABEL" else "%s | (no code)" % CODELESS[n["op"]]
     return out
 
 
