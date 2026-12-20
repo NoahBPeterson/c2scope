@@ -354,7 +354,9 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
         if parts is None:
             return dict(r, result="NOT TRUE: the project's markers.py cannot read this marker (%s)" % given)
         order, extra = parts
-        if state != "layout" and not extra and not (given and pre):
+        if state != "layout" and not extra and not given:  # a given marker: only its forced build is judged (an
+            # order can also restore an instruction c2 drops in ours, e.g. a second `xor eax, eax` after the
+            # test that proved eax zero falls through to it; the forced build must still be byte-exact)
             return dict(r, result="not a layout function in this build: %s" % "; ".join(why[:2]))
         if given:
             lines = (["layout %s %s" % (code.name, order)] if order else []) + [
