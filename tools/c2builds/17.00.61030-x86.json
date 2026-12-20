@@ -63,6 +63,7 @@
   "fwl17": "1",
   "flim": "1",
   "fx86": "1",
+  "fxtups": "f61c",
   "fxwebs": "f608",
   "ffncol": "1"
  },
@@ -2149,7 +2150,13 @@
    "init": "11380",
    "best": "50dc9230",
    "nranges": "s8",
-   "benefit": "7"
+   "benefit": "7",
+   "bendef": [
+    "ebp+10",
+    "18",
+    "13",
+    "50f03cf0"
+   ]
   },
   "slot": {
    "kind": "stackpack",
@@ -2215,6 +2222,28 @@
    ],
    "nodeat": "50ea75aa",
    "nodeloc": "ebx"
+  },
+  "recalc7": {
+   "at": "50e57ab9",
+   "locs": [
+    "s5",
+    "esi",
+    "ebx",
+    "eax",
+    "s15",
+    "s14"
+   ]
+  },
+  "recalcload": {
+   "at": "50eb3860",
+   "md": "50eb3b00",
+   "get": "50eb3f70",
+   "spill": "50eb4410",
+   "has": "50f1ff60",
+   "tups": "f61c",
+   "webs": "f608",
+   "func": "dcc0",
+   "rng": "0"
   },
   "onethread": [
    "50e283db",

@@ -56,3 +56,6 @@ has no table: every tool was written for it first.
 - 2026-12-20: `addrwhy` (x64 base / index, symkeys.md 14), `realize --from-c2force` (x64), opsites reads x64 folded
   addresses.
 - 2026-12-20: Xbox 360 vector registers (vr0 .. vr127): `tools/ppcvmx.py` decoder in x360check, vector opcode names, the third avail chunk, `rasim` class 5 through the 128-bit build `rasim128` (6251 2,186 / 2,186, 8153 2,528 / 2,528 with its second vector order); the 8153 `c2sched --verify` replay counted repeated ready-list adds (8,096 / 26,509 -> 299,626 / 299,662): c2sched cell ✅.
+- 2026-12-20: c2force on 17.00 x86: `recalc` (NColor's two size tests: a constant or one-definition value in a register or
+  rebuilt at its uses), `recalcload` (a reload rebuilt from its definition, NColLoadCanBeRecalcd), `ncollog`, and
+  constant lifetimes named `k<value>` in reg / spill / unspill / prio; constregs reads NColor's fold test on 17.00 x86.

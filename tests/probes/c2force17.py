@@ -72,6 +72,20 @@ _F17 = [
     ("sw.c", "early", ["shrinkwrap:on"], "same", "", 86, False),
     ("sw.c", "early", ["frame:align=pad", "shrinkwrap:on"], "applied refused", "", 86),
     ("al.cpp", "dbl", ["shrinkwrap:on"], "refused", "/O2 /Oy", 86, False),
+    # constants (x86 NColor): a constant's lifetime named k<value>; `recalc` forces the size tests that keep it in a
+    # register or rebuild it at each use (step 6, and step 7 where a call costs it reloads); spill a k-name
+    ("k.c", "kc", ["recalc:k1357=on"], "applied", "/O1", 86),
+    ("k.c", "kc", ["recalc:k0=off"], "applied", "/O1", 86),
+    ("k.c", "kc", ["recalc:k1821=off"], "same", "/O1", 86, False),
+    ("k.c", "kc", ["reg:k1357=ebx"], "applied", "/O1", 86),
+    ("k.c", "kd", ["recalc:k1467=off"], "applied", "/O1", 86),
+    ("k.c", "kz", ["spill:k0"], "applied", "/O1", 86),
+    ("k.c", "kz", ["recalc:k0=on"], "refused", "/O1", 86, False),
+    # a reload rebuilt from its source (NColLoadCanBeRecalcd): `off` reloads it, at every load, one (#k) or one point
+    ("rl.c", "rl", ["recalcload:x=off"], "applied", "/O1", 86),
+    ("rl.c", "rl", ["recalcload:x#2=off"], "applied", "/O1", 86),
+    ("rl.c", "rl", ["recalcload:x@2a=off"], "applied", "/O1", 86),
+    ("rl.c", "rl", ["recalcload:a=on"], "refused", "/O1", 86, False),
 ]
 
 
@@ -79,7 +93,7 @@ def _f17(job):
     c2, (src, fn, force, want, flags, only) = job[0], job[1][:6]
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
-    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "sw.c") else os.path.join(D, "drv%s.cpp" % src[0])
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "sw.c", "k.c", "rl.c") else os.path.join(D, "drv%s.cpp" % src[0])
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
                  fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
                 ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +

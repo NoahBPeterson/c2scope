@@ -1136,7 +1136,8 @@ static void fload(void) {
         if (!strcmp(kw, "scratch")) { fcload(line, nfdir); nfdir++; continue; }  /* scratch picks */
         if (!strcmp(kw, "swap")) { fwload(line, nfdir); nfdir++; continue; }  /* operand swaps (T35 M3a) */
         if (!strcmp(kw, "fpreg")) { ffload(line, nfdir); nfdir++; continue; }  /* x87 stack / memory (T35 M3b) */
-        if (!strcmp(kw, "spill") || !strcmp(kw, "unspill")) { fbload(line, nfdir); nfdir++; continue; }  /* memory / register */
+        if (!strcmp(kw, "spill") || !strcmp(kw, "unspill") || !strcmp(kw, "recalc") || !strcmp(kw, "recalcload") ||
+            !strcmp(kw, "ncollog")) { fbload(line, nfdir); nfdir++; continue; }  /* memory / register / rebuilt (NColor) */
         if (!strcmp(kw, "prio")) { prload(line, nfdir); nfdir++; continue; }  /* Color's pop order */
         if (!strcmp(kw, "riscify")) { rgload(line, nfdir); nfdir++; continue; }  /* 13.10 Riscify's GetReg */
         if (!strcmp(kw, "tailmerge") || !strcmp(kw, "codemotion") || !strcmp(kw, "blockmove") || !strcmp(kw, "headmerge")
@@ -1401,6 +1402,36 @@ static int fxnamed1(const char *want, const char *var, const char *base) {
 static int fxnamed(const char *want, const char *var, const char *base) {   /* x86: `s` is `_s` too, as elsewhere */
     return fxnamed1(want, var, base) || (FX86 && var[0] == '_' && want[0] != '_' && fxnamed1(want, var + 1, base + 1));
 }
+/* A constant's candidate (NColor, both compilers' tables): one definition `t <- K` (OPENTERLOAD, immcand.md 7.1) also
+ * answers to k<value> (k0, k-1, k1357; a line may write k0x54d), as Color's constant webs do (fgrkname). The lifetime's
+ * definitions are the list L+0x14 {next, tuple number}; the tuples by number are the TLS array `set fxtups` (x86 f61c). */
+static DWORD FXTUPS = 0;
+static int fxkname(DWORD L, char *k, int max) {
+    DWORD tls = tlsblock(), defs, num, arr, t, s;
+    k[0] = 0;
+    if (!FXTUPS || !tls || !L) return 0;
+    defs = rd(L + 0x14);
+    if (!defs || rd(defs)) return 0;                  /* one definition only */
+    num = rd(defs + 4); arr = rd(tls + FXTUPS);
+    if (!arr || num > 0x1000000) return 0;
+    t = rd(arr + 4 * num);
+    s = t ? rd(t + LSRC) : 0;
+    if (!s || kindof(s) != 7 || rd(s + LNEXT)) return 0;
+    _snprintf(k, max, "k%d", (int)rd(s + (LICON < 0 ? LPAY : LICON)));
+    k[max - 1] = 0;
+    return 1;
+}
+static int fxkwant(const char *want, const char *k) {   /* `k0`, `k-1`, `k1357`, `k0x54d` against a k<value> name */
+    char *e; long w;
+    if (!k[0] || want[0] != 'k' || !want[1]) return 0;
+    w = strtol(want + 1, &e, 0);
+    return !*e && (int)w == atoi(k + 1);
+}
+static int fxmatch(const char *want, DWORD L, const char *var, const char *base) {
+    char k[24];
+    if (fxnamed(want, var, base)) return 1;
+    return want[0] == 'k' && fxkname(L, k, sizeof k) && fxkwant(want, k);
+}
 static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn);
 static void force_norder(Regs *r, DWORD *stk);
 static void force_ncol(Regs *r, DWORD *stk) {
@@ -1429,7 +1460,7 @@ static void force_ncol(Regs *r, DWORD *stk) {
     for (i = 0; i < nfreg; i++) {
         FDir *d = &fdir[i];
         const char *w = NULL;
-        if (!d->var[0] || !fxnamed(d->var, var, base)) continue;
+        if (!d->var[0] || !fxmatch(d->var, L, var, base)) continue;
         if (strcmp(d->func, fn) && !(fn[0] == '_' && !strcmp(d->func, fn + 1))) continue;
         if (!pass) d->seen++;   /* every line of the name counts each sighting (FPICKS) */
         if (done || !FPICKS(d, pass)) continue;
@@ -2748,24 +2779,36 @@ static void force_fpreg(Regs *r, DWORD *stk) {
  * matches a constant's k<value> name (fgrkname), as `reg` does. */
 #define MAXFB 512
 #define FBKEEP 1
-typedef struct { int n; char func[FNMAX]; char var[VNMAX]; int nth; int seen; int keep; } FBDir;   /* nth: VAR#k, the k-th
-                                                                                  * sighting; keep: an unspill line */
+typedef struct { int n; char func[FNMAX]; char var[VNMAX]; int nth; int seen; int keep; DWORD at; } FBDir;   /* nth: VAR#k,
+                                         * the k-th sighting; keep: FBK_* (the line's kind); at: recalcload's VAR@POS */
+enum { FBK_SPILL, FBK_UNSPILL, FBK_RCON, FBK_RCOFF, FBK_NCOLLOG, FBK_RLON, FBK_RLOFF };
+static const char *fbkw[] = { "spill", "unspill", "recalc", "recalc", "ncollog", "recalcload", "recalcload" };
 static FBDir fbdir[MAXFB]; static int nfbdir;
 static int FBHOOKID = -1, FBHOOK = -1;
 static FLoc fbweb;
-static void fbload(char *line, int n) {           /* spill FUNC VAR, unspill FUNC VAR */
-    char kw[16], fn[FNMAX], var[VNMAX], *h; FBDir *d;
+static void fbload(char *line, int n) {           /* spill / unspill FUNC VAR, recalc / recalcload FUNC VAR on|off,
+                                                   * ncollog FUNC */
+    char kw[16], fn[FNMAX], var[VNMAX], oo[8] = "", *h; FBDir *d; int nw, two;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
         if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
-    if (nfbdir >= MAXFB || sscanf(line, "%15s %1023s %255s", kw, fn, var) != 3) { out("# c2force %d bad\n", n); return; }
+    nw = sscanf(line, "%15s %1023s %255s %7s", kw, fn, var, oo);
+    if (nw == 2 && !strcmp(kw, "ncollog")) { strcpy(var, "*"); nw = 3; }
+    two = !strcmp(kw, "recalc") || !strcmp(kw, "recalcload");
+    if (nfbdir >= MAXFB || nw < 3 || (two && (nw != 4 || (strcmp(oo, "on") && strcmp(oo, "off")))) || (!two && nw > 3)) {
+        out("# c2force %d bad\n", n); return;
+    }
     d = &fbdir[nfbdir++];
     memset(d, 0, sizeof *d);
     d->n = n; strcpy(d->func, fn);
-    d->keep = !strcmp(kw, "unspill");
+    d->keep = !strcmp(kw, "unspill") ? FBK_UNSPILL : !strcmp(kw, "ncollog") ? FBK_NCOLLOG :
+              !strcmp(kw, "recalc") ? (!strcmp(oo, "on") ? FBK_RCON : FBK_RCOFF) :
+              !strcmp(kw, "recalcload") ? (!strcmp(oo, "on") ? FBK_RLON : FBK_RLOFF) : FBK_SPILL;
+    h = strchr(var, '@');                       /* recalcload VAR@POS: the load at tuple POS (hex) only */
+    if (h && d->keep >= FBK_RLON) { *h = 0; d->at = strtoul(h + 1, NULL, 16); }
     h = strchr(var, '#');                       /* VAR#k: only the k-th web named VAR that SpillObvious looks at */
     if (h) { *h = 0; d->nth = atoi(h + 1); }
     strcpy(d->var, var);
-    out("# c2force %d directive %s %s %s %d\n", n, d->keep ? "unspill" : "spill", d->func, d->var, d->nth);
+    out("# c2force %d directive %s %s %s %d%s%s\n", n, fbkw[d->keep], d->func, d->var, d->nth, two ? " " : "", two ? oo : "");
 }
 static void force_spill(Regs *r, DWORD *stk) {
     char fn[1024], nm[VNMAX], knm[40]; int i, done = 0, isk, pass; DWORD gr; int be;
@@ -2778,6 +2821,7 @@ static void force_spill(Regs *r, DWORD *stk) {
     for (i = 0; i < nfbdir; i++) {
         FBDir *d = &fbdir[i];
         const char *lv;
+        if (d->keep > FBK_UNSPILL) continue;    /* NColor's kinds (17.00) */
         if ((strcmp(d->var, nm) && !(isk && !strcmp(d->var, knm))) ||
             !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
         lv = isk && !strcmp(d->var, knm) ? knm : nm;   /* logged under the name the directive gave */
@@ -2859,23 +2903,158 @@ static void force_prio(Regs *r, DWORD *stk) {
     }
 }
 
-static DWORD nsgone[4096]; static int nnsgone; static char nsfunc[1024];      /* the regions that lost their register */
-static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NColor's region point: spill / unspill */
-    char var[VNMAX], base[VNMAX], had[16]; int i, done = 0, pass, pick, gone; DWORD P;
+static DWORD nsgone[4096], nsfirst[4096]; static int nnsgone; static char nsfunc[1024];   /* regions that lost their
+                                                                                             * register: lifetime, first tuple */
+/* recalc (17.00, NColProcessCandidateRegion's step 6, ncolor.md 3.2; immcand.md 7.2): a region whose one definition c2
+ * can repeat at its uses (the recalc flag: NColCanRecalc gave the use benefits) is folded away (NColFoldAwayRegion: no
+ * register, each use rebuilt from the definition: an immediate for a constant, `lea r, [d*4+2]` for d*4) when
+ * MdmDefCost << 2 * depth, times the number of definitions, is not below the sum of the uses' NColMdNoFoldBenefit; else
+ * the region keeps the register NColDeterminePhysregAvail found. `recalc FUNC VAR on` sets the benefit below any cost
+ * (fold); a sum of INF (a use that cannot take the definition: a 16-bit compare or store of a constant) is never folded
+ * by that test, so `on` takes the register away instead and c2's own no-register path (step 9: a recalculable region
+ * is folded away) rebuilds it. `off` sets the benefit above any cost (keep the register; `unspill` does the same). The
+ * cfg: fpben <benefit word> [<def tuple loc> <depth word> <ndefs word> <MdmDefCost>]: the cost is computed for `same`. */
+static FLoc fxdef; static int FXDEPTH = -1, FXNDEF = -1; static DWORD FXDEFCOST;
+typedef DWORD (__fastcall *FxCost)(DWORD tup);
+static int fxcost(Regs *r, DWORD *stk) {   /* step 6's cost of this region, -1 unknown */
+    DWORD t; int c, sh;
+    if (FXDEPTH < 0 || FXNDEF < 0 || !FXDEFCOST) return -1;
+    t = *flocp(&fxdef, r, stk);
+    if (!t) return -1;
+    c = (int)((FxCost)(FXDEFCOST + delta))(t);
+    sh = 2 * (int)stk[FXDEPTH];
+    return (sh >= 0 && sh < 31 ? c << sh : 0x7fffffff) * (int)stk[FXNDEF];
+}
+/* Step 7 (x86 0x50e57ab9; ncolor.md 3.2 step 7): a region that kept its register at step 6 and gets loads is weighed
+ * again, under size optimisation: MdmDefCost times the definitions' and loads' weights against the uses' benefits
+ * summed over its ranges (NColBenefitOfUsesInRange); not below -> NColFoldAwayRegion. A recalc line's region (R, from
+ * the step-6 point) is given the same answer there. The cfg: fprc7 <hook id> <L> <R> <sum> <unit cost> <n1> <n2>. */
+static int FRC7HOOKID = -1, FRC7HOOK = -1; static FLoc frc7[6];
+static DWORD rcR[1024]; static int rcMode[1024], rcDir[1024], nrc; static char rcfn[FNMAX];
+static void rc_note(DWORD R, int mode, int di, const char *fn) {   /* mode: FBK_RCON / FBK_RCOFF / FBK_NCOLLOG */
+    if (strcmp(rcfn, fn)) { strcpy(rcfn, fn); nrc = 0; }
+    if (nrc < 1024) { rcR[nrc] = R; rcMode[nrc] = mode; rcDir[nrc++] = di; }
+}
+static void force_nrecalc7(Regs *r, DWORD *stk) {
+    char fn[FNMAX], var[VNMAX], base[VNMAX], kn[24]; DWORD L, R; int i, sum, unit, n, cost, isk, logged = 0;
+    if (!nfbdir || !fcurname(fn, sizeof fn) || strcmp(rcfn, fn)) return;
+    L = *flocp(&frc7[0], r, stk); R = *flocp(&frc7[1], r, stk);
+    sum = (int)*flocp(&frc7[2], r, stk); unit = (int)*flocp(&frc7[3], r, stk);
+    n = (int)*flocp(&frc7[4], r, stk) + (int)*flocp(&frc7[5], r, stk);
+    cost = unit * n;
+    for (i = nrc - 1; i >= 0; i--) {
+        FBDir *d;
+        if (rcR[i] != R) continue;
+        d = &fbdir[rcDir[i]];
+        fxvar(L, var, base);
+        isk = fxkname(L, kn, sizeof kn);
+        if (rcMode[i] == FBK_NCOLLOG) {
+            if (!logged++)
+                out("# c2force ncol %s %s%s%s%s gr %lx step 7: benefit %d cost %d (%s)\n", fn, var, isk ? " (" : "",
+                    isk ? kn : "", isk ? ")" : "", L, sum, cost, cost >= sum ? "folded: rebuilt at its uses" : "kept");
+            continue;
+        }
+        if (rcMode[i] == FBK_RCON ? cost >= sum : cost < sum) {
+            out("# c2force %d same %s recalc %s gr %lx step 7 benefit %d cost %d: %s\n", d->n, fn, var, L, sum, cost,
+                rcMode[i] == FBK_RCON ? "folded" : "kept");
+            continue;
+        }
+        *flocp(&frc7[2], r, stk) = rcMode[i] == FBK_RCON ? (DWORD)(-0x7fffffff) : 0x3fffffff;
+        out("# c2force %d applied %s recalc %s gr %lx step 7 benefit %d -> %d cost %d: %s\n", d->n, fn, var, L, sum,
+            (int)*flocp(&frc7[2], r, stk), cost, rcMode[i] == FBK_RCON ? "folded (NColFoldAwayRegion)" : "kept in its register");
+        break;
+    }
+}
+static int nsguard(DWORD L, DWORD first, const char *fn) {   /* 1: this region was denied its register before.
+    * A constant's lifetime (k-name) is keyed per region (first tuple): its regions are independent asks, and each can be
+    * spilled (0x10215e90's zero: 7..161 and 30..161). Any other lifetime per lifetime: the pieces of a float split
+    * re-ask with another first tuple, and denying those crashed c2 (f.cpp fp, fpreg s mem). */
+    int g; char kn[24];
+    if (!fxkname(L, kn, sizeof kn)) first = 0;
+    if (strcmp(nsfunc, fn)) { strcpy(nsfunc, fn); nnsgone = 0; }
+    for (g = 0; g < nnsgone && !(nsgone[g] == L && nsfirst[g] == first); g++) ;
+    if (g < nnsgone) return 1;
+    if (nnsgone < 4096) { nsgone[nnsgone] = L; nsfirst[nnsgone++] = first; }
+    return 0;
+}
+static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NColor's region point: spill / unspill /
+                                                                            * recalc / ncollog */
+    char var[VNMAX], base[VNMAX], had[16], kn[24], kshow[32]; int i, done = 0, pass, pick, isk; DWORD P, first, last;
+    int be, rc, cost;
     if (!nfbdir || !L) return;
     fxvar(L, var, base);
+    isk = fxkname(L, kn, sizeof kn);
+    _snprintf(kshow, sizeof kshow, isk ? " (%s)" : "", kn); kshow[sizeof kshow - 1] = 0;
+    P = *flocp(&fxl[0], r, stk); pick = P ? (int)rd(P + 0x20) : 0;
+    first = *flocp(&fxl[5], r, stk); last = *flocp(&fxl[6], r, stk);
+    be = FXBEN >= 0 ? (int)stk[FXBEN] : 0; rc = FXBEN >= 0 ? (int)stk[FXBEN + 4] : 0;
+    fxrn(pick, had, sizeof had);
+    for (i = 0; i < nfbdir; i++) {                      /* ncollog: every region, nothing forced */
+        FBDir *d = &fbdir[i];
+        if (d->keep != FBK_NCOLLOG || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        cost = rc ? fxcost(r, stk) : -1;
+        rc_note(*flocp(&fxl[3], r, stk), FBK_NCOLLOG, i, fn);
+        out("# c2force ncol %s %s%s gr %lx tup %lx %lx %s step 6: benefit %d recalc %d cost %d%s\n", fn, var, kshow, L, first, last,
+            P ? had : "no-register", be, rc != 0, cost, !rc ? "" : be == 0x7fffffff ? " (a use takes no rebuilt value: INF)"
+            : cost >= 0 && cost >= be ? " (folded: rebuilt at its uses)" : cost >= 0 ? " (kept: benefit > cost)" : "");
+    }
     for (pass = 0; pass < 2 && !done; pass++)
     for (i = 0; i < nfbdir; i++) {
         FBDir *d = &fbdir[i];
-        if (!fxnamed(d->var, var, base) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        if (d->keep == FBK_NCOLLOG || d->keep >= FBK_RLON) continue;
+        if (!fxmatch(d->var, L, var, base) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
         if (!pass) d->seen++;
         if (done || !FPICKS(d, pass)) continue;
         done = 1;
-        P = *flocp(&fxl[0], r, stk); pick = P ? (int)rd(P + 0x20) : 0;
-        fxrn(pick, had, sizeof had);
-        if (d->keep) {
-            int recalc = FXBEN >= 0 ? (int)stk[FXBEN + 4] : 0, be = FXBEN >= 0 ? (int)stk[FXBEN] : 0;
-            if (FXBEN < 0 || !recalc || !P) {
+        if (d->keep == FBK_RCON || d->keep == FBK_RCOFF) {
+            const char *on = d->keep == FBK_RCON ? "on" : "off";
+            cost = rc ? fxcost(r, stk) : -1;
+            if (rc) rc_note(*flocp(&fxl[3], r, stk), d->keep, i, fn);
+            if (FXBEN < 0)
+                out("# c2force %d refused %s recalc %s%s gr %lx #%d %s: layout (no benefit word at this build's point)\n",
+                    d->n, fn, var, kshow, L, d->seen, on);
+            else if (!rc && d->keep == FBK_RCON)
+                out("# c2force %d refused %s recalc %s%s gr %lx #%d on tup %lx %lx %s: not recalculable (c2 repeats only "
+                    "a lifetime with one definition it can recompute at each use: NColMdIsFoldableDef and NColCanRecalc)\n",
+                    d->n, fn, var, kshow, L, d->seen, first, last, P ? had : "no-register");
+            else if (!rc)
+                out("# c2force %d same %s recalc %s%s gr %lx #%d off tup %lx %lx %s: not recalculable, never rebuilt\n",
+                    d->n, fn, var, kshow, L, d->seen, first, last, P ? had : "no-register");
+            else if (d->keep == FBK_RCOFF && !P)
+                out("# c2force %d refused %s recalc %s%s gr %lx #%d off tup %lx %lx no-register: NColDeterminePhysregAvail "
+                    "found no register for this region, and c2 rebuilds a recalculable region that has none (reg or prio "
+                    "may give it one)\n", d->n, fn, var, kshow, L, d->seen, first, last);
+            else if (d->keep == FBK_RCOFF && cost >= 0 && cost < be)
+                out("# c2force %d same %s recalc %s%s gr %lx #%d off tup %lx %lx %s benefit %d cost %d: kept\n", d->n, fn,
+                    var, kshow, L, d->seen, first, last, had, be, cost);
+            else if (d->keep == FBK_RCOFF) {
+                stk[FXBEN] = 0x3fffffff;
+                out("# c2force %d applied %s recalc %s%s gr %lx #%d off tup %lx %lx %s benefit %d -> %d cost %d: kept in "
+                    "its register\n", d->n, fn, var, kshow, L, d->seen, first, last, had, be, 0x3fffffff, cost);
+            } else if (be != 0x7fffffff && cost >= 0 && cost >= be)
+                out("# c2force %d same %s recalc %s%s gr %lx #%d on tup %lx %lx %s benefit %d cost %d: folded\n", d->n, fn,
+                    var, kshow, L, d->seen, first, last, P ? had : "no-register", be, cost);
+            else if (be != 0x7fffffff) {
+                stk[FXBEN] = (DWORD)(-0x7fffffff);
+                out("# c2force %d applied %s recalc %s%s gr %lx #%d on tup %lx %lx %s benefit %d -> %d cost %d: folded "
+                    "(NColFoldAwayRegion: rebuilt at each use)\n", d->n, fn, var, kshow, L, d->seen, first, last,
+                    P ? had : "no-register", be, -0x7fffffff, cost);
+            } else if (!P)
+                out("# c2force %d same %s recalc %s%s gr %lx #%d on tup %lx %lx no-register: c2 rebuilds a recalculable "
+                    "region that has no register\n", d->n, fn, var, kshow, L, d->seen, first, last);
+            else if (nsguard(L, first, fn))
+                out("# c2force %d refused %s recalc %s%s gr %lx #%d on tup %lx %lx %s: c2 asks again for this region's "
+                    "register after it was taken away: it needs one here\n", d->n, fn, var, kshow, L, d->seen, first, last, had);
+            else {
+                *flocp(&fxl[0], r, stk) = 0; *flocp(&fxl[1], r, stk) = 0; *flocp(&fxl[7], r, stk) = 0;
+                out("# c2force %d applied %s recalc %s%s gr %lx #%d on tup %lx %lx %s taken away: a use takes no rebuilt "
+                    "value (benefit INF), so c2's no-register path rebuilds the region\n", d->n, fn, var, kshow, L,
+                    d->seen, first, last, had);
+            }
+            continue;
+        }
+        if (d->keep == FBK_UNSPILL) {
+            if (FXBEN < 0 || !rc || !P) {
                 out("# c2force %d unspill %s %s gr %lx web 0 nrefs 0 benefit %d kept #%d %s\n", d->n, fn, var, L, be, d->seen,
                     P ? had : "no-register");
                 continue;
@@ -2886,11 +3065,9 @@ static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NC
             continue;
         }
         /* a region asked for again after it lost its register needs one (an x87 operand, a reload): denied twice, c2
-         * ran on with no register and crashed */
-        if (strcmp(nsfunc, fn)) { strcpy(nsfunc, fn); nnsgone = 0; }
-        for (gone = 0; gone < nnsgone && nsgone[gone] != L; gone++) ;
-        if (gone < nnsgone) { out("# c2force %d spill %s %s gr %lx web 0 nrefs 0 benefit 0 -> 0 #%d %s kept: c2 needs a register here\n", d->n, fn, var, L, d->seen, had); continue; }
-        if (nnsgone < 4096) nsgone[nnsgone++] = L;
+         * ran on with no register and crashed. Keyed by the region's first tuple: a later region of the same lifetime
+         * (a split's remainder) is another decision */
+        if (nsguard(L, first, fn)) { out("# c2force %d spill %s %s gr %lx web 0 nrefs 0 benefit 0 -> 0 #%d %s kept: c2 needs a register here\n", d->n, fn, var, L, d->seen, had); continue; }
         if (!P) { out("# c2force %d spill %s %s gr %lx web 0 nrefs 0 benefit 0 -> 0 #%d no-register already\n", d->n, fn, var, L, d->seen); continue; }
         *flocp(&fxl[0], r, stk) = 0; *flocp(&fxl[1], r, stk) = 0; *flocp(&fxl[7], r, stk) = 0;
         out("# c2force %d spill %s %s gr %lx web 0 nrefs 0 benefit 0 -> 0 #%d %s taken away\n", d->n, fn, var, L, d->seen, had);
@@ -2909,7 +3086,7 @@ static void force_norder(Regs *r, DWORD *stk) {   /* NColor after NColPrioritize
         if (!(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
         for (hits = 0, k = -1, j = 0; j < n; j++) {
             fxvar(a[j], var, base);
-            if (fxnamed(d->var, var, base) && ++hits && (d->nth ? hits == d->nth : k < 0)) k = j;
+            if (fxmatch(d->var, a[j], var, base) && ++hits && (d->nth ? hits == d->nth : k < 0)) k = j;
         }
         d->seen++;
         if (k < 0) { out("# c2force %d refused %s prio %s: missing (no candidate of that name)\n", d->n, fn, d->var); continue; }
@@ -2921,6 +3098,119 @@ static void force_norder(Regs *r, DWORD *stk) {   /* NColor after NColPrioritize
         if (to < k) memmove(a + to + 1, a + to, 4 * (k - to)); else if (to > k) memmove(a + k, a + k + 1, 4 * (to - k));
         a[to] = x;
         out("# c2force %d prio %s %s gr %lx web 0 nrefs 0 benefit 0 prio %d -> %d #%d\n", d->n, fn, var, x, k - lo, to - lo, d->seen);
+    }
+}
+
+/* recalcload (17.00 x86): NColLoadCanBeRecalcd (0x50eb3860; ecx = the lifetime L, edx = the NCOLLOAD, [esp+4] = the
+ * definition's tuple number; returns 1 when the load of a split or spilled region can be replaced by repeating the
+ * definition there, `lea r, [d*4]` instead of `mov r, [home]`, which NColFoldRecalcs may then fold into the use). Its
+ * callers (NColCalcFixupCodeForLifetime, NColExtraLoad, NColTryFoldUses, NColFoldRecalcs, NColSearchForRegionWithGap,
+ * NColBenefitOfUsesInRange, NColSpillAllocatedReg) take its answer as it is: there is no cost test after it, so the
+ * answer is a legality test (the registers the definition reads must hold the same values at the load):
+ *     recalcload FUNC VAR[#k|@POS] off   the load is a load (the answer 0): always legal, the home holds the value
+ *     recalcload FUNC VAR[#k|@POS] on    c2's own answer; when it is 0 the line is refused with the test that failed
+ *                                        (read again here: the register a source has at the load, its spill ranges)
+ * #k: the k-th question about VAR in the function; @POS: the load at tuple POS (hex, as the events print it). The cfg:
+ *     frl <hook id> <NColMdLoadCanBeRecalcd> <NColGetPhysregAssignedAtAppear> <NColInSpillRange> <NColHasLoadAtPoint>
+ *         <TLS tuples> <TLS lifetimes> <TLS FUNC> <TLS ranges> */
+static int FRLHOOKID = -1, FRLHOOK = -1; static DWORD FRLMD, FRLGET, FRLSPILL, FRLHAS, FRLTUPS, FRLWEBS, FRLFUNC, FRLRNG;
+static DWORD frlL[MAXDEPTH], frlLoad[MAXDEPTH], frlPos[MAXDEPTH]; static int frlDir[MAXDEPTH], frlK[MAXDEPTH];
+static char frlfn[FNMAX];
+typedef int (__fastcall *FrlMd)(DWORD l, DWORD load, DWORD pos);
+typedef DWORD (__fastcall *FrlGet)(DWORD pos, DWORD cand);
+typedef int (__fastcall *FrlSpill)(DWORD reg, DWORD pos);
+typedef int (__fastcall *FrlHas)(DWORD cand, DWORD pos);
+static int frl_entry(Regs *r, DWORD *stk) {   /* -> the directive's index, -1: none */
+    char fn[FNMAX], var[VNMAX], base[VNMAX]; DWORD L = r->ecx, load = r->edx, pos; int i, pass, hit = -1;
+    if (!nfbdir || !fcurname(fn, sizeof fn) || !L || !load) return -1;
+    if (strcmp(frlfn, fn)) { strcpy(frlfn, fn); for (i = 0; i < nfbdir; i++) if (fbdir[i].keep >= FBK_RLON) fbdir[i].seen = 0; }
+    pos = rd(load + 0x14);
+    fxvar(L, var, base);
+    for (pass = 0; pass < 2 && hit < 0; pass++)
+    for (i = 0; i < nfbdir; i++) {
+        FBDir *d = &fbdir[i];
+        if (d->keep < FBK_RLON || !fxmatch(d->var, L, var, base)) continue;
+        if (!(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        if (!pass) d->seen++;
+        if (hit >= 0 || (d->at ? d->at != pos : !FPICKS(d, pass))) continue;
+        hit = i;
+    }
+    (void)stk;
+    return hit;
+}
+static void frl_why(DWORD L, DWORD load, DWORD dpos, char *w, int max) {   /* why c2 said 0: its tests, read again */
+    DWORD tls = tlsblock(), tups, def, src, lt, dst, cand, pos = rd(load + 0x14), reg, fl = rb(load + 0x1c);
+    char nm[VNMAX], b2[VNMAX], rn[16]; int ptflag = 0;
+    _snprintf(w, max, "c2's test refused (no failing test found in the reading)");
+    if (!tls || !FRLTUPS || !FRLWEBS) return;
+    tups = rd(tls + FRLTUPS);
+    if (FRLMD && !((FrlMd)(FRLMD + delta))(L, load, dpos)) {
+        _snprintf(w, max, "md (NColMdLoadCanBeRecalcd: this definition is not one the machine layer repeats at a load)");
+        return;
+    }
+    if (!(fl & 9) && (lt = rd(tups + 4 * pos)) && (rb(lt + 0xd) & 1) && (dst = rd(lt + 0x34)) && kindof(dst) == 1 &&
+        !rd(dst + 0x28)) {
+        cand = rd(tls + FRLWEBS) + 0x5c * rd(rd(rd(dst + 0x24) + 0xc) + 0x38);
+        if (rd(cand + 0x4c) & 2) ptflag = 1;
+    }
+    def = rd(tups + 4 * dpos);
+    for (src = def ? rd(def + LSRC) : 0; src; src = rd(src + LNEXT)) {
+        if (kindof(src) != 1) continue;
+        cand = rd(tls + FRLWEBS) + 0x5c * rd(rd(rd(src + 0x24) + 0xc) + 0x38);
+        fxvar(cand, nm, b2);
+        if (ptflag) {
+            _snprintf(w, max, "loadpoint (the instruction at the load, tuple %lx, defines a candidate not yet allocated "
+                      "whose own definition is rebuilt at its uses; c2 then repeats no definition that reads a register, "
+                      "here %s)", pos, nm);
+            return;
+        }
+        if (!rd(cand + 8)) {
+            if (fl & 0x1b) { _snprintf(w, max, "source %s has no register regions yet at this load (not allocated)", nm); return; }
+            continue;
+        }
+        if (fl & 8) { _snprintf(w, max, "load flag 8 (a load c2 never rebuilds while the definition reads %s)", nm); return; }
+        if ((fl & 2) && FRLHAS && ((FrlHas)(FRLHAS + delta))(cand, pos)) {
+            _snprintf(w, max, "source %s is itself reloaded at this point (NColHasLoadAtPoint)", nm); return;
+        }
+        reg = FRLGET ? ((FrlGet)(FRLGET + delta))(pos, cand) : 0;
+        if (!reg) {
+            _snprintf(w, max, "source %s has no register at tuple %lx (NColGetPhysregAssignedAtAppear), and "
+                      "NColCanExtendAlreadyProcessed does not extend one to it: give %s a register there (reg, unspill, "
+                      "prio) and the load can be rebuilt", nm, pos, nm);
+            return;
+        }
+        fxrn((int)rd(reg + 0x20), rn, sizeof rn);
+        if (((WORD)rd(src + 0x10) ^ (WORD)rd(reg)) & 0xfff) { _snprintf(w, max, "source %s is in %s at the load, of another size", nm, rn); return; }
+        if (FRLSPILL && ((FrlSpill)(FRLSPILL + delta))(reg, pos)) {
+            _snprintf(w, max, "source %s is in %s at the load, but %s is saved and restored around it there "
+                      "(NColInSpillRange)", nm, rn, rn); return;
+        }
+        if (fl & 1) {
+            _snprintf(w, max, "the load is at a block start: source %s must be in %s (as at the load) from the block's "
+                      "first tuple on, not spilled at either point", nm, rn); return;
+        }
+    }
+    if (FRLFUNC && (rd(rd(tls + FRLFUNC) + 0xbc) & 0x4800000))
+        _snprintf(w, max, "eh (the function has exception handling: the definition and the load must be in the same try "
+                  "region, MscGetNearestEnclosingTryRegion)");
+}
+static void frl_exit(int k, Regs *r) {
+    FBDir *d = &fbdir[frlDir[k]]; char var[VNMAX], base[VNMAX], why[400], kn[24]; int got = (int)r->eax, isk;
+    DWORD pos = rd(frlLoad[k] + 0x14);
+    fxvar(frlL[k], var, base);
+    isk = fxkname(frlL[k], kn, sizeof kn);
+    if (d->keep == FBK_RLOFF && got) {
+        r->eax = 0;
+        out("# c2force %d applied %s recalcload %s%s%s gr %lx #%d load %lx def %lx: rebuilt -> loaded from its home\n",
+            d->n, frlfn, var, isk ? "/" : "", isk ? kn : "", frlL[k], frlK[k], pos, frlPos[k]);
+    } else if (d->keep == FBK_RLOFF || got)
+        out("# c2force %d same %s recalcload %s%s%s gr %lx #%d load %lx def %lx: %s\n", d->n, frlfn, var, isk ? "/" : "",
+            isk ? kn : "", frlL[k], frlK[k], pos, frlPos[k], got ? "rebuilt" : "loaded");
+    else {
+        frl_why(frlL[k], frlLoad[k], frlPos[k], why, sizeof why);
+        why[sizeof why - 1] = 0;
+        out("# c2force %d refused %s recalcload %s%s%s gr %lx #%d load %lx def %lx: loaded, not rebuilt: %s\n", d->n, frlfn,
+            var, isk ? "/" : "", isk ? kn : "", frlL[k], frlK[k], pos, frlPos[k], why);
     }
 }
 
@@ -5962,6 +6252,19 @@ static void __cdecl on_entry_(int i, Regs *r) {
         }
         return;
     }
+    if (i == FRC7HOOK) { force_nrecalc7(r, stk); return; }   /* c2force recalc, step 7 */
+    if (i == FRLHOOK) {                                /* c2force recalcload: NColLoadCanBeRecalcd, then its return */
+        int di = frl_entry(r, stk);
+        if (di < 0) return;
+        for (k = 0; k < MAXDEPTH && frames[k].tid; k++) ;
+        if (k == MAXDEPTH) return;
+        f = &frames[k];
+        f->hook = i; f->esp = esp0; f->ret = stk[0]; f->tid = tid; f->d = tdep[me];
+        frlL[k] = r->ecx; frlLoad[k] = r->edx; frlPos[k] = stk[1]; frlDir[k] = di; frlK[k] = fbdir[di].seen;
+        stk[0] = (DWORD)(exits + 10 * k);
+        tdep[me]++;
+        return;
+    }
     if (i == FGHOOK) {                                 /* c2force riscify: GetReg's entry, then its return */
         fgentry(r, stk);
         if (!h->ne && !h->nx) {                        /* our own hook: the exit frame, no event line */
@@ -6049,6 +6352,7 @@ static void __cdecl on_exit2(Regs *r) {
     if (f->hook == FEHOOK) { force_elem_exit(); return; }   /* c2force colour membership: no event line */
     if (dalpoint[f->hook] == 8) { dalexit(); return; }   /* c2force frame alignment on / off: the real node back */
     if (f->hook == FGHOOK) { force_getreg_exit(r); if (!h->ne && !h->nx) return; }   /* c2force riscify */
+    if (f->hook == FRLHOOK) { frl_exit(k, r); return; }   /* c2force recalcload */
     if (flpoint[f->hook]) { flexit(f, k, r); return; }   /* c2force cross-block placement: a skippable call's result */
     if (inpt[f->hook]) { inexit(f->hook, r); return; }   /* c2force inline decisions: a site's answers */
     if (!infunc()) return;
@@ -6170,7 +6474,8 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "ffncol")) FFNCOL = (int)v;
     else if (!strcmp(nm, "flim")) FLIM = (int)v;
     else if (!strcmp(nm, "fqtls")) FQ_TLS = (int)v;       /* c2force schedule on 17.00 */
-    else if (!strcmp(nm, "fx86")) FX86 = (int)v;          /* c2force on 17.00 x86: force_ncol's register families */
+    else if (!strcmp(nm, "fx86")) FX86 = (int)v;
+    else if (!strcmp(nm, "fxtups")) FXTUPS = v;             /* NColor: the tuples by number (TLS): constants' k<value> */          /* c2force on 17.00 x86: force_ncol's register families */
     else if (!strcmp(nm, "fxwebs")) FXWEBS = v;
     else if (!strcmp(nm, "fxwebsz")) FXWEBSZ = (int)v;
     else if (!strcmp(nm, "regavail")) REGAVAIL = v;      /* c2force: _regAvail[9] */
@@ -6252,7 +6557,9 @@ static void install(BYTE *base) {
             } else FHOOKID = -1;
         } else if (!strcmp(a, "fpben")) {          /* NColor: the stack word of the region's benefit (unspill); the number
                                                     * of recomputable uses is 4 words above it */
-            sscanf(line, "fpben %d", &FXBEN);
+            char l1[32]; unsigned long v = 0; int q, dp, nd;
+            q = sscanf(line, "fpben %d %31s %d %d %lx", &FXBEN, l1, &dp, &nd, &v);
+            if (q == 5 && floc(l1, &fxdef)) { FXDEPTH = dp; FXNDEF = nd; FXDEFCOST = v; }
         } else if (!strcmp(a, "fporder")) {        /* NColor's candidate order (prio): the hook, the array, TLS count */
             char l1[32]; unsigned long v;
             if (sscanf(line, "fporder %d %31s %lx", &FXOHOOKID, l1, &v) == 3 && floc(l1, &fxoarr)) FXNFP = v; else FXOHOOKID = -1;
@@ -6350,6 +6657,14 @@ static void install(BYTE *base) {
                         }
                         if (pt == 5 && !floc(l1, &innloc)) inpt[q] = 0;
                     }
+        } else if (!strcmp(a, "fprc7")) {          /* c2force recalc: NColProcessCandidateRegion's step-7 test */
+            char l6[6][32]; int q;
+            if (sscanf(line, "fprc7 %d %31s %31s %31s %31s %31s %31s", &FRC7HOOKID, l6[0], l6[1], l6[2], l6[3], l6[4],
+                       l6[5]) == 7) { for (q = 0; q < 6; q++) if (!floc(l6[q], &frc7[q])) FRC7HOOKID = -1; }
+            else FRC7HOOKID = -1;
+        } else if (!strcmp(a, "frl")) {            /* c2force recalcload: NColLoadCanBeRecalcd (17.00 x86) */
+            if (sscanf(line, "frl %d %lx %lx %lx %lx %lx %lx %lx %lx", &FRLHOOKID, &FRLMD, &FRLGET, &FRLSPILL, &FRLHAS,
+                       &FRLTUPS, &FRLWEBS, &FRLFUNC, &FRLRNG) != 9) FRLHOOKID = -1;
         } else if (!strcmp(a, "fgr")) {            /* c2force riscify: GetReg (13.10) */
             if (sscanf(line, "fgr %d %lx %lx %lx", &FGHOOKID, &FGCUR, &FGLIST, &FGCNT) != 4) FGHOOKID = -1;
         } else if (!strcmp(a, "fsp")) {            /* c2force spill: SpillObvious' look at one web */
@@ -6459,6 +6774,14 @@ static void install(BYTE *base) {
     if (FFHOOKID >= 0) {                                /* c2force x87 stack or memory (T35 M3b) */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FFHOOKID) FFHOOK = i;
         out("# c2force fppoint %d\n", FFHOOK);
+    }
+    if (FRC7HOOKID >= 0) {                              /* c2force recalc, step 7 */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FRC7HOOKID) FRC7HOOK = i;
+        out("# c2force recalc7point %d\n", FRC7HOOK);
+    }
+    if (FRLHOOKID >= 0) {                               /* c2force recalcload */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FRLHOOKID) FRLHOOK = i;
+        out("# c2force recalcloadpoint %d\n", FRLHOOK);
     }
     if (FGHOOKID >= 0) {                                /* c2force riscify */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FGHOOKID) FGHOOK = i;
@@ -7235,6 +7558,11 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                 f.write("fporder %d %s %s\n" % (k, h["fxorder"]["array"], h["fxorder"]["nfp"]))
             if h.get("fsp"):                    # c2force spill: where SpillObvious holds the web
                 f.write("fsp %d %s\n" % (k, h["fsp"]["web"]))
+            if h.get("frc7"):                   # c2force recalc (17.00 x86): the step-7 test's locations
+                f.write("fprc7 %d %s\n" % (k, " ".join(h["frc7"])))
+            if h.get("frl"):                    # c2force recalcload (17.00 x86): NColLoadCanBeRecalcd's helpers, TLS
+                f.write("frl %d %s\n" % (k, " ".join(h["frl"][x] for x in ("md", "get", "spill", "has", "tups", "webs",
+                                                                            "func", "rng"))))
             if h.get("fgr"):                    # c2force riscify (13.10): GetReg's cursor, register list, count
                 f.write("fgr %d %s %s %s\n" % (k, h["fgr"]["cursor"], h["fgr"]["list"], h["fgr"]["count"]))
             if h.get("fswap"):                  # c2force operand swaps (T35 M3a): where the sorted node is
@@ -7254,8 +7582,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                     f.write("fpoint64 %d %s %s%s\n" % (k, " ".join(fp["locs"]), " ".join(
                         fp[x] for x in ("ffo", "covered", "regattrib", "phys", "init")),
                         " %s %s" % (fp["best"], fp["nranges"]) if fp.get("best") and fp.get("nranges") else ""))
-                    if fp.get("benefit"):       # unspill: the stack word of the region's benefit
-                        f.write("fpben %s\n" % fp["benefit"])
+                    if fp.get("benefit"):       # unspill / recalc: the stack word of the region's benefit (and
+                        f.write("fpben %s\n" % " ".join([fp["benefit"]] + fp.get("bendef", [])))   # what its cost reads)
                     continue
                 f.write("fpoint %d %s %s\n" % (k, fp["gr"], " ".join(fp["best"])))
                 if fp.get("regavail"):
@@ -7418,6 +7746,20 @@ def force_hooks(img, hooks, fhooks, ff):
             fhooks = fhooks + same
         if same and xp and xp.get("cls") and int(xp["at"], 16) == int(bp["at"], 16):
             same[0]["ffp"] = xp     # 14.00 / 15.00: fpreg at the same look (the DLL: fpreg, then spill)
+    tp = force_point("recalc7")     # 17.00 x86: the region's second fold test (size); only with a recalc / ncollog line
+    if tp and re.search(r"(?m)^\s*(?:recalc|ncollog)\s", open(ff, errors="replace").read()):
+        if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(tp["at"], 16)) < 8]:
+            print("c2force: the recalc point %s overlaps a traced hook; recalc lines act at step 6 only in this compile" %
+                  tp["at"], file=sys.stderr)
+        else:
+            fhooks = fhooks + [dict(parse_hook(img, tp["at"]), frc7=tp["locs"])]
+    rp = force_point("recalcload")  # 17.00 x86: NColLoadCanBeRecalcd, its entry and return; only with a recalcload line
+    if rp and re.search(r"(?m)^\s*recalcload\s", open(ff, errors="replace").read()):
+        if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(rp["at"], 16)) < 7]:
+            print("c2force: the recalcload point %s overlaps a traced hook; recalcload lines are off in this compile" %
+                  rp["at"], file=sys.stderr)
+        else:
+            fhooks = fhooks + [dict(parse_hook(img, rp["at"]), frl=rp)]
     gp = force_point("riscify")     # 13.10: Riscify's GetReg, its entry and return; only with a riscify line
     if gp and re.search(r"(?m)^\s*riscify\s", open(ff, errors="replace").read()):
         same = [h for h in hooks if h.get("va") == int(gp["getreg"], 16)]

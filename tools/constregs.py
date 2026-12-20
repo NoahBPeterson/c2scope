@@ -42,8 +42,9 @@ import c2build  # noqa: F401  (takes --c2 BUILD out of sys.argv, port-1310.md)
 
 
 def _x64():
+    """cl 17.00, either compiler (x64 or x86 code): NColor's fold test (immcand.md 7), not Color's."""
     t = c2build.table()
-    return bool(t) and t.get("arch") == "x64"
+    return bool(t) and (t.get("arch") == "x64" or bool(t.get("gen17")))
 
 REGORDER = ["eax", "ecx", "edx", "esi", "edi", "ebx", "ebp"]
 TOK = re.compile(r"\S+")
