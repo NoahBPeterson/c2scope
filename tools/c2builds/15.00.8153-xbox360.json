@@ -666,6 +666,7 @@
  ],
  "sched_cyc_entry": true,
  "sched_model": "xenon",
+ "sched_codeless": {"317": "OPUSERLABEL"},
  "sched_xenon": {"units": "10c33e7c", "caps": "10c33e80", "optab": "10b1a478", "rows": "295", "variant": "8153"},
  "sched_hwt": [
   -1,

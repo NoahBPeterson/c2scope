@@ -37,7 +37,10 @@ the other way. For each scheduled region whose issue order differs from the orig
        barrier@X        `_ReadWriteBarrier();` after X: a code-less pseudo-op (op2f5, unit 0) between the region's
                         earlier and later memory operations
        slot@X[>Y]       a code-less unit-0 pseudo-op after X with no predecessor (Y waiting on it): it cannot issue in
-                        the region's first cycle and takes a slot in the second
+                        the region's first cycle and takes a slot in the second. In source: an unused C label after
+                        X's statement (its OPUSERLABEL marker; c2sched prints it). The reverse, a slot too many: remove
+                        an unused label (a label whose goto is gone; a tail merge can carry its marker into another
+                        block). GTA IV 829F9A40: 70 -> 72 of 72 words; 82696690: 341 -> 343 of 343 (LSC4)
      --depth 2 also tries pairs (unalias, alias and ns edits only);
   4. prints, for each one that works, what it means in source and the constructs that are known to do it.
 
@@ -725,7 +728,9 @@ MEANING = {
                "memory operation of the region precedes and every later one waits for",
     "slot": "(Xbox 360) a code-less pseudo-op after X with no predecessor (>Y: Y waits for it, which gives it Y's "
             "height): unit 0 has no capacity in a region's first cycle, so it issues in the second and takes a slot "
-            "a later node of another unit would have had there (port-x360-6251.md 5.1)",
+            "a later node of another unit would have had there (port-x360-6251.md 5.1). In source: an unused C label "
+            "after X's statement (`skip:` with no goto; its OPUSERLABEL marker is such a node, GTA IV 829F9A40 72/72); "
+            "a slot too many in ours: remove an unused label (82696690 343/343)",
     "move": "(x64) the statement of X moved to just before (<) / after (>) Y in the source: the DAG is rebuilt "
             "from the moved IL; only moves that cross none of X's register dependences are tried",
 }
@@ -821,7 +826,8 @@ def xenon_edits(reg, nodes, istore):
                    from every memory operation up to X and to every one after it
        slot@X[>Y]  a pseudo-op (unit 0, no code) after X with no predecessor (and Y waiting for it): it cannot issue
                    in the region's first cycle (unit 0 has no capacity there) and takes the first free slot after it,
-                   so a later node of another unit goes a cycle later; Y gives it the height of Y's path"""
+                   so a later node of another unit goes a cycle later; Y gives it the height of Y's path. Source:
+                   an unused C label after X's statement leaves such a node (OPUSERLABEL); removing one removes it"""
     L = lambda t: reg.N[t]["lex"]
     memop = lambda t: any((e[0] == t or e[1] == t) and e[3] & MEM for e in reg.edges) or istore(t)
     have = {(e[0], e[1]) for e in reg.edges}
@@ -1340,6 +1346,13 @@ def main(argv):
     a = ap.parse_args(argv)
     if not a.asm_vs and not a.want_lex and not a.want_src:
         ap.error("need --asm-vs ORIG.s, --want-src VARIANT.cpp or --region K --want-lex ...")
+    if a.asm_vs and c2trace.c2build.get("sched_model") == "xenon":
+        # The listing aligner reads x86 rows and x86 register names: on a PowerPC listing it finds no instructions of
+        # ours, this build logs no final-IL offsets, and the fallback (unordered mnemonic / register keys) placed 1 of
+        # 23 windows right on GTA IV drafts (LSC4, 2026-12-20). Refuse rather than print plausible wrong windows.
+        ap.error("--asm-vs reads x86 listings and gives wrong windows on the Xbox 360 builds; give the original's "
+                 "order with --region K --want-lex LEX,LEX,... (x360check shows the differing words; c2sched lists "
+                 "each region's nodes and lex numbers)")
     # the build first: without --c2 / C2_BUILD this is 14.00, and another build's order differs (spore-decomp ran
     # 15.00 rows through 14.00 without noticing)
     print("# schedwant: c2 %s (%s)" % (c2trace.c2build.name(), "--c2 / C2_BUILD" if os.environ.get("C2_BUILD") else
@@ -1389,7 +1402,7 @@ def main(argv):
     # x86: one Schedule run per function. The Xbox 360 builds schedule twice (before allocation and from
     # dop2_CodegenFinish); the listing's order is the last run's
     for name, pre, post, regions in (funcs[-1:] if XENON else funcs[:1]):
-        txt = c2sched.instr_text(pre)
+        txt = c2sched.instr_text(pre, regions)
         print("== %s: %d regions%s" % (name, len(regions), " (the last of %d Schedule runs)" % len(funcs)
                                        if XENON and len(funcs) > 1 else ""))
         for k, r in enumerate(regions):
