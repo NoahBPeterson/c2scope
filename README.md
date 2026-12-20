@@ -14,6 +14,7 @@ of `c2.dll` (setup checks its SHA-256):
 | Visual Studio 2012 Update 4, x86_amd64 (64-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same | `--c2 17.00` | x64 targets |
 | Visual Studio 2012 Update 4, the x86 compiler (32-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same release | `--c2 17.00-x86` | `c2force` only: every kind of line, and the block order, cold section and size / speed choices a profile makes (`docs/c2/c2force.md` "cl 17.00") |
 | [Xbox 360 XDK 2.0.9328](docs/c2/xbox360.md) (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
+| [Xbox 360 XDK 6274](docs/c2/xbox360.md) (PowerPC code) | the VS2005 compiler with a PowerPC back end | 14.00.6251 | the same | `--c2 6251` | Xbox 360 titles of 2007 (Rich header build 6251) |
 
 **Looking for "VC7"?** Both are supported: VC7.1 (Visual Studio .NET 2003) is `--c2 13.10` and VC7.0 (Visual Studio
 .NET 2002) is `--c2 9466`. VC7.0's version also starts with 13.00, like the VC6 Processor Pack back end, but it is a
@@ -134,7 +135,8 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 | `tools/roundtrip.py` | a known source against a lift of its own binary through the optimiser: per pass up to the end of GlobalOptimize, which anchors (calls, returns, stores, branch compares) converge and which pass made each one that differs; the final listings compared | |
 | `tools/x64check.py` | compile one C++ function with an x64 cl and compare it with the executable, byte by byte and relocation by relocation | docs/c2/lift2il64.md |
 | `tools/x360img.py` | Xbox 360 game files to PE images (STFS packages, disc images, XEX2) and which XDK / compiler build made a game | docs/c2/port-x360.md |
-| `tools/x360check.py` | compile one function with the Xbox 360 cl and compare it with a game image, word by word and relocation by relocation | docs/c2/port-x360.md |
+| `tools/x360/portmatch.py` | find a c2.dll build's functions, probe sites and globals from another build of the same back end (no PDB): call-graph walk, instruction alignment, probe check | docs/c2/port-x360-6251.md |
+| `tools/x360check.py` | compile one function with the Xbox 360 cl (`--c2 6251`: the XDK 6274 one) and compare it with a game image, word by word and relocation by relocation | docs/c2/port-x360.md, port-x360-6251.md |
 
 Worked example: `docs/c2/frontend.md`, "Applied to 0x008e7d40", is the full story of a Fallout 3 function that
 went from 98 differing instructions to byte-exact, and `helpersweep` finds that match automatically in 11 compiles.
