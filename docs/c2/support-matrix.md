@@ -18,8 +18,8 @@ has no table: every tool was written for it first.
 | **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ◐ pop order and priorities only (rasim check: 0 mismatches on 14 zlib functions); no register-choice model | ◐ same |
 | **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ◐ counts, no pass attribution | ? | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
 | **IL dump** (`c2trace il`, `il --diff`): the compiler's internal code at each pass | ◐ plain dump only | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (16 passes) | ✅ (16 passes) |
-| **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ◐ priorities and picks (668/668, 511/511 on inflate_table); no dependence-edge probe | ◐ same (no rule 5 edges) |
-| **`schedwant`**: the source edit that gives the original's order | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | — | — |
+| **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ◐ edges: every node height; issue model 8,096 / 26,509 slots on GTA IV code (a load held back after a store to the same place is not modelled) |
+| **`schedwant`**: the source edit that gives the original's order | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | ✅ `--want-lex`, `--dagdiff`, Xbox perturbations `dep:`, `barrier@`, `slot@`; no `--asm-vs` (x86 listings only) | ◐ same, trust only regions without the store-to-load wait |
 | **`symkeys`**: operand order and the edits that flip it | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ (27,226 / 27,226 keys) | ✅ (27,233 / 27,233 keys) |
 | **`slots` / `slotwant`**: stack-slot layout | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
 | **`scratch`**: eax / ecx / edx picks | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
@@ -30,7 +30,6 @@ has no table: every tool was written for it first.
 
 ## In progress (2026-12-20)
 
-- Xbox 360, both builds: the scheduler's dependence-edge probe (c2sched rule 5) and `schedwant`.
 - Xbox 360, both builds: the register-choice model for `regs --why` and `rasim want` / `need` / `check --predict`.
 - VS2012 x86: register tools (`c2ncol` / `ncolsim` if it runs NColor, else `regs` + `rasim`).
 - `icount`: checked and fixed on every build marked **?** (13.00.9466, 17.00 x86, both Xbox builds), and pass
@@ -46,3 +45,4 @@ has no table: every tool was written for it first.
 ## Change log
 
 - 2026-12-20: first version (c2scope 3f4195e2).
+- 2026-12-20: Xbox 360 `c2sched` edges and issue model, `schedwant` on both Xbox builds (dded4d25).
