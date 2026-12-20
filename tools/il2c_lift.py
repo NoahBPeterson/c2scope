@@ -4155,6 +4155,22 @@ def first_form(text, lf, va, flags=None):
             continue
         if new and _compiles(new):
             text = new
+    if os.environ.get("L2C_KEPTFOLD", "1") == "1" and not (flags and "/Od" in flags.split()):
+        import keptfold                          # single-use values c2 cannot fold, written at their use (keptfold.py)
+        try:
+            new = keptfold.fold(text)
+        except Exception:
+            new = None
+        if new and _compiles(new):
+            text = new
+    if os.environ.get("L2C_REREAD1", "1") == "1" and not (flags and "/Od" in flags.split()):
+        import inplace                           # `b = a` of a value just loaded: the load again (inplace.reread)
+        try:                                     # (2026-12-20: 3 gained, none lost on 1,198 solved + 4,663 benchmark texts)
+            new = inplace.reread(text)
+        except Exception:
+            new = None
+        if new and new != text and _compiles(new):
+            text = new
     return text
 
 

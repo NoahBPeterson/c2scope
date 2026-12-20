@@ -76,12 +76,13 @@ def _computed(e):
     return any(o in "+-*/" for _i, o in ilshape._top_ops(e))
 
 
-def fold(text, what="all"):
+def fold(text, what="all", only=None):
+    """only: fold just these temporaries (a set of names; the literal constants are then left alone)."""
     lines = text.split("\n")
-    if what == "all":
+    if what == "all" and only is None:
         lines = consts(lines)
     for _round in range(60):
-        new = _pass(lines, what)
+        new = _pass(lines, what, only)
         if new is None:
             break
         lines = new
@@ -133,7 +134,7 @@ def sink(lines):
     return out
 
 
-def _pass(lines, what):
+def _pass(lines, what, only=None):
     """One sweep, last definition first; None when nothing folds."""
     changed = False
     if what == "all":
@@ -146,6 +147,8 @@ def _pass(lines, what):
         if m:
             decl.setdefault(m.group(3), []).append((k, m.group(2)))
     for t, ks in decl.items():
+        if only is not None and t not in only:
+            continue
         if len(ks) == 1:
             scopes[t] = _scope(lines, ks[0][0])
     occ = collections.Counter()
