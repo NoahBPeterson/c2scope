@@ -50,4 +50,4 @@ has no table: every tool was written for it first.
   the LSC4 team); `c2sched` names unused-label nodes (`OPUSERLABEL`).
 - 2026-12-20: Xbox 360 `schedwant --asm-vs` / `--image` again, through the PowerPC aligner by alliebyte (LSC4),
   adapted from alliebyte/c2scope research/6251/alignment (0f6be228); `noslot:` perturbation; 62 / 52 more opcode
-  names in the Xbox tables (COMMIT).
+  names in the Xbox tables (7a03f062).
