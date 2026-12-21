@@ -159,6 +159,10 @@ The benefit is the counted stores less one for the load, and a callee-saved regi
 and merged again afterwards, so two stores count as four. Three instructions are not copied. `two_plus` is the
 prediction that follows, and it holds.
 
+A store to offset 0 of the object is not counted at all: `mov [esi], 0` has no displacement to save, so a register gains
+nothing ([immcand.md](../c2/immcand.md) section 6). When the first zeroed member lies there, two and four zeros give
+immediates as well and it takes five (24 compiles, `/G6` and `/G7`).
+
 ### 5. Which locals share a stack slot
 
 Their table says a local of the function's own scope never shares. That holds for locals whose **address is taken**. Plain ones
