@@ -1658,6 +1658,43 @@ def neartriage_tests():
                        capture_output=True, text=True, env=env)
     check("neartriage: an x64 object under an x86 build says so", "is an x64 object" in p.stderr, True)
 
+    # conditions, on what cl 17.00 made of odd C++ (tests/oddsyntax/): cmovcc and setcc follow the jcc rules, an
+    # inverted condition with the same blocks is a wrong condition, arms exchanged are a block order whichever side is read
+    def two(x, y):
+        def one(lines):
+            q = os.path.join(d, "c.s")
+            open(q, "w").write("".join("%08x  %s\n" % (0x401000 + 4 * k, t) for k, t in enumerate(lines)))
+            return N.read_draft(q)[0]
+        r = N.triage(one(x), one(y))
+        return r["class"] + ("/" + r["sub"] if r.get("sub") else ""), " ".join(r["detail"])
+    tail = ["add eax, edx", "mov dword ptr [esi + 8], eax", "mov dword ptr [esi + 0xc], ecx", "ret"]
+    cm = lambda c, x="ecx, edx", form="cmov%s eax, ebx": ["mov eax, 1", "cmp " + x, form % c] + tail
+    st = lambda c: cm(c, form="set%s al")
+    got = [two(cm("ae"), cm("be", "edx, ecx"))[0], two(st("l"), cm("g", "edx, ecx", "set%s al"))[0], two(cm("a"), cm("ae"))[0],
+           two(st("e"), st("ne"))[0], two(cm("l"), cm("b"))[0]]
+    check("neartriage: cmovcc / setcc: a reversed compare is operand order, another condition a value, neither a count",
+          got, ["operand-order/compare"] * 2 + ["values"] * 3)
+    jc = lambda c: ["cmp ecx, edx", "%s 0x401014" % c, "mov eax, 1", "mov dword ptr [esi], eax", "jmp 0x401018",
+                    "mov eax, dword ptr [esi + 4]"] + tail
+    ex = lambda c: ["cmp ecx, edx", "%s 0x401010" % c, "mov eax, dword ptr [esi + 4]", "jmp 0x401018", "mov eax, 1",
+                    "mov dword ptr [esi], eax"] + tail
+    c1, c2 = two(jc("je"), jc("jne")), two(jc("jl"), jc("jle"))
+    check("neartriage: je / jne with the same blocks is the opposite condition, jl / jle is < against <= (not a type); "
+          "with the arms exchanged an inverted branch is block order, read either way",
+          (c1[0], "opposite condition" in c1[1], c2[0], "< against <=" in c2[1], "type" in c2[1],
+           two(jc("je"), ex("jne"))[0], two(ex("jne"), jc("je"))[0]),
+          ("values", True, "values", True, False, "block-order", "block-order"))
+
+    # a constant among the image's addresses (100 << 19 = 0x3200000) is no address where our side knows its relocations
+    def ours(v, relocs=True):
+        t = N.tsweep.Instrs([("mov", "eax, " + v), ("ret", "")])
+        t.decoded, t.addrs, t.relocs = [("mov", "eax, " + v, False, False), ("ret", "", False, False)], [0, 5], relocs
+        return t
+    check("bdiff / neartriage: two different constants in the image's address range are a difference, equal ones none; "
+          "without relocation data they stay masked",
+          (N.tsweep.bdiff(ours("0x3200000"), ours("0x3280000")), N.tsweep.bdiff(ours("0x3200000"), ours("0x3200000")),
+           N.triage(ours("0x3200000"), ours("0x3280000"))["class"], N.tsweep.bdiff(ours("0x3200000", False), ours("0x3280000", False))),
+          (1, 0, "values", 0))
 
 def swdiff_tests():
     """tools/swdiff.py: the per-case convergence driver — the case attribution walk, the fix

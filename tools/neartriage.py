@@ -98,6 +98,10 @@ def width(r):
 JCC_INV = dict(je="jne", jne="je", jl="jge", jge="jl", jg="jle", jle="jg", jb="jae", jae="jb", ja="jbe", jbe="ja",
                js="jns", jns="js", jp="jnp", jnp="jp", jo="jno", jno="jo")
 JCC_MIRROR = dict(jl="jg", jg="jl", jle="jge", jge="jle", jb="ja", ja="jb", jbe="jae", jae="jbe", je="je", jne="jne")
+CC_INV = {a[1:]: b[1:] for a, b in JCC_INV.items()}
+CC_MIRROR = {a[1:]: b[1:] for a, b in JCC_MIRROR.items()}
+CC_WORDS = dict(l="<", le="<=", g=">", ge=">=", b="< unsigned", be="<= unsigned", a="> unsigned", ae=">= unsigned", e="==",
+                ne="!=")
 COMMUTATIVE = {"add", "and", "or", "xor", "imul", "test", "xchg", "addss", "addsd", "mulss", "mulsd", "fadd", "fmul",
                "faddp", "fmulp", "paddd", "pand", "por", "pxor", "andps", "orps", "xorps", "minss", "maxss"}
 LOADS = {"mov", "movss", "movsd", "fld", "fild", "movzx", "movsx", "movaps", "movups", "movd", "movq"}
@@ -150,6 +154,28 @@ def is_jcc(mn):
     return mn in JCC_INV or mn in ("jecxz", "jcxz", "jrcxz", "loop")
 
 
+def cond(mn):
+    """(form, condition) of an instruction that reads the flags: ("j", "le"), ("cmov", "a"), ("set", "ne"); or None."""
+    for form in ("cmov", "set", "j"):
+        if mn.startswith(form) and mn[len(form):] in CC_INV:
+            return form, mn[len(form):]
+    return None
+
+
+def same_form(a, b):
+    """Two conditional instructions of one form (jcc, cmovcc, setcc), whatever their conditions."""
+    return bool(cond(a) and cond(b) and cond(a)[0] == cond(b)[0])
+
+
+def cond_diff(x, y):
+    """How condition y differs from x when it is neither inverted nor mirrored, in the source's terms."""
+    kind = "a type" if (x in ("l", "le", "g", "ge")) != (y in ("l", "le", "g", "ge")) else "another condition"
+    if kind == "a type" and {x, y} & {"e", "ne", "s", "ns", "p", "np", "o", "no"}:
+        kind = "another condition"
+    words = "%s against %s" % (CC_WORDS.get(x, x), CC_WORDS.get(y, y))
+    return "%s: %s" % (words, "signed / unsigned compare, a type" if kind == "a type" else kind)
+
+
 def is_jump(mn):
     return mn == "jmp" or is_jcc(mn)
 
@@ -176,9 +202,9 @@ def frame_info(ins):
     return fr, size
 
 
-def side(lst, va0=None):
+def side(lst, va0=None, rng=None):
     """A Side (list of Ins) from a tsweep listing_instrs / orig_instrs result."""
-    keys, at, tg = tsweep._bside(lst, va0)
+    keys, at, tg = tsweep._bside(lst, va0, rng)
     byk = {k: va for va, k in sorted(at.items(), reverse=True)}
     out = Side(Ins(k, byk.get(i)) for i, k in enumerate(keys))
     for i, t in tg.items():
@@ -214,6 +240,8 @@ def shapes(x, fr):
     mn = x.mn
     if is_jcc(mn):
         mn = "jcc"
+    elif cond(mn):
+        mn = cond(mn)[0] + "cc"
     mn = {"fsubr": "fsub", "fsubrp": "fsubp", "fdivr": "fdiv", "fdivrp": "fdivp", "fisubr": "fisub",
           "fidivr": "fidiv"}.get(mn, mn)
     mid, coarse = [mn], [mn]
@@ -254,6 +282,10 @@ def align(A, B, coarse=False):
     """(pairs [(i, j)], missing [i: original only], extra [j: draft only]) over the mid shapes, replace runs paired by
     their coarse shapes (coarse: over the coarse shapes from the start). A trailing run of the draft past its last pair (EH funclets) is dropped, as bdiff does."""
     sa, sb = ([x.coarse if coarse else x.mid for x in S] for S in (A, B))
+    na, nb = (collections.Counter(x.mid for x in S) for S in (A, B))
+
+    def both_there(a, b):       # each shape as often on both sides: two instructions that moved, not one that changed
+        return a.mid != b.mid and na[a.mid] == nb[a.mid] and na[b.mid] == nb[b.mid]
     pairs, miss, extra = [], [], []
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, sa, sb, autojunk=False).get_opcodes():
         if op == "equal":
@@ -264,9 +296,10 @@ def align(A, B, coarse=False):
             if o2 == "equal":
                 pairs += zip(range(i1 + a1, i1 + a2), range(j1 + b1, j1 + b2))
             elif o2 == "replace" and a2 - a1 == b2 - b1 and all(
-                    loose(A[i1 + a1 + k].coarse[1:]) == loose(B[j1 + b1 + k].coarse[1:]) and (
+                    loose(A[i1 + a1 + k].coarse[1:]) == loose(B[j1 + b1 + k].coarse[1:]) and
+                    not both_there(A[i1 + a1 + k], B[j1 + b1 + k]) and (
                         A[i1 + a1 + k].mn == B[j1 + b1 + k].mn or
-                        (is_jcc(A[i1 + a1 + k].mn) and is_jcc(B[j1 + b1 + k].mn)) or
+                        same_form(A[i1 + a1 + k].mn, B[j1 + b1 + k].mn) or
                         X87_REV.get(A[i1 + a1 + k].mn) == B[j1 + b1 + k].mn) for k in range(a2 - a1)):
                 pairs += zip(range(i1 + a1, i1 + a2), range(j1 + b1, j1 + b2))
             else:
@@ -286,15 +319,17 @@ def pair_diff(a, b, A, B, fr_a, fr_b):
         return []
     out = []
     if a.mn != b.mn:
-        if is_jcc(a.mn) and is_jcc(b.mn):
-            if JCC_INV.get(a.mn) == b.mn:
-                return [("jcc-invert", "%s/%s" % (a.mn, b.mn))]
-            if JCC_MIRROR.get(a.mn) == b.mn:
-                return [("jcc-mirror", "%s/%s" % (a.mn, b.mn))]
-            return [("value", "%s/%s (signed / unsigned compare: a type)" % (a.mn, b.mn))]
-        if X87_REV.get(a.mn) == b.mn:
+        if same_form(a.mn, b.mn):
+            (form, x), (_, y) = cond(a.mn), cond(b.mn)
+            both = "%s/%s" % (a.mn, b.mn)
+            out.append(("jcc-invert", both) if CC_INV[x] == y else ("jcc-mirror", both) if CC_MIRROR.get(x) == y else
+                       ("value", "%s (%s)" % (both, cond_diff(x, y))))
+            if form == "j":
+                return out
+        elif X87_REV.get(a.mn) == b.mn:
             return [("x87-reverse", "%s/%s" % (a.mn, b.mn))]
-        return [("choice", "%s/%s" % (a.mn, b.mn))]
+        else:
+            return [("choice", "%s/%s" % (a.mn, b.mn))]
     oa, ob = a.ops, b.ops
     if len(oa) != len(ob):
         return [("choice", "%s operands" % a.mn)]
@@ -896,6 +931,17 @@ def classify(A, B):
             if renamed_before(k, x, y):
                 swaps.pop(k, None)
                 swaps.pop(k + 1, None)
+    def readers(k):
+        """The pairs behind compare k that read its flags: conditional instructions up to the next compare."""
+        for kk in range(k + 1, min(k + 9, len(pairs))):
+            if A[pairs[kk][0]].mn in CMPS:
+                return
+            if cond(A[pairs[kk][0]].mn):
+                yield kk
+
+    def compare_of(k):
+        """The pair of the compare whose flags pair k reads, or None."""
+        return next((kk for kk in range(k - 1, max(-1, k - 9), -1) if A[pairs[kk][0]].mn in CMPS), None)
     for k in range(len(pairs)):
         for q, (t, d) in enumerate(tags[k]):
             if t == "sib":
@@ -911,7 +957,7 @@ def classify(A, B):
             if t != "reverse":
                 continue
             mn, x, y = d
-            nxt = [tt for kk in range(k + 1, min(k + 3, len(pairs))) for tt, _ in tags[kk]]
+            nxt = [tt for kk in readers(k) for tt, _ in tags[kk]]
             if mn in CMPS and "jcc-mirror" in nxt:
                 tags[k][q] = ("cmp-reverse", mn)
             elif (mn in CMPS or mn in COMMUTATIVE) and not renamed_before(k, x, y):
@@ -926,10 +972,11 @@ def classify(A, B):
     for k in range(len(pairs)):
         for q, (t, d) in enumerate(tags[k]):
             if t == "jcc-mirror":
-                prev = [tt for kk in range(max(0, k - 2), k) for tt, _ in tags[kk]] + \
-                       [A[pairs[kk][0]].mn for kk in range(max(0, k - 2), k)]
-                if not ("cmp-reverse" in prev or "cmp-loads" in (swaps.get(k - 1), swaps.get(k - 2))):
+                c = compare_of(k)
+                prev = [tt for tt, _ in tags[c]] if c is not None else []
+                if not ("cmp-reverse" in prev or c is not None and "cmp-loads" in (swaps.get(c), swaps.get(c - 1))):
                     tags[k][q] = ("jcc-other", d)
+    inverted = []
     for k, (i, j) in enumerate(pairs):
         a, b = A[i], B[j]
         if k in swaps:
@@ -966,10 +1013,15 @@ def classify(A, B):
                 det["operand-order"].append("%s %s" % (t, d))
             elif t == "jcc-invert":
                 comp["block-order"] += 1
-                det["block-order"].append("inverted branch %s" % d)
+                det["block-order"].append("inverted %s %s" % ("branch" if a.mn[0] == "j" else "condition", d))
+                inverted.append((a.mn, b.mn))
             elif t == "jcc-mirror":
                 comp["operand-order"] += 1
-                det["operand-order"].append("compare reversed, jcc mirrored %s" % d)
+                det["operand-order"].append("compare reversed, %s mirrored %s" % (
+                    "jcc" if a.mn[0] == "j" else "condition", d))
+            elif t == "jcc-other" and a.mn[0] != "j":
+                comp["values"] += 1
+                det["values"].append("%s (%s, no compare reversed)" % (d, cond_diff(cond(a.mn)[1], cond(b.mn)[1])))
             elif t == "jcc-other":
                 comp["block-order"] += 1
                 det["block-order"].append("mirrored branch %s with no compare reversed before it" % d)
@@ -1015,6 +1067,15 @@ def classify(A, B):
             if comp.get(c):
                 det["block-order"].append("%d moved instruction(s) (%s) with it" % (comp.pop(c), c))
                 det.pop(c, None)
+    # an inverted branch (cmov, setcc) and nothing else: the arms were not exchanged, so the draft does the opposite
+    # thing. That is a wrong condition in the source, not a block order. (Two registers traded around a cmov exchange
+    # its arms.)
+    if inverted and not (moved or rest_miss or rest_extra or loadswap) and set(comp) == {"block-order"} and comp["block-order"] == len(inverted) and not (
+            subs and any(x[0] != "j" for x, _ in inverted)):
+        comp["values"] = comp.pop("block-order")
+        det["values"] = ["%s/%s (the opposite condition with the same blocks: %s against %s)" % (
+            x, y, CC_WORDS.get(cond(x)[1], cond(x)[1]), CC_WORDS.get(cond(y)[1], cond(y)[1])) for x, y in inverted[:4]]
+        det.pop("block-order")
     # registers
     if subs:
         diff = [p for p in subs if fam(p[0]) != fam(p[1])]
@@ -1235,7 +1296,7 @@ def read_obj(path, func=None, va=None):
     md.detail = True
     code, end, at = sec["data"][start:start + size], size, 0
     out = tsweep.Instrs()
-    out.decoded, out.addrs = [], []
+    out.decoded, out.addrs, out.relocs = [], [], True
     while at < end:
         x = next(md.disasm(code[at:at + 16], at, 1), None)
         if code[at:at + 1] == b"\xeb" and code[at + 2:at + 6] == b"WL  " and at + 2 + code[at + 1] < end:
@@ -1293,7 +1354,9 @@ def read_draft(path, func=None, va=None):
 def triage(orig_lst, draft_lst, ctx=None):
     ctx = dict(ctx or {})
     va0 = getattr(orig_lst, "va0", None)
-    A, B = side(orig_lst, va0), side(draft_lst, va0)
+    rng = [tsweep.address_range(x, va0) for x in (draft_lst, orig_lst)]
+    rng = rng[0][:2] + (rng[0][2] | rng[1][2],)         # (two objects: both know their constants)
+    A, B = side(orig_lst, va0, rng), side(draft_lst, va0, rng)
     if A.frame_reg != B.frame_reg:     # one side sets up a frame pointer: read ebp as the frame on both
         fr = A.frame_reg or B.frame_reg
         set_shapes(A, fr), set_shapes(B, fr)

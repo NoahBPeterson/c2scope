@@ -210,7 +210,34 @@ issue order), 004952f0 (`stack-slots/imm`; the x87 products above: operand order
 Not validated: lbench residual rows (their `cls` is diffclass's own guess, and the listings are not kept), 13.00 and
 17.00 x86 originals (the code paths are the x86 ones; 17.00 x86 registers point at `c2ncol`).
 
+### 4.1 Odd C++ through cl 17.00 (2026-12-21, tests/oddsyntax/)
+
+The sets above change listings by hand or come from finished work. `tests/oddsyntax/run.py` asks the compiler instead:
+random functions of odd constructs (Duff's device, comma chains, `3[p]`, `-~x`, `goto` loops, bitfields, fall-through,
+virtual calls), about 23 one-edit permutations of each, all compiled by cl 17.00 for x64 and x86 at /O2 and /O1, every
+verdict compared with an oracle written from section 2 that shares no code with the tool. Seeds 1 to 4 (45,656 pairs)
+were used to fix the tool, 5 and 6 were not looked at before:
+
+| seed 5, 11,288 pairs | before | after |
+|---|---|---|
+| verdicts the oracle contradicts | 350 | 4 (moved instructions, which it cannot see) |
+| `match` although a constant differs | 4 | 0 |
+| cmovcc / setcc conditions | all wrong (`count`) | all right |
+| an opposite condition with the same blocks | `block-order` | `values` |
+
+Seed 6: 2 of 10,644 judged. No crash in 68,236 pairs. What it found: the condition rules were for jcc only; `je` /
+`jne` with nothing moved is a wrong condition, not a layout; `jl` / `jle` was described as signed / unsigned; two moves
+that traded places paired up as an operand width; and tsweep's keys masked every number of the image's address range, so
+`0x3200000` and `0x3280000` (100 << 19, 101 << 19) were equal for bdiff, rdiff and every tool built on them. Where our
+side knows its relocations a number without one is now a constant (`tsweep.address_range`). **[C]**
+
+The oracle abstains on mixed differences (6% of the pairs), and permutations of the source seldom give a pure register
+difference on this compiler (about 20 rows a seed): the register classes rest on the sets above.
+
 ## 5. Limits
+
+- Two loads exchanged around an equality compare in different places (`mov ecx, [rdi]; cmp [rsp+80], ecx` against
+  `mov ecx, [rsp+80]; cmp [rdi], ecx`) is still `count`, not operand order.
 
 - `issue-order` with a scratch register that differs too can be the scratch pick's doing: a register taken again too
   early pins the instructions that still need it. In M&B 0046b940 the original keeps -1.0f in edx and issues its
