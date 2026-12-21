@@ -964,7 +964,9 @@ impl<'a> Model<'a> {
             Disp::None => "0".into(),
         };
         let tkey = |k: Option<i64>| format!("t{}", k.map_or("None".into(), |k| k.to_string()));
-        let what = if let (true, Some(tr)) = (o.kind == 1 || o.kind == 2, &o.tree) {
+        let what = if let Some(x) = &o.what {
+            x.clone()
+        } else if let (true, Some(tr)) = (o.kind == 1 || o.kind == 2, &o.tree) {
             let first = match tr {
                 Tree::Node { args, .. } => args.first(),
                 _ => None,

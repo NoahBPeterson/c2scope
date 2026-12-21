@@ -645,7 +645,7 @@ def ppc_sorts(f, b, symkeys):
     import opsites
     ordk = symkeys.sort_ordinals(f)
     cg = {q: t for q, _m, t in opsites.il_instrs(b.get("codegen") or [])}
-    sorts = [(i, e) for i, e in enumerate(f.events) if e[0] == "sort"]
+    sorts = [(i, e) for i, e in enumerate(f.events) if symkeys.is_sort(e)]
     out = []
     for (i, e), p in zip(sorts, b.get("ptrs") or []):
         if e[1] != 2 or e[2] != "OPADD" or opsites.nonconst(e)[:2] != [0, 1]:
