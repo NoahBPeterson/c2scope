@@ -159,7 +159,8 @@ interval runs into the first GoptOptimizeBlock). The merge events are the 17.00 
 and a load that 17.00's SizeOpt re-makes after value numbering (`a <- [p]` becomes `t <- [p]; a <- t`) takes the
 lineage of the statement that reads it, so loadcse's verdicts reach it.
 
-Probes on 17.00 (`/TP /O2`, `--allow-local`; tests/data/icount.cpp and icount17.cpp, run_tests x64_compile_tests):
+Probes on 17.00 (`/TP /O2`, `--allow-local`; tests/data/icount.cpp and icount17.cpp, run_tests x64_compile_tests;
+17.00 x86 in section 3.2):
 
 | probe | 17.00 |
 |---|---|
@@ -175,6 +176,64 @@ Per-interval tuple counts on icount17.cpp's `pre_ours` / `dom_ours` / `copy_ours
 after allocation). Not done: a 17.00 probe whose difference is removed by SsaOptimize itself (the SSA class is
 labelled, not yet seen as a verdict), and the vectoriser (`inv_ours`: +42 instructions, mostly `made-by:loop:vectorize`
 and alignment noise).
+
+### 3.2 Every build (2026-12-20)
+
+`tests/data/icount.cpp`'s probes on each build c2scope supports (`/TP /O2`, local wine). Cells: the count difference
+and the classes; `-` = both variants give the same code on that build (no row to explain). Tests: `icount_tests`
+(x86 builds, 17.00 x86 included), `x64_compile_tests` (17.00 x64), `x360_icount_tests` (both Xbox builds).
+
+| probe | 13.00.9044 | 13.00.9466 | 13.10 | 14.00 / 15.00 | 17.00 x86 | 17.00 x64 | 15.00.8153 Xbox | 14.00.6251 Xbox |
+|---|---|---|---|---|---|---|---|---|
+| cse | -1 CSE | -1 CSE | -1 CSE | -1 CSE | -1 Mul2Shift / AddrModes (one load both sides: `add` against `lea` + `mov`) | - | -1 CSE | - |
+| alias | +1 kept:path | +1 kept:alias | +1 kept:alias | +1 kept:alias | +1 Lower / Mul2Shift (one load both sides) | - | +1 kept:path | - |
+| kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +2 kept:kill | +1 kept:kill |
+| range | -5 range-check | -5 range-check | -5 range-check | 0 | -1 range-check | -2 range-check | -3 range-check | -3 range-check |
+| dead | -1 DeadStores | -1 DeadStores | -1 DeadStores | -1 DeadStores | -1 DeadStores | -1 DeadStores | -2 DeadStores | -2 DeadStores |
+| tail | -8 merged | -8 merged | -8 merged | -8 merged | -8 merged | merged | -3 merged | -3 merged |
+| stmt | -1 structure | -1 structure | -1 structure | -1 structure | -1 structure | -1 structure | -2 structure | -2 structure |
+| fp | 0 (no /fp) | 0 | 0 | +6, /fp:fast hint | 0 (SSE2) | 0 | 0 | 0 |
+
+Where the passes come from:
+
+- **PDB names** (13.10, 14.00, 15.00, 17.00): `PIPE` by base name, plus `PIPE_X64` on every cl 17.00 table (`gen17`:
+  x64 and, since 2026-12-20, x86; before, 17.00 x86 hooked neither Schedule nor Encode nor NColor).
+- **The build table** (13.00.9466, the names its port read in the code) and its key **`icount_passes`** (base name ->
+  `"RVA how-found"`) for builds whose passes were read for icount: 13.00.9044 (30 entries, against 9466's call lists:
+  GlobalOptimize and its 16 sub-passes, Half / Opeq / SizeOpt / Mul2Shift / AddrModes, Peeps, MdmInsertEntryExit,
+  LoFinalLower ..; VC6 has no LurUnroll, MscBuildQuestion, RewriteAsReal, Sizeext, LateGlobalOptimize, nor separate
+  Lopt sub-passes), 15.00.8153 and 14.00.6251 (37 each, by call-list position against 15.00.30729.1's PDB names: every
+  GlobalOptimize sub-pass, the PowerPC Lower, Peeps, RegSimpleAssignBody, Sizeext, MdmInsertEntryExit, LoFinalLower,
+  FgDoLateFlowOpts(Once), Encode; no PowerPC Opeq, AddrModes, Riscify). `c2build.index_rows` makes each a function
+  row, so a loose index's guessed sizes around it (8153) do not refuse the hook.
+- Fixed with this: a table probe inside a function (`@Color@4+entry`) made its base name ambiguous, so Color was never
+  hooked on 13.10, 13.00.9466 and 15.00 (the Globregs interval ran to RegSimpleAssign); probes are no longer names.
+
+**PowerPC (the Xbox builds).** Our listing is read word by word (`  00010\t2f030000\t cmpwi cr6,r3,0`), each word
+decoded by capstone (the form of the original's lines), relocations read off the operand text (a symbol that is not a
+frame variable: `lis r10,?g_n@@3HA`). Keys: `d(rN)` is `[rN+d]`, a call target `T`, a branch target `L`, a relocated
+field or an image address `A` (the original's `lis` of 0x82xx-0x8fxx and the `addi` / `d(rN)` that use its register).
+One IL tuple per word (the IL at Encode has length 4 per machine tuple). A store or compare of a constant is two
+words (`li r9, 2; stw r9, 0(r3)`) for one tuple: a `li` / `lis` in a run whose register a later instruction of the run
+reads takes that instruction's tuple and verdict. A missing `std` / `ld` (`stfd` / `lfd`) of r14..r31 against r1 is
+`regalloc:callee-saved`, any other r1 slot `regalloc:spill`. No /fp hint and no lift block (both read x86). The
+original comes from the game image: `--image GAME.pe --va VA --size N` writes `orig_VA.s` (x360check's reader and
+disassembler; VMX128 words are `.long`).
+
+**Grand Theft Auto IV** (TU8, 14.00.6251, `work/xdk/gta4`; the near misses of the LSC4 decomp): 147 near misses run
+(`pilot/small.txt`, `mid.txt`; the size from their `N/M equal` headers; one did not compile). 142 have the original's
+instruction count: their differences are registers and order (runs paired as moved, or one extra and one missing of
+other shapes). Five differ:
+- **0x82A23E10** (/O1, 59 against 60): the original has `addi r11, r11, 0` between `clrlwi` and `cntlzw`; our tuple
+  there is the bool result's `OPQUESTION`, lowered to the PowerPC pseudo `op2f5` and expanded in LoFinalLower
+  (`lower:LoFinalLower`): the original's `return` builds its bool in another spelling (the test row).
+- **0x82453E38** (80 against 81): the original returns from the `if (slot)` arm with its own epilogue (`addi r1, r1,
+  0xb0; b __restgprlr`); ours jumps to the shared one (`merged:FgDoLateFlowOpts`, a tail merge; the Xbox builds have
+  no merge events, so no twin is named), plus a `mr r29, r3` that Lower made.
+- **0x82177B30** (115 against 117): `bool h = d || g;` the original keeps a `clrlwi` (Peeps removed ours) and a `b`
+  over the other arm's constant (merged in ours): the `||` is spelled as the original's branches are not.
+- **0x82A82C58** (116 against 123, 13 runs: copy propagation, CSE and Schedule) and **0x829E8528** (106 against
+  105, inlined helpers and copy propagation): larger structural differences.
 
 ## 4. The benchmark functions
 

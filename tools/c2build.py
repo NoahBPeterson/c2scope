@@ -260,6 +260,11 @@ def index_rows(build=None, full=True):
         if len(v) > 3 and str(v[3]).startswith("?") and v[3] != sym:
             rows[-1]["pdb"] = v[3]
         seen.add(rows[-1]["va"])
+    for n, v in t.get("icount_passes", {}).items():   # icount's pass hooks of a build without a PDB (read in the
+        va = base + int(v.split()[0], 16)               # code): function starts, whatever a loose index row says
+        if va not in seen:
+            rows.append(dict(va=va, size=16, symbol="icount:" + n, flags="function"))
+            seen.add(va)
     for va, label in t.get("probes", {}).items():
         rows.append(dict(va=int(va, 16), size=16, symbol=label, flags="probe"))
         seen.add(rows[-1]["va"])

@@ -38,6 +38,8 @@ RVAs (image base 0x10b00000) unless written as VAs.
   decrypt first; basic compression), and reads which XDK and compiler build made a game (Rich header). **[C]**
 - `symkeys` replays every symbol key (27,233 of 27,233 on o_loop and 7 zlib functions) and lists the commutative
   operand sorts (`sites`): two allocators, five pools, SymInit's frame key (section 6.1). **[C]**
+- `icount` (icount.md 3.2): counts and pass attribution on PowerPC; the passes in the table's `icount_passes`
+  (37 entries mapped by call-list position against 15.00.30729.1's PDB names). **[C]**
 - `rasim check --predict` (Color's decisions predicted, section 5.1): zlib 1.2.1 /O2 88 functions with an integer
   pass and /O1 87, 0 misses; the float class (fp0 .. fp31) is checked as well: on 80 float-heavy GTA IV
   reconstruction sources compiled with this cl, 1,829 of 1,829 float picks and 2,300 of 2,300 integer picks. **[C]**
@@ -324,8 +326,10 @@ SymFree (0xc7da7) walks the chain (probe 0xc7dbd: the member's key, the head's k
 - `slots`: ColorStackElements (loose 0x61f41) and colorElemental are found, but the x86 packer's 18 probe roles
   encode x86 frames (ESP / EBP frames, parameter homes on the stack, the T >= 112 undo); PowerPC passes arguments in
   registers and addresses its frame from r1, so the roles need their own reading, not new addresses.
-- `icount`, `loadcse`, `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a PowerPC
-  alignment (x360check has the word compare) come first. `realize` has its PowerPC tool, `realize_ppc.py`.
+- `loadcse` (its own report), `merges`, `regmap`, `tsweep`: they compare x86 listings; PowerPC listings and a
+  PowerPC alignment (x360check has the word compare) come first. `realize` has its PowerPC tool, `realize_ppc.py`.
+  `icount` is ported (icount.md 3.2: a PowerPC listing reader and alignment keys, `--image GAME.pe --va VA --size N`
+  for the original, the passes in the table's `icount_passes`); it runs loadcse's rules on the IL internally.
 - The issue model's load-hit-store stall window (section 6.2): the rate is read from the trace, not predicted, so a
   `schedwant` replay of a changed DAG on 8153 assumes rate 2 once it leaves the traced order.
 - `lift2il` / `il2c_lift`: x86 only. `x360check` is the comparison half of a PowerPC lifter.

@@ -17,6 +17,7 @@ has no table: every tool was written for it first.
 | **`c2force`**: force one compiler choice; "only the choices differ" proofs | — | ✅ | ✅ (+ `riscify`) | ✅ | ✅ (+ `frame`) | ✅ (`layout`, `counts`, `frame`, `shrinkwrap`, `speed`, `inline`, `reg`; registers derived by `derive17.py`) | ✅ | — | — |
 | **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ as `c2ncol` / `ncolsim` (this compiler runs NColor, not Color): 97.0% of zlib's choices replayed, 98.6% simulated; Python only | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ✅ every integer pick (zlib 1,424 / 1,424) and float pick (GTA IV 2,766 / 2,766, a class view) predicted; `check --predict` 0 misses (zlib /O2 and /O1, 243 GTA IV integer passes); `--why`, `need`, `want`, `--class 1`; `realize_ppc.py` against the game's words; vector registers (vr0 .. vr127, `--class 5`, the 128-bit build `rasim128`): GTA IV 2,186 / 2,186 picks, every decision | ✅ same (zlib 1,304 / 1,304; `--predict` 0 misses on zlib, 1 split-round miss in 2,409 GTA IV pops; float 1,829 / 1,829; vector 2,528 / 2,528 with 8153's second vector order; some vector values are not Color webs here) |
 | **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ◐ counts, no pass attribution | ? | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
+| **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ✅ (30 passes from `icount_passes`) | ✅ | ✅ | ✅ | ✅ | ✅ (x64's pipeline: Schedule, Encode, NColor) | ✅ | ✅ PowerPC listings, `--image` for the game's words; GTA IV 147 near misses: 142 equal counts, 5 explained | ✅ same (37 passes from `icount_passes`) |
 | **IL dump** (`c2trace il`, `il --diff`): the compiler's internal code at each pass | ◐ plain dump only | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (16 passes) | ✅ (16 passes) |
 | **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ✅ edges: every node height; issue model 299,626 / 299,662 slots on 40 vector-heavy GTA IV sources (x360_ops.cpp 1,139 / 1,140); the load-hit-store window is read from the trace, not predicted |
 | **`schedwant`**: the source edit that gives the original's order | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | ✅ `--want-lex`, `--dagdiff`, `--asm-vs` / `--image` (alliebyte's PowerPC aligner: 1,783 / 1,787 GTA IV regions placed, 0 wrong), Xbox perturbations `dep:`, `barrier@`, `slot@`, `noslot:` | ◐ same (aligner: 827 / 837 regions placed on own compiles, 0 wrong), trust the replay only in regions without the store-to-load wait |
@@ -31,8 +32,7 @@ has no table: every tool was written for it first.
 
 ## In progress (2026-12-20)
 
-- None. `icount` on every build marked **?** was stopped half-way (branch worktree-agent-ae599644330a1578f, one
-  commit); the lifter's copy rules likewise (worktree-agent-ac2c4b2a3931cd3ef).
+- The lifter's copy rules (worktree-agent-ac2c4b2a3931cd3ef).
 
 ## Biggest gaps not yet started
 
@@ -59,3 +59,6 @@ has no table: every tool was written for it first.
 - 2026-12-20: c2force on 17.00 x86: `recalc` (NColor's two size tests: a constant or one-definition value in a register or
   rebuilt at its uses), `recalcload` (a reload rebuilt from its definition, NColLoadCanBeRecalcd), `ncollog`, and
   constant lifetimes named `k<value>` in reg / spill / unspill / prio; constregs reads NColor's fold test on 17.00 x86.
+- 2026-12-20: `icount` on every build: pass attribution on 13.00.9044 and both Xbox builds (table key
+  `icount_passes`), PowerPC listings, 17.00 x86 on x64's pipeline, Color hooked again on 13.10 / 13.00.9466 / 15.00
+  (icount.md 3.2).
