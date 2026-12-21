@@ -74,6 +74,12 @@
    "pdb",
    "?LgoEvaluateZero@@YIXPAUtagBLOCK@@PAUtagBlkInfo@@PAUtagBV@@@Z"
   ],
+  "@LpAddNewChildLoop@8": [
+   "18dc70",
+   29,
+   "pdb",
+   "?LpAddNewChildLoop@@YIXPAPAUtagNATURALLOOP@@PAU1@@Z"
+  ],
   "@LoptRewriteUnfoldableCmp@12": [
    "1d3590",
    102,

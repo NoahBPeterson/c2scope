@@ -967,6 +967,7 @@
  },
  "symkeys_sort_ret": "10880205",
  "absent_functions": [
+  "LpAddNewChildLoop",
   "LgoEvaluateZero",
   "LoptRewriteUnfoldableCmp",
   "AddStackElement",

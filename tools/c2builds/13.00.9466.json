@@ -4576,6 +4576,7 @@
   ]
  },
  "absent_functions": [
+  "LpAddNewChildLoop",
   "LgoEvaluateZero",
   "LoptRewriteUnfoldableCmp",
   "BuildLiveOnEntryAndExitSets",

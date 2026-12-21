@@ -2101,6 +2101,7 @@
   }
  },
  "absent_functions": [
+  "LpAddNewChildLoop",
   "LgoEvaluateZero",
   "FgDFOReorderLoopRecogEx",
   "GetReg",

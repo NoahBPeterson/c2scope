@@ -1366,6 +1366,7 @@
   "5": "b"
  },
  "absent_functions": [
+  "LpAddNewChildLoop",
   "LgoEvaluateZero",
   "LoptRewriteUnfoldableCmp",
   "AddStackElement",
