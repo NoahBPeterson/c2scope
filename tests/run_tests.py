@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Regression tests for the tracer, the reports and rasim. usage: uv run python tests/run_tests.py [-v]
+"""Regression tests for the tracer, the reports and rasim. usage: uv run python tests/run_tests.py
+[-j N] [--only PAT ..] [--changed [REF]] [--serial] [--list] [-v] (tests/suite.py: the units, run in parallel)
 
 Each test compiles tests/data/*.cpp with the traced c2 (game flags /TP /MT /GS /EHsc /Gy /O2) and compares a
 number the tools report with the value measured when the tools were validated. A failure means the setup is
@@ -27,37 +28,17 @@ if ARCH == "ppc":                                   # the Xbox 360 cross c2 (por
 REGLESS = "regs" in LACKS and ARCH is None
 if REGLESS:     # the scheduler groups need only the sched hooks (and @Encode@4 for schedwant's listing offsets)
     X64_TESTS = re.compile(r"^(relocmask_tests|sched_verify_tests|schedwant_tests|schedwant_break_tests)$")
-if (ARCH in ("x64", "ppc") or REGLESS) and __name__ == "__main__":   # _X64_FILTER: the top-level checks below are x86 (Color, RegAssign, x87, 32-bit)
-    import ast
-    _src = open(__file__).read()
-    _body, _started = [], False
-    for _n in ast.parse(_src).body:
-        _txt = ast.get_source_segment(_src, _n) or ""
-        if "_X64_FILTER" in _txt:
-            continue
-        if not _started:
-            if _txt.startswith('print("regression tests'):
-                _started = True
-                _body.append(ast.parse('print("regression tests, %s build: its own and the build-independent test '
-                                       'functions (the x86 top-level checks are skipped)")' % (ARCH or "regs-less")).body[0])
-            else:
-                _body.append(_n)
-            continue
-        if isinstance(_n, (ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):
-            _body.append(_n)
-        elif (isinstance(_n, ast.Expr) and isinstance(_n.value, ast.Call) and isinstance(_n.value.func, ast.Name)
-              and _n.value.func.id.endswith("_tests") and X64_TESTS.search(_n.value.func.id)):
-            _body.append(_n)
-        elif isinstance(_n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.isupper() for t in _n.targets):
-            _body.append(_n)                     # module constants (paths, BUILD, expected values): no compile
-        elif isinstance(_n, ast.If) and 'get("arch") == "x64"' in _txt and X64:
-            _body.append(_n)                     # an arch dispatch (loadcse17 / ltcgstub17)
-        elif isinstance(_n, ast.If) and '"symkeys" in (c2build.get("hooks")' in _txt and REGLESS:
-            _body.append(_n)                     # the x86 symkeys groups (they need only the symkeys hooks)
-        elif _txt.startswith('print("%d of %d passed"') or _txt.startswith("sys.exit(0 if all(results)"):
-            _body.append(_n)
-    exec(compile(ast.Module(body=_body, type_ignores=[]), __file__, "exec"), dict(globals(), __name__="__x64__"))
-    sys.exit(0)   # the exec'd module exits with the result
+if __name__ == "__main__":     # _SUITE_MAIN: tests/suite.py runs the checks below, split into independent units
+    _keep, _what = None, ""
+    if ARCH in ("x64", "ppc") or REGLESS:    # the inline checks and the probes are x86 (Color, RegAssign, x87, 32-bit)
+        def _keep(funcs, txt):
+            if any(X64_TESTS.search(f) for f in funcs) and "if " not in txt[:3]:
+                return True
+            return ('get("arch") == "x64"' in txt and X64) or ('"symkeys" in (c2build.get("hooks")' in txt and REGLESS)
+        _what = ", %s build: its own and the build-independent test functions" % (ARCH or "regs-less")
+    sys.path.insert(0, os.path.join(HERE, "tests"))
+    import suite
+    sys.exit(suite.main(globals(), _keep, _what, X64))
 
 
 def lacking(*feats):
@@ -5032,17 +5013,8 @@ def symkeys_x360_hash_tests():
 symkeys_x360_hash_tests()
 
 
-def c2force_x64_tests():
-    """c2force on cl 17.00 x64 (NColor, ticket T32 M3): tests/probes/c2force64.py, which the x86 builds' probe loop only
-    loads (it calls its checks under X64)."""
-    for f in (os.path.join(HERE, "tests", "probes", "c2force64.py"), os.path.join(HERE, "tests", "probes",
-                                                                                 "c2force_pairs.py"),
-              os.path.join(HERE, "tests", "probes", "c2force17.py")):
-        if X64 and os.path.exists(f):
-            exec(compile(open(f).read(), f, "exec"), dict(globals(), __file__=f))
-
-
-c2force_x64_tests()
+# cl 17.00 x64 runs these probe files (c2force on NColor, ticket T32 M3); the x86 builds run every probe
+X64_PROBES = ["c2force64.py", "c2force_pairs.py", "c2force17.py"]
 
 
 def symkeys17_levers_tests():

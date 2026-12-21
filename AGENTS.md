@@ -27,6 +27,9 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 - A traced compile logs only the compile of the tool's `--func` (symkeys excepted), so a large unit traces about as
   fast as a small one. `C2TRACE_FUNC=PAT` picks another function; `C2TRACE_FUNC=` (empty) logs every function.
 - Compiles are cached by content (source, includes, flags, compiler build). `CCACHE=0` bypasses the cache.
+- Changed a tool? `uv run python tests/run_tests.py --changed` runs the tests your edit can reach, `--only NAME` the
+  named ones; the full suite (no option; about 5 minutes for 14.00 on a 10-core laptop, half the cores used) before a
+  push. One suite runs at a time per machine: a second one waits. `C2_BUILD=...` picks the build, as for the tools.
 - The original's disassembly (`orig.s`) is one instruction per line: `VA mnemonic operands`, capstone style.
 - Trust order: a byte comparison against the original, then a traced compile, then a model answer, then a doc
   rule marked [I]. Model answers are hypotheses until one compile confirms them.
