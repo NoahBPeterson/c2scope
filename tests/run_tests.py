@@ -5000,6 +5000,38 @@ def addrwhy_x360_tests():
 addrwhy_x360_tests()
 
 
+def symkeys_x360_hash_tests():
+    """OptLeftWeightTree's operand hashes on 14.00.6251 (docs/c2/symkeys.md 14.5), tests/data/addrppc/hash6251.cpp:
+    a virtual call's result hashes (hn << 8) + 8 + 2*hn + 0x8B mod 2^16 (object key 254 wraps below key 250's), a
+    memory leaf fold(d) + 8 + (hash(base) << 8) (a value-numbering temporary's base: key & 3; a named one: h16)."""
+    if ARCH != "ppc" or _c2b.name() != "14.00.6251-xbox360":
+        skip("symkeys x360: call-result and memory-leaf hashes", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
+        return
+    src = os.path.join(HERE, "tests", "data", "addrppc", "hash6251.cpp")
+    keys = symkeys("keys", src, "--func", "callwrap", "--", "/O2")
+    ka = re.search(r"^\s*(\d+) frame \d+\s+a\s", keys, re.M)
+    kb = re.search(r"^\s*(\d+) frame \d+\s+b\s", keys, re.M)
+    ka, kb = (int(ka.group(1)) if ka else None), (int(kb.group(1)) if kb else None)
+
+    def hcall(k):
+        hn = ((k & 0x7ff) << 5) ^ (k >> 11)
+        return ((hn << 8) + 8 + 2 * hn + 0x8B) & 0xffff
+    out = symkeys("sites", src, "--pass", "2", "--", "/O2")
+    blk = out.split("####")
+    cw = next((b for b in blk if "callwrap" in b), "")
+    hs = re.findall(r"SU8 n\d+ h([0-9a-f]{4})", cw)
+    check("symkeys x360: slot-0 call results hash hcall(key); key 254 wraps to h0013, below key 250 (sorted first)",
+          (ka, kb, hs), (254, 250, ["%04x" % hcall(250), "%04x" % hcall(254)]))
+    il = next((b for b in blk if "i_loop" in b), "")
+    fn = next((b for b in blk if "f_named" in b), "")
+    check("symkeys x360: memory leaves fold(d) + 8 + (hash(base) << 8): temp base key 165 -> h4008, named p / q -> "
+          "h4008 / h2008", (bool(re.search(r"2nd mem\s+SU0 n1 h4008", il)),
+                            bool(re.search(r"1st mem\s+SU0 n1 h4008\s+2nd mem\s+SU0 n1 h2008", fn))), (True, True))
+
+
+symkeys_x360_hash_tests()
+
+
 def c2force_x64_tests():
     """c2force on cl 17.00 x64 (NColor, ticket T32 M3): tests/probes/c2force64.py, which the x86 builds' probe loop only
     loads (it calls its checks under X64)."""
