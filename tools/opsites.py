@@ -892,7 +892,7 @@ def analyse(f, bundle_f, orig, symkeys):
                 leaves.update(y for y in il_srcs(codegen[q]) if not re.fullmatch(r"t\d+", y))
         return next((v for v in cg_asg.get(dn, []) if v in leaves), None)
     ptrs = bundle_f["ptrs"]
-    sorts = [(i, e) for i, e in enumerate(f.events) if e[0] == "sort"]
+    sorts = [(i, e) for i, e in enumerate(f.events) if symkeys.is_sort(e)]
     if len(ptrs) != len(sorts):
         raise SystemExit("opsites: %d sort pointers traced for %d sorts of %s" % (len(ptrs), len(sorts), f.name))
     V = Vals()
@@ -1274,7 +1274,7 @@ def truth(f, recs, g, symkeys):
     compiled source change): sorts paired as `compare` pairs them.  -> Counter of 'verdict/real' ('swap/swap' right,
     'same/swap' wrong, 'hidden/swap' a real change not read, '../nopair' no partner sort in g)."""
     sa, sb = symkeys.sort_sig(f), symkeys.sort_sig(g)
-    evs = [i for i, e in enumerate(f.events) if e[0] == "sort" and e[1] == 2 and len(e[4]) >= 2]
+    evs = [i for i, e in enumerate(f.events) if symkeys.is_sort(e) and e[1] == 2 and len(e[4]) >= 2]
     key = dict(zip(evs, sa.keys()))
     out = collections.Counter()
     for r in recs:

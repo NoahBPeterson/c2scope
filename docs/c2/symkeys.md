@@ -1201,7 +1201,8 @@ C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python c
   fixtures (17.00; run_tests runs the 249 `--quick` ones), 79 of 79 on each tests/data/symkeys_subtree_x86 base
   export (14.00, 15.00, 13.10.3077, `--match` the PAD one); on work/ exports 13.10 g1310 + mem1310 201 of 201, Fallout 3 0x00806ab0 (best1, `--match jp18`)
   14 of 14, 0x005c6320 15 of 15, Spore RotateSH 13 of 13, M&B Operation::execute 13 of 13. A change to these commands
-  in symkeys.py has to be made in the crate too; the test fails otherwise.
+  in symkeys.py has to be made in the crate too; the test fails otherwise. Exceptions, Python only: `move:` / `name:`
+  edits and everything with an original on an Xbox 360 build (14.7).
 - The same applies to tools/x64metrics.py: `lev` and the difflib opcodes `metrics()` uses run in the extension module
   `c2scope_py` (tools/c2rs/crates/pyext) when it is built: 581 of 581 pairs give the same lev, opcodes and metrics
   (`tests/x64metrics_rs_diff.py`), and metrics() is 12.5x faster on them (10.2 s against 0.81 s).
@@ -1554,24 +1555,103 @@ c2.dll to check against.
       virtual, slot s >= 1 (hn(k) << 8) + 8 + 2*hn(k) + 0xA1 + 8*s
       direct FreeF(p)      2*hn(k) + 0x73                          (SU8 n5)
 
-  The constants are measured. Slots 0, 1, 3 and 4 and the direct call come from traced weights, slot 2 from the
-  order (pointer `==`), and slot 4's float result follows the same rule as the int slots. Reading them as
-  OPCALL's 0x45 plus the target's weight at shift 0 and the `this` argument (hn) at shift 1 is [I]. Two calls with
-  equal SU and count go larger hash first. The 16-bit wrap reorders them at a few keys. For slot 0, k = 254 gives
-  0xFF88 + 0x8B = h0013, so it sorts after k = 250's h7f13. Below key 2048, adding the constant wraps at 127, 254, 1151
-  and 1278 for slots 0 and 1, and also at 381 and 1405 for slots 3 and 4. A direct call wraps from k = 1023, so key
-  1022 sorts before keys 1023 to 1030.
+  The constants are measured: slots 0, 1, 3 and 4 and the direct call from traced weights, slot 2 from the order
+  (pointer `==`), slot 4's float result by the same rule. The weight trees (below) show where they come from: the
+  call is OPCALL (0x45) over the load of its target (the vptr load `[p]` is a memory leaf, hn << 8 + 8) at shift 0 and
+  the `this` argument OPARG(p) at shift 1. Two calls with equal SU and count go larger hash first. The 16-bit wrap
+  reorders them at a few keys. For slot 0, k = 254 gives 0xFF88 + 0x8B = h0013, so it sorts after k = 250's h7f13.
+  Below key 2048, adding the constant wraps at 127, 254, 1151 and 1278 for slots 0 and 1, and also at 381 and 1405
+  for slots 3 and 4. A direct call wraps from k = 1023, so key 1022 sorts before keys 1023 to 1030.
 
   The formula agrees with all 1,272 fitted points of two calls and all 160 held-out probes (`==`, `+`, a direct
   call's `!=`, pointer `==`). A fit without the constant gets 159 of 160; its one miss is 254 / 250 above. The
   formula also agrees with 264 of 264 probes at the wrap keys (slots 0, 1, 3, 4 and direct, both definition orders;
   the fit without the constant gets 48), and with 108 of 108 `==` / `!=` of two calls by codegen order (compares
-  print no `sites` row). Keys from 2048 up, where hn's `>> 11` term enters, were not probed.
+  had no `sites` row then: now 14.6). From key 2048 up, where hn's `>> 11` term enters, the formula holds too: the 158
+  pairs of calls in 14.7's grid with an object key from 2048 to 8,156 (119 with both) come out in the predicted order.
 
-  On this build `symkeys whatif` / `levers` keep a call result's traced weight, because the sort record has no weight
-  tree (the 6251 `sortx` hook logs 12 fields). Read a call order's flip off this formula by hand. On
-  tests/data/addrppc/hash6251.cpp, whatif with `add:frame@b:4` predicts no flip, but the compile flips the order: a
-  (258) is h8113 and is called first, while b (254) wraps to h0013.
+  The `sortx` hook of this build logs the 69 weight-tree words of 7.2 (the tuple has 14.00 x86's layout;
+  `symkeys_wt_op0` 0x295), so `whatif` / `levers` re-weigh every operand, call results included. On
+  tests/data/addrppc/hash6251.cpp, `add:frame@b:4` predicts the flip the compile shows: a (258) is h8113 and is called
+  first, while b (254) wraps to h0013. Over 612 LSC4 near misses and 399 matched sources, 70,776 of 70,776 pass-2
+  operands with a tree reproduce their traced hash (119 more, an OPADD's operand of weight 0 or one above it, have none
+  and keep the traced weight). A call prints as `t75 = call(b key 250)`: the symbols its hash reads.
+
+  The rule in numbers, against two shorter ones in use: "class first (constant < leaf < offset load < arithmetic), then
+  a 16-bit key" is wrong for 186 of the 1,745 two-operand sorts without a constant on 200 near misses: SU and count
+  come before the hash, not a class (a memory operand with a deeper address beats an addition, a stored
+  temporary's definition counts as its tree). "A named local hashes key << 5, a value-numbering temporary key << 6" is
+  right below key 2048 (above, a named one adds `^ key >> 11`).
+
+- **An export belongs to its build.** A 6251 export replayed under another build's allocator options (`--from` with
+  C2_BUILD unset) had every frame key one too low, which looked as if `add:hash` moved frame keys. The export now
+  carries its build (`build`) and `--from` switches to it, with a note on stderr. Under its own build `add:hash` moves
+  hash keys (and what reuses them) only.
+
+### 14.6 Xbox 360 14.00.6251: the order of two calls no sort decides [C]
+
+`a->F() - b->F()`, `<`, `==`, `/`, `<<`: such a node is not sorted, but **OptRebuildTuples** (0x1087dfe9) turns its
+tree back into tuples and emits the **second operand's subtree first when weight(src0) < weight(src1)** (unsigned;
+0x1087e064 for a node inside a tree, 0x1087e457 for a statement's root; the compare is 0x1087d693), unless the node's
+type is of the float class (`ty & 0xf000 == 0x5000`, build key `symkeys_float_class`): then the source order stays.
+Section 11.7 found the same rule on 13.00.9044. A call's arguments are not such a node.
+
+The hooks `rebuild` / `rebuild2` log it, and `sites` prints a row `OPSUB/eval` whose 1st operand is the one emitted
+first. It has no K: `swap FUNC K` counts MscMergeSort calls only. Nodes with a plain leaf on either side print none
+(nothing of it is emitted). `whatif`, `levers --site` and `compare` treat the row as a sort: the condition is the
+same descending, stable order.
+
+A pair can be settled in **pass 1**: in `(a->F() + 3) / (b->F() + 3)` the value emitted first gets a statement of its
+own (it is live across the other call), so pass 2 has no node with both. `sites --pass 2` repeats that pass-1 row as
+`OPDIV/p1/eval`.
+
+### 14.7 Xbox 360: orders against the original, `move:` and `name:` (`tools/ppcorders.py`) [C]
+
+    symkeys.py sites  SRC --func F --image GAME.pe --va VA --c2 6251 -- /O2
+    symkeys.py whatif SRC --func F --image GAME.pe --va VA add:frame@b:4 --c2 6251 -- /O2
+    symkeys.py levers SRC --func F --image GAME.pe --va VA --c2 6251 -- /O2        (or --asm-vs ORIG for --image / --va)
+
+With an original, every pass-2 order is **right**, **WRONG** (the two operands, or the two calls, are the other way
+round there) or **unread** (no instruction shows it). `whatif` then says what an edit does to each: **FIX** a wrong
+one, **BREAK** a right one, or flip an unread one, and lists what stays wrong. `levers` searches singles and pairs that
+fix every wrong order and break none, ranked by wrong left + right broken. Sorts against a constant are only counted.
+
+An operand is identified by the instruction that last wrote its register, a call by its target and its `this`, an
+indexed address by addrwhy's pairing (14.4). When no single instruction shows an order it is right if every word of its
+source line is the original's. On 399 matched sources: 1,193 right, 0 WRONG, 83 unread.
+
+Two edits stand for source changes a key count cannot express (Python engine only, section 12):
+
+- `move:V,W`: V's declaration statement moves up to just before W's. V's key and the reader's temporaries of its
+  initialiser move. Later temporaries keep their place: moving those of V's line as well (inlined callees, value
+  numbering) predicted fewer orders (2,585 of 2,601 against 2,601) and keys.
+- `name:$oN@W`: an optimiser temporary's value is kept in a named local first referenced before W, with **two
+  definitions** (a dead initialiser, or the value assigned again: with one, the local is propagated away and the
+  temporary returns). It then takes a frame key and a named symbol's hash. If the new declaration computes something
+  itself, its temporaries come on top (`add:tmp@W:n`).
+
+An equal weight after an edit is reported as a tie: the source order decides, which the trace does not show.
+
+**Held-out check** (cl 14.00.6251, GTA IV sources: 180 matched + 60 near misses drawn after the model was frozen, 199 of
+them with a declaration to edit; every order of the edited function against its compile):
+
+| real edit | edits | orders right | orders that really changed: predicted | false flips |
+|---|---|---|---|---|
+| n dead initialised locals added | 250 | 8,467 / 8,467 | 60 / 60 | 0 |
+| the same removed | 250 | 8,465 / 8,467 | 58 / 60 (2 ties) | 0 |
+| a declaration moved up | 207 | 7,088 / 7,093 | 31 / 36 (2 ties; 3 in one function, whose move adds a late temporary) | 0 |
+| a statement inserted, keys added where the trace has them | 91 | 2,333 / 2,333 | 11 / 11 | 0 |
+| two calls (12 shapes, 12 operators, object keys 1 to 7,407), pads added | 520 | 520 / 520 | 105 / 105 | 0 |
+
+(1, 1, 131 and 241 orders have no counterpart in the edited compile: their operands became other symbols.)
+
+The weights are the strong part. Which keys an arbitrary rewrite adds is not predicted: a loop written another way
+or a new reference makes temporaries only a compile shows.
+
+**On two matched functions**, from the unfixed source: 0x829B16D8's top `levers` answer is its known fix
+(`name:$o1511@off1`, both wrong orders fixed, 0 broken; naming it earlier breaks `off0`). 0x82443D40's wrong `lwzx`
+needs its two bases' keys shifted (`sub:tmp@..:52`, 0 broken); the real fix rewrites two loops and moves them by -52
+and +12, and those traced keys give the wanted flip and 0 broken in the model too.
 
 Tests: `symkeys_x360_hash_tests` (6251: the slot-0 wrap at keys 254 / 250, and the memory leaves' temporary and
-named bases) in tests/run_tests.py.
+named bases) and `symkeys_x360_order_tests` (6251: tests/data/addrppc/order6251.cpp) in tests/run_tests.py.

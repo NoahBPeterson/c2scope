@@ -83,6 +83,8 @@ pub struct Op {
     /// 17.00 x64: the operand's weight tree (index into Func::wn), only when op_weight hashes it (symkeys.py
     /// `wt_used`: ok, a key under it, the operand's weight), with the symbols under it
     pub wt: Option<usize>,
+    /// Xbox 360: the text of a call's result (symkeys.py `call_name`)
+    pub what: Option<String>,
     pub wt_syms: Vec<usize>,
 }
 
@@ -253,6 +255,7 @@ fn load_op(o: &Value, wn: &[WN]) -> Op {
     Op {
         wt,
         wt_syms,
+        what: opt_s(g("what")),
         kind: opt_i(g("kind")).unwrap_or(0),
         w,
         key: opt_i(g("key")),

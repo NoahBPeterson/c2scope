@@ -5198,6 +5198,98 @@ def symkeys_x360_hash_tests():
 symkeys_x360_hash_tests()
 
 
+def symkeys_x360_order_tests():
+    """Predicted operand and call orders on 14.00.6251 (docs/c2/symkeys.md 14.5 to 14.7), our own functions
+    tests/data/addrppc/order6251.cpp and hash6251.cpp: the weight trees re-weigh a call result under an edit, the
+    evaluation order of nodes no sort touches, move: / name:, an export's own build, and FIX / BREAK against an
+    original (order6251.cpp's `two` compiled with /DFIXED stands in for it)."""
+    if ARCH != "ppc" or _c2b.name() != "14.00.6251-xbox360":
+        skip("symkeys x360: predicted call and operand orders (10 checks)", "the Xbox 360 build 6251 only (C2_BUILD=6251)")
+        return
+    D = os.path.join(HERE, "tests", "data", "addrppc")
+    src, h6 = os.path.join(D, "order6251.cpp"), os.path.join(D, "hash6251.cpp")
+    d = tempfile.mkdtemp(prefix="ord6251_")
+    call = lambda out: re.findall(r"flip pass 2 line \d+ (\S+): was 1st (?:t\d+ = )?(\w+\(\w)", out)
+
+    def sk(args, **env):
+        e = {k: v for k, v in dict(os.environ, **env).items() if v is not None}
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py")] + list(args), capture_output=True,
+                           text=True, cwd=HERE, env=e)
+        if VERBOSE:
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        return r.stdout, r.stderr
+    js = os.path.join(d, "h.json")
+    sk(["export", h6, "--func", "callwrap", "--out", js, "--", "/O2"])
+    w = ["whatif", "--from", js, "--func", "callwrap", "add:frame@b:4"]
+    rs, py = sk(w)[0], sk(w, C2SCOPE_PY="1")[0]
+    check("symkeys x360 whatif: 4 keys before b flip the call order (b first at 250 / 254, a at 254 / 258); Rust = Python",
+          (call(rs), rs == py), ([("OPADD", "call(b")], True))
+    out, err = sk(["whatif", "--from", js, "--func", "callwrap", "add:hash@b:4"], C2_BUILD="14.00")
+    check("symkeys --from: an export is replayed under its own build whatever C2_BUILD says; add:hash moves no frame key",
+          ("was traced with c2 14.00.6251-xbox360" in err, bool(re.search(r"^# 0 user-visible symbols", out, re.M))), (True, True))
+    out = sk(["levers", "--from", js, "--func", "callwrap", "--site", "6:t71>t75", "--classes", "frame", "--n", "4"])[0]
+    m = re.search(r"^# (\d+) edit sets satisfy all 1 sorts", out, re.M)
+    check("symkeys x360 levers --site: edit sets for a call order", bool(m) and int(m.group(1)) > 0, True)
+
+    oj = os.path.join(d, "o.json")
+    sk(["export", src, "--out", oj, "--", "/O2"])
+    out = sk(["sites", "--from", oj, "--func", "", "--pass", "2"])[0]
+    blk = {m.group(1): b for b in out.split("####") for m in [re.match(r" \?(\w+)@@", b)] if m}
+    ev = lambda f: re.findall(r"^K +- pass 2 line +\d+ (\S+) +1st \w+\((\w) key", blk.get(f, ""), re.M)
+    check("symkeys x360 sites: a subtraction's call order (OP/eval) and one settled in pass 1 (OP/p1/eval), no K",
+          (ev("minus"), ev("split")), ([("OPSUB/eval", "b")], [("OPDIV/p1/eval", "b")]))
+    hn = lambda k: ((k & 0x7ff) << 5) ^ (k >> 11)
+    want = ["%04x" % (((hn(2198) << 8) + 8 + 2 * hn(2198) + 0xa1 - 0x16) & 0xffff),
+            "%04x" % (((hn(2097) << 8) + 8 + 2 * hn(2097) + 0xa1 + 8) & 0xffff)]
+    check("symkeys x360: call hashes of object keys above 2048 (a 2198 slot 0, b 2097 slot 1)",
+          re.findall(r"call\(\w key (\d+)\) +SU8 n6 h(\w+)", blk.get("big", "")), [("2198", want[0]), ("2097", want[1])])
+
+    # move: and name: against the compile with the statement moved / the load named
+    text = open(src).read()
+    mv = os.path.join(d, "mv.cpp")
+    decl = "    A* d = GetA(3);\n"
+    open(mv, "w").write(text.replace(decl, "", 1).replace("    A* c = GetA(2);\n", decl + "    A* c = GetA(2);\n", 1))
+    keys = lambda out: {m.group(2): int(m.group(1)) for m in re.finditer(r"^\s*(\d+) frame \d+\s+([a-dmr])\s", out, re.M)}
+    real = keys(sk(["keys", mv, "--func", "two", "--all", "--", "/O2"])[0])
+    out = sk(["whatif", "--from", oj, "--func", "two", "move:d,c", "--show", "a", "--show", "b"])[0]
+    pred = {m.group(1): int(m.group(2)) for m in re.finditer(r"^  ([a-d]) +\d+ -> +(\d+)", out, re.M)}
+    check("symkeys move:V,W: the keys of the compile with the declaration moved",
+          (pred.get("c"), pred.get("d")), (real.get("c"), real.get("d")))
+    real = keys(sk(["keys", src, "--func", "named", "--all", "--", "/O2", "/DFIXED"])[0])
+    out = sk(["sites", "--from", oj, "--func", "named", "--pass", "2"])[0]
+    t = re.search(r"1st (\$o\d+) \(key 130\)", out)
+    out = sk(["whatif", "--from", oj, "--func", "named", "name:%s@b" % (t.group(1) if t else "$o0")])[0]
+    pred = {m.group(1): int(m.group(2)) for m in re.finditer(r"^  (\S+) +\d+ -> +(\d+)", out, re.M)}
+    check("symkeys name:$oN@W: the load kept in a local with two definitions takes the local's key, b and r one more",
+          (pred.get(t.group(1)) if t else None, pred.get("b"), pred.get("r")), (real.get("m"), real.get("b"), real.get("r")))
+
+    # verdicts: the words of `two` with four more locals before b are the original
+    sys.path[:0] = [os.path.join(HERE, "tools"), os.path.join(HERE, "tools", "x360")]
+    import opsites, ppcalign
+    k = os.path.join(d, "fixed")
+    os.makedirs(k)
+    opsites.trace_bundle(src, ["/O2", "/DFIXED"], keep=k, func="two")
+    words, _rel = ppcalign.coff(os.path.join(k, "order6251.obj"), "?two@@YAHXZ")
+    orig = os.path.join(d, "two.txt")
+    with open(orig, "w") as fh:
+        fh.write("".join("%08x %08x\n" % (4 * i, x) for i, x in enumerate(words)))
+    vs = [src, "--func", "two", "--asm-vs", orig]
+    batch = os.path.join(d, "edits.txt")
+    open(batch, "w").write("add:frame@b:4\nadd:frame@c:4\nadd:frame@a:1\n")
+    out = sk(["whatif"] + vs + ["--batch", batch, "--compact", "--", "/O2"])[0]
+    check("symkeys x360 --asm-vs: the call order of b and a is WRONG, that of c and d right",
+          re.findall(r"original: (\d+) right, (\d+) WRONG, (\d+) unread", out), [("1", "1", "0")])
+    check("symkeys x360 whatif --asm-vs: 4 keys before b fix it; before c they fix it and break the right one; 1 before a: no",
+          re.findall(r"\| (\d) fixed, (\d) BROKEN, \d unread flip, (\d) still wrong", out),
+          [("1", "0", "0"), ("1", "1", "0"), ("0", "0", "1")])
+    out = sk(["levers"] + vs + ["--classes", "frame", "--n", "4", "--depth", "1", "--top", "1", "--", "/O2"])[0]
+    m = re.search(r"^(\S+)\n +1 of 1 fixed, 0 BROKEN", out, re.M)
+    check("symkeys x360 levers --asm-vs: the top edit fixes the wrong order and breaks none", bool(m), True)
+
+
+symkeys_x360_order_tests()
+
+
 # cl 17.00 x64 runs these probe files (c2force on NColor, ticket T32 M3); the x86 builds run every probe
 X64_PROBES = ["c2force64.py", "c2force_pairs.py", "c2force17.py"]
 
