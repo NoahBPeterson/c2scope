@@ -1338,6 +1338,9 @@ def _cond_safe(B, i, j, a, z, rw):
     lhs = st[:eq]
     if len(lhs) == 1:
         return lhs[0] not in cond and ("(" not in st or plain)
+    dm = rw.DECL.match(B.text, B.toks[i][1])
+    if dm and dm.group(2) in cond:
+        return False
     return plain
 
 
@@ -1684,6 +1687,82 @@ def _eqif_cond(c, V):
     return None
 
 
+def _eqif_encloses(B, decl, st):
+    """True if the brace block enclosing token decl encloses (or equals) the block enclosing st."""
+    d_blk = B.block[decl]
+    if d_blk == 0:
+        return True
+    cur = B.block[st]
+    while True:
+        if cur == d_blk:
+            return True
+        if cur == 0:
+            return False
+        nxt = B.block[cur]
+        if nxt == cur:
+            return False
+        cur = nxt
+
+
+def _eqif_var_safe(B, V, st, rw):
+    """Conservative check: is V declared, in scope, and definitely initialized before statement st?"""
+    if V == "this":
+        return True
+    if V not in B.vars:
+        return False
+    _ty, decl = B.vars[V]
+    if decl is None:
+        return False
+    if decl < 0:
+        return True
+    if decl >= st or B.paren[decl] > 0:
+        return False
+    if not _eqif_encloses(B, decl, st):
+        return False
+    # Check declaration statement end so we never read V inside its own initializer statement.
+    d_st = max((x for x in B.starts if x <= decl), default=None)
+    if d_st is None:
+        return False
+    d_k = B.starts.index(d_st)
+    d_s = rw._stmt(B, d_k)
+    if not d_s or st < d_s[1]:
+        return False
+    # Initialized directly at this declarator: `T V = E;` (not aggregate `{...}`).
+    if decl + 1 < len(B.toks) and B.toks[decl + 1][0] == "=":
+        if decl + 2 < len(B.toks) and B.toks[decl + 2][0] != "{":
+            return True
+        return False
+    # Otherwise require an unconditional straight-line assignment `V = E;` (without reading V on RHS)
+    # in the same enclosing block strictly before st, with no label/goto/case/default that could skip it.
+    d_blk = B.block[decl]
+    assigned = False
+    for k, s_i in enumerate(B.starts):
+        if s_i <= d_st:
+            continue
+        if s_i >= st:
+            break
+        if B.block[s_i] != d_blk:
+            continue
+        t0 = B.toks[s_i][0]
+        if t0 in ("case", "default", "goto", "return", "break", "continue", "throw"):
+            return False
+        if s_i + 1 < len(B.toks) and B.toks[s_i + 1][0] == ":" and re.match(r"[A-Za-z_]\w*$", t0):
+            return False
+        s_rng = rw._stmt(B, k)
+        if not s_rng:
+            continue
+        si, sj = s_rng
+        if t0 in ("if", "else", "switch", "for", "while", "do", "try", "catch"):
+            continue
+        if any(B.toks[q][0] == "goto" for q in range(si, sj)):
+            return False
+        if sj - si >= 4 and B.toks[si][0] == V and B.toks[si + 1][0] == "=" and B.paren[si] == 0:
+            rhs = [B.toks[q][0] for q in range(si + 2, sj - 1)]
+            if V not in rhs:
+                assigned = True
+    return assigned
+
+
 def g_eqif(c, V, sts):
     """`if ((int)V & 1) S; else S;` around a statement S of the block: two equal arms. They reach Color as three
     new blocks (the test reads V) and are merged away after it (head merge, the jumps to the next instruction,
@@ -1701,12 +1780,21 @@ def g_eqif(c, V, sts):
         s = c.rw._stmt(B, k) if k is not None else None
         if not s or B.paren[st]:
             continue
+        if B.toks[st][0] in ("case", "default", "else", "if", "for", "while", "switch", "do", "try", "catch"):
+            continue
+        if not _eqif_var_safe(B, V, st, c.rw):
+            continue
         i, j = s
         dm = c.rw.DECL.match(B.text, B.toks[i][1])
         if dm and dm.group(3) == "=" and "," not in B.text[dm.end():B.toks[j - 1][2]] and not \
-                re.search(r"\bconst\b|&|\[", dm.group(1)) and (re.search(SCALAR, dm.group(1)) or "*" in dm.group(1)):
+                re.search(r"\b(const|static)\b|&|\[", dm.group(1)) and (re.search(SCALAR, dm.group(1)) or "*" in dm.group(1)):
+            # Skip `T x; if ((int)x & 1) { x = e; } else { x = e; }`: reads x uninitialized (UB).
+            if dm.group(2) == V:
+                continue
             # `T x = e;`: declared first, then assigned in both arms
             e_ = B.text[dm.end():B.toks[j - 1][1]].strip()
+            if e_.startswith("{"):
+                continue
             yield ("eqif", "`%s %s; if %s %s = .. else ..` at line +%d (equal arms, merged after Color)" % (
                 dm.group(1).strip(), dm.group(2), cond, dm.group(2), c.lineoff(i)),
                    [(B.toks[i][1], B.toks[j - 1][2], "%s %s; if %s { %s = %s; } else { %s = %s; }" % (
@@ -1797,6 +1885,15 @@ def g_guard(c, lines):
                    x, "[]" if m.group(1) else "", m.group(2), x, x, m.group(6))))], "")
 
 
+def _is_bitfield_member(text, expr):
+    """Conservative check: True if expr ends in `.field` or `->field` declared as a bitfield in text."""
+    m = re.search(r"(?:\.|->)([A-Za-z_]\w*)$", expr.strip())
+    if not m:
+        return False
+    name = m.group(1)
+    return bool(re.search(r"\b%s\s*:\s*\d+\s*;" % re.escape(name), text))
+
+
 def g_helperbind(c):
     """`&p->m` / `&refparam` in the inline helpers the target uses (and in the target) bound through a reference:
     in a function with an EH frame the binding survives inlining as a no-code candidate (frontend.md; this is
@@ -1806,7 +1903,7 @@ def g_helperbind(c):
     seen = set()
     for h in [target] + c.hs.used_helpers(c.text, target, fns):
         for s_, e_, expr in c.hs.sites_in(c.text, h):
-            if (s_, e_) in seen:
+            if (s_, e_) in seen or _is_bitfield_member(c.text, expr):
                 continue
             seen.add((s_, e_))
             yield ("helperbind", "&hs_bind(%s) in %s" % (expr[:40], h[0]), [(s_, e_, "&hs_bind(%s)" % expr)], "")
@@ -1818,6 +1915,16 @@ def g_rw(c, fam, lines, pick=None):
     for f, desc, edits in c.rw.FAMILIES[fam](B):
         if pick and not pick(desc):
             continue
+        # Cannot bind a non-const reference declaration (`T& out = expr;`) to a by-value helper (`hs_id`/`hs_cp`).
+        if fam == "wrap" and re.match(r"(?:arg\s+)?(?:hs_id|hs_cp)\(", desc):
+            bad_ref = False
+            for s_, _e_, _r in edits:
+                before = B.text[max(0, s_ - 80):s_]
+                if re.search(r"&\s*[A-Za-z_]\w*\s*=\s*$", before) and not re.search(r"\bconst\b[^;{}]*&\s*[A-Za-z_]\w*\s*=\s*$", before):
+                    bad_ref = True
+                    break
+            if bad_ref:
+                continue
         ls = {c.text.count("\n", 0, e[0]) - c.line0 for e in edits}
         if lines and not (ls & lines):
             continue
@@ -2625,6 +2732,10 @@ def _calls_at(B, i, j):
             z = _close(B, q + 1)
             if z is None or z >= j:
                 break
+            # Skip detached member calls whose receiver is a complex expression (e.g. `f()->g()` or `a[i]->g()`).
+            if k > 0 and B.toks[k - 1][0] in (".", "->", ".*", "->*", "::"):
+                q = z + 1
+                continue
             out.append((k, z))
             q = z + 1
             continue
@@ -2636,6 +2747,8 @@ def g_condsplit(c, sts):
     """`if (f(..) op E)` -> `auto rz_r = f(..); if (rz_r op E)`: the call's result gets a web of its own (the named
     result of an intrinsic or helper, e.g. a reference count's decrement). Only a call that the condition evaluates
     first and always (nothing short-circuits before it)."""
+    if getattr(c, "no_auto", False):
+        return
     B = c.B
     for st in sts:
         if B.toks[st][0] not in ("if", "while") or B.toks[st + 1][0] != "(" or B.paren[st]:
@@ -2659,6 +2772,8 @@ def g_ordercalls(c, sts):
     """A statement with two calls at its top level: both results named, in the source's order and exchanged
     (`auto rz_a = g(..); auto rz_b = f(..);`). Exchanging is a change of evaluation order: the same program only
     when the two calls do not depend on each other (the tool cannot know; check)."""
+    if getattr(c, "no_auto", False):
+        return
     B = c.B
     for st in sts:
         s = _stmt_span(c, st)
@@ -2673,6 +2788,9 @@ def g_ordercalls(c, sts):
         if len(calls) != 2:
             continue
         (k1, e1), (k2, e2) = calls
+        # Skip chained/nested member calls where the second call follows the first's receiver expression.
+        if e1 + 1 < j and B.toks[e1 + 1][0] in (".", "->", ".*", "->*", "["):
+            continue
         c1, c2 = B.src(k1, e1 + 1), B.src(k2, e2 + 1)
         rest = [(B.toks[k1][1], B.toks[e1][2], "rz_a"), (B.toks[k2][1], B.toks[e2][2], "rz_b")]
         pos = B.toks[i][1]
@@ -2810,7 +2928,13 @@ def generate(c, w):
         out = g_rel(c, w)
     pick = set(c.a.constructs.split(",")) if c.a.constructs else None
     out = [v for v in out if not pick or v[0] in pick]
-    return out[:c.a.limit] if c.a.limit else out
+    dedup, seen = [], set()
+    for v in out:
+        ek = _edit_key(v[2], v[3])
+        if ek not in seen:
+            seen.add(ek)
+            dedup.append(v)
+    return dedup[:c.a.limit] if c.a.limit else dedup
 
 
 def g_keys_earlier(c, w, nm):
@@ -2969,14 +3093,14 @@ def g_keys(c, w):
 
 # ---------------------------------------------------------------- run: measure every candidate
 
+def _edit_key(edits, tail):
+    return repr((sorted(edits), tail))
+
+
 def measure(c, cands, want, tag0):
-    def one(k):
-        fam, desc, edits, tail = cands[k]
-        tag = "%s%03d" % (tag0, k)
-        try:
-            f, path = c.build(tag, edits, tail)
-        except (Exception, SystemExit) as e:
-            return dict(k=k, err=str(e)[-160:], fam=fam, desc=desc)
+    bcache = c.__dict__.setdefault("_built_cache", {})
+
+    def _score_res(k, fam, desc, f, path):
         d = Delta(c.base, f)
         r = dict(k=k, fam=fam, desc=desc, d=d, f=f, path=path, regs=c.regs_ok(f), rd=c.regdiff(f), bd=c.bdiff(f))
         if want["kind"] == "load":
@@ -3038,8 +3162,32 @@ def measure(c, cands, want, tag0):
         else:
             r["v"], r["side"] = verdict(want, d)
         return r
-    with ThreadPoolExecutor(c.a.jobs) as ex:
-        res = list(ex.map(one, range(len(cands))))
+
+    def one(k):
+        fam, desc, edits, tail = cands[k]
+        tag = "%s%03d" % (tag0, k)
+        try:
+            f, path = c.build(tag, edits, tail)
+        except (Exception, SystemExit) as e:
+            return k, False, str(e)[-160:], None
+        return k, True, f, path
+
+    res = [None] * len(cands)
+    todo = []
+    for k, (fam, desc, edits, tail) in enumerate(cands):
+        ek = _edit_key(edits, tail)
+        if ek in bcache:
+            ok, a_, b_ = bcache[ek]
+            res[k] = _score_res(k, fam, desc, a_, b_) if ok else dict(k=k, err=a_, fam=fam, desc=desc)
+        else:
+            todo.append((k, ek))
+    if todo:
+        with ThreadPoolExecutor(c.a.jobs) as ex:
+            built = list(ex.map(one, [k for k, _ek in todo]))
+        for (k, ek), (_k, ok, a_, b_) in zip(todo, built):
+            bcache[ek] = (ok, a_, b_)
+            fam, desc, _e, _t = cands[k]
+            res[k] = _score_res(k, fam, desc, a_, b_) if ok else dict(k=k, err=a_, fam=fam, desc=desc)
     order = {"exact": 0, "yes": 1, "no": 2}
     good = [r for r in res if "err" not in r]
     good.sort(key=lambda r: (r["v"] == "no", r["d"].bag > 0, order[r["v"]], r["d"].bag, r["d"].code, len(r["side"]), r["k"]))
@@ -3256,26 +3404,43 @@ def _note_closest(st, r):
 
 
 def measure_edit(c, a, w, tag, st):
-    """Every construct for one parsed edit, measured once per run (cached by the edit's text)."""
+    """Every construct for one parsed edit, measured once per run (cached by the edit's text and by variant edit key)."""
     cache = c.__dict__.setdefault("_meas", {})
     if w["text"] in cache:
         return cache[w["text"]]
-    cands = [v for v in generate(c, w) if v[0] != "store" or a.with_store]
+    bcache = c.__dict__.setdefault("_built_cache", {})
+    all_cands = [v for v in generate(c, w) if v[0] != "store" or a.with_store]
     room = max(0, a.max_compiles - st["ncomp"])
-    cands = cands[:room]
+    # Reuse already-compiled identical variants without spending compile budget on duplicates,
+    # and deduplicate identical candidates within this edit as well.
+    cands, seen_ek, new_n = [], set(), 0
+    for v in all_cands:
+        ek = _edit_key(v[2], v[3])
+        if ek in seen_ek:
+            continue
+        seen_ek.add(ek)
+        if ek in bcache:
+            cands.append(v)
+        elif new_n < room:
+            cands.append(v)
+            new_n += 1
     if not cands:
         cache[w["text"]] = ([], [])
         return cache[w["text"]]
-    st["done"].update(repr((sorted(g[2]), g[3])) for g in cands)
     good, bad = measure(c, cands, w, tag)
-    st["ncomp"] += len(cands)
+    st["ncomp"] += new_n
+    dedup_note = len(cands) - new_n
     for r in good:
+        ek = _edit_key(cands[r["k"]][2], cands[r["k"]][3])
         r["edits"], r["tail"] = cands[r["k"]][2], cands[r["k"]][3]
         r["for"] = w["text"]
         _note_closest(st, r)
-        st["pool"].append(r)
-    print("  %s: %d candidates, %d realise it (%d with the same instructions)" % (
-        w["text"], len(cands), sum(1 for r in good if r["v"] != "no"), sum(1 for r in good if r["v"] != "no" and r["d"].bag == 0)))
+        if ek not in st["done"]:
+            st["pool"].append(r)
+    st["done"].update(_edit_key(g[2], g[3]) for g in cands)
+    print("  %s: %d candidates (%d new, %d reused), %d realise it (%d with the same instructions)" % (
+        w["text"], len(cands), new_n, dedup_note, sum(1 for r in good if r["v"] != "no"),
+        sum(1 for r in good if r["v"] != "no" and r["d"].bag == 0)))
     for r in good[:2]:
         show(c, r)
     cache[w["text"]] = (good, cands)

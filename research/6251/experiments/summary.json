@@ -1,0 +1,321 @@
+{
+  "compiler": {
+    "cl_exe_sha256": "709CC482DE37BF52B36DD93E7CD4D00285A52B6DC65E2441A4875E4FE7BD3375",
+    "version": "14.00.6251 (Xbox 360), identical to sprint3-perturb toolchain copy"
+  },
+  "repo_commit": "0ec5ec4ef609611a8aa0f85863fcbbdbf9a852c0",
+  "genuine_22_budget60": {
+    "cases": 22,
+    "outcomes": {
+      "unchanged": 22
+    },
+    "compiles_total": 1320,
+    "x360_diffs_base_total": 138,
+    "x360_diffs_best_total": 138,
+    "sprint2_same_cases": {
+      "case_outcomes": {
+        "unchanged": 16,
+        "no_variants": 6
+      },
+      "config": {
+        "max_answers": 12,
+        "max_compiles": 60,
+        "jobs": 3,
+        "timeout_s": 240
+      },
+      "variants_total": 631
+    }
+  },
+  "genuine_22_budget400_diagnostic": {
+    "cases": 22,
+    "outcomes": {
+      "unchanged": 22
+    },
+    "compiles_total": 3194,
+    "x360_diffs_base_total": 138,
+    "x360_diffs_best_total": 138
+  },
+  "genuine_single_edit_sweep_unbounded": {
+    "cases": 22,
+    "cases_with_an_improving_single_edit": 0,
+    "edits": 1452,
+    "by_family": {
+      "andnest": {
+        "edits": 14,
+        "compile_fail": 0,
+        "code_changed": 0,
+        "improved": 0,
+        "regressed": 0
+      },
+      "comm": {
+        "edits": 240,
+        "compile_fail": 0,
+        "code_changed": 10,
+        "improved": 0,
+        "regressed": 10
+      },
+      "compound": {
+        "edits": 13,
+        "compile_fail": 0,
+        "code_changed": 0,
+        "improved": 0,
+        "regressed": 0
+      },
+      "guardswap": {
+        "edits": 1,
+        "compile_fail": 0,
+        "code_changed": 1,
+        "improved": 0,
+        "regressed": 1
+      },
+      "hoist": {
+        "edits": 235,
+        "compile_fail": 0,
+        "code_changed": 0,
+        "improved": 0,
+        "regressed": 0
+      },
+      "ifnorm": {
+        "edits": 1,
+        "compile_fail": 0,
+        "code_changed": 1,
+        "improved": 0,
+        "regressed": 1
+      },
+      "ifswap": {
+        "edits": 39,
+        "compile_fail": 0,
+        "code_changed": 24,
+        "improved": 0,
+        "regressed": 24
+      },
+      "logswap": {
+        "edits": 7,
+        "compile_fail": 0,
+        "code_changed": 7,
+        "improved": 0,
+        "regressed": 7
+      },
+      "mention": {
+        "edits": 429,
+        "compile_fail": 0,
+        "code_changed": 1,
+        "improved": 0,
+        "regressed": 1
+      },
+      "mirror": {
+        "edits": 60,
+        "compile_fail": 0,
+        "code_changed": 39,
+        "improved": 0,
+        "regressed": 39
+      },
+      "ormerge": {
+        "edits": 4,
+        "compile_fail": 0,
+        "code_changed": 0,
+        "improved": 0,
+        "regressed": 0
+      },
+      "splitinit": {
+        "edits": 288,
+        "compile_fail": 0,
+        "code_changed": 0,
+        "improved": 0,
+        "regressed": 0
+      },
+      "stmtswap": {
+        "edits": 121,
+        "compile_fail": 0,
+        "code_changed": 37,
+        "improved": 0,
+        "regressed": 36
+      }
+    }
+  },
+  "perturb_pilot": {
+    "cases": 6,
+    "recovered": 6,
+    "improved_not_exact": 0,
+    "compiles_total": 19
+  },
+  "perturb_pilot_ablation_pre_pilot_catalogue": {
+    "families_removed": [
+      "ifnorm",
+      "negfold",
+      "ifswap ==/!= fold"
+    ],
+    "cases": 6,
+    "recovered": 4,
+    "compiles_total": 135
+  },
+  "perturb_self": {
+    "cases": 30,
+    "recovered": 30,
+    "improved_not_exact": 0,
+    "compiles_total": 115,
+    "inverse_in_catalogue=True": {
+      "cases": 30,
+      "recovered": 30
+    },
+    "inverse_in_catalogue=False": {
+      "cases": 0,
+      "recovered": 0
+    },
+    "by_perturb_family": {
+      "mirror": {
+        "cases": 10,
+        "recovered": 10
+      },
+      "comm": {
+        "cases": 10,
+        "recovered": 10
+      },
+      "ifswap": {
+        "cases": 7,
+        "recovered": 7
+      },
+      "stmtswap": {
+        "cases": 2,
+        "recovered": 2
+      },
+      "ifnorm": {
+        "cases": 1,
+        "recovered": 1
+      }
+    }
+  },
+  "checker_agreement_x360_vs_match_py": {
+    "agree": 80,
+    "disagree": 0
+  },
+  "unsafe_changes_counted": 0,
+  "perturbations": {
+    "pilot": {
+      "functions": 8,
+      "operators": {
+        "commute": {
+          "tried": 16,
+          "changed": 0
+        },
+        "notzero": {
+          "tried": 2,
+          "changed": 0
+        },
+        "subscript": {
+          "tried": 12,
+          "changed": 0
+        },
+        "arrow": {
+          "tried": 12,
+          "changed": 0
+        },
+        "parens": {
+          "tried": 20,
+          "changed": 0
+        },
+        "swapdecl": {
+          "tried": 2,
+          "changed": 0
+        },
+        "ifinvert": {
+          "tried": 2,
+          "changed": 2
+        },
+        "relflip": {
+          "tried": 8,
+          "changed": 4
+        },
+        "zerotest": {
+          "tried": 3,
+          "changed": 0
+        },
+        "compound": {
+          "tried": 1,
+          "changed": 0
+        },
+        "rettemp": {
+          "tried": 1,
+          "changed": 0
+        },
+        "preinc": {
+          "tried": 2,
+          "changed": 0
+        },
+        "forwhile": {
+          "tried": 2,
+          "changed": 0
+        }
+      }
+    },
+    "ext": {
+      "functions": 200,
+      "operators": {
+        "commute": {
+          "tried": 243,
+          "changed": 30
+        },
+        "subscript": {
+          "tried": 199,
+          "changed": 0
+        },
+        "arrow": {
+          "tried": 366,
+          "changed": 0
+        },
+        "parens": {
+          "tried": 344,
+          "changed": 3
+        },
+        "swapdecl": {
+          "tried": 64,
+          "changed": 24
+        },
+        "zerotest": {
+          "tried": 74,
+          "changed": 0
+        },
+        "preinc": {
+          "tried": 82,
+          "changed": 0
+        },
+        "splitand": {
+          "tried": 19,
+          "changed": 0
+        },
+        "relflip": {
+          "tried": 113,
+          "changed": 65
+        },
+        "forwhile": {
+          "tried": 39,
+          "changed": 0
+        },
+        "compound": {
+          "tried": 39,
+          "changed": 1
+        },
+        "rettemp": {
+          "tried": 25,
+          "changed": 0
+        },
+        "ifinvert": {
+          "tried": 37,
+          "changed": 31
+        },
+        "swapstmt": {
+          "tried": 53,
+          "changed": 41
+        },
+        "notzero": {
+          "tried": 21,
+          "changed": 0
+        },
+        "ternary": {
+          "tried": 6,
+          "changed": 3
+        }
+      }
+    }
+  }
+}
