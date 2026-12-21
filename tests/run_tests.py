@@ -1343,6 +1343,179 @@ def callform_tests():
           ("2 calls, 2 forms" in run(plus), "call [reg] (slot 0)" in run(plus)), (True, True))
 
 
+def neartriage_tests():
+    """tools/neartriage.py (docs/c2/neartriage.md): the listing-only near-miss triage. A synthetic function (no game
+    bytes) against hand-made drafts, one per class, plus the perturbations of the synthetic-validation set, a /FAsc
+    listing and a batch manifest. Offline, no compile."""
+    import io, contextlib, random, neartriage as N
+    d = tempfile.mkdtemp()
+
+    def emit(body, base=0x401000):
+        """orig.s text of [(label or None, mnemonic, operands)] with `@L` jump targets resolved."""
+        va, lab = {}, {}
+        for k, (l, mn, ops) in enumerate(body):
+            va[k] = base + 4 * k
+            if l:
+                lab[l] = va[k]
+        return "".join("%08x  %s  %s\n" % (va[k], mn, re.sub(r"@(\w+)", lambda m: "0x%x" % lab[m.group(1)], ops))
+                       for k, (l, mn, ops) in enumerate(body))
+
+    F = [(None, "push", "ebx"), (None, "push", "esi"), (None, "push", "edi"), (None, "sub", "esp, 0x10"),
+         (None, "mov", "esi, ecx"), (None, "mov", "edi, dword ptr [esp + 0x20]"), (None, "xor", "ebx, ebx"),
+         (None, "mov", "dword ptr [esp + 4], ebx"), (None, "mov", "dword ptr [esp + 8], edi"),
+         (None, "cmp", "esi, edi"), (None, "jl", "@ELSE"),
+         (None, "mov", "eax, dword ptr [esi + 8]"), (None, "add", "eax, dword ptr [esi + 0xc]"),
+         (None, "mov", "ecx, dword ptr [edi + 4]"), (None, "mov", "edx, dword ptr [esi + ecx]"),
+         (None, "push", "edx"), (None, "push", "eax"), (None, "call", "0x402000"), (None, "add", "esp, 8"),
+         (None, "jmp", "@JOIN"),
+         ("ELSE", "fld", "dword ptr [esi + 0x10]"), (None, "fmul", "dword ptr [esi + 0x14]"),
+         (None, "fsub", "dword ptr [esp + 4]"), (None, "fstp", "dword ptr [esp + 0xc]"),
+         (None, "mov", "ecx, dword ptr [esp + 0xc]"), (None, "mov", "dword ptr [edi], ecx"),
+         ("JOIN", "mov", "eax, dword ptr [esp + 8]"), (None, "inc", "ebx"), (None, "test", "eax, ecx"),
+         (None, "cmp", "ebx, 0x10"), (None, "jl", "@JOIN"),
+         (None, "mov", "eax, ebx"), (None, "add", "esp, 0x10"), (None, "pop", "edi"), (None, "pop", "esi"),
+         (None, "pop", "ebx"), (None, "ret", "4")]
+    orig = os.path.join(d, "orig.s")
+    open(orig, "w").write(emit(F))
+    O = N.read_orig(orig)
+
+    def cls(body, text=None):
+        p = os.path.join(d, "draft.s")
+        open(p, "w").write(text if text is not None else emit(body))
+        r = N.triage(O, N.read_draft(p)[0], dict(orig=orig))
+        return r["class"] + ("/" + r["sub"] if r.get("sub") else "")
+
+    def edit(*changes, swap=None, drop=None, insert=None):
+        b = [list(x) for x in F]
+        for k, mn, ops in changes:
+            b[k][1:] = [mn or b[k][1], ops if ops is not None else b[k][2]]
+        if swap is not None:
+            b[swap], b[swap + 1] = b[swap + 1], b[swap]
+        if drop is not None:
+            del b[drop]
+        if insert is not None:
+            b.insert(insert[0], [None] + list(insert[1:]))
+        return [tuple(x) for x in b]
+
+    def rename(body, a, b, lo=0, hi=None, keep_pushpop=True):
+        m = {a: b, b: a}
+        out = []
+        for k, (l, mn, ops) in enumerate(body):
+            if lo <= k < (hi if hi is not None else len(body)) and not (keep_pushpop and mn in ("push", "pop")):
+                ops = re.sub(r"\b(e[a-d]x|esi|edi)\b", lambda q: m.get(q.group(1), q.group(1)), ops)
+            out.append((l, mn, ops))
+        return out
+
+    check("neartriage: identical listings are a match", cls(F), "match")
+    check("neartriage: esi and edi trade values: callee-saved registers, `cmp edi, esi` a rename",
+          cls(rename(F, "esi", "edi")), "registers/callee-saved")
+    check("neartriage: eax and edx trade places between two calls: scratch registers",
+          cls(rename(F, "eax", "edx", 11, 17, keep_pushpop=False)), "registers/scratch")
+    check("neartriage: `cmp edi, esi` + jg for `cmp esi, edi` + jl: operand order (compare)",
+          cls(edit((9, None, "edi, esi"), (10, "jg", None))), "operand-order/compare")
+    check("neartriage: [ecx + esi] for [esi + ecx]: operand order (sib, addrwhy)",
+          cls(edit((14, None, "edx, dword ptr [ecx + esi]"))), "operand-order/sib")
+    check("neartriage: the two loads of an add exchanged: operand order",
+          cls(edit((11, None, "eax, dword ptr [esi + 0xc]"), (12, None, "eax, dword ptr [esi + 8]"))),
+          "operand-order/commutative")
+    check("neartriage: fsubr for fsub: operand order (x87)", cls(edit((22, "fsubr", None))), "operand-order/x87")
+    check("neartriage: two stores of one shape issued the other way round: issue order", cls(edit(swap=7)),
+          "issue-order")
+    check("neartriage: a load moved past an inc in its block: issue order", cls(edit(swap=26)), "issue-order")
+    b = [list(x) for x in F]
+    b.insert(9, [None] + b.pop(11)[1:])
+    check("neartriage: a load hoisted above the compare into the block before: motion",
+          cls([tuple(x) for x in b]), "motion")
+    sl = [(l, mn, ops.replace("[esp + 4]", "[esp + X]").replace("[esp + 8]", "[esp + 4]")
+           .replace("[esp + X]", "[esp + 8]")) for l, mn, ops in F]
+    check("neartriage: two frame slots exchanged: slots", cls(sl), "slots")
+    check("neartriage: sub esp, 0x14: frame size",
+          cls(edit((3, None, "esp, 0x14"), (32, None, "esp, 0x14"), (5, None, "edi, dword ptr [esp + 0x24]"))),
+          "frame-size")
+    inv = F[:10] + [(None, "jge", "@THEN")] + F[20:26] + [(None, "jmp", "@JOIN")] + \
+        [("THEN",) + F[11][1:]] + F[12:19] + F[26:]
+    check("neartriage: the branch inverted and its arms exchanged: block order", cls(inv), "block-order")
+    check("neartriage: one mov missing: instruction count", cls(edit(drop=31)), "count")
+    check("neartriage: one call missing: calls", cls(edit(drop=17)), "calls")
+    check("neartriage: a member displacement differs: values",
+          cls(edit((21, None, "dword ptr [esi + 0x18]"))), "values")
+    check("neartriage: an fxch more: x87-fxch", cls(edit(insert=(21, "fxch", "st(1)"))), "x87-fxch")
+    pp = [(None, "push", "ebp")] + F[:35] + [(None, "pop", "ebp")] + F[35:]
+    check("neartriage: one more saved register pushed and popped: saved-set", cls(pp), "saved-set")
+    check("neartriage: an alignment pad before the loop: pad", cls(edit(insert=(26, "lea", "ecx, [ecx]"))), "pad")
+    st = [(None, "mov", "eax, %d" % k) for k in range(30)] + [(None, "ret", "")]
+    check("neartriage: another function altogether: structure", cls(st), "structure")
+    T = [(None, "push", "esi"), (None, "cmp", "ecx, 0"), (None, "je", "@Z"), (None, "mov", "eax, 1"),
+         (None, "jmp", "@X"), ("Z", "xor", "eax, eax"), ("X", "pop", "esi"), (None, "ret", "")]
+    T2 = T[:4] + [(None, "pop", "esi"), (None, "ret", "")] + T[5:]
+    tp = os.path.join(d, "t.s")
+    open(tp, "w").write(emit(T))
+    p2 = os.path.join(d, "t2.s")
+    open(p2, "w").write(emit(T2))
+    check("neartriage: a tail copied where the original jumps to it: tail-merge",
+          N.triage(N.read_orig(tp), N.read_draft(p2)[0])["class"], "tail-merge")
+    # the perturbations the synthetic validation uses: class known by construction
+    rows = N.parse_s(orig)
+    got = {}
+    for kind in ("saved", "cmp", "sib", "fsub", "order", "slot", "frame", "invert", "delete", "call", "value",
+                 "fxch", "pad"):
+        text = N.perturb(rows, kind, random.Random(1))
+        c = cls(None, text) if text else "no site"
+        got[kind] = (N.EXPECT[kind] in (c, c.split("/")[0]), c)
+    check("neartriage: every perturbation of the fixture is classified as made",
+          sorted((k, c) for k, (ok, c) in got.items() if not ok), [])
+    # a /FAsc listing (code bytes) as the draft: the PROC picked by the original's address
+    lst = os.path.join(d, "f.asm")
+    open(lst, "w").write("_TEXT\tSEGMENT\n?g@@YAHXZ PROC\t\t\t\t\t; g\n  00000\t33 c0\t\t xor\t eax, eax\n"
+                         "  00002\tc3\t\t ret\t 0\n?g@@YAHXZ ENDP\n"
+                         "?f_00401000@@YAHPAH@Z PROC\t\t\t\t\t; f, COMDAT\n"
+                         "  00000\t8b 41 04\t mov\t eax, DWORD PTR [ecx+4]\n  00003\t2b 01\t\t sub\t eax, DWORD PTR [ecx]\n"
+                         "  00005\tc3\t\t ret\t 0\n?f_00401000@@YAHPAH@Z ENDP\n_TEXT\tENDS\nEND\n")
+    o2 = os.path.join(d, "o2.s")
+    open(o2, "w").write("00401000  mov  eax, dword ptr [ecx + 4]\n00401003  sub  eax, dword ptr [ecx]\n"
+                        "00401005  ret  \n")
+    o3 = os.path.join(d, "o3.s")
+    open(o3, "w").write("00401000  mov  edx, dword ptr [ecx + 4]\n00401003  sub  edx, dword ptr [ecx]\n"
+                        "00401005  ret  \n")
+    a2, a3 = N.read_orig(o2), N.read_orig(o3)
+    lst2, f2 = N.read_draft(lst, None, a2.va0)
+    check("neartriage: /FAsc listing: the PROC named after the address, a match against its orig.s",
+          (f2, N.triage(a2, lst2)["class"]), ("?f_00401000@@YAHPAH@Z", "match"))
+    r3 = N.triage(a3, lst2, dict(src="f.cpp", func="f", orig=o3, flags="/O2"))
+    check("neartriage: /FAsc listing: eax for edx is a scratch register, next step `c2trace.py scratch`",
+          (r3["class"], r3["sub"], re.sub(r" --c2 \S+", "", r3["next"]).startswith(
+              "uv run tools/c2trace.py scratch f.cpp --func f --why -- /O2")),
+          ("registers", "scratch", True))
+    # batch: a manifest with truth, the summary and the JSON (deterministic)
+    man = os.path.join(d, "m.jsonl")
+    with open(man, "w") as f:
+        for name, body, truth in (("a", F, "match"), ("b", edit(drop=17), "calls"),
+                                  ("c", rename(F, "esi", "edi"), "registers/callee-saved"),
+                                  ("e", edit(swap=26), "slots")):
+            p = os.path.join(d, name + ".draft.s")
+            open(p, "w").write(emit(body))
+            f.write(json.dumps(dict(name=name, orig=orig, draft=p, truth=truth)) + "\n")
+    outs = []
+    for k in range(2):
+        buf = io.StringIO()
+        js = os.path.join(d, "out%d.json" % k)
+        with contextlib.redirect_stdout(buf):
+            N.main(["batch", man, "--json", js])
+        outs.append((buf.getvalue(), open(js).read()))
+    check("neartriage: batch summary scores the truth column (3 of 4, the wrong truth named)",
+          ("truth: 3 of 4" in outs[0][0], "issue-order 1" in outs[0][0]), (True, True))
+    check("neartriage: batch output is deterministic", outs[0] == outs[1], True)
+    dd = os.path.join(d, "dir")
+    os.makedirs(dd)
+    open(os.path.join(dd, "x.orig.s"), "w").write(emit(F))
+    open(os.path.join(dd, "x.draft.s"), "w").write(emit(edit(drop=17)))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        N.main(["batch", dd])
+    check("neartriage: a directory of NAME.orig.s / NAME.draft.s pairs is a batch too",
+          "1 near misses: calls 1" in buf.getvalue(), True)
+
+
 def swdiff_tests():
     """tools/swdiff.py: the per-case convergence driver — the case attribution walk, the fix
     classifiers (register / shape / spill / call-shape / vtable), the shared-tail map, the vtable
@@ -2365,6 +2538,7 @@ judge_tests()
 ncolsim_tests()
 ncolspill_tests()
 callform_tests()
+neartriage_tests()
 xdata_tests()
 odslots_tests()
 swdiff_tests()

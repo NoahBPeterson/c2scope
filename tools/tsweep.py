@@ -405,8 +405,8 @@ def _key(ins):
                             re.fullmatch(r"\s*\w+\s*,\s*(?:dword ptr\s*)?\[\s*\w+\s*(?:\+\s*0x0*0?\s*|\+\s*0\s*)?\]\s*",
                                          ins[1].lower())):
         return ("npad", ())                         # alignment padding: the listing's npad, decoded as lea r, [r]
-    if ins[0] == "nop" or ins[0] == "mov" and regs == ("edi", "edi"):
-        return ("npad", ())                         # npad 2
+    if ins[0] == "nop" or ins[0] == "mov" and regs == ("edi", "edi") and "[" not in ins[1]:
+        return ("npad", ())                         # npad 2 (`mov edi, edi`; `mov edi, [edi]` is a load)
     return (CS_MNEMONIC.get(ins[0], ins[0]), regs)
 
 
