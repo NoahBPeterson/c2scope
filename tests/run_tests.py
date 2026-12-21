@@ -4506,14 +4506,16 @@ build_table_names_tests()
 
 
 def unittest_files_tests():
-    """tests/test_*.py: unittest files (contributors' tests, c2scope PRs #15-#17), each run as one check."""
-    import glob, unittest
+    """tests/test_*.py: unittest files (contributors' tests, c2scope PRs #15-#17, #26), each run as one check, each in a
+    process of its own: a file may set C2_BUILD or import the tools for another build (test_realize_ppc_fixes.py sets
+    6251 at import), which in this process would make every later x86 check compile with the Xbox cl."""
+    import glob
     for f in sorted(glob.glob(os.path.join(HERE, "tests", "test_*.py"))):
-        suite = unittest.defaultTestLoader.discover(os.path.dirname(f), pattern=os.path.basename(f),
-                                                    top_level_dir=os.path.dirname(f))
-        r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
-        bad = [str(t) for t, _ in r.failures + r.errors]
-        check("%s: all %d unittest cases pass" % (os.path.basename(f), r.testsRun), bad, [])
+        r = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", os.path.dirname(f), "-p",
+                            os.path.basename(f), "-t", os.path.dirname(f)], cwd=HERE, capture_output=True, text=True)
+        m = re.search(r"^Ran (\d+) tests?", r.stderr, re.M)
+        bad = [] if r.returncode == 0 else re.findall(r"^(?:FAIL|ERROR): .*$", r.stderr, re.M) or [r.stderr[-300:]]
+        check("%s: all %s unittest cases pass" % (os.path.basename(f), m.group(1) if m else "?"), bad, [])
 
 
 unittest_files_tests()
