@@ -80,10 +80,10 @@
    "driver 7079c, 4th pass"
   ],
   "@dop2_PreEncode@4": [
-   "6ff82",
+   "7007e",
    0,
    "near",
-   "driver 7079c, 5th pass (x86 has PreEncode before EncodeAndRelated; inferred as for 8153)"
+   "driver 7079c, 7th pass; calls MscClean (desktop 15.00's PreEncode calls MscClean; was swapped with CodegenFinish until 2026-12-21)"
   ],
   "@dop2_FinalFlowOpts@4": [
    "6fffc",
@@ -104,10 +104,10 @@
    "8153 318fb by the call-graph walk from the driver (callee lists aligned) and c2port match from 8153 (they agree)"
   ],
   "@dop2_CodegenFinish@4": [
-   "7007e",
+   "6ff82",
    0,
    "near",
-   "driver 7079c, 7th pass; calls MscClean and Schedule"
+   "driver 7079c, 5th pass; calls LoFinalLower (desktop 15.00's CodegenFinish calls LoFinalLower; was swapped with PreEncode until 2026-12-21)"
   ],
   "@MscClean@4": [
    "7589f",
@@ -302,10 +302,10 @@
    "called after the push sequence of 8153 59b0b (5689f); 165/169 instructions as 8153 5a107; traced on zlib (inlining)"
   ],
   "@HshBuildTable@4": [
-   "108f23",
+   "4ff6c",
    0,
    "near",
-   "8153 11ad5d by the call-graph walk from the driver (callee lists aligned) and c2port match from 8153 (they agree)"
+   "called through a one-instruction stub at 15.00's HshBuildTable call position; calls HshEnterAssign (108f23 was a constant folder, fixed 2026-12-21)"
   ],
   "@HshEnterAssign@8": [
    "4fbbd",
@@ -1164,7 +1164,7 @@
   "GoptSingleUseCopyProp": "47fe2 8153 4b265 at the same call position",
   "LurUnroll": "6f89d 8153 748bd at the same call position",
   "GoptConstantFoldCompareBlk": "49839 8153 4c73f at the same call position; called per block by the loop 4a17e",
-  "HshBuildTable": "4ff6c 8153 530f7 at the same call position; called by the stub 41ee9; the table's @HshBuildTable@4 108f23 (carried from 8153's 11ad5d) is not it",
+  "HshBuildTable": "4ff6c 8153 530f7 at the same call position; called by the stub 41ee9; the table's @HshBuildTable@4 before 2026-12-21: 108f23 (carried from 8153's 11ad5d), not it",
   "GdfInsertArtificialAssigns": "36db4 8153 394eb at the same call position",
   "GdfInsertAssertions": "37623 8153 39d83 at the same call position",
   "GoptRemoveAssumes": "42727 8153 4513c at the same call position",

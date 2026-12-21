@@ -80,10 +80,10 @@
    "driver 75834, 4th pass"
   ],
   "@dop2_PreEncode@4": [
-   "75014",
+   "75111",
    0,
    "near",
-   "driver 75834, 5th pass (x86 has PreEncode before EncodeAndRelated; inferred)"
+   "driver 75834, 7th pass; calls MscClean (desktop 15.00's PreEncode calls MscClean; was swapped with CodegenFinish until 2026-12-21)"
   ],
   "@dop2_FinalFlowOpts@4": [
    "7508f",
@@ -104,16 +104,16 @@
    "called by dop2_FinalFlowOpts; loose 0.82"
   ],
   "@dop2_CodegenFinish@4": [
-   "75111",
+   "75014",
    0,
    "near",
-   "driver 75834, 7th pass"
+   "driver 75834, 5th pass; calls LoFinalLower (desktop 15.00's CodegenFinish calls LoFinalLower; was swapped with PreEncode until 2026-12-21)"
   ],
   "@MscClean@4": [
    "7d3ce",
    0,
    "near",
-   "called by dop2_CodegenFinish; loose 0.51"
+   "called by dop2_PreEncode; loose 0.51"
   ],
   "@dop2_EncodeAndRelated@4": [
    "751ec",
@@ -290,10 +290,10 @@
    "loose 0.55; the call in ecx, its callee [+4]"
   ],
   "@HshBuildTable@4": [
-   "11ad5d",
+   "530f7",
    0,
    "near",
-   "loose 0.55"
+   "called through a one-instruction stub at 15.00's HshBuildTable call position; calls HshEnterAssign (11ad5d was a constant folder, fixed 2026-12-21)"
   ],
   "@HshEnterAssign@8": [
    "52d40",
@@ -1146,7 +1146,7 @@
   "GoptSingleUseCopyProp": "4b265 GlobalOptimize: after GdfRemoveDeadStores twice, as 15.00 (757 ins; the loose index says InlineInlinee)",
   "LurUnroll": "748bd GlobalOptimize: after LurWorthIt and SsaOptimize",
   "GoptConstantFoldCompareBlk": "4c73f called per block by the loop 4d06e (cmp [..], 2710h) inlined from GlobalOptimize",
-  "HshBuildTable": "530f7 called by the stub 4490c at 15.00's HshBuildTable position; ends with HshEnterAssign and HshBuildKillLists (the table's @HshBuildTable@4 11ad5d, loose 0.55, is a constant folder, not it)",
+  "HshBuildTable": "530f7 called by the stub 4490c at 15.00's HshBuildTable position; ends with HshEnterAssign and HshBuildKillLists (the table's @HshBuildTable@4 before 2026-12-21: 11ad5d, loose 0.55, is a constant folder, not it)",
   "GdfInsertArtificialAssigns": "394eb GlobalOptimize, after HshBuildTable; calls GdfInsertArtificialAssign",
   "GdfInsertAssertions": "39d83 GlobalOptimize, after GdfInsertArtificialAssigns; calls GdfInsertAssertion",
   "GoptRemoveAssumes": "4513c GlobalOptimize: after GdfRemoveArtificialAssigns / GdfRemoveAssertions / GoptRebuildFlowGraph, as 15.00",
@@ -1170,7 +1170,7 @@
   "MdmInsertEntryExit": "11ecc1 PowerPC: dop2_CodegenUpdate, the prologue / epilogue insertion (makes calls: __savegprlr style), 15.00's MdmInsertEntryExit position",
   "FgDoLateFlowOpts": "36502 dop2_PostCodegenFlowOpts' last call (also dop2_FinalFlowOpts' first)",
   "FgDoLateFlowOptsOnce": "360ec called by FgDoLateFlowOpts",
-  "LoFinalLower": "106d35 PowerPC: the call after FgBuildFlowGraph in the table's dop2_PreEncode (75014), 15.00's LoFinalLower position (calls a 1255-instruction lowering)",
+  "LoFinalLower": "106d35 PowerPC: the call after FgBuildFlowGraph in the table's dop2_CodegenFinish (75014), 15.00's LoFinalLower position (calls a 1255-instruction lowering)",
   "FgLowerSwitches": "301f0 dop2_EncodeAndRelated: after PogoRecordDynInstr, as 15.00",
   "Encode": "2d957 EncEmitFunc: between its two indirect calls before LiListFunction (69413), 15.00's Encode position; IL lengths are 4 here"
  },
