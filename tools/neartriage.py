@@ -1014,7 +1014,7 @@ def classify(A, B):
             elif t == "jcc-invert":
                 comp["block-order"] += 1
                 det["block-order"].append("inverted %s %s" % ("branch" if a.mn[0] == "j" else "condition", d))
-                inverted.append((a.mn, b.mn))
+                inverted.append((a.mn, b.mn, i))
             elif t == "jcc-mirror":
                 comp["operand-order"] += 1
                 det["operand-order"].append("compare reversed, %s mirrored %s" % (
@@ -1069,12 +1069,17 @@ def classify(A, B):
                 det.pop(c, None)
     # an inverted branch (cmov, setcc) and nothing else: the arms were not exchanged, so the draft does the opposite
     # thing. That is a wrong condition in the source, not a block order. (Two registers traded around a cmov exchange
-    # its arms.)
-    if inverted and not (moved or rest_miss or rest_extra or loadswap) and set(comp) == {"block-order"} and comp["block-order"] == len(inverted) and not (
-            subs and any(x[0] != "j" for x, _ in inverted)):
+    # its arms; two arms of one shape, `push A; call T` both, may have been exchanged unseen: still a block order.)
+    def arms_alike(S, k):
+        def arm(q):
+            return [S[x].mid for x in range(q, len(S)) if S[x].block == S[q].block and not is_jump(S[x].mn)] \
+                if q is not None and q < len(S) else []
+        return S[k].mn[0] == "j" and bool(arm(k + 1)) and arm(k + 1) == arm(S[k].target)
+    if inverted and not any(arms_alike(A, i) for _x, _y, i in inverted) and not (moved or rest_miss or rest_extra or loadswap) and set(comp) == {"block-order"} and comp["block-order"] == len(inverted) and not (
+            subs and any(x[0] != "j" for x, _y, _i in inverted)):
         comp["values"] = comp.pop("block-order")
         det["values"] = ["%s/%s (the opposite condition with the same blocks: %s against %s)" % (
-            x, y, CC_WORDS.get(cond(x)[1], cond(x)[1]), CC_WORDS.get(cond(y)[1], cond(y)[1])) for x, y in inverted[:4]]
+            x, y, CC_WORDS.get(cond(x)[1], cond(x)[1]), CC_WORDS.get(cond(y)[1], cond(y)[1])) for x, y, _i in inverted[:4]]
         det.pop("block-order")
     # registers
     if subs:

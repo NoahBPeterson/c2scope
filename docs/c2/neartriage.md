@@ -231,6 +231,10 @@ that traded places paired up as an operand width; and tsweep's keys masked every
 `0x3200000` and `0x3280000` (100 << 19, 101 << 19) were equal for bdiff, rdiff and every tool built on them. Where our
 side knows its relocations a number without one is now a constant (`tsweep.address_range`). **[C]**
 
+The other compilers (`--builds`, seed 8, 100 functions, 3,882 pairs each, never used for a fix): 13.10.3052 2 of 3,581
+judged contradicted, 14.00 3 of 3,583, 15.00.30729.1 3 of 3,579; no crash. An inverted branch whose two arms have one
+shape once addresses are masked (`push X; call F` both) stays `block-order`: an exchange of the arms would look the same.
+
 The oracle abstains on mixed differences (6% of the pairs), and permutations of the source seldom give a pure register
 difference on this compiler (about 20 rows a seed): the register classes rest on the sets above.
 

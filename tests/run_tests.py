@@ -1666,6 +1666,11 @@ def neartriage_tests():
            two(jc("je"), ex("jne"))[0], two(ex("jne"), jc("je"))[0]),
           ("values", True, "values", True, False, "block-order", "block-order"))
 
+    al = lambda c, f, g: ["cmp ecx, edx", "%s 0x401014" % c, "push eax", "call " + f, "jmp 0x40101c", "push eax", "call " + g,
+                          "add esp, 4", "ret"]
+    check("neartriage: an inverted branch over two arms of one shape (push; call) may have exchanged them: block order",
+          two(al("je", "0x402000", "0x403000"), al("jne", "0x403000", "0x402000"))[0], "block-order")
+
     # a constant among the image's addresses (100 << 19 = 0x3200000) is no address where our side knows its relocations
     def ours(v, relocs=True):
         t = N.tsweep.Instrs([("mov", "eax, " + v), ("ret", "")])
