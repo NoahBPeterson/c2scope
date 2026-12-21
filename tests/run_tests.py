@@ -1347,7 +1347,7 @@ def neartriage_tests():
     """tools/neartriage.py (docs/c2/neartriage.md): the listing-only near-miss triage. A synthetic function (no game
     bytes) against hand-made drafts, one per class, plus the perturbations of the synthetic-validation set, a /FAsc
     listing and a batch manifest. Offline, no compile."""
-    import io, contextlib, random, neartriage as N
+    import io, contextlib, random, neartriage as N, c2build
     d = tempfile.mkdtemp()
 
     def emit(body, base=0x401000):
@@ -1458,7 +1458,7 @@ def neartriage_tests():
     rows = N.parse_s(orig)
     got = {}
     for kind in ("saved", "cmp", "sib", "fsub", "order", "slot", "frame", "invert", "delete", "call", "value",
-                 "fxch", "pad"):
+                 "fxch", "pad", "headorder"):
         text = N.perturb(rows, kind, random.Random(1))
         c = cls(None, text) if text else "no site"
         got[kind] = (N.EXPECT[kind] in (c, c.split("/")[0]), c)
@@ -1479,13 +1479,15 @@ def neartriage_tests():
                         "00401005  ret  \n")
     a2, a3 = N.read_orig(o2), N.read_orig(o3)
     lst2, f2 = N.read_draft(lst, None, a2.va0)
-    check("neartriage: /FAsc listing: the PROC named after the address, a match against its orig.s",
-          (f2, N.triage(a2, lst2)["class"]), ("?f_00401000@@YAHPAH@Z", "match"))
-    r3 = N.triage(a3, lst2, dict(src="f.cpp", func="f", orig=o3, flags="/O2"))
-    check("neartriage: /FAsc listing: eax for edx is a scratch register, next step `c2trace.py scratch`",
-          (r3["class"], r3["sub"], re.sub(r" --c2 \S+", "", r3["next"]).startswith(
-              "uv run tools/c2trace.py scratch f.cpp --func f --why -- /O2")),
-          ("registers", "scratch", True))
+    ncolor = c2build.table() is not None and c2build.name().startswith("17.00")     # its x86 build has no `scratch`
+    if not N.X64:           # x86 code bytes
+        check("neartriage: /FAsc listing: the PROC named after the address, a match against its orig.s",
+              (f2, N.triage(a2, lst2)["class"]), ("?f_00401000@@YAHPAH@Z", "match"))
+        r3 = N.triage(a3, lst2, dict(src="f.cpp", func="f", orig=o3, flags="/O2"))
+        check("neartriage: /FAsc listing: eax for edx is a scratch register, next step `c2trace.py scratch`",
+              (r3["class"], r3["sub"], re.sub(r" --c2 \S+", "", r3["next"]).startswith(
+                  "uv run tools/%s f.cpp --func f --why -- /O2" % ("c2ncol.py" if ncolor else "c2trace.py scratch"))),
+              ("registers", "scratch", True))
     # batch: a manifest with truth, the summary and the JSON (deterministic)
     man = os.path.join(d, "m.jsonl")
     with open(man, "w") as f:
@@ -1514,6 +1516,147 @@ def neartriage_tests():
         N.main(["batch", dd])
     check("neartriage: a directory of NAME.orig.s / NAME.draft.s pairs is a batch too",
           "1 near misses: calls 1" in buf.getvalue(), True)
+
+    # -- the Mount & Blade decomp's report (2026-12-21) --
+    def tri(o, m):
+        po, pm = os.path.join(d, "ro.s"), os.path.join(d, "rm.s")
+        open(po, "w").write(emit(o))
+        open(pm, "w").write(emit(m))
+        return N.triage(N.read_orig(po), N.read_draft(pm)[0], dict(src="f.cpp", func="f", orig=po))
+
+    def name(r):
+        return r["class"] + ("/" + r["sub"] if r.get("sub") else "")
+    # 1. jump targets are places in the aligned code, not the instruction that comes first there
+    J = [(None, "push", "esi"), (None, "mov", "esi, ecx"), (None, "mov", "al, byte ptr [esi + 4]"),
+         (None, "test", "al, al"), (None, "je", "@A"), (None, "mov", "dword ptr [esi + 8], 1"),
+         ("A", "mov", "ecx, dword ptr [esi + 0x10]"), (None, "mov", "edx, dword ptr [esi + 0x14]"),
+         (None, "mov", "dword ptr [esi + 0x18], ecx"), (None, "test", "edx, edx"), (None, "mov", "ecx, esi"),
+         (None, "jne", "@B"), (None, "mov", "edx, dword ptr [0x5e2934]"), ("B", "call", "0x428e80"),
+         (None, "mov", "dword ptr [esi + 0x1c], eax"), (None, "pop", "esi"), (None, "ret", "")]
+    J1 = J[:6] + [("A",) + J[7][1:], (None,) + J[6][1:]] + J[8:]
+    r = tri(J, J1)
+    check("neartriage: the first two instructions of a je's target block reordered: issue order, the je goes to the "
+          "same place", (name(r), r["components"].get("block-order")), ("issue-order", None))
+    J2 = J1[:10] + J1[11:13] + [("B",) + J[10][1:], (None,) + J[13][1:]] + J[14:]
+    r = tri(J, J2)
+    check("neartriage: a mov sunk across a jne into its target block (M&B 0049b4f0): motion, next `il --diff`",
+          (name(r), r["components"].get("block-order"), "c2trace.py il" in r["next"] and "--diff" in r["next"]),
+          ("motion", None, True))
+    J3 = J[:10] + [J[11], J[10]] + J[12:]
+    check("neartriage: `mov ecx, esi; jne` against `jne; mov ecx, esi`: the mov moved, not the jne",
+          name(tri(J, J3)), "motion")
+    J4 = [(l, mn, "@B" if mn == "je" else o) for l, mn, o in J]
+    check("neartriage: a je to another block stays block order", name(tri(J, J4)), "block-order")
+    # 2. a loop pointer that starts 8 bytes further along
+    L = [(None, "push", "ebx"), (None, "push", "ebp"), (None, "push", "esi"), (None, "mov", "esi, ecx"),
+         (None, "xor", "ebx, ebx"), (None, "lea", "ebp, [esi + 0x20]"), ("H", "mov", "eax, dword ptr [ebp + 4]"),
+         (None, "add", "ebx, eax"), (None, "test", "byte ptr [ebp + 8], 1"), (None, "mov", "ecx, dword ptr [ebp]"),
+         (None, "je", "@N"), (None, "add", "ebx, ecx"), ("N", "add", "ebp, 0x20"), (None, "dec", "esi"),
+         (None, "jne", "@H"), (None, "mov", "eax, ebx"), (None, "pop", "esi"), (None, "pop", "ebp"),
+         (None, "pop", "ebx"), (None, "ret", "")]
+
+    def shift(body, start, reg=None, step="0x20", uses=(4, 8, 0)):
+        b = [list(x) for x in body]
+        b[5][2] = "ebp, [esi + 0x%x]" % start
+        for k, v in zip((6, 8, 9), uses):
+            b[k][2] = re.sub(r"\[ebp[^\]]*\]", "[ebp%s]" % (" %s %d" % ("-" if v < 0 else "+", abs(v)) if v else ""),
+                             b[k][2])
+        b[12][2] = "ebp, " + step
+        if reg:             # ebp and ebx trade places, as in the reported row
+            b = [[l, mn, o if mn in ("push", "pop") else re.sub(
+                r"\beb[px]\b", lambda m: {"ebp": "ebx", "ebx": "ebp"}[m.group(0)], o)] for l, mn, o in b]
+        return [tuple(x) for x in b]
+    r = tri(L, shift(L, 0x28, "ebx", uses=(-4, 0, -8)))
+    check("neartriage: every displacement off a renamed loop pointer 8 less, its start 8 more (M&B 004b5c30): "
+          "values/biased-pointer, next the loop passes' IL",
+          (name(r), r["components"]["values"], "@LoptStrengthReduce@12" in r["next"],
+           "4/-4, 8/0, 0/-8" in r["detail"][0] and "step 32" in r["detail"][0]),
+          ("values/biased-pointer", 3, True, True))
+    check("neartriage: the same displacements 8 more with the pointer started at the same place: a member offset, values",
+          name(tri(L, shift(L, 0x20, uses=(12, 16, 8)))), "values")
+    check("neartriage: one displacement off a biased pointer that does not shift with it: values",
+          name(tri(L, shift(L, 0x28, uses=(-4, 4, -8)))), "values")
+    check("neartriage: a biased pointer with another step (the element size): values",
+          name(tri(L, shift(L, 0x28, step="0x24", uses=(-4, 0, -8)))), "values")
+    b2 = shift(L, 0x28, uses=(-4, 0, -8))
+    b2[15] = (None, "mov", "eax, 7")
+    L2 = L[:15] + [(None, "mov", "eax, 9")] + L[16:]
+    r = tri(L2, b2)
+    check("neartriage: a biased pointer beside a real constant: plain values, both in the detail",
+          (name(r), "biased pointer" in r["detail"][0] and "0x9/0x7" in r["detail"][0]), ("values", True))
+    # a global above tsweep's address range (M&B's .bss reaches 0x8f00000), masked by a relocation on our side
+    if not N.X64:
+        H = J[:12] + [(None, "mov", "ecx, 0x8ee3c48")] + J[13:]
+        check("neartriage: an address above 0x4000000 against a relocated one is no difference",
+              name(tri(H, J[:12] + [(None, "mov", "ecx, 0x5a0000")] + J[13:])), "match")
+    # 3. COFF objects: one section with two functions, a call, a global, a tail jump and a jump table
+    import struct, coff
+
+    def obj(path, machine, code, funcs, labels, externs, relocs):
+        names = [(n, v, 1, 0x20, 2) for n, v in funcs] + [(n, v, 1, 0, 6) for n, v in labels] + \
+            [(n, 0, 0, 0x20, 2) for n in externs]
+        idx, strs, syms = {}, b"", b""
+        for k, (n, v, sec, typ, cls_) in enumerate(names):
+            idx[n] = k
+            syms += struct.pack("<IIIhHBB", 0, 4 + len(strs), v, sec, typ, cls_, 0)
+            strs += n.encode() + b"\0"
+        rel = b"".join(struct.pack("<IIH", o, idx[n], t) for o, n, t in relocs)
+        h = 20 + 40
+        with open(path, "wb") as f:
+            f.write(struct.pack("<HHIIIHH", machine, 1, 0, h + len(code) + len(rel), len(names), 0, 0) +
+                    struct.pack("<8sIIIIIIHHI", b".text", 0, 0, len(code), h, h + len(code), 0, len(relocs), 0,
+                                0x60000020) + code + rel + syms + struct.pack("<I", 4 + len(strs)) + strs)
+    if not N.X64:           # an x86 object
+        # f: mov eax,[esp+4]; cmp eax,1; ja D; jmp [eax*4+TAB]; C0: mov ecx,[glob]; call g; ret; C1: mov eax,[ecx+8]; ret;
+        #    D: jmp g (tail); TAB: dd C0, C1; then int3 fill and h: xor eax,eax; ret
+        code = bytes.fromhex("8b442404" "83f801" "7717" "ff248500000000" "8b0d00000000" "e800000000" "c3" "8b4108" "c3"
+                             "e900000000" "00000000" "00000000" "cccccc" "33c0c3")
+        ox = os.path.join(d, "f.obj")
+        obj(ox, 0x14c, code, [("?f@C@@QAEHH@Z", 0), ("?h@@YAHXZ", 0x30)],
+            [("$C0", 0x10), ("$C1", 0x1c), ("$TAB", 0x25)], ["?g@@YAHXZ", "?glob@@3PAHA"],
+            [(0xc, "$TAB", 6), (0x12, "?glob@@3PAHA", 6), (0x17, "?g@@YAHXZ", 0x14), (0x21, "?g@@YAHXZ", 0x14),
+             (0x25, "$C0", 6), (0x29, "$C1", 6)])
+        X = ["mov eax, dword ptr [esp + 4]", "cmp eax, 1", "ja 0x401020", "jmp dword ptr [eax*4 + 0x401025]",
+             "mov ecx, dword ptr [0x5e2934]", "call 0x428e80", "ret ", "mov eax, dword ptr [ecx + 8]", "ret ", "jmp 0x43b160"]
+        at = [0, 4, 7, 9, 0x10, 0x16, 0x1b, 0x1c, 0x1f, 0x20]
+
+        def xs(ins):
+            p = os.path.join(d, "x.s")
+            open(p, "w").write("".join("%08x %s\n" % (0x401000 + a, i) for a, i in zip(at, ins)))
+            return N.read_orig(p)
+        lo, sym = N.read_draft(ox, "C::f")
+        check("neartriage: a COFF object as the draft: --func picks the symbol, relocated fields masked, the jump table and "
+              "the fill left out", (sym, len(lo), name(N.triage(xs(X), lo))), ("?f@C@@QAEHH@Z", 10, "match"))
+        check("neartriage: an object's member displacement and scratch register are compared",
+              (name(N.triage(xs(X[:7] + ["mov eax, dword ptr [ecx + 0xc]"] + X[8:]), lo)),
+               name(N.triage(xs(X[:4] + ["mov edx, dword ptr [0x5e2934]"] + X[5:]), lo))), ("values", "registers/scratch"))
+        check("neartriage: without --func the largest function of the object, sizes up to the next symbol",
+              (N.read_draft(ox)[1], [f[3] for f in coff.Object(ox).functions]), ("?f@C@@QAEHH@Z", [0x30, 3]))
+        check("neartriage: the original may be an object too", name(N.triage(N.read_orig(ox, func="h"),
+                                                                           N.read_draft(ox, "h")[0])), "match")
+        dd = os.path.join(d, "dir2")
+        os.makedirs(dd)
+        xs(X)
+        os.rename(os.path.join(d, "x.s"), os.path.join(dd, "y.orig.s"))
+        os.rename(ox, os.path.join(dd, "y.draft.obj"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            N.main(["batch", dd])
+        check("neartriage: batch takes NAME.draft.obj", "1 near misses: match 1" in buf.getvalue(), True)
+    # x64 (its own process: --c2 17.00 sets the tools' registers): mov rax,[rip+glob]; call g; mov ecx,[rax+8]; ret
+    env = {k: v for k, v in os.environ.items() if k != "C2_BUILD"}
+    o64, s64 = os.path.join(d, "g64.obj"), os.path.join(d, "g64.s")
+    obj(o64, 0x8664, bytes.fromhex("488b0500000000" "e800000000" "8b4808" "c3"), [("?k@@YAHXZ", 0)], [],
+        ["?g@@YAHXZ", "?glob@@3PAHA"], [(3, "?glob@@3PAHA", 4), (8, "?g@@YAHXZ", 4)])
+    open(s64, "w").write("140001000 mov rax, qword ptr [rip + 0x1234]\n140001007 call 0x140002000\n"
+                         "14000100c mov ecx, dword ptr [rax + 0x10]\n14000100f ret \n")
+    p = subprocess.run([sys.executable, os.path.join(os.path.dirname(N.__file__), "neartriage.py"), "--c2", "17.00", s64,
+                        o64, "--func", "k"], capture_output=True, text=True, env=env)
+    check("neartriage: an x64 object: the rip-relative global and the call masked, the member offset compared",
+          re.findall(r"^g64\.obj +(\S+)|(values: .*)$", p.stdout, re.M), [("values", ""), ("", "values: mov 16/8")])
+    p = subprocess.run([sys.executable, os.path.join(os.path.dirname(N.__file__), "neartriage.py"), orig, o64],
+                       capture_output=True, text=True, env=env)
+    check("neartriage: an x64 object under an x86 build says so", "is an x64 object" in p.stderr, True)
 
 
 def swdiff_tests():

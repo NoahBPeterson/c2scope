@@ -10,9 +10,10 @@ usage: neartriage.py ORIG DRAFT [--func F] [--src SRC] [--json OUT] [-v] [-- FLA
        (any form: --c2 BUILD; x64 is --c2 17.00)
 
 ORIG is the original function: an orig.s (`VA mnemonic operands` per line, capstone style, or `+0xOFF ...`) or
---image EXE --va VA --size N (read and disassembled here). DRAFT is our compile: the same orig.s form (my.s), or a
-/FAsc listing (.asm / .cod: code bytes needed; --func picks the PROC, default the one named after ORIG's address,
-else the largest). The listing readers and bdiff's instruction keys are tsweep's (the ones bdiff, rdiff, regmap
+--image EXE --va VA --size N (read and disassembled here). DRAFT is our compile: the same orig.s form (my.s), a
+/FAsc listing (.asm / .cod: code bytes needed), or a COFF object (.obj, x86 or x64; relocated fields are masked as in
+a listing). --func picks the PROC / symbol, default the one named after ORIG's address, else the largest. ORIG may
+be a listing's or object's function too (--func names it on both sides). The listing readers and bdiff's instruction keys are tsweep's (the ones bdiff, rdiff, regmap
 and c2force score with), so what this calls a difference is what bdiff counts.
 
 Every row gets one class: the first of these that applies, in the order a near miss is worked on (AGENTS.md
@@ -27,8 +28,11 @@ c2scope command to run next. The other classes found are listed after it with th
   x87-fxch       only fxch on one side: the x87 operands come in the other order                 -> symkeys sites
   count          instructions on one side only (the mnemonics are listed)                       -> icount.py
   values         an immediate or a member displacement (not a frame slot) differs                -> lift.py
+                   values/biased-pointer: every displacement off one pointer is off by the same N and the pointer
+                   starts N bytes the other way: a loop pointer with another base     -> c2trace.py il (LoptStrengthReduce)
   frame-size     the frame's size (sub esp, N) differs                                           -> slotwant.py
-  block-order    an inverted branch, blocks in another order, a jump to another place            -> layout, merges
+  block-order    an inverted branch, blocks in another order, a jump to another place (by the aligned code around
+                 the target, not by the instruction it lands on)                                 -> layout, merges
   motion         an instruction moved into another basic block (hoisted, sunk)                    -> c2trace.py il --diff
   issue-order    the same instructions inside one block in another order                         -> schedwant.py
   operand-order  a commutative pair, a compare reversed with its jcc mirrored, x87 fsub/fsubr, the two loads of a
@@ -41,7 +45,7 @@ c2scope command to run next. The other classes found are listed after it with th
                    mixed                                                     -> regmap, rasim want
   pad            only an alignment pad (npad) on one side                                        -> loopheads
 
-Batch: DIR holds pairs NAME.orig.s + NAME.draft.{s,asm,cod} or NAME/orig.s + NAME/draft.{s,asm,cod}; a manifest
+Batch: DIR holds pairs NAME.orig.s + NAME.draft.{s,asm,cod,obj} or NAME/orig.s + NAME/draft.{s,asm,cod,obj}; a manifest
 is JSONL rows {"name", "orig", "draft", "func"?, "src"?, "truth"?}. A row with "truth" (a class or a list of
 classes it may be) is scored: the summary then prints the accuracy per true class and the confusions.
 """
@@ -246,10 +250,10 @@ def loose(c):
     return tuple(re.sub(r"\w+ ptr ", "", re.sub(r"R(?:8|16|32|64)\b", "R", x)) for x in c)
 
 
-def align(A, B):
+def align(A, B, coarse=False):
     """(pairs [(i, j)], missing [i: original only], extra [j: draft only]) over the mid shapes, replace runs paired by
-    their coarse shapes. A trailing run of the draft past its last pair (EH funclets) is dropped, as bdiff does."""
-    sa, sb = [x.mid for x in A], [x.mid for x in B]
+    their coarse shapes (coarse: over the coarse shapes from the start). A trailing run of the draft past its last pair (EH funclets) is dropped, as bdiff does."""
+    sa, sb = ([x.coarse if coarse else x.mid for x in S] for S in (A, B))
     pairs, miss, extra = [], [], []
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, sa, sb, autojunk=False).get_opcodes():
         if op == "equal":
@@ -366,6 +370,282 @@ def load_swaps(pairs, A, B):
     return hit
 
 
+# ---- addresses past tsweep's range ----
+
+def far_addresses(A, B):
+    """tsweep masks a number of an orig.s as an image address up to 0x4000000; an image with a larger .bss has
+    addresses above that (M&B's globals reach 0x8f00000), which our side, relocated, has masked. A number in
+    0x4000000 .. 0xfffffff that the other side never uses, where the other side has more masked fields under the same
+    mnemonic, is masked here too."""
+    def far(S):
+        out = collections.defaultdict(list)         # number -> [(instruction, operand, memory operand?)]
+        for k, x in enumerate(S):
+            for q, o in enumerate(x.ops):
+                v = signed(o.text if o.kind == "i" else o.disp if o.kind == "m" else "A")
+                if v is not None and 0x4000000 <= v < 0x10000000:
+                    out[v].append((k, q, o.kind == "m"))
+        return out
+
+    def masked(S):
+        return collections.Counter(x.mn for x in S for o in x.ops if o.text == "A" or o.kind == "m" and
+                                   o.disp.endswith("A"))
+    fa, fb = far(A), far(B)
+    for S, mine, other, T in ((A, fa, fb, B), (B, fb, fa, A)):
+        for v, at in mine.items():
+            if v in other:
+                continue
+            here, there = masked(S), masked(T)
+            if any(there[S[k].mn] > here[S[k].mn] for k, _q, _m in at):
+                for k, q, mem in at:
+                    o = S[k].ops[q]
+                    rekey(S, k, q, "A" if not mem else o.size + ("[%s+A]" % "+".join(o.regs) if o.regs else "[A]"))
+
+
+# ---- a pointer that starts N bytes further along (biased) ----
+
+_NO_WRITE = {"cmp", "test", "push", "call", "ret", "retn", "npad", "nop", "bt"}
+CALL_KILLS = ("a", "c", "d") + (("r8", "r9", "r10", "r11") if X64 else ())
+
+
+def signed(t):
+    """An immediate or displacement of a bdiff key as a signed number; None when it is masked."""
+    if t == "":
+        return 0
+    try:
+        v = int(t, 0)
+    except ValueError:
+        return None
+    return v - (1 << 32) if 0x80000000 <= v < 1 << 32 else v
+
+
+def step_of(x):
+    """(family, amount) of an instruction that moves a pointer by a constant (`add r, 32`, `inc r`, `lea r, [r+8]`)."""
+    if not x.ops or x.ops[0].kind != "r":
+        return None
+    f = fam(x.ops[0].reg)
+    if x.mn in ("inc", "dec") and len(x.ops) == 1:
+        return f, 1 if x.mn == "inc" else -1
+    if x.mn in ("add", "sub") and len(x.ops) == 2 and x.ops[1].kind == "i":
+        return f, signed(x.ops[1].text) * (1 if x.mn == "add" else -1)
+    if x.mn == "lea" and x.ops[1].regs == (x.ops[0].reg,) and signed(x.ops[1].disp) is not None:
+        return f, signed(x.ops[1].disp)
+    return None
+
+
+def writes(x):
+    """The register families an instruction gives a new value (a constant step is not one: step_of)."""
+    if x.mn == "call":
+        return CALL_KILLS
+    if x.mn.startswith("rep") or re.fullmatch(r"(movs|stos|lods|scas|cmps)[bwd]", x.mn) and not x.ops:
+        return ("si", "di", "c", "a")
+    if x.mn in ("cdq", "cqo", "cwde") or x.mn in ("mul", "div", "idiv") or x.mn == "imul" and len(x.ops) == 1:
+        return ("a", "d")
+    if x.mn == "xchg":
+        return tuple(fam(o.reg) for o in x.ops if o.kind == "r")
+    if x.mn in _NO_WRITE or is_jump(x.mn) or not x.ops or x.ops[0].kind != "r":
+        return ()
+    return (fam(x.ops[0].reg),)
+
+
+class Stretch:
+    """A register from one definition to the next, in listing order: `at` the defining instruction (-1: the entry),
+    `steps` [(index, amount)]."""
+    __slots__ = ("fam", "at", "steps")
+
+    def __init__(self, f, at):
+        self.fam, self.at, self.steps = f, at, []
+
+    def start(self, S, until):
+        """(kind, offset) of the pointer at instruction `until`: kind says what it was made from (ptr: another
+        register, sum: two of them, frame: a local's address, addr: a masked address, home: a reload from the frame,
+        else the instruction), offset the constant added to that (None when masked)."""
+        kind, off = "entry", 0
+        if self.at >= 0:
+            x = S[self.at]
+            kind = x.mn
+            if x.mn == "lea":
+                o = x.ops[1]
+                kind = "frame" if is_frame(o, S.frame_reg) else "ptr" if len(o.regs) == 1 and "*" not in o.regs[0] \
+                    else "sum"
+                off = signed(o.disp)
+                if off is None:
+                    kind = "addr"
+            elif x.mn == "mov" and len(x.ops) == 2:
+                o = x.ops[1]
+                if o.kind == "r":
+                    kind = "ptr"
+                elif o.kind == "t" or o.kind == "i":
+                    kind, off = "addr", None
+                elif is_frame(o, S.frame_reg):
+                    kind = "home"
+            elif x.mn == "add":
+                kind = "sum"
+        if off is not None:
+            off += sum(n for k, n in self.steps if k < until)
+        return kind, off
+
+
+def stretches(S):
+    """(uses {(instruction, operand index): Stretch} of the memory operands with one unscaled base register that is
+    not the frame's, regs {(instruction, operand index): Stretch} of the register operands read by cmp and mov,
+    every Stretch)."""
+    cur, uses, regs, every = {}, {}, {}, []
+
+    def new(f, at):
+        cur[f] = Stretch(f, at)
+        every.append(cur[f])
+        return cur[f]
+
+    def get(f):
+        return cur[f] if f in cur else new(f, -1)
+    for k, x in enumerate(S):
+        st = step_of(x)
+        for q, o in enumerate(x.ops):
+            if o.kind == "m" and not (x.mn == "lea" and st):
+                base = [r for r in o.regs if "*" not in r]
+                if len(base) == 1 and not is_frame(o, S.frame_reg) and signed(o.disp) is not None:
+                    uses[(k, q)] = get(fam(base[0]))
+            elif o.kind == "r" and (x.mn == "cmp" or x.mn == "mov" and q == 1):
+                regs[(k, q)] = get(fam(o.reg))
+        if st:
+            get(st[0]).steps.append((k, st[1]))
+        else:
+            for f in writes(x):
+                new(f, k)
+    return uses, regs, every
+
+
+def with_disp(o, n):
+    """The text of memory operand o with displacement n."""
+    return o.size + "[%s%s]" % ("+".join(o.regs), "%+d" % n if n else "")
+
+
+def rekey(S, k, q, text, mn=None):
+    x = S[k]
+    key = list(x.key)
+    key[q + 1] = text
+    if mn:
+        key[0] = mn
+    y = Ins(tuple(key), x.va)
+    y.target, y.block = x.target, x.block
+    y.mid, y.coarse = shapes(y, S.frame_reg)
+    S[k] = y
+
+
+def unbias(A, B):
+    """(B with every biased pointer's displacements and start rewritten to the original's, notes, absorbed A
+    indices, absorbed B indices).
+
+    A biased pointer: every displacement off one base register in one stretch (from its definition to the next)
+    differs from the original's by the same N, and the pointer starts N bytes further along, so each access reaches the
+    same address. The start must show it (`lea ebx, [esi+16]` for `lea ebp, [esi+8]`, an `add r, 8` more in front);
+    where it cannot (a masked global's address, a local whose own frame offset may differ), a loop pointer (the same
+    constant step on both sides) with two or more different displacements is enough. Displacements that differ while
+    the pointer starts at the same place are a member offset, and stay one."""
+    def disps(S):
+        return collections.Counter(o.disp for x in S for o in x.ops if o.kind == "m" and not is_frame(o, S.frame_reg))
+    if disps(A) == disps(B):
+        return B, [], set(), set()
+    (ua, ra, alla), (ub, rb, _allb) = stretches(A), stretches(B)
+    pairs = []
+    sm = difflib.SequenceMatcher(None, [x.coarse for x in A], [x.coarse for x in B], autojunk=False)
+    for m in sm.get_matching_blocks():
+        pairs += [(m.a + t, m.b + t) for t in range(m.size)]
+    amap = dict(pairs)
+    groups = {}
+    for i, j in pairs:
+        for q in range(len(A[i].ops)):
+            sa, sb = ua.get((i, q)), ub.get((j, q))
+            if sa and sb:
+                groups.setdefault((id(sa), id(sb)), (sa, sb, []))[2].append((i, j, q))
+    found, late = [], []
+
+    def split(st, first):       # its steps in front of the first use (the start), and the loop's own after it
+        return [k for k, _ in st.steps if k < first], sorted(n for k, n in st.steps if k >= first)
+    for sa, sb, us in groups.values():
+        ds = {signed(A[i].ops[q].disp) - signed(B[j].ops[q].disp) for i, j, q in us}
+        if len(ds) != 1 or not any(ds):
+            continue
+        n = ds.pop()
+        fa, fb = min(u[0] for u in us), min(u[1] for u in us)
+        (prea, loopa), (preb, loopb) = split(sa, fa), split(sb, fb)
+        if loopa != loopb:
+            continue
+        (ka, oa), (kb, ob) = sa.start(A, fa), sb.start(B, fb)
+        seen = len({A[i].ops[q].disp for i, j, q in us})
+        shown = ka == kb and oa is not None and ob is not None and ob - oa == n
+        loop = bool(loopa) and seen > 1
+        g = (sa, sb, us, n, prea, preb, loopa)
+        if ka == kb and (shown and (ka != "frame" or loop or seen > 1) or ka in ("frame", "addr") and loop):
+            found.append((g, shown))
+        elif ka == kb and ka in ("home", "ptr"):
+            late.append(g)
+    # a biased pointer reloaded from its home, or copied: the same shift, no start of its own to see
+    for g in late:
+        sa, sb, n = g[0], g[1], g[3]
+        x, y = A[sa.at], B[sb.at]
+        for (h, _s) in list(found):
+            same = (h[0].fam, h[1].fam) == ((sa.fam, sb.fam) if x.ops[1].kind == "m" else
+                                            (fam(x.ops[1].regs[0]), fam(y.ops[1].regs[0])) if x.ops[1].regs and
+                                            y.ops[1].regs else (fam(x.ops[1].reg or ""), fam(y.ops[1].reg or "")))
+            if h[3] == n and same and sa.start(A, sa.at)[1] == sb.start(B, sb.at)[1]:
+                found.append((g, None))
+                break
+    if not found:
+        return B, [], set(), set()
+    out = Side(B)
+    out.frame_reg, out.frame, out.listing = B.frame_reg, B.frame, B.listing
+    notes, gone_a, gone_b = [], set(), set()
+
+    def same_start(sa, sb, prea, preb):
+        """Rewrite the draft's start of the pointer to the original's."""
+        x, y = (A[sa.at], out[sb.at]) if sa.at >= 0 and sb.at >= 0 else (None, None)
+        if x and x.mn == y.mn == "lea" and signed(x.ops[1].disp) is not None and signed(y.ops[1].disp) is not None:
+            rekey(out, sb.at, 1, with_disp(y.ops[1], signed(x.ops[1].disp)))
+        elif x and x.mn == "mov" and y.mn == "lea" and x.ops[1].kind == "r":
+            rekey(out, sb.at, 1, y.ops[1].regs[0], "mov")
+        elif x and x.mn == "lea" and y.mn == "mov" and y.ops[1].kind == "r":
+            rekey(out, sb.at, 1, "[%s%+d]" % (y.ops[1].reg, signed(x.ops[1].disp)), "lea")
+        rest = set(preb)
+        for k in prea:
+            j = amap.get(k)
+            if j in rest:
+                rest.discard(j)
+                if len(A[k].ops) == len(out[j].ops) == 2 and out[j].ops[1].kind == "i":
+                    rekey(out, j, 1, A[k].ops[1].text)
+            else:
+                gone_a.add(k)
+        gone_b.update(rest)
+    for (sa, sb, us, n, prea, preb, loop), shown in found:
+        for i, j, q in us:
+            rekey(out, j, q, with_disp(out[j].ops[q], signed(A[i].ops[q].disp)))
+        if shown is not None:
+            same_start(sa, sb, prea, preb)
+        reg = [next(o for o in S[k].ops[q].regs if "*" not in o) for S, k, q in ((A, us[0][0], us[0][2]),
+                                                                                 (B, us[0][1], us[0][2]))]
+        if not loop:                # a loop pointer reloaded from its home before the step
+            loop = [m for st in alla if st.fam == sa.fam and st.at > sa.at and st.steps and
+                    st.start(A, st.at)[0] == "home" for _k, m in st.steps][:1]
+        ex = list(dict.fromkeys("%s/%s" % (A[i].ops[q].disp or "0", B[j].ops[q].disp or "0") for i, j, q in us))
+        notes.append((len(us), "biased pointer: %s in the original, %s in the draft, starts %d byte(s) further %s in the "
+                               "draft; every displacement off it shifts with it (%s)%s%s" % (
+                                   reg[0], reg[1], abs(n), "along" if n > 0 else "back", ", ".join(ex[:4]),
+                                   "; a loop pointer, step %d" % loop[0] if loop else "",
+                                   "" if shown is not False else "; its start is masked or a frame slot: not compared")))
+    # the loop's end pointer moves with it: `cmp ebx, edi` where edi was made the same N bytes further along
+    byid = {(id(g[0]), id(g[1])): g[3] for g, _s in found}
+    for i, j in pairs:
+        if A[i].mn != "cmp" or not all((k, q) in r for k, r in ((i, ra), (j, rb)) for q in (0, 1)):
+            continue
+        for q in (0, 1):
+            n = byid.get((id(ra[(i, q)]), id(rb[(j, q)])))
+            sa, sb = ra[(i, 1 - q)], rb[(j, 1 - q)]
+            (ka, oa), (kb, ob) = sa.start(A, i), sb.start(B, j)
+            if n and ka == kb and oa is not None and ob is not None and ob - oa == n:
+                same_start(sa, sb, [k for k, _ in sa.steps if k < i], [k for k, _ in sb.steps if k < j])
+    return out, notes, gone_a, gone_b
+
+
 # ---- the census and the extra / missing instructions ----
 
 def call_form(x):
@@ -430,9 +710,16 @@ def classify(A, B):
     if [x.key for x in A] == [x.key for x in B] and [x.target for x in A] == [x.target for x in B]:
         res["class"] = "match"
         return res
+    B, biased, gone_a, gone_b = unbias(A, B)
     pairs, miss, extra = align(A, B)
+    if miss and collections.Counter(A[i].mid for i in miss) != collections.Counter(B[j].mid for j in extra) and \
+            collections.Counter(A[i].coarse for i in miss) == collections.Counter(B[j].coarse for j in extra):
+        # nothing is on one side only: `[r], [r+4]` against `[r+4], [r+8]` paired its `[r+4]`s and left the ends over.
+        # Aligned without the displacements, when that leaves nothing but moved instructions
+        p2, m2, e2 = align(A, B, coarse=True)
+        if collections.Counter(A[i].mid for i in m2) == collections.Counter(B[j].mid for j in e2):
+            pairs, miss, extra = p2, m2, e2
     comp, det = collections.Counter(), collections.defaultdict(list)
-    amap = dict(pairs)
     # `mov r, X; add r, Y` here and `mov r, Y; add r, X` there with X and Y of different shapes (a register and a
     # memory operand): the two loads of a commutative op, unmatched by shape
     loadswap = 0
@@ -462,7 +749,8 @@ def classify(A, B):
             moved.append((left[B[j].mid].pop(0), j))
         else:
             rest_extra.append(j)
-    rest_miss = sorted(i for v in left.values() for i in v)
+    rest_miss = sorted(i for v in left.values() for i in v if i not in gone_a)
+    rest_extra = [j for j in rest_extra if j not in gone_b]
     unmatched = len(rest_miss) + len(rest_extra)
     big = max(len(A), len(B), 1)
     if unmatched > 0.4 * big or len(pairs) < 0.5 * min(len(A), len(B)):
@@ -470,6 +758,16 @@ def classify(A, B):
         res["detail"].append("%d of %d / %d instructions on one side only" % (unmatched, len(A), len(B)))
         res["components"] = {"structure": unmatched}
         return res
+    for n, text in biased:
+        comp["values"] += n
+        det["values"].append(text)
+    bias_n = comp["values"]
+    # where the code around a jump target lies: the number of aligned pairs in front of it. The same count on both
+    # sides is the same place, whatever instruction comes first there (issued first in its block, or moved across)
+    pi, pj = sorted(p[0] for p in pairs), sorted(p[1] for p in pairs)
+
+    def same_place(ta, tb):
+        return bisect.bisect_left(pi, ta) == bisect.bisect_left(pj, tb)
     # instruction count: what the extra / missing instructions are
     if rest_miss or rest_extra:
         tm_a, tm_b = dup_tail(A, rest_miss), dup_tail(B, rest_extra)
@@ -522,7 +820,15 @@ def classify(A, B):
         for i, j in moved:
             k = bisect.bisect_left(js, j)
             near = [sp[q][0] for q in (k - 1, k) if 0 <= q < len(sp)]
-            if is_jump(A[i].mn) or A[i].mn in ("ret", "retn"):
+            # the alignment may keep the instruction and call the branch moved (`mov ecx, edi; jne` against `jne; mov
+            # ecx, edi`): a jcc to the same place that only crossed one or two plain instructions stayed, they moved
+            over = [p for p in pairs if (p[0] < i) != (p[1] < j)]
+            if is_jcc(A[i].mn) and A[i].mn == B[j].mn and 0 < len(over) <= 2 and None not in (
+                    A[i].target, B[j].target) and same_place(A[i].target, B[j].target) and not any(
+                    is_jump(A[p[0]].mn) or A[p[0]].mn in ("ret", "retn", "call", "cmp", "test") for p in over):
+                comp["motion"] += len(over)
+                det["motion"] += ["%s %s" % (A[p[0]].mn, ", ".join(o.text for o in A[p[0]].ops)) for p in over]
+            elif is_jump(A[i].mn) or A[i].mn in ("ret", "retn"):
                 comp["block-order"] += 1
                 det["block-order"].append("%s moved" % A[i].mn)
             elif any(A[n].block == A[i].block for n in near):
@@ -667,8 +973,7 @@ def classify(A, B):
             elif t == "jcc-other":
                 comp["block-order"] += 1
                 det["block-order"].append("mirrored branch %s with no compare reversed before it" % d)
-        if a.target is not None and b.target is not None and a.mn == b.mn and amap.get(a.target) != b.target \
-                and (a.target in amap or b.target in set(amap.values())):
+        if a.target is not None and b.target is not None and a.mn == b.mn and not same_place(a.target, b.target):
             comp["block-order"] += 1
             det["block-order"].append("%s to another place" % a.mn)
     # two aligned pairs of one block whose values cross (here [ecx+0x10] then [ecx+0x14], there the other way): the
@@ -740,6 +1045,8 @@ def classify(A, B):
         res["sub"] = res["regs"]
     elif cls == "operand-order":
         res["sub"] = operand_sub(det["operand-order"])
+    elif cls == "values" and bias_n and comp["values"] == bias_n:
+        res["sub"] = "biased-pointer"
     res["detail"] = ["%s: %s" % (c, "; ".join(det[c][:4])) for c in ORDER if comp.get(c) and det.get(c)]
     return res
 
@@ -770,6 +1077,8 @@ def next_step(res, ctx):
 def _next_step(res, ctx):
     S, F, O, FL = ctx.get("src") or "SRC", ctx.get("func") or "F", ctx.get("orig") or "orig.s", ctx.get("flags") or "FLAGS"
     D = ctx.get("draft") or "my.s"
+    D = "my.s" if D.lower().endswith((".obj", ".o")) else D        # callform reads listings
+    O = "orig.s" if O.lower().endswith((".obj", ".o")) else O
     u = "uv run tools/"
     cls, sub = res["class"], res.get("sub")
     import c2build
@@ -786,6 +1095,17 @@ def _next_step(res, ctx):
             return x64[cls]
     if ncolor_x86 and cls == "registers":      # cl 17.00 x86 runs NColor: regs / scratch / rasim do not apply
         return "%sc2ncol.py %s --func %s --why -- %s   (then ncolsim.py why / whatif)" % (u, S, F, FL)
+    if cls == "values" and sub == "biased-pointer":
+        # which access a loop pointer starts at follows the order the loop body reads the fields in (loopopt.md 4)
+        fams = "swap,reread,subst,alias,unalias"
+        if not any("a loop pointer" in d for d in res["detail"]):
+            return "%srwsweep.py %s --func %s --asm-vs %s --families %s -- %s" % (u, S, F, O, fams, FL)
+        return "%sc2trace.py il %s --func %s --at @LoptStrengthReduce@12,@LoptFindInductionVariables@4," \
+               "@LoptEliminateInductionVariables@8 -- %s   (the loop's pointers before and after they are merged into " \
+               "one: loopopt.md 4; then the order the body reads the fields in: rwsweep.py --families %s)" % (
+                   u, S, F, FL, fams)
+    hint = "   (a scratch register differs too: where a moved instruction needs it, the pick decided the order; start " \
+           "with c2trace.py scratch --why)" if cls == "issue-order" and res.get("regs") == "scratch" else ""
     table = {
         "match": "",
         "structure": "%slift.py %s --func %s --asm-vs %s -- %s   (what the original computes; judge.py --listing "
@@ -804,7 +1124,7 @@ def _next_step(res, ctx):
                        "inverted branch)" % (u, S, F, FL),
         "motion": "%sc2trace.py il %s --func %s --diff @Globregs@4,@Color@4 -- %s   (which pass moved it)"
                   % (u, S, F, FL),
-        "issue-order": "%sschedwant.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
+        "issue-order": "%sschedwant.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL) + hint,
         "slots": "%sc2trace.py slots %s --func %s --orig %s -- %s" % (u, S, F, O, FL),
         "pad": "%sc2trace.py loopheads %s --func %s --orig %s -- %s" % (u, S, F, O, FL),
     }
@@ -828,7 +1148,7 @@ def _next_step(res, ctx):
 
 # ---- reading ----
 
-def read_orig(path=None, image=None, va=None, size=None):
+def read_orig(path=None, image=None, va=None, size=None, func=None):
     if image:
         import capstone, pefile, c2judge
         pe = pefile.PE(image, fast_load=True)
@@ -847,7 +1167,7 @@ def read_orig(path=None, image=None, va=None, size=None):
             return tsweep._orig_instrs(tmp)
         finally:
             os.unlink(tmp)
-    return tsweep._orig_instrs(path)
+    return read_draft(path, func)[0]
 
 
 PROC = re.compile(r"^(\S+)[ \t]+PROC\b", re.M)
@@ -859,6 +1179,12 @@ def is_listing(path):
     return bool(PROC.search(head)) or path.endswith((".asm", ".cod"))
 
 
+def named_after(names, va):
+    """The function named after the original's address: FUN_<va> first (a class or a helper may carry it too)."""
+    hit = [n for n in names if ("%08x" % va) in n.lower() or ("%x" % va) in n.lower()]
+    return next((n for n in hit if re.search(r"FUN_0*%x(?![0-9a-f])" % va, n, re.I)), hit[0] if hit else None)
+
+
 def pick_func(path, func, va=None):
     """The PROC to read: --func, else the one named after the original's address, else the largest."""
     if func:
@@ -867,9 +1193,9 @@ def pick_func(path, func, va=None):
     names = PROC.findall(text)
     names = [n for n in names if not re.search(r"\$\d*$|^__ehhandler|^__unwindfunclet", n)]
     if va:
-        hit = [n for n in names if ("%08x" % va) in n.lower() or ("%x" % va) in n.lower()]
+        hit = named_after(names, va)
         if hit:
-            return hit[0]
+            return hit
     best, size = None, -1
     for n in names:
         i = text.index(n + " ") if (n + " ") in text else text.index(n)
@@ -879,7 +1205,82 @@ def pick_func(path, func, va=None):
     return best
 
 
+def read_obj(path, func=None, va=None):
+    """(listing_instrs-like result, symbol) of one function of a COFF object: its bytes decoded with capstone, the
+    fields under a relocation masked as they are in a /FAsc listing. The jump tables behind the code are left out
+    (the code ends at the first table it reads); so is the fill after the last instruction."""
+    import capstone, coff
+    from c2trace import anon_ns, func_pat
+    ob = coff.Object(path)
+    if ob.arch != ("x64" if X64 else "x86"):
+        raise SystemExit("neartriage: %s is an %s object: pass --c2 of an %s build" % (path, ob.arch, ob.arch))
+    names = [f[0] for f in ob.functions]
+    if func:
+        pat = anon_ns(func_pat(func))
+        name = next((n for n in names if anon_ns(n) == pat), None) or next((n for n in names if pat in anon_ns(n)), None)
+        if name is None:
+            raise SystemExit("neartriage: no function %s in %s (it has: %s)" % (func, path, ", ".join(names[:8]) or "none"))
+    elif not names:
+        raise SystemExit("neartriage: %s defines no function" % path)
+    else:
+        name = va and named_after(names, va) or max(ob.functions, key=lambda f: f[3])[0]
+    _n, si, start, size = next(f for f in ob.functions if f[0] == name)
+    sec = ob.sections[si]
+    rel = {}                                    # function offset of each relocated field -> its target's, None outside
+    for r in sec["relocs"]:
+        if start <= r[0] < start + size:
+            ts, to = ob.target(si, r)
+            rel[r[0] - start] = to - start if ts == si and 0 <= to - start < size else None
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if X64 else capstone.CS_MODE_32)
+    md.detail = True
+    code, end, at = sec["data"][start:start + size], size, 0
+    out = tsweep.Instrs()
+    out.decoded, out.addrs = [], []
+    while at < end:
+        x = next(md.disasm(code[at:at + 16], at, 1), None)
+        if code[at:at + 1] == b"\xeb" and code[at + 2:at + 6] == b"WL  " and at + 2 + code[at + 1] < end:
+            n = 2 + code[at + 1]                # an SDK region marker (`jmp` over "WL  " data): data, as in tsweep
+            out.decoded.append(("db", code[at:at + n].hex(), False, False))
+            out.addrs.append(at)
+            at += n
+            continue
+        if x is None:                           # not an instruction (data the source put in the code)
+            out.decoded.append(("db", code[at:at + 1].hex(), False, False))
+            out.addrs.append(at)
+            at += 1
+            continue
+        ops, imm, mem = x.op_str, False, False
+        if x.disp_size and at + x.disp_offset in rel:
+            mem = True
+            t = rel[at + x.disp_offset]
+            if t is not None and t > at:
+                end = min(end, t)               # a jump table or its byte index table: the code ends there
+        if x.imm_size and at + x.imm_offset in rel:
+            imm = True
+            if x.mnemonic.startswith("j"):      # a tail jump: outside the function, not the next instruction
+                ops = "0xffffff0"
+        out.decoded.append((x.mnemonic, ops, imm, mem))
+        out.addrs.append(at)
+        at += x.size
+    while out.decoded and out.decoded[-1][0] in ("int3", "nop"):
+        out.decoded.pop(), out.addrs.pop()
+    # a long pad is a `jmp` over the padding (cl's npad 5 and more): one pad, as tsweep reads it in an orig.s
+    dec, pad = out.decoded, ("npad", ())
+    for i in range(len(dec) - 1):
+        x = tsweep._num(dec[i][1]) if dec[i][0] == "jmp" and dec[i][1].startswith("0x") else 0
+        k = i + 1
+        while k < len(dec) and out.addrs[k] < x and (tsweep._key(dec[k][:2]) == pad or dec[k][0] == "jmp"):
+            k += 1
+        if k > i + 1 and tsweep._key(dec[i + 1][:2]) == pad and k < len(dec) and out.addrs[k] == x:
+            dec[i:k] = [("npad", "", False, False)] * (k - i)
+    out.extend(d[:2] for d in dec)
+    return out, name
+
+
 def read_draft(path, func=None, va=None):
+    import coff
+    if coff.is_object(path):
+        return read_obj(path, func, va)
     if is_listing(path):
         f = pick_func(path, func, va)
         lst = tsweep.listing_instrs(path, f)
@@ -896,6 +1297,8 @@ def triage(orig_lst, draft_lst, ctx=None):
     if A.frame_reg != B.frame_reg:     # one side sets up a frame pointer: read ebp as the frame on both
         fr = A.frame_reg or B.frame_reg
         set_shapes(A, fr), set_shapes(B, fr)
+    if not X64:
+        far_addresses(A, B)
     res = classify(A, B)
     try:
         res["bdiff"] = tsweep.bdiff(draft_lst, orig_lst)
@@ -920,18 +1323,19 @@ def show(name, r, verbose=False):
 # ---- batch ----
 
 def manifest_rows(path):
+    exts = (".s", ".asm", ".cod", ".obj")
     if os.path.isdir(path):
         rows, seen = [], set()
         for f in sorted(os.listdir(path)):
             p = os.path.join(path, f)
             if os.path.isdir(p) and os.path.exists(os.path.join(p, "orig.s")):
-                d = next((os.path.join(p, "draft" + e) for e in (".s", ".asm", ".cod")
+                d = next((os.path.join(p, "draft" + e) for e in exts
                           if os.path.exists(os.path.join(p, "draft" + e))), None)
                 if d:
                     rows.append(dict(name=f, orig=os.path.join(p, "orig.s"), draft=d))
             m = re.match(r"(.+)\.orig\.s$", f)
             if m and m.group(1) not in seen:
-                d = next((os.path.join(path, m.group(1) + ".draft" + e) for e in (".s", ".asm", ".cod")
+                d = next((os.path.join(path, m.group(1) + ".draft" + e) for e in exts
                           if os.path.exists(os.path.join(path, m.group(1) + ".draft" + e))), None)
                 if d:
                     seen.add(m.group(1))
@@ -947,12 +1351,12 @@ def manifest_rows(path):
 def run_row(row, flags=None):
     try:
         orig = read_orig(row.get("orig"), row.get("image"), int(str(row["va"]), 16) if row.get("image") else None,
-                         int(str(row["size"]), 0) if row.get("image") else None)
+                         int(str(row["size"]), 0) if row.get("image") else None, row.get("func"))
         va = getattr(orig, "va0", None)
         draft, f = read_draft(row["draft"], row.get("func"), va)
         r = triage(orig, draft, dict(src=row.get("src"), func=row.get("func") or f, orig=row.get("orig"),
                                      draft=row["draft"], flags=row.get("flags") or flags))
-    except Exception as e:      # one unreadable row never stops a batch
+    except (Exception, SystemExit) as e:      # one unreadable row never stops a batch
         r = dict(**{"class": "error"}, sub=None, components={}, detail=["%s: %s" % (type(e).__name__, e)],
                  n=[0, 0], next="")
     r["name"] = row.get("name") or os.path.basename(row.get("draft", "?"))
@@ -1013,6 +1417,8 @@ def emit_s(rows, targets):
     return "\n".join(out) + "\n"
 
 
+REGPART = {"eax": "(?:e?ax|a[lh])", "ebx": "(?:e?bx|b[lh])", "ecx": "(?:e?cx|c[lh])", "edx": "(?:e?dx|d[lh])",
+           "esi": "e?si", "edi": "e?di"}
 ESPD = r"\[esp \+ (0x[0-9a-f]+|\d+)\]"
 
 
@@ -1022,12 +1428,13 @@ def cs_num(v):
 
 
 PERTURB = ("saved", "scratch", "x87", "commute", "cmp", "sib", "fsub", "fxch", "order", "motion", "slot", "frame",
-           "invert", "delete", "call", "value", "tail", "pushpop", "pad")
+           "invert", "delete", "call", "value", "tail", "pushpop", "pad", "headorder", "sink", "bias", "layout")
 EXPECT = {"saved": "registers/callee-saved", "scratch": "registers/scratch", "commute": "operand-order",
           "cmp": "operand-order", "sib": "operand-order", "fsub": "operand-order", "order": "issue-order",
           "motion": "motion", "slot": "slots", "frame": "frame-size", "invert": "block-order", "delete": "count",
           "call": "calls", "value": "values", "tail": "tail-merge", "x87": "registers/x87", "fxch": "x87-fxch",
-          "pushpop": "saved-set", "pad": "pad"}
+          "pushpop": "saved-set", "pad": "pad", "headorder": "issue-order", "sink": "motion",
+          "bias": "values/biased-pointer", "layout": "values/"}       # `values/`: values with no sub-class
 
 
 def perturb(rows, kind, rng):
@@ -1313,6 +1720,70 @@ def perturb(rows, kind, rng):
             return None
         k = heads[0]
         return finish(rows, insert(k, [0, "lea", "ecx, [ecx]"]))
+    if kind == "headorder":     # the first two instructions of a jump's target block issued the other way round
+        cand = [t for t in sorted(targets_in) if t + 1 < len(rows) and t + 1 not in targets_in and not any(
+            rows[q][1].startswith(("j", "ret", "call", "loop", "push", "pop")) or is_pad(rows[q][1], rows[q][2])
+            for q in (t, t + 1)) and rows[t][1:] != rows[t + 1][1:]]
+        if not cand:
+            return None
+        k = rng.choice(cand)
+        rows[k], rows[k + 1] = rows[k + 1], rows[k]
+        return finish(rows, tg)
+    if kind == "sink":          # a mov / lea in front of a jcc moved to the head of the block the jcc jumps to
+        cand = [k for k in range(1, len(rows) - 1) if rows[k][1] in JCC_INV and tg.get(k) and tg[k] > k + 1 and
+                rows[tg[k] - 1][1] not in ("jmp", "ret") and block_ok(k - 1) and rows[k - 1][1] in ("mov", "lea") and
+                not is_pad(rows[k - 1][1], rows[k - 1][2]) and not any(      # not written again on the way
+                    rows[q][1:] == rows[k - 1][1:] or
+                    rows[q][2].split(",")[0] == rows[k - 1][2].split(",")[0] for q in range(k + 1, tg[k] + 1))]
+        if not cand:
+            return None
+        k = rng.choice(cand)
+        t = tg[k]
+        rows.insert(t - 1, rows.pop(k - 1))
+        move = {q: q - 1 for q in range(k, t)}
+        return finish(rows, {move.get(q, q): (t - 1 if u == t else move.get(u, u)) for q, u in tg.items()})
+    if kind in ("bias", "layout"):
+        # bias: `lea r, [b + X]` starts 8 bytes further along and every displacement off r is 8 less, up to r's next
+        # definition; layout: the displacements alone (two or more) 4 more, the pointer made as before
+        cand = []
+        for k, (_va, mn, ops) in enumerate(rows):
+            m = re.fullmatch(r"(e(?:ax|bx|cx|dx|si|di)), (?:\[(e\w\w) \+ (0x[0-9a-f]+|\d)\]|dword ptr \[.*\]|e\w\w)", ops)
+            if not m or mn != ("lea" if kind == "bias" else "mov") or kind == "bias" and (
+                    m.group(2) in (None, "esp", "ebp", m.group(1))):
+                continue
+            r, us = m.group(1), []
+            for q in range(k + 1, len(rows)):
+                o = rows[q][2]
+                if is_pad(rows[q][1], o):
+                    continue
+                if "es:[" in o and r in ("esi", "edi"):     # a string instruction steps it
+                    us = None
+                    break
+                if rows[q][1] == "call" and r in ("eax", "ecx", "edx"):
+                    break
+                if re.match(r"%s\b" % r, o) and rows[q][1] in ("mov", "lea", "pop", "movzx", "movsx") and "[%s" % r not in o:
+                    break
+                u = re.search(r"\[%s(?: ([+-]) (0x[0-9a-f]+|\d))?\]" % r, o)
+                if u:
+                    us.append((q, int((u.group(1) or "+") + (u.group(2) or "0"), 0)))
+                    if re.match(r"%s\b" % r, o):
+                        break
+                elif re.search(r"\b%s\b" % REGPART.get(r, r), o):
+                    us = None                   # its value goes elsewhere: not a pointer used through [r + N] only
+                    break
+            if us and (kind == "bias" or len({v for _q, v in us}) > 1):
+                cand.append((k, r, us))
+        if not cand:
+            return None
+        k, r, us = rng.choice(cand)
+        n = -8 if kind == "bias" else 4
+        if kind == "bias":
+            rows[k][2] = re.sub(r"(0x[0-9a-f]+|\d)\]$", lambda m: cs_num(int(m.group(1), 0) + 8) + "]", rows[k][2])
+        for q, v in us:
+            v += n
+            rows[q][2] = re.sub(r"\[%s(?: [+-] (?:0x[0-9a-f]+|\d))?\]" % r, "[%s%s]" % (
+                r, " %s %s" % ("-" if v < 0 else "+", cs_num(abs(v))) if v else ""), rows[q][2], 1)
+        return finish(rows, tg)
     raise SystemExit("perturb: unknown kind %s (%s)" % (kind, ", ".join(PERTURB)))
 
 
@@ -1377,7 +1848,7 @@ def main(argv=None):
         if len(a.files) != 2:
             ap.error("give ORIG DRAFT")
         orig_path, draft = a.files
-        orig = read_orig(orig_path)
+        orig = read_orig(orig_path, func=a.func)
     lst, f = read_draft(draft, a.func, getattr(orig, "va0", None))
     r = triage(orig, lst, dict(src=a.src, func=a.func or f, orig=orig_path or "orig.s", draft=draft, flags=flags))
     r["name"] = os.path.basename(draft)
