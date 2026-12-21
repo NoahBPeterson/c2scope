@@ -475,6 +475,17 @@ best; size 1067). **[C trace and checker]** The edited copy is in the Mount & Bl
 (two lines: the condition and `mp`); the repository was not touched.
 
 
+### 6.7 Two and four stores of 0 make a zero register, three do not (2026-12-21) **[C, 13.10.3052]**
+
+The Scarface decompilation measured this (its COMPILER_NOTES.md, "The register that holds 0") and left it open: after
+`if (a) f(a);` at the end of a function, 2 or 4 stores of 0 give `xor edi, edi`, 1 or 3 give immediates. Two rules
+above and in il_fg.md 7.4 give it together. `FgEarlyTailDup` copies a last block of one or two instructions into its
+predecessors before Globregs, so two stores are four references at Color entry (benefit 4 - 1 = 3); three
+instructions are not copied (3 - 1 = 2), four are 4 - 1 = 3. `CmdPostspill` gives a callee-saved register back below benefit 3. The
+prediction that follows, two stores of 0 and one of 5 (three instructions, benefit 1), gives immediates.
+Probe: `tests/data/guides/zero_register.cpp`; `constregs.py` prints the benefits. Between two calls the limit is four stores for
+the same reason: nothing is copied there.
+
 ## 7. cl 17.00 x64: when a constant is held in a register or rebuilt as an immediate (NColor)
 
 Sections 1 to 6 are the x86 allocator (Color / Spillcosts / ChoosePhysReg). cl 17.00 x64 has none of them

@@ -70,6 +70,9 @@ packer, and docs/c2/port-1700.md lists which tools run there. For 9044, docs/c2/
 work) and VC7.1's link.exe in `extra/`, then `uv run tools/c2build.py setup --c2 9466 --from STAGE`
 (docs/c2/port-1300-9466.md section 10; /LTCG needs VC7.0's own linker). `tools/c2build.py` explains where it looks for each toolchain.
 
+Matching code from Visual C++ .NET 2003? [docs/guides/scarface.md](docs/guides/scarface.md) goes from symptom to command, with
+worked examples from the Scarface decompilation.
+
 Coding agents: read `AGENTS.md` first (which tool for which symptom, and the rules that avoid wrong answers).
 
 The decompiled VS2005 toolchain that `chk.py`, `ltcg.py`, `c2judge.py` and `c2fltcg.py` build is a separate
