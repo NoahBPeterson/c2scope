@@ -4804,8 +4804,11 @@ def addrwhy_x360_tests():
             fh.write("%s %08x\n" % (a_, x))
     r = subprocess.run(aw + [src, "--func", "?g@", "--asm-vs", os.path.join(d, "g_sw.txt"), "--keep",
                              os.path.join(d, "g2"), "--", "/O2"], capture_output=True, text=True, cwd=HERE)
-    check("addrwhy x360: our words with rA / rB exchanged in two X-forms: two swap verdicts, each with its levers site",
-          (r.stdout.count("[swap]"), len(re.findall(r"^    wanted: .* --site '\d+:", r.stdout, re.M))), (2, 2))
+    # the first (`base + i`, equal SU) gets a levers site; the second (`i*16 + v`) is SU's: no key edit flips it
+    check("addrwhy x360: our words with rA / rB exchanged in two X-forms: two swap verdicts, a levers site for the "
+          "key-decided one, `SU decides` for the other",
+          (r.stdout.count("[swap]"), len(re.findall(r"^    wanted: .* --site '\d+:", r.stdout, re.M)),
+           len(re.findall(r"^    wanted: .* SU decides", r.stdout, re.M))), (2, 1, 1))
 
 
 addrwhy_x360_tests()
