@@ -1502,8 +1502,11 @@ which 305 are tied to their sort K, and every one of the 305 has rA = the first 
 round); 30 of the 32 `swap` sites are tied. The 108 not tied are adds the sorts do not name (an offset temp shared by
 several accesses, made after pass 2 by the loop phase, or operands renamed). Both 1-word misses are two `$o` temps
 past the 1024-key wrap (0x82443D40: `$o2606` key 1139, hash 1cc0, before `$o2265` key 1066, hash 0a80); `symkeys
-levers --site` finds only `sub:tmp@...:64` / `sub:hash@$o2076:64` (64 fewer temporaries made before them), no
-source edit yet. **[C]**
+levers --site` finds only `sub:tmp@...:64` / `sub:hash@$o2076:64` (64 fewer temporaries made before them). 0x82443D40
+is now a stock match: three code-neutral edits (`int& c = counts[idx]; bucket[idx][c++] = i;` and both zeroing loops
+written as pointer loops to `counts + 9` / `sums + 9`) move those keys by -52. The shift also had to be a multiple of
+4, because the function's float sorts are memory leaves whose hash keeps only key & 3 of their base (section 14.5).
+**[C]**
 
 How addrwhy ties an address to its sort (opsites' x86 listing reader does not read PowerPC): the sort's tuple is the
 OPADD at dop2_Codegen (`OPADD t65 <- t64 v`); the final instruction (EncEmitFunc, one tuple per word) has the tuple of
@@ -1518,3 +1521,57 @@ or that SU decides (the original's operands differ in shape). `--regs` adds the 
 Tests: `addrwhy86_tests` (x86 builds: verdicts, the `scratch` / `swap` lines, and the oracle compile `swap F 13`) and
 `addrwhy_x360_tests` (both Xbox builds: every X-form address paired, the chain, two swapped words found) in
 tests/run_tests.py.
+
+### 14.5 Xbox 360 14.00.6251: memory-leaf and call-result hashes [C]
+
+OptLeftWeightTree (0x108800c7) sorts as on x86 (section 3). The weight is SU << 24 | count << 16 | hash, computed
+by 0x1087e707 with the hash function at 0x1087d6ac, and the sort is descending and unsigned. The hash is 16 bits
+(`and eax, 0xffff`), so every sum below is mod 2^16. OptHashNode's opcode base is 0x295: OPADD (0x2c3) adds 0x2e and
+OPCALL (0x2da) adds 0x45. hn(k) = ((k & 0x7ff) << 5) ^ (k >> 11) is a named symbol's hash: 32 * key below key 2048.
+A temporary without a single definition hashes 64 * key. Traced on cl 14.00.6251 only: there is no 15.00.8153
+c2.dll to check against.
+
+- **A memory leaf `[base+d]`** (SU0 n1, integer or float) hashes **fold(d) + 8 + (hash(base) << 8)**. 8 is the
+  memory opcode minus 0x295. The index never enters. If the base (or, when the base has none, the index) is a
+  temporary with a single definition, the leaf takes that definition's whole weight instead (f_named's `[p+4]`:
+  SU1 n2 h0076, the weight of the OPADD `p + 4`). Otherwise:
+  - a value-numbering temporary as the base (64 * key) gives **((key & 3) << 14) + 8 + fold(d)**: h0008, h4008, h8008
+    or hc008. Only key mod 4 counts: i_loop's leaf load through t165 is h4008. symkeys.py already models this
+    (`KEYED_BASE`, `_g(base) << 8`).
+  - a named base gives **((hn(key) & 0xff) << 8) + 8 + fold(d)**: key mod 8 below 2048. In f_named, `p->x` (p key 2)
+    is h4008 and `q->x` (key 1) is h2008.
+  - `fsubs`, `fdivs` and integer subtracts are not sorted: their operands keep the source order. An lfsx's
+    two-register address is made at codegen, so in pass 2 its operand is still `[t+d]`.
+
+  89 of 89 leaf memory operands in pass-2 sorts are predicted: 61 with a temporary base, 28 with a named one, over
+  probes and 9 LSC4 near-miss drafts (0x82443D40, 0x8296A0F8, 0x827B8198, 0x826252E0, 0x8264F758, 0x82798FF8,
+  0x822F7AC8, 0x827B3068, 0x82976BC8). All 73 memory operands that were not leaves had a single-definition base. In
+  0x82443D40 the fadds and fmuls sorts are such leaves on the loop's induction temporaries, the same keys as the
+  lwzx sort. A key edit that flips the lwzx without flipping them must therefore move those keys by a multiple of 4.
+- **A call result** (SU8) hashes from the key k of the object it is called through:
+
+      virtual, slot 0      (hn(k) << 8) + 8 + 2*hn(k) + 0x8B
+      virtual, slot s >= 1 (hn(k) << 8) + 8 + 2*hn(k) + 0xA1 + 8*s
+      direct FreeF(p)      2*hn(k) + 0x73                          (SU8 n5)
+
+  The constants are measured. Slots 0, 1, 3 and 4 and the direct call come from traced weights, slot 2 from the
+  order (pointer `==`), and slot 4's float result follows the same rule as the int slots. Reading them as
+  OPCALL's 0x45 plus the target's weight at shift 0 and the `this` argument (hn) at shift 1 is [I]. Two calls with
+  equal SU and count go larger hash first. The 16-bit wrap reorders them at a few keys. For slot 0, k = 254 gives
+  0xFF88 + 0x8B = h0013, so it sorts after k = 250's h7f13. Below key 2048, adding the constant wraps at 127, 254, 1151
+  and 1278 for slots 0 and 1, and also at 381 and 1405 for slots 3 and 4. A direct call wraps from k = 1023, so key
+  1022 sorts before keys 1023 to 1030.
+
+  The formula agrees with all 1,272 fitted points of two calls and all 160 held-out probes (`==`, `+`, a direct
+  call's `!=`, pointer `==`). A fit without the constant gets 159 of 160; its one miss is 254 / 250 above. The
+  formula also agrees with 264 of 264 probes at the wrap keys (slots 0, 1, 3, 4 and direct, both definition orders;
+  the fit without the constant gets 48), and with 108 of 108 `==` / `!=` of two calls by codegen order (compares
+  print no `sites` row). Keys from 2048 up, where hn's `>> 11` term enters, were not probed.
+
+  On this build `symkeys whatif` / `levers` keep a call result's traced weight, because the sort record has no weight
+  tree (the 6251 `sortx` hook logs 12 fields). Read a call order's flip off this formula by hand. On
+  tests/data/addrppc/hash6251.cpp, whatif with `add:frame@b:4` predicts no flip, but the compile flips the order: a
+  (258) is h8113 and is called first, while b (254) wraps to h0013.
+
+Tests: `symkeys_x360_hash_tests` (6251: the slot-0 wrap at keys 254 / 250, and the memory leaves' temporary and
+named bases) in tests/run_tests.py.
