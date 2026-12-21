@@ -9,9 +9,14 @@ Design after LSC4's PowerPC tools `nearcause.py` and `ppc_diagnostics` (Large St
 PR #2132 there: a reversed compare with its branch mirrored is operand order, an inverted branch is order. The code
 is c2scope's own (MIT); nothing was copied from that GPLv3 repository.
 
+The Mount & Blade decompilation (cl 13.10.3052) tried it on ten of its near misses and reported three faults, fixed
+on 2026-12-21: jump targets compared by the instruction they land on, a biased loop pointer read as a wrong constant,
+and no way to give it an object file. Section 4 has the ten rows before and after.
+
 ```sh
 uv run tools/neartriage.py orig.s my.s                         # one function, both in orig.s form
 uv run tools/neartriage.py orig.s build/f.asm --func F          # the draft as a /FAsc listing (code bytes)
+uv run tools/neartriage.py orig.s build/f.obj --func F          # the draft as a COFF object, no listing needed
 uv run tools/neartriage.py --image GAME.exe --va 0x4c25e0 --size 412 build/f.asm
 uv run tools/neartriage.py orig.s my.s --src f.cpp --func F -- /O2 /MD /Gy   # fill the next-step command in
 uv run tools/neartriage.py batch DIR | MANIFEST.jsonl [--rows] [-v] [--json OUT]
@@ -36,12 +41,20 @@ other than 14.00 it carries `--c2 BUILD`.
 - The original: an orig.s (`VA mnemonic operands`, capstone style, or `+0xOFF mnemonic operands`), or
   `--image EXE --va VA --size N` (read with pefile, disassembled with capstone, jump tables cut off the code as
   `c2judge.orig_listing` does).
-- The draft: the same orig.s form (`my.s`), or our /FAsc listing. A listing needs its code bytes (`/FAsc`, not
+- The draft: the same orig.s form (`my.s`), our /FAsc listing, or a COFF object. A listing needs its code bytes (`/FAsc`, not
   `/FAs`): they are decoded with capstone, so both sides are compared in one spelling. `--func` picks the PROC; by
-  default the one whose name holds the original's address (`FUN_005c50b0`), else the largest.
+  default the one whose name holds the original's address (`FUN_005c50b0`), else the largest (`FUN_<address>` before other names that hold it).
+- An object (`.obj`, x86, or x64 with `--c2 17.00`; recognised by its header, not its name) is read with `tools/coff.py`:
+  `--func` picks the symbol as it picks a PROC (decorated name, part of one, `Class::method`), the same defaults
+  otherwise. The function ends at the next function symbol or at the first jump table it reads; fields under a
+  relocation are masked like a listing's symbols, a tail jump goes outside the function. /GL and /bigobj objects are
+  refused with a message.
+- The original may be a listing or an object too (say, another build's): `--func` then names the function on both sides.
 - The readers and instruction keys are tsweep's (`orig_instrs`, `listing_instrs`, `_bside`): what bdiff, rdiff,
-  regmap and c2force score with. Relocated addresses are `A`, call targets `T`, jump targets `L` (compared by the
-  instruction they land on), alignment pads one `npad`. The row's `bdiff` is tsweep's.
+  regmap and c2force score with. Relocated addresses are `A` (tsweep takes numbers up to
+  0x4000000 for addresses; a higher one, up to 0xfffffff, is masked here when only the other side has a relocation for
+  it: M&B's globals reach 0x8f00000. `bdiff` still counts those), call targets `T`, jump targets `L` (compared by
+  place, section 3), alignment pads one `npad`. The row's `bdiff` is tsweep's.
 
 ## 2. The classes
 
@@ -58,6 +71,7 @@ works on a function (instructions first, then registers, scratch, operand and is
 | `x87-fxch` | only `fxch` on one side: the x87 operands come in the other order | `symkeys.py sites` (and icount's `flags:` line for a missing `/fp:fast`) |
 | `count` | other instructions on one side only, or one instruction in another form (`instruction choice`); the detail names the mnemonics on each side | `icount.py SRC --func F --asm-vs orig.s` |
 | `values` | an immediate, a member displacement (not a frame slot), an operand width (`and ecx, 7` / `and al, 7`) or a signed / unsigned branch (`jl` / `jb`): a constant, a member offset or a type | `lift.py` (what the original does at that line); the declaration |
+| `values/biased-pointer` | the only value differences are displacements off one pointer (its register may be renamed), all off by the same N, and the pointer starts N bytes the other way: `lea ebp, [esp+0xe8]` with `[ebp+4]`, `[ebp+8]`, `[ebp]` against `lea ebx, [esp+0xf0]` with `[ebx-4]`, `[ebx]`, `[ebx-8]`. Every access reaches the same address: no constant or type is wrong | a loop pointer: `c2trace.py il SRC --func F --at @LoptStrengthReduce@12,@LoptFindInductionVariables@4,@LoptEliminateInductionVariables@8` (the loop's pointers, one per field, then merged into one), then the order the body reads the fields in: `rwsweep.py --families swap,reread,subst,alias,unalias` (loopopt.md 4). Outside a loop: the same rwsweep |
 | `frame-size` | `sub esp, N` differs (every slot above the frame moves with it) | `slotwant.py SRC --func F --asm-vs orig.s` |
 | `block-order` | an inverted branch (`je` / `jne` at one place), blocks in another order, a jump to another block, a mirrored branch with no compare reversed before it | `c2trace.py merges`, layout.md; `rwsweep --families cflow` for an inverted branch |
 | `motion` | an instruction moved into another basic block (hoisted above a branch, sunk below one) | `c2trace.py il SRC --func F --diff @Globregs@4,@Color@4` (which pass moved it) |
@@ -78,12 +92,26 @@ works on a function (instructions first, then registers, scratch, operand and is
    (EH funclets) is dropped, as bdiff does.
 3. An unpaired instruction whose mid shape is unpaired on the other side too was moved: inside its block (the paired
    neighbours are in the original's same basic block: `issue-order`), across a block boundary (`motion`), or a jump /
-   `ret` (`block-order`). Blocks are the original's: leaders at jump targets and after jumps and returns.
+   `ret` (`block-order`; a jcc to the same place that only crossed one or two plain instructions stayed, they moved:
+   `motion`). Blocks are the original's: leaders at jump targets and after jumps and returns.
 4. The rest decide `tail-merge`, `calls` (the census over what is not a copied tail), `saved-set`, `x87-fxch`, `pad`
    and `count`, in that order.
-5. Every pair is compared operand by operand: registers (a substitution `orig -> draft`), frame displacements
+5. A jump goes to another place when its two targets do not have the same number of aligned pairs in front of them. So
+   a target block whose first instructions were issued in another order, or that got an instruction moved in from
+   another block, is the same place.
+6. Biased pointers are found before all this, on an alignment without displacements: a register is followed from each
+   definition to the next on both sides, and the displacements off it in one such stretch must all differ by the same
+   N, with equal steps (`add r, 32`) and a start N bytes further along. A start that cannot be compared (a masked
+   global's address; a local, whose own slot may differ) is accepted only for a loop pointer with two or more
+   different displacements. A reload from the pointer's home or a copy goes with it, and so does the end pointer it
+   is compared with. Equal starts mean a member offset: `values`.
+7. Every pair is compared operand by operand: registers (a substitution `orig -> draft`), frame displacements
    (`slots`), `sub esp` (`frame-size`), other values (`values`), a mnemonic in another form (`count`, `instruction
    choice`), jcc inverted or mirrored, a jump to another block.
+
+When what is left over on the two sides is the same instructions up to their displacements (`[r]`, `[r+4]` against
+`[r+4]`, `[r+8]`: the two `[r+4]` pair up and the ends stay), the alignment without displacements is used: these are
+`values`, not a `count` of one `mov` on each side.
 
 Rules that keep renames apart from reversals (each found on a real row; the synthetic set checks all of them):
 
@@ -103,7 +131,38 @@ Rules that keep renames apart from reversals (each found on a real row; the synt
   operand order when one is a commutative op or an x87 load (M&B 004952f0: `fld a; fmul b` / `fld b; fmul a` in
   two products), issue order otherwise; after an inverted branch they are its exchanged arms (`block-order`).
 
-## 4. Validation (2026-12-20)
+## 4. Validation (2026-12-20, again 2026-12-21)
+
+2026-12-21, after the changes from Mount & Blade's report (`before` is the tool of 2026-12-20 on the same rows):
+
+| set | rows | before | after |
+|---|---|---|---|
+| Spore (15.00) c2force MATCH rows, stock /FAsc listing; the stock object instead | 110 | 110; - | 110; 110 |
+| FO4 (17.00 x64) c2force FORCED MATCH rows, listing; object | 43 | 43; - | 43; 43 |
+| synthetic, the kinds of the table below, from 2,922 originals (Spore, M&B, Fallout 3; not the same originals as on 2026-12-20, whose list was not kept) | 25,433 | 25,342 (99.6%) | 25,342 (99.6%), no row changed sides |
+| new kind `headorder`: the first two instructions of a jump's target block exchanged (issue-order) | 1,833 | 153 (1,680 block-order) | 1,833 |
+| new kind `sink`: a mov / lea in front of a jcc moved to the head of its target (motion) | 178 | 1 (177 block-order) | 177 |
+| new kind `bias`: `lea r, [b+X]` 8 further along, every displacement off r 8 less (values/biased-pointer) | 188 | 0 (146 values, 42 count) | 186 (2 values) |
+| new kind `layout`: two or more displacements off one pointer 4 more, its start unchanged (values, no sub) | 1,219 | 640 (562 count) | 1,219 |
+
+The object reader gives the /FAsc reader's instructions and jump targets on all 4,127 functions compared (13.10.3052
+824, 13 with jump tables; 15.00 2,404; 17.00 x64 899), up to the EH funclets a listing keeps in the PROC (67) and
+tail jumps, which the listing reader takes for a jump to the next instruction.
+
+Mount & Blade's ten rows (13.10.3052):
+
+| row | before | after |
+|---|---|---|
+| 0049b4f0 | block-order | **motion** (`mov ecx, edi` sunk across the jne) |
+| 004b5c30 | values | **values/biased-pointer** (starts 8 bytes further along, step 32) |
+| 0052ba10 | count (`mov ecx, 0x8ee3c48`, an address above tsweep's range) | **issue-order** |
+| 00443140 | calls, also 7 block-order | calls, no block-order |
+| 0041b960, 0046b940 | issue-order | the same; the next step now names the scratch pick (section 5) |
+| 004d92c0 | frame-size | the same |
+| 0051c5a0, 0051db70 | count | the same (0051c5a0: section 5) |
+| 0051ee80 | registers/scratch | the same |
+
+The first run, 2026-12-20:
 
 | set | rows | result |
 |---|---|---|
@@ -151,8 +210,43 @@ issue order), 004952f0 (`stack-slots/imm`; the x87 products above: operand order
 Not validated: lbench residual rows (their `cls` is diffclass's own guess, and the listings are not kept), 13.00 and
 17.00 x86 originals (the code paths are the x86 ones; 17.00 x86 registers point at `c2ncol`).
 
+### 4.1 Odd C++ through cl 17.00 (2026-12-21, tests/oddsyntax/)
+
+The sets above change listings by hand or come from finished work. `tests/oddsyntax/run.py` asks the compiler instead:
+random functions of odd constructs (Duff's device, comma chains, `3[p]`, `-~x`, `goto` loops, bitfields, fall-through,
+virtual calls), about 23 one-edit permutations of each, all compiled by cl 17.00 for x64 and x86 at /O2 and /O1, every
+verdict compared with an oracle written from section 2 that shares no code with the tool. Seeds 1 to 4 (45,656 pairs)
+were used to fix the tool, 5 and 6 were not looked at before:
+
+| seed 5, 11,288 pairs | before | after |
+|---|---|---|
+| verdicts the oracle contradicts | 350 | 4 (moved instructions, which it cannot see) |
+| `match` although a constant differs | 4 | 0 |
+| cmovcc / setcc conditions | all wrong (`count`) | all right |
+| an opposite condition with the same blocks | `block-order` | `values` |
+
+Seed 6: 2 of 10,644 judged. No crash in 68,236 pairs. What it found: the condition rules were for jcc only; `je` /
+`jne` with nothing moved is a wrong condition, not a layout; `jl` / `jle` was described as signed / unsigned; two moves
+that traded places paired up as an operand width; and tsweep's keys masked every number of the image's address range, so
+`0x3200000` and `0x3280000` (100 << 19, 101 << 19) were equal for bdiff, rdiff and every tool built on them. Where our
+side knows its relocations a number without one is now a constant (`tsweep.address_range`). **[C]**
+
+The oracle abstains on mixed differences (6% of the pairs), and permutations of the source seldom give a pure register
+difference on this compiler (about 20 rows a seed): the register classes rest on the sets above.
+
 ## 5. Limits
 
+- Two loads exchanged around an equality compare in different places (`mov ecx, [rdi]; cmp [rsp+80], ecx` against
+  `mov ecx, [rsp+80]; cmp [rdi], ecx`) is still `count`, not operand order.
+
+- `issue-order` with a scratch register that differs too can be the scratch pick's doing: a register taken again too
+  early pins the instructions that still need it. In M&B 0046b940 the original keeps -1.0f in edx and issues its
+  stores late, ours has it in eax, so both stores must come before `lea eax, [esp+12]`; 0041b960 and 0052ba10 are the
+  same with ecx. The class stays `issue-order`; the next step says to start with `c2trace.py scratch --why`.
+- A tail that both sides reach by a `jmp`, shared from an earlier instruction on in one of them (M&B 0051c5a0: `lea`,
+  `mov`, `push` in front of the join copied in the original, in other registers), is `count` and not `tail-merge`: the
+  copied run does not end in `ret` / `jmp`. `c2trace.py merges` is the better next step there.
+- A biased pointer whose start is a masked global's address is plain `values` outside a loop.
 - A listing cannot tell a rename from an exchange when the instructions are identical up to the registers (two
   `mov ecx, [ebp+12]; push ecx` sequences) or two frame slots from two stores issued the other way round. The row
   takes the order reading; the `also:` counts keep both.
@@ -169,7 +263,9 @@ Not validated: lbench residual rows (their `cls` is diffclass's own guess, and t
 
 - `tools/neartriage.py`: the tool (`triage(orig, draft)` for scripts; `perturb()` for synthetic rows).
 - `tests/run_tests.py` `neartriage_tests`: a synthetic 37-instruction function against hand-made drafts, one per
-  class, every perturbation kind, a /FAsc listing and a batch manifest (no game bytes).
+  class, every perturbation kind, a /FAsc listing and a batch manifest; Mount & Blade's three points on hand-made
+  functions and x86 / x64 objects the test writes (no game bytes).
+- `tools/coff.py` `Object`: the object reader (x86 and x64).
 - Batch manifests: JSONL rows `{"name", "orig" | "image" + "va" + "size", "draft", "func"?, "src"?, "flags"?,
   "truth"?}`; `truth` is a class, `class/sub`, or a list of acceptable ones. A directory holds `NAME.orig.s` +
-  `NAME.draft.{s,asm,cod}` or `NAME/orig.s` + `NAME/draft.{s,asm,cod}`.
+  `NAME.draft.{s,asm,cod,obj}` or `NAME/orig.s` + `NAME/draft.{s,asm,cod,obj}`.

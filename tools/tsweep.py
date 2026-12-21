@@ -111,6 +111,7 @@ class Instrs(list):
     decoded = None
     addrs = None
     va0 = None
+    relocs = False          # True: decoded's relocation flags come from the object, so a field without one is a constant
     listing = False         # True: our /FAsc listing (MASM operand order), not capstone text of the original
 
 
@@ -136,6 +137,7 @@ def listing_instrs(path, func):
         main = next((k for k in range(1, len(dec)) if dec[k][0] < dec[k - 1][0]), len(dec))   # EH funclets after
         out.decoded = [_decode(*d, rel=rel if k < main else None) for k, d in enumerate(dec)]
         out.addrs = [d[0] for d in dec]
+        out.relocs = rel is not None
     out.listing = True
     return out
 
@@ -444,6 +446,28 @@ def _addr_range(va0):
     return va0 & 0xff000000, (va0 & 0xff000000) + 0x04000000
 
 
+def address_range(ours, va0):
+    """What bkeys / _bside mask as an image address: (low, high, constants). constants: the numbers of that range which
+    our side holds in a field without a relocation. They are constants (100 << 19 is 0x3200000), so the same number in
+    the original is one too, and another number there is a difference; without them two such constants compared equal.
+    Empty when our side does not know its relocations (a .s file)."""
+    lo, hi = _addr_range(va0)[:2]
+    known = set()
+    if getattr(ours, "relocs", False):
+        for mn, ops, imm_sym, mem_sym in (d[:4] for d in ours.decoded):
+            if mn == "db" or mn.startswith(("j", "call", "loop")):
+                continue
+            mem = re.search(r"\[(.*)\]", ops)
+            for text, sym in ((mem.group(1) if mem else "", mem_sym), (re.sub(r"\[.*\]", "", ops), imm_sym)):
+                if not sym:
+                    known |= {v for v in map(_num, re.findall(r"\b0x[0-9a-f]+\b", text)) if lo <= v < hi}
+    return lo, hi, frozenset(known)
+
+
+def _is_addr(v, rng):
+    return rng[0] <= v < rng[1] and not (len(rng) > 2 and v in rng[2])
+
+
 def _num(t):
     t = t.strip().lower()
     neg = t.startswith("-")
@@ -467,7 +491,7 @@ def _bop(o, mn, imm_sym, mem_sym, rng):
                                 not re.fullmatch(r"\w+\*\d", r) for r in regs):
             regs = [r for r in regs if r != "rip" and (REG.fullmatch(r) or re.fullmatch(r"\w+\*\d", r))]
             mem_sym = True                              # x64: rip-relative (a global), or a name the disassembler printed
-        if mem_sym or not regs or rng[0] <= disp < rng[1]:
+        if mem_sym or not regs or _is_addr(disp, rng):
             d = "+A" if regs else "A"
         else:
             d = "%+d" % (disp - (1 << 32) if disp & 0x80000000 else disp) if disp else ""
@@ -480,7 +504,7 @@ def _bop(o, mn, imm_sym, mem_sym, rng):
         if mn.startswith(("j", "loop")):
             return "L"                                  # a jump target: the instruction stream shows the layout
         v = _num(o)
-        return "A" if imm_sym or rng[0] <= v < rng[1] else "%#x" % v
+        return "A" if imm_sym or _is_addr(v, rng) else "%#x" % v
     return o
 
 
@@ -504,13 +528,14 @@ def bkeys(lst, va0=None):
     return _bside(lst, va0)[0]
 
 
-def _bside(lst, va0=None):
-    """(keys, {address: key index}, {key index: jump target address}) of one side."""
+def _bside(lst, va0=None, rng=None):
+    """(keys, {address: key index}, {key index: jump target address}) of one side. rng: address_range(our side, va0),
+    the same for both sides (default: every number of the image's range is an address)."""
     dec = getattr(lst, "decoded", None)
     if dec is None:
         dec = [tuple(x) + (False, False) for x in lst]
     addrs = getattr(lst, "addrs", None) or [None] * len(dec)
-    rng = _addr_range(va0 if va0 is not None else getattr(lst, "va0", None))
+    rng = rng or _addr_range(va0 if va0 is not None else getattr(lst, "va0", None))
     out, at, tg = [], {}, {}
     for d, va in zip(dec, addrs):
         if d[0] == "db":
@@ -566,8 +591,9 @@ def _bparts(ours, orig):
     (aligned pairs at another byte offset than the original's). n = unmatched + fields + jumps + shifts; moved
     is not part of n."""
     va0 = getattr(orig, "va0", None)
-    a, at_a, tg_a = _bside(ours, va0)
-    b, at_b, tg_b = _bside(orig, va0)
+    rng = address_range(ours, va0)
+    a, at_a, tg_a = _bside(ours, va0, rng)
+    b, at_b, tg_b = _bside(orig, va0, rng)
     sa, sb = [_bshape(x) for x in a], [_bshape(x) for x in b]
     sm = difflib.SequenceMatcher(None, sa, sb, autojunk=False)
     blocks = [m for m in sm.get_matching_blocks() if m.size]
@@ -703,7 +729,8 @@ def _rparts(ours, orig, win=8, why=None):
     value binding), renamed (aligned value definitions in another register or slot: not part of n). `why`, a list,
     gets (ours index, original index, ours name, original name, ours bound to, original bound to) per counted read."""
     va0 = getattr(orig, "va0", None)
-    return _rscore(_bside(ours, va0)[0], _bside(orig, va0)[0], win, why)
+    rng = address_range(ours, va0)
+    return _rscore(_bside(ours, va0, rng)[0], _bside(orig, va0, rng)[0], win, why)
 
 
 def _rscore(ka, kb, win=8, why=None):

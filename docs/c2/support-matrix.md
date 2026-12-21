@@ -66,3 +66,8 @@ has no table: every tool was written for it first.
   for unscaled; opsites pairs an optimiser-made folded add by a named operand) and both Xbox 360 builds (X-form rA / rB
   from the folded add's sort), symkeys.md 14.3, 14.4.
 - 2026-12-20: `neartriage` (docs/c2/neartriage.md): listing-only near-miss triage on the x86 builds and x64, after LSC4's `nearcause` / `ppc_diagnostics` and alliebyte's PR #2132.
+- 2026-12-21: `neartriage` checked on odd C++ compiled by cl 17.00 (tests/oddsyntax/, 68,236 pairs): cmovcc / setcc
+  conditions, opposite conditions, moved pairs; bdiff / rdiff no longer mask a constant in the image's address range
+  when our side knows its relocations.
+- 2026-12-21: `neartriage`: x86 and x64 COFF objects as input, jump targets compared by place, `values/biased-pointer`
+  (a loop pointer with another base), after the Mount & Blade decomp's report on ten 13.10.3052 rows.

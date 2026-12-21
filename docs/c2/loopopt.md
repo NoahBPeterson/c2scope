@@ -138,6 +138,16 @@ The claim holds, with one correction to what "const" means. **[C]**
   variable can reproduce a tail order that `a[i]` cannot **[I]** (consistent with tricko3D's finding; the Spore row
   was not run here).
 
+- **Which field a struct loop's pointer starts at follows the order the body reads the fields in [M]** (13.10.3052,
+  `for (i = 0; i < g.n; i++)` over a local `g.e[i]` of 32 bytes, fields at 0, 4 and 8, eight probes). The rounds make
+  one pointer per field; LoptCombineInductionVariables then keeps one and reads the others off it, so the same loop is
+  `[p+4]`, `[p]`, `[p+8]` or `[p-4]`, `[p]`, `[p+4]`. With each field read once, in the order 4, 0, 8 or 8, 0, 4 the
+  pointer starts at field 0; in the order 0, 4, 8 or 8, 4, 0 at field 4: the field read in the middle. With field 0
+  read in both arms of an if after the others (4, 8, then 0 twice; as `g.e[i].x`, through a reference or through a
+  `p++` pointer) it starts at field 0. No general rule was derived. So displacements that are all off by one N, with
+  a pointer that starts N further along (`neartriage` class `values/biased-pointer`; M&B 0x4b5c30), ask for another
+  order of the reads in the loop body, not for another type.
+
 - **A pointer loop that passes a member's address becomes a count-down.** In `for (T* p = first; p < last; ++p)
   release(&p->ref)` (an inlined destructor or helper that takes the member's address, `ref` at offset K) the
   address `p + K` is an expression of the IV `p`, so it becomes a new IV (`lea esi, [eax+K]` in the preheader,
