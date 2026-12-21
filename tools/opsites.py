@@ -760,12 +760,18 @@ def fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing):
     register of A: the original's SIB order against ours is the sort's verdict (M&B 0x4caa40: `[edx+ecx]` against the
     original's `[ecx+edx]`, `swap 844`). A scaled index (`[p + i*4]`) is fixed by codegen, not by the sort."""
     in_cg = {q for q, _m, _t in cgl}
+    cg_op = {q: t.split()[2] for q, _m, t in cgl}
     want = collections.defaultdict(list)
+    reused = []     # tuple memory taken by another instruction after the fold: paired by operand names only
     for (i, e), p in zip(sorts, ptrs):
-        if e[1] == 2 and e[2] == "OPADD" and nonconst(e) == [0, 1] and len(e[4]) <= 3 and p not in in_cg:
-            want[e[3]].append(i)
-    if not want:
+        if e[1] == 2 and e[2] == "OPADD" and nonconst(e) == [0, 1] and len(e[4]) <= 3:
+            if p not in in_cg:
+                want[e[3]].append(i)
+            elif cg_op.get(p) not in ("OPADD", "add", "lea"):
+                reused.append(i)
+    if not want and not reused:
         return {}
+    ev = dict(sorts)
     have, seen = collections.defaultdict(list), set()
     for q, _m, t in cgl:
         ln = t.split()
@@ -777,6 +783,7 @@ def fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing):
             seen.add(key)
             have[line].append((q, m.group(1), m.group(2), int(m.group(3))))
     out = {}
+    pairs, used = [], set()
     for line, idx in want.items():
         adds = have.get(line, [])
         if len(adds) != len(idx):
@@ -785,33 +792,51 @@ def fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing):
                               "line %s has %d such sort(s) and %d two-register address(es), not paired" % (
                                   line, len(idx), len(adds)))
             continue
-        for i, (q, a, b, sc) in zip(idx, adds):
-            if sc != 1:
-                out[i] = ([], "folded into the scaled address `[%s + %s*%d]`: codegen puts the scaled operand in the "
-                              "index whatever the sort" % (a, b, sc))
+        pairs += list(zip(idx, adds))
+        used.update((x[1], x[2], x[3]) for x in adds)
+
+    def names(e):
+        return [o["sym"].name for o in e[4][:2] if o.get("kind") in (1, 2) and o.get("sym") is not None]
+    # Not paired by line (a sort made by the optimiser has line 0; a folded add's tuple memory reused by a later
+    # instruction, `mov t144 <- [t67]`): a sort and an address that share a named operand (`_k`, not a temp), the
+    # only such pair on both sides (14.00 tests/data/addr86/addr86.cpp f1: `$o60 + _k` sorted on line 0, the address
+    # `[t138 + _k]` on line 5; `swap F 13` gives `[eax+edi]`)
+    rest = [i for i in reused] + [i for i, (s_, _w) in out.items() if not s_]
+    free = [x for line in have for x in have[line] if (x[1], x[2], x[3]) not in used]
+    for i in rest:
+        nm = [n for n in names(ev[i]) if not re.fullmatch(r"\$?[ot]\d+|\$S\d+", n)]
+        hit = [x for x in free if any(n in (x[1], x[2]) for n in nm)]
+        if nm and len(hit) == 1 and sum(1 for j in rest if set(nm) & set(names(ev[j]))) == 1:
+            pairs.append((i, hit[0]))
+            free.remove(hit[0])
+            out.pop(i, None)
+    for i, (q, a, b, sc) in pairs:
+        if sc != 1:
+            out[i] = ([], "folded into the scaled address `[%s + %s*%d]`: codegen puts the scaled operand in the "
+                          "index whatever the sort" % (a, b, sc))
+            continue
+        # the final IL names the address's temps with their registers (`[ecx=t138:1004+eax=t67:1004*1+0]`;
+        # tuple memory is reused after codegen, so the codegen tuple is no key): every instruction with it
+        pat = re.compile(r"\[(\w+)=%s:[0-9a-f]+\+(\w+)=%s:[0-9a-f]+\*1\+" % (re.escape(a), re.escape(b)))
+        # x64 (17.00): NColor renumbers the temps after codegen (`[t224+t190]` is `[rdi=t218+rdx=t220]` in the
+        # final IL), but the instruction keeps its codegen tuple: the address of that tuple, by position
+        any2 = re.compile(r"\[(\w+)=\w+:[0-9a-f]+\+(\w+)=\w+:[0-9a-f]+\*1\+")
+        sites = []
+        for k, j in sorted(al.items()):
+            fm = pat.search(final[j][2])
+            if not fm and final[j][0] == q:     # x86: an operand loaded into a temp after codegen (`_k` -> t142)
+                fm = any2.search(final[j][2])
+            if not fm:
                 continue
-            # the final IL names the address's temps with their registers (`[ecx=t138:1004+eax=t67:1004*1+0]`;
-            # tuple memory is reused after codegen, so the codegen tuple is no key): every instruction with it
-            pat = re.compile(r"\[(\w+)=%s:[0-9a-f]+\+(\w+)=%s:[0-9a-f]+\*1\+" % (re.escape(a), re.escape(b)))
-            # x64 (17.00): NColor renumbers the temps after codegen (`[t224+t190]` is `[rdi=t218+rdx=t220]` in the
-            # final IL), but the instruction keeps its codegen tuple: the address of that tuple, by position
-            any2 = re.compile(r"\[(\w+)=\w+:[0-9a-f]+\+(\w+)=\w+:[0-9a-f]+\*1\+")
-            sites = []
-            for k, j in sorted(al.items()):
-                fm = pat.search(final[j][2])
-                if not fm and X64 and final[j][0] == q:
-                    fm = any2.search(final[j][2])
-                if not fm:
-                    continue
-                for x in by_k.get(k, []):
-                    if x["kind"] == "sib" and re.search(r"\[%s \+ %s\b" % (fm.group(1), fm.group(2)), x["text"]):
-                        sites.append(x)
-            sites = sites[:1] if len({x["ops"] for x in sites}) == 1 else sites   # one address used twice
-            if len(sites) != 1:
-                out[i] = ([], "folded into the address `[%s + %s]` (codegen tuple %x): %d sites in our final code" % (
-                    a, b, q, len(sites)))
-                continue
-            out[i] = (sites, " (folded into the address `%s`: the base is its first operand)" % sites[0]["text"])
+            for x in by_k.get(k, []):
+                if x["kind"] == "sib" and re.search(r"\[%s \+ %s\b" % (fm.group(1), fm.group(2)), x["text"]):
+                    sites.append(x)
+        sites = sites[:1] if len({x["ops"] for x in sites}) == 1 else sites   # one address used twice
+        if len(sites) != 1:
+            out[i] = ([], "folded into the address `[%s + %s]` (codegen tuple %x): %d sites in our final code" % (
+                a, b, q, len(sites)))
+            continue
+        out[i] = (sites, " (folded into the address `%s`: the base is its first operand)" % sites[0]["text"])
     return out
 
 
@@ -1173,7 +1198,7 @@ def trace_bundle(src, cl, keep=None, func=None, trim=False):
             continue
         try:
             lst = listing_rows(asm, f.name, tsweep)
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, TypeError):    # TypeError: a listing tsweep cannot decode (PowerPC)
             lst = None
         d = ildump.get(f.name, {})
         b["funcs"][f.name] = dict(ptrs=ptrs.get(f.order, []), codegen=d.get(cg, []), final=d.get(fin, []),

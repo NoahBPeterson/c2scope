@@ -1367,7 +1367,7 @@ fix whose first edit alone breaks read orders is not combined; one fix was neede
 the Rust engine: two `swap:` edits were never combined (the "same edit with another n" filter took `swap` for the
 edit's stem), so `swap:b,a swap:y,x` could not be found (tests/symkeys_rs_diff.py 162/162 after it).
 
-## 14. Base and index of an x64 address (`tools/addrwhy.py`, cl 17.00, 2026-12-20)
+## 14. Base and index of an address (`tools/addrwhy.py`: x64, x86, Xbox 360; 2026-12-20)
 
 Which register is the base and which the index of `[A + B*s + d]` is decided in two different places, and which one
 depends on the scale. `addrwhy.py` names the decision for every two-register address of a function and the lines that
@@ -1375,7 +1375,15 @@ would flip it:
 
 ```sh
 uv run tools/addrwhy.py SRC --func F [--asm-vs ORIG.s] [--at +0x6d,..] [--no-sorts] [--keep DIR] --c2 17.00 -- FLAGS
+uv run tools/addrwhy.py SRC --func F [--asm-vs ORIG.s] ... --c2 13.10|14.00|15.00|13.00.9466 -- FLAGS        # x86 (14.3)
+uv run tools/addrwhy.py SRC --func F [--image GAME.pe --va VA [--size N] | --asm-vs ORIG] [--regs] --c2 6251|xbox360 -- /O2   # 14.4
 ```
+
+| build | scaled `[A + B*s]` | unscaled `[A + B]` / PowerPC `rA, rB` | the registers | oracle |
+|---|---|---|---|---|
+| 17.00 x64 | codegen: the scaled value is the index | the folded OPADD's pass-2 sort, 1st = base | NColor | `reg`, `swap` |
+| 13.00.9466, 13.10, 14.00, 15.00 x86 | the same | the same | RegAssign (short-lived temps), Color (webs) | `scratch`, `reg`, `swap` |
+| 14.00.6251, 15.00.8153 Xbox 360 | no scale: the sort places `i*4` too | the sort, 1st = rA; a constant is rB; a 3-operand chain is (1st + 2nd) + 3rd; rA = 0 one register | Color, RegSimpleAssign | none (no c2force): `symkeys levers --site` |
 
 Per address: our instruction, the original's at the same place (registers masked alignment; verdict `same`, `swap`
 or other registers), the decision, the values behind base and index, the c2force line(s) that force the other choice
@@ -1421,3 +1429,92 @@ Before this, opsites read no x64 folded address: NColor renumbers temps after co
 
 Tests: `addrwhy17_tests` (tests/run_tests.py, C2_BUILD=17.00): both fixtures against our own listing with base and
 index exchanged.
+
+### 14.3 x86 (13.00.9466, 13.10.3077, 14.00, 15.00): the same split; the registers are RegAssign's or Color's [C]
+
+Traced on tests/data/addr86/addr86.cpp (`/O2 /GS- /MD`; the listing is the same on all four builds), each with
+c2force as the oracle:
+
+- **Unscaled: the sort.** `movsx ecx, byte ptr [edi + eax]` (`p[j + k]`, `p[j]` used too) is the folded OPADD
+  `$o60 + _k`, K13; `--force swap:13` gives `[eax + edi]` and nothing else on 14.00, 15.00, 13.10.3077 and
+  13.00.9466. `lea edi, [edx + ecx]` is K12 (`_p`, `_j`): `swap 12` gives `[ecx + edx]`. **[C]**
+- **Scaled: codegen.** `mov esi, [eax + edx*4]` (`h->arr->data[i]`) is K11's add; `swap 11` changes nothing on any
+  of the four builds (the scaled operand is the index whatever the sort). Both registers here are RegAssign picks:
+  the index `movzx t81` is pick 3 (edx), the loaded base t144 pick 4 (eax), by the rotation cursor in IL order;
+  `--force scratch:t144=edx --force scratch:t81=eax` gives `[edx + eax*4]` (13.10 and 14.00 traced; the later
+  rotation picks move with them, so 6 more lines differ). A value that is a Color web (a loop index, f2's `_i`)
+  is a `reg FUNC VAR REG` line and `rasim need SNAP reg:VAR=REG`. **[C]**
+
+What addrwhy needed besides the x86 wiring: opsites did not read K13. The add was made by the optimiser
+(reassociation of `p + (j + k)` to `(p + j) + k`, sharing `p + j` with `p[j]`), so its sort has line 0, and when it
+was folded its tuple's memory went to a later load (`mov t144 <- [t67]`), so the "tuple is no codegen instruction"
+test failed too. `fold_addresses` now also pairs such a sort with a two-register address through a shared named
+operand (`_k`, unique on both sides), and matches the address in the final code by its codegen tuple on every build
+(before: x64 only; on x86 `_k` is loaded into t142 after codegen, so the names differ). The report:
+
+```
++0x28  movsx ecx, byte ptr [edi + eax]
+        orig  401028 movsx ecx, byte ptr [eax + edi]   [swap]
+  base  t138     edi  Color web t138; pop 2 prio 24 -> edi
+  index t142     eax  RegAssign pick #7 of t142 (cursor eax, ROT)
+  decision: OptLeftWeightTree's sort of the folded OPADD (pass 2): the operand sorted first is the base
+  K 13 line 0 OPADD swap: $o60 (key 138), _k (key 1)   want: _k (key 1), $o60 (key 138)
+    c2force (oracle, not a match): `swap ?f1@@YAHPAUHolder@@GPADHH@Z 13`
+```
+
+x86 run: one traced compile with c2scratch's hooks (RegAssign picks, Color's allocations, the final IL), the
+`symkeys sites --asm-vs` bundle for unscaled addresses, and `regs --export` only when a Color web is involved;
+`DIR/scratch_snap.json` is the `rasim scratch` snapshot the `want:tN=REG` line names. Not ported: cl 17.00 x86
+(NColor; c2ncol / ncolsim apply, as on x64).
+
+### 14.4 Xbox 360 (14.00.6251, 15.00.8153): rA is the first sorted operand [C]
+
+PowerPC's indexed loads and stores (lwzx, lbzx, lhzx, stwx, stbx, sthx, lfsx, stfsx, lvx128, stvx128, lvlx ...) take
+EA = (rA|0) + rB: no scale and no displacement, so every `p[i]` is an add folded into the access. Traced on
+tests/data/addrppc/addrppc.cpp (f1: integer, byte, float and a 3-operand chain; g: VMX128 loads and stores):
+
+- **rA = the first operand of the folded OPADD's pass-2 sort**, on both builds, for all 12 two-register addresses
+  of f1 and g (6251 and 8153 alike). The scale does not decide here: `p[i]` with 4-byte elements is `i*4` (a
+  subtree, SU1) plus `p` (a leaf, SU0), so `i*4` sorts first and is rA (`lfsx f0, r10, r27` = `[m*4 + fp]`); a
+  loaded base against a scaled index (`h->arr->data[i]`, both SU1) goes by count and hash. Swapping two parameters'
+  keys (f1 with `int j, int k, char* p`) turns `lbzx r11, r31(p), r30(j)` into `lbzx r11, r30(j), r31(p)` on both
+  builds, with the sort. There is no c2force on these builds, so the flip is shown through the keys, not forced. **[C]**
+- How the address keeps the order: an add folded at codegen (`OPADD t74 <- t192 s` + `OPASSIGN [t74+0] <- 5` ->
+  `stwx [t192+s]`) takes the OPADD's operands in order; a vector access is lowered as `add t65 <- t64 v` +
+  `lvx128 [r0+t65]` and folded after dop2_PostLowerPreRegAllocGlobalOpts into `lvx128 [t64+v]`, again in the add's
+  order. A 3-operand chain sorted `j, k, p` is coded `(j + k) + p`: rA the sum of the first two, rB the third. A
+  constant kept in a register (`[srcMat + k0]`, a VMX128 offset) sorts last by weight: rB. rA = 0 (`stfiwx f0, 0,
+  r9`, `lvx128 vr0, r0, r11`): an address of one register, codegen's; it is also what the original shows where its
+  add has another use and stays an instruction of its own. **[C]**
+- Spellings that keep the order (6251, `idx[j]` with 2-byte elements: `lhzx r3, r11(j*2), r3(idx)`): `j[idx]`,
+  `*(unsigned short*)((char*)idx + j*2)`, a named `int o = j * 2`, `unsigned short* q = idx + j`, and `j*2` used
+  again elsewhere (CSE: a `$o` temp, still first by hash). SU decides first; a key edit cannot flip SU1 against
+  SU0. **[C]**
+
+**Grand Theft Auto IV TU8** (the LSC4 reconstruction's near-miss drafts, read only; 6251 `/O2`, words against the
+TU8 image as x360check compares them): of 728 drafts, 672 compiled to a function the tools could name (44 symbols not
+in the object, 12 compile errors), 629 with the game's word count. **22 (3.3%) have at least one X-form word whose
+rA and rB are exchanged against the game's** (33 words), and **in 2 that is the only difference**: 0x82443D40
+(`lwzx r8, r9, r31` against the game's `r31, r9`; 1 word of 219) and 0x829332C8 (`stfsx f12, r11, r8` against `r8,
+r11`; 1 of 122); in 3 more it is one of at most 3 differing words (0x829B16D8, 0x8296A0F8, 0x82855A18). addrwhy on
+those 22 and 80 other drafts (94 traced; 1,056 X-form addresses): 499 rA = 0, 144 a constant in rB, 413 sorts, of
+which 305 are tied to their sort K, and every one of the 305 has rA = the first sorted operand (none the other way
+round); 30 of the 32 `swap` sites are tied. The 108 not tied are adds the sorts do not name (an offset temp shared by
+several accesses, made after pass 2 by the loop phase, or operands renamed). Both 1-word misses are two `$o` temps
+past the 1024-key wrap (0x82443D40: `$o2606` key 1139, hash 1cc0, before `$o2265` key 1066, hash 0a80); `symkeys
+levers --site` finds only `sub:tmp@...:64` / `sub:hash@$o2076:64` (64 fewer temporaries made before them), no
+source edit yet. **[C]**
+
+How addrwhy ties an address to its sort (opsites' x86 listing reader does not read PowerPC): the sort's tuple is the
+OPADD at dop2_Codegen (`OPADD t65 <- t64 v`); the final instruction (EncEmitFunc, one tuple per word) has the tuple of
+the lowered access, whose address names the add's operands, directly or through the lowered `add` it was folded from
+(the same tuple as the OPADD). A sort is paired by that tuple, else by the address's names (stable from codegen to
+the final IL), else by one name where the sort's other operand is a load (`OPADD t90 <- [t67+0] t68`, the final
+`[t150+t68]`). Report per site: our word, the original's (`--image GAME.pe --va VA`, or a listing / `ADDRESS WORD`
+rows; position for position when both have as many words, else masked-mnemonic runs), the verdict, K and the two
+operands' weights, the codegen add, and for `swap` either the `symkeys levers --site` line (equal SU: keys decide)
+or that SU decides (the original's operands differ in shape). `--regs` adds the regs rows of both values.
+
+Tests: `addrwhy86_tests` (x86 builds: verdicts, the `scratch` / `swap` lines, and the oracle compile `swap F 13`) and
+`addrwhy_x360_tests` (both Xbox builds: every X-form address paired, the chain, two swapped words found) in
+tests/run_tests.py.

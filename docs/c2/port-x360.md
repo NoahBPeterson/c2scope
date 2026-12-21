@@ -46,6 +46,8 @@ RVAs (image base 0x10b00000) unless written as VAs.
 - `realize_ppc.py` (docs/c2/realize.md "Xbox 360") realises rasim's answers with this cl and x360check's compare.
 - The vector registers (vr0 .. vr127): decoded (`tools/ppcvmx.py`), coloured and checked by `rasim` (section 5.2;
   2,528 of 2,528 picks on 283 GTA IV sources with this build's second vector order). **[C]**
+- `addrwhy.py` (symkeys.md 14.4): rA / rB of every indexed (X-form) load and store is the first / second operand
+  of the folded add's pass-2 sort, as on 6251; each address tied to its sort K through the OPADD's tuple. **[C]**
 - Not ported (section 7): `scratch` (an x86 pass), the x87 view, `slots`, the load-hit-store stall window of the
   issue model (section 6.2), `lift2il` (x86 only).
 

@@ -4737,6 +4737,95 @@ def addrwhy17_tests():
 addrwhy17_tests()
 
 
+def addrwhy86_tests():
+    """addrwhy.py on the x86 builds (docs/c2/symkeys.md 14.3): tests/data/addr86/addr86.cpp f1 against our own listing
+    with the scaled address's and the folded add's base and index exchanged. Scaled `[eax + edx*4]`: codegen puts the
+    scaled value in the index, the registers are RegAssign's picks (`scratch` lines); `[edi + eax]`: the folded OPADD's
+    sort K13 (made by the optimiser on line 0, its tuple reused: paired by its named operand `_k`), and `swap F 13`
+    gives the original's instruction (the oracle compile)."""
+    if X64 or ARCH == "ppc" or lacking("regs", "scratch", "symkeys"):
+        skip("addrwhy x86: base / index decisions", "x86 builds with regs, scratch and symkeys")
+        return
+    src = os.path.join(HERE, "tests", "data", "addr86", "addr86.cpp")
+    aw = [sys.executable, os.path.join(HERE, "tools", "addrwhy.py")]
+    cl = ["--", "/O2", "/GS-", "/MD"]
+    d = tempfile.mkdtemp(prefix="aw86_")
+    k = os.path.join(d, "k")
+    subprocess.run(aw + [src, "--func", "f1", "--keep", k, "--no-sorts"] + cl, capture_output=True, text=True, cwd=HERE)
+    txt = open(os.path.join(k, "ours.s")).read() if os.path.exists(os.path.join(k, "ours.s")) else ""
+    sw = re.sub(r"\[(e\w\w) \+ (e\w\w)\*4\]", r"[\2 + \1*4]", txt, count=1)
+    sw = re.sub(r"(movsx \w+, byte ptr )\[(e\w\w) \+ (e\w\w)\]", r"\1[\3 + \2]", sw, count=1)
+    orig = os.path.join(d, "orig.s")
+    open(orig, "w").write(sw)
+    r = subprocess.run(aw + [src, "--func", "f1", "--asm-vs", orig, "--keep", os.path.join(d, "k2")] + cl,
+                       capture_output=True, text=True, cwd=HERE)
+    o = r.stdout
+    if VERBOSE:
+        print(o[-4000:], r.stderr[-2000:])
+    check("addrwhy x86 scaled: codegen fixes the roles, RegAssign's picks the registers (two scratch lines)",
+          (bool(re.search(r"\*4\]\n\s+orig .*\[swap\]", o)), "decision: codegen puts the scaled value in the index" in o,
+           len(re.findall(r"`scratch \S+ t\d+ e\wx`", o)) >= 2), (True, True, True))
+    check("addrwhy x86 unscaled: the folded add's sort K13 (line 0, paired by `_k`) swap, and the lea's K12 same",
+          (bool(re.search(r"^  K 13 line \d+ OPADD swap: \$o\d+ \(key \d+\), _k", o, re.M)),
+           bool(re.search(r"^    c2force \(oracle, not a match\): `swap \S+ 13`", o, re.M)),
+           bool(re.search(r"^  K 12 line 4 OPADD same: _p", o, re.M))), (True, True, True))
+    fk = os.path.join(d, "f")
+    subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "f1", "--force", "swap:13",
+                    "--keep", fk] + cl, capture_output=True, text=True, cwd=HERE)
+    fa = os.path.join(fk, "forced", "addr86.asm")
+    fl = open(fa, errors="replace").read() if os.path.exists(fa) else ""
+    want = re.search(r"movsx \w+, byte ptr (\[\w+ \+ \w+\])", sw)
+    check("addrwhy x86: the oracle `swap F 13` gives the original's folded address",
+          bool(want and re.search(r"movsx\s+\w+, BYTE PTR \[%s\+%s\]" % tuple(re.findall(r"e\w\w", want.group(1))), fl)),
+          True)
+
+
+addrwhy86_tests()
+
+
+def addrwhy_x360_tests():
+    """addrwhy.py on both Xbox 360 builds (docs/c2/symkeys.md 14.4): tests/data/addrppc/addrppc.cpp. Every X-form
+    address of f1 and g is tied to the pass-2 sort of its folded add (rA its first operand), f3's to a 3-operand
+    chain, and g against our own words with rA and rB exchanged in two of them gives two `swap` verdicts."""
+    if ARCH != "ppc":
+        skip("addrwhy Xbox 360: rA / rB of indexed addresses", "Xbox 360 builds only (C2_BUILD=6251 / xbox360)")
+        return
+    src = os.path.join(HERE, "tests", "data", "addrppc", "addrppc.cpp")
+    aw = [sys.executable, os.path.join(HERE, "tools", "addrwhy.py")]
+    d = tempfile.mkdtemp(prefix="awppc_")
+    outs = {}
+    for fn in ("f1", "f3", "?g@"):
+        k = os.path.join(d, fn.strip("?@"))
+        r = subprocess.run(aw + [src, "--func", fn, "--keep", k, "--", "/O2"], capture_output=True, text=True, cwd=HERE)
+        outs[fn] = r.stdout
+        if VERBOSE:
+            print(r.stdout[-3000:], r.stderr[-1500:])
+    sites = sum(len(re.findall(r"^\+0x", o, re.M)) for o in outs.values())
+    zero = sum(o.count("decision: codegen (rA = 0") for o in outs.values())
+    paired = sum(len(re.findall(r"^  K \d+ pass 2", o, re.M)) for o in outs.values())
+    check("addrwhy x360: every two-register X-form address paired with its folded add's sort; f3 a 3-operand chain",
+          (sites >= 12, paired == sites - zero, "a chain of 3 operands" in outs["f3"]), (True, True, True))
+    rows = [l.split(None, 2) for l in open(os.path.join(d, "g", "ours.s"))] if os.path.exists(os.path.join(d, "g", "ours.s")) else []
+    xs = [int(a_, 16) for a_, _w, t in rows if re.match(r"(lvx128|lhzx) ", t)][:2]
+    with open(os.path.join(d, "g_sw.txt"), "w") as fh:
+        for a_, w_, _t in rows:
+            x = int(w_, 16)
+            if int(a_, 16) in xs:
+                ra, rb = (x >> 16) & 31, (x >> 11) & 31
+                x = (x & ~(0x1f << 16) & ~(0x1f << 11)) | (rb << 16) | (ra << 11)
+            fh.write("%s %08x\n" % (a_, x))
+    r = subprocess.run(aw + [src, "--func", "?g@", "--asm-vs", os.path.join(d, "g_sw.txt"), "--keep",
+                             os.path.join(d, "g2"), "--", "/O2"], capture_output=True, text=True, cwd=HERE)
+    # the first (`base + i`, equal SU) gets a levers site; the second (`i*16 + v`) is SU's: no key edit flips it
+    check("addrwhy x360: our words with rA / rB exchanged in two X-forms: two swap verdicts, a levers site for the "
+          "key-decided one, `SU decides` for the other",
+          (r.stdout.count("[swap]"), len(re.findall(r"^    wanted: .* --site '\d+:", r.stdout, re.M)),
+           len(re.findall(r"^    wanted: .* SU decides", r.stdout, re.M))), (2, 1, 1))
+
+
+addrwhy_x360_tests()
+
+
 def c2force_x64_tests():
     """c2force on cl 17.00 x64 (NColor, ticket T32 M3): tests/probes/c2force64.py, which the x86 builds' probe loop only
     loads (it calls its checks under X64)."""
