@@ -1151,12 +1151,26 @@ pub fn float_repr(x: f64) -> String {
     if x.is_infinite() {
         return if x < 0.0 { "-inf" } else { "inf" }.into();
     }
-    let t = format!("{:e}", x);
+    let mut t = format!("{:e}", x);
+    // of the shortest texts that read back as x the nearest, and of two equally near ones the even one, as in Python
+    let digits = t.bytes().take_while(|c| *c != b'e').filter(|c| c.is_ascii_digit()).count();
+    let exact = format!("{:.*e}", digits - 1, x);
+    if exact.parse() == Ok(x) {
+        t = exact;
+    }
     let (m, e) = t.split_once('e').unwrap_or((&t, "0"));
     let e: i32 = e.parse().unwrap_or(0);
     if (-4..16).contains(&e) || x == 0.0 {
-        let t = format!("{}", x);
-        return if t.contains('.') { t } else { t + ".0" };
+        let (sign, m) = m.strip_prefix('-').map_or(("", m), |m| ("-", m));
+        let d = m.replace('.', "");
+        let point = e + 1; // digits before the point
+        return if point <= 0 {
+            format!("{}0.{}{}", sign, "0".repeat(-point as usize), d)
+        } else if d.len() <= point as usize {
+            format!("{}{}{}.0", sign, d, "0".repeat(point as usize - d.len()))
+        } else {
+            format!("{}{}.{}", sign, &d[..point as usize], &d[point as usize..])
+        };
     }
     format!("{}e{}{:02}", m, if e < 0 { '-' } else { '+' }, e.abs())
 }
@@ -1263,7 +1277,7 @@ mod tests {
     fn floats() {
         for (x, t) in [(0.5, "0.5"), (1.0, "1.0"), (-0.0, "-0.0"), (1e16, "1e+16"), (1e15, "1000000000000000.0"), (1e-5, "1e-05"),
                        (0.0001, "0.0001"), (0.1f32 as f64, "0.10000000149011612"), (1.5e300, "1.5e+300"), (f64::NAN, "nan"),
-                       (f64::NEG_INFINITY, "-inf"), (3.4028234663852886e38, "3.4028234663852886e+38")] {
+                       (f64::NEG_INFINITY, "-inf"), (0.0, "0.0"), (-12.5, "-12.5"), (1200.0, "1200.0"), (0.7881546020507812, "0.7881546020507812"), (3.4028234663852886e38, "3.4028234663852886e+38")] {
             assert_eq!(float_repr(x), t);
         }
     }

@@ -29,6 +29,10 @@ SCRATCH = {"x86": ("ecx", "edx"), "x64": ("ecx", "edx", "r8", "r9", "r10", "r11"
 ARGS64 = ("ecx", "edx", "r8", "r9")
 
 
+SPELLED = {"fcompi": "fcomip", "fucompi": "fucomip"}       # capstone's names of two instructions
+STRING = re.compile(r"(rep\w* )?(movs|stos|cmps|scas|lods)([bwdq])$")
+
+
 class Ins:
     """addr, size, mn, ops: ("r", family, bits, high byte) | ("i", value) | ("m", base, index, scale, disp value, bits,
     segment) | ("f", k) st(k) | ("x", n) xmm n."""
@@ -77,14 +81,18 @@ def decode(code, base, arch, reloc=None):
                     if b == "rip":
                         b, d = None, dfix if dfix is not None else C((i.address + i.size + o.mem.disp) & M32)
                     seg = i.reg_name(o.mem.segment) if o.mem.segment else None
+                    size = 8 if i.mnemonic == "comisd" else o.size     # (capstone says 16)
                     ops.append(("m", FAMS[b][0] if b in FAMS else b, FAMS[x][0] if x in FAMS else x, o.mem.scale, d,
-                                o.size * 8, seg if seg in ("fs", "gs") else None))
+                                size * 8, seg if seg in ("fs", "gs") else None))
             if (i.mnemonic == "call" or i.mnemonic[0] == "j") and not ops:
                 ops = [("i", ifix)]
             if (i.mnemonic == "call" or i.mnemonic[0] == "j") and ops and ops[0][0] == "i" and ifix is None and \
                     i.imm_offset and off + i.imm_offset in reloc:
                 ops = [("i", reloc[off + i.imm_offset])]
-            out[i.address] = Ins(i.address, i.size, i.mnemonic, tuple(ops))
+            mn = SPELLED.get(i.mnemonic, i.mnemonic)
+            if mn.startswith(("repz ret", "bnd ")):        # a prefix that changes nothing
+                mn = mn.split(" ", 1)[1]
+            out[i.address] = Ins(i.address, i.size, mn, tuple(ops))
             pos = off + i.size
         if not got:
             pos += 1
@@ -442,7 +450,7 @@ class _Analysis:
         if v and v[0] in ("a", "c", "k"):
             return n + 1
         n += 1
-        for x in v[1:]:
+        for x in [t for _c, t in v[2]] if v[0] == "sum" else v[1:]:
             if isinstance(x, tuple):
                 n = self.count(x, n)
         return n
@@ -605,7 +613,7 @@ class _Analysis:
             x = fl[1]
             cc = {"s": "l", "ns": "ge", "be": "e", "a": "ne"}.get(cc, cc)
             return canon_cond(cc, x, C(0))
-        a, b = fl[1], fl[2]
+        a, b = (C(0), fl[1]) if k == "neg" else fl[1:]     # neg r sets the flags of 0 - r
         if cc in ("s", "ns"):
             return canon_cond("l" if cc == "s" else "ge", add(a, neg(b)), C(0))
         return canon_cond(cc, a, b)
@@ -637,6 +645,10 @@ class _Analysis:
         self.at = i.addr
         if mn.startswith("lock "):
             mn = mn[5:]
+        string = STRING.match(mn) if not any(o[0] == "x" for o in ops) else None
+        if string and not string.group(1) and len(ops) == 2:
+            self.element(string.group(2), {"b": 1, "w": 2, "d": 4, "q": 8}[string.group(3)], ops)
+            return
         if mn == "mov" or mn in ("movabs", "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "movss", "movsd", "movd",
                                  "movq") and len(ops) == 2 and ops[0][0] in "rmx" and ops[1][0] in "rmxi":
             v = self.val(ops[1], mn != "mov" or ops[0][0] == "x")
@@ -714,7 +726,7 @@ class _Analysis:
             self.put(ops[0], b)
             self.put(ops[1], a)
             return
-        if re.match(r"(rep\w* )?(movs|stos|cmps|scas|lods)[bwdq]$", mn) and not any(o[0] == "x" for o in ops):
+        if string:
             cnt = self.get("ecx") if mn.startswith("rep") else C(1)
             src = self.get("eax") if "stos" in mn or "scas" in mn else self.get("esi")
             dst = self.get("edi")
@@ -741,6 +753,18 @@ class _Analysis:
             for r in ("eax", "ebx", "ecx", "edx"):
                 s.regs[r] = ("a", "unk", (i.addr, r))
         s.flags = None
+
+    def element(self, kind, size, ops):
+        """A string instruction without rep: a move or compare of one element, then esi and edi go on by its size (the
+        direction flag is clear in compiled code)."""
+        if kind in ("cmps", "scas"):
+            a, b = self.val(ops[0]), self.val(ops[1])
+            self.s.flags = ("cmp", a, b)
+            self.blk.vals += [(x, self.at, None) for x in (a, b) if x[0] == "ld"]
+        else:
+            self.put(ops[0], self.val(ops[1]))
+        for r in {"stos": ("edi",), "scas": ("edi",), "lods": ("esi",)}.get(kind, ("esi", "edi")):
+            self.s.regs[r] = add(self.get(r), C(size))
 
     def arith(self, mn, ops):
         s, d = self.s, ops[0]

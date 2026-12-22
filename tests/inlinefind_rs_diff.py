@@ -3,8 +3,11 @@
 usage: inlinefind_rs_diff.py algebra [--seeds N] [--first N]     random constructor calls: judge.py's normal forms
        inlinefind_rs_diff.py image IMAGE LIST [--every N] [--jobs N]   the functions of an image: instructions, values
        inlinefind_rs_diff.py object OBJ ..                              the functions of objects, alone and spliced
+       inlinefind_rs_diff.py fixtures OBJ ..                            both, on an image made of each object, and its index
+       inlinefind_rs_diff.py cases                                      code once read wrongly: right now, and the same
+       inlinefind_rs_diff.py opcodes x86|x64                            the decoders, on every common opcode
        inlinefind_rs_diff.py index IMAGE LIST                           the index: what is popped, counts, features"""
-import argparse, json, os, random, subprocess, sys, tempfile
+import argparse, json, os, random, struct, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import judge as J
@@ -101,10 +104,64 @@ def algebra(first, seeds, n=400):
     return done, bad
 
 
+def floats(seed, n=20000):
+    """[difference] of the texts of n random floats and n / 2 doubles, many with few digits."""
+    r = random.Random(seed)
+    b = b"".join(struct.pack("<f", r.choice((r.randrange(-4000, 4000) / 8, r.random(), 10.0 ** r.randrange(-30, 30) * r.random()))) if r.random() < .7
+                 else r.getrandbits(32).to_bytes(4, "little") for _ in range(n))
+    with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+        f.write(b)
+        f.flush()
+        got = rust("floats", f.name).stdout.split()
+    want = [repr(x) for x in struct.unpack("<%df" % n, b) + struct.unpack("<%dd" % (n // 2), b)]
+    return ["float %s, not %s" % (g, w) for w, g in zip(want, got) if w != g] + ["%d texts of %d" % (len(got), len(want))] * (len(got) != len(want))
+
+
 # --------------------------------------------------------------------------------------------- functions
 
 def js(x):
     return json.dumps(x, separators=(",", ":"))
+
+
+MODRM = (0x00, 0x05, 0x08, 0x18, 0x28, 0x38, 0x44, 0x4c, 0x64, 0x6c, 0x74, 0x7c, 0xc0, 0xc1, 0xc8, 0xd9, 0xe1, 0xe8, 0xf0, 0xf9)
+TAILS = (bytes([0x64, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde]), b"\x24" + b"\xfe" + b"\xff" * 7)
+# left out: prefixes, VEX / EVEX, arpl / movsxd without REX, and two-byte opcodes no compiler of ours writes
+SKIP1 = {0x0f, 0x26, 0x2e, 0x36, 0x3e, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0xc4, 0xc5, 0xf0, 0xf2, 0xf3}
+TWO = [*range(0x10, 0x18), 0x1f, *range(0x28, 0x30), *range(0x40, 0x77), 0x7e, 0x7f, *range(0x80, 0xa0), 0xa2, 0xa3, 0xa4, 0xa5, 0xab,
+       0xac, 0xad, 0xaf, 0xb0, 0xb1, 0xb3, 0xb6, 0xb7, 0xba, 0xbb, 0xbe, 0xbf, *range(0xc0, 0xc7), *range(0xc8, 0xd0), 0xd4, 0xd6,
+       0xdb, 0xe6, 0xeb, 0xef, 0xfa, 0xfe]
+
+
+def opcodes(arch, quick=False):
+    """(encodings compared, [difference]): the two decoders on every common opcode with some operands."""
+    import codeflow as CF
+    prefixes = (b"", b"\x66", b"\xf2", b"\xf3") + ((b"\x48", b"\x41", b"\x4c") if arch == "x64" else ())
+    code, slot = bytearray(), 32
+    for p in prefixes:
+        for esc, ops in ((b"", [o for o in range(256) if o not in SKIP1 and not (arch == "x64" and 0x40 <= o < 0x50)]), (b"\x0f", TWO)):
+            for o in ops:
+                if p[:1] in (b"\xf2", b"\xf3", b"\x66") and (not esc and (0x70 <= o < 0x80 or 0xc2 <= o < 0xcc or o in (0x86, 0x87) or o >= 0xe0) or
+                                                             esc and 0x80 <= o < 0x90):
+                    continue                               # (prefixed branches, HLE: only in data read as code)
+                for m in MODRM[len(p)::4] if quick else MODRM:
+                    for t in TAILS[o & 1:][:1] if quick else TAILS:
+                        code += (p + esc + bytes([o, m]) + t)[:16].ljust(slot, b"\x90")
+    with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+        f.write(code)
+        f.flush()
+        got = {x[0]: x for x in json.loads(rust("bytes", f.name, arch).stdout)}
+    md, make = CF._capstone(arch), CF._capstone
+    CF._capstone = lambda a: md
+    bad = []
+    try:
+        for at in range(0, len(code), slot):
+            i = CF.decode(bytes(code[at:at + slot]), at, arch).get(at)
+            want = json.loads(js([at, i.size, i.mn, i.ops, None])) if i else None
+            if want != got.get(at):
+                bad.append("%s: python %s, rust %s" % (code[at:at + 12].hex(), want and want[1:4], got.get(at) and got[at][1:4]))
+    finally:
+        CF._capstone = make
+    return len(code) // slot, bad
 
 
 def ins_json(ins):
@@ -251,8 +308,14 @@ def index(path, functions):
         r2 = rust("index", path, functions, d)             # and read back from the file
         if r.returncode or r.stdout != r2.stdout:
             return ["the Rust index: " + (r.stderr[-300:] or "another one from its file")]
-        got = json.loads(r.stdout)
-    ix = I.Index(path, functions, True)
+        got, work = json.loads(r.stdout), I.WORK
+        I.WORK = d                                         # (not into work/inlinefind)
+        try:
+            ix = I.Index(path, functions, True)
+        except Exception as e:
+            return ["the Python index stops: %s: %s" % (type(e).__name__, e)]
+        finally:
+            I.WORK = work
     want = dict(pop=sorted([a, b] for a, b in ix.pop.items()), count=sorted(([x, n] for x, n in ix.count.items()), key=lambda x: js(x)))
     key = lambda x: js(x)
     bits = {js(x): ix.bits(*x) for x in ix.count}
@@ -265,6 +328,167 @@ def index(path, functions):
         if a != b:
             bad.append("%s differ" % name)
     return bad
+
+
+def make_image(path, out):
+    """A PE image of an object's sections, linked by hand (no import library, no compile): .text, .rdata with an import
+    table, 16 MB of .bss without bytes in the file. Writes OUT.exe and OUT.csv, the list of its functions."""
+    import codeflow as CF
+    o = CF.Obj(path)
+    x64 = o.arch == "x64"
+    base, secs = 0x140000000 if x64 else 0x400000, o.o.sections
+    text, ro, at = bytearray(), bytearray(), {}
+    for n, sc in enumerate(secs):
+        if sc["code"] or sc["name"].startswith((".rdata", ".data", ".xdata")):
+            b = text if sc["code"] else ro
+            b.extend(b"\xcc" * (-len(b) % 16) if sc["code"] else bytes(-len(b) % 16))
+            at[n] = (0x1000 if sc["code"] else None, len(b))
+            b.extend(sc["data"])
+    text.extend(b"\xcc" * (-len(text) % 16) + b"\xc2\x04\x00" + b"\xcc" * 13)   # where calls of undefined functions go
+    stub, up = 0x1000 + len(text) - 16, lambda n: n + 0xfff & ~0xfff
+    rdata = 0x1000 + up(len(text))
+    at = {n: (r or rdata) + p for n, (r, p) in at.items()}
+    word, imps = 8 if x64 else 4, sorted({n for n in o.o.names.values() if n.startswith("__imp_")}) + ["__imp_#ws2_32", "__imp__puts"]
+    ro.extend(bytes(-len(ro) % 16))
+    slots, names, hints = rdata + len(ro) + 64, bytearray(b"WS2_32.dll\0"), []
+    text_at = slots + (len(imps) + 1) * word * 2
+    for n in imps:
+        hints.append((1 << (word * 8 - 1)) + 115 if n == "__imp_#ws2_32" else text_at + len(names))
+        names += b"\0\0" + CF.import_name(n).encode() + b"\0"
+    table = b"".join(h.to_bytes(word, "little") for h in hints) + bytes(word)
+    ro.extend(struct.pack("<IIIII", slots + len(table), 0, 0, text_at, slots).ljust(64, b"\0") + table + table + names)
+    imp = slots - 64
+    bss = rdata + up(len(ro))
+    undefined = {}
+
+    def where(k):
+        sec, val = o.o.where.get(k, (None, 0))
+        n = o.o.names.get(k, "?")
+        if sec in at:
+            return at[sec] + val
+        if n in imps:
+            return slots + imps.index(n) * word
+        return stub if ("@@Y" in n or "@@Q" in n) else undefined.setdefault(n, bss + 64 * len(undefined))
+    for n, sc in enumerate(secs):
+        b, first = (text, 0x1000) if sc["code"] else (ro, rdata)
+        for off, k, typ in sc["relocs"] if n in at else ():
+            p, s = at[n] + off, where(k)
+            if typ == (1 if x64 else 6):
+                size, v = word, base + s
+            elif typ == (3 if x64 else 7):
+                size, v = 4, s
+            elif typ == 0x14 and not x64 or x64 and 4 <= typ <= 9:
+                size, v = 4, s - p - 4 - (typ - 4 if x64 else 0)
+            else:
+                continue
+            q = p - first
+            b[q:q + size] = (int.from_bytes(b[q:q + size], "little") + v & (1 << size * 8) - 1).to_bytes(size, "little")
+    write_image(out, x64, base, text, ro, bss, imp)
+    with open(out + ".csv", "w") as f:
+        f.write("address,size_bytes,name\n")
+        for n, (si, off, size) in o.fns.items():
+            if size:
+                f.write('0x%x,%d,"%s"\n' % (base + at[si] + off, size, n.replace('"', '""')))
+    return out + ".exe", out + ".csv"
+
+
+def write_image(out, x64, base, text, ro, bss, imp):
+    """OUT.exe: .text at 0x1000, .rdata behind it, .bss at RVA bss, the import table at RVA imp (0: none)."""
+    rdata, file = 0x1000 + (len(text) + 0xfff & ~0xfff), lambda n: n + 0x1ff & ~0x1ff
+    opt = struct.pack("<HBBIIIII", 0x20b if x64 else 0x10b, 8, 0, len(text), len(ro), 1 << 24, 0x1000, 0x1000)
+    opt += (struct.pack("<Q", base) if x64 else struct.pack("<II", rdata, base)) + struct.pack("<II", 0x1000, 0x200)
+    opt += struct.pack("<HHHHHHIIIIHH", 4, 0, 0, 0, 5, 2 if x64 else 0, 0, bss + (1 << 24), 0x400, 0, 3, 0)
+    opt += struct.pack("<QQQQ" if x64 else "<IIII", 1 << 20, 4096, 1 << 20, 4096) + struct.pack("<II", 0, 16)
+    opt += struct.pack("<IIII", 0, 0, imp, 40 if imp else 0) + bytes(14 * 8)
+    head = b"MZ".ljust(0x3c, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0"
+    head += struct.pack("<HHIIIHH", 0x8664 if x64 else 0x14c, 3, 0, 0, 0, len(opt), 0x22 if x64 else 0x102) + opt
+    row = lambda n, size, va, raw, p, ch: n.ljust(8, b"\0") + struct.pack("<IIIIIIHHI", size, va, raw, p, 0, 0, 0, 0, ch)
+    head += row(b".text", len(text), 0x1000, file(len(text)), 0x400, 0x60000020)
+    head += row(b".rdata", len(ro), rdata, file(len(ro)), 0x400 + file(len(text)), 0x40000040)
+    head += row(b".bss", 1 << 24, bss, 0, 0, 0xc0000080)
+    with open(out + ".exe", "wb") as f:
+        f.write(head.ljust(0x400, b"\0") + bytes(text).ljust(file(len(text)), b"\0") + bytes(ro).ljust(file(len(ro)), b"\0"))
+
+
+# Code that an earlier version read wrongly, written by hand: {name: (machine, bytes, what must hold of its Slim)}.
+S = lambda f: ("a", "init", ("s", f))
+OUT0 = "b801000000c3" "33c0c3"                             # return 1; return 0
+conds = lambda f: [b[2][1] for b in f.blocks.values() if b[2][0] == "cond"]
+stores = lambda f: [(e[1], e[2]) for b in f.blocks.values() for e in b[0] if e[0] == "st"]
+returned = lambda f: [b[2][1] for b in f.blocks.values() if b[2][0] == "ret"]
+CASES = {
+    # mov eax, [esp+4]; neg eax; je: the flags of 0 - eax
+    "neg_jump": ("x86", "8b442404" "f7d8" "7406" + OUT0, lambda f: conds(f) == [J.canon_cond("e", J.C(0), S(4))]),
+    # neg eax; setl al: 0 < eax
+    "neg_set": ("x86", "8b442404" "f7d8" "0f9cc0" "c3", lambda f: returned(f)[0][5] == ("op", "bool", J.canon_cond("l", J.C(0), S(4)))),
+    # mov eax, 7; repz ret
+    "repz_ret": ("x64", "b807000000" "f3c3", lambda f: returned(f) == [J.C(7)]),
+    # test ecx, ecx; fld [esp+4]; fld [esp+8]; fcomip st, st(1); fstp st(0); ja: of the floats, and the stack is empty
+    "fcomip": ("x86", "85c9" "d9442404" "d9442408" "dff1" "ddd8" "7706" + OUT0,
+               lambda f: conds(f) == [("cond", "g", "fcmp", S(8), S(4))] and all(b[2][2] is None for b in f.blocks.values() if b[2][0] == "ret")),
+    "fucomip": ("x86", "85c9" "d9442404" "d9442408" "dfe9" "ddd8" "7706" + OUT0, lambda f: conds(f) == [("cond", "g", "fcmp", S(8), S(4))]),
+    # mov esi, [esp+4]; mov edi, [esp+8]; movsd; movsd; lodsd; stosd; movsw; movsb: each a store of its own
+    "elements": ("x86", "8b742404" "8b7c2408" "a5" "a5" "ad" "ab" "66a5" "a4" "c3",
+                 lambda f: stores(f) == [(b, J.add(S(8), J.C(k))) for b, k in ((32, 0), (32, 4), (32, 8), (16, 12), (8, 14))]),
+    # .. cmpsd; scasd; sete al: eax with the second dword of edi
+    "compares": ("x86", "8b742404" "8b7c2408" "8b44240c" "a7" "af" "0f94c0" "c3",
+                 lambda f: returned(f)[0][5] == ("op", "bool", J.canon_cond("e", S(12), ("ld", 32, J.add(S(8), J.C(4)))))),
+    # comisd xmm0, [2.5]; seta al, and comiss with 0.75: the constants are read
+    "comisd": ("x64", "660f2f05{2.5}" "0f97c0" "c3", lambda f: ("k", "2.5") in returned(f)[0][5][2]),
+    "comiss": ("x64", "0f2f05{0.75}" "0f97c0" "c3", lambda f: ("k", "0.75") in returned(f)[0][5][2]),
+    # xor eax, ecx; add eax, 5, sixty times: a chain through sums of one term has names ("big") for its parts
+    "deep_sum": ("x86", "31c883c005" * 60 + "c3", lambda f: len(f.big) >= 2 and depth(returned(f)[0]) < 60),
+}
+
+
+def depth(e):
+    return 1 + max([depth(x) for x in e if isinstance(x, tuple)] or [0])
+
+
+def cases():
+    """(functions compared, [difference]) of CASES: what the Python makes of each, and the Rust the same."""
+    import codeflow as CF
+    done, bad = 0, []
+    with tempfile.TemporaryDirectory() as d:
+        for arch, base in (("x86", 0x400000), ("x64", 0x140000000)):
+            text, ro, rows = bytearray(), struct.pack("<df", 2.5, 0.75).ljust(16, b"\0"), []
+            for n, (a, code, _ok) in CASES.items():
+                if a == arch:
+                    at = 0x1000 + len(text)
+                    for k, off in (("{2.5}", 0), ("{0.75}", 8)):
+                        p = code.find(k)
+                        if p >= 0:
+                            code = code.replace(k, struct.pack("<i", 0x2000 + off - (at + p // 2 + 4)).hex())
+                    b = bytes.fromhex(code)
+                    rows.append((n, base + at, len(b)))
+                    text += b.ljust(-(-len(b) // 16) * 16 + 16, b"\xcc")
+            out = os.path.join(d, arch)
+            write_image(out, arch == "x64", base, text, ro, 0x3000, 0)
+            with open(out + ".txt", "w") as f:
+                f.write("".join("0x%x %d %s\n" % (va, size, n) for n, va, size in rows))
+            k, b = image(out + ".exe", out + ".txt", 1, 1)
+            done, bad = done + k, bad + b
+            img = CF.Img(out + ".exe")
+            for n, va, size in rows:
+                s, err = analysed(CF, CF.image_insns(img, va, size), va & 0xffffffff, img.arch, img, None, None, size)
+                try:
+                    ok = s is not None and CASES[n][2](s)
+                except Exception as e:
+                    ok, err = False, repr(e)
+                if not ok:
+                    bad.append((n, "wrong", "%s %s" % (err or "", slim_json(s) if s else "not analysed"), ""))
+    return done, bad
+
+
+def fixtures(paths):
+    """Everything on some objects of our own: their functions, and those of an image made of each."""
+    done, bad = objects(paths)
+    with tempfile.TemporaryDirectory() as d:
+        for n, p in enumerate(paths):
+            exe, lst = make_image(p, os.path.join(d, "f%d" % n))
+            k, b = image(exe, lst, 1, 1)
+            done, bad = done + k, bad + b + [("index", x, "", "") for x in index(exe, lst)]
+    return done, bad
 
 
 def first_difference(a, b, around=110):
@@ -288,21 +512,37 @@ def main():
     p = sub.add_parser("object")
     p.add_argument("objects", nargs="+")
     p.add_argument("--show", type=int, default=8)
+    p = sub.add_parser("fixtures")
+    p.add_argument("objects", nargs="+")
+    p.add_argument("--show", type=int, default=8)
+    p = sub.add_parser("cases")
+    p.add_argument("--show", type=int, default=20)
+    p = sub.add_parser("opcodes")
+    p.add_argument("arch", choices=("x86", "x64"))
+    p.add_argument("--quick", action="store_true", help="an eighth of them")
+    p.add_argument("--show", type=int, default=30)
     p = sub.add_parser("index")
     p.add_argument("image")
     p.add_argument("functions")
     a = ap.parse_args()
     if a.what == "algebra":
         done, bad = algebra(a.first, a.seeds)
-        print("%d expressions compared, %d programs differ" % (done, len(bad)))
+        bad += [x for k in range(a.first, a.first + min(a.seeds, 20)) for x in floats(k)]
+        print("%d expressions compared, %d differences" % (done, len(bad)))
         for b in bad[:5]:
             print(b[:3000])
+        return 1 if bad else 0
+    if a.what == "opcodes":
+        done, bad = opcodes(a.arch, a.quick)
+        print("%d encodings compared, %d differ" % (done, len(bad)))
+        print("\n".join(bad[:a.show]), end="\n" if bad else "")
         return 1 if bad else 0
     if a.what == "index":
         bad = index(a.image, a.functions)
         print("; ".join(bad) or "the index tables are the same")
         return 1 if bad else 0
-    done, bad = image(a.image, a.functions, a.every, a.jobs) if a.what == "image" else objects(a.objects)
+    done, bad = image(a.image, a.functions, a.every, a.jobs) if a.what == "image" else \
+        cases() if a.what == "cases" else fixtures(a.objects) if a.what == "fixtures" else objects(a.objects)
     kinds = {}
     for x in bad:
         kinds[x[1]] = kinds.get(x[1], 0) + 1

@@ -152,7 +152,8 @@ fn mnemonic(i: &Instruction) -> Sym {
         for m in Mnemonic::values() {
             v[m as usize] = low_name(m);
         }
-        for (m, t) in [(Mnemonic::Popad, "popal"), (Mnemonic::Pushad, "pushal"), (Mnemonic::Fcomip, "fcompi"), (Mnemonic::Fucomip, "fucompi")] {
+        for (m, t) in [(Mnemonic::Popad, "popal"), (Mnemonic::Pushad, "pushal"), (Mnemonic::Popa, "popaw"), (Mnemonic::Pusha, "pushaw"),
+                       (Mnemonic::Fndisi, "fdisi8087_nop"), (Mnemonic::Fneni, "feni8087_nop"), ] {
             v[m as usize] = Sym::new(t);
         }
         v
@@ -166,7 +167,8 @@ fn mnemonic(i: &Instruction) -> Sym {
     if matches!(i.code(), Code::Retfq | Code::Retfq_imm16) {
         return Sym::new("retfq");
     }
-    if i.op_count() > 0 && matches!(i.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32) {
+    let far = matches!(i.code(), Code::Call_m1664 | Code::Jmp_m1664);
+    if far || i.op_count() > 0 && matches!(i.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32) {
         return Sym::new(&format!("l{}", name));
     }
     let prefix = match i.mnemonic() {
@@ -177,8 +179,6 @@ fn mnemonic(i: &Instruction) -> Sym {
         {
             "repe"
         }
-        Mnemonic::Ret if i.has_rep_prefix() => "repz",
-        _ if i.has_repne_prefix() && (i.is_jcc_short_or_near() || matches!(i.mnemonic(), Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret)) => "bnd",
         Mnemonic::Movsd if i.has_repne_prefix() => return name,
         _ if !i.is_string_instruction() => return name,
         _ if i.has_repne_prefix() => "repne",
@@ -200,7 +200,7 @@ pub fn decode(ar: &mut Arena, code: &[u8], base: u32, arch: Arch, reloc: &HashMa
         d.set_ip(base as u64 + pos as u64);
         d.decode_out(&mut i);
         if i.is_invalid() {
-            pos += mov_cs(ar, code, pos, base, arch, &mut out);
+            pos += refused(ar, code, pos, base, arch, &mut out);
             continue;
         }
         if unknown(&i) {
@@ -211,7 +211,13 @@ pub fn decode(ar: &mut Arena, code: &[u8], base: u32, arch: Arch, reloc: &HashMa
         let fix = |has: bool, at: usize| if has && !reloc.is_empty() { reloc.get(&((pos + at) as u32)).copied() } else { None };
         let dfix = fix(k.has_displacement(), k.displacement_offset());
         let ifix = fix(k.has_immediate(), k.immediate_offset());
-        out.push(convert(ar, &i, dfix, ifix));
+        let sib_end = match (k.has_displacement(), k.has_immediate()) {
+            (true, _) => k.displacement_offset(),
+            (_, true) => k.immediate_offset(),
+            _ => i.len(),
+        };
+        let riz = arch == Arch::X64 && no_index(&i, &code[pos..pos + sib_end]);
+        out.push(convert(ar, &i, dfix, ifix, riz));
         pos += i.len();
     }
     Insns(out)
@@ -229,7 +235,7 @@ fn immediate(i: &Instruction, n: u32) -> u32 {
     }
 }
 
-fn convert(ar: &mut Arena, i: &Instruction, dfix: Option<Id>, ifix: Option<Id>) -> Ins {
+fn convert(ar: &mut Arena, i: &Instruction, dfix: Option<Id>, ifix: Option<Id>, riz: bool) -> Ins {
     let mut ops = Vec::with_capacity(i.op_count() as usize);
     for n in 0..i.op_count() {
         let string = |base: Register| (family(base), None, 1, 0);
@@ -241,8 +247,10 @@ fn convert(ar: &mut Arena, i: &Instruction, dfix: Option<Id>, ifix: Option<Id>) 
             OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
                 let mut to = i.near_branch_target() as u32;
                 if i.op_kind(n) == OpKind::NearBranch16 {
-                    let end = i.next_ip() as u32; // (capstone does not cut the target to 16 bits)
-                    to = end.wrapping_add((to as u16).wrapping_sub(end as u16) as i16 as u32);
+                    // capstone does not cut the target to 16 bits, and takes a distance of 16 bits as positive
+                    let (end, short) = (i.next_ip() as u32, i.is_jcc_short() || i.is_jmp_short() || i.is_loop() || i.is_loopcc() || i.is_jcx_short());
+                    let far = (to as u16).wrapping_sub(end as u16);
+                    to = end.wrapping_add(if short { far as i16 as u32 } else { far as u32 });
                 }
                 let k = ifix.unwrap_or_else(|| ar.c(to));
                 ops.push(Op::I(Some(k)));
@@ -264,7 +272,11 @@ fn convert(ar: &mut Arena, i: &Instruction, dfix: Option<Id>, ifix: Option<Id>) 
                     Register::None | Register::RIP => None,
                     r => family(r).or_else(|| Some(low_name(r))),
                 };
-                (part(i.memory_base()), part(i.memory_index()), i.memory_index_scale(), i.memory_displacement64() as u32)
+                let mut disp = i.memory_displacement64() as u32;
+                if i.memory_base() == Register::EIP {
+                    disp = disp.wrapping_sub(i.next_ip() as u32); // (only rip is resolved)
+                }
+                (part(i.memory_base()), part(i.memory_index()), i.memory_index_scale(), disp)
             }
             _ => {
                 let k = ifix.unwrap_or_else(|| ar.c(immediate(i, n)));
@@ -272,8 +284,7 @@ fn convert(ar: &mut Arena, i: &Instruction, dfix: Option<Id>, ifix: Option<Id>) 
                 continue;
             }
         };
-        // (a scaled index of 100b without REX.X: none, which capstone names in 64-bit code)
-        let index = index.or_else(|| (scale > 1 && i.code_size() == CodeSize::Code64 && i.memory_base().size() == 8).then(|| Sym::new("riz")));
+        let index = index.or_else(|| riz.then(|| Sym::new("riz")));
         let disp = dfix.unwrap_or_else(|| ar.c(disp));
         let es = matches!(i.op_kind(n), OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI);
         let seg = match if es { Register::ES } else { i.memory_segment() } {
@@ -284,10 +295,12 @@ fn convert(ar: &mut Arena, i: &Instruction, dfix: Option<Id>, ifix: Option<Id>) 
         let far = if i.code_size() == CodeSize::Code64 { 8 } else { 4 };
         let size = match i.mnemonic() {
             Mnemonic::Lea => i.op_register(0).size(),
+            Mnemonic::Invlpg => 1,
             Mnemonic::Frstor | Mnemonic::Fnsave | Mnemonic::Fxsave | Mnemonic::Fxrstor => 4,
             Mnemonic::Les | Mnemonic::Lds | Mnemonic::Lss | Mnemonic::Lfs | Mnemonic::Lgs => far,
-            Mnemonic::Call | Mnemonic::Jmp if i.memory_size().size() == 6 => far,
-            Mnemonic::Comisd => 16,
+            Mnemonic::Call if i.memory_size().size() == 6 => far,
+            Mnemonic::Jmp if i.memory_size().size() == 6 && far == 8 => 8,
+            Mnemonic::Fldenv | Mnemonic::Fnstenv => 28,
             _ => i.memory_size().size(),
         };
         ops.push(Op::M(Mem { base, index, scale, disp, bits: size as u16 * 8, seg }));
@@ -297,20 +310,57 @@ fn convert(ar: &mut Arena, i: &Instruction, dfix: Option<Id>, ifix: Option<Id>) 
     Ins { addr: i.ip() as u32, size: i.len() as u32, mn, ops: ops.into(), table: None }
 }
 
+/// Does the address have a SIB byte that names no index, where a plain one would do? capstone gives those the index
+/// `riz` in 64-bit code (met in data between the code). head: the instruction's bytes up to the SIB byte.
+fn no_index(i: &Instruction, head: &[u8]) -> bool {
+    let base = i.memory_base();
+    if i.memory_index() != Register::None || base.size() != 8 || base == Register::RIP {
+        return false;
+    }
+    if i.memory_index_scale() > 1 {
+        return true;
+    }
+    match head {
+        [.., 0x0f, _, _] => false,
+        [.., modrm, sib] => {
+            let low = base.number() as u8 & 7;
+            low != 4 && *sib == 0x20 | low && modrm & 7 == 4 && modrm >> 6 != 3 && head.len() > 2
+        }
+        _ => false,
+    }
+}
+
 /// Encodings iced reads and capstone does not (met in data between the code).
 fn unknown(i: &Instruction) -> bool {
     match i.code() {
         Code::Movsxd_r32_rm32 | Code::Movsxd_r16_rm16 | Code::Fstp_sti_DFD0 | Code::Fstp_sti_DFD8 | Code::Fcom_st0_sti_DCD0
         | Code::Fcomp_st0_sti_DCD8 | Code::Fcomp_st0_sti_DED0 | Code::Fxch_st0_sti_DDC8 | Code::Fxch_st0_sti_DFC8 => true,
+        Code::Reservednop_rm16_r16_0F1F | Code::Reservednop_rm32_r32_0F1F | Code::Reservednop_rm64_r64_0F1F => false,
         _ => i.mnemonic() == Mnemonic::Reservednop && i.op0_kind() == OpKind::Register,
     }
 }
 
-/// `mov cs, r/m16` at pos: no processor runs it, capstone reads it (data between the code). Adds it and gives the bytes to
-/// go on by: its length, or 1.
-fn mov_cs(ar: &mut Arena, code: &[u8], pos: usize, base: u32, arch: Arch, out: &mut Vec<Ins>) -> usize {
+/// Two encodings that iced refuses and capstone reads (in data between the code), `mov cs, r/m16` the main one. Adds the
+/// instruction at pos and gives the bytes to go on by: its length, or 1.
+fn refused(ar: &mut Arena, code: &[u8], pos: usize, base: u32, arch: Arch, out: &mut Vec<Ins>) -> usize {
+    if let [0x66, 0x0f, 0x01 | 0xae | 0xc7, ..] | [0xf2 | 0xf3, 0x0f, 0xae, ..] = code[pos..] {
+        // fxsave and its like with a prefix that iced does not take
+        let end = code.len().min(pos + 15);
+        let mut one = decode(ar, &code[pos + 1..end], base.wrapping_add(pos as u32), arch, &HashMap::new()).0;
+        one.truncate(1);
+        return match one.pop() {
+            Some(mut i) if i.addr == base.wrapping_add(pos as u32) => {
+                i.size += 1;
+                out.push(i);
+                out.last().map_or(1, |i| i.size as usize)
+            }
+            _ => 1,
+        };
+    }
+    let rex = |c: u8| arch == Arch::X64 && c >> 4 == 4;
     let mut b: Vec<u8> = code[pos..].iter().take(15).copied().collect();
     let n = b.iter().take_while(|c| matches!(c, 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3)).count();
+    let n = n + b.get(n).is_some_and(|c| rex(*c)) as usize;
     if b.get(n) != Some(&0x8e) || b.get(n + 1).is_none_or(|m| m >> 3 & 7 != 1) {
         return 1;
     }
@@ -344,6 +394,14 @@ fn as_capstone(i: &Instruction, mn: &mut Sym, ops: &mut Vec<Op>) {
             ops.remove(0);
         }
         Xlatb => ops.clear(),
+        Fstpnce => ops.push(Op::F(0)),
+        Movmskps | Movmskpd | Pinsrw | Pextrw | Pmovmskb => {
+            for o in ops {
+                if let Op::R(_, bits, _) = o {
+                    *bits = 32;
+                }
+            }
+        }
         Maskmovq | Maskmovdqu if ops.len() == 3 => {
             ops.remove(0);
         }

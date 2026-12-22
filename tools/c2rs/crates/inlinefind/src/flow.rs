@@ -731,6 +731,10 @@ impl Analysis<'_> {
     fn step(&mut self, i: &Ins, nxt: &[Ins]) {
         let (ops, full) = (&i.ops[..], i.mn.as_str());
         let mn = full.strip_prefix("lock ").unwrap_or(full);
+        let string = string_op(mn).filter(|_| !ops.iter().any(|o| matches!(o, Op::X(_))));
+        if let (Some((kind, size)), [d, o], false) = (string, ops, mn.starts_with("rep")) {
+            return self.element(kind, size, d, o);
+        }
         let moves = matches!(
             mn,
             "movabs" | "movaps" | "movups" | "movapd" | "movupd" | "movdqa" | "movdqu" | "movss" | "movsd" | "movd" | "movq"
@@ -852,7 +856,7 @@ impl Analysis<'_> {
             let v = self.ar.op(s::SEL, &[Arg::E(c), Arg::E(v), Arg::E(old)]);
             return self.put(d, v);
         }
-        if let (Some((kind, size)), false) = (string_op(mn), ops.iter().any(|o| matches!(o, Op::X(_)))) {
+        if let Some((kind, size)) = string {
             return self.string(i.mn, mn, kind, size);
         }
         if mn.starts_with('f') {
@@ -892,6 +896,33 @@ impl Analysis<'_> {
         if compares {
             let v = self.atom_at(s::STR, s::FLAGS);
             self.s.flags = Some(Flags::Res(v));
+        }
+    }
+
+    /// A string instruction without rep: a move or compare of one element, then esi and edi go on by its size (the
+    /// direction flag is clear in compiled code).
+    fn element(&mut self, kind: &str, size: i64, d: &Op, o: &Op) {
+        if kind == "cmps" || kind == "scas" {
+            let (a, b) = (self.val(d, false), self.val(o, false));
+            self.s.flags = Some(Flags::Cmp(a, b));
+            for x in [a, b] {
+                if matches!(self.ar.node(x), Node::Ld(..)) {
+                    self.note(x, Place::None);
+                }
+            }
+        } else {
+            let v = self.val(o, false);
+            self.put(d, v);
+        }
+        let on: &[Sym] = match kind {
+            "stos" | "scas" => &[s::EDI],
+            "lods" => &[s::ESI],
+            _ => &[s::ESI, s::EDI],
+        };
+        for r in on {
+            let v = self.getr(*r);
+            let v = self.ar.add_c(v, size as u32);
+            self.s.set(*r, v);
         }
     }
 
@@ -1393,7 +1424,7 @@ impl Analysis<'_> {
     }
 }
 
-/// _Analysis.count: the size of an expression, as the Python counts it (the first term of a sum is left out there).
+/// _Analysis.count: the nodes of an expression, counted up to MAXSIZE and a little.
 fn count(ar: &Arena, e: Id, n: usize) -> usize {
     if n > MAXSIZE {
         return n;
@@ -1402,13 +1433,7 @@ fn count(ar: &Arena, e: Id, n: usize) -> usize {
         Node::C(_) | Node::K(_) | Node::A(..) => n + 1,
         Node::Ld(_, a) => count(ar, a, n + 1),
         Node::Op(..) | Node::Cond(..) => ar.args(e).iter().filter_map(|x| x.id()).fold(n + 1, |n, x| count(ar, x, n)),
-        Node::Sum(..) => {
-            let n = n + 1;
-            if n > MAXSIZE {
-                return n;
-            }
-            ar.terms(e).iter().skip(1).fold(n + 1, |n, (_, t)| if n > MAXSIZE { n } else { count(ar, *t, n + 1) })
-        }
+        Node::Sum(..) => ar.terms(e).iter().fold(n + 1, |n, (_, t)| count(ar, *t, n)),
     }
 }
 

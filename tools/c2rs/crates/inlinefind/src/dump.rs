@@ -5,6 +5,7 @@
 //!                     one before
 //!   image IMAGE LIST [--every N] [--ins]    per function of the list (each N-th): VA, Slim, features (tab-separated;
 //!                     --ins: its instructions too); `-` for one that is not analysed
+//!   floats FILE       the file's bytes as floats, then as doubles
 //!   bytes FILE x86|x64        the instructions of a file of code at 0
 //!   object FILE       per function: name, instructions, Slim, features, Slim with the calls spliced, spliced names
 //!   index IMAGE LIST DIR      make or load the index file: its size, and its tables as JSON
@@ -28,6 +29,14 @@ pub fn run(args: Vec<String>) -> i32 {
             let every = rest.iter().position(|x| *x == "--every").and_then(|n| rest.get(n + 1)).and_then(|n| n.parse().ok());
             image_dump(image, list, every.unwrap_or(1), rest.contains(&"--ins"))
         }
+        ["floats", f] => std::fs::read(f).map_err(|e| format!("{}: {}", f, e)).map(|b| {
+            for c in b.chunks_exact(4) {
+                println!("{}", crate::expr::float_repr(f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64));
+            }
+            for c in b.chunks_exact(8) {
+                println!("{}", crate::expr::float_repr(f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])));
+            }
+        }),
         ["bytes", f, arch] => std::fs::read(f).map_err(|e| format!("{}: {}", f, e)).map(|b| {
             let ar = &mut Arena::new();
             let arch = if *arch == "x64" { Arch::X64 } else { Arch::X86 };
@@ -36,7 +45,7 @@ pub fn run(args: Vec<String>) -> i32 {
         }),
         ["object", f] => pool(1).and_then(|p| p.install(|| object(f))),
         ["index", image, list, dir] => index(image, list, dir),
-        _ => Err("usage: c2scope inlinefind-dump algebra FILE | bytes FILE ARCH | image IMAGE LIST [--every N] [--ins] | object FILE | index IMAGE LIST DIR".into()),
+        _ => Err("usage: c2scope inlinefind-dump algebra FILE | floats FILE | bytes FILE ARCH | image IMAGE LIST [--every N] [--ins] | object FILE | index IMAGE LIST DIR".into()),
     };
     match r {
         Ok(()) => 0,

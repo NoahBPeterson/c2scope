@@ -285,7 +285,7 @@ fn csv_fields(ln: &str) -> Vec<String> {
 
 /// The version of the cache file and of what is in it. Raise it with every change to the bytes written here or in
 /// slim.rs, and with every change to flow.rs, code.rs or expr.rs that gives a function another analysis.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 const MAGIC: &[u8; 8] = b"c2ifidx\n";
 
 /// The image's functions analysed: tools/inlinefind.py's Index.
