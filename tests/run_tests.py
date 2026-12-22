@@ -4019,9 +4019,13 @@ def cheapunit_more_tests():
     check("cheapunit: rwsweep --cheap pch on a head that does not compile alone: `pch at line 19 (head) did not build`, "
           "the unit is the whole-unit pch and reproduces the full unit's bytes; every variant compiles",
           (bool(re.search(r"^unit trial: pch +pch at line 19 \(head\) did not build: pch\.cpp\(13\) : error C20(27|36)", o, re.M)),
+           # (13.00.9044 compiles this file to other code through a pch, 30 instructions against 25: rwsweep must say so
+           # and keep the full unit)
+           bool(re.search(r"^unit trial: pch +DIFFERENT code .*\nunit: full", o, re.M)) if BUILD == "13.00.9044" else
            bool(re.search(r"^unit: pch \(pch of \d+ of \d+ bytes, to line 19, /Yc over the whole unit, 1 pch attempt "
                           r"before failed: line 19 head: .*reproduces the full unit's \d+ instructions", o, re.M)),
-           m and int(m.group(1)) >= 2, m and m.group(2)), (True, True, True, "0"))
+           m and int(m.group(1)) >= 2, m and m.group(2)),
+          (True, True, True, "0"))
     o2 = rw("s2", "--cheap", "full", "--budget", "1")
     vd2 = re.search(r"^variants: (\S+)/v<id>/v<id>\.cpp", o2, re.M)
     check("rwsweep --stage: stage directories side by side under the unit's (s1 kept when s2 runs); variants.jsonl "
@@ -5384,6 +5388,9 @@ def addrwhy86_tests():
           (bool(re.search(r"^  K 13 line \d+ OPADD swap: \$o\d+ \(key \d+\), _k", o, re.M)),
            bool(re.search(r"^    c2force \(oracle, not a match\): `swap \S+ 13`", o, re.M)),
            bool(re.search(r"^  K 12 line 4 OPADD same: _p", o, re.M))), (True, True, True))
+    if _c2b.table() is not None and not (_c2b.get("force") or {}).get("swap"):
+        skip("addrwhy x86: the oracle `swap F 13`", "no swap decision point in this build's table (force.swap)")
+        return
     fk = os.path.join(d, "f")
     subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "f1", "--force", "swap:13",
                     "--keep", fk] + cl, capture_output=True, text=True, cwd=HERE)

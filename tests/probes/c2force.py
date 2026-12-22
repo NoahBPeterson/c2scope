@@ -1107,13 +1107,14 @@ def c2force_written_set_tests():
            if os.path.exists(wfile) else None), (True, True))
     # (5) messages: a temp name of another compile lists the nearest temps; ebp as the frame pointer (/Oy-)
     fsrc = os.path.join(HERE, "tests", "data", "c2force", "force.c")
-    out = _c2force(fsrc, "--func", "sum", "--force", "reg:t99999=esi", "--force", "reg:i=ebp", "--", "/Oy-")
+    out = _c2force(fsrc, "--func", "sum", "--force", "reg:t99999=esi", "--force", "reg:%s=ebp" % ("s" if V6 else "i"),
+                   "--", "/Oy-")
     check("c2force messages: `reg t99999` not reached says temp names are per compile and lists the nearest temps; "
           "`reg i ebp` under /Oy- refused reserved, ebp is the frame pointer",
           (_dirs(out), bool(_re.search(r"temp names are per source and per compile .* nearest temps with a web here: "
                                        r"t\d+", out)),
            bool(_re.search(r"ebp is this function's frame pointer in our compile", out))),
-          ({"t99999=esi": "not reached", "i=ebp": "REFUSED reserved"}, True, True))
+          ({"t99999=esi": "not reached", ("s" if V6 else "i") + "=ebp": "REFUSED reserved"}, True, True))
     # (6) offline: what kind of difference is left (frame size, frame kind, instructions on one side), mixed votes
     code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force\n"
             "ours = [('push', 'ebp'), ('mov', 'ebp, esp'), ('sub', 'esp, 8'), ('mov', 'eax, dword ptr [ebp + 8]'),"
