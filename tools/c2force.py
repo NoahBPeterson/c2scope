@@ -4459,6 +4459,12 @@ def derive_swaps(src, cl, keep, fname, asm_vs, bundle=None):
         if r["status"] != "swap":
             continue
         e = r["e"]
+        if len(r["want"]) > 2 and (r["ours"]["kind"] == "x87" or r.get("loose") or
+                                   r["want"] != [1, 0] + list(range(2, len(r["want"])))):
+            # a sum of three or more in another order: `swap` trades the first two of an integer one only
+            cnt["swap"] -= 1
+            cnt["wrong sum of 3+ (symkeys levers)"] += 1
+            continue
         ops = ", ".join(symkeys.opdesc(o).split("  ")[0] for o in e[4][:2]) if hasattr(symkeys, "opdesc") else ""
         ins = r["ours"]["ins"] if r.get("ours") and r["ours"].get("ins") else ""
         out.append((fname, ordinal[r["idx"]], "line %d %s: %s%s" % (e[3], e[2], ops, ("; ours " + ins) if ins else "")))

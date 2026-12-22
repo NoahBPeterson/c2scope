@@ -1201,7 +1201,7 @@ C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python c
   fixtures (17.00; run_tests runs the 249 `--quick` ones), 79 of 79 on each tests/data/symkeys_subtree_x86 base
   export (14.00, 15.00, 13.10.3077, `--match` the PAD one); on work/ exports 13.10 g1310 + mem1310 201 of 201, Fallout 3 0x00806ab0 (best1, `--match jp18`)
   14 of 14, 0x005c6320 15 of 15, Spore RotateSH 13 of 13, M&B Operation::execute 13 of 13. A change to these commands
-  in symkeys.py has to be made in the crate too; the test fails otherwise. Exceptions, Python only: `move:` / `name:`
+  in symkeys.py has to be made in the crate too; the test fails otherwise. Exceptions, Python only: `name:`
   edits and everything with an original on an Xbox 360 build (14.7).
 - The same applies to tools/x64metrics.py: `lev` and the difflib opcodes `metrics()` uses run in the extension module
   `c2scope_py` (tools/c2rs/crates/pyext) when it is built: 581 of 581 pairs give the same lev, opcodes and metrics
@@ -1232,14 +1232,32 @@ against ours whatever registers either allocator chose. tools/opsites.py is our 
 
 ```sh
 uv run tools/symkeys.py sites  tu.cpp --func F --asm-vs ORIG.s [--asm-save B.json] -- <cl args>   # wanted vs ours, per sort
-uv run tools/symkeys.py levers tu.cpp --func F --asm-vs ORIG.s [--asm-keep] [levers options] -- <cl args>
+uv run tools/symkeys.py levers tu.cpp --func F --asm-vs ORIG.s [--only K,K..] [--asm-no-keep] [levers options] -- <cl args>
 uv run tools/symkeys.py levers --asm-ours B.json --func F --asm-vs ORIG.s ...                     # saved compile: no trace
 uv run tools/opsites.py orig variant.cpp --func F --out ORIG.s -- <cl args>       # a compile's listing as an ORIG.s
 ```
 
-`levers --asm-vs` turns every order it reads into a `--site` (by default only the sorts to change; `--asm-keep`
-also holds those read as already right, which pins the search to the original's code at every visible site), then
-runs the usual search (Python or the Rust engine; neither needed anything new, see the last point below).
+The first line counts everything: `109 operand orders: 41 right, 5 WRONG, 14 NOT COMPARED (10 hidden OPMUL, ..), 49
+that change no code`. `levers` prints the same count again as its last line: a summary is only clean when nothing is
+WRONG *and* nothing is left not compared.
+
+`levers --asm-vs` turns every WRONG order into `--site`s and **keeps every order read as right** (since 2026-12-22; the K
+of each kept sort is printed as a `constraints added` line). An answer that still moves one says `2 kept BROKEN` and
+lists them under `BREAKS (kept orders)`; when all the best ones break something, the best that break nothing follow, or
+a line that there are none. The old default (right orders only counted as other flips) is `--asm-no-keep`; `--asm-keep`
+is accepted and does nothing. `--only 238,242` goes for some of the WRONG sorts, `--keep-rest` (also without an original,
+for `--site`) keeps every other sort, n-ary ones and those not compared included, `--keep-sorts K,K..` the listed ones.
+Orders that change no code (`either` below) are free: not kept, not counted as flips. Answers with one effect (same sites
+satisfied, same orders broken) are shown once, by the edit closest to a source change, with `the same effect: ..` naming
+others. A site can be named by the sort's ordinal, `--site 'K234:2nd>1st'`, where operand names are not unique.
+
+**The source spelling.** Under an answer, `source:` says what a frame edit stands for: `swap:` / `move:` the declaration
+order (`declare and initialise `_alpha` (line 61) above `_v` (line 59)`), `add:frame@V:n` n more named locals before V's
+first use, `add:frame@#E:n` an inline helper with a local called at that point. The last is not a local of the function:
+the reader gives all of the function's own locals their keys before the inliner reads the first helper (checked on
+light_mesh: a dead local in front of the call moved every later key and broke five more sums, an inline helper with one
+local did what the model says). `move:V,W` (14.7) is searched on x86 too, with `--asm-vs` or `--classes ..,move`, where
+V's initialiser makes temporaries that move along; it runs in both engines.
 
 **How a sort is tied to an instruction.** The traced compile adds one field to the `sort` hook (the node register at
 its exit: the tuple OptLeftWeightTree sorted) and dumps the IL at dop2_Codegen and at EncEmitFunc. The tuple a
@@ -1285,7 +1303,44 @@ unique. Same order: the sort is right; the other order: swap. Not read, and repo
 | memory | SSE / integer site with a memory operand: codegen folds the load into the second position whatever the sort says (kx87: `[p+0]` first or `s` first both give `mulss xmm2, [rcx]`). x64: also an OPADD one of whose two operands is a load (`p + *q`, a kind-6 operand), folded or not (below) |
 | hidden | x87: an operand that reached the stack before this block, was used before (copied by `fld st(i)`, stored), or stays after the op (`fadd st(3)`): its place comes from the x87 stack allocation, not from the sort. x64: an intrinsic written back into one of its operands (`x = y OP x`) with addps / mulps / addpd / mulpd / andps / orps / xorps (below) |
 | unpaired / equal / ambiguous | no partner in the original, or several; both operands one value; a `--site` text that would select a sort with the other wanted order, or one instruction found for two sorts |
-| n-ary | three or more operands: chains are not read |
+| either | the code is the same for both orders, nothing to fix: (a) x87 on 12.00 to 13.10, a variable (frame symbol, parameter, global) and a load through a pointer: `fld v; fmul [p]` for `v * *p` and `*p * v`; (b) x86, an integer `+`, `\|`, `^`, `*` of a load through a pointer and a variable: `mov t, [p]; xor t, v` (below) |
+| part | a sum of three or more: the terms after the first two are in the original's order, the first two are not told apart (one of the reasons above) |
+| n-ary | a sum of three or more whose steps are not all found in our final code, or of five and more (the trace has four operands) |
+
+**n-ary sorts (three and more operands, 2026-12-22).** Reported by the Mount & Blade decomp on 0x47b7b0
+`rgl::world::light_mesh` (cl 13.10.3052): `levers --asm-vs` said "52 same, 0 swap" while four sums were wrong, all among 23
+sorts listed only as `n-ary`. c2 sorts `a + b + c + d` as one list (section 3) and hands codegen `t1 = a + b; t2 = t1 + c;
+t3 = t2 + d`; the sorted node is the first step **[C: pointer]**. opsites finds the final instruction of each step (an
+address sum's last one may be the address that uses it), which gives the value of each term. An x87 sum or product is
+now one value however it is grouped (its terms as a multiset, as integer sums already were), so the original's sum is
+the k-th one of that value; it is taken apart step by step, through the stack entries for x87 and the last writer for
+integers. The term each later step adds is its place in the original's order, whatever the scheduler did; the first
+two are ordered as in a two-operand sort. Verdict per sort: right, WRONG (`the original adds our 3rd, then 1st, then 2nd,
+then 4th`) or not compared with the reason. A term that is a product has its own operand order: the line `its terms'
+own operands: 1st = K 235 right, ..` points at those sorts. A sum grouped as `(a + b) + (c + d)` in the original is
+reported as such: that is a spelling, not a sort. 14.00 and 15.00 keep float sums as pairs (two-operand sorts); integer
+and address sums are flattened on every build, x64 included.
+
+One value for a sum also pairs what was `unpaired` before: a sum added in the wrong order gave its result, and
+everything loaded back from it, another value (light_mesh: 24 unpaired before, 0 after).
+
+**x87: a variable against `[p + d]` (12.00 to 13.10).** Before 14.00 the codegen IL keeps both operands of an x87 `*` or
+`+` in memory, and lowering loads the first (`fld a; fmul b`) with one exception: a load through a pointer and a
+variable become `fld v; fmul [p + d]` in either order **[C: IL before and after codegen, 209 such pairs without exception on
+light_mesh's unit and two probes, 13.00.9044, 13.00.9466, 13.10.3077, 3052; 12.00 assumed the same, I]**. So `m.s.x * p.x`, m a local and
+p a pointer, shows nothing. Such sorts were read as `same` before, which was no information, and as constraints they
+would forbid harmless edits. On light_mesh and 13 variants of it 22 of them really flipped, with no change in the code.
+14.00 and later load both operands in the IL and keep the order.
+
+**x87 operands held on the stack.** On the same builds `fld st(3); fmul [m]` is (v, m) and `fld [m]; fmul st(3)` is
+(m, v): the first operand is the one brought to the top. Read so since 2026-12-22 (they were all `hidden`), except where
+two peepholes (x87.md section 6) make one code of both orders, v on top of the stack: `fld st(0); fmul m` becomes
+`fld m; fmul st(1)`, and `fld m; fmulp st(1)` becomes `fmul m`; and except when m is read twice between two calls (it may
+have an x87 register of its own). On 14.00 and 15.00 either load may be folded: still hidden (tried on 14.00: 2 of 29 wrong).
+
+**An integer load operand (x86).** `*p ^ v`, `*p + v`, `*p | v`, `*p * v` compile to `mov t, [p]; op t, v` for both orders;
+only `&` follows the sort **[C: 7 functions per operator, 13.10.3052, 14.00, 15.00]**: `either`, or `memory` when the other
+operand is a subtree (not measured).
 
 An x87 site's order is the order its two operands reached the stack (a memory operand at the instruction): stack
 positions alone fail when the original schedules an fxch between the loads and the op (0x00806ab0 line 293: ours
@@ -1297,6 +1352,8 @@ differ; levers from the listing alone):
 | case | build | read (same + swap) | wrong | real flips read | levers |
 |---|---|---|---|---|---|
 | tests/data/symkeys17_intrin base vs FLIP_KEYS | 17.00 | 11 (1 + 10) | 0 | 10 of 10 | `swap:b,a swap:y,x` among the 3 sets that satisfy all 10 |
+| M&B light_mesh (2026-12-22), the source before their fix, vs the original | 13.10.3052 | 46 (39 right, 7 WRONG) of 109; 49 change no code, 14 not compared | the 7 they found by hand, no other | y and z of the point transform, x of both `v->pos` rotates, three products | `--only 248,262` (the rotates): `swap:_alpha,_v` first, 0 broken: `v` declared after `alpha`, their fix |
+| tests/data/opsites/nary.cpp vs 3 variants (n-ary sorts, all kinds) | 13.10, 14.00, 15.00 | 100 to 200 per build, 10 or more flips | 0 | all n-ary flips, with the order | rot vs 3 dead locals: `add:frame@..:3` among the first answer's edits, 0 broken |
 | zlib inflate_fast vs `dmask = 0;` before `state = ...` | 17.00 | 12 (11 + 1) | 0 | 1 of 1 | `swap:dmask,state` first (also with `--asm-keep`: 12/12) |
 | zlib adler32 vs s2 declared before s1 | 17.00 | 1 (1 + 0) | 0 | 0 of 17 | nothing to do: the 17 flips are `s2 += s1` / `s1 += buf[i]` (forced); the code differs only in registers |
 | symkeys17_levers kdead, kparams (no order changes) | 17.00 | 5 (5 + 0) | 0 | - | - |
@@ -1359,12 +1416,21 @@ the table check now skips offset-form listings, and opsites drops what tsweep cu
 run_tests opsites17_tests (bundles and listings in tests/data/opsites, gzip; NAME_var.json.gz: a variant's export
 and listings, every function checked against it).
 
-**Gaps.** n-ary sorts (address chains, `a + b + c`) are not read; nor are the memory-operand SSE / integer sites
+**light_mesh after the fix** (`v` declared after `alpha`): 109 orders, 5 WRONG: y and z of the point transform (K 238, 242)
+and `fr.s.x * nd.x`, `fr.f.x * nd2.x`, `fr.u.x * nd2.x` (K 301, 332, 336). For `--only 238,242` the best answer,
+`add:frame@_p@to_world_inl#1:1`, breaks one order, the x sum of the next rotate (`[_p@rotate_inl#3]` against `[$o1496]`):
+both parameters take their keys from the same free list. No single edit or pair tried does better. Tried in source
+(stock compiles): `m->points[v->index].a` for the `vat()` helper fixes y and z and breaks three sums of that rotate; from
+there `levers` answers `add:frame@#1140:1` (0 broken), and an inline helper with one reference local around `v->f10`
+gives exactly that: **[C]** only the three products are left. Those have no key answer (every edit set that gives them breaks seven or
+more orders).
+
+**Gaps.** Sums of five and more terms, and float sums on x64, are not read; nor are the memory-operand SSE / integer sites
 (about half of the x64 float sorts); x87 operands held across blocks or reused are hidden (13.10's register-
 resident loop variables); the original must be the same function compiled with the same structure (an inlining or
-signature difference leaves values unpaired). levers: with `--asm-keep` the pool of pairs is taken from the best
-singles, which on a large function are edits that change nothing (jp18: 308 of 312 for the empty edit), so a two-edit
-fix whose first edit alone breaks read orders is not combined; one fix was needed in levers itself, in Python and in
+signature difference leaves values unpaired). levers: the pool of pairs is taken from the singles that satisfy most wanted sites, then break fewest kept orders, so a pair
+of edits that each fix nothing alone is not tried (before 2026-12-22 `--asm-keep` counted right orders as sites, and
+the pool filled with edits that change nothing: jp18, 308 of 312 for the empty edit); one fix was needed in levers itself, in Python and in
 the Rust engine: two `swap:` edits were never combined (the "same edit with another n" filter took `swap` for the
 edit's stem), so `swap:b,a swap:y,x` could not be found (tests/symkeys_rs_diff.py 162/162 after it).
 
@@ -1620,7 +1686,7 @@ An operand is identified by the instruction that last wrote its register, a call
 indexed address by addrwhy's pairing (14.4). When no single instruction shows an order it is right if every word of its
 source line is the original's. On 399 matched sources: 1,193 right, 0 WRONG, 83 unread.
 
-Two edits stand for source changes a key count cannot express (Python engine only, section 12):
+Two edits stand for source changes a key count cannot express (`name:` in the Python engine only, section 12):
 
 - `move:V,W`: V's declaration statement moves up to just before W's. V's key and the reader's temporaries of its
   initialiser move. Later temporaries keep their place: moving those of V's line as well (inlined callees, value

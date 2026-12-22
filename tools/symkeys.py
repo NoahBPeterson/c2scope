@@ -9,6 +9,10 @@ usage: symkeys.py keys    <src> --func F [--all] [--brief] [--grep RE] [--phase 
                           | --hash-below H) [--line LO-HI] [--match REF.json] [--n 1,2,16 | --max N] [--no-inline]
        symkeys.py levers  <src> --func F --site LINE:A>B [--site ..] [--sites-file F] [--classes frame,tmp,glob]
                           [--n ..|--max N] [--depth 1|2|3] [--pool K] [--per-expansion]   (several wanted orders at once)
+                          [--keep-rest | --keep-sorts K,K..]      (the other sorts keep their order; a site also `K234:2nd>1st`)
+       symkeys.py sites | levers <src> --func F --asm-vs ORIG.s  [--only K,K..] [--asm-no-keep] [--asm-all]   (orders read
+                          off the original's code, opsites.py: right / WRONG / not compared; levers fixes the WRONG ones
+                          and keeps the right ones)
        symkeys.py compare <src> --func F [EDIT..] --vs VARIANT.json      (prediction vs a traced variant)
        symkeys.py export  <src> --func F --out FILE.json [--trim]
    Every command takes --from FILE.json (an export) instead of <src>: no compile.  --c2 13.10 / 15.00 / 17.00 (x64) as usual.
@@ -44,7 +48,7 @@ whatif   replay the stream with edits; prints the keys that change and the pass-
                              temporaries for its initialiser
            name:$oN@W        the value of optimiser temporary $oN is kept in a named local with two definitions (a dead
                              initialiser, or the same value assigned again) first referenced just before W: it then has
-                             a frame key and a named symbol's hash (symkeys.md 14.7).  move: and name: run in Python
+                             a frame key and a named symbol's hash (symkeys.md 14.7).  name: runs in Python
          V is a symbol as `keys` prints it (`_x`, `_v+4.f4`, `_t@Helper#2`, `$T5944+0.f4@Cls::Fn#2`); when several share
          the name, `NAME@KEY` picks one by its key (`_dir+0@169`).  `e1|e2` is one edit made at several places.
 levers   every single add/sub edit at every first reference of a named symbol (and every inline expansion start) before
@@ -1763,8 +1767,8 @@ def expand_inline(f, e):
 
 
 def edit_level(f, e):
-    """Where in the source an edit lives: `reader` (a statement of the function itself, or the call statement of an
-    inline helper), `inline xN` (in a helper's body, so in all N expansions), `inline x1` (a helper expanded once),
+    """Where in the source an edit lives: `reader` (a statement of the function itself), `inline stage` (before the
+    inliner reads one helper: the function's own locals have their keys by then, so only another inline call there does it), `inline xN` (in a helper's body, so in all N expansions), `inline x1` (a helper expanded once),
     `optimiser` (value-numbering temps: code-neutral constructs, symkeys.md 8.2)."""
     parts = split_edits([e])
     if len(parts) > 1:
@@ -1775,7 +1779,7 @@ def edit_level(f, e):
     if m.group(1) == "hash":
         return "optimiser"
     if m.group(2):
-        return "reader (a statement before the inline call)"
+        return "inline stage (between two inline expansions)"
     try:
         if find(f, m.group(3)).inl:
             return "inline x1 (a helper expanded once)"
@@ -1845,7 +1849,7 @@ def named_drops(f, edits):
     return [x for x in sub_drops(f, edits) if x.name and not x.name.startswith("$")]
 
 
-PY_EDITS = ("move:", "name:")       # edits only the Python engine reads
+PY_EDITS = ("name:",)       # edits only the Python engine reads
 
 
 def move_swaps(f, e):
@@ -2381,6 +2385,9 @@ def opname(o):
     return opdesc(o).split("  ")[0].strip()
 
 
+PLACE = ("1st", "2nd", "3rd", "4th", "5th")     # an operand by its present place in the sorted list
+
+
 def parse_site(t):
     """'LINE:A>B' (LINE an offset as `sites` prints it, LO-HI, or *; A and B substrings of two operands' text):
     in every pass-2 sort on those lines with an operand matching A and another matching B, A must come first."""
@@ -2388,6 +2395,11 @@ def parse_site(t):
     if not m:
         raise SystemExit("bad --site %r (LINE:A>B, e.g. '12:_vs>_p0' or '*:g_scene>t64')" % t)
     ln, A, B = m.group(1), m.group(2).strip(), m.group(3).strip()
+    m = re.match(r"^K(\d+)$", ln)
+    if m:
+        if A not in PLACE or B not in PLACE or A == B:
+            raise SystemExit("bad --site %r (K234:2nd>1st: a sort by its K, two operands by their present place)" % t)
+        return dict(text=t, lo=0, hi=1 << 30, A=A, B=B, k=int(m.group(1)))
     lo, hi = (0, 1 << 30) if ln == "*" else (int(ln.split("-")[0]), int(ln.split("-")[-1]))
     return dict(text=t, lo=lo, hi=hi, A=A, B=B)
 
@@ -2404,6 +2416,12 @@ def op_match(nm, text):
 
 def site_events(f, site, pass_):
     out = []
+    if site.get("k") is not None:       # K234:2nd>1st
+        ks = [e for e in f.events if is_sort(e)]
+        ia, ib = PLACE.index(site["A"]), PLACE.index(site["B"])
+        if site["k"] < len(ks) and max(ia, ib) < len(ks[site["k"]][4]):
+            out.append((ks[site["k"]], ia, ib))
+        return out
     for e in f.events:
         if e[0] != "sort" or e[1] != pass_ or not site["lo"] <= e[3] <= site["hi"] or len(e[4]) < 2:
             continue
@@ -2503,10 +2521,68 @@ def need_lines(A, B, comp):
     return need
 
 
+def sort_change(ops, newkey):
+    """flips()' answer for one sort: 'flip', 'tie' or None."""
+    if len(ops) > 2:
+        return nary_change(ops, newkey)
+    a, b = ops
+    if a["w"] is None or b["w"] is None:
+        return None
+    wa, wb = op_weight(a, newkey), op_weight(b, newkey)
+    if wa == a["w"] and wb == b["w"]:
+        return None
+    return "flip" if wa < wb else "tie" if wa == wb and a["w"] != b["w"] else None
+
+
+def spelling(f, e):
+    """The source change a frame edit of the function itself stands for, or None: the declaration order for swap: /
+    move:, a named local more or fewer for add: / sub:frame."""
+    if "|" in e:
+        return None
+    m = re.match(r"^(swap|move):(.+),(.+)$", e)
+    if m:
+        v, w = find(f, m.group(2)), find(f, m.group(3))
+        return "%s `%s` (line %d) above `%s` (line %d)" % (
+            "move the declaration of" if m.group(1) == "move" else "declare and initialise", label(v), v.line, label(w), w.line)
+    m = re.match(r"^(add|sub):frame@(#?)(.+):(\d+)$", e)
+    if not m:
+        return None
+    n = int(m.group(4))
+    if m.group(2):          # an inline call of the function's own statements
+        ev = f.events[int(m.group(3))]
+        if ev[0] != "inl+":
+            return None
+        where = "`%s` (line %d)" % (short("%s#%d" % (ev[1], ev[2])), ev[3])
+        if m.group(1) == "add":
+            return "an inline helper with %d local%s of its own called just before %s (a local of the function takes its key " \
+                "before every inline expansion)" % (n, "" if n == 1 else "s", where)
+        return "%d frame symbol%s fewer from the inline calls before %s" % (n, "" if n == 1 else "s", where)
+    s = find(f, m.group(3))
+    if s.inl or s.kind == 5:
+        return None
+    where = "the first use of `%s` (line %d)" % (label(s), s.line)
+    return "%d named local%s %s before %s%s" % (
+        n, "" if n == 1 else "s", "more" if m.group(1) == "add" else "fewer", where,
+        ": a value there kept in a local, or `int d = 0;`" if m.group(1) == "add" else "")
+
+
+def ease(f, e):
+    """How far a frame edit is from an ordinary source change (among edits of one effect the easiest is shown): the lines
+    a declaration moves, then the locals added or removed; 1000 for an edit without a spelling."""
+    if spelling(f, e) is None:
+        return 1000
+    m = re.match(r"^(?:swap|move):(.+),(.+)$", e)
+    if m:
+        return abs(find(f, m.group(1)).line - find(f, m.group(2)).line)
+    return int(e.rsplit(":", 1)[1]) + (100 if "@#" in e else 10)
+
+
 def levers_sites(f, a):
     """Edit sets that satisfy several wanted operand orders at once (--site LINE:A>B, repeatable, or --sites-file):
     every single add/sub edit before the last symbol the sites depend on, then pairs (--depth 2) and triples
-    (--depth 3) of the --pool best ones, ranked by sites satisfied, then other pass-2 orders flipped, then size."""
+    (--depth 3) of the --pool best ones, ranked by sites satisfied, then kept orders broken, then other pass-2 orders
+    flipped, then size.  Kept: the sorts of --keep-sorts K,K.. (their present order), with --keep-rest every sort but
+    those the sites name."""
     import time
     t0 = time.time()
     pass_ = a.pass_ or 2
@@ -2526,6 +2602,17 @@ def levers_sites(f, a):
     for st, e, ia, ib in evs:
         print("  %-28s line %d %s: %s before %s now: %s" % (st["text"], e[3], e[2], opname(e[4][ia]), opname(e[4][ib]),
                                                           site_state(e, ia, ib, base)))
+    named_ev = {id(e) for _, e, _, _ in evs}
+    ordk = sort_ordinals(f)
+    want_k = {int(x) for x in a.keep_sorts.split(",")} if a.keep_sorts else set()
+    free_k = {int(x) for x in a.free_sorts.split(",")} if a.free_sorts else set()
+    kept = [(ordk[i], e) for i, e in enumerate(f.events) if i in ordk and e[1] == pass_ and len(e[4]) > 1 and
+            (a.keep_rest or ordk[i] in want_k) and ordk[i] not in free_k and id(e) not in named_ev]
+    if kept:
+        nk_ = len(kept)
+        kept = [(k, e) for k, e in kept if any(key_dependent(o) for o in e[4])]
+        print("# %d other sorts keep their present order%s; %d of them follow a symbol key: K %s" % (
+            nk_, " (--keep-rest)" if a.keep_rest else "", len(kept), " ".join(str(k) for k, _ in kept) or "-"))
     blocked = []
     for st, e, ia, ib in evs:
         comp, sat, reach = decide(e[4], ia, ib)
@@ -2563,25 +2650,30 @@ def levers_sites(f, a):
     if last is None:
         raise SystemExit("the sites' operands have no symbol whose key an edit can move")
     classes = (a.classes or "frame,tmp,glob").split(",")
+    moves = "move" in classes
+    classes = [c for c in classes if c != "move"]
     pts = candidate_points(f, last, not a.no_inline, "hash" in classes, a.per_expansion) + [("@" + anchor_of(f, last), "just before %s itself" % label(last), None)]
     ns = [int(x) for x in a.n.split(",")] if a.n else list(range(1, a.max + 1))
     if f._skipped_inl:
         print("# %d inline-expansion start points left out: no statement of the caller falls between them and the "
               "previous expansion (--per-expansion keeps them)" % f._skipped_inl)
-    site_ids = {id(e) for _, e, _, _ in evs}
+    site_ids = {id(e) for _, e, _, _ in evs} | {id(e) for _, e in kept} | \
+        {id(e) for i, e in enumerate(f.events) if i in ordk and ordk[i] in free_k}
 
-    fk = FastKeys(f, deps)
+    fk = FastKeys(f, deps | {id(x) for _, e in kept for o in e[4] for x in op_syms(o)})
     print("# replay snapshots: %d (ops up to the last dependency: %d) in %.1f s" % (len(fk.snaps), fk.stop, time.time() - t0))
 
     def score(edits, full=False):
-        """(sites satisfied, states, other flips); the other flips (a whole replay) only when full."""
+        """(sites satisfied, states, kept orders broken [(K, how)], other flips); the other flips (a whole replay)
+        only when full."""
         try:
             newkey = keys_after(f, apply_edits(f, edits)) if full else fk.keys(edits)
         except (SystemExit, KeyError, StopIteration, IndexError, ValueError):
             return None
         st = [site_state(e, ia, ib, newkey) for _, e, ia, ib in evs]
+        brk = [(k, how) for k, how in ((k, sort_change(e[4], newkey)) for k, e in kept) if how]
         other = [x for x in flips(f, newkey, pass_) if id(x[0]) not in site_ids] if full else []
-        return (sum(1 for x in st if x == "ok"), st, other)
+        return (sum(1 for x in st if x == "ok"), st, brk, other)
 
     singles = []
     cand = []
@@ -2601,19 +2693,25 @@ def levers_sites(f, a):
     keep = [s_ for s_ in f.syms if id(s_) in deps]
     nc = len(cand)
     cand = [c for c in cand if not c[0].startswith("sub:") or realizable(f, [c[0]], keep)]
-    # first references in another order: each named local of the function the sites depend on, moved before an
-    # earlier named local (declare / first use it earlier)
+    # first references in another order: a named local of the function moved before an earlier one (declare / first use
+    # it earlier), one of the two a local the sites depend on
     locs = [s_ for s_ in f.syms if s_.user and s_.cls == "frame" and s_.kind == 4 and s_.inl is None and s_.name
             and not s_.name.startswith("$")]
     for v in locs:
-        if id(v) not in deps:
-            continue
         for w in locs:
-            if w.idx < v.idx:
-                cand.append(("swap:%s,%s" % (label(v), label(w)), 1))
+            if w.idx < v.idx and (id(v) in deps or id(w) in deps):
+                cand.append(("swap:%s,%s" % (anchor_of(f, v), anchor_of(f, w)), 1))
+    if moves:
+        # the same with the declaration's initialiser: the temporaries it makes move along (only where it makes some)
+        for v in locs:
+            for w in locs:
+                if (id(v) in deps or id(w) in deps) and w.line < v.line and v.phase == "reader" == w.phase:
+                    e = "move:%s,%s" % (anchor_of(f, v), anchor_of(f, w))
+                    if len(move_swaps(f, e)) > 1:
+                        cand.append((e, 1))
     if nc != len(cand):
         print("# %d sub edits dropped (they remove a symbol the code reads), %d swaps added" % (
-            nc - sum(1 for c in cand if not c[0].startswith("swap:")), sum(1 for c in cand if c[0].startswith("swap:"))))
+            nc - sum(1 for c in cand if not c[0].startswith(("swap:", "move:"))), sum(1 for c in cand if c[0].startswith("swap:"))))
     global _SW
     _SW = score
     njobs = a.jobs or min(8, os.cpu_count() or 1) if _CAN_FORK else 1
@@ -2626,8 +2724,8 @@ def levers_sites(f, a):
         got = [_site_one(c[0]) for c in cand]
     for (e, n), r in zip(cand, got):
         if r is not None:
-            singles.append((r[0], 0, -n, [e], r))
-    singles.sort(key=lambda x: (x[0], x[2]), reverse=True)
+            singles.append((r[0], -len(r[2]), -n, [e], r))
+    singles.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     res = list(singles)
     pool = singles[:a.pool]
     print("# %d single edits (%d points, pruned per class to those that differ, x %s x add/sub x n in %s) in %.1f s" % (len(singles), len(pts), "/".join(classes),
@@ -2637,7 +2735,7 @@ def levers_sites(f, a):
         for i in range(len(pool)):
             for j in range(i + 1, len(pool)):
                 ea, eb = pool[i][3][0], pool[j][3][0]
-                if not ea.startswith("swap:") and ea.rsplit(":", 1)[0] == eb.rsplit(":", 1)[0]:
+                if not ea.startswith(("swap:", "move:")) and ea.rsplit(":", 1)[0] == eb.rsplit(":", 1)[0]:
                     continue                    # the same edit with another n: covered by the n list (two swaps
                     #                             are two edits: `swap:b,a swap:y,x`)
                 if (ea.startswith("sub:") or eb.startswith("sub:")) and not realizable(f, [ea, eb], keep):
@@ -2655,48 +2753,89 @@ def levers_sites(f, a):
         for c in combos:
             r = score(c)
             if r is not None:
-                res.append((r[0], 0, -sum(1 if x.startswith("swap:") else int(x.rsplit(":", 1)[1]) for x in c), c, r))
+                res.append((r[0], -len(r[2]), -sum(1 if x.startswith(("swap:", "move:")) else int(x.rsplit(":", 1)[1]) for x in c), c, r))
         print("# %d combinations of the %d best singles in %.1f s" % (len(combos), len(pool), time.time() - t0))
     # other operand orders: a whole replay, for the best candidates only
-    res.sort(key=lambda x: (x[0], -len(x[3]), x[2]), reverse=True)
+    res.sort(key=lambda x: (x[0], x[1], -len(x[3]), x[2]), reverse=True)
     best, seen0 = [], set()
+    now = sum(1 for _, e, ia, ib in evs if site_state(e, ia, ib, base) == "ok")
+    same = {}                           # kept orders: the edit sets of one effect (sites satisfied, orders broken)
+    uniq = []
     for r in res:
         key = tuple(sorted(r[3]))
         if key in seen0:
             continue
         seen0.add(key)
+        if kept:
+            sig = (tuple(r[4][1]), tuple(k for k, _ in r[4][2]))
+            same.setdefault(sig, []).append(r)
+        else:
+            uniq.append((r, None))
+    cost = {}
+    for sig, rs in same.items():        # the easiest one stands for them
+        for e in {e for r in rs for e in r[3]}:
+            if e not in cost:
+                cost[e] = ease(f, e)
+        rs.sort(key=lambda r: sum(cost[e] for e in r[3]))
+        uniq.append((rs[0], sig))
+
+    def whole(r, sig):
         rr = score(r[3], full=True)
-        if rr is not None:
-            best.append((rr[0], -len(named_drops(f, r[3])), -len(rr[2]), r[2], r[3], rr))
+        return None if rr is None else (rr[0], -len(rr[2]), -len(named_drops(f, r[3])), -len(rr[3]), r[2], r[3], rr, sig)
+    for r, sig in uniq:
+        x = whole(r, sig)
+        if x is not None:
+            best.append(x)
         if len(best) >= max(3 * a.top, 30):
             break
-    full = sum(1 for r in res if r[0] == len(evs))
-    res = best
-    res.sort(key=lambda x: (x[0], x[1], x[2], -len(x[4]), x[3]), reverse=True)
-    print("# %d edit sets satisfy all %d sorts; best (sites satisfied, then fewest named symbols removed, fewest other "
-          "flips, fewest edits):" % (full, len(evs)))
-    seen = set()
-    shown = 0
-    for nsat, _nd, nfl, nn, edits, (sat, st, other) in res:
-        key = tuple(sorted(edits))
-        if key in seen:
-            continue
-        seen.add(key)
-        print("%d/%d sites  %3d other flips  %s" % (sat, len(evs), len(other), " ".join(edits)))
-        lv = sorted({edit_level(f, x) for x in edits})
+    full = sum(1 for r in res if r[0] == len(evs) and r[1] == 0)
+    part = sum(1 for r in res if r[0] == len(evs) and r[1] < 0)
+    best.sort(key=lambda x: (x[0], x[1], x[2], x[3], -len(x[5]), x[4]), reverse=True)
+    print("# %d edit sets satisfy all %d sorts%s; best (sites satisfied, then %sfewest named symbols removed, fewest other "
+          "flips, fewest edits):" % (full, len(evs), " and break none of the kept orders (%d more satisfy them and break some)"
+                                     % part if kept else "", "fewest kept orders broken, " if kept else ""))
+
+    ev_of = dict(kept)
+
+    def show(x):
+        _s, _nb, _nd, _nfl, _nn, edits, (sat, st, brk, other), sig = x
+        print("%d/%d sites  %s%3d other flips  %s" % (sat, len(evs), "%d kept BROKEN  " % len(brk) if brk else "", len(other),
+                                                      " ".join(edits)))
+        lv = sorted({edit_level(f, e) for e in edits})
         if lv != ["reader"]:
             print("    level: %s" % "; ".join(lv))
-        gone = [label(x) for x in named_drops(f, edits)]
+        sp = [t for t in (spelling(f, e) for e in edits) if t]
+        if sp:
+            print("    source: %s" % "; ".join(sp))
+        gone = [label(e) for e in named_drops(f, edits)]
         if gone:
             print("    removes: %s (each must be an unread local in the source)" % ", ".join(gone))
+        if sig is not None and len(same[sig]) > 1:
+            more = [" ".join(e.split("|")[0] + ("|..(x%d)" % (e.count("|") + 1) if "|" in e else "") for e in r[3])
+                    for r in same[sig][1:4]]
+            print("    the same effect: %s%s" % (" or ".join(more), " (+%d more)" % (len(same[sig]) - 4)
+                                                 if len(same[sig]) > 4 else ""))
         if sat < len(evs):
-            print("    unsatisfied: %s" % ", ".join("%s (%s)" % (x[0]["text"], s_) for x, s_ in zip(evs, st) if s_ != "ok"))
+            print("    unsatisfied: %s" % ", ".join("%s (%s)" % (e[0]["text"], s_) for e, s_ in zip(evs, st) if s_ != "ok"))
+        if brk:
+            print("    BREAKS (kept orders):")
+            print_flips([(ev_of[k], how) for k, how in brk], 8, keys_after(f, apply_edits(f, edits)))
         if other:
             print_flips(other, 3)
-        shown += 1
-        if shown >= a.top:
-            break
-    return res
+    for x in best[:a.top]:
+        show(x)
+    if kept and best and all(x[1] for x in best[:a.top]):
+        clean = [(r, sig) for r, sig in uniq if r[1] == 0 and r[0] > now][:3]
+        print("# %s" % ("the best that break no kept order (%d of the %d sites hold without an edit):" % (now, len(evs)) if clean
+                        else "no edit set tried satisfies one more site (%d of the %d hold without an edit) without breaking a kept "
+                        "order" % (now, len(evs))))
+        for r, sig in clean:
+            x = whole(r, sig)
+            if x is not None:
+                show(x)
+    if a.note:
+        print("# %s" % a.note)
+    return [x[:7] for x in best]
 
 
 def shape_mismatch(e, names, want):
@@ -3170,13 +3309,13 @@ def run_rust(a, cl):
                    ("--hash-below", a.hash_below), ("--keep", a.keep), ("--max", a.max), ("--top", a.top),
                    ("--line", a.line), ("--pass", a.pass_), ("--n", a.n), ("--vs", a.vs), ("--match", a.match),
                    ("--sites-file", a.sites_file), ("--classes", a.classes), ("--depth", a.depth), ("--pool", a.pool),
-                   ("--jobs", a.jobs), ("--batch", a.batch)):
+                   ("--jobs", a.jobs), ("--batch", a.batch), ("--keep-sorts", a.keep_sorts), ("--free-sorts", a.free_sorts), ("--note", a.note)):
         if v is not None:
             argv += [opt, str(v)]
     for t in a.site or []:
         argv += ["--site", t]
     for opt, v in (("--all", a.all), ("--brief", a.brief), ("--no-inline", a.no_inline),
-                   ("--per-expansion", a.per_expansion), ("--compact", a.compact)):
+                   ("--per-expansion", a.per_expansion), ("--compact", a.compact), ("--keep-rest", a.keep_rest)):
         if v:
             argv.append(opt)
     sys.stdout.flush()
@@ -3247,8 +3386,9 @@ def main(argv=None):
                     "(default: <src> when it is a file)")
     ap.add_argument("--site", action="append", help="levers: a wanted order LINE:A>B (repeatable)")
     ap.add_argument("--sites-file", help="levers: wanted orders, one LINE:A>B per line")
-    ap.add_argument("--classes", help="levers: allocation classes to edit (frame,tmp,glob,other,hash; defaults: --site "
-                    "frame,tmp,glob, --match frame,tmp,hash, --var frame,tmp,other,glob (+hash for an optimiser target))")
+    ap.add_argument("--classes", help="levers: allocation classes to edit (frame,tmp,glob,other,hash; with --site also "
+                    "move: a declaration moved up with its initialiser; defaults: --site frame,tmp,glob (--asm-vs: and move), "
+                    "--match frame,tmp,hash, --var frame,tmp,other,glob (+hash for an optimiser target))")
     ap.add_argument("--depth", type=int, default=2, help="levers --site: 1 singles, 2 pairs, 3 triples")
     ap.add_argument("--pool", type=int, default=40, help="levers --site: singles combined into pairs/triples")
     ap.add_argument("--jobs", type=int, help="levers --match: worker processes (default min(8, cores))")
@@ -3260,9 +3400,20 @@ def main(argv=None):
     ap.add_argument("--asm-func", help="levers / sites --asm-vs: unused (ORIG.s holds one function); kept for symmetry")
     ap.add_argument("--asm-ours", help="levers / sites --asm-vs: our compile as saved by --asm-save (no compile)")
     ap.add_argument("--asm-save", help="levers / sites --asm-vs: save our traced compile (export, IL, listing) here")
-    ap.add_argument("--asm-all", action="store_true", help="levers --asm-vs: list every sort, not only those read")
-    ap.add_argument("--asm-keep", action="store_true", help="levers --asm-vs: also constrain the orders read as "
-                    "already right (default: only those to change are --site; the rest count as other flips)")
+    ap.add_argument("--asm-all", action="store_true", help="levers --asm-vs: list every sort, not only the WRONG and the "
+                    "not compared ones")
+    ap.add_argument("--asm-keep", action="store_true", help="levers --asm-vs: keep the orders read as already right (the "
+                    "default since 2026-12-22; accepted for older command lines)")
+    ap.add_argument("--asm-no-keep", action="store_true", help="levers --asm-vs: do not keep the orders read as right (the "
+                    "old default: they count as other flips)")
+    ap.add_argument("--keep-rest", action="store_true", help="levers --site / --asm-vs: every sort the sites do not name, "
+                    "n-ary ones included, keeps its present order; an edit that moves one is listed with what it breaks")
+    ap.add_argument("--only", help="levers --asm-vs: go only for these WRONG sorts (K,K,.. as the report numbers them); the "
+                    "others may stay as they are or flip")
+    ap.add_argument("--keep-sorts", help="levers --site: only these sorts (K,K,.. as `sites` numbers them) keep their order")
+    ap.add_argument("--free-sorts", help="levers --site: these sorts (K,K,..) may flip freely, neither kept nor counted as "
+                    "other flips (--asm-vs: the ones whose code is the same for both orders)")
+    ap.add_argument("--note", help=argparse.SUPPRESS)       # a line levers repeats after its answers (opsites)
     ap.add_argument("--image", help="sites / whatif / levers on an Xbox 360 build: the game image (x360img.py pe), with "
                     "--va: orders are right / wrong against its code, flips are FIX / BREAK (tools/ppcorders.py)")
     ap.add_argument("--va", type=lambda x: int(x, 16))

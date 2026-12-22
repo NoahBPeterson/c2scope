@@ -46,6 +46,10 @@ pub struct Args {
     pub jobs: Option<usize>,
     pub batch: Option<String>,
     pub compact: bool,
+    pub keep_sorts: Option<String>,
+    pub free_sorts: Option<String>,
+    pub keep_rest: bool,
+    pub note: Option<String>,
     pub c2: Option<String>,
 }
 
@@ -796,6 +800,15 @@ struct Site {
     hi: i64,
     a: String,
     b: String,
+    k: Option<i64>,
+}
+
+/// An operand by its present place in the sorted list (`K234:2nd>1st`).
+const PLACE: [&str; 5] = ["1st", "2nd", "3rd", "4th", "5th"];
+
+/// sort_ordinals: the sorts `swap FUNC K` counts (evaluation-order rows left out), K -> index.
+fn ordinals(m: &Model) -> Vec<usize> {
+    (0..m.f.sorts.len()).filter(|&i| !m.f.sorts[i].opn.ends_with("/eval")).collect()
 }
 
 fn parse_site(t: &str) -> Site {
@@ -804,6 +817,13 @@ fn parse_site(t: &str) -> Site {
         die(Exit(format!("bad --site {} (LINE:A>B, e.g. '12:_vs>_p0' or '*:g_scene>t64')", py_repr(t))))
     };
     let ln = &m[1];
+    if ln.len() > 1 && ln.starts_with('K') && ln[1..].bytes().all(|c| c.is_ascii_digit()) {
+        let (a, b) = (m[2].trim().to_string(), m[3].trim().to_string());
+        if !PLACE.contains(&a.as_str()) || !PLACE.contains(&b.as_str()) || a == b {
+            die(Exit(format!("bad --site {} (K234:2nd>1st: a sort by its K, two operands by their present place)", py_repr(t))));
+        }
+        return Site { text: t.to_string(), lo: 0, hi: 1 << 30, a, b, k: ln[1..].parse().ok() };
+    }
     let (lo, hi) = if ln == "*" {
         (0, 1 << 30)
     } else {
@@ -811,7 +831,7 @@ fn parse_site(t: &str) -> Site {
         let pi = |x: &str| x.trim().parse::<i64>().unwrap_or_else(|_| die(Exit(format!("invalid literal for int() with base 10: {}", py_repr(x)))));
         (pi(p[0]), pi(p[p.len() - 1]))
     };
-    Site { text: t.to_string(), lo, hi, a: m[2].trim().to_string(), b: m[3].trim().to_string() }
+    Site { text: t.to_string(), lo, hi, a: m[2].trim().to_string(), b: m[3].trim().to_string(), k: None }
 }
 
 fn op_match(nm: &str, text: &str) -> bool {
@@ -828,6 +848,16 @@ fn op_match(nm: &str, text: &str) -> bool {
 
 fn site_events(m: &Model, st: &Site, pass: i64) -> Vec<(usize, usize, usize)> {
     let mut out = vec![];
+    if let Some(k) = st.k {
+        let pl = |x: &str| PLACE.iter().position(|p| *p == x).unwrap();
+        let (ia, ib) = (pl(&st.a), pl(&st.b));
+        if let Some(&si) = ordinals(m).get(k as usize) {
+            if ia.max(ib) < m.f.sorts[si].ops.len() {
+                out.push((si, ia, ib));
+            }
+        }
+        return out;
+    }
     for (si, e) in m.f.sorts.iter().enumerate() {
         if e.pass != pass || !(st.lo <= e.line && e.line <= st.hi) || e.ops.len() < 2 {
             continue;
@@ -932,7 +962,7 @@ fn need_lines(a: &Op, b: &Op, comp: &str) -> Vec<String> {
 }
 
 fn nsize(x: &str) -> i64 {
-    if x.starts_with("swap:") {
+    if x.starts_with("swap:") || x.starts_with("move:") {
         1
     } else {
         x.rsplit(':').next().and_then(|v| v.parse().ok()).unwrap_or(0)
@@ -965,6 +995,24 @@ fn levers_sites(m: &Model, a: &Args) {
         println!("  {:<28} line {} {}: {} before {} now: {}", sites[k].text, e.line, e.opn, m.opname(&e.ops[ia]), m.opname(&e.ops[ib]),
                  site_state(m, si, ia, ib, &base));
     }
+    let named: HashSet<usize> = evs.iter().map(|x| x.1).collect();
+    let klist = |x: &Option<String>| -> HashSet<usize> {
+        x.as_deref().unwrap_or("").split(',').filter(|x| !x.is_empty())
+            .map(|x| x.trim().parse().unwrap_or_else(|_| die(Exit(format!("invalid literal for int() with base 10: {}", py_repr(x)))))).collect()
+    };
+    let (want_k, free_k) = (klist(&a.keep_sorts), klist(&a.free_sorts));
+    let mut kept: Vec<(usize, usize)> = ordinals(m).into_iter().enumerate().filter(|(k, si)| {
+        let e = &f.sorts[*si];
+        e.pass == pass && e.ops.len() > 1 && (a.keep_rest || want_k.contains(k)) && !free_k.contains(k) && !named.contains(si)
+    }).collect();
+    if !kept.is_empty() {
+        let nk = kept.len();
+        kept.retain(|&(_, si)| f.sorts[si].ops.iter().any(|o| key_dependent(m, o)));
+        let ks = kept.iter().map(|x| x.0.to_string()).collect::<Vec<_>>().join(" ");
+        println!("# {} other sorts keep their present order{}; {} of them follow a symbol key: K {}", nk,
+                 if a.keep_rest { " (--keep-rest)" } else { "" }, kept.len(), if ks.is_empty() { "-" } else { &ks });
+    }
+    let keeping = !kept.is_empty();
     let mut blocked = vec![];
     for &(k, si, ia, ib) in &evs {
         let (comp, sat, reach) = decide(m, &f.sorts[si].ops, ia, ib);
@@ -1012,22 +1060,33 @@ fn levers_sites(m: &Model, a: &Args) {
     let Some(&last) = deps.iter().max_by_key(|&&i| f.syms[i].idx) else {
         die(Exit("the sites' operands have no symbol whose key an edit can move".into()))
     };
-    let classes: Vec<String> = a.classes.clone().unwrap_or_else(|| "frame,tmp,glob".into()).split(',').map(|x| x.to_string()).collect();
+    let mut classes: Vec<String> = a.classes.clone().unwrap_or_else(|| "frame,tmp,glob".into()).split(',').map(|x| x.to_string()).collect();
+    let moves = classes.iter().any(|c| c == "move");
+    classes.retain(|c| c != "move");
     let (mut pts, skipped) = candidate_points(m, Some(last), !a.no_inline, classes.iter().any(|c| c == "hash"), a.per_expansion);
     pts.push(Pt { anchor: format!("@{}", m.anchor_of(last)), where_: format!("just before {} itself", f.syms[last].label), at: None });
     let ns = parse_ns(a);
     if skipped > 0 {
         println!("# {} inline-expansion start points left out: no statement of the caller falls between them and the previous expansion (--per-expansion keeps them)", skipped);
     }
-    let site_ids: HashSet<usize> = evs.iter().map(|x| x.1).collect();
-    let fk = m.fastkeys(&deps);
+    let site_ids: HashSet<usize> = evs.iter().map(|x| x.1).chain(kept.iter().map(|x| x.1))
+        .chain(ordinals(m).into_iter().enumerate().filter(|(k, _)| free_k.contains(k)).map(|x| x.1)).collect();
+    let mut alldep = depv.clone();
+    for &(_, si) in &kept {
+        for x in f.sorts[si].ops.iter().flat_map(op_syms) {
+            alldep[x] = true;
+        }
+    }
+    let fk = m.fastkeys(&(0..f.syms.len()).filter(|&i| alldep[i]).collect::<Vec<_>>());
     println!("# replay snapshots: {} (ops up to the last dependency: {}) in {:.1} s", fk.snaps.len(), fk.stop, t0.elapsed().as_secs_f64());
-    // score: (sites satisfied, states, other flips)
-    let score = |edits: &[String], full: bool| -> Option<(usize, Vec<&'static str>, Vec<(usize, &'static str)>)> {
+    // score: (sites satisfied, states, kept orders broken, other flips)
+    type Flips = Vec<(usize, &'static str)>;
+    let score = |edits: &[String], full: bool| -> Option<(usize, Vec<&'static str>, Flips, Flips)> {
         let nk = if full { m.keys_for(edits).ok()? } else { m.fk_keys(&fk, edits).ok()? };
         let st: Vec<&str> = evs.iter().map(|&(_, si, ia, ib)| site_state(m, si, ia, ib, &nk)).collect();
         let other = if full { m.flips(&nk, pass, None).into_iter().filter(|x| !site_ids.contains(&x.0)).collect() } else { vec![] };
-        Some((st.iter().filter(|x| **x == "ok").count(), st, other))
+        let brk = kept.iter().filter_map(|&(_, si)| m.sort_change(si, &nk).map(|h| (si, h))).collect();
+        Some((st.iter().filter(|x| **x == "ok").count(), st, brk, other))
     };
     let pc = m.point_classes();
     let mut cand: Vec<(String, i64)> = vec![];
@@ -1063,32 +1122,44 @@ fn levers_sites(m: &Model, a: &Args) {
         s.user && s.cls == Cls::Frame && s.kind == 4 && s.inl.is_none() && !s.name.is_empty() && !s.name.starts_with('$')
     }).collect();
     for &v in &locs {
-        if !depv[v] {
-            continue;
-        }
         for &w in &locs {
-            if f.syms[w].idx < f.syms[v].idx {
-                cand.push((format!("swap:{},{}", f.syms[v].label, f.syms[w].label), 1));
+            if f.syms[w].idx < f.syms[v].idx && (depv[v] || depv[w]) {
+                cand.push((format!("swap:{},{}", m.anchor_of(v), m.anchor_of(w)), 1));
             }
         }
     }
+    if moves {
+        for &v in &locs {
+            for &w in &locs {
+                if (depv[v] || depv[w]) && f.syms[w].line < f.syms[v].line && f.syms[v].phase == "reader" && f.syms[w].phase == "reader" {
+                    let e = format!("move:{},{}", m.anchor_of(v), m.anchor_of(w));
+                    if m.move_swaps(&e).or_die().len() > 1 {
+                        cand.push((e, 1));
+                    }
+                }
+            }
+        }
+    }
+    let mv = |e: &str| e.starts_with("swap:") || e.starts_with("move:");
     if nc != cand.len() {
         println!("# {} sub edits dropped (they remove a symbol the code reads), {} swaps added",
-                 nc as i64 - cand.iter().filter(|c| !c.0.starts_with("swap:")).count() as i64, cand.iter().filter(|c| c.0.starts_with("swap:")).count());
+                 nc as i64 - cand.iter().filter(|c| !mv(&c.0)).count() as i64, cand.iter().filter(|c| c.0.starts_with("swap:")).count());
     }
     let nj = njobs(a);
     println!("# {} single edits to try, {} worker processes", cand.len(), nj);
     let _ = std::io::stdout().flush();
     let got = par_map(cand.iter().map(|c| c.0.clone()).collect(), if cand.len() > 50 { nj } else { 1 }, |e: String| score(&[e], false));
-    // (sat, 0, -n, edits, (sat, states, other))
-    type Cand = (usize, i64, i64, Vec<String>);
+    // (sat, -broken, -n, edits, (states, kept sorts broken))
+    type Sig = (Vec<&'static str>, Vec<usize>);
+    type Cand = (usize, i64, i64, Vec<String>, Sig);
+    let sig = |r: &(usize, Vec<&'static str>, Flips, Flips)| -> Sig { (r.1.clone(), r.2.iter().map(|x| x.0).collect()) };
     let mut singles: Vec<Cand> = vec![];
     for ((e, n), r) in cand.iter().zip(got) {
         if let Some(r) = r {
-            singles.push((r.0, 0, -n, vec![e.clone()]));
+            singles.push((r.0, -(r.2.len() as i64), -n, vec![e.clone()], sig(&r)));
         }
     }
-    singles.sort_by(|x, y| (y.0, y.2).cmp(&(x.0, x.2)));
+    singles.sort_by(|x, y| (y.0, y.1, y.2).cmp(&(x.0, x.1, x.2)));
     let mut res: Vec<Cand> = singles.clone();
     let pool: Vec<Cand> = singles.iter().take(a.pool).cloned().collect();
     println!("# {} single edits ({} points, pruned per class to those that differ, x {} x add/sub x n in {}) in {:.1} s", singles.len(), pts.len(),
@@ -1099,7 +1170,7 @@ fn levers_sites(m: &Model, a: &Args) {
         for i in 0..pool.len() {
             for j in i + 1..pool.len() {
                 let (ea, eb) = (&pool[i].3[0], &pool[j].3[0]);
-                if !ea.starts_with("swap:") && stem(ea) == stem(eb) {
+                if !mv(ea) && stem(ea) == stem(eb) {
                     continue; // the same edit with another n (two swaps are two edits)
                 }
                 let c = vec![ea.clone(), eb.clone()];
@@ -1123,65 +1194,119 @@ fn levers_sites(m: &Model, a: &Args) {
                 }
             }
         }
-        let got = par_map(combos.clone(), nj, |c: Vec<String>| score(&c, false).map(|r| r.0));
+        let got = par_map(combos.clone(), nj, |c: Vec<String>| score(&c, false).map(|r| (r.0, -(r.2.len() as i64), sig(&r))));
         for (c, r) in combos.iter().zip(got) {
             if let Some(r0) = r {
-                res.push((r0, 0, -c.iter().map(|x| nsize(x)).sum::<i64>(), c.clone()));
+                res.push((r0.0, r0.1, -c.iter().map(|x| nsize(x)).sum::<i64>(), c.clone(), r0.2));
             }
         }
         println!("# {} combinations of the {} best singles in {:.1} s", combos.len(), pool.len(), t0.elapsed().as_secs_f64());
     }
-    res.sort_by(|x, y| (y.0, -(y.3.len() as i64), y.2).cmp(&(x.0, -(x.3.len() as i64), x.2)));
-    // best: (sat, -named drops, -other flips, -n, edits, states, other)
-    let mut best: Vec<(usize, i64, i64, i64, Vec<String>, Vec<&str>, Vec<(usize, &str)>)> = vec![];
+    res.sort_by(|x, y| (y.0, y.1, -(y.3.len() as i64), y.2).cmp(&(x.0, x.1, -(x.3.len() as i64), x.2)));
+    let now = evs.iter().filter(|&&(_, si, ia, ib)| site_state(m, si, ia, ib, &base) == "ok").count();
     let mut seen0 = HashSet::new();
+    let mut same: IndexMap<&Sig, Vec<&Cand>> = IndexMap::new();
+    let mut uniq: Vec<&Cand> = vec![];
     for r in &res {
         let mut key = r.3.clone();
         key.sort();
         if !seen0.insert(key) {
             continue;
         }
-        if let Some(rr) = score(&r.3, true) {
-            let nd = m.named_drops(&r.3).or_die().len() as i64;
-            best.push((rr.0, -nd, -(rr.2.len() as i64), r.2, r.3.clone(), rr.1, rr.2));
+        if keeping {
+            same.entry(&r.4).or_default().push(r);
+        } else {
+            uniq.push(r);
+        }
+    }
+    let mut cost: HashMap<&str, i64> = HashMap::new();
+    for rs in same.values_mut() {
+        for e in rs.iter().flat_map(|r| r.3.iter()) {
+            if !cost.contains_key(e.as_str()) {
+                cost.insert(e, m.ease(e));
+            }
+        }
+        rs.sort_by_key(|r| r.3.iter().map(|e| cost[e.as_str()]).sum::<i64>());
+        uniq.push(rs[0]);
+    }
+    // best: (sat, -broken, -named drops, -other flips, -n, edits, states, broken, other, its fast score)
+    type Best = (usize, i64, i64, i64, i64, Vec<String>, Vec<&'static str>, Flips, Flips, Sig);
+    let whole = |r: &Cand| -> Option<Best> {
+        let rr = score(&r.3, true)?;
+        let nd = m.named_drops(&r.3).or_die().len() as i64;
+        Some((rr.0, -(rr.2.len() as i64), -nd, -(rr.3.len() as i64), r.2, r.3.clone(), rr.1, rr.2, rr.3, r.4.clone()))
+    };
+    let mut best: Vec<Best> = vec![];
+    for r in &uniq {
+        if let Some(x) = whole(r) {
+            best.push(x);
         }
         if best.len() >= (3 * a.top).max(30) {
             break;
         }
     }
-    let full = res.iter().filter(|r| r.0 == evs.len()).count();
-    best.sort_by(|x, y| (y.0, y.1, y.2, -(y.4.len() as i64), y.3).cmp(&(x.0, x.1, x.2, -(x.4.len() as i64), x.3)));
-    println!("# {} edit sets satisfy all {} sorts; best (sites satisfied, then fewest named symbols removed, fewest other flips, fewest edits):",
-             full, evs.len());
-    let mut seen = HashSet::new();
-    let mut shown = 0;
-    for (sat, _nd, _nfl, _nn, edits, st, other) in &best {
-        let mut key = edits.clone();
-        key.sort();
-        if !seen.insert(key) {
-            continue;
-        }
-        println!("{}/{} sites  {:>3} other flips  {}", sat, evs.len(), other.len(), edits.join(" "));
+    let full = res.iter().filter(|r| r.0 == evs.len() && r.1 == 0).count();
+    let part = res.iter().filter(|r| r.0 == evs.len() && r.1 < 0).count();
+    best.sort_by(|x, y| (y.0, y.1, y.2, y.3, -(y.5.len() as i64), y.4).cmp(&(x.0, x.1, x.2, x.3, -(x.5.len() as i64), x.4)));
+    println!("# {} edit sets satisfy all {} sorts{}; best (sites satisfied, then {}fewest named symbols removed, fewest other flips, fewest edits):",
+             full, evs.len(),
+             if keeping { format!(" and break none of the kept orders ({} more satisfy them and break some)", part) } else { String::new() },
+             if keeping { "fewest kept orders broken, " } else { "" });
+    let show = |x: &Best| {
+        let (sat, _, _, _, _, edits, st, brk, other, sg) = x;
+        println!("{}/{} sites  {}{:>3} other flips  {}", sat, evs.len(),
+                 if brk.is_empty() { String::new() } else { format!("{} kept BROKEN  ", brk.len()) }, other.len(), edits.join(" "));
         let mut lv: Vec<String> = edits.iter().map(|x| m.edit_level(x)).collect::<HashSet<_>>().into_iter().collect();
         lv.sort();
         if lv != ["reader"] {
             println!("    level: {}", lv.join("; "));
         }
+        let sp: Vec<String> = edits.iter().filter_map(|e| m.spelling(e)).collect();
+        if !sp.is_empty() {
+            println!("    source: {}", sp.join("; "));
+        }
         let gone: Vec<String> = m.named_drops(edits).or_die().iter().map(|&i| f.syms[i].label.clone()).collect();
         if !gone.is_empty() {
             println!("    removes: {} (each must be an unread local in the source)", gone.join(", "));
+        }
+        if keeping && same[sg].len() > 1 {
+            let more: Vec<String> = same[sg].iter().skip(1).take(3).map(|r| r.3.iter().map(|e| {
+                let n = e.matches('|').count();
+                if n > 0 { format!("{}|..(x{})", e.split('|').next().unwrap(), n + 1) } else { e.clone() }
+            }).collect::<Vec<_>>().join(" ")).collect();
+            println!("    the same effect: {}{}", more.join(" or "),
+                     if same[sg].len() > 4 { format!(" (+{} more)", same[sg].len() - 4) } else { String::new() });
         }
         if *sat < evs.len() {
             println!("    unsatisfied: {}", evs.iter().zip(st.iter()).filter(|(_, s)| **s != "ok")
                 .map(|(x, s)| format!("{} ({})", sites[x.0].text, s)).collect::<Vec<_>>().join(", "));
         }
+        if !brk.is_empty() {
+            println!("    BREAKS (kept orders):");
+            m.print_flips(brk, 8, Some(&m.keys_for(edits).or_die()));
+        }
         if !other.is_empty() {
             m.print_flips(other, 3, None);
         }
-        shown += 1;
-        if shown >= a.top {
-            break;
+    };
+    for x in best.iter().take(a.top) {
+        show(x);
+    }
+    if keeping && !best.is_empty() && best.iter().take(a.top).all(|x| x.1 != 0) {
+        let clean: Vec<&&Cand> = uniq.iter().filter(|r| r.1 == 0 && r.0 > now).take(3).collect();
+        if clean.is_empty() {
+            println!("# no edit set tried satisfies one more site ({} of the {} hold without an edit) without breaking a kept order", now, evs.len());
+        } else {
+            println!("# the best that break no kept order ({} of the {} sites hold without an edit):", now, evs.len());
         }
+        for r in clean {
+            if let Some(x) = whole(r) {
+                show(&x);
+            }
+        }
+    }
+    if let Some(n) = &a.note {
+        println!("# {}", n);
     }
 }
 
