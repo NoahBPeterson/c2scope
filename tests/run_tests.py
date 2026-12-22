@@ -6089,7 +6089,7 @@ def inlinefind_rs_tests():
     if not os.path.exists(rs):
         skip("inlinefind: Rust engine = Python (5 checks)", "tools/c2rs not built")
         return
-    import msvc, tempfile
+    import coff, msvc, tempfile
     d = tempfile.mkdtemp()
     objs = []
     for f in ("forms", "twice"):
@@ -6104,7 +6104,7 @@ def inlinefind_rs_tests():
             ("the two decoders give the same instructions (x64)", ["opcodes", "x64", "--quick"], 11000),
             ("code once read wrongly (neg + jcc, repz ret, fcomip, string elements, comisd, deep sums) is right in both", ["cases"], 10),
             ("the functions of forms.cpp and twice.cpp, as objects and in an image: the same values, features and index",
-             ["fixtures"] + objs, 40)):
+             ["fixtures"] + objs, 2 * sum(len(coff.Object(x).functions) for x in objs))):     # (VC6 drops unused inlines)
         if args[0] == "fixtures" and len(objs) < 4:
             check("inlinefind: tests/data/inlinefind compiles", len(objs), 4)
             continue
