@@ -175,6 +175,23 @@ Rules that keep renames apart from reversals (each found on a real row; the synt
   operand order when one is a commutative op or an x87 load (M&B 004952f0: `fld a; fmul b` / `fld b; fmul a` in
   two products), issue order otherwise; after an inverted branch they are its exchanged arms (`block-order`).
 
+### 3.1 Value types (`value types (original/draft): ...`)
+
+Printed under any class but `match`: facts about widths and signedness in which the two sides differ, counted over each
+whole function, so nothing has to pair. A fact counts only when it goes up where its opposite goes down (8-bit against
+32-bit compares, `movsx` against `movzx`, `sar` against `shr`, `idiv` against `div`, signed against unsigned integer
+branches); both up is more code, not another type. `dword local read as a byte` (an int stored in the frame and compared or
+loaded as a byte: a cast to `char` / `bool` of an int result) counts when only one side has it. A `test` with a mask is left
+out: its encoding is as short as the mask allows. Float compares' `jb` / `ja` are left out as well.
+
+Fix these first: a cast can change the registers of the whole function. M&B 0x4b3910 read `tail-merge`, and its line says
+`dword local read as a byte 1/0 (original: 4b3a52 cmp byte ptr [esp+28], al)`: the source is `(char)f(a) != (char)f(b)`
+with an int-returning inline `f` (their aligned distance 65 -> 44 with the casts).
+
+Measured: no line on the 153 stock drafts whose types are right (110 Spore and 43 Fallout 4 rows that match when forced), nor
+on 118 other Fallout 4 near misses (their types are not proven); a line for each of 12 deliberate changes (a cast to char, an unsigned, `signed char` or `unsigned
+short` member; 13.10, 14.00, 17.00 x64). Asked for by the Mount & Blade decompilation.
+
 ## 4. Validation (2026-12-20, again 2026-12-21)
 
 2026-12-21, after the changes from Mount & Blade's report (`before` is the tool of 2026-12-20 on the same rows):
@@ -311,6 +328,9 @@ tests/oddsyntax seed 9 (17.00 x64 and x86, 13.10.3052; 17,586 pairs of objects):
 
 ## 5. Limits
 
+- 32-bit code that reads thread-local variables (`__declspec(thread)`): a draft that is not linked does not know a variable's
+  offset in the TLS block (`_v[eax]`), the original has it (`[eax+4]`), so each access counts in bdiff and as `values: 4/A`.
+  17.00 x64 is not affected. The index and the array (`__tls_index`, `fs:__tls_array`) compare as equal.
 - Two loads exchanged around an equality compare in different places (`mov ecx, [rdi]; cmp [rsp+80], ecx` against
   `mov ecx, [rsp+80]; cmp [rdi], ecx`) is still `count`, not operand order.
 

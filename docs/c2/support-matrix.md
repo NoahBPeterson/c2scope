@@ -46,6 +46,7 @@ has no table: every tool was written for it first.
 - 2026-12-21: the 12.00.8966 column: the suite's 69 failures sorted and fixed (port-1200-8966.md section 7); its c2trace.dll and
   13.00.9044's must be reinstalled. 13.00.9044: the extended IL dump, `il2c` round trips with branches, `addrwhy`,
   constants in `regs`.
+- 2026-12-21: neartriage prints `value types` evidence under any class (neartriage.md 3.1; asked for by Mount & Blade).
 - 2026-12-22: Visual C++ 6.0 SP5 without the Processor Pack (c2.dll 12.00.8966), by kylechoidev (PR #18):
   port-1200-8966.md lists what runs.
 - 2026-12-22: c2force takes 8,192 flow lines (512 before), 17.00 stops when lines are dropped, and the flowlog list says
