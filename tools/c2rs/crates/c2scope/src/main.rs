@@ -10,6 +10,8 @@
 //!   c2scope sched want|log ..  schedwant.py's perturbation replays of one region (x86 / x64), c2sched.py on a kept
 //!                             log (--log: the report, --verify); tools/c2rs/crates/sched
 //!   c2scope sched17 check EXPORT.json   c2sched17.py EXPORT.json: the x64 replay model against the traced order
+//!   c2scope inlinefind ..       which known functions are inlined where: the engine of tools/inlinefind.py
+//!   c2scope inlinefind-dump ..  what tools/inlinefind.py's engine computes, for its tests (crates/inlinefind)
 //!   c2scope metrics lev A B   Levenshtein distance of two files' lines (x64metrics.lev; mostly used from Python)
 
 fn usage() -> ! {
@@ -32,6 +34,8 @@ fn main() {
         "ncolsim" => std::process::exit(ncolsim::run(args)),
         "slots" => std::process::exit(slots::run(args)),
         "sched" => std::process::exit(sched::run(args)),
+        "inlinefind" => std::process::exit(inlinefind::cli::run(args)),
+        "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),
         "sched17" => std::process::exit(sched::run17(args)),
         "-h" | "--help" | "help" => usage(),
         _ => {

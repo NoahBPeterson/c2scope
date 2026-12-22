@@ -5993,6 +5993,44 @@ def trace_ncolsim_rs_tests():
 trace_ncolsim_rs_tests()
 
 
+def inlinefind_rs_tests():
+    """The Rust analysis behind tools/inlinefind.py (tools/c2rs/crates/inlinefind) against tools/codeflow.py and
+    judge.py: tests/inlinefind_rs_diff.py. Random expressions, the decoders, code that was once read wrongly, and every
+    function of tests/data/inlinefind/forms.cpp and twice.cpp, as an object and in an image made of it."""
+    rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
+    if not os.path.exists(rs):
+        skip("inlinefind: Rust engine = Python (5 checks)", "tools/c2rs not built")
+        return
+    import msvc, tempfile
+    d = tempfile.mkdtemp()
+    objs = []
+    for f in ("forms", "twice"):
+        for o in ("/O2", "/O1"):
+            obj = os.path.join(d, "%s%s.obj" % (f, o[1:]))
+            rc, _o = msvc.run("cl", ["/nologo", "/c", o, "/Gy", "/MT", "/TP", "/Fo" + obj,
+                                     os.path.join(HERE, "tests", "data", "inlinefind", f + ".cpp")], capture=True)
+            objs += [obj] if rc == 0 else []
+    for what, args, least in (
+            ("random expressions have judge.py's normal forms", ["algebra", "--seeds", "12"], 4000),
+            ("the two decoders give the same instructions (x86)", ["opcodes", "x86", "--quick"], 6000),
+            ("the two decoders give the same instructions (x64)", ["opcodes", "x64", "--quick"], 11000),
+            ("code once read wrongly (neg + jcc, repz ret, fcomip, string elements, comisd, deep sums) is right in both", ["cases"], 10),
+            ("the functions of forms.cpp and twice.cpp, as objects and in an image: the same values, features and index",
+             ["fixtures"] + objs, 40)):
+        if args[0] == "fixtures" and len(objs) < 4:
+            check("inlinefind: tests/data/inlinefind compiles", len(objs), 4)
+            continue
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "inlinefind_rs_diff.py")] + args, capture_output=True,
+                           text=True, cwd=HERE)
+        m = re.match(r"(\d+) ", r.stdout)
+        if VERBOSE or r.returncode:
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        check("inlinefind: " + what, r.returncode == 0 and int(m.group(1)) >= least if m else None, True)
+
+
+inlinefind_rs_tests()
+
+
 def x64_compile_tests():
     """cl 17.00 x64 tools that need a traced compile (local wine or the compile server): c2ltcg regs routed to
     c2ncol inside link.exe (docs/c2/ltcg.md), icount's pass attribution (docs/c2/icount.md 17.00)."""
