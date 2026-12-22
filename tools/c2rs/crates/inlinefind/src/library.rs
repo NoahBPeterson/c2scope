@@ -7,7 +7,7 @@ use crate::slim::{get, num, Arch, Slim};
 use crate::sym::Sym;
 use std::collections::HashMap;
 
-const MAGIC: &[u8] = b"c2scope inlinefind library 2\n";
+const MAGIC: &[u8] = b"c2scope inlinefind library 3\n";
 
 pub struct Entry {
     pub name: Sym,
@@ -23,6 +23,8 @@ pub struct Library {
     /// string constants, for telling one string from another
     pub data: HashMap<Sym, Vec<u8>>,
     pub fns: Vec<Entry>,
+    /// units that are not in it because they did not compile
+    pub missing: Vec<String>,
 }
 
 pub fn make(ar: &mut Arena, objs: &[String], max_size: u32) -> Library {
@@ -74,7 +76,7 @@ pub fn make(ar: &mut Arena, objs: &[String], max_size: u32) -> Library {
         fns.push(e);
     }
     data.retain(|k, _| k.as_str().starts_with("??_C@"));
-    Library { arch, data, fns }
+    Library { arch, data, fns, missing: vec![] }
 }
 
 fn text(o: &mut Vec<u8>, t: &[u8]) {
@@ -97,6 +99,8 @@ impl Library {
     pub fn save(&self, ar: &Arena, path: &str) -> Result<(), String> {
         let mut o = MAGIC.to_vec();
         num(&mut o, (self.arch == Arch::X64) as u64);
+        num(&mut o, self.missing.len() as u64);
+        self.missing.iter().for_each(|u| text(&mut o, u.as_bytes()));
         num(&mut o, self.data.len() as u64);
         let mut keys: Vec<&Sym> = self.data.keys().collect();
         keys.sort_by_key(|k| k.as_str());
@@ -127,6 +131,7 @@ impl Library {
         let mut d = b.strip_prefix(MAGIC).ok_or_else(|| again("is not a library this version made"))?;
         (|| {
             get(&mut d)?;
+            let missing = (0..get(&mut d)?).map(|_| String::from_utf8(take(&mut d)?.to_vec()).ok()).collect::<Option<Vec<_>>>()?;
             let mut data = HashMap::new();
             for _ in 0..get(&mut d)? {
                 data.insert(name(&mut d)?, take(&mut d)?.to_vec());
@@ -138,7 +143,7 @@ impl Library {
                 let spliced = (0..get(&mut d)?).map(|_| name(&mut d)).collect::<Option<Vec<_>>>()?;
                 fns.push(Packed { name: n, size, spliced, bytes: take(&mut d)?.to_vec() });
             }
-            Some(Stored { data, fns })
+            Some(Stored { data, fns, missing })
         })()
         .ok_or_else(|| again("is damaged"))
     }
@@ -147,6 +152,7 @@ impl Library {
 pub struct Stored {
     pub data: HashMap<Sym, Vec<u8>>,
     pub fns: Vec<Packed>,
+    pub missing: Vec<String>,
 }
 
 pub struct Packed {

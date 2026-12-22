@@ -5,12 +5,17 @@ Doc: docs/c2/inlinefind.md.  Asked for by the Mount & Blade decompilation.
 usage: inlinefind.py --image EXE --functions LIST --va VA [--size N] [--lib LIB ..] [--draft OBJ|ASM --func F] [-v]
        inlinefind.py lib UNIT.cpp|UNIT.obj .. --out LIB [--jobs N] -- FLAGS       the project's own inline functions
        inlinefind.py scan --image EXE --functions LIST [--lib LIB ..] [--vas FILE] --out HITS.jsonl
+       inlinefind.py leads HITS.jsonl --out LEADS.md [--against OLD.jsonl] [--title TEXT]     a scan with --drafts as a list to read
        inlinefind.py index --image EXE --functions LIST                           (made on the first use, cached)
        (--c2 BUILD picks the compiler `lib` uses)
 
 LIST names the image's functions: `VA SIZE [NAME]` lines, a CSV with a header (address / va, size / size_bytes, name /
 symbol) or JSONL with the same keys (a tools/corpus.py corpus works). The candidates are its functions of up to
 --max-size bytes and the functions of each LIB; either is enough (--no-image-helpers leaves the first out).
+--drafts: a JSON line per address, {va, obj, func}, and for `leads` also ob0 (the unit's /Ob0 object: what the source calls)
+and unit (its source); {va, unit, error} for a draft that does not compile.
+A unit that did not compile (`lib`) and a row that could not be compared with its draft (`scan`) are named on stderr and in
+the output, and the exit status is 3; --allow-missing accepts them (they are still named).
 A LIB holds the functions of the project's units compiled with /Ob0, so every inline function a unit uses has a body.
 
 Per hit: the candidate, where its code lies in the caller, what each parameter is there, where the result goes, how
@@ -27,7 +32,7 @@ from judge import mk_sum, returns
 
 ROOT = os.path.dirname(HERE)
 WORK = os.path.join(ROOT, "work", "inlinefind")
-VERSION = 4
+VERSION = 5
 WORK_LIMIT = 3000000            # steps (code stretches walked, stores and calls compared) spent on one function
 WORK_EACH = 30000               # and on one candidate in it; both are the same count on every machine
 CAP = 12.0                      # bits one constant, address or callee can add at most
@@ -39,12 +44,28 @@ CAP = 12.0                      # bits one constant, address or callee can add a
 RUST_BIN = os.path.join(HERE, "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
 
 
+INCOMPLETE = 3                  # exit status: something was left out, and --allow-missing was not given
+
+
 def rust(args, capture=False):
+    """(exit status, output): 0, or INCOMPLETE with the output complete but for what it names."""
     r = subprocess.run([RUST_BIN, "inlinefind"] + [str(x) for x in args] + ["--cache", WORK], stdout=subprocess.PIPE if capture else None,
                        text=True)
-    if r.returncode:
+    if r.returncode not in (0, INCOMPLETE):
         raise SystemExit(r.returncode)
-    return r.stdout
+    return r.returncode, r.stdout
+
+
+def told(units, rows, allow):
+    """Name on stderr every unit and row left out; the exit status. (cli.rs `told`)"""
+    for u in units:
+        print("inlinefind: not in the library, it did not compile: %s" % u, file=sys.stderr)
+    for r in rows:
+        print("inlinefind: %s not compared with its draft: %s %s" % (r["va"], r["why"], r["unit"]), file=sys.stderr)
+    if units or rows:
+        print("inlinefind: INCOMPLETE: %d units missing, %d rows not compared%s" % (
+            len(units), len(rows), "" if allow else " (--allow-missing accepts this)"), file=sys.stderr)
+    return INCOMPLETE if (units or rows) and not allow else 0
 
 
 # ------------------------------------------------------------------------------------------- features of code
@@ -1516,7 +1537,8 @@ class Lib:
     """The functions of the project's objects: id, arch, data {symbol: bytes of a constant}, sizes {name: bytes};
     functions() yields (name, dict(size, raw, whole, spliced)), read from the file one by one (together they are large)."""
 
-    def __init__(self, arch, data, fns=None, path=None, id=None, sizes=None):
+    def __init__(self, arch, data, fns=None, path=None, id=None, sizes=None, missing=()):
+        self.missing = list(missing)                       # units that did not compile
         self.arch, self.data, self.fns, self.path = arch, data, fns, path
         self.id, self.sizes = id or os.urandom(8).hex(), sizes or {n: r["size"] for n, r in fns.items()}
 
@@ -1533,7 +1555,7 @@ class Lib:
 
     def save(self, path):
         with open(path, "wb") as f:
-            pickle.dump(dict(version=VERSION, id=self.id, arch=self.arch, data=self.data, sizes=self.sizes), f, 4)
+            pickle.dump(dict(version=VERSION, id=self.id, arch=self.arch, data=self.data, sizes=self.sizes, missing=self.missing), f, 4)
             for n, r in self.fns.items():
                 pickle.dump((n, zlib.compress(pickle.dumps(r, 4), 1)), f, 4)
 
@@ -1546,7 +1568,7 @@ class Lib:
             d = pickle.load(f)
         if not isinstance(d, dict) or d.get("version") != VERSION:
             raise SystemExit("inlinefind: %s was made by another version: run `inlinefind.py lib` again" % path)
-        return Lib(d["arch"], d["data"], None, path, d["id"], d["sizes"])
+        return Lib(d["arch"], d["data"], None, path, d["id"], d["sizes"], d["missing"])
 
 
 def newest(pattern, n):
@@ -1611,7 +1633,7 @@ def key_of(h):
 class Finder:
     def __init__(self, ix, libs=(), max_size=300, image_helpers=True, min_evidence=14.0, min_ratio=0.95, min_bits=16.0,
                  second_ratio=0.6, second_evidence=10.0, names=None):
-        self.ix, self.min_bits = ix, min_bits
+        self.ix, self.min_bits, self.libs = ix, min_bits, list(libs)
         self.search = Search(ix.bits, ix.img, min_evidence, min_ratio, second_ratio, second_evidence)
         self.names = dict(names or {})
         by_name = {n: va for va, _s, n in ix.rows if n and not n.startswith("FUN_")}
@@ -1778,6 +1800,23 @@ def load_draft(path, func, arch):
     return Slim(a, len(ins)), calls, n
 
 
+def source_calls(path, func):
+    """Every function that `func` calls in an /Ob0 object, directly or through one with a body there."""
+    o = CF.Obj(path)
+    if func not in o.fns:
+        raise SystemExit("%s has no %s" % (path, func))
+    seen, todo = set(), [func]
+    while todo:
+        n = todo.pop()
+        for i in o.insns(n).values() if n in o.fns else ():
+            if i.mn in ("call", "jmp") and i.ops and i.ops[0][0] == "i" and i.ops[0][1] and i.ops[0][1][:2] == ("a", "sym"):
+                t = i.ops[0][1][2]
+                if t not in seen:
+                    seen.add(t)
+                    todo.append(t)
+    return seen
+
+
 def slim_json(s):
     """A Slim as the Rust engine reads it (crates/inlinefind/src/replay.rs)."""
     return dict(entry=s.entry, arch=s.arch, size=s.size, balanced=s.balanced, big=list(s.big.values()),
@@ -1859,8 +1898,8 @@ def draft_state(finder, hits, draft):
     return out
 
 
-def describe(finder, caller, hits, with_df=True, draft=None):
-    """JSON-able rows of the hits."""
+def describe(finder, caller, hits, with_df=True, draft=None, source=None):
+    """JSON-able rows of the hits. source: what the draft's source calls (source_calls)."""
     rows = []
     state = draft_state(finder, hits, draft) if draft else {}
     dfs = {}
@@ -1880,6 +1919,8 @@ def describe(finder, caller, hits, with_df=True, draft=None):
             r["others"] = dfs[h]
         if draft:
             r["draft_inlined"], r["draft_calls"], r["draft"] = state[h]
+        if source is not None:
+            r["source_has"] = h.name in source or any(s[0] in source for s in same)
         rows.append(r)
     return rows
 
@@ -1926,6 +1967,119 @@ def load_libs(paths, max_size):
     return [make_lib([p], max_size) if p.lower().endswith((".obj", ".o")) else Lib.load(p) for p in paths]
 
 
+# ------------------------------------------------------------------------------------------------- a list of leads
+
+def read_scan(path):
+    """({va: row}, the last line) of a `scan`."""
+    rows, last = {}, {}
+    for ln in open(path):
+        r = json.loads(ln)
+        if "va" in r:
+            rows[r["va"]] = r
+        else:
+            last = r
+    return rows, last
+
+
+HAS = ("nothing", "some copies", "a call", "the same code")
+
+
+def leads_of(rows):
+    """{(va, helper): lead}: high confidence hits of the rows compared with a draft whose source does not call the helper."""
+    out = {}
+    for va, r in rows.items():
+        if "error" in r or "not_compared" in r:
+            continue
+        by = {}
+        for h in r["hits"]:
+            if h["confidence"] == "high" and not h["twin"] and not h.get("source_has") and "draft" in h:
+                by.setdefault(h["helper"], []).append(h)
+        for k, hs in by.items():
+            have = max(h["draft_inlined"] for h in hs)
+            has = "a call" if any(h["draft_calls"] for h in hs) else HAS[3] if have >= len(hs) else HAS[1] if have else HAS[0]
+            out[va, k] = dict(row=r, hits=hs, have=have, has=has, evidence=max(h["evidence"] for h in hs))
+    return out
+
+
+def why_gone(key, new_rows):
+    """Why a lead of an earlier scan is none now: (class, words). The classes are kept apart: only the first is a finding."""
+    va, helper = key
+    r = new_rows.get(va)
+    if r is None:
+        return "skipped", "the row is not in this scan"
+    if "error" in r or "not_compared" in r:
+        return "skipped", r.get("error") or r["not_compared"]
+    hs = [h for h in r["hits"] if h["helper"] == helper or helper in [s[0] for s in h["also"]]]
+    if any(h.get("source_has") for h in hs):
+        return "draft", "the draft's source calls it now"
+    if hs and hs[0]["helper"] != helper and hs[0]["confidence"] == "high":
+        return "renamed", "reported as %s, the same code" % undecorate(hs[0]["helper"])
+    return "rule", "reported with %s confidence, %.0f bits" % (hs[0]["confidence"], hs[0]["evidence"]) if hs else "not reported"
+
+
+def leads_main(argv):
+    ap = argparse.ArgumentParser(prog="inlinefind.py leads")
+    ap.add_argument("scan", help="the output of `scan --drafts` (its drafts with ob0)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--against", help="an earlier scan: list what is new and what is gone, and why")
+    ap.add_argument("--title", default="Helpers inlined in the original whose draft lacks them")
+    ap.add_argument("--note", action="append", default=[], help="a line for the head of the file")
+    a = ap.parse_args(argv)
+    rows, last = read_scan(a.scan)
+    leads = leads_of(rows)
+    cell = lambda t: str(t).replace("|", "/").replace("\n", " ")
+
+    def short(n, k=80):
+        n = undecorate(n)
+        return n if len(n) <= k else n[:k - 3] + "..."
+
+    def line(key):
+        x = leads[key]
+        r, h = x["row"], x["hits"][0]
+        also = [s for s in h["also"] if s[0] != key[1]]
+        return "| %s | %s | %s | %d of %d | %.0f | %s | %s | %s |" % tuple(cell(t) if isinstance(t, str) else t for t in (
+            r["va"], short(r["name"]), short(key[1]) + (" (0x%x)" % h["va"] if h["va"] else ""), x["have"], len(x["hits"]), x["evidence"],
+            "; ".join(", ".join("%x..%x" % tuple(t) for t in y["ranges"][:4]) for y in x["hits"][:6]), "; ".join(h["args"])[:200],
+            ", ".join(short(s[0], 50) for s in also[:4]) + (" and %d more" % (len(also) - 4) if len(also) > 4 else "")))
+    head = ["| row | function | inlined helper | draft has | bits | where | arguments of the first copy | fits as well |", "|---" * 8 + "|"]
+    order = sorted(leads, key=lambda k: (-leads[k]["evidence"], k))
+    library = lambda k: "@std@@" in k[1] or "$" in k[1]
+    miss, units = last.get("not_compared", []), last.get("missing_units", [])
+    out = ["# " + a.title, ""]
+    if miss or units:                                      # first of all: what this list cannot say
+        out += ["**INCOMPLETE: %d rows were not compared, %d units are not in the library.**" % (len(miss), len(units)), ""]
+        by = collections.defaultdict(list)
+        for r in miss:
+            by[r["unit"] or "(no unit named)", r["why"]].append(r["va"])
+        out += ["- %d rows skipped: %s: %s (%s)" % (len(v), u, cell(w), ", ".join(v)) for (u, w), v in sorted(by.items(), key=lambda x: -len(x[1]))]
+        out += ["- not in the library, it did not compile: %s" % u for u in units] + [""]
+    lim = [v for v, r in rows.items() if r.get("limited")]
+    out += ["%d rows compared. Leads, not proofs: the original has the code of the named function there and the draft's source does not call it. "
+            "High confidence only. \"fits as well\": other functions with the same code, which the binary cannot tell apart." % (len(rows) - len(miss))] + a.note
+    if lim:
+        out += ["The search stopped early (work limit) in: " + ", ".join(lim)]
+    parts = (("Not in the draft in any form, or not in every place", lambda k: leads[k]["has"] in HAS[:3] and not library(k)),
+             ("The same, library templates", lambda k: leads[k]["has"] in HAS[:3] and library(k)),
+             ("The draft compiles to the same code but writes it out by hand", lambda k: leads[k]["has"] == HAS[3]))
+    for n, (t, f) in enumerate(parts, 1):
+        ks = [k for k in order if f(k)]
+        out += ["", "## %d. %s (%d)" % (n, t, len(ks)), ""] + head + [line(k) for k in ks]
+    if a.against:
+        old_rows, _l = read_scan(a.against)
+        old = leads_of(old_rows)
+        new, gone = [k for k in order if k not in old], sorted((k for k in old if k not in leads), key=lambda k: (-old[k]["evidence"], k))
+        out += ["", "## New since the earlier list (%d)" % len(new), ""] + head + [line(k) for k in new]
+        why = {k: why_gone(k, rows) for k in gone}
+        for c, t in (("rule", "Gone: compared again, and no longer reported"), ("renamed", "Gone from this name: the same code under another"),
+                     ("draft", "Gone: the draft has it now"), ("skipped", "NOT KNOWN: the row was not compared this time")):
+            ks = [k for k in gone if why[k][0] == c]
+            out += ["", "## %s (%d)" % (t, len(ks)), ""] + ["- %s %s: %s (%.0f bits before): %s" % (
+                k[0], short(old[k]["row"]["name"]), short(k[1]), old[k]["evidence"], why[k][1]) for k in ks]
+    open(a.out, "w").write("\n".join(out) + "\n")
+    print("%s: %d leads from %d rows%s" % (a.out, len(leads), len(rows) - len(miss), "; %d rows NOT compared" % len(miss) if miss else ""))
+    return INCOMPLETE if miss or units else 0
+
+
 def read_names(paths):
     """{va: name} of files with `VA NAME ...` lines (`#` starts a comment)."""
     out = {}
@@ -1949,17 +2103,17 @@ def main_rust(cmd, a):
     for k in ("lib", "names"):
         for x in getattr(a, k):
             args += ["--" + k, x]
-    args += ["--max-size", a.max_size, "--min-evidence", a.min_evidence, "--min-ratio", a.min_ratio] + \
+    args += ["--allow-missing"] * a.allow_missing + ["--max-size", a.max_size, "--min-evidence", a.min_evidence, "--min-ratio", a.min_ratio] + \
         ["--no-image-helpers"] * a.no_image_helpers + (["--only", a.only] if a.only else [])
     if cmd == "scan":
         for k in ("vas", "drafts"):
             if getattr(a, k):
                 args += ["--" + k, getattr(a, k)]
-        rust(["scan"] + args + ["--df"] * a.df + ["--out", a.out])
+        rc = rust(["scan"] + args + ["--df"] * a.df + ["--out", a.out])[0]
         hits = [json.loads(x) for x in open(a.out)]
         print("%s: %d hits in %d functions; %d candidates searched, %d too generic" % (
             a.out, sum(len(r.get("hits", ())) for r in hits), len(hits) - 1, hits[-1]["searched"], hits[-1]["generic"]))
-        return 0
+        return rc
     args += ["--va", a.va + (":%d" % a.size if a.size else ""), "--df"]
     tmp = None
     if a.draft:
@@ -1974,7 +2128,8 @@ def main_rust(cmd, a):
             json.dump(dict(slim=slim_json(s), calls=calls), open(tmp, "w"))
         args += ["--draft", draft] + (["--func", a.func] if a.func else [])
     try:
-        lines = [json.loads(x) for x in rust(["scan"] + args, True).splitlines()]
+        rc, text = rust(["scan"] + args, True)
+        lines = [json.loads(x) for x in text.splitlines()]
     finally:
         if tmp:
             os.remove(tmp)
@@ -1984,11 +2139,15 @@ def main_rust(cmd, a):
     if a.json:
         print(json.dumps(d))
     else:
-        show_rows(d["hits"], dict(d, va=int(d["va"], 16), **lines[-1]))
-    return 0
+        show_rows(d["hits"], dict(d, va=int(d["va"], 16), searched=lines[-1]["searched"], generic=lines[-1]["generic"]))
+        if "not_compared" in d:
+            print("\nNOT COMPARED with the draft: " + d["not_compared"])
+    return rc
 
 
 def main(argv):
+    if argv[:1] == ["leads"]:
+        return leads_main(argv[1:])
     own, cl = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     cmd = own.pop(0) if own and own[0] in ("lib", "scan", "index", "find") else "find"
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1996,6 +2155,7 @@ def main(argv):
         ap.add_argument("units", nargs="+", help="sources (compiled with /Ob0), objects, or @FILE: `SRC [FLAGS]` per line")
         ap.add_argument("--out", required=True)
         ap.add_argument("--jobs", type=int, default=2)
+        ap.add_argument("--allow-missing", action="store_true", help="exit 0 although units did not compile")
         ap.add_argument("--max-size", type=int, default=300)
         a = ap.parse_args(own)
         jobs = []
@@ -2022,14 +2182,16 @@ def main(argv):
             lst = os.path.join(WORK, "objects_%d.txt" % os.getpid())
             open(lst, "w").write("".join(os.path.abspath(o) + "\n" for o in objs))
             try:
-                rust(["lib", "@" + lst, "--out", a.out, "--max-size", a.max_size])
+                rc = rust(["lib", "@" + lst, "--out", a.out, "--max-size", a.max_size] + [x for s, _e in bad for x in ("--missing", s)] +
+                          ["--allow-missing"] * a.allow_missing)[0]
             finally:
                 os.remove(lst)
-            return 0 if objs else 1
+            return rc if objs else 1
         lib = make_lib(objs, a.max_size)
+        lib.missing = [s for s, _e in bad]
         lib.save(a.out)
         print("%s: %d functions of up to %d bytes from %d of %d units" % (a.out, len(lib.sizes), a.max_size, len(objs), len(jobs)))
-        return 0 if objs else 1
+        return told(lib.missing, [], a.allow_missing) if objs else 1
     ap.add_argument("--image", required=True)
     ap.add_argument("--functions", required=True)
     if cmd != "index":
@@ -2042,6 +2204,7 @@ def main(argv):
                         "0.8 lists partial matches too, mostly similar code and no inlined call)")
         ap.add_argument("--only", help="only candidates whose name or address contains this")
         ap.add_argument("--json", action="store_true")
+        ap.add_argument("--allow-missing", action="store_true", help="exit 0 although units or drafts were left out")
     if cmd == "find":
         ap.add_argument("--va", required=True)
         ap.add_argument("--size", type=lambda x: int(x, 0))
@@ -2049,7 +2212,7 @@ def main(argv):
         ap.add_argument("--func", help="the function in --draft")
     if cmd == "scan":
         ap.add_argument("--vas", help="addresses to search, one per line (default: every function)")
-        ap.add_argument("--drafts", help="JSONL {va, obj, func}: the draft of each address")
+        ap.add_argument("--drafts", help="JSONL {va, obj, func[, ob0, unit]}: the draft of each address")
         ap.add_argument("--df", action="store_true", help="count each candidate's hits over the whole image")
         ap.add_argument("--out", required=True)
     a = ap.parse_args(own)
@@ -2064,45 +2227,56 @@ def main(argv):
         fd.only = {h for h in fd.helpers if any(a.only in x.name or a.only.lower().replace("0x", "") in "%08x" % (x.va or 0)
                                                 for x in [h] + h.same)}
 
-    def one(va, size, name, draft=None, df=True):
+    units = [u for lib in fd.libs for u in lib.missing]
+
+    def one(va, size, name, draft=None, df=True, source=None):
         ins = CF.image_insns(ix.img, va, size)
         an = CF.analyse(ins, va & M32, ix.img.arch, ix.img, ix.pop.get)
         c = Caller(an, name, va & M32, size, ins)
-        return c, describe(fd, c, fd.find(c.slim, va & M32, name or None, size, None, c), df, draft)
+        return c, describe(fd, c, fd.find(c.slim, va & M32, name or None, size, None, c), df, draft, source)
     if cmd == "find":
         va = int(a.va, 16)
         row = ix.by_va.get(va & M32)
         if not row and not a.size:
             raise SystemExit("inlinefind: %s is not in --functions: give --size" % a.va)
         draft = load_draft(a.draft, a.func or (row and row[2]) or "", ix.img.arch) if a.draft else None
-        c, rows = one(va, a.size or row[1], row[2] if row else "", draft)
+        c, rows = one(va, a.size or row[1], row[2] if row and row[2] else draft[2] if draft else "", draft)
         if a.json:
             print(json.dumps(dict(va="%08x" % va, name=c.name, size=c.size, blocks=len(c.slim.blocks), limited=fd.limited,
                                   cut_short=fd.cut_short, hits=rows)))
+            return told(units, [], a.allow_missing)
         else:
             show_rows(rows, dict(name=c.name, va=c.va, size=c.size, blocks=len(c.slim.blocks), limited=fd.limited, cut_short=fd.cut_short,
                                  searched=fd.considered - fd.generic, generic=fd.generic))
-        return 0
+        return told(units, [], a.allow_missing)
     vas = read_vas(a.vas) if a.vas else [r[0] for r in ix.rows]
     drafts = {int(r["va"], 16): r for r in map(json.loads, open(a.drafts))} if a.drafts else {}
-    n = 0
+    n, skipped = 0, []
     with open(a.out, "w") as f:
         for va in vas:
             row = ix.by_va.get(va)
             if not row:
                 continue
-            d = drafts.get(va)
-            try:
-                draft = load_draft(d["obj"], d["func"], ix.img.arch) if d else None
-                _c, rows = one(va, row[1], row[2], draft, a.df)
-            except (Exception, SystemExit) as e:
-                f.write(json.dumps(dict(va="%08x" % va, error="%s: %s" % (type(e).__name__, e))) + "\n")
-                continue
+            d, draft, source, why = drafts.get(va), None, None, None
+            if a.drafts:
+                why = "no draft given" if d is None else d.get("error") or (None if d.get("obj") else "no object")
+                try:
+                    if not why:
+                        draft = load_draft(d["obj"], d["func"], ix.img.arch)
+                        source = source_calls(d["ob0"], draft[2]) if d.get("ob0") else None
+                except (Exception, SystemExit) as e:
+                    draft, why = None, str(e)
+            name = row[2] or (draft[2] if draft else "")   # (named by its draft, it is no candidate for itself)
+            _c, rows = one(va, row[1], name, draft, a.df, source)
+            if why:
+                skipped.append(dict(va="%08x" % va, unit=(d or {}).get("unit", ""), why=why))
             n += len(rows)
-            f.write(json.dumps(dict(va="%08x" % va, name=row[2], size=row[1], blocks=len(_c.slim.blocks), limited=fd.limited, cut_short=fd.cut_short, hits=rows)) + "\n")
+            f.write(json.dumps(dict(va="%08x" % va, name=name, size=row[1], blocks=len(_c.slim.blocks), limited=fd.limited, cut_short=fd.cut_short, hits=rows,
+                                    **({"not_compared": why} if why else {}))) + "\n")
             f.flush()
+        f.write(json.dumps(dict(searched=fd.considered - fd.generic, generic=fd.generic, missing_units=units, not_compared=skipped)) + "\n")
     print("%s: %d hits in %d functions; %d candidates searched, %d too generic" % (a.out, n, len(vas), fd.considered - fd.generic, fd.generic))
-    return 0
+    return told(units, skipped, a.allow_missing)
 
 
 if __name__ == "__main__":

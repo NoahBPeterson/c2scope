@@ -49,3 +49,39 @@ if _if.c2build.rust_bin(_if.RUST_BIN):      # the two engines on these functions
     import argparse as _ap
     if ARCH != "ppc":
         check("inlinefind: and on a generated program compiled by this build", _same(lambda: _fdiff.programs(_ap.Namespace(first=1, seeds=1))), (0, ""))
+
+# what was left out is named, and the exit status says so
+_d = _tf.mkdtemp()
+_hit = lambda n, **k: dict(dict(helper=n, va=None, size=30, source="project", kind="first", ranges=[[16, 32]], args=[], result="", evidence=30.0, ratio=1.0,
+                                confidence="high", twin=False, also=[], draft_inlined=0, draft_calls=0, draft="", source_has=False), **k)
+_row = lambda va, *hits, **k: dict(dict(va=va, name="f" + va, size=9, limited=None, cut_short=0, hits=list(hits)), **k)
+
+
+def _scan(name, rows, **last):
+    with open(os.path.join(_d, name), "w") as f:
+        f.write("".join(_js.dumps(r) + "\n" for r in rows + [dict(dict(searched=1, generic=0, missing_units=[], not_compared=[]), **last)]))
+    return os.path.join(_d, name)
+
+
+_old = _scan("old", [_row("01", _hit("a"), _hit("b")), _row("02", _hit("c")), _row("03", _hit("e"))])
+_new = _scan("new", [_row("01", _hit("a"), _hit("d")), _row("02", _hit("c"), not_compared="it did not compile"), _row("03", _hit("e", source_has=True))],
+             not_compared=[dict(va="02", unit="u.cpp", why="it did not compile")])
+with _cl.redirect_stdout(_io.StringIO()):
+    _rc = _if.leads_main([_new, "--against", _old, "--out", os.path.join(_d, "leads.md")])
+_t = open(os.path.join(_d, "leads.md")).read()
+_part = lambda h: [l for l in _t.split("\n## " + h)[1].split("\n## ")[0].split("\n")[1:] if l.startswith("- ")]
+check("inlinefind leads: rows left out head the file, and the exit status is 3", (_rc, _t.split("\n")[2], _t.split("\n")[4]),
+      (3, "**INCOMPLETE: 1 rows were not compared, 0 units are not in the library.**", "- 1 rows skipped: u.cpp: it did not compile (02)"))
+check("inlinefind leads: gone by the rules, gone because the draft has it, and not compared are three lists",
+      [_part(h) for h in ("Gone: compared again", "Gone: the draft has it", "NOT KNOWN")],
+      [["- 01 f01: b (30 bits before): not reported"], ["- 03 f03: e (30 bits before): the draft's source calls it now"],
+       ["- 02 f02: c (30 bits before): it did not compile"]])
+if ARCH != "ppc":
+    _s = {n: os.path.join(_d, n) for n in ("ok.cpp", "bad.cpp")}
+    open(_s["ok.cpp"], "w").write("inline int k(int a) { return (a * 37 + 11) ^ 0x51; } int f(int a) { return k(a) + k(a + 5); }\n")
+    open(_s["bad.cpp"], "w").write("int f( { }\n")
+    _run = lambda *a: _sp.run([sys.executable, os.path.join(HERE, "tools", "inlinefind.py"), "lib", *_s.values(), "--out", os.path.join(_d, "x.lib"), *a,
+                               "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    _r = _run()
+    check("inlinefind lib: a unit that does not compile is named, exit status 3; 0 with --allow-missing",
+          (_r.returncode, "did not compile: " + _s["bad.cpp"] in _r.stderr, _run("--allow-missing").returncode), (3, True, 0))
