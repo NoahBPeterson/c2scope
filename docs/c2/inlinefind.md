@@ -221,4 +221,4 @@ result in a frame slot, and at 4b3a37..4b3a49 on the caller's own object, result
 
 The Rust engine is checked against the Python one by `tests/inlinefind_find_diff.py` (`programs`, `image`, `scans`) and
 `tests/inlinefind_rs_diff.py` (the analysis): every field of every hit equal on all 4,080 Mount & Blade functions (6,224 hits),
-on 171 of its open rows with their drafts (1,432 hits, 68 of the rows after the fix for globals), on 600 Spore functions (116 hits) and on generated programs of five builds.
+on 103 of its open rows with their drafts (852 hits) and, after the fix for globals, on 68 (580 hits), on 600 Spore functions (116 hits) and on generated programs of five builds.
