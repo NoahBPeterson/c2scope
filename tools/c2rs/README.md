@@ -16,6 +16,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/sched` | lib | the scheduler replays: c2sched17.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
 | `crates/trace` | lib | reading c2trace.dll's logs: c2trace._split (the event-line tokenizer), c2regs.parse + export (`c2scope trace regs LOG --export PATH`), a JSON value with Python's key order and `json.dumps` text |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
+| `crates/inlinefind` | lib | the engine of tools/inlinefind.py: machine code as values (codeflow.py), the image index, the search for inlined functions, the project library: `c2scope inlinefind index`, `lib`, `scan` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
 | `crates/pyext` (package `c2scope-py`) | cdylib `c2scope_py` | the in-process fast paths tools/x64metrics.py and tools/c2trace.py load (pyo3, abi3) |
 

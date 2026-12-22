@@ -19,8 +19,11 @@ uv run tools/inlinefind.py ... --va 0x4b3910 --draft unit.obj --func 'Party::col
 uv run tools/inlinefind.py scan ... --vas open_rows.txt --drafts drafts.jsonl --out hits.jsonl
 ```
 
+The search runs in Rust (`tools/c2rs`, `c2scope inlinefind`); without that binary, or with `C2SCOPE_PY=1`, the Python engine in
+inlinefind.py gives the same hits some 50 times slower. A LIB belongs to the engine that made it.
+
 `--functions` is the image's function list: `VA SIZE [NAME]` lines, a CSV with a header, or JSONL (a `corpus.py` corpus
-works). The first use builds an index of the image under `work/inlinefind` (about a minute for 4,000 functions).
+works). The first use builds an index of the image under `work/inlinefind` (0.2 s for 4,000 functions).
 
 ## 1. Candidates
 
@@ -75,8 +78,9 @@ about one bit, a compare with 0x54d twelve. A constant met again in the same can
 absorbed, field-by-field copies and block copies count for little. The log of the caller's block count is subtracted
 (that many places were tried): the rest is the reported **evidence**.
 
-- A candidate whose own code is worth under 16 bits is **not searched**: getters, `return a ? b : c`, two-line setters.
-  The report says how many were left out.
+- A candidate whose own code is worth under 16 bits is **not searched**: getters, `return a ? b : c`, two-line setters. Nor
+  is one worth under a quarter of a bit per byte: most of it is work on its own locals that cannot be compared, and the
+  rest would pass for the whole. The report says how many were left out.
 - A first copy needs 14 bits and 95% of the candidate (`--min-evidence`, `--min-ratio`). On Mount & Blade, 0 of 37
   matches with a smaller share were the named function.
 - **confidence** `high`: 20 bits and 95%; `medium`: 14 bits, or most of the caller is the candidate's code (two variants

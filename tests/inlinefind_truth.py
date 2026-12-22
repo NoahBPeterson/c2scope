@@ -123,7 +123,7 @@ class Gen:
                       "if (!%s) return s;" % call, "while (%s > n) { n = ext0(n); }" % call, "ext1(p, %s);" % call)[form]
             out.append("    " + st)
             out.append("    " + r.choice(("s += p->%s;" % r.choice(INTS), "if (n > %d) s -= q->%s;" % (self.k(), r.choice(INTS)),
-                                          "ext1(&loc, s);", "g1 = s;", "f = ext2(f);", "for (int i = 0; i < n; i++) s += q->arr[i];")))
+                                          "ext1(&loc, s);", "g1 = s;", "f = ext2(f);", "{ for (int i = 0; i < n; i++) s += q->arr[i]; }")))
         out += ["    ext1(&loc, (int)f); return s;", "}"]
         self.text.append("\n".join(out))
 
