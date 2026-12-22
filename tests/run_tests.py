@@ -3874,6 +3874,28 @@ def derive17_tls_tests():
 derive17_tls_tests()
 
 
+def symkeys_helper_spelling_tests():
+    """levers' `source:` line for an edit inside an inline helper says how many locals it has and needs; Rust = Python."""
+    if ARCH in ("ppc", "x64"):
+        skip("symkeys levers: locals a helper has and needs", "an x86 case")
+        return
+    x, out = os.path.join(tempfile.mkdtemp(), "k.json"), []
+    sk = lambda *a, **e: subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py")] + list(a), capture_output=True, text=True,
+                                        cwd=HERE, env=dict(os.environ, **e)).stdout
+    sk("export", os.path.join(HERE, "tests", "data", "symkeys.cpp"), "--func", "?kinl@@", "--out", x, "--", "/O2", "/TP")
+    for k in re.findall(r"^K +(\d+) pass 2", sk("sites", "--from", x, "--func", "?kinl@@", "--pass", "2"), re.M):
+        a = ["levers", "--from", x, "--func", "?kinl@@", "--site", "K%s:2nd>1st" % k, "--classes", "frame", "--max", "400", "--top", "30"]
+        r = sk(*a, C2SCOPE_PY="0")
+        if "in total (parameters" in r:
+            same = [re.sub(r" in [0-9.]+ s\b", "", t) for t in (r, sk(*a, C2SCOPE_PY="1"))]
+            out = [bool(re.search(r"source: `dot` with \d+ initialised locals? more: it has 1 now, \d+ in total", r)), same[0] == same[1]]
+            break
+    check("symkeys levers: `dot` has 1 local and needs N in total; Rust = Python", out, [True, True])
+
+
+symkeys_helper_spelling_tests()
+
+
 def altspots_trim_tests():
     """Offline: where a template's `{{a<|>b}}` ends when more `}` follow (tools/altspots.py), and what cheapunit's trim may
     not remove (a namespace's closing brace, a function reached through a macro or from code that stays, #if branches)."""

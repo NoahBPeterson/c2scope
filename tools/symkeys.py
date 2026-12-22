@@ -2582,7 +2582,8 @@ def spelling(f, e):
 def ease(f, e):
     """How far a frame edit is from an ordinary source change (among edits of one effect the easiest is shown): the lines
     a declaration moves, then the locals added or removed; 1000 for an edit without a spelling."""
-    if spelling(f, e) is None:
+    t = spelling(f, e)
+    if t is None or t.endswith("(parameters do not count)"):       # (inside a helper: every expansion changes)
         return 1000
     m = re.match(r"^(?:swap|move):(.+),(.+)$", e)
     if m:

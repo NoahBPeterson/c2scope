@@ -459,7 +459,7 @@ impl<'a> Model<'a> {
 
     /// ease: how far a frame edit is from an ordinary source change (1000: no spelling).
     pub fn ease(&self, e: &str) -> i64 {
-        if self.spelling(e).is_none() {
+        if self.spelling(e).map_or(true, |t| t.ends_with("(parameters do not count)")) {   // (inside a helper: every expansion changes)
             return 1000;
         }
         static RE: OnceLock<Regex> = OnceLock::new();
