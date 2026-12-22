@@ -10,6 +10,13 @@ _F17 = [
     ("p.c", "classify", ["layout:0,2,4,6,7,3/1,5"], "applied", "", 0),
     ("p.c", "classify", ["speed:off"], "applied", "", 0),
     ("p.c", "classify", ["speed:on"], "applied", "/O1", 0),
+    # size or speed for NColor alone (x86): a load compared three times folded into its compares; four times, not (its
+    # 3 bytes against 4); kept in a register in a function compiled for size
+    ("nc.c", "in3", ["speed:on,ncolor=off"], "applied", "", 86),
+    ("nc.c", "in3", ["speed:ncolor=on"], "applied", "/O1", 86),
+    ("nc.c", "in3", ["speed:ncolor=on"], "same", "", 86, False),
+    ("nc.c", "in4", ["speed:ncolor=off"], "applied", "", 86, False),
+    ("nc.c", "in3", ["speed:on,ncolor=off"], "not reached", "/Od", 86, False),
     ("al.cpp", "tiny", ["frame:align=on"], "applied", "/O2 /Oy", 86),
     ("al.cpp", "tiny", ["frame:align=on"], "applied", "/O1", 86),
     ("al.cpp", "dbl", ["frame:align=off"], "applied", "/O2 /Oy", 86),
@@ -93,7 +100,7 @@ def _f17(job):
     c2, (src, fn, force, want, flags, only) = job[0], job[1][:6]
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
-    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "sw.c", "k.c", "rl.c") else os.path.join(D, "drv%s.cpp" % src[0])
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "sw.c", "k.c", "rl.c", "nc.c") else os.path.join(D, "drv%s.cpp" % src[0])
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
                  fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
                 ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +
@@ -141,6 +148,29 @@ def _shrink_hookchk():
     return 3, own, tried, missed
 
 
+def _ncolor_fold():
+    """in3's compares (memory, register) and small constants (`mov r, imm`, `push imm`) at /O2 without a line, with
+    `speed on ncolor=off`, with `speed off`, and the x64 compiler's refusal of ncolor=."""
+    out = []
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+    src = os.path.join(HERE, "tests", "data", "c2f17", "nc.c")
+    code = ("import sys, re; sys.path.insert(0, 'tools'); import c2force17\n"
+            "for w in ('base', 'forced'):\n"
+            "    t = [x for _, x in c2force17.functions(sys.argv[1] + '/' + w + '/nc.obj')['@in3@4']]\n"
+            "    print(*[sum(bool(re.match(p, x)) for x in t) for p in (r'cmp dword ptr \\[', r'cmp e', r'mov e.., [39]$', "
+            "r'push [39]$')])")
+    for f in ("speed:on,ncolor=off", "speed:off"):
+        k = _tf.mkdtemp(prefix="c2f17_")
+        _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00-x86", src, "--func", "in3",
+                 "--force", f, "--keep", k, "--", "/nologo", "/GS-", "/O2"], capture_output=True, cwd=HERE, env=env)
+        r = _sp.run([_sys.executable, "-c", code, k], capture_output=True, text=True, cwd=HERE,
+                    env=dict(env, C2_BUILD="17.00-x86"))
+        out += r.stdout.split("\n")[:2]
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00", src, "--func", "in3",
+                 "--force", "speed:ncolor=off", "--", "/nologo", "/O2"], capture_output=True, text=True, cwd=HERE, env=env)
+    return out + [r.returncode != 0 and "ncolor= is not ported to c2 17.00" in r.stdout + r.stderr]
+
+
 def c2force17_tests():
     need = [os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x) for x in ("x86", "x64")]
     if not all(os.path.isdir(x) for x in need):
@@ -149,6 +179,9 @@ def c2force17_tests():
     n, own, tried, missed = _shrink_hookchk()
     check("c2force17 hookchk shrinkwrap points (17.00 x86): the table's pass, and each moved to the next or the previous "
           "instruction is reported (%d points)" % n, (own, tried, missed), ([], 2 * n, 0))
+    check("c2force17 17.00-x86 speed ncolor=off: in3's load folded into its 3 compares and the constants still `mov`, both "
+          "for size under `speed off`; ncolor= refused on x64", _ncolor_fold(),
+          ["0 3 2 0", "3 0 2 0", "0 3 2 0", "3 0 0 2", True])
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):

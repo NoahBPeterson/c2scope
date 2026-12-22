@@ -68,7 +68,8 @@ Order of calls, as in the code:
 
 Mode flags **[C as tested, I as named]**: TLS+0xdcf4 = "optimizing" (0 -> the simple path: no
 subsumption, no priorities, no folding); global `FWvmSafe` (0x103f99a4) forces the simple path;
-TLS+0xdd08 = "favor speed" (when 0 all the `<< 2*depth` weightings are dropped); TLS+0x1073c == 2 =
+TLS+0xdd08 = "favor speed" (when 0 all the `<< 2*depth` weightings are dropped; one value for the whole function,
+who sets it: c2force.md "Speed for NColor alone"); TLS+0x1073c == 2 =
 a third mode with separate cold code (probably PGO trace layout).
 
 ---------------------------------------------------------------------------------------------------

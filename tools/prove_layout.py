@@ -74,6 +74,7 @@ def compile_ltcg(repo, path, lines, keep):
     import hashlib
     import c2trace, msvc
     os.makedirs(keep, exist_ok=True)
+    c2force17.check_speed(lines)
     ff = None
     if lines:
         ff = os.path.join(keep, "c2force.txt")
@@ -102,7 +103,7 @@ def compile_ltcg(repo, path, lines, keep):
             else:
                 os.environ[k] = v
     text = open(log, errors="replace").read() if os.path.exists(log) else ""
-    c2force17.check_supported(text)
+    c2force17.check_supported(text, lines)
     return text, image
 
 

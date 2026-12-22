@@ -15,7 +15,7 @@ has no table: every tool was written for it first.
 | Tool (what it answers) | VC6 13.00.9044 | VS2002 13.00.9466 | VS2003 13.10 (3052, 3077) | VS2005 14.00.50727.762 | VS2008 15.00.30729.1 | VS2012 x86 17.00.61030 | VS2012 x64 17.00.61030 | Xbox 360 14.00.6251 (XDK 6274) | Xbox 360 15.00.8153 (XDK 9328) |
 |---|---|---|---|---|---|---|---|---|---|
 | **`neartriage`**: which kind of difference a near miss is, from two listings (no compile) | ✅ (x86 rules) | ✅ | ✅ (M&B bench read) | ✅ | ✅ (Spore 110 / 110 c2force rows) | ✅ (registers point at `c2ncol`) | ✅ (FO4 43 / 43 c2force rows) | — (LSC4's `nearcause.py` for PowerPC) | — |
-| **`c2force`**: force one compiler choice; "only the choices differ" proofs | — | ✅ | ✅ (+ `riscify`) | ✅ | ✅ (+ `frame`) | ✅ (`layout`, `counts`, `frame`, `shrinkwrap`, `speed`, `inline`, `reg`; registers derived by `derive17.py`) | ✅ | — | — |
+| **`c2force`**: force one compiler choice; "only the choices differ" proofs | — | ✅ | ✅ (+ `riscify`) | ✅ | ✅ (+ `frame`) | ✅ (`layout`, `counts`, `frame`, `shrinkwrap`, `speed` (also for NColor alone), `inline`, `reg`; registers derived by `derive17.py`) | ✅ | — | — |
 | **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ as `c2ncol` / `ncolsim` (this compiler runs NColor, not Color): 97.0% of zlib's choices replayed, 98.6% simulated; Python only | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ✅ every integer pick (zlib 1,424 / 1,424) and float pick (GTA IV 2,766 / 2,766, a class view) predicted; `check --predict` 0 misses (zlib /O2 and /O1, 243 GTA IV integer passes); `--why`, `need`, `want`, `--class 1`; `realize_ppc.py` against the game's words; vector registers (vr0 .. vr127, `--class 5`, the 128-bit build `rasim128`): GTA IV 2,186 / 2,186 picks, every decision | ✅ same (zlib 1,304 / 1,304; `--predict` 0 misses on zlib, 1 split-round miss in 2,409 GTA IV pops; float 1,829 / 1,829; vector 2,528 / 2,528 with 8153's second vector order; some vector values are not Color webs here) |
 | **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ✅ (30 passes from `icount_passes`) | ✅ | ✅ | ✅ | ✅ | ✅ (x64's pipeline: Schedule, Encode, NColor) | ✅ | ✅ PowerPC listings, `--image` for the game's words; GTA IV 147 near misses: 142 equal counts, 5 explained | ✅ same (37 passes from `icount_passes`) |
 | **IL dump** (`c2trace il`, `il --diff`): the compiler's internal code at each pass | ◐ plain dump only | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (16 passes) | ✅ (16 passes) |
@@ -71,3 +71,6 @@ has no table: every tool was written for it first.
   when our side knows its relocations.
 - 2026-12-21: `neartriage`: x86 and x64 COFF objects as input, jump targets compared by place, `values/biased-pointer`
   (a loop pointer with another base), after the Mount & Blade decomp's report on ten 13.10.3052 rows.
+- 2026-12-21: `c2force speed .. ncolor=on|off` (VS2012 x86): size or speed for NColor alone; requested by
+  MSVC-2012-Decomp for LgoEvaluateZero, where it shows that the original's NColor counted for speed (c2force.md "Speed
+  for NColor alone").
