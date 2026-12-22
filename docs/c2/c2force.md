@@ -3571,7 +3571,15 @@ inline functions, orders the compares as the original does (0x7f first, 0x70 in 
 a register; with a `volatile` field it reads memory each time and does not reorder. **[I]** the reads were not
 made common before NColor in the original, a property of that expression in the source. `cse FUNC L<a>#k off` gives
 exactly that shape in a function compiled for speed (`in4` of nc.c: one load of the symbol, four memory compares,
-`mov ecx, 9`); not tried on this function in place of the `spill` lines.
+`mov ecx, 9`).
+
+It holds on the function itself (measured by MSVC-2012-Decomp, 2026-12-22, its docs/forced/1006d150-reads.txt; their own
+per-case comparison, registers and slots left out, so not on the scale of the table above): with only the counts and
+frame lines, `cse .. off` at four sites of each of the 46 tests (184 lines) takes the difference from 601 to 158, with
+184 of 184 compares in memory and no `spill`, `reg` or `tailmerge` line. Every one of the 1,362 cse sites off gives
+1,303, so the original did make other reads common. Only the second-level load is repeated: `x->sym` is read once,
+`->number` four times; LgoMakeFullRegMov (0x101a7da0) shows the same in its cold part. Which source or build gives this
+is open.
 
 **Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; on cl 14.00 and 15.00
 all three: see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
