@@ -2059,6 +2059,20 @@ the trace config and the hashes of the traced c2.dll and c2trace.dll. A hit rest
 stats|clear`. System headers are not hashed (the toolchain is fixed). The IL dump's tuple cap is now 2,000,000
 per dump (`C2TRACE_ILMAX` to change it; it was 20,000).
 
+### The front end's output (`tools/fecache.py`)
+
+A trace that is not in the cache still reuses the front end: c1xx's intermediate files are kept per source, and the next
+compile with other hooks (another tool, another c2force trial) runs c2 alone on them. Measured on 14 Mount & Blade units
+(13.10.3052): 7 to 17 s for the whole compile, 0.7 to 1.3 s for c2 alone; listing, object (time stamp aside) and messages
+the same each time. Seven tools in a row on one function: 65 s -> 22 s; c2force on it 74 s -> 11 s.
+
+It rests on three undocumented switches of cl: `/Bk<name>` keeps the intermediate files under that name, `/B1` and `/Bx`
+name the C and C++ front end to run (here a DLL that does nothing). Checked on 13.00.9466, 13.10, 14.00, 15.00, 17.00 x64
+and x86, and both Xbox 360 compilers (tests/test_fecache.py); not tried on the VC6 ones. An entry is valid while every
+file cl read (`/showIncludes`) is unchanged, `<..>` headers included. IL dumps show other addresses than after a whole
+compile: c2 starts with an unused heap. Not used with precompiled headers, /Zi /ZI /Z7, /GL, or a compile server.
+`C2_FECACHE=0` turns it off. c2force's `--cheap auto` therefore uses the full unit wherever this applies.
+
 ## Rust: the trace reader (`c2scope_py.split`, `c2scope trace regs`)
 
 With tools/c2rs built (tools/c2rs/README.md), two pieces of the log reading run in Rust (crate `trace`);

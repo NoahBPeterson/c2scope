@@ -65,7 +65,7 @@ def _argv_func(argv):
 
 ARGV_FUNC = _argv_func(sys.argv)   # every tool that imports c2trace logs only its --func's compile by default
 from image import Image, ROOT
-import ccache, msvc
+import ccache, fecache, msvc
 
 TRACE = os.path.join(ROOT, "work", "toolchain", "vs2005-trace")
 TBIN = c2build.tcpath(TRACE, "VC", "Bin")
@@ -7464,6 +7464,12 @@ def install():
     _installed()
 
 
+def _build_x86(cl):
+    """(rc, output) of the cl that builds c2trace.dll (install): for fecache's nofe.dll."""
+    db, _root = dll_builder()
+    return (1, "") if db == "vcvars32" else run_tool(cl, trace=False, extra_env={"C2_BUILD": db} if db else None)
+
+
 def _vcvars32_bat():
     """The host Visual Studio's vcvars32.bat (Windows only): C2TRACE_VCVARS32, else vswhere's latest install with the VC
     tools. None when there is none."""
@@ -8475,9 +8481,11 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                                  "here; redeploy %s there\n" % TBIN)
             os.remove(log)
             r = None
-        rc, out = r or \
-            run_tool(args, extra_env=dict({"C2TRACE_CFG": msvc.winpath(cfg), "C2TRACE_LOG": msvc.winpath(log)},
-                                          **({"C2FORCE": msvc.winpath(ff)} if ff else {})))
+        env = dict({"C2TRACE_CFG": msvc.winpath(cfg), "C2TRACE_LOG": msvc.winpath(log)},
+                   **({"C2FORCE": msvc.winpath(ff)} if ff else {}))
+        rc, out = r or fecache.compile(         # the front end's output is reused when only the hooks differ
+            args, src, TBIN, lambda a: run_tool(a, extra_env=env), _build_x86,
+            clean=lambda: os.path.exists(log) and os.remove(log))
         if yu and rc != 0:              # the precompiled header refused (C2859 / C1083 ..): the plain compile decides
             if os.path.exists(log):
                 os.remove(log)

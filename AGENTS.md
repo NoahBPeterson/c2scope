@@ -28,6 +28,9 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
   a large unit traces about as fast as a small one. `C2TRACE_FUNC=PAT` picks another function; `C2TRACE_FUNC=` (empty)
   logs every function (not symkeys: there, leave `--func` out).
 - Compiles are cached by content (source, includes, flags, compiler build). `CCACHE=0` bypasses the cache.
+- Another tool, or another c2force trial, on an unchanged source runs c2 alone: the front end's output is kept
+  (tools/fecache.py; a unit with 200 headers: about 1 s instead of 9). A changed header is noticed. So run the tools you
+  need on one state of the source before editing it. `C2_FECACHE=0` turns it off.
 - A tool prints `c2scope: this checkout is N commits behind the published version` on stderr when it is (GitHub is asked
   at most once a day, the note comes at most once an hour): tell your user, with the commands under it. Update between
   runs, not in the middle of one. `uv run tools/updatecheck.py` asks now; `C2SCOPE_NO_UPDATE_CHECK=1` turns it off.

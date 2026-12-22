@@ -8490,7 +8490,11 @@ def cheap_unit(a, src, cl, keep, inl_on, t_base, base_rows):
         return                  # (a replay of a file is one compile: nothing to save)
     if a.cheap not in ("auto", "pch", "trim", "pch+trim"):
         sys.exit("c2force: --cheap %s: auto, full, pch, trim or pch+trim" % a.cheap)
-    import c2fcheap
+    import c2fcheap, fecache
+    if a.cheap == "auto" and fecache.usable(cl):        # every trial after the first is c2 alone already; building and
+        print("# unit: full (the front end runs once for all compiles, tools/fecache.py; --cheap pch+trim, pch or trim "
+              "tries a cheaper unit)")                  # checking cheap units took a minute on a 200-header unit
+        return
     fname = a.func
     base_asm = os.path.join(keep, "base", os.path.splitext(os.path.basename(src))[0] + ".asm")
 
@@ -8655,7 +8659,8 @@ def _main(argv):
     ap.add_argument("--ltcg-conv", metavar="FILE", help="with --ltcg: `conv` lines (tools/convsearch.py's "
                     "work/conv/<module>.force) added to every compile's directives")
     ap.add_argument("--cheap", default="auto", metavar="MODE", help="how the derive's trial compiles are made "
-                    "(tools/c2fcheap.py, cheapunit.py): auto (default: the fastest cheap unit that reproduces the base "
+                    "(tools/c2fcheap.py, cheapunit.py): auto (default: the full unit where its front end's output is "
+                    "reused, tools/fecache.py; elsewhere the fastest cheap unit that reproduces the base "
                     "compile's code bytes, relocations and element names, else the full unit), full, pch (a precompiled "
                     "header of the text before the function), trim (definitions the function does not reach removed), "
                     "pch+trim. The result's own compile (KEEP/forced) is always the full unit")
