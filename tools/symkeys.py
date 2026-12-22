@@ -2536,7 +2536,16 @@ def sort_change(ops, newkey):
 
 def spelling(f, e):
     """The source change a frame edit of the function itself stands for, or None: the declaration order for swap: /
-    move:, a named local more or fewer for add: / sub:frame."""
+    move:, a named local more or fewer for add: / sub:frame. In a helper's body: how many locals it has and needs."""
+    parts = [re.match(r"^add:frame@([^#].*):(\d+)$", x) for x in e.split("|")]
+    if all(parts):
+        at = [find(f, m.group(1)) for m in parts]
+        inl = {re.sub(r"#\d+$", "", s.inl or "") for s in at}
+        if len(inl) == 1 and "" not in inl and len({m.group(2) for m in parts}) == 1:
+            n, own = int(parts[0].group(2)), [s for s in f.syms if s.inl == at[0].inl and s.cls == "frame" and s.phase != "opt"
+                                              and s.kind != 5 and s.name and "+" not in s.name and not s.name.startswith("$")]
+            return "`%s` with %d initialised local%s more: it has %d now, %d in total (parameters do not count)" % (
+                short(inl.pop() + "#1")[:-2], n, "" if n == 1 else "s", len(own), len(own) + n)
     if "|" in e:
         return None
     m = re.match(r"^(swap|move):(.+),(.+)$", e)

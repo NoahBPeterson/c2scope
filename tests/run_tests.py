@@ -3868,6 +3868,10 @@ int init(int a) { return a; }
 int table = init(3);
 int target(int a) { return VIA(a); }
 """
+    st = "int far_one(int a) { return a; }\nstatic int hidden(int a) { return a; }\nstatic int mid(int a) { return hidden(a); }\nint user(int a) { return mid(a); }\nint spare(int a) { return a; }\n"
+    p0, p1 = st.index("static int hidden"), st.index("static int mid")
+    check("cheapunit trim: a static target keeps a caller, up to one that is not static (cl drops it otherwise)",
+          [re.search(r"int (\w+)\(", st[a:b]).group(1) for a, b in cheapunit.trim_plan(st, p0, p1)], ["far_one", "spare"])
     lo = src.index("int target")
     cut = [src[a:b] for a, b in cheapunit.trim_plan(src, lo, len(src))]
     names = [n for n in ("first", "by_macro", "unused1", "from_ns", "unused2", "init") if any("int %s(" % n in c for c in cut)]

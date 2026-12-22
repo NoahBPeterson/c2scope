@@ -411,6 +411,20 @@ impl<'a> Model<'a> {
 
     /// spelling: the source change a frame edit of the function itself stands for.
     pub fn spelling(&self, e: &str) -> Option<String> {
+        static RP: OnceLock<Regex> = OnceLock::new();
+        let parts: Vec<_> = e.split('|').filter_map(|x| rx(&RP, r"^add:frame@([^#].*):(\d+)$").captures(x)).collect();
+        if parts.len() == e.split('|').count() {
+            let at: Vec<&Sym> = parts.iter().filter_map(|m| self.find(&m[1]).ok()).map(|i| &self.f.syms[i]).collect();
+            let helper = |x: &Sym| x.inl.as_deref().map_or("", |i| i.rfind('#').map_or(i, |k| &i[..k])).to_string();
+            if at.len() == parts.len() && !helper(at[0]).is_empty() && at.iter().all(|x| helper(x) == helper(at[0]))
+                && parts.iter().all(|m| m[2] == parts[0][2]) {
+                let n: usize = parts[0][2].parse().ok()?;
+                let own = self.f.syms.iter().filter(|x| x.inl == at[0].inl && x.cls == Cls::Frame && x.phase != "opt" && x.kind != 5
+                    && !x.name.is_empty() && !x.name.contains('+') && !x.name.starts_with('$')).count();
+                return Some(format!("`{}` with {} initialised local{} more: it has {} now, {} in total (parameters do not count)",
+                                    short(&helper(at[0])), n, if n == 1 { "" } else { "s" }, own, own + n));
+            }
+        }
         if e.contains('|') {
             return None;
         }

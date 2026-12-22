@@ -172,6 +172,20 @@ def _idents(text):
     return set(IDENT.findall(bare))
 
 
+def _callers_of_static(text, fns, lo, hi):
+    """{index in fns} of a function that uses the span's function when that one is `static`, and so on up to one that is not:
+    without them cl drops the function itself (Mount & Blade 0x487b00, `static NOINL void decode_utf8`)."""
+    out, at = set(), next((i for i, f in enumerate(fns) if f[2] < hi and f[4] > lo), None)
+    while at is not None and re.search(r"\bstatic\b", re.sub(r"//[^\n]*|/\*.*?\*/", " ", text[fns[at][2]:fns[at][3]], flags=re.S)):
+        name = re.compile(r"\b%s\b" % re.escape(fns[at][0]))
+        users = [i for i, f in enumerate(fns) if i != at and i not in out and name.search(text[f[3]:f[4]])]
+        if not users:
+            break
+        at = next((i for i in users if not re.search(r"\bstatic\b", text[fns[i][2]:fns[i][3]])), users[0])
+        out.add(at)
+    return out
+
+
 def trim_plan(text, lo, hi):
     """[(start, end)] of file-scope function definitions outside [lo, hi) that the span does not reach by name. Code
     that stays whatever the span is (functions in a namespace or class body, initialisers) must still compile, so what it
@@ -192,7 +206,9 @@ def trim_plan(text, lo, hi):
     macros = {}
     for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)((?:[^\n\\]|\\\r?\n|\\.)*)", text, re.M):
         macros.setdefault(m.group(1), set()).update(_idents(m.group(2)))
-    keep = set()
+    keep = _callers_of_static(text, fns, lo, hi)
+    for i in keep:
+        need |= _idents(text[fns[i][2]:fns[i][4]])
     changed = True
     while changed:
         changed = False
