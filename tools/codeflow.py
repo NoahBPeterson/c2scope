@@ -12,7 +12,7 @@ The expression algebra (sums, masks, widths, canonical compares) is judge.py's, 
 x86 and x64; a 64-bit constant is kept by its low 32 bits."""
 import os, re, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from judge import C, add, scale, neg, lin, op, is_c, canon_cond, CC_NEG, CC_SWAP, CC_ALIAS, ESP0, convention, M32
+from judge import C, add, scale, neg, lin, op, is_c, canon_cond, CC_NEG, CC_SWAP, CC_ALIAS, ESP0, convention, shape, M32
 
 sys.setrecursionlimit(max(20000, sys.getrecursionlimit()))
 MAXSIZE = 48                    # a larger expression gets a name of its own ("big"): sizes stay bounded
@@ -612,7 +612,7 @@ class _Analysis:
 
     def fcond(self, cc, a, b):
         cc = {"p": "ne", "np": "e"}.get(cc, cc)
-        if repr(a) > repr(b) and cc in CC_SWAP:
+        if shape(a) > shape(b) and cc in CC_SWAP:
             a, b, cc = b, a, CC_SWAP[cc]
         return ("cond", cc, "fcmp", a, b)
 
@@ -693,7 +693,7 @@ class _Analysis:
         if mn in ("mul", "div", "idiv"):
             a, b = self.get("eax"), self.val(ops[0])
             if mn == "mul":
-                lo, hi = op("mul", a, b), op("mulhu", *sorted((a, b), key=repr))
+                lo, hi = op("mul", a, b), op("mulhu", *sorted((a, b), key=shape))
             else:
                 lo, hi = op("sdiv" if mn == "idiv" else "udiv", a, b), op("smod" if mn == "idiv" else "umod", a, b)
             for f, v in (("eax", lo), ("edx", hi)):
@@ -767,7 +767,7 @@ class _Analysis:
             v = op("xor", a, C(M32))
         elif mn == "imul":
             if len(ops) == 1:
-                lo, hi = op("mul", self.get("eax"), a), op("mulhs", *sorted((self.get("eax"), a), key=repr))
+                lo, hi = op("mul", self.get("eax"), a), op("mulhs", *sorted((self.get("eax"), a), key=shape))
                 for f, v in (("eax", lo), ("edx", hi)):
                     v = s.regs[f] = self.box(v)
                     self.blk.vals.append((v, self.at, f))
