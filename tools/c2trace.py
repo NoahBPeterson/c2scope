@@ -1029,6 +1029,7 @@ static void dumpg(DWORD t) {
  *     fpoint <hook id> <gr loc> <best loc> [<best loc>..]   loc: a register (ebx), a stack word (s4) or [reg+-off]
  *                                                           (ebp-4); the first best loc is read, every one is written
  *     set regavail <VA>                                     _regAvail[9] (1 = usable this function)
+ *     set ebpok <VA>                                        a build without _regAvail: 0 when ebp is the frame pointer
  * At the hook (after ChoosePhysReg's pick loop, before gr.color is written) REG replaces the pick when it is legal:
  * the same register class as the pick, not reserved (esp, or _regAvail[REG] == 0: ebx / ebp taken by the
  * function's convention or frame), a byte form when the web needs one (GLOBREG.fl5 & 0x80: not esi / edi / ebp),
@@ -1044,6 +1045,8 @@ static int FHOOKID = -1, FHOOK = -1; static int nfbest;
 typedef struct { int kind; int reg; int off; } FLoc;      /* kind 0 register (regn index), 1 stack word, 2 [reg+off] */
 static FLoc fgr, fbest[4];
 static DWORD REGAVAIL;
+static DWORD EBPOK;            /* `set ebpok <VA>`: 1 when this function may allocate ebp (12.00.8966 has no _regAvail[]:
+                                * OrderGlobregs takes ebp out of the usable set when this word is 0, an ebp frame) */
 static const char *fregname(int r) {
     static const char *n[9] = { "noreg", "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
     static char x[8];
@@ -1279,6 +1282,7 @@ static void force_reg(Regs *r, DWORD *stk) {
         else if (d->reg == 5) why = "reserved (esp)";
         else if (fclass(d->reg) == 0 && REGAVAIL && !rd(REGAVAIL + delta + 4 * d->reg))
             why = "reserved (not available in this function: ebx kept for the aligned frame / EH, or ebp the frame pointer)";
+        else if (d->reg == 6 && EBPOK && !rd(EBPOK + delta)) why = "reserved (ebp is this function's frame pointer)";
         else if ((fl5 & 0x80) && (d->reg == 6 || d->reg == 7 || d->reg == 8)) why = "byte (the web needs a byte register: eax ebx ecx edx only)";
         else if (favail(gr, d->reg) != 1) why = "interferes (not in the web's avail set: a coloured neighbour, a call or a fixed register holds it)";
         if (why) {
@@ -1590,6 +1594,11 @@ static int FS_CAP, FS_FLAGS, FS_ALLOCA, FS_NOHOME, FS_COOKIE, FS_GSCOPY;
 /* the colour record (`fcol`): its size and the offset of its /GS byte (13.10: 0x1c, +0x18; 13.00.9466: 0x18, none = -1);
  * FS_COOKIE 0: the build's FUNC has no cookie field force_slot reads (13.00.9466: its packer has no /GS rule) */
 static int FS_CSZ = 0x1c, FS_CGS = 0x18;
+/* 12.00.8966: neither SYM nor colour has an alignment; its offset loop aligns by size (10703f7b: 1 byte not at all, 2
+ * bytes to 2, else to _DefaultAlign, `set fs_dalign <VA>`), and in a function whose stack c2 aligns (FUNC+flags &
+ * `set fs_dbl8 <mask>`) a colour with a double (type 4008) to 8. */
+static DWORD FS_DALIGN = 0, FS_DBL8 = 0;
+static long fsalign(long size) { long d = (long)rd(FS_DALIGN + delta); return size == 1 ? 1 : size == 2 ? 2 : d > 0 ? d : 4; }
 #define FSCOLGS(col, j) (FS_CGS >= 0 && rb((col) + FS_CSZ * (j) + FS_CGS))
 static int fsbit(DWORD sbv, int n) {            /* bit n of an SBV (14.00/15.00 64-bit nodes, 13.10 32-bit) */
     DWORD x = sbv ? rd(sbv) : 0; int k = 0;
@@ -1770,6 +1779,8 @@ static void force_slot(Regs *r, DWORD *stk) {
             cap = (func && FS_CAP) ? (long)rd(func + FS_CAP) : 0;
             if (!cap) cap = 4;
             if (a > cap) a = cap;
+            if (FS_DALIGN)
+                a = func && (rd(func + FS_FLAGS) & FS_DBL8) && (rd(sym + 0x10) & 0xffff) == 0x4008 ? 8 : fsalign(esz);
             if (d->off % a) {
                 _snprintf(wb, sizeof wb, "align (offset %ld is not a multiple of %ld, the packer's alignment for it)", d->off, a);
                 wb[sizeof wb - 1] = 0; w = wb;
@@ -1929,7 +1940,7 @@ static void force_colours(Regs *r, DWORD *stk) {
     } else {
     nel = (int)fsNEL(); n2s = fsN2S(); col = fsCOL(); ncol = (int)fsNCOL();
     npar = (int)rd(FK_NPAR + delta); func = fsFUNC();
-    ebpf = FS_STEP_INV ? (long)*flocp(&fkstep, r, stk) != 0 : (long)*flocp(&fkstep, r, stk) == 1;   /* the offset loop's step: +1 EBP frame (colour 0 nearest ebp), -1 ESP (or inverted bEbp in VC6) */
+    ebpf = FS_STEP_INV ? (long)*flocp(&fkstep, r, stk) == 0 : (long)*flocp(&fkstep, r, stk) == 1;   /* the offset loop's step: +1 EBP frame (colour 0 nearest ebp), -1 ESP; VC6 (fs_step_inv): bEsp, 0 = EBP frame */
     }
     if (nel <= 0 || nel > 100000 || !n2s || !col || ncol <= 0 || ncol > 100000 || npar < 0 || npar > ncol) return;
     for (j = 0; j < ncol; j++) if (FSCOLGS(col, j)) gs = 1;
@@ -1958,8 +1969,9 @@ static void force_colours(Regs *r, DWORD *stk) {
             long a, cap, sz;
             int c = fkcolour(d->var[0], nel, n2s, col, ncol, why, sizeof why);
             if (c < 0) { out("# c2force %d refused %s cwidth %s: %s\n", d->n, fn, d->var[0], why); continue; }
-            if (FS_CSZ < 0x18) { out("# c2force %d refused %s cwidth %s colour %d: unsupported (no colour alignment field in this build)\n", d->n, fn, d->var[0], c); continue; }
-            a = (long)rd(col + FS_CSZ * c + 0x14); sz = (long)rd(col + FS_CSZ * c + 8);
+            if (FS_CSZ < 0x18 && !FS_DALIGN) { out("# c2force %d refused %s cwidth %s colour %d: unsupported (no colour alignment field in this build)\n", d->n, fn, d->var[0], c); continue; }
+            sz = (long)rd(col + FS_CSZ * c + 8);
+            a = FS_CSZ < 0x18 ? fsalign(sz) : (long)rd(col + FS_CSZ * c + 0x14);
             cap = (func && FS_CAP) ? (long)rd(func + FS_CAP) : 0;
             if (!cap) cap = defcap;
             if (c < npar && FK64) _snprintf(why, sizeof why, "param (colour %d is parameter home p%d: homes are never reordered or widened)", c, c);
@@ -1970,7 +1982,8 @@ static void force_colours(Regs *r, DWORD *stk) {
             else if (d->w > cap) _snprintf(why, sizeof why, "align (%ld is above the function's alignment cap %ld)", d->w, cap);
             if (why[0]) { out("# c2force %d refused %s cwidth %s colour %d size %ld align %ld: %s\n", d->n, fn, d->var[0], c, sz, a, why); continue; }
             if (d->w == a) { out("# c2force %d same %s cwidth %s colour %d size %ld align %ld\n", d->n, fn, d->var[0], c, sz, a); continue; }
-            *(DWORD *)(col + FS_CSZ * c + 0x14) = (DWORD)d->w;
+            if (FS_CSZ < 0x18) *(DWORD *)(col + FS_CSZ * c + 8) = (DWORD)((sz + d->w - 1) & ~(d->w - 1));   /* the size is the alignment */
+            else *(DWORD *)(col + FS_CSZ * c + 0x14) = (DWORD)d->w;
             out("# c2force %d applied %s cwidth %s colour %d size %ld align %ld -> %ld\n", d->n, fn, d->var[0], c, sz, a, d->w);
             continue;
         }
@@ -2381,9 +2394,10 @@ static DWORD FQ_READY, FQ_ENTRY, FQ_EXIT; static int FQ_LEX, FQ_UNIT, FQ_FL;
 static int FQ_TLS = 0, FQ_TUP = 0x1c;  /* `fqtls 1` (17.00): READY / ENTRY / EXIT are TLS offsets, the unit is chosen
                                         * at the issue (so an x87 node is told by its tuple's opcode name, f..) */
 static DWORD fqg(DWORD x) { return FQ_TLS ? rd(tlsblock() + x) : rd(x + delta); }
+static int FQ_UNIT_MASK = 0xff;
 static int fqisx87(DWORD node) {
     DWORD t, p = 0, op; char nm[24];
-    if (!FQ_TLS) return (rd(node + FQ_UNIT) & 0xff) == 2;
+    if (!FQ_TLS) return (rd(node + FQ_UNIT) & FQ_UNIT_MASK & 0xff) == 2;   /* 12.00.8966 packs flags in the same byte */
     t = rd(node + FQ_TUP); op = t ? rd(t + LOP) & 0xffff : 0;
     if (op <= 0 || op >= OPCOUNT || !OPNAME) return 0;
     readd(OPNAME + delta + 4 * op, &p);
@@ -2391,7 +2405,7 @@ static int fqisx87(DWORD node) {
     return (nm[0] == '_' ? nm[1] : nm[0]) == 'f' && strcmp(nm, "flat");
 }
 static DWORD FQ_BAD, FQ_SPEED, FQ_LAST, FQ_BUSY; static int FQ_BADKIND = -1, fqnbusy, fqhasunit;
-static int FQ_ISSUED_BIT = 0x10, FQ_UNIT_MASK = 0xff, FQ_PICK_REG = 0;
+static int FQ_ISSUED_BIT = 0x10, FQ_PICK_REG = 0;
 static FLoc fqunit, fqbusy[2];
 static char fqfunc[1024];
 static void foload(char *line, int n) {           /* order|hold FUNC R L1 < L2 [< ..] */
@@ -5660,7 +5674,7 @@ static void force_scratch(Regs *r, DWORD *stk) {
         rs = fcsym(d->reg);
         if (!rs) w = "layout (_RegSym not found as read: wrong build offsets?)";
         else if (!((ty >> 12) == 1 || (ty >> 12) == 2 || (ty >> 12) == 6)) w = "class (not an integer temp)";
-        else if (d->reg == 5 || (FC_AVAIL && !rd(FC_AVAIL + delta + 4 * d->reg))) w = "reserved (esp, or not in regAvail: ebx / ebp taken by the function)";
+        else if (d->reg == 5 || (FC_AVAIL && !rd(FC_AVAIL + delta + 4 * d->reg)) || (d->reg == 6 && EBPOK && !rd(EBPOK + delta))) w = "reserved (esp, or not in regAvail: ebx / ebp taken by the function)";
         else if ((rb(tmp + 5) & 0x80) && d->reg >= 6) w = "byte (a byte temp: eax ecx edx ebx only)";
         else if (hold) {
             who[0] = 0;
@@ -6530,6 +6544,8 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "fs_index")) FS_INDEX = (int)v;
     else if (!strcmp(nm, "fs_onext")) FS_ONEXT = (int)v;
     else if (!strcmp(nm, "fs_acode")) FS_ACODE = (int)v;
+    else if (!strcmp(nm, "fs_dalign")) FS_DALIGN = v;
+    else if (!strcmp(nm, "fs_dbl8")) FS_DBL8 = v;
     else if (!strcmp(nm, "fs_nohome_mask")) FS_NOHOME_MASK = (int)v;
     else if (!strcmp(nm, "fs_step_inv")) FS_STEP_INV = (int)v;
     else if (!strcmp(nm, "fc_pref")) FC_PREF = (int)v;
@@ -6543,6 +6559,7 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "fxtups")) FXTUPS = v;             /* NColor: the tuples by number (TLS): constants' k<value> */          /* c2force on 17.00 x86: force_ncol's register families */
     else if (!strcmp(nm, "fxwebs")) FXWEBS = v;
     else if (!strcmp(nm, "fxwebsz")) FXWEBSZ = (int)v;
+    else if (!strcmp(nm, "ebpok")) EBPOK = v;            /* c2force: ebp allocatable (12.00.8966) */
     else if (!strcmp(nm, "regavail")) REGAVAIL = v;      /* c2force: _regAvail[9] */
     else if (!strcmp(nm, "ilpas")) { ILPAS = (int)v; out("# ilpas %x\n", ILPAS); }   /* marker: this DLL knows it */
     else if (!strcmp(nm, "pasdump")) { PASDUMP = (int)v; out("# pasdump %x\n", PASDUMP); }
@@ -7572,8 +7589,15 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             for q in range(0, len(pk), 2):
                 f.write("poke32 %s %s\n" % (pk[q], pk[q + 1]))
         counts_cfg = False
+        taken = {}
         for k, h in enumerate(hooks):
             n, ins = steal_len(img, h["va"])
+            # two hooks on the same bytes: the second one would displace the first one's jmp, and c2 crashes (C1001)
+            for va, (sz, nm) in taken.items():
+                if va < h["va"] + n and h["va"] < va + sz:
+                    raise SystemExit("hooks %s (%08x) and %s (%08x) displace the same bytes: move one of them (build table)"
+                                     % (nm, va, h["name"], h["va"]))
+            taken[h["va"]] = (n, h["name"])
             f.write("# %s\nhook %d %x %d %d\n" % (h["name"], k, h["va"] - img.base, n, int(h["entry"] and (exit_all or bool(h["x"])))))
             if any(kind for _, kind, _, _ in ins):
                 f.writelines("i %d %d %d %x\n" % t for t in ins)

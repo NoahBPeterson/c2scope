@@ -991,7 +991,7 @@
    "splice": "1075d1dc=s3>0x1c>0x14>0x18$,s3>0x10/xeax",
    "getinl": "1075ceda=ecx>4>0x1c>0x14>0x18$,ecx>4>0x10/xeax",
    "read": "1073426e/xeax",
-   "opt": "1071d3dd=ecx>0>0x18$,ecx>0x24",
+   "opt": "1071d3dd=ecx>0>0x18$",
    "gc": "1071ce7b",
    "hshwalk": "107338f0/xeax",
    "hshasg": "107224d5/xeax",
@@ -1026,11 +1026,11 @@
    "107479fd=esi,esi>0x38,eax"
   ],
   "sched": [
-   "@Schedule@8=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
+   "@Schedule@8=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
    "@SchSchedGraph@4=g107b1b60>0,g107b1a40>0,g107b1a48>0,g107c45a0>0,g107b1a08>0,g107b1b5c>0,g107b1a04>0",
    "@SchAddToReadyList@4=ecx>0x1c,ecx>0x28,ecx>0x34,ecx>0x20,ecx>0x3c,ecx>0x30,g107b1b60>0,ecx>0x38,ecx>0x1c>4,ecx>0x1c>8,ecx>0x24,ecx>0x1c>0xc>4",
    "@SchSelectInstrs@4=g107b1b60>0/xeax,g107b1b60>0,g107b1b74>0>0x1c,g107b1b78>0>0x1c,g107b1b7c>0>0x1c",
-   "@MdmSuperHack@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
+   "@MdmSuperHack@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
    "10714faa=esi>0x1c,eax>0xc>0x1c,eax>0x14,eax>0x10,esi>0x38",
    "107150d4=edi>8>0x1c,edi>0xc>0x1c,edi>0x14"
   ],
@@ -1038,7 +1038,7 @@
    "@RegSimpleAssign@4=g107c44bc>0>0>0x18$,g107c45a0>0",
    "@RegAssign@8=ecx>0x18>0x1c,g107b1418>0>0~107bbce8$,edx,edx!,ecx>0x18,ecx>8,ecx>0x18>4,ecx>0x18>0x2c>0x1c,g107b12e8#9,g107b12e8#9,g107b1418>0>0/xeax>0x1c~107bbce8$,esi>0x18>0x2c>0x1c~107bbce8$,eax>0x1c,g107b1418>0>0,esi>0x18>0x2c>0x1c",
    "@CmdSetNextPos@8=edx,ecx",
-   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
+   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
    "@RegResetRegMap@4=ecx>0x14",
    "@RegSpill@12",
    "@RegFixConflict@8=edx",
@@ -1056,7 +1056,7 @@
    "@Spillcosts@12=ecx,edx,s1"
   ],
   "regs": [
-   "@Color@4=g107c44bc>0>0>0x18$,g107c44bc>0>0x24,g107c44bc>0>8>0>0x1c%+",
+   "@Color@4=g107c44bc>0>0>0x18$,g107c44bc>0>0x24,g107c44bc>0>8>0>0x1c%",
    "@OrderGlobregs@12=edx",
    "107314e2=ecx,ecx>0xc,ecx>0x40,ecx>0x24,ecx>0x44,ecx>0x1c,ecx>0>0x1c,ecx>0>4,ecx>0>0>0x18$,edi",
    "@ChoosePhysReg@12=ecx/xesi,esi>0x10>0x1c~107bbce8$",
@@ -1176,7 +1176,7 @@
    "@RegSimpleAssign@4=g107c44bc>0>0>0x18$",
    "@RegAssign@8=ecx>0x18>0x1c,g107b1418>0>0~107bbce8$,edx,edx!/xeax>0x1c~107bbce8$,esi>0x18>0x2c>0x1c~107bbce8$",
    "@CmdSetNextPos@8=edx",
-   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+"
+   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%"
   ]
  },
  "opnames": {
@@ -1306,7 +1306,10 @@
   "enterload": "264",
   "last": "247"
  },
- "regs_imm": false,
+ "regs_imm": {
+  "pay": "0x14",
+  "name": "0x18"
+ },
  "slots": {
   "sbv": {
    "bits": 32,
@@ -1339,13 +1342,13 @@
   "noinline": "the VC6 front end has no __declspec(noinline)",
   "x87view": "the x87 view (c2x87 / x87 snapshot key) is not ported to 13.00.9044",
   "pieces": "regs --pieces is not ported to 13.00.9044",
-  "regs_imm": "immediate candidates in regs are not ported to 13.00.9044",
   "merges": "merges.py has no 13.00.9044 events",
   "loadcse": "loadcse needs the PAS-index dump (GdfInsertArtificialAssigns), not mapped for 13.00.9044",
   "probe:misc.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
   "probe:opt.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
   "probe:regalloc.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
-  "probe:regalloc_cost.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)"
+  "probe:regalloc_cost.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
+  "loopheads": "c2loops has no 13.00.9044 loop-head sites; it pads loop heads only under /G6, never by default"
  },
  "sched_hwt": [
   -1,

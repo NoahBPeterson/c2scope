@@ -6053,7 +6053,8 @@ def hookchk_more(build):
                 probs.append("sched_pick: the busy table %s is not read in the 0x40 bytes before %x" % (q["busy"], at))
         if kind == "elem":                            # colorElemental, after its first instructions: the colour loop
             fn_ = list(md.disasm(img[at - base:at - base + 0x30], at))   # reads the colour count and the colours below
-            if not any("[0x%x]" % int(fp["ncolours"], 16) in i.op_str for i in fn_[:8]):
+            back = md.disasm(img[at - 5 - base:at - base], at - 5)      # 12.00.8966: the count is read just before `at`
+            if not any("[0x%x]" % int(fp["ncolours"], 16) in i.op_str for i in list(back) + fn_[:8]):
                 probs.append("elem: %x: the colour count %s is not read within 8 instructions (not colorElemental?)" % (
                     at, fp["ncolours"]))
             k2, n2 = 0, 0

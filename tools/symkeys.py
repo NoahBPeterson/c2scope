@@ -130,6 +130,9 @@ HOOKS = {
     # then each one's second-source base key, for member operands (memory leaves) and subtrees over them
 }
 HOOKS = c2trace.c2build.hooks("symkeys", HOOKS)
+# 12.00.8966 has no GetInlinee: its inliner calls RdrReadProc itself; the return address of that call (hooks.symkeys.read
+# logs the callee's name, the call's line and the return address)
+INL_RET = int(c2trace.c2build.get("symkeys_inl_ret", "0"), 16)
 SORT_RET = int(c2trace.c2build.get("symkeys_sort_ret", "10bb6632"), 16)   # return address of that call
 # creators that only forward: {function name or start VA: stack words from its return address to its caller's}
 SKIP = c2trace.c2build.get("symkeys_skip", {
@@ -271,6 +274,7 @@ def _parse(lines, img):
     uvar = []             # open SymMakeUserVar frames: (name, ssr)
     equiv = []            # open SymNewEquiv frames: (base ptr, off)
     inl = []              # open inline expansions: [name, id]
+    rd_inl = []           # INL_RET: per open RdrReadProc, whether the inliner called it
     nread = 0
     sorts, nopt, lastsort = [], 0, None
     wrec = {}             # tuple pointer -> its latest OptLeftWeightTree record in this pass (_wt_record)
@@ -318,6 +322,7 @@ def _parse(lines, img):
             f.order = lno
             funcs.append(f)
             live, bykey, stack, uvar, equiv, inl, nread = {}, {}, [], [], [], [], 0
+            rd_inl = []
             sorts, nopt, lastsort = [], 0, None
             wrec = {}
             bykeys = {}
@@ -398,7 +403,17 @@ def _parse(lines, img):
                 inl.pop()
                 ev.append(("inl-" if hk == "getinl" else "spl-",))
         elif hk == "read":
+            if INL_RET and ent:
+                rd_inl.append(len(v) > 2 and v[2] != "?" and (int(v[2], 16) - delta[0]) & 0xffffffff == INL_RET)
+                if rd_inl[-1]:                      # 12.00.8966: the inliner's own call of the reader reads an inlinee
+                    nm = _str(v[0]) or "?"
+                    counts[nm] = counts.get(nm, 0) + 1
+                    inl.append([nm, counts[nm]])
+                    ev.append(("inl+", nm, counts[nm], int(v[1], 16) & 0xffff if v[1] != "?" else 0))
             ev.append(("mark", "read" if ent else "read-end"))
+            if INL_RET and not ent and rd_inl and rd_inl.pop() and inl:
+                inl.pop()
+                ev.append(("inl-",))
         elif hk == "opt":
             if f.name is None:
                 f.name = _str(v[0])

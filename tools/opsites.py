@@ -1152,12 +1152,14 @@ def _node_reg():
 
 def il_passes():
     """(codegen pass, lowered pass, final pass) hook names of this build's IL dump: the IL at the entry of
-    dop2_Codegen, of the pass after it (dop2_PostLowerPreRegAllocGlobalOpts: the tuples just lowered, before
+    dop2_Codegen (12.00.8966: Lower), of the pass after it (dop2_PostLowerPreRegAllocGlobalOpts: the tuples just lowered, before
     any optimisation or register allocation of the machine instructions) and of EncEmitFunc."""
     import c2il
     names = list(c2il.DEFAULT)
     final = next((n for n in names if "EncEmitFunc" in n), names[-1])
     cg = next((n for n in names if re.search(r"dop2_Codegen@", n)), None)
+    if cg is None and "@Lower@4" in (c2trace.c2build.get("functions") or {}):
+        cg = "@Lower@4"               # 12.00.8966: no dop2_Codegen of its own; Lower is the first pass of code generation
     low = next((n for n in names if re.search(r"dop2_PostLower", n)), None)
     return cg, low, final
 

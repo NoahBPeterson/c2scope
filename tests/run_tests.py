@@ -105,7 +105,10 @@ check("il: 7 calls (3 use, take, InterlockedIncrement, D ctor and dtor)", int(m.
 
 ssnap = os.path.join(tempfile.mkdtemp(), "eA_scratch.json")
 out = tool("scratch", DATA, "--func", "?eA@@", "--why", "--export", ssnap, *FLAGS)
-m = re.search(r"^\s+1\s+eax>edx\s+-\s+ROT\s+ecx\s+ecx,edx\s+\S+\s+\[eax busy phys\]", out, re.M)
+# (12.00.8966: RegAssignSrcs 107384c2 clears _RegMap[reg] at every use of a coloured value, not only its last, so eax is
+# not busy there: RegBuildGlobalConflict's set refuses it)
+_eax = "eax conflict" if _c2b.name() == "12.00.8966" else "eax busy phys"
+m = re.search(r"^\s+1\s+eax>edx\s+-\s+ROT\s+ecx\s+ecx,edx\s+\S+\s+\[%s\]" % _eax, out, re.M)
 check("scratch --why: pick 1 skips eax (held by a coloured value), cursor -> edx", bool(m), True)
 r = subprocess.run([rasim, "scratch", ssnap], capture_output=True, text=True).stdout
 m = re.search(r"scratch: (\d+) of (\d+) integer picks predicted .*cursor right at (\d+) of \d+; (\d+) not modelled", r)
@@ -260,13 +263,16 @@ int f3(unsigned char *p, int n, int k) { unsigned char a=p[0],b=p[1],c=p[2],d=p[
     check("rasim check --predict: 9 rounds of byte-register code: list head, branch, spill/defer, register, no-reg sets, "
           "cut sets, split rounds, SpillObvious", m.groups() if m else None,
           ("34/34", "34/34", "24/24", "10/10", "2/2", "3/3", "5/5", "46/46") if BUILD == "13.00.9044" else
+          # every column n/n: rasim's decision is the traced one each time (12.00 makes other candidates, so n differs)
+          ("39/39", "39/39", "28/28", "11/11", "1/1", "4/4", "5/5", "53/53") if BUILD == "12.00.8966" else
           ("34/34", "34/34", "24/24", "10/10", "4/4", "4/4", "8/8", "44/44" if c2build.v13(BUILD) else "45/45"))
     m = re.search(r"state: (\d+) places", r)
     check("rasim check --predict: the model's records never differ from c2's", m.group(1) if m else None, "0")
     m = re.search(r"record numbers .*?: (\d+) of (\d+) records .*\n.*ascending number: (\S+); enterloads at one place in "
                   r"ascending piece number: (\S+)", r)
     check("rasim check --predict: every piece's record number (LIFO free list), parent order, reload order (f3)",
-          m.groups() if m else None, ("26", "26", "1/1", "2/2") if BUILD == "13.00.9044" else ("28", "28", "3/3", "4/4"))
+          m.groups() if m else None, ("26", "26", "1/1", "2/2") if BUILD == "13.00.9044" else
+          ("31", "31", "1/1", "2/2") if BUILD == "12.00.8966" else ("28", "28", "3/3", "4/4"))
     # the reload order after a loop follows the record numbers, which a dead mention of y moves (regalloc.md 3.6.9)
     SN = os.path.join(HERE, "tests", "data", "splitnum.c")
     order = {}
@@ -420,9 +426,9 @@ def symkeys_tests():
           int(ka.get("_tB", 99)) < int(ka.get("_tA", 0)), True)
     out = symkeys("keys", SK, *FLAGS)
     rep = re.findall(r"replay: (\d+)/(\d+) keys reproduced", out)
-    # (13.00.9044: VC6's front end emits no body for the unreferenced inline functions, so 6 functions, not 10)
+    # (13.00.9044, 12.00.8966: VC6's front end emits no body for the unreferenced inline functions, so 6 functions, not 10)
     check("symkeys: the allocator replay reproduces every traced key (all functions)",
-          (len(rep) >= (6 if BUILD == "13.00.9044" else 8), all(a == b for a, b in rep)), (True, True))
+          (len(rep) >= (6 if BUILD in ("13.00.9044", "12.00.8966") else 8), all(a == b for a, b in rep)), (True, True))
     out = symkeys("sites", SK, "--func", "kx87", "--pass", "2", *FLAGS)
     check("symkeys sites: [p+0] (p key 3: hash 0x6000+d) is loaded before s (key 1)",
           bool(re.search(r"1st .*h60[0-9a-f]{2}\n\s+2nd .*_s \(?key 1", out)), True)
@@ -646,11 +652,14 @@ def symkeys_hash_tests():
     d = {k: tuple(c.get(x, 0) - b.get(x, 0) for x in ("walk", "assign", "later")) for k, c in cnt.items()}
     check("symkeys hash: per construct (walk, assignment tail, later) against hb",
           [d.get(k) for k in ("hparen1", "hparen3", "hnoparen", "hleaf", "hcast", "hflag", "hdbl")],
-          [(1, 0, 0), (3, 0, 0), (-2, 0, 0), (1 if BUILD.startswith("13.00") else 0, 0, 0), (1, 0, 0), (1, 2, 1),
-           (3, 0, 0) if BUILD.startswith(("13.10", "13.00")) else (1, 0, 0)])   # 9044 / 9466: the VC6 / VC7.0 front
+          [(1, 0, 0), (3, 0, 0), (-2, 0, 0), (1 if BUILD.startswith(("13.00", "12.00")) else 0, 0, 0), (1, 0, 0),
+           (1, 2, 0 if BUILD.startswith("12.00") else 1),
+           (3, 0, 0) if BUILD.startswith(("13.10", "13.00", "12.00")) else (1, 0, 0)])   # 9044 / 9466: the VC6 / VC7.0 front
     check("symkeys hash: walk / assign / later counts of hb",                                # end parenthesises a load
           tuple(b.get(x, 0) for x in ("walk", "assign", "later")),
-          (51, 4, 6) if BUILD.startswith(("13.10", "13.00")) else (65, 4, 6))
+          # (12.00: fewer passes after the assignment tail number values again; every key of hb is replayed, so none is
+          # missed: `keys --func hb` prints 305/305)
+          (50, 4, 2) if BUILD.startswith("12.00") else (51, 4, 6) if BUILD.startswith(("13.10", "13.00")) else (65, 4, 6))
     ranks = [sorted(v) for v in hs.values() if v]
     check("symkeys hash: key mod 32 = rank among the function's hash temps (own blocks of 32, no reuse in class)",
           (len(ranks) >= 8, all(key % 32 == i % 32 for r in ranks for i, (_, key) in enumerate(r))), (True, True))
@@ -3078,6 +3087,9 @@ def loopheads_tests():
     """T36: `c2trace.py loopheads` (tools/c2loops.py, layout.md 6a): where a label's loop-head flag is set, moved and
     lost on every x86 build, AlignmentWins' answer, the offset-or-flag verdict against an original, the spelling
     search. tests/data/loopheads.cpp."""
+    if lacking("loopheads"):
+        skip("loopheads (7 checks)", lacking("loopheads"))
+        return
     src = os.path.join(HERE, "tests", "data", "loopheads.cpp")
     d = tempfile.mkdtemp()
     out = tool("loopheads", src, "--keep", os.path.join(d, "k"), "--", "/TP", "/O2")
@@ -4350,9 +4362,9 @@ def untraced_tests():
     asm = os.path.join(k, "twoaddr.asm")
     lst = tsweep.listing_instrs(asm, "_addsum")
     rows = [list(x) for x in zip(lst.addrs, (dd[0] for dd in lst.decoded), (dd[1] for dd in lst.decoded))]
-    # 9044 sets the cdecl cleanup `add esp, 4` between the call and the sum; 14.00 / 13.10 / 15.00 have the sum
+    # 9044 and 8966 set the cdecl cleanup `add esp, 4` between the call and the sum; 14.00 / 13.10 / 15.00 have the sum
     # right after the call (or a mov). The sum is the same commutative two-address op either way: `add eax, esi`.
-    prev = ("call", "mov", "add") if BUILD == "13.00.9044" else ("call", "mov")
+    prev = ("call", "mov", "add") if BUILD in ("13.00.9044", "12.00.8966") else ("call", "mov")
     for i, (o, mn, ops) in enumerate(rows):
         mm = re.fullmatch(r"(e\w\w), (e\w\w)", ops)
         if mn == "add" and mm and i and rows[i - 1][1] in prev:

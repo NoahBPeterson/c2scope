@@ -138,7 +138,7 @@ def build_info():
     hooks = _add_adj_hooks(c2build.name(), hooks, roles)
     return dict(name=c2build.name(), hooks=hooks, roles=roles, sbv=s["sbv"], v13=s.get("v13", False),
                 sym=s.get("sym", SYM9), sorted=s.get("sorted"), gsbit=s.get("gsbit"), gs_join_probe=s.get("gs_join_probe"),
-                besp=s.get("besp", False), rules={k: s.get(k, v) for k, v in RULES.items()})
+                besp=s.get("besp", False), dbl8=s.get("dbl8", "0"), rules={k: s.get(k, v) for k, v in RULES.items()})
 
 
 def expand(h, sbv, sym=SYM9):
@@ -304,6 +304,13 @@ def parse(log, info):
                                    gs=bool((d.get("gsopt") or 0) & (info.get("gsbit") or 0) and d.get("pad")),
                                    gscopies=bool((d.get("fflags") or 0) & 1), alloc=s32(d.get("alloc")),
                                    cap=d.get("cap"), dalign=d.get("dalign"))
+                if not ebp and (d.get("dflags") or 0) & int(info.get("dbl8", "0"), 16):
+                    # 12.00.8966: a function whose stack c2 aligns to 8 (`and esp, -8`): the ESP offset loop gives a
+                    # colour with a double in it alignment 8 (1074bc70 -> 10793d52), the others _DefaultAlign
+                    F["sorted"]["cap"] = 8
+                    for x in F["elems"].values():
+                        if x.get("ty") == 0x4008 and not x.get("param"):
+                            x["align"] = 4                  # an alignment code: 1 << (4 - 1)
             elif info["v13"]:
                 n, T, ebp, npar, pad, fflags, adj, gsopt, alloc, cap, dalign = v[:11]
                 F["sorted"] = dict(ncol=n, T=T, ebp=ebp, nparams=npar, arraypad=pad, fflags=fflags, ebpadj=s32(adj),
@@ -322,6 +329,8 @@ def parse(log, info):
             col = dict(c=v[0], base=s32(v[1]), members=[])
             F["cols"].append(col)
         elif role in ("mem", "mem2"):
+            if role == "mem2" and len(v) > 4 and (v[4] or 0) & 0xff != 4:
+                v[2] = v[3]                         # a compiler temporary: no name record, its offset is in the SYM
             if col is not None:
                 col["members"].append((v[1], s32(v[2])))
     return funcs

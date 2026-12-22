@@ -13,8 +13,20 @@ def _c2force(*args):
     return r.stdout + r.stderr
 
 
+def _to_end(ins):
+    """The instructions up to the function's last ret: the first one no earlier jump goes past (cl 12.00 copies a short
+    epilogue, so its first ret is often not the last)."""
+    far = 0
+    for i in ins:
+        yield i
+        if i.mnemonic[0] == "j" and i.op_str.startswith("0x"):
+            far = max(far, int(i.op_str, 16))
+        if i.mnemonic == "ret" and far <= i.address:
+            return
+
+
 def _orig_listing(obj, sym, path):
-    """A forced object's function as an --asm-vs listing (capstone, up to its ret): the 'original' of a derive probe."""
+    """A forced object's function as an --asm-vs listing (capstone, to its end): the 'original' of a derive probe."""
     import capstone as _cs
     _sys.path.insert(0, os.path.join(HERE, "tools"))
     import coff as _coff
@@ -22,10 +34,8 @@ def _orig_listing(obj, sym, path):
     si, off = syms[sym]
     md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
     with open(path, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     return path
 
 
@@ -44,6 +54,11 @@ def _dirs(out):
     return d
 
 
+# cl 12.00 (VC6 SP5) keeps no register for sum's i and a (the loop counts a copy of n down), so its lines name other webs
+V6 = c2build.name() == "12.00.8966"
+NOGS = "VC6's cl has no /GS (warning D4002, the option is ignored): no buffer, no cookie"
+
+
 def c2force_tests():
     import glob as _glob
     out = _c2force("--hookchk")
@@ -58,17 +73,36 @@ def c2force_tests():
         return
     src = os.path.join(HERE, "tests", "data", "c2force", "force.c")
     drv = os.path.join(HERE, "tests", "data", "c2force", "driver.c")
-    out = _c2force(src, "--func", "sum", "--force", "reg:i=esi", "--force", "reg:a=eax", "--force", "reg:n=xmm0",
-                   "--force", "reg:t=esp", "--force", "reg:k=ebx", "--force", "reg:zz=ebx", "--run", drv)
-    check("c2force sum: i=esi applied; a=eax interferes, n=xmm0 class, t=esp reserved; k, zz not reached",
-          _dirs(out), {"i=esi": "applied", "a=eax": "REFUSED interferes", "n=xmm0": "REFUSED class",
-                       "t=esp": "REFUSED reserved", "k=ebx": "not reached", "zz=ebx": "not reached"})
-    check("c2force sum: a's eax is held by the coloured neighbour t132",
-          bool(_re.search(r"reg a .* interferes: t132 holds it", out)), True)
-    m = _re.search(r"^# registers that moved \(regs, unforced -> forced\): (.*)$", out, _re.M)
-    check("c2force sum: the others shift as rasim pref:i:esi predicts (t132 eax, s ecx, t edx), same 28 instructions",
-          (m.group(1) if m else None, bool(_re.search(r"bdiff \d+ \(28 -> 28 instructions\)", out))),
-          ("i eax->esi t132 ecx->eax s edx->ecx t esi->edx", True))
+    if V6:
+        # the shift is `rasim regs SNAP pref:s:esi`'s answer on the unforced trace, checked here against it
+        out = _c2force(src, "--func", "sum", "--force", "reg:s=esi", "--force", "reg:t166=eax", "--force", "reg:n=xmm0",
+                       "--force", "reg:t=esp", "--force", "reg:a=ebx", "--force", "reg:zz=ebx", "--run", drv)
+        check("c2force sum (12.00): s=esi applied; t166=eax interferes (t169 holds it), n=xmm0 class, t=esp reserved; a "
+              "(no web), zz not reached", (_dirs(out), bool(_re.search(r"reg t166 .* interferes: t169 holds it", out))),
+              ({"s=esi": "applied", "t166=eax": "REFUSED interferes", "n=xmm0": "REFUSED class", "t=esp": "REFUSED reserved",
+                "a=ebx": "not reached", "zz=ebx": "not reached"}, True))
+        import tempfile as _tf0
+        sn = os.path.join(_tf0.mkdtemp(prefix="c2force_sum_"), "s.json")
+        tool("regs", src, "--func", "sum", "--export", sn)
+        r = subprocess.run([c2build.exe(os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim")), "regs", sn, "pref:s:esi"], capture_output=True, text=True).stdout
+        pred = dict(_re.findall(r"^\s+\d+\s+(\S+)\s+\S+\s+\S+\s.*<- was (\S+)", r, _re.M))
+        m = _re.search(r"^# registers that moved \(regs, unforced -> forced\): (.*)$", out, _re.M)
+        moved = dict(x.split(" ") for x in _re.findall(r"\S+ \S+->\S+", m.group(1))) if m else {}
+        check("c2force sum (12.00): the others shift as rasim pref:s:esi predicts (t166 ecx, t edx), same 27 instructions",
+              (moved, sorted(pred) == sorted(moved), bool(_re.search(r"bdiff \d+ \(27 -> 27 instructions\)", out))),
+              ({"s": "ecx->esi", "t166": "edx->ecx", "t": "esi->edx"}, True, True))
+    else:
+        out = _c2force(src, "--func", "sum", "--force", "reg:i=esi", "--force", "reg:a=eax", "--force", "reg:n=xmm0",
+                       "--force", "reg:t=esp", "--force", "reg:k=ebx", "--force", "reg:zz=ebx", "--run", drv)
+        check("c2force sum: i=esi applied; a=eax interferes, n=xmm0 class, t=esp reserved; k, zz not reached",
+              _dirs(out), {"i=esi": "applied", "a=eax": "REFUSED interferes", "n=xmm0": "REFUSED class",
+                           "t=esp": "REFUSED reserved", "k=ebx": "not reached", "zz=ebx": "not reached"})
+        check("c2force sum: a's eax is held by the coloured neighbour t132",
+              bool(_re.search(r"reg a .* interferes: t132 holds it", out)), True)
+        m = _re.search(r"^# registers that moved \(regs, unforced -> forced\): (.*)$", out, _re.M)
+        check("c2force sum: the others shift as rasim pref:i:esi predicts (t132 eax, s ecx, t edx), same 28 instructions",
+              (m.group(1) if m else None, bool(_re.search(r"bdiff \d+ \(28 -> 28 instructions\)", out))),
+              ("i eax->esi t132 ecx->eax s edx->ecx t esi->edx", True))
     check("c2force sum: the forced program prints what the unforced one prints",
           bool(_re.search(r"^# run driver\.c: unforced rc 0, forced rc 0, outputs EQUAL", out, _re.M)), True)
     out = _c2force(src, "--func", "bytes", "--force", "reg:c=esi")
@@ -83,12 +117,13 @@ def c2force_tests():
     out = _c2force(src, "--func", "across", "--force", "reg:y=ebp", "--", "/Oy-")
     check("c2force across /Oy-: ebp refused (the frame pointer)", _dirs(out), {"y=ebp": "REFUSED reserved"})
     # constants kept in registers (immediate candidates): named by value, k0 / k-1, as well as imm0 (every constant)
-    out = _c2force(src, "--func", "consts", "--force", "reg:k0=ebp", "--force", "reg:k-1=esi", "--force", "reg:k7=ebx",
+    held = "eax" if V6 else "esi"                  # a register another web holds over k-1's range: n's (12.00: g2's copy)
+    out = _c2force(src, "--func", "consts", "--force", "reg:k0=ebp", "--force", "reg:k-1=" + held, "--force", "reg:k7=ebx",
                    "--force", "reg:k0#2=ecx", "--run", drv)
     check("c2force consts: the zero's web (k0) into ebp applied, run equal; k-1 esi refused interferes (n holds it); "
           "k7 (no such constant web) and k0#2 (one colouring) not reached",
           (_dirs(out), bool(_re.search(r"outputs EQUAL", out)), bool(_re.search(r"k0#2 .*k0 has 1 colourings", out))),
-          ({"k0=ebp": "applied", "k-1=esi": "REFUSED interferes", "k7=ebx": "not reached", "k0#2=ecx": "not reached"},
+          ({"k0=ebp": "applied", "k-1=" + held: "REFUSED interferes", "k7=ebx": "not reached", "k0#2=ecx": "not reached"},
            True, True))
     import tempfile as _tf
     keep = _tf.mkdtemp(prefix="c2force_consts_")
@@ -104,10 +139,10 @@ def c2force_tests():
     with open(big, "w") as f:
         f.writelines("slot _nosuch x%d -4\n" % i for i in range(600))
         f.writelines("scratch _nosuch t%d eax\n" % i for i in range(100))
-        f.write("reg _sum i esi\n")
+        f.write("reg _sum %s esi\n" % ("s" if V6 else "i"))
     out = _c2force(src, "--func", "sum", "--directives", big)
     check("c2force: 701 directive lines (600 slot, 100 scratch for another function, then reg): no crash, the reg "
-          "line applied", (_dirs(out), "compile failed" in out), ({"i=esi": "applied"}, False))
+          "line applied", (_dirs(out), "compile failed" in out), ({"s=esi" if V6 else "i=esi": "applied"}, False))
 
 
 c2force_tests()
@@ -153,12 +188,17 @@ def c2force_slot_tests():
           rs, [{"x=-18": "REFUSED align"}, {"x=-28": "REFUSED noslot"}])
     out = _c2force(src, "--func", "unsafe", "--force", "slot:x=8")
     check("c2force slots unsafe: x into p's home refused: p (a cdecl call argument only) never shares",
-          (_slots(out), "never shares" in out), ({"x=8": "REFUSED overlap"}, True))
-    out = _c2force(src, "--func", "gsbuf", "--force", "slot:x=-20", "--", "/GS")
+          # (12.00 has no MdmFlagUnsafeForStackPackParams: nothing sets SYM +6 & 4 before the packer; p's conflict with x
+          # is in its LiveOnDef set, `slots --func unsafe` shows it)
+          (_slots(out), "never shares" in out), ({"x=8": "REFUSED overlap"}, not V6))
+    out = "" if V6 else _c2force(src, "--func", "gsbuf", "--force", "slot:x=-20", "--", "/GS")
     # VC7.0 (13.00.9466): /GS adds the cookie only (no buffer ordering, no /GS level in its packer's colours), so the
     # move is checked like any other: x and b are live together
-    check("c2force slots gsbuf /GS: refused gs (a /GS buffer; VC7.0: overlap)", _slots(out),
-          {"x=-20": "REFUSED overlap" if BUILD == "13.00.9466" else "REFUSED gs"})
+    if V6:
+        skip("c2force slots gsbuf /GS: refused gs", NOGS)
+    else:
+        check("c2force slots gsbuf /GS: refused gs (a /GS buffer; VC7.0: overlap)", _slots(out),
+              {"x=-20": "REFUSED overlap" if BUILD == "13.00.9466" else "REFUSED gs"})
     out = _c2force(src, "--func", "swap", "--force", "slot:a=-4", "--force", "slot:b=-8", "--run", drv)
     one = _c2force(src, "--func", "swap", "--force", "slot:a=-4")
     check("c2force slots swap: a and b (live together) swap slots as one layout, run equal; a alone refused overlap",
@@ -232,6 +272,10 @@ def c2force_colour_tests():
     out = _c2force(src, "--func", "three", "--force", "corder:b<c<a", "--force", "corder:a<c<b", "--", "/Oy-")
     check("c2force colours three /Oy- (an EBP frame, colour 0 nearest ebp): b<c<a applied in address order; then a<c<b",
           (_colours(out), _moved(out)), ({"corder b < c < a": "applied", "corder a < c < b": "applied"}, "none"))
+    if V6:                       # each kind of frame also run: the offset loop's flag is bEsp there, not the step
+        out = _c2force(src, "--func", "three", "--force", "corder:b<c<a", "--run", drv, "--", "/Oy-")
+        check("c2force colours three /Oy- (12.00): b<c<a alone: b lowest, a highest, run equal",
+              (_moved(out), bool(_re.search(r"outputs EQUAL", out))), ("_a$ -12->-4 _b$ -4->-12", True))
     out = _c2force(src, "--func", "twoin", "--force", "corder:x<y")
     check("c2force colours twoin: x and y share one colour: refused same", _colours(out), {"corder x < y": "REFUSED same"})
     out = _c2force(src, "--func", "onechar", "--force", "cwidth:ch=4", "--force", "cwidth:i=2", "--force", "cwidth:i=8",
@@ -240,10 +284,13 @@ def c2force_colour_tests():
           "ch=3 bad", (_colours(out), _moved(out), bool(_re.search(r"outputs EQUAL", out))),
           ({"cwidth ch 4": "applied", "cwidth i 2": "REFUSED narrower", "cwidth i 8": "REFUSED align",
             "cwidth ch 3": "REFUSED bad"}, "_ch$ -5->-8", True))
-    out = _c2force(src, "--func", "gsbuf", "--force", "corder:x<b", "--force", "cwidth:x=4", "--", "/GS")
-    check("c2force colours gsbuf /GS: refused gs (a /GS buffer; VC7.0: no /GS rule, both lines its layout already)",
-          _colours(out), {"corder x < b": "same", "cwidth x 4": "same"} if BUILD == "13.00.9466" else
-          {"corder x < b": "REFUSED gs", "cwidth x 4": "REFUSED gs"})
+    if V6:
+        skip("c2force colours gsbuf /GS: refused gs", NOGS)
+    else:
+        out = _c2force(src, "--func", "gsbuf", "--force", "corder:x<b", "--force", "cwidth:x=4", "--", "/GS")
+        check("c2force colours gsbuf /GS: refused gs (a /GS buffer; VC7.0: no /GS rule, both lines its layout already)",
+              _colours(out), {"corder x < b": "same", "cwidth x 4": "same"} if BUILD == "13.00.9466" else
+              {"corder x < b": "REFUSED gs", "cwidth x 4": "REFUSED gs"})
     # the derive path: the forced three above as "the original" (--asm-vs), from the unforced source
     _sys.path.insert(0, os.path.join(HERE, "tools"))
     import capstone as _cs, coff as _coff
@@ -252,10 +299,8 @@ def c2force_colour_tests():
     md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
     orig = os.path.join(keep, "orig_three.s")
     with open(orig, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     wd = os.path.join(keep, "three.c2force")
     out = _c2force(src, "--func", "three", "--asm-vs", orig, "--write-directives", wd)
     m = _re.findall(r"^#   (corder|cwidth) \S+ (.*?)   \(", out, _re.M)
@@ -266,10 +311,8 @@ def c2force_colour_tests():
     si, off = syms["_onechar"]
     origw = os.path.join(keep, "orig_onechar.s")
     with open(origw, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     out = _c2force(src, "--func", "onechar", "--asm-vs", origw)
     m = _re.findall(r"^#   (corder|cwidth) \S+ (.*?)   \(", out, _re.M)
     check("c2force colours --asm-vs: the width derived from the forced onechar reproduces it (bdiff 0)",
@@ -408,7 +451,9 @@ def c2force_scratch_tests():
     check("c2force scratch args: the first load's temp into edx applied (the cursor moves after it); the second "
           "into eax refused busy (p is there); run equal",
           (_scratch(out), bool(_re.search(r"outputs EQUAL", out))),
-          ({"%s=edx" % ts[0]: "applied", "%s=eax" % ts[1]: "REFUSED busy"}, True))
+          # (12.00: RegAssignSrcs 107384c2 clears _RegMap[eax] at each use of p, last or not, so eax is not `busy` there;
+          # the conflict set has it, for p's last use comes while the temp lives)
+          ({"%s=edx" % ts[0]: "applied", "%s=eax" % ts[1]: "REFUSED conflict" if V6 else "REFUSED busy"}, True))
 
 
 c2force_scratch_tests()
@@ -475,10 +520,8 @@ def c2force_x87_tests():
     md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
     orig = os.path.join(keep, "orig_prod.s")
     with open(orig, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     out = _c2force(src, "--func", "prod", "--asm-vs", orig)
     m = _re.findall(r"^#   swap \S+ (\d+)   \(", out, _re.M)
     check("c2force swap --asm-vs: the swap derived from the forced prod (opsites) reproduces it (bdiff 0)",
@@ -513,10 +556,8 @@ def c2force_x87_tests():
     si, off = syms["_nest3"]
     orig = os.path.join(k3, "orig_nest3.s")
     with open(orig, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     out = _c2force(src, "--func", "nest3", "--asm-vs", orig)
     check("c2force fpreg --asm-vs: the search finds c st against the forced nest3 (bdiff 0)",
           (_re.findall(r"^#   fpreg \S+ (\S+ \w+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
@@ -532,10 +573,8 @@ def c2force_x87_tests():
     si, off = syms["_nest3"]
     orig = os.path.join(k4, "orig_nest3m.s")
     with open(orig, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     out = _c2force(src, "--func", "nest3", "--asm-vs", orig, "--derive", "fpreg")
     check("c2force fpreg --asm-vs: the search tries mem for the values on the stack and finds a mem against nest3 "
           "forced with it (bdiff 0)",
@@ -578,10 +617,8 @@ def c2force_sib_tests():
     md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
     orig = os.path.join(keep, "orig_sib.s")
     with open(orig, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     out = _c2force(src, "--func", "sib", "--asm-vs", orig, "--derive", "swap")
     check("c2force swap --asm-vs sib: the add folded into `[base + index]` is read off the SIB pair (opsites), the "
           "derived swap reproduces the forced code (bdiff 0)",
@@ -679,7 +716,8 @@ def c2force_spill_tests():
           (_spills(out), bool(_re.search(r"outputs EQUAL", out))), ({"lo": "applied", "hi": "applied"}, True))
     import tempfile as _tf
     k = _tf.mkdtemp(prefix="c2force_spill_")
-    _c2force(src, "--func", "walk", "--force", "spill:p", "--keep", k)
+    var = "i" if V6 else "p"      # 12.00: with p in memory k takes a register (it had none), more than one spill line says
+    _c2force(src, "--func", "walk", "--force", "spill:" + var, "--keep", k)
     _sys.path.insert(0, os.path.join(HERE, "tools"))
     import capstone as _cs, coff as _coff
     secs, syms, _ = _coff.parse_coff(os.path.join(k, "forced", "spill.obj"))
@@ -687,14 +725,12 @@ def c2force_spill_tests():
     md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
     orig = os.path.join(k, "orig_walk.s")
     with open(orig, "w") as f:
-        for i in md.disasm(secs[si]["data"][off:], off):
+        for i in _to_end(md.disasm(secs[si]["data"][off:], off)):
             f.write("%08x %s %s\n" % (i.address, i.mnemonic, i.op_str))
-            if i.mnemonic == "ret":
-                break
     out = _c2force(src, "--func", "walk", "--asm-vs", orig, "--derive", "spill")
     check("c2force spill --asm-vs: the derive finds p against the forced walk (bdiff 0)",
           (_re.findall(r"^#   spill \S+ (\S+)   \(", out, _re.M), bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))),
-          (["p"], True))
+          ([var], True))
 
 
 c2force_spill_tests()
@@ -731,15 +767,17 @@ def c2force_unspill_tests():
           (bool(_re.search(r"^#   unspill _kzero k0   \(bdiff 0 rdiff 0\)$", out, _re.M)),
            bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), (True, True))
     k = _tf.mkdtemp(prefix="c2force_webs_")
-    out = _c2force(src, "--func", "twowebs", "--force", "reg:i#2=edx", "--keep", k, "--run", drv)
+    # (12.00 counts the first loop down, so i has one web; s has two there, before and after the call)
+    web, to = ("s#2", "ebp") if V6 else ("i#2", "edx")
+    out = _c2force(src, "--func", "twowebs", "--force", "reg:%s=%s" % (web, to), "--keep", k, "--run", drv)
     check("c2force twowebs: reg i#2 edx moves the second loop's i only; run equal",
-          (_dirs(out), bool(_re.search(r"outputs EQUAL", out))), ({"i#2=edx": "applied"}, True))
+          (_dirs(out), bool(_re.search(r"outputs EQUAL", out))), ({"%s=%s" % (web, to): "applied"}, True))
     orig = _orig_listing(os.path.join(k, "forced", "force.obj"), "_twowebs", os.path.join(k, "orig_twowebs.s"))
     out = _c2force(src, "--func", "twowebs", "--asm-vs", orig, "--derive", "reg")
     check("c2force twowebs --asm-vs: i's votes are mixed (its first web agrees), the web search finds i#2 edx "
           "(bdiff 0)",
-          (bool(_re.search(r"^#   skip i: mixed votes", out, _re.M)),
-           bool(_re.search(r"^#   reg _twowebs i#2 edx   \(bdiff 0 rdiff 0\)$", out, _re.M)),
+          (bool(_re.search(r"^#   skip %s: mixed votes" % web[0], out, _re.M)),
+           bool(_re.search(r"^#   reg _twowebs " + web + " " + to + r"   \(bdiff 0 rdiff 0\)$", out, _re.M)),
            bool(_re.search(r"forced bdiff 0 rdiff 0$", out, _re.M))), (True, True, True))
 
 
