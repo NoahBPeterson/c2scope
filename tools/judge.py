@@ -435,6 +435,8 @@ def ours_instrs(lst):
         if mn in ("npad",):
             continue
         if mn in ("db", "dd"):
+            if lst.cold is not None and k < lst.cold:      # .. of the hot part: the cold part follows them
+                continue
             break                                          # the jump tables after the code (load_our_tables)
         sym = _listing_symbol(lst[k][1]) if (imm_sym or mem_sym or mn in ("call", "jmp")) else None
         if mn == "jmp" and sym and sym[0].startswith("$"):
@@ -512,8 +514,9 @@ def load_orig_tables(path):
     return t
 
 
-def load_our_tables(asm, func):
-    """{jt: {label: [our offsets]}, bt: {label: [bytes]}} from the listing's DD / DB runs under their labels."""
+def load_our_tables(asm, func, at=None):
+    """{jt: {label: [our offsets]}, bt: {label: [bytes]}} from the listing's DD / DB runs under their labels.
+    at: the labels' addresses where they are no plain offsets (tsweep.listing_instrs: a function with a cold part)."""
     import c2trace
     text = open(asm, errors="replace").read()
     i, j = c2trace.listing_proc(text, func)
@@ -543,6 +546,7 @@ def load_our_tables(asm, func):
             t["jt"].setdefault(lab, []).append(ops)
         else:
             t["bt"].setdefault(lab, []).append(int(ops.rstrip("Hh"), 16 if ops.endswith(("H", "h")) else 10))
+    labels.update(at or {})
     t["jt"] = {k: [labels.get(x) for x in v] for k, v in t["jt"].items()}
     return t
 
@@ -4023,7 +4027,7 @@ def judge_files(asm, func, orig_s, show_pairs=False, frame_objects=False):
             if m:
                 OUR_PROCS.add(m.group(1))
     try:
-        TABLES["o"] = load_our_tables(asm, func)
+        TABLES["o"] = load_our_tables(asm, func, lst.labels if lst.cold is not None else None)
     except Exception:
         TABLES["o"] = {"jt": {}, "bt": {}}
     try:

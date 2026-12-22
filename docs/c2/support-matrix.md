@@ -76,3 +76,7 @@ has no table: every tool was written for it first.
 - 2026-12-21: `c2force speed .. ncolor=on|off` (VS2012 x86): size or speed for NColor alone; requested by
   MSVC-2012-Decomp for LgoEvaluateZero, where it shows that the original's NColor counted for speed (c2force.md "Speed
   for NColor alone").
+- 2026-12-21: split functions, after the MSVC-2012-Decomp project's report on LgoEvaluateZero (17.00 x86): tsweep's reader
+  of an original (bdiff, rdiff, regmap, icount, c2force, judge ..) leaves out a jump table's own bytes and keeps the cold
+  part behind it (it dropped everything from the first table on), on x64 as well, where tables were read as code and
+  jump targets were not compared; /FAsc listings and objects are read with their cold part; `neartriage --by-case`.

@@ -24,6 +24,8 @@ on our side where the original has code may be that and not a wrong draft (the r
 import argparse, collections, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import jumptables
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 FLAGS = ["/O2", "/MD", "/Gy", "/Gr", "/TC"]
@@ -64,10 +66,13 @@ def module_of(img, va):
     return re.split(r"[\\/]", (f or {}).get("obj") or "?")[-1].replace(".obj", "")
 
 
-def orig_listing(img, md, f):
+def orig_listing(img, md, f, x64=False):
     """The original function as `VA  mnemonic  operands` lines, its jump tables cut off the code and written as
-    `#table ADDR T1 T2 ..` (dword case targets) / `#btable ADDR B1 B2 ..` (a byte index table) lines for judge.py."""
+    `#table ADDR T1 T2 ..` (dword case targets) / `#btable ADDR B1 B2 ..` (a byte index table) lines for judge.py.
+    Code behind the tables stays when it is the function's (a cold part, jumptables.strip). f["cold"], [(va, size)]:
+    the function's parts elsewhere in the image, listed behind it."""
     lo, hi = f["va"], f["va"] + f["size"]
+    parts = list(f.get("cold") or ())
     data = img.read(lo, f["size"])
     ins = list(md.disasm_lite(data, lo))
     jt, bt = set(), set()
@@ -78,6 +83,11 @@ def orig_listing(img, md, f):
         m = re.search(r"byte ptr \[e\w\w \+ 0x([0-9a-f]+)\]", op)
         if mn == "movzx" and m and lo - 0x1000 <= int(m.group(1), 16) < hi:
             bt.add(int(m.group(1), 16))
+    us = jumptables.uses([(va, mn, op) for va, _n, mn, op in ins], x64)
+    if x64:
+        us = [u for u in us if u.base is not None and lo <= u.jt < hi]
+        jt, bt = {u.jt for u in us}, {u.bt for u in us if u.bt is not None and lo <= u.bt < hi}
+    base = us[0].base if x64 and us else 0
     # A byte table indexed by an unreduced value (`switch` from 0x5e7) has its base before the dword table it follows,
     # among the instructions or before the function: it does not end the code.
     if jt:
@@ -89,21 +99,48 @@ def orig_listing(img, md, f):
     for va, n, mn, op in md.disasm_lite(data[:cut - lo], lo):
         out.append("%08x  %s  %s" % (va, mn, op))
     starts = sorted(jt | (bt - biased)) + [hi]
+    size = {u.bt: u.first + u.n for u in us if u.bt is not None and u.n and lo <= u.bt < u.bt + u.first + u.n <= hi}
+    full = {}                                              # where each dword table whose size the code tells ends
+    for u in us:
+        n = u.first + u.n if u.n and u.bt is None else \
+            max(data[u.bt + u.first - lo:u.bt + size[u.bt] - lo]) + 1 if u.bt in size else 0
+        full[u.jt] = max(full.get(u.jt, 0), u.jt + 4 * n)
+    tabs, entries = [], set()
     for t in sorted(jt):
         end = starts[starts.index(t) + 1]
         vals = []
         for a in range(t, min(end, hi - 3), 4):            # (a byte table is indexed from 1: its base lies in the last
-            v = int.from_bytes(data[a - lo:a - lo + 4], "little")   # entry of the table before it)
-            if not lo <= v < cut:
+            v = base + int.from_bytes(data[a - lo:a - lo + 4], "little")   # entry of the table before it)
+            if not lo <= v < (hi if a < full.get(t, 0) else cut) and not any(x <= v < x + n for x, n in parts):
                 if a != t:
                     break
                 v = 0                                      # indexed from 1 itself: the entry before the table
             vals.append(v)
+        tabs.append((t, t + 4 * len(vals)))
+        entries.update(vals)
         out.append("#table %08x %s" % (t, " ".join("%08x" % v for v in vals)))
+    after = []
+    if tabs and not biased and bt <= set(size):             # what lies between and behind the tables
+        spans = sorted(tabs + [(t, t + size[t]) for t in bt]) + [(hi, hi)]
+        rows = [(va, mn, op) for va, _n, mn, op in ins if va < cut]
+        n = len(rows)
+        for (_a, b), (a, _b) in zip(spans, spans[1:]):
+            if a - b >= 4:
+                rows += [(va, mn, op) for va, _n, mn, op in md.disasm_lite(data[b - lo:a - lo], b)]
+        after = [rows[k] for k in jumptables.strip(rows, [], entries - {0}, first=n).keep if k >= n]
+        while after and jumptables.is_fill(*after[-1][1:]):
+            after.pop()
+        out += ["%08x  %s  %s" % r for r in after]
     for t in sorted(bt):
         end = hi if t in biased else starts[starts.index(t) + 1]
+        if after and t in size:
+            end = min(end, t + size[t])
         out.append("#btable %08x %s" % (t, " ".join(str(b) for b in img.read(t, end - t))))
-    return "\n".join(out) + "\n"
+    text = "\n".join(out) + "\n"
+    for k, (va, n) in enumerate(parts if not f.get("part") else ()):
+        rest = [(lo, f["size"])] + parts[:k] + parts[k + 1:]
+        text += orig_listing(img, md, dict(va=va, size=n, cold=rest, part=True), x64)
+    return text
 
 
 def main():

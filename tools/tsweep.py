@@ -45,7 +45,7 @@ import argparse, hashlib, difflib, itertools, math, os, re, shutil, sys, time
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image import ROOT
-import c2trace, c2regs, c2scratch
+import c2trace, c2regs, c2scratch, jumptables
 
 
 def out_name(path, func=None):
@@ -113,33 +113,100 @@ class Instrs(list):
     va0 = None
     relocs = False          # True: decoded's relocation flags come from the object, so a field without one is a constant
     listing = False         # True: our /FAsc listing (MASM operand order), not capstone text of the original
+    jt = bt = None          # the jump tables' and byte index tables' contents where known: {address: target / byte}
+    tabref = None           # {index: address of the table the instruction reads} (listing, object: relocated operands)
+    labels = None           # {local label: address} (our listing)
+    cold = None             # index of the first row of a cold part (our listing, an object), or None
+    dropped = None          # what the reader left out behind a jump table (jumptables.Strip.note), or None
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.jt, self.bt, self.tabref, self.labels = {}, {}, {}, {}
 
 
 def listing_instrs(path, func):
+    """Our /FAsc listing's instructions of func (Instrs). A cold part (a profile-split function: `counts` or `layout`
+    lines, /LTCG:PGO) follows the hot part and its tables in the same PROC with offsets from 0 again; its rows get
+    addresses behind the hot part and the jumps between the parts their targets. EH funclets, whose offsets restart as
+    well, keep them: no jump of the function reaches one."""
     text = open(path, errors="replace").read()
     i, j = c2trace.listing_proc(text, func)
     body = text[i:j]
     out, dec, buf, off = Instrs(), [], [], 0
+    labels, pend = {}, []                   # label -> index of the row behind it
     for ln in body.splitlines():
         m = re.match(r"(?:\s+([0-9a-f]{5}))?\t([0-9a-f]{2}(?: [0-9a-f]{2})*) *(?:\t+ (\w+)\s*(.*))?$", ln)
         if not m:
+            m = re.match(r"(\$[\w@?$]+):", ln)
+            if m:
+                pend.append(m.group(1))
             continue
         if m.group(1):
             buf, off = [], int(m.group(1), 16)
         buf += m.group(2).split()
         if m.group(3):
             ops = re.sub(r"\s*;.*", "", m.group(4))
+            labels.update((x, len(out)) for x in pend)
+            pend = []
             out.append((m.group(3), ops))
             dec.append((off, bytes.fromhex("".join(buf)), m.group(3), ops))
             buf = []
     if out and all(d[1] for d in dec):
-        rel = _obj_relocs(path, re.match(r"(\S+)", text[i:]).group(1))
-        main = next((k for k in range(1, len(dec)) if dec[k][0] < dec[k - 1][0]), len(dec))   # EH funclets after
-        out.decoded = [_decode(*d, rel=rel if k < main else None) for k, d in enumerate(dec)]
-        out.addrs = [d[0] for d in dec]
+        name = re.match(r"(\S+)", text[i:]).group(1)
+        rel = _obj_relocs(path, name)
+        part = [0] * len(dec)                                  # offsets start again: EH funclets, or a cold part
+        for k in range(1, len(dec)):
+            part[k] = part[k - 1] + (dec[k][0] < dec[k - 1][0])
+        ref = [_label_ref(*d[2:]) for d in dec]
+        cold = _cold_parts(dec, part, [labels.get(x) for x in ref]) if part[-1] else []
+        base, end = {0: 0}, max(d[0] + len(d[1]) for k, d in enumerate(dec) if not part[k])
+        crel = _obj_cold_relocs(path, name) if cold and rel is not None else {}
+        for q, p in enumerate(cold):
+            base[p] = (end + 15) & ~15
+            end = base[p] + max(d[0] + len(d[1]) for k, d in enumerate(dec) if part[k] == p)
+        rels = {p: (rel if not p else {o + base[p] for o in crel[cold.index(p)]} if cold.index(p) < len(crel) else None)
+                for p in base}
+        out.decoded = [_decode(d[0] + base.get(p, 0), *d[1:], rel=rels.get(p)) for d, p in zip(dec, part)]
+        out.addrs = [d[0] + base.get(p, 0) for d, p in zip(dec, part)]
+        out.labels = {x: out.addrs[k] for x, k in labels.items()}
+        out.cold = next((k for k, p in enumerate(part) if p in cold), None)
+        for k, x in enumerate(ref):
+            t = labels.get(x)
+            if t is None:
+                continue
+            mn = dec[k][2].lower()
+            if mn == "dd":
+                out.jt[out.addrs[k]] = out.addrs[t]
+            elif jumptables.is_jump(mn) and "[" not in dec[k][3]:
+                if part[k] != part[t]:                         # relocated: the bytes hold 0
+                    out.decoded[k] = (out.decoded[k][0], "0x%x" % out.addrs[t]) + out.decoded[k][2:]
+            elif "[" in dec[k][3]:
+                out.tabref[k] = out.addrs[t]
+        for k, d in enumerate(dec):
+            if d[2].lower() == "db":
+                out.bt.update((out.addrs[k] + q, b) for q, b in enumerate(d[1]))
         out.relocs = rel is not None
     out.listing = True
     return out
+
+
+def _label_ref(mn, ops):
+    """The local label a jump, a table entry (DD) or a table lookup names, or None."""
+    m = re.search(r"(?:^|[\s:])(?:imagerel\s+)?(\$L[\w@?$]+)", ops)
+    return m.group(1) if m else None
+
+
+def _cold_parts(dec, part, target):
+    """The restarted parts of a PROC the function's own code jumps to (or names in a jump table): its cold code."""
+    found, grew = [0], True
+    while grew:
+        grew = False
+        for k, t in enumerate(target):
+            if t is not None and part[k] in found and part[t] not in found and (
+                    dec[k][2].lower() == "dd" or jumptables.is_jump(dec[k][2].lower())):
+                found.append(part[t])
+                grew = True
+    return sorted(found[1:])
 
 
 # The listing (MASM) and capstone write some instructions' operands in another order for the same bytes: `test` and
@@ -211,6 +278,17 @@ def _obj_relocs(asm, name):
         return {o + k - val for o, _s, typ in secs[si]["relocs"] for k in range(coff.REL_SIZES.get(typ, 4))}
     except Exception:
         return None
+
+
+def _obj_cold_relocs(asm, name):
+    """[the same per cold part of the function] (coff.Object.cold), in section order."""
+    try:
+        import coff
+        ob = coff.Object(os.path.splitext(asm)[0] + ".obj")
+        return [{r[0] + k - lo for r in ob.sections[si]["relocs"] if lo <= r[0] < hi for k in range(ob.sizes.get(r[2], 4))}
+                for si, lo, hi in ob.cold(name)[0]]
+    except Exception:
+        return []
 
 
 _CS = None
@@ -285,6 +363,10 @@ def orig_instrs(path):
     """The original's listing (see _orig_instrs), with a warning when it runs past the function's end."""
     out = _orig_instrs(path)
     if path not in _OVERRUN_SAID:
+        if out.dropped:
+            _OVERRUN_SAID.add(path)
+            sys.stderr.write("warning: %s: %s\n" % (path, out.dropped))
+            return out
         k = listing_overrun(out)
         if k is not None:
             _OVERRUN_SAID.add(path)
@@ -313,9 +395,15 @@ def listing_overrun(ins):
 def _orig_instrs(path):
     """Lines 'VA  mnemonic  operands' (capstone-style disassembly of the original function)."""
     out, va, offs, separated = [], [], False, False
+    jt, bt = {}, {}
     for ln in open(path):
         if ln.startswith(("#table ", "#btable ")):
             separated = True
+            w = ln.split()
+            if w[0] == "#table":
+                jt.update((int(w[1], 16) + 4 * k, int(x, 16)) for k, x in enumerate(w[2:]))
+            else:
+                bt.update((int(w[1], 16) + k, int(x)) for k, x in enumerate(w[2:]))
             continue
         p = ln.split(None, 2)
         if len(p) >= 2 and p[0].startswith("+0x"):     # offset form: "+0xOFF  mn  ops", jumps to "+0xOFF"
@@ -362,6 +450,7 @@ def _orig_instrs(path):
             for q in range(i, k):
                 out[q] = ("db", "")
     out = Instrs(out)
+    out.jt, out.bt = jt, bt
     out.decoded = [x + (False, False) for x in out]
     if X64:   # a TLS variable: `mov rax, gs:[0x58]` (the TLS array) then `mov r32, OFFSET var` (SECREL in ours, the
         #       resolved offset here): the immediate is a relocation
@@ -375,23 +464,21 @@ def _orig_instrs(path):
         return out
     out.va0 = vas[0] if vas else None
     out.addrs = vas
-    # a jump table (or byte index table) after the code decodes as garbage: bdiff stops at the first table the code
-    # indexes inside the function's range (our listing's table entries are data, not instructions)
+    # a jump table (or byte index table) inside the range decodes as garbage (our listing's table entries are data, not
+    # instructions): its rows are left out, and so is code behind it that is no part of the function (a listing that
+    # ran on into the next one, M&B 0x4b9110). Code behind it that is part of the function, a profile-split function's
+    # cold part, stays (jumptables.strip)
     # (not in the offset form: there a table's address is no offset, and a small displacement such as the byte
     # field `movzx r10d, byte ptr [rcx + 0x10]` falls inside 0..size and would cut the listing at 0x10)
-    tabs = []
-    for mn, ops in ([] if offs else out):
-        m = re.search(r"\[\w+\*4 \+ (0x[0-9a-f]+)\]$", ops) if mn == "jmp" else \
-            re.search(r"^\w+, byte ptr \[\w+ \+ (0x[0-9a-f]+)\]$", ops) if mn == "movzx" else None
-        if m and vas[0] < int(m.group(1), 16) <= vas[-1]:
-            tabs.append(int(m.group(1), 16))
     # a listing with `#table` / `#btable` lines (c2judge.orig_listing, splice.py) has its tables out of the code
     # already; a table's address is then no end of the code (biased byte tables, callees copied in after the tables)
-    if separated:
-        tabs = []
-    if tabs:
-        cut = next((k for k, v in enumerate(vas) if v >= min(tabs)), len(vas))
-        out.decoded, out.addrs = out.decoded[:cut], vas[:cut]
+    if not offs and not separated and any(mn == "jmp" and (X64 or "*4" in ops) for mn, ops in out):
+        rows = [(v,) + tuple(x) for v, x in zip(vas, out)]
+        s = jumptables.strip(rows, jumptables.ranges(jumptables.uses(rows, X64)))
+        if len(s.keep) < len(rows):
+            out[:] = [out[k] for k in s.keep]
+            out.decoded, out.addrs = [out.decoded[k] for k in s.keep], [vas[k] for k in s.keep]
+        out.dropped = s.note()
     return out
 
 
@@ -547,8 +634,8 @@ def _bside(lst, va0=None, rng=None):
             at.setdefault(va, len(out) - 1)
             if k[-1:] == ("L",):
                 try:
-                    tg[len(out) - 1] = _num(d[1])
-                except ValueError:
+                    tg[len(out) - 1] = _num(d[1]) if not X64 else int(d[1], 0)      # (_num keeps 32 bits: an image
+                except ValueError:                                                  # at 0x140000000 found none)
                     pass
     while out and out[-1] == ("npad",) and len(out) > 1:    # fill after the last instruction (a linker that pads
         out.pop()                                           # functions with nop, VC7.1 link.exe): not code
