@@ -51,6 +51,7 @@ def rows_of(lines):
         t = re.sub(r"\s*;.*$", "", t)
         t = BRANCH.sub(lambda m: m.group(1) + " L", t)             # block order is the layout's, not the registers'
         t = t.replace("fs:[tls_array]", "fs:[0x2c]")
+        t = re.sub(r"\[_+tls_index\]", "[tls_index]", t)           # an object that is not linked keeps its underscores
         out.append(("+0x%04x" % k, WIDE.sub(lambda m: "r" + m.group(1), t)))
     return out
 

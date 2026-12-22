@@ -3792,6 +3792,18 @@ def glob_any(pat):
 incsnap_tests()
 
 
+def derive17_tls_tests():
+    """derive17.rows_of: an unlinked draft's `[__tls_index]` is the original's `[tls_index]` (MSVC-2012-Decomp)."""
+    import derive17
+    row = lambda o: derive17.rows_of(["mov edx, dword ptr %s" % o])[0][1]
+    check("derive17 rows: __tls_index = tls_index, fs:[tls_array] = fs:[0x2c], another symbol stays apart",
+          (row("[__tls_index]") == row("[tls_index]"), row("fs:[tls_array]") == row("fs:[0x2c]"),
+           row("[__tls_other]") == row("[tls_index]")), (True, True, False))
+
+
+derive17_tls_tests()
+
+
 def altspots_trim_tests():
     """Offline: where a template's `{{a<|>b}}` ends when more `}` follow (tools/altspots.py), and what cheapunit's trim may
     not remove (a namespace's closing brace, a function reached through a macro or from code that stays, #if branches)."""

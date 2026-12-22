@@ -328,6 +328,9 @@ tests/oddsyntax seed 9 (17.00 x64 and x86, 13.10.3052; 17,586 pairs of objects):
 
 ## 5. Limits
 
+- 32-bit code that reads thread-local variables (`__declspec(thread)`): a draft that is not linked does not know a variable's
+  offset in the TLS block (`_v[eax]`), the original has it (`[eax+4]`), so each access counts in bdiff and as `values: 4/A`.
+  17.00 x64 is not affected. The index and the array (`__tls_index`, `fs:__tls_array`) compare as equal.
 - Two loads exchanged around an equality compare in different places (`mov ecx, [rdi]; cmp [rsp+80], ecx` against
   `mov ecx, [rsp+80]; cmp [rdi], ecx`) is still `count`, not operand order.
 
