@@ -686,14 +686,14 @@ fn draft_state(sh: &Shared, ar: &mut Arena, hits: &[Hit], d: &Draft) -> HashMap<
         let n = have.len();
         let short = undecorate(h.name.as_str());
         let text = if n >= want {
-            format!("the draft has the same code inlined{}", if n > 1 { format!(" {n} times") } else { String::new() })
+            format!("the draft has the same code{}", if n > 1 { format!(" {n} times") } else { String::new() })
         } else if calls > 0 {
             let s = if calls > 1 { "s" } else { "" };
             format!("the draft CALLS it ({calls} call{s}){}", if n > 0 { format!(", and has {n} inlined") } else { String::new() })
         } else if n > 0 {
             format!("the draft has {n} of the {want} copies")
         } else {
-            format!("the original inlines {short} here; the draft has no {short}")
+            format!("the code of {short} is here; the draft has no such code")
         };
         out.insert(x.h, (n, if n >= want || calls > 0 { calls } else { 0 }, text));
     }

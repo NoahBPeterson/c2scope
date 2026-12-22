@@ -1891,13 +1891,13 @@ def draft_state(finder, hits, draft):
             have += more
         n = len(have)
         if n >= want:
-            out[h] = (n, ncall, "the draft has the same code inlined" + (" %d times" % n if n > 1 else ""))
+            out[h] = (n, ncall, "the draft has the same code" + (" %d times" % n if n > 1 else ""))
         elif ncall:
             out[h] = (n, ncall, "the draft CALLS it (%d call%s)%s" % (ncall, "s" * (ncall > 1), ", and has %d inlined" % n if n else ""))
         elif n:
             out[h] = (n, 0, "the draft has %d of the %d copies" % (n, want))
         else:
-            out[h] = (0, 0, "the original inlines %s here; the draft has no %s" % (undecorate(h.name), undecorate(h.name)))
+            out[h] = (0, 0, "the code of %s is here; the draft has no such code" % undecorate(h.name))
     return out
 
 
@@ -1928,10 +1928,23 @@ def describe(finder, caller, hits, with_df=True, draft=None, source=None):
     return rows
 
 
+# In how many percent of the high reports in byte-exact functions the source calls the helper; where it does not, writing the
+# code out gave the same bytes. Mount & Blade, 2,491 functions (docs/c2/inlinefind.md 5): size up to -> one copy, several.
+CALLS = ((25, 26, 15), (40, 31, 40), (60, 27, 32), (1 << 30, 27, 45))
+CALLS_LIBRARY = 85
+
+
+def call_share(helper, size, copies):
+    if "@std@@" in helper:
+        return CALLS_LIBRARY
+    return next(x[2 if copies > 1 else 1] for x in CALLS if size <= x[0])
+
+
 def show_rows(rows, d):
     """The hits as text. d: name, va, size, blocks of the function; limited, cut_short; searched, generic."""
-    print("%s at %x, %d bytes, %d blocks: %d inlined cop%s of known functions" %
-          (undecorate(d["name"]) or "function", d["va"], d["size"], d["blocks"], len(rows), "y" if len(rows) == 1 else "ies"))
+    print("%s at %x, %d bytes, %d blocks: the code of known functions is there at %d place%s" %
+          (undecorate(d["name"]) or "function", d["va"], d["size"], d["blocks"], len(rows), "" if len(rows) == 1 else "s"))
+    n = collections.Counter(r["helper"] for r in rows)
     for r in rows:
         nm = undecorate(r["helper"])
         same = [s for s in r["also"] if s[0] != r["helper"]]
@@ -1949,6 +1962,7 @@ def show_rows(rows, d):
               (r["confidence"], round(100 * r["ratio"]), r["evidence"],
                "; also in %s%d other function%s of the image" % ("over " if r["others"] >= 400 else "", r["others"], "s" * (r["others"] != 1))
                if "others" in r else "", "; %d test(s) decided by a constant argument" % r["folded"] if r["folded"] else ""))
+        print("    the source calls it, going by byte-exact code elsewhere: in %d%% of such places" % call_share(r["helper"], r["size"], n[r["helper"]]))
         if r["twin"]:
             print("    most of this function is that code: perhaps two variants of one source, no inlined call")
         if r["missing"]:
@@ -1985,6 +1999,27 @@ def read_scan(path):
 
 
 HAS = ("nothing", "some copies", "a call", "the same code")
+
+
+def differing(image, va, size, obj, func):
+    """The original's instructions that the draft does not have (neartriage's alignment): [address]; an instruction only the
+    draft has counts at the original's instruction before it."""
+    import neartriage as N, tsweep
+    a, (b, _n) = N.read_orig(image=image, va=va, size=size), N.read_draft(obj, func)
+    va0 = getattr(a, "va0", None)
+    rng = [tsweep.address_range(x, va0) for x in (b, a)]
+    rng = rng[0][:2] + (rng[0][2] | rng[1][2],)
+    A, B = N.side(a, va0, rng), N.side(b, va0, rng)
+    fr = A.frame_reg or B.frame_reg
+    if A.frame_reg != B.frame_reg:
+        N.set_shapes(A, fr), N.set_shapes(B, fr)
+    pairs, missing, extra = N.align(A, B)
+    at = {j: i for i, j in pairs}
+    out = {i for i, j in pairs if A[i].key != B[j].key} | set(missing)
+    for j in extra:
+        k = next((at[x] for x in range(j - 1, -1, -1) if x in at), 0)
+        out.add(k)
+    return sorted(A[i].va for i in out if A[i].va is not None)
 
 
 def leads_of(rows):
@@ -2027,9 +2062,24 @@ def leads_main(argv):
     ap.add_argument("--against", help="an earlier scan: list what is new and what is gone, and why")
     ap.add_argument("--title", default="Helpers inlined in the original whose draft lacks them")
     ap.add_argument("--note", action="append", default=[], help="a line for the head of the file")
+    ap.add_argument("--image", help="with --drafts: put the leads first at whose place draft and original differ")
+    ap.add_argument("--drafts", help="the drafts of the scan")
     a = ap.parse_args(argv)
     rows, last = read_scan(a.scan)
     leads = leads_of(rows)
+    apart, cannot = {}, {}                                 # row -> its differing instructions; why a row's are not known
+    if a.image and a.drafts:
+        ds = {r["va"]: r for r in map(json.loads, open(a.drafts))}
+        for va in sorted({k[0] for k in leads}):
+            try:
+                apart[va] = differing(a.image, int(va, 16), rows[va]["size"], ds[va]["obj"], ds[va]["func"])
+            except (Exception, SystemExit) as e:
+                cannot[va] = "%s: %s" % (type(e).__name__, e)
+                print("inlinefind: %s: draft and original not aligned: %s" % (va, cannot[va]), file=sys.stderr)
+    for (va, _h), x in leads.items():
+        x["diff"] = None if va not in apart else sum(any(lo <= i < hi for h in x["hits"] for lo, hi in h["ranges"]) for i in apart[va])
+        if x["diff"] == 0:                                 # nothing to gain there, whatever the source says
+            x["has"] = HAS[3]
     cell = lambda t: str(t).replace("|", "/").replace("\n", " ")
 
     def short(n, k=80):
@@ -2040,12 +2090,16 @@ def leads_main(argv):
         x = leads[key]
         r, h = x["row"], x["hits"][0]
         also = [s for s in h["also"] if s[0] != key[1]]
-        return "| %s | %s | %s | %d of %d | %.0f | %s | %s | %s |" % tuple(cell(t) if isinstance(t, str) else t for t in (
-            r["va"], short(r["name"]), short(key[1]) + (" (0x%x)" % h["va"] if h["va"] else ""), x["have"], len(x["hits"]), x["evidence"],
+        d = "?" if x["diff"] is None else "%d of %d" % (x["diff"], len(apart[key[0]]))
+        return "| %s | %s | %s | %s | %d of %d | %.0f, %d%% | %s | %s | %s |" % tuple(cell(t) if isinstance(t, str) else t for t in (
+            r["va"], short(r["name"]), short(key[1]) + (" (0x%x)" % h["va"] if h["va"] else ""), d, x["have"], len(x["hits"]), x["evidence"],
+            call_share(key[1], h["size"], len(x["hits"])),
             "; ".join(", ".join("%x..%x" % tuple(t) for t in y["ranges"][:4]) for y in x["hits"][:6]), "; ".join(h["args"])[:200],
             ", ".join(short(s[0], 50) for s in also[:4]) + (" and %d more" % (len(also) - 4) if len(also) > 4 else "")))
-    head = ["| row | function | inlined helper | draft has | bits | where | arguments of the first copy | fits as well |", "|---" * 8 + "|"]
-    order = sorted(leads, key=lambda k: (-leads[k]["evidence"], k))
+    head = ["| row | function | helper | differing instructions there, of the row's | draft has | bits, calls | where | arguments of the first copy | fits as well |", "|---" * 9 + "|"]
+    # first what can close a row: a place where the two differ, and the larger part of what differs
+    gain = lambda k: (leads[k]["diff"] or 0) / max(1, len(apart.get(k[0], ())))
+    order = sorted(leads, key=lambda k: (-gain(k), -leads[k]["evidence"], k))
     library = lambda k: "@std@@" in k[1] or "$" in k[1]
     miss, units = last.get("not_compared", []), last.get("missing_units", [])
     out = ["# " + a.title, ""]
@@ -2057,13 +2111,19 @@ def leads_main(argv):
         out += ["- %d rows skipped: %s: %s (%s)" % (len(v), u, cell(w), ", ".join(v)) for (u, w), v in sorted(by.items(), key=lambda x: -len(x[1]))]
         out += ["- not in the library, it did not compile: %s" % u for u in units] + [""]
     lim = [v for v, r in rows.items() if r.get("limited")]
-    out += ["%d rows compared. Leads, not proofs: the original has the code of the named function there and the draft's source does not call it. "
-            "High confidence only. \"fits as well\": other functions with the same code, which the binary cannot tell apart." % (len(rows) - len(miss))] + a.note
+    out += ["%d rows compared. **This code is there; whether the original called the function is not known.** In byte-exact functions the source calls the "
+            "helper at such a place in the share given beside the bits (\"calls\"); in the rest, writing the code out gave the same bytes. Untested: no "
+            "draft was compiled with the call. High confidence only. \"fits as well\": other functions with the same code, which the binary cannot "
+            "tell apart." % (len(rows) - len(miss))] + a.note
+    if apart:
+        out += ["Ordered by how much of what differs between draft and original (neartriage's alignment) lies at the place."]
+    if cannot:
+        out += ["Not aligned, so without that order: " + ", ".join(sorted(cannot))]
     if lim:
         out += ["The search stopped early (work limit) in: " + ", ".join(lim)]
     parts = (("Not in the draft in any form, or not in every place", lambda k: leads[k]["has"] in HAS[:3] and not library(k)),
              ("The same, library templates", lambda k: leads[k]["has"] in HAS[:3] and library(k)),
-             ("The draft compiles to the same code but writes it out by hand", lambda k: leads[k]["has"] == HAS[3]))
+             ("The draft has this code (compiled the same, or no instruction differs there)", lambda k: leads[k]["has"] == HAS[3]))
     for n, (t, f) in enumerate(parts, 1):
         ks = [k for k in order if f(k)]
         out += ["", "## %d. %s (%d)" % (n, t, len(ks)), ""] + head + [line(k) for k in ks]
