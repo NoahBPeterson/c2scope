@@ -6477,7 +6477,7 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "ext")) LEXT = (int)v;
     else if (!strcmp(nm, "labtup")) LLABT = (int)v;
     else if (!strcmp(nm, "fcoff")) LFC = (int)v;
-    else if (!strcmp(nm, "ssrn")) SSRN = (int)v;
+    else if (!strcmp(nm, "ssrn")) { SSRN = (int)v; out("# ssrn %d\n", SSRN); }     /* marker: this DLL knows it */
     else if (!strcmp(nm, "fcp")) FCP = (int)v;
     else if (!strcmp(nm, "fcdbg")) FCDBG = (int)v;
     else if (!strcmp(nm, "brcc")) LBRCC = (int)v;
@@ -8177,6 +8177,10 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         sys.stderr.write("c2trace: the c2trace.dll that ran this compile predates `set fename` (a compile server's copy: "
                          "redeploy %s there, or C2TRACE_REMOTE=0): call-target names in the plain IL dump are the old, "
                          "wrong ones\n" % TBIN)
+    if c2build.get("dll", {}).get("ssrn") and "# c2trace" in text[:4096] and "# ssrn " not in text[:4096]:
+        sys.stderr.write("c2trace: %s is older than this build's table (no `set ssrn`): the IL dump lacks callee names and "
+                         "constants, and c2force's checks read less; reinstall it: C2_BUILD=%s uv run tools/c2trace.py "
+                         "install\n" % (os.path.join(TBIN, "c2trace.dll"), c2build.name()))
     if keep:
         if not quiet:
             print("# kept %s" % d)
