@@ -1889,8 +1889,8 @@ def lift_view(snaps, asm, a):
 def fp_hints(an, cl):
     """Flag-level causes the IL cannot show. /fp:precise rounds every float assignment through its home: `fstp m`
     and `fld m` of the same slot, where /fp:fast keeps the value on the stack and stores a copy (`fst m`)."""
-    if any(c.lower().startswith(("/fp:fast", "-fp:fast")) for c in cl) or c2build.v13(build_key()) or PPC:
-        return []                                   # 13.10 (and VC7.0) has no /fp switch
+    if any(c.lower().startswith(("/fp:fast", "-fp:fast")) for c in cl) or not c2build.has_fp_switch(build_key()) or PPC:
+        return []                                   # VC6, VC7.0 and 13.10 have no /fp switch
     def trips(ins):
         out = []
         for i, s in enumerate(ins):

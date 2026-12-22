@@ -24,7 +24,9 @@ check("realize rel: a statement moved past a call changes who interferes (interf
 check("realize rel: p's last use ahead of the call gives p eax, ecx, edx (canreg:p:eax)",
       _has(("cr", "early"), "canreg:p:eax", "canreg:p:ecx", "canreg:p:edx"), True)
 check("realize rel: n read after the calls (equal arms) now interferes with p and s",
-      (_has(("nr", "eqif"), "interf:n:p", "interf:n:s"), _rows.get(("nr", "eqif"), (0, 9))[1] <= 2), (True, True))
+      # (12.00 also keeps the dead `test bl, 1` of the merged arms: one more than n's push and pop)
+      (_has(("nr", "eqif"), "interf:n:p", "interf:n:s"),
+       _rows.get(("nr", "eqif"), (0, 9))[1] <= (3 if BUILD == "12.00.8966" else 2)), (True, True))
 check("realize rel: noreg: / canreg: are listed (a value now live across a call loses eax; one that no longer is, gains it)",
       (_has(("itf", "late"), "noreg:a:eax", "noreg:a:ecx"), _has(("cp", "copy"), "canreg:n:eax")), (True, True))
 check("realize rel: a parameter copied into the loop's variable is a copy partner and code 0 (copy:k:n)",
