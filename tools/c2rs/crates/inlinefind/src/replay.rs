@@ -224,7 +224,7 @@ pub fn find(path: &str) -> Result<(), String> {
             let va = int(&v["va"]).map(|x| x as u32);
             let name = v["name"].as_str().filter(|x| !x.is_empty()).map(Sym::new);
             let mut t = Target::new(&f);
-            let (hits, stop) = cand.find(&mut ar, &mut m, &mut t, &fs, va, name, &Limits::default(), |_, _| false);
+            let (hits, stop) = cand.find(&mut ar, &mut m, &mut t, &fs, va, name, None, &Limits::default(), |_, _| false);
             println!("F {} work {} limited {:?} cut {} hits {}", v["name"].as_str()?, m.work, stop.limited, stop.cut_short, hits.len());
             for x in hits {
                 let mut at = x.w.at.clone();

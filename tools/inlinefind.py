@@ -1600,7 +1600,7 @@ class Finder:
         for va, n in self.names.items():
             by_name.setdefault(n, va)
             by_name.setdefault("_" + n, va)                # a list of plain C names
-        self.by_name = by_name
+        self.by_name, self.only = by_name, None
         self.search.m.resolve = by_name.get
         data = {}
         for lib in libs:
@@ -1686,7 +1686,7 @@ class Finder:
         results are told apart there."""
         if feats is None:
             feats = {x for ev, v, t, _p, _s in f.blocks.values() for x in features(ev, v, t)}
-        hits, todo, m = [], self.possible(feats), self.search.m
+        hits, todo, m = [], [h for h in self.possible(feats) if self.only is None or h in self.only], self.search.m
         m.work, m.stop, self.limited, self.cut_short = 0, 1 << 60, None, 0
         for n, h in enumerate(todo):
             if m.work > WORK_LIMIT:                        # said in the report, never silent
@@ -1978,8 +1978,8 @@ def main(argv):
         return 0
     fd = Finder(ix, load_libs(a.lib, a.max_size), a.max_size, not a.no_image_helpers, a.min_evidence, a.min_ratio, names=read_names(a.names))
     if a.only:
-        fd.helpers = [h for h in fd.helpers if any(a.only in x.name or a.only.lower().replace("0x", "") in "%08x" % (x.va or 0)
-                                                   for x in [h] + h.same)]
+        fd.only = {h for h in fd.helpers if any(a.only in x.name or a.only.lower().replace("0x", "") in "%08x" % (x.va or 0)
+                                                for x in [h] + h.same)}
 
     def one(va, size, name, draft=None, df=True):
         ins = CF.image_insns(ix.img, va, size)

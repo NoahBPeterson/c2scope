@@ -1432,6 +1432,7 @@ pub struct Candidates {
     pub list: Vec<Helper>,
     inverted: HashMap<Feature, Vec<(u32, f64)>>,
     loose: Vec<u32>,
+    stats: Stats,
 }
 
 /// What Finder.find says beside its hits.
@@ -1455,7 +1456,7 @@ impl Candidates {
                 inverted.entry(*x).or_default().push((n as u32, stats.bits(x.ctx, x.k)));
             }
         }
-        Candidates { list, inverted, loose }
+        Candidates { list, inverted, loose, stats: stats.clone() }
     }
 
     /// The candidates most of whose constants, callees and operations a function with these features has.
@@ -1475,6 +1476,20 @@ impl Candidates {
         self.loose.iter().copied().chain(more).collect()
     }
 
+    /// Search.possible: could the function with these features contain most of candidate no?
+    pub fn could(&self, no: usize, feats: &HashSet<Feature>, low: f64) -> bool {
+        let h = &self.list[no];
+        if h.fbits < 4.0 {
+            return true;
+        }
+        let near = |f: &Feature| {
+            feats.contains(f)
+                || matches!(f, Feature { ctx: Ctx::Cmp, k: FKey::I(k) } if [k.wrapping_add(1), k.wrapping_sub(1)]
+                    .iter().any(|k| feats.contains(&Feature::int(Ctx::Cmp, *k))))
+        };
+        h.feats.iter().filter(|x| x.ctx != Ctx::Off && near(x)).map(|x| self.stats.bits(x.ctx, x.k)).sum::<f64>() >= low * h.fbits
+    }
+
     /// Finder.find: the hits in f (the function at va, or named name). `clash` says that a hit's results are not told
     /// apart in the caller.
     #[allow(clippy::too_many_arguments)]
@@ -1486,11 +1501,15 @@ impl Candidates {
         feats: &HashSet<Feature>,
         va: Option<u32>,
         name: Option<Sym>,
+        only: Option<&HashSet<usize>>,
         lim: &Limits,
         mut clash: impl FnMut(&mut Arena, &Walk) -> bool,
     ) -> (Vec<Hit>, Stopped) {
         let mut stopped = Stopped::default();
-        let todo = self.possible(feats, 0.6);
+        let mut todo = self.possible(feats, 0.6);
+        if let Some(o) = only {
+            todo.retain(|n| o.contains(&(*n as usize)));
+        }
         m.work = 0;
         let mut hits: Vec<Hit> = vec![];
         for (n, &no) in todo.iter().enumerate() {
