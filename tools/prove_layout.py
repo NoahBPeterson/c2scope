@@ -73,7 +73,9 @@ def compile_many(repo, jobs, procs=1, batch=64, timeout=None):
     files in one cl process and `procs` processes at a time (c2force17.compile_many: the same results as one by one;
     docs/c2/c2force.md "Several files in one process"). path may repeat (one source, many sets of lines); one keep
     directory per job. A job that does not compile gives (message, None) and leaves the others alone. `// build: ltcg`
-    files are linked one by one, as compile_ does."""
+    files are linked one by one, as compile_ does. Loads the project's modules (load) when a script has not."""
+    if "build" not in globals():
+        load(os.path.abspath(repo))
     out, groups = [None] * len(jobs), {}
     for k, (path, lines, keep) in enumerate(jobs):
         if build.settings(open(os.path.join(repo, path)).read())[0]:
@@ -376,7 +378,9 @@ def places_of(m, t, code, starts, rows, pairs):
 def orders(f, at, inv=(), jcc=None):
     """Candidate ORDER texts: the blocks by their place in the original, blocks without one tried everywhere. inv: the
     blocks whose conditional jump the original has inverted, jcc: {block: its jump target}; such a block gets a `~`
-    where neither successor follows it (the original's jcc goes to the block it fell into, its jmp to the target)."""
+    where neither successor follows it (the original's jcc goes to the block it fell into, its jmp to the target).
+    A block without a place whose neighbours in our order are both cold is tried in the cold part first (the lone `ret` of
+    a __try's filter, MSVC-2012-Decomp 0x100f7350)."""
     cold = [(a, a + n) for a, n in f.cold]
     main = [(a, k) for k, a in enumerate(at) if a is not None and f.va <= a < f.va + f.size]
     away = sorted((a, k) for k, a in enumerate(at) if a is not None and any(lo <= a < hi for lo, hi in cold))
@@ -401,8 +405,18 @@ def orders(f, at, inv=(), jcc=None):
             nx = seq[i + 1] if i + 1 < len(seq) else None
             out.append("%d~" % k if k in inv and nx not in (k + 1, (jcc or {}).get(k)) else str(k))
         return ",".join(out)
+    tail = [k for _a, k in away]
+    placed = sorted(base + tail)
+    mid = [k for k in free if max((x for x in placed if x < k), default=0) in tail and
+           min((x for x in placed if x > k), default=0) in tail]
+    if mid:
+        there = list(tail)
+        for k in mid:
+            there.insert(there.index(max(x for x in there if x < k)) + 1, k)
+        for s in put(base, [k for k in free if k not in mid]):
+            yield mark(s) + "/" + mark(there)
     for s in put(base, free):
-        yield mark(s) + ("/" + mark([k for _a, k in away]) if away else "")
+        yield mark(s) + ("/" + mark(tail) if away else "")
 
 
 def round_robin(its):

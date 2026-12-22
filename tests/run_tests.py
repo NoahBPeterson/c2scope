@@ -3810,6 +3810,21 @@ def glob_any(pat):
 incsnap_tests()
 
 
+def prove_layout_orders_tests():
+    """prove_layout.orders: a block without a place between two cold blocks (the `ret` of a __try's filter) is tried in the
+    cold part first, one between hot blocks stays hot (MSVC-2012-Decomp 0x100f7350)."""
+    import types, prove_layout as P
+    f = types.SimpleNamespace(va=0x100, size=0x50, cold=[(0x900, 0x40)])
+    first = lambda at: next(P.orders(f, at))
+    check("prove_layout orders: a placeless block between two cold ones goes to the cold part, else to the hot one",
+          (first([0x100, 0x130, 0x110, 0x900, None, 0x920, 0x120]), first([0x100, 0x130, None, 0x900, 0x910, 0x920, 0x120]),
+           "0,2,4,6,1/3,5" in list(P.orders(f, [0x100, 0x130, 0x110, 0x900, None, 0x920, 0x120]))),
+          ("0,2,6,1/3,4,5", "0,6,1,2/3,4,5", True))
+
+
+prove_layout_orders_tests()
+
+
 def derive17_tls_tests():
     """derive17.rows_of: an unlinked draft's `[__tls_index]` is the original's `[tls_index]` (MSVC-2012-Decomp)."""
     import derive17
