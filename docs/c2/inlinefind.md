@@ -1,8 +1,8 @@
 # Which known function is inlined here? (`tools/inlinefind.py`)
 
-A near miss often comes down to a statement written out by hand where the original called a small inline function.
-The call leaves its marks (a result variable, copies of parameters, another block order: inline.md rules 10 to 15), so
-the draft cannot match until the function is there. `inlinefind.py` reads a function of the original binary and names
+A near miss can come down to a statement written out by hand where the original called a small inline function.
+The call may leave its marks (a result variable, copies of parameters, another block order: inline.md rules 10 to 15), and
+then the draft does not match until the function is there. `inlinefind.py` reads a function of the original binary and names
 the small functions the project already knows whose code lies in it: where, on which arguments, and where the result
 goes. Asked for by the Mount & Blade decompilation, whose `Party::collect_targets` (0x4b3910) has one predicate inlined
 twice, compiled differently each time.
@@ -93,17 +93,17 @@ absorbed, field-by-field copies and block copies count for little. The log of th
   rest would pass for the whole. The report says how many were left out.
 - A first copy needs 14 bits and 95% of the candidate (`--min-evidence`, `--min-ratio`). On Mount & Blade, 0 of 37
   matches with a smaller share were the named function.
-- **confidence** `high`: 20 bits and 95%; `medium`: 14 bits, or most of the caller is the candidate's code (two variants
+- **confidence** (that the code is there) `high`: 20 bits and 95%; `medium`: 14 bits, or most of the caller is the candidate's code (two variants
   of one source); `low`: a partial second copy, or results that are not told apart.
 - `also in N other functions`: the candidate's hits over the whole image, for the reader; a common helper is no worse
   a candidate for being common.
 - `fits as well`: other candidates with the same code (`vector<A>::size` and `vector<B>::size` of equal element size,
   two names for one helper). The binary cannot tell these apart.
 
-A match says that this code is there. That the original's source *called* the function is the likely reading, not proven.
+A match says that this code is there. Whether the original's source *called* the function is another question (section 5).
 
-With `--draft`, each hit ends with what the draft has: the same code inlined, a CALL, some of the copies, or
-`the original inlines X here; the draft has no X`.
+With `--draft`, each hit ends with what the draft has: the same code (inlined or written out), a CALL, some of the copies, or
+`the code of X is here; the draft has no such code`.
 
 ## 5. Measured
 
@@ -121,27 +121,40 @@ while the rules were made; 13.10.3052, 14.00, 15.00, 17.00 x86 and x64 together,
 | over 60 | 231 | 212 | 92% | 216 | 216 |
 | all | 2,722 | 1,894 | 70% | 1,957 | 1,957 |
 
-Generated code is kind to precision: its helpers use many different constants. Real code is not:
+**What a report proves: that this code is there.** Not that the original's source called the function. Byte-exact functions say
+how often it did: there the source is known, and it either calls the helper or writes its statements out, with the same bytes.
+Mount & Blade (13.10.3052), all 2,491 byte-exact functions of 40 bytes and more, high reports:
 
-**Mount & Blade** (13.10.3052), 150 of its byte-exact functions, the candidates from the image and from its units (8,041
-searched, 2,891 left out). The truth here is only what the *project's source* calls, and that source often repeats a
-helper's statements where the original probably called it:
+| reported code | places | the source calls it |
+|---|---|---|
+| the project's own helpers | 1,794 | 588 (33%) |
+| standard library templates | 983 | 840 (85%) |
 
-| confidence | reports | the source calls it | the source calls a function with this code under another name |
-|---|---|---|---|
-| high | 195 | 61 | 17 |
-| medium | 73 | 24 | 7 |
-| low | 8 | 0 | 2 |
+The project's own helpers, counted once per function and helper:
 
-40 of the high reports whose helper the source does not name were read by hand (one reader, so an estimate): 26 are the
-helper (`frand`, `rand_below`, `vector4::out_length`, a blend function six times in one caller ..), 6 are the same code with
-another purpose, 8 are wrong. Over all high reports that makes about 4 of 5 right; of the ones a draft does not have,
-about 2 of 3. Recall by name is low: 64 of 688 inlined callees (9%; 16% from 26 to 100 bytes). Most of the rest are the
-standard library's one-line functions, which are below what can be told apart.
+| helper's size | one copy in the function | two or more |
+|---|---|---|
+| up to 25 bytes | 25 of 97 (26%) | 4 of 26 (15%) |
+| 26 to 40 | 121 of 387 (31%) | 40 of 101 (40%) |
+| 41 to 60 | 78 of 286 (27%) | 22 of 68 (32%) |
+| over 60 | 61 of 225 (27%) | 23 of 51 (45%) |
+
+These are the shares the report prints. They are a lower bound for the original: where writing the code out gives the same
+bytes too, nobody can tell which it had, and for matching it makes no difference there. Several copies raise the share a
+little; that the same helper is found in other functions of the unit does not; nor could anything in the copy itself (loads
+shared with the code around it, several returns) be shown to tell the two apart (26 cases with a global load, too few).
+
+So a report is useful **where draft and original differ at that place**, and `leads --image EXE --drafts FILE` orders by that:
+neartriage's alignment, the differing instructions inside the reported range against all of the row's. A place without one is
+listed as "the draft has this code", whatever the source says. First field results (Mount & Blade, 5 leads of a list that did
+not do this): none brought its row closer; `Party::map_speed` in 0x4b3910, where no instruction differed, made it worse.
+
+Recall by name on real code is low: of 688 callees inlined in 150 byte-exact functions 64 were reported (9%; 16% from 26 to
+100 bytes). Most of the rest are the standard library's one-line functions, below what can be told apart.
 
 `Party::collect_targets` (0x4b3910), the request's example: `terrain_is_water` (0x4893b0) at 4b3a09..4b3a23 on `[edi+0x5978]`,
 result in a frame slot, and at 4b3a37..4b3a49 on the caller's own object, result in eax; also `Party::map_speed` (0x4b25c0) at
-4b3926..4b3968, which the draft did not have either.
+4b3926..4b3968, code that the draft writes out.
 
 ## 6. Limits
 

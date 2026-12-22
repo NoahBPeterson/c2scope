@@ -19,8 +19,9 @@ the output, and the exit status is 3; --allow-missing accepts them (they are sti
 A LIB holds the functions of the project's units compiled with /Ob0, so every inline function a unit uses has a body.
 
 Per hit: the candidate, where its code lies in the caller, what each parameter is there, where the result goes, how
-much of the candidate matched and what did not, and a confidence. A match says the code is there; that the original's
-source called that function (and did not repeat its statements) is the likely reading, not a proof.
+much of the candidate matched and what did not, and a confidence. A match says the code is there. Whether the original's
+source called the function or wrote its statements out is not known: in byte-exact functions it calls it at one of three such
+places (docs/c2/inlinefind.md 5), and the report prints the share.
 """
 import argparse, collections, csv, glob, hashlib, json, math, os, pickle, re, subprocess, sys, time, zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2133,6 +2134,9 @@ def leads_main(argv):
         old = leads_of(old_rows)
         new, gone = [k for k in order if k not in old], sorted((k for k in old if k not in leads), key=lambda k: (-old[k]["evidence"], k))
         out += ["", "## New since the earlier list (%d)" % len(new), ""] + head + [line(k) for k in new]
+        moved = [k for k in order if k in old and old[k]["has"] in HAS[:3] and leads[k]["has"] == HAS[3]]
+        out += ["", "## Was listed as not in the draft, and the draft has it (%d)" % len(moved), ""] + [
+            "- %s %s: %s" % (k[0], short(leads[k]["row"]["name"]), short(k[1])) for k in moved]
         why = {k: why_gone(k, rows) for k in gone}
         for c, t in (("rule", "Gone: compared again, and no longer reported"), ("renamed", "Gone from this name: the same code under another"),
                      ("draft", "Gone: the draft has it now"), ("skipped", "NOT KNOWN: the row was not compared this time")):
