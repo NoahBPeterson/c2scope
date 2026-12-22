@@ -3564,7 +3564,8 @@ idea was: NColor ran with the flag off. It did not:
 
 The compares do not fold: the 46 loads with four uses have benefit 4 against cost 3 (`ncollog`). Everything else moves
 away from the original, which has the choices of speed costs: 496 loads from the stack (speed 502, `ncolor=off` 458),
-53 `lea r, [r*4]` (57, 40), 17 `add r, 2` (18, 6). What makes the original read the field again is open. Known: the
+53 `lea r, [r*4]` (57, 40), 17 `add r, 2` (18, 6). What makes the original read the field again: an accessor
+with `__assume` in the source, found later the same day (loadcse.md 9; no directive needed). Known then: the
 same four memory compares stand in functions compiled for size as well (0x1019dfa0, 0x1019e9e0, 0x1021e6e0; the
 last also keeps the value in a register in three loops), where neither cost explains them; a real /LTCG:PGO build of the same test, for speed or for size, written as a macro or as
 inline functions, orders the compares as the original does (0x7f first, 0x70 in the cold part) and keeps the value in
@@ -3578,8 +3579,9 @@ per-case comparison, registers and slots left out, so not on the scale of the ta
 frame lines, `cse .. off` at four sites of each of the 46 tests (184 lines) takes the difference from 601 to 158, with
 184 of 184 compares in memory and no `spill`, `reg` or `tailmerge` line. Every one of the 1,362 cse sites off gives
 1,303, so the original did make other reads common. Only the second-level load is repeated: `x->sym` is read once,
-`->number` four times; LgoMakeFullRegMov (0x101a7da0) shows the same in its cold part. Which source or build gives this
-is open.
+`->number` four times; LgoMakeFullRegMov (0x101a7da0) shows the same in its cold part. The
+source that gives this is an accessor with `__assume`: with it the function compiles to the same bytes as with the 184
+lines, and `x->sym` is not made common either, its reloads are deleted after allocation (loadcse.md 9).
 
 **Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; on cl 14.00 and 15.00
 all three: see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
