@@ -3932,6 +3932,28 @@ def symkeys_helper_spelling_tests():
 symkeys_helper_spelling_tests()
 
 
+def symkeys_member_tests():
+    """symkeys.md 8.2: a call's result through a local instead of a member read back: fewer optimiser temporaries, one frame
+    key more, the same code (Mount & Blade 0x4e7b30)."""
+    if ARCH in ("ppc", "x64"):
+        skip("symkeys: a member read back against a local", "measured on the x86 builds")
+        return
+    import coff
+    d, src = tempfile.mkdtemp(), os.path.join(HERE, "tests", "data", "symkeys_member.cpp")
+    for a in (["symkeys.py", "export", src, "--func", "", "--out", d + "/x.json", "--", "/O2"], ["msvc.py", "cl", "/nologo", "/c", "/O2", "/Gy", "/Fo" + d + "/x.obj", src]):
+        subprocess.run([sys.executable, os.path.join(HERE, "tools", a[0])] + a[1:], capture_output=True, cwd=HERE)
+    ob = coff.Object(d + "/x.obj")
+    code = {n.split("@")[0][1:]: bytes(ob.sections[s]["data"][o:o + z]) for n, s, o, z in ob.functions}
+    fs = {f["name"].split("@")[0][1:]: f["syms"] for f in json.load(open(d + "/x.json"))}
+    n = lambda f, c, ph=None: sum(y["cls"] == c and (ph is None or y["phase"] == ph) for y in fs[f])
+    check("symkeys 8.2: a member read back against a local: hash temporaries fewer, one frame key more, the same code",
+          [(n(b, "hash", "opt") < n(a, "hash", "opt"), n(b, "frame") - n(a, "frame"), code[a] == code[b])
+           for a, b in (("member", "local"), ("twice", "twiceloc"))], [(True, 1, True)] * 2)
+
+
+symkeys_member_tests()
+
+
 def altspots_trim_tests():
     """Offline: where a template's `{{a<|>b}}` ends when more `}` follow (tools/altspots.py), and what cheapunit's trim may
     not remove (a namespace's closing brace, a function reached through a macro or from code that stays, #if branches)."""

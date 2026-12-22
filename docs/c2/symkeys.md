@@ -576,6 +576,7 @@ Consequences for steering:
 | parentheses around an inline call's result `(a.Dot(b))` | +1 | +1 | +1 | +1 | 14.00/15.00: shape 2; 13.10 same |
 | a `bool` flag for a float compare (`bool hit = d > r; if (hit)`) | walk +1, tail +2, later +1 | same | same | same | same |
 | a reference or pointer alias (`const V& aa = a;`, `const V* pb = &b;`) or a copy of a float parameter used in the compares | tail +1, later +15..+34 | same | tail +1, later +9..+26 | same | same (14.00/15.00) |
+| a call's result kept in a local, `L* h = get(k); head = h; if (h->count == 0) use(head);`, instead of stored in the member and read back, `head = get(k); if (head->count == 0) use(head);` (tests/data/symkeys_member.cpp; the function's totals) | −3 (one read back), −11 (two); frame +1 | same | same | same | same |
 | dead expressions, dead locals, folded constants, a compare spelled reversed, a repeated spelling of a value | 0 | 0 | 0 | 0 | same |
 
 The parenthesis rows are the cleanest: they add or remove exactly one walk temp at that statement and nothing
