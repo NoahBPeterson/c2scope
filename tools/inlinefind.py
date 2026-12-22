@@ -331,15 +331,18 @@ class Helper:
             ev = [e for e in ev if not (e[0] == "st" and lin(e[2])[1].get(ESP0) == 1)]
             v = [(t[1], 0, None)] + ([(t[2], 0, None)] if t[2] is not None else []) if t[0] == "ret" else []
             out += features(ev, v, t)
-        res = set()
-        for c, k in out:
-            if c == "call" and isinstance(k, str) and ("a", "imp", k) not in self.imps():
+        return {x for x in self.resolved(out) if x[0] != "op"}
+
+    def resolved(self, fs):
+        """Features with the callees the project names at their addresses in the image; a callee without one is left out."""
+        out, imps = set(), self.imps()
+        for c, k in fs:
+            if c == "call" and isinstance(k, str) and ("a", "imp", k) not in imps:
                 k = self.resolve(k)
                 if k is None:
                     continue
-            if c not in ("op",):
-                res.add((c, k))
-        return res
+            out.add((c, k))
+        return out
 
 
 # ------------------------------------------------------------------------------------------------------- matching
@@ -1018,7 +1021,7 @@ class Search:
                 ev, _v, t, _c = h.seg(b)
                 raw = h.raw.seg(b)
                 evs = [raw[0][n] for n, _e in ev]
-                h.need[b] = tokens([], raw[2]), [tokens([e], ("end",)) for e in evs], t[0]
+                h.need[b] = h.resolved(tokens([], raw[2])), [h.resolved(tokens([e], ("end",))) for e in evs], t[0]
             h.feats = sorted(h.features(), key=lambda x: (x[0], isinstance(x[1], str), x[1]))
             h.solid = sum(self.m.bits(*x) for x in h.feats if x[0] in ("cmp", "mask", "fk", "sh", "call", "coef", "add"))
             h.fbits = sum(self.m.bits(*x) for x in h.feats if x[0] != "off")
