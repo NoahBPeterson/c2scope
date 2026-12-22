@@ -1560,7 +1560,7 @@ class Miner:
             return realize.slot_snap(path, self.func, self.cl, keep=os.path.join(d, "slots"))
         if feat == "keys":
             import symkeys
-            fs = [f for f in symkeys.trace(path, self.cl) if f.name and c2trace.func_match(self.func, f.name)]
+            fs = [f for f in symkeys.trace(path, self.cl, func=self.func) if f.name and c2trace.func_match(self.func, f.name)]
             if not fs:
                 raise RuntimeError("no symkeys trace for %s" % self.func)
             return fs[0]

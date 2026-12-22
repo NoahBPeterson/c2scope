@@ -237,6 +237,12 @@ DLL_SRC = r'''/* c2trace.dll: in-process function-entry/exit tracer for c2.dll (
  *   max <n>       stop logging after n events
  *   func <text>   (repeatable) log only while the decorated name of the function being compiled contains every
  *                 <text> (read at [[[_CurFunc]+0]+4]; `set curfunc <VA>` for another build); logs "# func <n>"
+ *   begin <id>, named <id2> <spec>, bfunc <text> (repeatable)   the same filter where c2 has not named the function
+ *                 yet (symkeys: keys are handed out from SymInit on, _CurFunc is set later): an entry of hook <id>
+ *                 (SymInit) starts a function on its thread, the first entry of hook <id2> after it (the IL reader, whose
+ *                 argument is the function's front-end symbol) gives its name, <spec>. Every event of a function whose
+ *                 name lacks a <text> is dropped, from its start; logs "# byfunc <n>" once and "# other <name>" for each
+ *                 function dropped
  *   ilmax <n>     cap on tuples per '%' IL dump (default 2000000; env C2TRACE_ILMAX on the Python side)
  *   set <name> <hex>  another c2 build (tools/c2build.py): base = preferred image base, regname / opname = the
  *                 _RegName / _TupOpcodeName tables, opcount = entries in the latter, blk / len / mem = tuple layout
@@ -430,8 +436,10 @@ static BYTE *exits;           /* per-depth exit stubs */
  * event at a time, until the disk is full (M&B Agent::shoot 0x44e2b0: one fpreg trial's log grew to 33 GB). Past the
  * cap the log gets `# log cap reached` and the compile is ended (exit status 0xc2, LOGCAP_RC in c2trace.py). */
 static unsigned __int64 logtotal, logcap;
+static int bgtail = -1;       /* `begin`: the thread whose function's undecided first lines end buf (-1: none) */
 static void flush(void) {
     DWORD w;
+    bgtail = -1;
     if (blen && bt.logf != INVALID_HANDLE_VALUE) {
         WriteFile(bt.logf, buf, blen, &w, NULL);
         logtotal += (DWORD)blen;
@@ -468,18 +476,23 @@ static DWORD pend_il; static int pend_max; static int ilmax = 2000000;
 static int pend_x;            /* '%+' / '!+': extended dump (dumpilx) */
 static DWORD pend_fp;         /* '&': x87 view (dumpfp, 13.10 FPColor) */
 static DWORD pend_g;          /* '^': globreg view (dumpg: split pieces, docs/c2/regalloc.md 3.6.11) */
+static int sval(Spec *s, Regs *r, DWORD *stk, Frame *f, DWORD *pv) {   /* a spec's value; 0: a word that is not mapped */
+    DWORD v = 0; int j, ok = 1;
+    if (s->base < 8) v = ((DWORD *)r)[s->base];
+    else if (s->base == 8) ok = stk ? readd((DWORD)(stk + s->idx), &v) : 0;
+    else if (s->base == 10) v = s->idx + delta;
+    else if (s->base == 11) ok = (v = tlsblock()) != 0 ? (v += s->idx, 1) : 0;
+    else ok = f && s->idx < NSAVE ? (v = f->save[s->idx], 1) : 0;
+    for (j = 0; ok && j < s->nder; j++)
+        ok = s->tbl[j] ? readd((DWORD)s->der[j] + delta + 4 * v, &v) : readd(v + s->der[j], &v);
+    *pv = v;
+    return ok;
+}
 static void emit(Spec *s, int ns, Regs *r, DWORD *stk, Frame *f) {
-    int i, j, k;
+    int i, k;
     for (i = 0; i < ns; i++) {
-        DWORD v = 0; int ok = 1;
-        if (s[i].base < 8) v = ((DWORD *)r)[s[i].base];
-        else if (s[i].base == 8) ok = stk ? readd((DWORD)(stk + s[i].idx), &v) : 0;
-        else if (s[i].base == 10) v = s[i].idx + delta;
-        else if (s[i].base == 11) ok = (v = tlsblock()) != 0 ? (v += s[i].idx, 1) : 0;
-        else ok = f && s[i].idx < NSAVE ? (v = f->save[s[i].idx], 1) : 0;
-        for (j = 0; ok && j < s[i].nder; j++)
-            ok = s[i].tbl[j] ? readd((DWORD)s[i].der[j] + delta + 4 * v, &v) : readd(v + s[i].der[j], &v);
-        if (!ok) { out(" ?"); continue; }
+        DWORD v;
+        if (!sval(&s[i], r, stk, f, &v)) { out(" ?"); continue; }
         if (s[i].n <= -2 && s[i].n >= -5) { out(" IL"); pend_il = v; pend_x = s[i].n < -3; pend_max = s[i].n & 1 ? 1 : ilmax; continue; }
         if (s[i].n == -6) { out(" FP"); pend_fp = v; continue; }
         if (s[i].n == -7) { out(" GV"); pend_g = v; continue; }
@@ -547,6 +560,32 @@ static int infunc(void) {
     nm[m] = 0;
     for (i = 0; i < nffilt; i++) if (!namehas(nm, ffilt[i])) return 0;
     return 1;
+}
+/* `begin` / `named` / `bfunc` (top of this file): the function filter of a trace whose events start before _CurFunc names
+ * the function. Per thread (cl 17.00 compiles functions side by side): BG_ALL before its first function, or one whose
+ * name cannot be read: logged; BG_HEAD between `begin` and `named`: logged, and cut from buf again when the name does
+ * not match (if the head is still its tail: no flush, no other thread's line since; else it stays, a function without
+ * a name, which the readers drop); BG_KEEP; BG_DROP: nothing is read or formatted and no exit is hooked, but seq
+ * counts what a full log would, so a kept function's lines are a full log's lines. */
+enum { BG_ALL, BG_HEAD, BG_KEEP, BG_DROP };
+static int BGID = -1, BGNAMEID = -1, BGHOOK = -1, BGNAME = -1;
+static Spec bgspec;
+static char bfilt[MAXFF][FNMAX]; static int nbfilt;
+static int bgst[MAXTHR], bgmark, bglast;
+static void bgbegin(int me) {
+    if (blen > (int)sizeof buf - 60000) flush();
+    bgst[me] = BG_HEAD; bgtail = me; bgmark = blen; bglast = lastthr;
+}
+static void bgnamed(int me, Regs *r, DWORD *stk) {
+    char nm[FNMAX]; DWORD v; int i;
+    bgst[me] = BG_ALL;
+    if (!sval(&bgspec, r, stk, NULL, &v) || !v || !rstr(v, nm, sizeof nm)) return;
+    bgst[me] = BG_KEEP;
+    for (i = 0; i < nbfilt; i++) if (!namehas(nm, bfilt[i])) bgst[me] = BG_DROP;
+    if (bgst[me] == BG_KEEP) return;
+    if (bgtail == me) { blen = bgmark; lastthr = bglast; }
+    out("# other %s\n", nm);
+    flush();                         /* (one line a function: the tools read how far c2 is from the growing log) */
 }
 /* IL layout (`set`; defaults = 14.00). Tuple: next / opcode / kind byte / flags byte / line word / src, dst lists /
  * type word; leaf: payload, second payload; SYM: name record, kind byte, number; kind numbers are mapped to the
@@ -6410,6 +6449,12 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (i == FFHOOK) { force_fpreg(r, stk); if (i != FBHOOK) return; }  /* c2force x87 stack or memory (T35 M3b; on
                                                      * 14.00 / 15.00 it shares the spill point: spill's turn next) */
     if (i == FBHOOK) { force_prio(r, stk); force_spill(r, stk); if (!h->ne && !h->exitp) return; }  /* prio: pop order */  /* c2force spill (a traced probe there logs too) */
+    if (BGHOOK >= 0) {                /* `begin`: the function filter that works before c2 has named the function */
+        if (i == BGHOOK) bgbegin(me);
+        else if (i == BGNAME && bgst[me] == BG_HEAD) bgnamed(me, r, stk);
+        if (bgst[me] == BG_DROP) { seq += h->exitp ? 2 : 1; return; }
+        if (bgtail != me) bgtail = -1;
+    }
     for (k = 0; k < MAXDEPTH; k++)    /* this thread's frames abandoned by longjmp */
         if (frames[k].tid == tid && frames[k].esp <= esp0) { frames[k].tid = 0; tdep[me]--; }
     depth = tdep[me];
@@ -6458,6 +6503,10 @@ static void __cdecl on_exit2(Regs *r) {
     if (f->hook == FRLHOOK) { frl_exit(k, r); return; }   /* c2force recalcload */
     if (flpoint[f->hook]) { flexit(f, k, r); return; }   /* c2force cross-block placement: a skippable call's result */
     if (inpt[f->hook]) { inexit(f->hook, r); return; }   /* c2force inline decisions: a site's answers */
+    if (BGHOOK >= 0) {
+        if (bgst[me] == BG_DROP) { seq++; return; }
+        if (bgtail != me) bgtail = -1;
+    }
     if (!infunc()) return;
     if (seq < maxev) {
         thrmark(me);
@@ -6620,6 +6669,11 @@ static void points(void) {
     int i;
     out("# c2trace base %x hooks %d\n", (DWORD)bt.base, nhooks);
     if (nffilt) out("# func %d\n", nffilt);             /* marker: this DLL filters by function (`func`) */
+    if (nbfilt && BGID >= 0 && BGNAMEID >= 0) {         /* the same from the function's start (`begin`) */
+        for (i = 0; i < nhooks; i++) { if (hooks[i].id == BGID) BGHOOK = i; if (hooks[i].id == BGNAMEID) BGNAME = i; }
+        if (BGNAME < 0) BGHOOK = -1;
+        if (BGHOOK >= 0) out("# byfunc %d\n", nbfilt);  /* marker */
+    }
     if (IHOOKID >= 0) {                                 /* c2feed */
         for (i = 0; i < nhooks; i++) if (hooks[i].id == IHOOKID) IHOOK = i;
         fd_load();
@@ -7067,6 +7121,13 @@ static void install(BYTE *base) {
             } else FSHOOKID = -1;
         } else if (!strcmp(a, "func") && nffilt < MAXFF) {
             if (sscanf(line, "func %1023s", ffilt[nffilt]) == 1) nffilt++;
+        } else if (!strcmp(a, "begin")) {
+            sscanf(line, "begin %d", &BGID);
+        } else if (!strcmp(a, "named")) {
+            char sp[64];
+            if (sscanf(line, "named %d %63s", &BGNAMEID, sp) != 2 || !parsespec(sp, &bgspec)) BGNAMEID = -1;
+        } else if (!strcmp(a, "bfunc") && nbfilt < MAXFF) {
+            if (sscanf(line, "bfunc %1023s", bfilt[nbfilt]) == 1) nbfilt++;
         } else if (!strcmp(a, "flush")) eachflush = 1;
 #ifdef C2T_BATCH
         else if (!strcmp(a, "batch")) {              /* batch <hook id>: _InvokeCompilerPassW, once per file */
@@ -7783,7 +7844,7 @@ def func_filter(pat):
     (func_pat), split around anonymous-namespace hashes (the DLL tests plain substrings; the hash depends on the
     compile's path). [] selects everything."""
     p = func_pat(pat) if pat else ""
-    return [x for x in _ANON_NS.split(p) if x and not x.isspace()][:4] if p else []
+    return [x for x in re.split(r"\?A0x[0-9a-fA-F]*@", p) if x and not x.isspace()][:4] if p else []
 
 
 def curfunc_va():
@@ -7791,10 +7852,15 @@ def curfunc_va():
     return c2build.get("globals", {}).get("_CurFunc", "10d123ac") if c2build.table() else "10d123ac"
 
 
-def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None):
+def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None, byfunc=None):
     """The trace config c2trace.dll reads (%C2TRACE_CFG%) for these parsed hooks. `func` (or the environment
     variable C2TRACE_FUNC when func is None, else the tool's own --func; C2TRACE_FUNC= empty turns it off): log only
-    while that function is compiled (DLL directive `func`)."""
+    while that function is compiled (DLL directive `func`).
+    byfunc: (--func value, k, j) for a trace that needs a function's events from before _CurFunc names it: hooks[k] is
+    SymInit (a function starts), hooks[j] the IL reader (DLL directives `begin`, `named`, `bfunc`; a DLL that does not
+    know them logs every function: byfunc_said)."""
+    if byfunc:
+        func = False
     if func is None:   # C2TRACE_FUNC (set and empty: no filter), else the tool's --func
         func = (os.environ["C2TRACE_FUNC"] if "C2TRACE_FUNC" in os.environ else ARGV_FUNC) or None
     with open(cfg, "w") as f:
@@ -7807,6 +7873,10 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
         elif ((force_file() if forced is None else forced) or os.environ.get("C2FEED")) and not c2build.get("gen17"):
             # c2force (T32), c2feed: the DLL reads _CurFunc
             f.write("set curfunc %s\n" % curfunc_va())
+        rname = c2build.get("reader_name") if c2build.table() else "s1>4"      # the reader's FUNC argument -> its name
+        if byfunc and rname and func_filter(byfunc[0]):
+            f.write("begin %d\nnamed %d %s\n" % (byfunc[1], byfunc[2], rname))
+            f.writelines("bfunc %s\n" % x for x in func_filter(byfunc[0]))
         if os.environ.get("C2TRACE_ILMAX"):
             f.write("ilmax %d\n" % int(os.environ["C2TRACE_ILMAX"]))
         if os.environ.get("C2TRACE_ILPAS"):          # memory leaves print their PAS index (tools/loadcse.py)
@@ -8301,12 +8371,32 @@ def atomic_pch(cl, src):
     return _PCH[key]
 
 
-def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None, force=None):
+_BYFUNC_SAID = []
+
+
+def byfunc_said(cfg_text, log_text):
+    """False (and one line on stderr per process) when the config asked for one function's events from its start
+    (`begin`) and the c2trace.dll that ran does not know that: its log holds every function (the readers select the
+    function from it, so results are the same, only slower)."""
+    if "\nbegin " not in "\n" + cfg_text or "\n# byfunc " in "\n" + log_text[:4096]:
+        return True
+    if not _BYFUNC_SAID:
+        _BYFUNC_SAID.append(1)
+        sys.stderr.write("c2trace: the c2trace.dll that ran this compile cannot start a function's log before c2 names it "
+                         "(directive `begin`): every function was logged, slower with the same result; reinstall it: "
+                         "C2_BUILD=%s uv run tools/c2trace.py install (%s, or a compile server's copy)\n" % (
+                             c2build.name(), os.path.join(TBIN, "c2trace.dll")))
+    return False
+
+
+def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None, force=None, byfunc=None):
     """Compile src with the traced c2; returns (img, hooks, rc, cl output, raw log text).
     Relative `src` and `keep` paths are taken against the caller's cwd (resolved here, before anything runs elsewhere).
     func: a --func value; events are then logged only while that function is compiled (write_cfg; default: the
     environment variable C2TRACE_FUNC if set, else the tool's own --func; False or C2TRACE_FUNC= empty: everything).
-    force: c2force's directive file (False: none) instead of env C2FORCE (force_file), for compiles from threads."""
+    force: c2force's directive file (False: none) instead of env C2FORCE (force_file), for compiles from threads.
+    byfunc: (--func value, k, j): only that function's events, those before _CurFunc names it included; hook_texts[k] is
+    SymInit's entry, hook_texts[j] the IL reader's (symkeys, opsites; write_cfg, byfunc_said)."""
     src = os.path.abspath(src)
     if not os.path.isfile(src):
         # before anything is written: a script that passed a relative source from the wrong cwd used to leave one
@@ -8336,7 +8426,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
     d = keep or tempfile.mkdtemp(prefix="c2trace_")
     os.makedirs(d, exist_ok=True)
     cfg, log = os.path.join(d, "c2trace.cfg"), os.path.join(d, "c2trace.log")
-    write_cfg(cfg, img, fhooks, maxn, exit_all, func, forced=bool(ff))
+    write_cfg(cfg, img, fhooks, maxn, exit_all, func, forced=bool(ff), byfunc=byfunc)
     if os.path.exists(log):
         os.remove(log)
     stem = os.path.splitext(os.path.basename(src))[0]
@@ -8419,6 +8509,8 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
             text = f.read().decode("latin-1")
     else:
         text = open(log, errors="replace").read()
+    if byfunc:
+        byfunc_said(open(cfg).read(), text)
     if "\nset fename 1" in "\n" + open(cfg).read() and "# fename 1" not in text[:4096]:
         sys.stderr.write("c2trace: the c2trace.dll that ran this compile predates `set fename` (a compile server's copy: "
                          "redeploy %s there, or C2TRACE_REMOTE=0): call-target names in the plain IL dump are the old, "

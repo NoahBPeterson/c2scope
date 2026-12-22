@@ -44,6 +44,11 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2026-12-22: symkeys, opsites, addrwhy, sulever and the other users of symkeys' trace log only `--func`'s function, from its
+  SymInit on (c2trace.dll directives `begin` / `named` / `bfunc`; tracer.md "Function filter", symkeys.md "Big units"):
+  12.00.8966, 13.00.9044, 13.00.9466, 13.10.3052, 13.10.3077, 14.00, 15.00, 17.00.61030 x64 and both Xbox 360 builds. Their
+  c2trace.dll must be reinstalled for the speed; an older one gives the same results from a full log and says so. Reported
+  by the Mount & Blade decompilation (agent_logic.cpp: minutes and hundreds of MB of log for one function).
 - 2026-12-22: `inlinefind` (docs/c2/inlinefind.md): names the known functions inlined in a function of an original, for any
   x86 or x64 image and the project's own cl; checked on code of 13.10.3052, 14.00, 15.00 and 17.00 x86 / x64. Rust engine
   (`c2scope inlinefind`), Python kept as its reference. Requested by the Mount & Blade decompilation.

@@ -1981,9 +1981,19 @@ while a chosen function is being compiled:
   `agent_logic.cpp` (463 KB, 13.10, `regs --func ?move_dir@Agent@@...`, local wine): 193 MB of log and 76 s
   unfiltered, 4 KB and 11 s filtered, the same report. `C2TRACE_FUNC=`
   (set, empty) turns the filter off; `func=False` does the same for one call.
-- Exception: `symkeys.py` traces unfiltered (`func=False`), and so do the tools that use it (sulever, effectmine's
-  key feature). Symbol keys are assigned before `_CurFunc` names the function, and those events are dropped by the
-  filter.
+- From the function's start (`begin`, 2026-12-22): symbol keys are assigned before `_CurFunc` names the function, so
+  this filter would drop those events. `symkeys.py` and opsites' bundle (sulever, addrwhy, effectmine's and realize's
+  keys, c2force's `swap` derive) use a second one, `run_trace(..., func=False, byfunc=(PAT, k, j))` with hook k =
+  SymInit's entry and j = RdrReadProc's: `begin k` (an entry of hook k starts a function on its thread), `named j SPEC`
+  (the first entry of hook j after it: SPEC is the function's name, from the build table's `reader_name`), `bfunc TEXT`
+  (up to 4, as `func`). The lines between the two are cut from the log's buffer again when the name does not match
+  (they stay if another thread wrote in between; a function without a name is dropped by the readers). Until the next
+  `begin` that thread's hooks return at once: nothing read, no exit hooked, but `seq` counts as in a full log, so the kept
+  lines are a full log's lines. A name that cannot be read: logged. The log has `# byfunc <n>` at its head and
+  `# other NAME` per function left out. State is per thread (17.00) and starts afresh for each file of a batch.
+- `func=False` with everything logged is left where the whole unit is the subject: c2inline / c2inline17 (compile order,
+  callee sizes and earlier rejects of other functions decide a site; few hooks, small logs), x360/opnamer. c2force17,
+  c2feed and pgolayout_trace pass it with no event hooks, so there is nothing to filter.
 - A compile server whose c2trace.dll predates the directive ignores it (no `# func` line) and logs everything;
   the Python side filters by name as before, so results are the same, only bigger. Builds: all four.
 

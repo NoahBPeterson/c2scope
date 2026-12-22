@@ -240,7 +240,7 @@ def spell(a, f, site, evs, cl):
 
     def one(r):
         try:
-            fs = [g for g in symkeys.trace(r[2], cl) if g.name and c2trace.func_match(a.func, g.name)]
+            fs = [g for g in symkeys.trace(r[2], cl, func=a.func) if g.name and c2trace.func_match(a.func, g.name)]
         except SystemExit as ex:
             return "compile failed (%s)" % ex
         if not fs:
@@ -295,7 +295,7 @@ def main():
     if a.from_:
         funcs = symkeys.from_json(json.load(open(a.from_)))
     elif a.src:
-        funcs = symkeys.trace(a.src, cl)
+        funcs = symkeys.trace(a.src, cl, func=a.func)
     else:
         ap.error("need <src> or --from")
     sel = [f for f in funcs if f.name and c2trace.func_match(a.func, f.name)]
