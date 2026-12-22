@@ -2986,6 +2986,11 @@ def trace(src, cl, imm=False, func=None, trim=False):
         if w.is_alive():
             w.join()
         shutil.rmtree(keep, ignore_errors=True)
+    if tr and rc:
+        m = re.search(r"[^\n]*\berror C\d+[^\n]*", out or "")
+        progress("--trim: the trimmed unit does not compile (%s): tracing the whole unit" % (
+            m.group(0).strip()[-200:] if m else "exit %s" % rc))
+        return trace(src, cl, imm=imm, func=func)
     hit = c2trace.STATS.get("cached")
     progress("traced%s: log %.1f MB; parsing" % (" (from the compile cache)" if hit else "", len(text) / 1e6))
     if rc:

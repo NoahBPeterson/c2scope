@@ -45,7 +45,7 @@ import argparse, hashlib, difflib, itertools, math, os, re, shutil, sys, time
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image import ROOT
-import c2trace, c2regs, c2scratch, jumptables
+import c2trace, c2regs, c2scratch, jumptables, altspots
 
 
 def out_name(path, func=None):
@@ -67,7 +67,6 @@ def out_name(path, func=None):
     return stem + "-" + hashlib.md5(key.encode()).hexdigest()[:6]
 
 
-ALT = re.compile(r"\{\{(.*?\}*)\}\}(?!\})", re.S)   # a code `}` just before the closing `}}` stays in the alternative
 
 
 def cl_errors(text, n=300):
@@ -1029,13 +1028,13 @@ def main():
     orig = orig_instrs(a.asm_vs) if a.asm_vs else None
 
     text = open(a.template).read()
-    if any("{{" in m.group(1) and "<|>" in m.group(1) for m in ALT.finditer(text)):
+    if any("{{" in m.group(1) and "<|>" in m.group(1) for m in altspots.finditer(text)):
         sys.exit("nested {{..}} alternatives are not supported: flatten the grid (every variant would fail to compile)")
     # a `{{..}}` without `<|>` is code, not a spot: a nested brace initialiser (`int f[2][2]={{0,1},{2,3}};`) in a
     # pack unit used to be taken as a one-way spot and lost its outer braces in every variant
-    spots = [m.group(1).split("<|>") for m in ALT.finditer(text) if "<|>" in m.group(1)]
+    spots = [m.group(1).split("<|>") for m in altspots.finditer(text) if "<|>" in m.group(1)]
     # a `{{a|b}}` (one bar) is a mistyped spot, not code: it would run as one variant with the braces reaching cl
-    for m in ALT.finditer(text):
+    for m in altspots.finditer(text):
         if "<|>" not in m.group(1) and re.search(r"(?<![|<])\|(?![|>])", m.group(1)) and "{" not in m.group(1):
             print("warning: line %d: {{%s}} has a `|` but no `<|>`: alternatives are separated by `<|>`; it stays code"
                   % (text.count("\n", 0, m.start()) + 1, m.group(1)[:60]), file=sys.stderr, flush=True)
@@ -1053,7 +1052,7 @@ def main():
     jobs = []
     for k, combo in enumerate(combos):
         it = iter(combo)
-        body = ALT.sub(lambda m: m.group(1).split("<|>")[next(it)] if "<|>" in m.group(1) else m.group(0), text)
+        body = altspots.sub(lambda m: m.group(1).split("<|>")[next(it)] if "<|>" in m.group(1) else m.group(0), text)
         body = re.sub(r'#include "([^"]+)"', lambda m: '#include "%s"' % os.path.join(hdr_dir, m.group(1))
                   if os.path.exists(os.path.join(hdr_dir, m.group(1))) else m.group(0), body)
         d = os.path.join(out, "v%03d" % k)

@@ -35,11 +35,14 @@ HDRSTOP = "\n#pragma hdrstop\n"
 
 
 def _scan(text):
-    """(depth0_semis, preproc_line_ends, depth_at): positions just past each `;` at brace depth 0 outside #if blocks,
+    """(depth0_semis, preproc_line_ends, depth_at): positions just past each `;` (and each namespace's `}`) at brace
+    depth 0 outside #if blocks,
     the end of every preprocessor line, and a function giving the brace depth at a position. Comments, strings and
     character literals are skipped; a preprocessor line (with its continuations) is one unit."""
     semis, pends, marks = [], [], []          # marks: (pos, depth) after each brace
     depth, cond, k, n = 0, 0, 0, len(text)
+    branch = []                               # the depth at each open #if: every #else / #elif branch starts from it
+    space = False                             # the open depth-0 brace is a namespace's or extern "C"'s
     bol = True
     while k < n:
         c = text[k]
@@ -61,8 +64,15 @@ def _scan(text):
             w = d.group(1) if d else ""
             if w in ("if", "ifdef", "ifndef"):
                 cond += 1
+                branch.append(depth)
+            elif w in ("else", "elif") and branch:
+                if depth != branch[-1]:
+                    depth = branch[-1]
+                    marks.append((k, depth))
             elif w == "endif":
                 cond -= 1
+                if branch:
+                    branch.pop()
             pends.append(min(e + 1, n))
             k = e + 1
             bol = True
@@ -83,12 +93,16 @@ def _scan(text):
             e = text.find("*/", k + 2)
             k = n if e < 0 else e + 2
         elif c == "{":
+            if depth == 0:
+                space = bool(re.search(r'(?:\bnamespace(?:\s+\w+)?|\bextern\s*"C(?:\+\+)?")\s*$', text[max(0, k - 200):k]))
             depth += 1
             marks.append((k + 1, depth))
             k += 1
         elif c == "}":
             depth -= 1
             marks.append((k + 1, depth))
+            if depth == 0 and space:          # what follows a namespace is no part of it
+                (semis if cond == 0 else pends).append(k + 1)
             k += 1
         elif c == ";":
             if depth == 0 and cond == 0:
@@ -102,6 +116,7 @@ def _scan(text):
     def depth_at(p):
         i = bisect.bisect_right(mpos, p) - 1
         return marks[i][1] if i >= 0 else 0
+    depth_at.closes = [p for p, d in marks if d == 0 and text[p - 1] == "}"]     # where file scope is reached again
     return semis, pends, depth_at
 
 
@@ -110,9 +125,15 @@ def _fs_functions(text):
     the head start being just past the previous `;`, `}` or preprocessor line at depth 0."""
     import helpersweep
     semis, pends, depth_at = _scan(text)
-    fns = [fn for fn in helpersweep.functions(text) if depth_at(fn[2]) == 0]
-    ends = sorted(set(semis + pends + [fn[3] for fn in fns]))
     import bisect
+    fns = []
+    for name, params, b, e, d in helpersweep.functions(text):
+        if depth_at(b) == 0:
+            # the end by the scan's depth: a head written twice under #if / #else opens two braces and closes one, and
+            # brace matching alone ran to the end of the file
+            i = bisect.bisect_right(depth_at.closes, b)
+            fns.append((name, params, b, depth_at.closes[i] if i < len(depth_at.closes) else e, d))
+    ends = sorted(set(semis + pends + [fn[3] for fn in fns]))
     out = []
     for name, _params, b, e, d in fns:
         i = bisect.bisect_right(ends, d) - 1
@@ -152,13 +173,32 @@ def _idents(text):
 
 
 def trim_plan(text, lo, hi):
-    """[(start, end)] of file-scope function definitions outside [lo, hi) that the span does not reach by name."""
+    """[(start, end)] of file-scope function definitions outside [lo, hi) that the span does not reach by name. Code
+    that stays whatever the span is (functions in a namespace or class body, initialisers) must still compile, so what it
+    names stays as well; a macro reaches what its replacement names (M&B `LOG_TIMED(str)` -> `log_timed`)."""
+    import helpersweep
     fns = _fs_functions(text)
+    _semis, _pends, depth_at = _scan(text)
     need = _idents(text[lo:hi])
+    for fn in helpersweep.functions(text):
+        if depth_at(fn[2]) > 0:
+            need |= _idents(text[fn[4]:fn[3]])
+    k = 0
+    for f in sorted(fns, key=lambda f: f[2]) + [(None, None, len(text), 0, len(text))]:
+        for m in re.finditer(r"=[^;{}=][^;{}]*;|=\s*\{[^;]*;", text[k:f[2]]):          # initialisers between functions
+            if depth_at(k + m.start()) == 0:
+                need |= _idents(m.group(0))
+        k = max(k, f[4])
+    macros = {}
+    for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)((?:[^\n\\]|\\\r?\n|\\.)*)", text, re.M):
+        macros.setdefault(m.group(1), set()).update(_idents(m.group(2)))
     keep = set()
     changed = True
     while changed:
         changed = False
+        for name in [x for x in macros if x in need]:
+            need |= macros.pop(name)
+            changed = True
         for i, (name, qual, hs, b, e) in enumerate(fns):
             if i in keep or hs < hi and e > lo:
                 continue

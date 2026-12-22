@@ -13,9 +13,8 @@ import argparse, itertools, os, re, shutil, sys
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image import Image, ROOT
-import chk
+import chk, altspots
 
-ALT = re.compile(r"\{\{(.*?\}*)\}\}(?!\})", re.S)   # a code `}` just before the closing `}}` stays in the alternative
 
 
 def score(img, src, key, flags):
@@ -62,7 +61,7 @@ def main():
     if not img.func(key):
         sys.exit("no function %s in %s" % (a.key, img.name))
     text = open(a.template).read()
-    spots = [m.group(1).split("<|>") for m in ALT.finditer(text)]
+    spots = [m.group(1).split("<|>") for m in altspots.finditer(text)]
     combos = list(itertools.product(*[range(len(s)) for s in spots]))
     if len(combos) > a.max:
         sys.exit("%d combinations (> --max %d): split the grid" % (len(combos), a.max))
@@ -73,7 +72,7 @@ def main():
     jobs = []
     for k, combo in enumerate(combos):
         it = iter(combo)
-        body = ALT.sub(lambda m: m.group(1).split("<|>")[next(it)], text)
+        body = altspots.sub(lambda m: m.group(1).split("<|>")[next(it)], text)
         # keep the template's own directory reachable for its quoted includes
         body = re.sub(r'#include "([^"]+)"', lambda m: '#include "%s"' % os.path.join(hdr_dir, m.group(1)), body)
         p = os.path.join(out, "v%03d.cpp" % k)

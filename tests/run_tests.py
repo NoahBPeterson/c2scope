@@ -3774,6 +3774,48 @@ def glob_any(pat):
 incsnap_tests()
 
 
+def altspots_trim_tests():
+    """Offline: where a template's `{{a<|>b}}` ends when more `}` follow (tools/altspots.py), and what cheapunit's trim may
+    not remove (a namespace's closing brace, a function reached through a macro or from code that stays, #if branches)."""
+    import altspots, cheapunit
+    alts = lambda t: [altspots.sub(lambda m: m.group(1).split("<|>")[k], t) for k in (0, 1)]
+    check("altspots: a brace after `}}` goes to the enclosing block or to the last alternative, whichever balances",
+          (alts("f() { {{a;<|>b;}}}"), alts("f() { {{a;<|>b;}}};"), alts("{{a;<|>{ b; }}}"), alts("f() { {{a;<|>{ b; }}}}"),
+           alts("{{if (x) {<|>{}} y; }")),
+          (["f() { a;}", "f() { b;}"], ["f() { a;};", "f() { b;};"], ["a;", "{ b; }"], ["f() { a;}", "f() { { b; }}"],
+           ["if (x) { y; }", "{ y; }"]))
+    src = """int g(int);
+namespace n { int decl(int);
+}
+
+int first(int a) { return a; }
+#define VIA(x) by_macro(x)
+int by_macro(int a) { return g(a); }
+#ifdef A
+int split(int a) {
+#else
+int split(int a, int b) {
+#endif
+    return a; }
+int unused1(int a) { return a; }
+int from_ns(int a) { return a; }
+namespace n { inline int stays(int a) { return from_ns(a); } }
+int unused2(int a) { return a; }
+int init(int a) { return a; }
+int table = init(3);
+int target(int a) { return VIA(a); }
+"""
+    lo = src.index("int target")
+    cut = [src[a:b] for a, b in cheapunit.trim_plan(src, lo, len(src))]
+    names = [n for n in ("first", "by_macro", "unused1", "from_ns", "unused2", "init") if any("int %s(" % n in c for c in cut)]
+    check("cheapunit trim: cuts what nothing reaches; keeps a macro's callee, what a namespace's code or an initialiser "
+          "names, and every namespace brace", (names, any("namespace" in c or c.lstrip().startswith("}") for c in cut)),
+          (["first", "unused1", "unused2"], False))
+
+
+altspots_trim_tests()
+
+
 def cheapunit_tests():
     """tools/cheapunit.py: rwsweep / converge compile each variant through a cheaper unit (a precompiled header of
     the unchanged text before the target, the definitions the target does not reach removed), only after the cheap
