@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// (Ordered by the numbers, not by the texts.)
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Sym(pub u32);
 
 macro_rules! symbols {
