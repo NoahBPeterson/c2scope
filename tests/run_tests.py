@@ -5429,10 +5429,10 @@ def addrwhy86_tests():
     check("addrwhy x86 scaled: codegen fixes the roles, RegAssign's picks the registers (two scratch lines)",
           (bool(re.search(r"\*4\]\n\s+orig .*\[swap\]", o)), "decision: codegen puts the scaled value in the index" in o,
            len(re.findall(r"`scratch \S+ t\d+ e\wx`", o)) >= 2), (True, True, True))
-    check("addrwhy x86 unscaled: the folded add's sort K13 (line 0, paired by `_k`) swap, and the lea's K12 same",
-          (bool(re.search(r"^  K 13 line \d+ OPADD swap: \$o\d+ \(key \d+\), _k", o, re.M)),
+    check("addrwhy x86 unscaled: the folded add's sort K13 (line 0, paired by `_k`) WRONG, and the lea's K12 right",
+          (bool(re.search(r"^  K 13 line \d+ OPADD WRONG: \$o\d+ \(key \d+\), _k", o, re.M)),
            bool(re.search(r"^    c2force \(oracle, not a match\): `swap \S+ 13`", o, re.M)),
-           bool(re.search(r"^  K 12 line 4 OPADD same: _p", o, re.M))), (True, True, True))
+           bool(re.search(r"^  K 12 line 4 OPADD right: _p", o, re.M))), (True, True, True))
     if _c2b.table() is not None and not (_c2b.get("force") or {}).get("swap"):
         skip("addrwhy x86: the oracle `swap F 13`", "no swap decision point in this build's table (force.swap)")
         return
@@ -5736,7 +5736,8 @@ def opsites17_tests():
     out = sk("17.00", "sites", "--asm-ours", os.path.join(O, "intrin17.bundle.json.gz"), "--func", "sse_sort_probe",
              "--asm-vs", os.path.join(O, "intrin17_flip.s"))
     check("opsites17: intrinsic sorts read off the FLIP_KEYS listing (10 swap, 1 same; the rest constants)",
-          re.findall(r"^# \d+ pass-2 sorts: (\d+) same, (\d+) swap", out, re.M), [("1", "10")])
+          re.findall(r"^#### \S*sse_sort_probe\S*: \d+ operand orders: (\d+) right, (\d+) WRONG, 0 not compared", out, re.M),
+          [("1", "10")])
     check("opsites17: every read verdict right against flip.json, every real flip read",
           truth("17.00", "intrin17.bundle.json.gz", "intrin17_flip.s",
                 os.path.join("tests", "data", "symkeys17_intrin", "flip.json"), "sse_sort_probe"), (11, 0, 10))
@@ -5750,11 +5751,14 @@ def opsites17_tests():
     # codegen tuple since NColor renumbers the temps, symkeys.md 14.2)
     for build, tag, cases in (("17.00", "probe17", (("acc2", (5, 0), "1/1", "swap:t,s"),
                                                      ("acc3", (13, 0), "2/2", "swap:t,s"),
-                                                     ("iacc", (3, 0), "2/2", "swap:v,u"))),
+                                                     # (4: the final IL's `_imul2` is an imul of the listing)
+                                                     ("iacc", (4, 0), "2/2", "swap:v,u"))),
                               # 14.00: one more verdict each since an OPADD folded into an address is read off its
                               # SIB pair (opsites.fold_addresses, c2force.md "Address-folded adds")
                               ("14.00", "probe14", (("acc2", (12, 0), "1/1", "swap:_t,_s"),
-                                                     ("acc3", (13, 0), "2/2", "swap:_t,_s"),
+                                                     # (1/1: the flip is named by its K, not together with
+                                                     # the unread product of the same names on that line)
+                                                     ("acc3", (13, 0), "1/1", "swap:_t,_s"),
                                                      ("iacc", (2, 0), "2/2", "swap:_v,_u")))):
         got, want = [], []
         for fn, tr, sat, edit in cases:
@@ -5770,10 +5774,10 @@ def opsites17_tests():
           truth("17.00", "inffast17.bundle.json.gz", "inffast17_dmask.s", os.path.join(O, "inffast17_dmask.json.gz"),
                 "inflate_fast"), (12, 0, 1))
     out = sk("17.00", "levers", "--asm-ours", os.path.join(O, "inffast17.bundle.json.gz"), "--func", "inflate_fast",
-             "--asm-vs", os.path.join(O, "inffast17_dmask.s"), "--asm-keep", "--top", "3")
-    check("opsites17: inflate_fast levers --asm-keep from the listing alone: swap:dmask,state first, all 12 sites",
-          re.search(r"^(\d+/\d+) sites +\d+ other flips +(.*)$", out, re.M).groups() if "sites" in out else None,
-          ("12/12", "swap:dmask,state"))
+             "--asm-vs", os.path.join(O, "inffast17_dmask.s"), "--top", "3")
+    check("opsites17: inflate_fast levers from the listing alone: dmask declared above an earlier local first (as "
+          "`dmask = 0;` before `state = ..` does), the 11 right orders kept, none broken",
+          bool(re.search(r"^1/1 sites +0 other flips  swap:dmask,\w+$", out, re.M)), True)
 
     # every function of a bundle against a variant's listings (NAME_var.json.gz: export, listing per function):
     # (right, wrong, real flips read, hidden, memory) over all functions, sorts paired by `compare`'s truth
@@ -5820,11 +5824,95 @@ def opsites17_tests():
     # the addresses there) and the report raised IndexError on the sites after it
     out = sk("17.00", "sites", "--asm-ours", os.path.join(O, "bytefield17.bundle.json.gz"), "--func", "bytefield",
              "--asm-vs", os.path.join(O, "bytefield17.s"))
-    check("opsites17 #3 P.S.: a byte field at +0x10 of an offset-form listing: all 5 read, no IndexError",
-          (re.findall(r"^# \d+ pass-2 sorts: (\d+) same", out, re.M), "Traceback" in out), (["5"], False))
+    check("opsites17 #3 P.S.: a byte field at +0x10 of an offset-form listing: all 7 read, no IndexError",
+          (re.findall(r"^#### .*operand orders: (\d+) right", out, re.M), "Traceback" in out), (["7"], False))      # (7: the imul and the sum of four)
 
 
 opsites17_tests()
+
+
+def opsites_nary_tests():
+    """Sums of three and more terms read against the original's code, and levers that keep the rest (symkeys.md section
+    13, the Mount & Blade light_mesh report). tests/data/opsites/nary.cpp (x86, this build): the base against compiles
+    of the same source with other keys (/DSWAP: first references the other way round, /DPAD=n: n dead locals), whose
+    traced sorts are the truth."""
+    if not _c2b.name().startswith(("13.10", "14.00.5", "15.00.3")):
+        skip("opsites n-ary (6 checks)", "13.10, 14.00 and 15.00 x86")
+        return
+    src = os.path.join(HERE, "tests", "data", "opsites", "nary.cpp")
+    kd = tempfile.mkdtemp()
+    code = """if 1:
+        import sys, json, os, collections
+        sys.path.insert(0, 'tools')
+        import c2trace, symkeys as S, opsites as O, tsweep
+        src, kd = sys.argv[1:3]
+        B = {}
+        for v in ('', '/DSWAP', '/DPAD=3', '/DPAD=7'):
+            B[v] = O.trace_bundle(src, ['/c', '/O2', '/TP'] + v.split())[1]
+        json.dump(B[''], open(os.path.join(kd, 'base.json'), 'w'))
+        json.dump(B['']['export'], open(os.path.join(kd, 'export.json'), 'w'))
+        c = collections.Counter()
+        for v, fns in (('/DSWAP', 'held order isum addr'), ('/DPAD=3', 'rot held order isum addr'), ('/DPAD=7', 'rot order isum')):
+            fs, gs = S.from_json(B['']['export']), {g.name: g for g in S.from_json(B[v]['export'])}
+            for fn in fns.split():
+                f = [x for x in fs if x.name and c2trace.func_match(fn, x.name)][0]
+                t = os.path.join(kd, fn + v[2:].replace('=', '') + '.s')
+                O.write_orig(B[v]['funcs'][f.name]['listing'], t, f.name)
+                recs = O.analyse(f, B['']['funcs'][f.name], tsweep.orig_instrs(t), S)
+                c.update({'all ' + k: n for k, n in O.truth(f, recs, gs[f.name], S).items()})
+                na = [r for r in recs if len(O.nonconst(r['e'])) > 2]
+                c.update({'nary ' + k: n for k, n in O.truth(f, na, gs[f.name], S).items()})
+        print(json.dumps(c))
+        """
+    r = subprocess.run([sys.executable, "-c", code, src, kd], capture_output=True, text=True, cwd=HERE)
+    try:
+        c = json.loads(r.stdout.splitlines()[-1])
+    except (ValueError, IndexError):
+        c = {"no output": r.stderr[-300:]}
+
+    def count(pre, *ks):
+        return sum(c.get(pre + " " + k, 0) for k in ks)
+    wrong = ("same/swap", "swap/same", "swap/other")
+    check("opsites n-ary: no verdict of any sort is wrong against four traced compiles (over 100 read, 10 flips among them)",
+          (count("all", *wrong), count("all", "same/same", "swap/swap") > 100, count("all", "swap/swap") >= 10), (0, True, True))
+    check("opsites n-ary: sums of 3 and 4 terms are read (x87, integer, xor, or, and, imul, addresses), the flips with the "
+          "order found; none is left to `n-ary`",
+          (count("nary", *wrong), count("nary", "same/same") >= 5, count("nary", "swap/swap") >= 5,
+           sum(v for k, v in c.items() if k.startswith("nary n-ary/"))), (0, True, True, 0))
+
+    def sk(*args, **env):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py")] + list(args), capture_output=True,
+                           text=True, cwd=HERE, env=dict(os.environ, **env))
+        return r.stdout + r.stderr
+    b = ["--asm-ours", os.path.join(kd, "base.json"), "--func", "rot", "--asm-vs", os.path.join(kd, "rotPAD3.s")]
+    out = sk("sites", *b[:3], "order", "--asm-vs", os.path.join(kd, "orderPAD3.s"))
+    m = re.match(r"#### \S+: (\d+) operand orders: (\d+) right, (\d+) WRONG, (\d+) NOT COMPARED \((.*?)\)", out)
+    check("symkeys sites --asm-vs: the first line counts right, WRONG and NOT COMPARED (by kind), and they add up",
+          bool(m) and int(m.group(1)) - sum(int(m.group(k)) for k in (2, 3, 4)) - int((re.search(
+              r"(\d+) that change no code", out.split("\n")[0]) or [0, 0])[1]) == 0 and
+          int(m.group(4)) == sum(int(x) for x in re.findall(r"(\d+) [\w-]+ OP", m.group(5))), True)
+    out = sk("levers", *b, "--top", "4", "--n", "1,2,3")
+    top = re.search(r"^(\d+)/\1 sites +0 other flips  (.*(?:\n    .*)*)", out, re.M)
+    check("symkeys levers --asm-vs: right orders are kept by default (printed), the 3 dead locals of the original are "
+          "an answer that breaks nothing, and the result repeats what was compared",
+          (bool(top) and bool(re.search(r"add:frame@_\w+:[23]\b", top.group(2))),
+           bool(re.search(r"^# \d+ constraints added: the orders read as right are kept", out, re.M)),
+           "not compared" in out.strip().split("\n")[-1].lower()), (True, True, True))
+    ex = ["--from", os.path.join(kd, "export.json"), "--func", "isum"]
+    ks = re.findall(r"^K +(\d+) pass 2 line +\d+ OPADD +1st _\w+ .*\n +2nd _\w+ .*\n +3rd _\w+ ", sk("sites", *ex, "--pass", "2"), re.M)
+    a = [ex + ["--site", "K%s:2nd>1st" % ks[0], "--keep-rest", "--classes", "frame,tmp,move", "--top", "5"]] if ks else []
+    out = [sk("levers", *x, C2SCOPE_PY=e) for x in a for e in ("1", "")]
+    mask = [re.sub(r"\d+\.\d s|, \d+ worker", "T", x) for x in out]
+    check("symkeys levers --site K..:2nd>1st --keep-rest: one order wanted, every other kept, a solution that moves one "
+          "says which (BREAKS)", len(out) == 2 and "other sorts keep their present order (--keep-rest)" in out[0] and
+          ("kept BROKEN" in out[0]) == ("BREAKS (kept orders):" in out[0]) and "BREAKS" in out[0], True)
+    if os.path.exists(os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope")):
+        check("symkeys levers --keep-rest: Rust and Python print the same", len(mask) == 2 and mask[0] == mask[1], True)
+    else:
+        skip("symkeys levers --keep-rest: Rust and Python print the same", "c2rs not built")
+
+
+opsites_nary_tests()
 
 
 def symkeys17_subtree_tests():

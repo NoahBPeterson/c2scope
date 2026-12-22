@@ -385,6 +385,99 @@ impl<'a> Model<'a> {
     }
 
     /// apply_edits -> the edited op stream.
+    /// move_swaps: `move:V,W`, V's declaration statement (every reader allocation of its line) moved before W's.
+    pub fn move_swaps(&self, e: &str) -> R<Vec<(usize, usize)>> {
+        static RE: OnceLock<Regex> = OnceLock::new();
+        let Some(m) = rx(&RE, r"^move:(.+),(.+)$").captures(e) else {
+            return Err(Exit(format!("bad edit {} (move:V,W)", py_repr(e))));
+        };
+        let (v, w) = (self.find(&m[1])?, self.find(&m[2])?);
+        let (sv, sw) = (&self.f.syms[v], &self.f.syms[w]);
+        let inl = |s: &Sym| s.inl.as_deref().map_or(false, |x| !x.is_empty());
+        if inl(sv) || inl(sw) || sv.phase != "reader" || sw.phase != "reader" {
+            return Err(Exit(format!("{}: V and W are locals of the function itself (not of an inline helper)", e)));
+        }
+        if sv.line <= sw.line {
+            return Err(Exit(format!("{}: V's statement must come after W's in the source (an earlier one moves later when the statements after it move up: move those)", e)));
+        }
+        let rows: Vec<usize> = (0..self.f.syms.len()).filter(|&i| {
+            let s = &self.f.syms[i];
+            s.phase == "reader" && s.creator != "SymInit"
+        }).collect();
+        let at = *rows.iter().find(|&&i| i == w || self.f.syms[i].line == sw.line).unwrap();
+        let at_idx = self.f.syms[at].idx;
+        Ok(rows.into_iter().filter(|&i| self.f.syms[i].line == sv.line && self.f.syms[i].idx > at_idx).map(|i| (i, at)).collect())
+    }
+
+    /// spelling: the source change a frame edit of the function itself stands for.
+    pub fn spelling(&self, e: &str) -> Option<String> {
+        if e.contains('|') {
+            return None;
+        }
+        static RE: OnceLock<Regex> = OnceLock::new();
+        static RA: OnceLock<Regex> = OnceLock::new();
+        if let Some(m) = rx(&RE, r"^(swap|move):(.+),(.+)$").captures(e) {
+            let (v, w) = (&self.f.syms[self.find(&m[2]).ok()?], &self.f.syms[self.find(&m[3]).ok()?]);
+            return Some(format!("{} `{}` (line {}) above `{}` (line {})",
+                                if &m[1] == "move" { "move the declaration of" } else { "declare and initialise" }, v.label, v.line, w.label, w.line));
+        }
+        let m = rx(&RA, r"^(add|sub):frame@(#?)(.+):(\d+)$").captures(e)?;
+        let n: i64 = m[4].parse().ok()?;
+        let pl = if n == 1 { "" } else { "s" };
+        if !m[2].is_empty() {
+            let Some(Ev::InlPlus { name, cnt, line }) = self.f.events.get(m[3].parse::<usize>().ok()?) else { return None };
+            let at = format!("`{}` (line {})", short(&format!("{}#{}", name, cnt)), line);
+            return Some(if &m[1] == "add" {
+                format!("an inline helper with {} local{} of its own called just before {} (a local of the function takes its key before every inline expansion)", n, pl, at)
+            } else {
+                format!("{} frame symbol{} fewer from the inline calls before {}", n, pl, at)
+            });
+        }
+        let s = &self.f.syms[self.find(&m[3]).ok()?];
+        if s.inl.as_deref().map_or(false, |x| !x.is_empty()) || s.kind == 5 {
+            return None;
+        }
+        let where_ = format!("the first use of `{}` (line {})", s.label, s.line);
+        Some(format!("{} named local{} {} before {}{}", n, pl,
+                     if &m[1] == "add" { "more" } else { "fewer" }, where_,
+                     if &m[1] == "add" { ": a value there kept in a local, or `int d = 0;`" } else { "" }))
+    }
+
+    /// ease: how far a frame edit is from an ordinary source change (1000: no spelling).
+    pub fn ease(&self, e: &str) -> i64 {
+        if self.spelling(e).is_none() {
+            return 1000;
+        }
+        static RE: OnceLock<Regex> = OnceLock::new();
+        if let Some(m) = rx(&RE, r"^(?:swap|move):(.+),(.+)$").captures(e) {
+            if let (Ok(v), Ok(w)) = (self.find(&m[1]), self.find(&m[2])) {
+                return (self.f.syms[v].line - self.f.syms[w].line).abs();
+            }
+        }
+        e.rsplit(':').next().and_then(|x| x.parse().ok()).unwrap_or(1000) + if e.contains("@#") { 100 } else { 10 }
+    }
+
+    /// sort_change: flips()' answer for one sort.
+    pub fn sort_change(&self, si: usize, nk: &NK) -> Option<&'static str> {
+        let e = &self.f.sorts[si];
+        if e.ops.len() > 2 {
+            return self.nary_change(&e.ops, nk);
+        }
+        let (a, b) = (&e.ops[0], &e.ops[1]);
+        let (Some(aw), Some(bw)) = (a.w, b.w) else { return None };
+        let wa = self.op_weight(a, nk).unwrap();
+        let wb = self.op_weight(b, nk).unwrap();
+        if wa == aw && wb == bw {
+            None
+        } else if wa < wb {
+            Some("flip")
+        } else if wa == wb && aw != bw {
+            Some("tie")
+        } else {
+            None
+        }
+    }
+
     pub fn apply_edits(&self, edits: &[String]) -> R<Vec<ORef>> {
         static RE1: OnceLock<Regex> = OnceLock::new();
         static RES: OnceLock<Regex> = OnceLock::new();
@@ -396,6 +489,16 @@ impl<'a> Model<'a> {
         let mut drop: HashSet<usize> = HashSet::new();
         let mut moved: HashSet<usize> = HashSet::new();
         for e0 in split_edits(edits) {
+            if e0.starts_with("move:") {
+                for (sv, sw) in self.move_swaps(&e0)? {
+                    let iv = self.pos[sv].ok_or_else(|| Exit("KeyError".into()))?;
+                    let iw = self.pos[sw].ok_or_else(|| Exit("KeyError".into()))?;
+                    drop.insert(iv);
+                    moved.insert(iv);
+                    ins.push((iw, vec![ORef::Orig(iv)]));
+                }
+                continue;
+            }
             let mut e = e0.clone();
             for (a, b) in [("del:", "-"), ("sub:", "-"), ("add:", "+")] {
                 if let Some(r) = e.strip_prefix(a) {
@@ -539,7 +642,7 @@ impl<'a> Model<'a> {
             return "optimiser".into();
         }
         if !m[2].is_empty() {
-            return "reader (a statement before the inline call)".into();
+            return "inline stage (between two inline expansions)".into();
         }
         if let Ok(s) = self.find(&m[3]) {
             if self.f.syms[s].inl.is_some() {
@@ -919,23 +1022,8 @@ impl<'a> Model<'a> {
                     continue;
                 }
             }
-            if e.ops.len() > 2 {
-                if let Some(h) = self.nary_change(&e.ops, nk) {
-                    out.push((si, h));
-                }
-                continue;
-            }
-            let (a, b) = (&e.ops[0], &e.ops[1]);
-            let (Some(aw), Some(bw)) = (a.w, b.w) else { continue };
-            let wa = self.op_weight(a, nk).unwrap();
-            let wb = self.op_weight(b, nk).unwrap();
-            if wa == aw && wb == bw {
-                continue;
-            }
-            if wa < wb {
-                out.push((si, "flip"));
-            } else if wa == wb && aw != bw {
-                out.push((si, "tie"));
+            if let Some(h) = self.sort_change(si, nk) {
+                out.push((si, h));
             }
         }
         out

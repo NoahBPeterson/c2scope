@@ -93,3 +93,8 @@ has no table: every tool was written for it first.
   of an original (bdiff, rdiff, regmap, icount, c2force, judge ..) leaves out a jump table's own bytes and keeps the cold
   part behind it (it dropped everything from the first table on), on x64 as well, where tables were read as code and
   jump targets were not compared; /FAsc listings and objects are read with their cold part; `neartriage --by-case`.
+- 2026-12-22: `symkeys sites / levers --asm-vs` read sums of three and more terms against the original (x87 on 13.10 and
+  before, integers and addresses on every x86 build and x64), count what was not compared in the first and last line, and
+  keep the orders read as right by default (`--asm-no-keep`, `--only`, `--keep-rest`); orders this compiler's code does not
+  show are `either`, not `same`; `move:` in the Rust engine. After the Mount & Blade decomp's report on
+  `rgl::world::light_mesh` (13.10.3052), whose hand findings are the check (symkeys.md 13).

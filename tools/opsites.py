@@ -42,14 +42,20 @@ our traces); where it differs is said below.
    is the encoding whichever operand the sort put first: codegen folds the load into the second position), a
    constant operand (sorted last by weight anyway), two operands of equal value, a sort whose tuple is no
    instruction of its own in the final code (folded into an address, or deleted), a sort whose codegen IL writes
-   one of its operands (`x = x op y`: coded as `op x, y` whatever the order), sorts of three or more operands, and
-   a site with no or several candidates in the original.  x87: the order is that in which the two operands reached
+   one of its operands (`x = x op y`: coded as `op x, y` whatever the order), and a site with no or several
+   candidates in the original.  x87: the order is that in which the two operands reached
    the stack (not their positions: an fxch in between is scheduling); an operand held on the stack from an earlier
    block, copied or stored before, or kept after the op (`fadd st(3)`) is placed by the x87 stack allocation, not by
    the sort, and the site is reported as hidden.  x64: an intrinsic written back into one of its operands
    (`x = y OP x`) with addps / mulps / addpd / mulpd / andps / orps / xorps keeps x in the destination whatever the
    sort (hidden), and an OPADD with a load operand (`p + *q`) places the load by codegen, not by the sort (memory;
-   both c2scope issue #5, DovaSinS's leads, measured in docs/c2/symkeys.md section 13).
+   both c2scope issue #5, DovaSinS's leads, measured in docs/c2/symkeys.md section 13).  Before 14.00 an x87 variable
+   times (or plus) a load through a pointer, and on x86 an integer + | ^ * with one load operand, are one code for both
+   orders (`either`): neither right nor WRONG, free to flip.
+6. Sums (and products, and / or / xor) of three and more terms (Mount & Blade's light_mesh report).  c2 sorts them as one
+   list [a, b, c] and hands codegen `t1 = a + b; t2 = t1 + c`, the sorted node the first step.  An x87 or integer sum is
+   one value however it is grouped, so the original's sum of the same terms is found by value and taken apart step by
+   step (unfold): which term each step adds is its place in the original's order, and the first two are ordered as in 4.
 """
 import argparse, collections, difflib, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -209,6 +215,15 @@ class Vals:
             return ts[0][0]
         return self.mk(("sum", c0, ts))
 
+    def assoc(self, op, vs):
+        """An x87 sum or product as the multiset of its terms (`a + b + c` is one value however it is grouped: 13.10
+        sorts the flattened sum, so two builds of it may add the terms in another order)."""
+        flat = []
+        for v in vs:
+            n = self.node[v]
+            flat.extend(n[2] if n[0] == "nx" and n[1] == op else (v,))
+        return self.mk(("nx", op, tuple(sorted(flat))))
+
     def comm(self, fam, vs):
         flat = []
         for v in vs:
@@ -283,9 +298,11 @@ def block_starts(ins, addrs):
     return out
 
 
-def run_column(V, ins, gid, starts=None):
+def run_column(V, ins, gid, starts=None, extra=None):
     """Values and sites of one column.  ins: [(mnemonic, operand text, [global identity per operand or None])].
-    gid(identity) -> the global's ordinal value; starts: block_starts.  Returns [site dict]."""
+    gid(identity) -> the global's ordinal value; starts: block_starts.  Returns [site dict]; each has `res`, the
+    value it computes (an address: base + index, without the displacement).  extra: a list that takes the addresses
+    with a scaled index (`[a + b*4]`), which are no sites of their own but a step of an address sum (n-ary sorts)."""
     reg, mem, sites = {}, {}, []
     blk = [0]
     sp = V.mk(("in", "rsp"))
@@ -328,11 +345,20 @@ def run_column(V, ins, gid, starts=None):
         elif o["k"] == "mem":
             mem[o["_a"]] = (v, o["size"])
 
-    fst = []                 # the x87 stack, top last: entries [value, birth (instruction index), used before]
+    # the x87 stack, top last: entries [value, birth (instruction index), used before, the site that computed it, brought
+    # there by an fld (a leaf), what it was loaded from (`seen`)]
+    fst = []
+    raised = [None]                             # the entry an fxch just brought to the top (the last x87 instruction)
+    reads = collections.Counter()               # float reads per (address, stretch between two calls)
+
+    def seen(o):
+        x = (o["_a"], ncall[0])
+        reads[x] += 1
+        return x
 
     def ent(i):
         while i >= len(fst):
-            fst.insert(0, [V.mk(("st?", ncall[0], len(fst))), -1, True])
+            fst.insert(0, [V.mk(("st?", ncall[0], len(fst))), -1, True, None, False, None])
         return fst[-1 - i]
 
     def st(i):
@@ -357,26 +383,27 @@ def run_column(V, ins, gid, starts=None):
         from the sort, and the site is reported as hidden (Fallout 3 0x00806ab0: 4 such sorts have the other
         order in the draft whose code matches)."""
         n = len(P)
+        up, raised[0] = raised[0], None
         base = re.sub(r"p$", "", mn)
         pop = mn.endswith("p") and mn not in ("fcomp", "fucomp", "ficomp") or mn in ("fcompp", "fucompp")
         if mn in ("fld", "fild", "fbld"):
             if n == 1 and sti(P[0]) is not None:
                 e = ent(sti(P[0]))
                 e[2] = True
-                fst.append([e[0], k, False])
+                fst.append([e[0], k, False, None, True, None])
             elif n == 1 and P[0]["k"] == "mem":
                 v = load(P[0], P[0]["_a"])
-                fst.append([v if mn == "fld" else V.mk(("op", mn, (v,))), k, False])
+                fst.append([v if mn == "fld" else V.mk(("op", mn, (v,))), k, False, None, True, seen(P[0])])
             else:
                 return False
             return True
         if mn in ("fld1", "fldz", "fldpi", "fldl2e", "fldl2t", "fldlg2", "fldln2"):
-            fst.append([V.mk(("fc", mn)), k, False])
+            fst.append([V.mk(("fc", mn)), k, False, None, True, None])
             return True
         if mn in ("fst", "fstp", "fist", "fistp", "fisttp", "fbstp"):
             e = ent(0)
             if n == 1 and sti(P[0]) is not None:
-                st_set(sti(P[0]), [e[0], e[1], e[2]])
+                st_set(sti(P[0]), list(e))
             elif n == 1 and P[0]["k"] == "mem":
                 mem[P[0]["_a"]] = (e[0] if mn.startswith("fst") else V.mk(("op", mn.rstrip("p"), (e[0],))),
                                    P[0]["size"])
@@ -393,9 +420,10 @@ def run_column(V, ins, gid, starts=None):
             a, b = ent(0), ent(i)
             st_set(0, b)
             st_set(i, a)
+            raised[0] = b
             return True
         if mn in ("fchs", "fabs", "fsqrt", "fsin", "fcos", "frndint", "f2xm1", "fscale", "fxtract", "fprem", "fprem1"):
-            st_set(0, [V.mk(("op", mn, (st(0),))), k, False])
+            st_set(0, [V.mk(("op", mn, (st(0),))), k, False, None, False, None])
             return True
         if base in ("fadd", "fmul", "fsub", "fsubr", "fdiv", "fdivr", "fiadd", "fimul", "fisub", "fisubr", "fidiv",
                     "fidivr"):
@@ -404,7 +432,7 @@ def run_column(V, ins, gid, starts=None):
                 v = load(P[0], P[0]["_a"])
                 if base.startswith("fi"):
                     v = V.mk(("op", "fild", (v,)))
-                d, se = 0, [v, k, False]
+                d, se = 0, [v, k, False, None, True, seen(P[0])]
             elif n == 0:
                 d, se = 1, ent(0)
             elif n == 1 and sti(P[0]) is not None:
@@ -413,30 +441,57 @@ def run_column(V, ins, gid, starts=None):
                 d, se = sti(P[0]), ent(sti(P[1]))
             else:
                 return False
-            de = ent(d)
+            de, by = ent(d), None
             dv, src = de[0], se[0]
             op = base.replace("fi", "f", 1) if base.startswith("fi") else base
             if op in ("fadd", "fmul"):
-                res = V.mk(("n2", op, min(dv, src), max(dv, src)))
+                res = V.assoc(op, (dv, src))
                 if dv != src:
                     kept = n >= 1 and P[-1]["k"] == "reg" and not pop
-                    hide = None
+                    hide, form = None, None
+                    # An operand held on the stack for later (a variable in an x87 register) still shows the order
+                    # where the other one is fetched from memory at this op: the first operand is the one brought to
+                    # the top (`fld v`: a copy when it is held), the second the operand of the instruction.
+                    # (v, m) = `fld st(k); fmul m` (v dying: `fmul m`), (m, v) = `fld m; fmul st(k)` (`fmulp`).
+                    # Only on the compilers whose lowered IL keeps the second operand in memory (12.00 to 13.10; 14.00
+                    # and later fold either load), and (m, v) only where m is read once between two calls: read twice
+                    # it may live in an x87 register itself, and `fld m` is then that register's load, not the op's.
+                    # Two peepholes (x87.md section 6) make one code of both orders where v is on top: `fld st(0);
+                    # fmul m` becomes `fld m; fmul st(1)`, and `fld m; fmulp st(1)` becomes `fmul m`; so (m, v) shows
+                    # only from st(2) down and (v dying, m) only after the fxch that raised v
+                    def held(x):
+                        return x[2] or x[1] < blk[0]
+
+                    def fresh(x):
+                        return x[4] and not held(x)
+                    once = None
+                    if not X87_VAR_FIRST:
+                        pass
+                    elif P and P[0]["k"] == "mem":
+                        form = (dv, src) if held(de) and de is up else None
+                    elif fresh(de) and kept and sti(P[-1]) >= 2:
+                        form, once = (dv, src), de[5]
+                    elif pop and fresh(se) and held(de) and d >= 2:
+                        form, once = (src, dv), se[5]
                     if kept:
-                        hide = "an x87 operand stays on the stack (`%s`): its place does not follow the sort" % mn0
+                        hide = "an x87 operand stays on the stack (`%s`): its place does not follow the sort, or a peephole " \
+                            "gives both orders this code" % mn0
                     elif de[2] or se[2]:
                         hide = "an x87 operand was used before (copied or stored: a value held for later)"
                     elif min(de[1], se[1]) < blk[0]:
                         hide = "an x87 operand was on the stack before this block (held across a branch)"
                     sites.append(dict(k=k, kind="x87", fam="add" if op == "fadd" else "mul", w=10,
                                       ops=(dv, src) if de[1] <= se[1] else (src, dv), mem=False,
-                                      text=mn0 + " " + ops, hide=hide))
+                                      text=mn0 + " " + ops, hide=hide, form=form, res=res, once=once,
+                                      sub=(de[3], se[3]) if de[1] <= se[1] else (se[3], de[3])))
+                    by = sites[-1]
             elif op.endswith("r"):
                 res = V.mk(("op", op[:-1], (src, dv)))
             else:
                 res = V.mk(("op", op, (dv, src)))
             if not pop and n >= 1 and P[-1]["k"] == "reg":
                 se[2] = True
-            st_set(d, [res, k, False])
+            st_set(d, [res, k, False, by, False, None])
             if pop and fst:
                 fst.pop()
             return True
@@ -494,7 +549,13 @@ def run_column(V, ins, gid, starts=None):
                 a, b = raw(o["base"]), raw(o["index"])
                 if a != b:
                     sites.append(dict(k=k, kind="sib", fam="add", w=-1 if mn == "lea" else o["size"], ops=(a, b),
-                                      mem=False, text=mn0 + " " + ops, j=j))
+                                      mem=False, text=mn0 + " " + ops, j=j, res=V.lin([(a, 1), (b, 1)])))
+            elif extra is not None and o["k"] == "mem" and o["index"] and not o.get("isrip") and not o.get("seg") and \
+                    (o["base"] or gl[j] is not None):
+                a = raw(o["base"]) if o["base"] else gid(gl[j])
+                b = V.lin([(raw(o["index"]), o["scale"])])
+                extra.append(dict(k=k, kind="sib", fam="add", w=-1 if mn == "lea" else o["size"], ops=(a, b), mem=True,
+                                  text=mn0 + " " + ops, j=j, res=V.lin([(a, 1), (b, 1)])))
         n = len(P)
         fam_i = INT_FAM.get(mn)
         fam_s = SSE_FAM.get(mn)
@@ -523,7 +584,8 @@ def run_column(V, ins, gid, starts=None):
                 res = V.comm(fam_i, [a, b])
             if not same and P[1]["k"] in ("reg", "mem") and P[0]["k"] in ("reg", "mem"):
                 sites.append(dict(k=k, kind="int", fam=fam_i, w=P[0]["w"] if P[0]["k"] == "reg" else P[0]["size"],
-                                  ops=(a, b), mem=P[0]["k"] == "mem" or P[1]["k"] == "mem", text=mn0 + " " + ops))
+                                  ops=(a, b), mem=P[0]["k"] == "mem" or P[1]["k"] == "mem", text=mn0 + " " + ops,
+                                  res=res))
             if res is not None:
                 write(P[0], res, k)
         elif mn == "sub" and n == 2:
@@ -573,7 +635,7 @@ def run_column(V, ins, gid, starts=None):
                     val(j)
             ncall[0] += 1
             del fst[:]
-            fst.append([V.mk(("ret", ncall[0], "st0")), k, False])
+            fst.append([V.mk(("ret", ncall[0], "st0")), k, False, None, False, None])
             for r in VOLATILE:
                 reg[r] = V.mk(("ret" if r == "rax" else "clob", ncall[0], r))
             for a in [a for a in mem if not is_frame(V, a, sp)]:
@@ -603,6 +665,9 @@ def run_column(V, ins, gid, starts=None):
         elif n >= 1 and P[0]["k"] in ("reg", "mem"):
             vs = tuple(val(j) for j in range(n))
             write(P[0], V.mk(("op", mn, vs)), k)
+    for s in sites:
+        if s.get("once") and reads[s["once"]] > 1:
+            s["form"] = None
     return sites
 
 
@@ -662,9 +727,12 @@ def il_instrs(lines):
     return out
 
 
+PSEUDO = {"_imul2": "imul", "_epop": "pop"}      # final-IL opcodes that are one instruction of the listing
+
+
 def align_final(final, listing):
     """{listing index: final IL index} by mnemonic (pseudo-ops `_x` and pads left out)."""
-    fi = [(j, m) for j, (_p, m, _t) in enumerate(final) if not m.startswith("_")]
+    fi = [(j, PSEUDO.get(m, m)) for j, (_p, m, _t) in enumerate(final) if not m.startswith("_") or m in PSEUDO]
     li = [(k, row[1].lower()) for k, row in enumerate(listing) if row[1].lower() not in ("npad", "db")]
 
     def key(m):
@@ -840,6 +908,109 @@ def fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing):
     return out
 
 
+# ------------------------------------------------------------------------------------------------- sorts of 3+ operands
+
+def pieces(V, s, v):
+    """What value v is a sum (product, and, or, xor) of, at a site of s's family, as a sorted tuple with repeats: the
+    unit in which the terms of a chain are compared.  Constants of an integer sum are left out (they sort last and end
+    in a displacement)."""
+    n = V.node[v]
+    if s["kind"] == "x87":
+        return tuple(n[2]) if n[0] == "nx" and n[1] == "f" + s["fam"] else (v,)
+    if s["fam"] == "add":
+        return tuple(n[2]) if n[0] == "sum" else () if n[0] == "c" else ((v, 1),)
+    return tuple(n[2]) if n[0] == "comm" and n[1] == s["fam"] else (v,)
+
+
+def unfold(V, sites, s, terms):
+    """How site s and the ones before it put `terms` ([pieces]) together: a term's index, or (first, second, site).
+    None when a step's operand is no sum of whole terms."""
+    left = [list(t) for t in terms]
+
+    def fit(ps):
+        """The terms whose pieces make up ps: [index], or None."""
+        need, out = collections.Counter(ps), []
+        for i, t in enumerate(left):
+            c = collections.Counter(t or ())
+            if t and all(need[x] >= n for x, n in c.items()):
+                need -= c
+                out.append(i)
+        return None if +need or not out else out
+
+    def go(v, sub, at):
+        ps = pieces(V, s, v)
+        got = fit(ps)
+        if got is None:
+            return None
+        if len(got) == 1:
+            left[got[0]] = None
+            return got[0]
+        if s["kind"] == "x87":
+            q = sub
+        else:
+            q = next((x for x in reversed(sites) if x["k"] < at and x["kind"] != "x87" and x["fam"] == s["fam"] and
+                      x.get("res") is not None and pieces(V, s, x["res"]) == ps), None)
+        return step(q) if q is not None else None
+
+    def step(q):
+        a, b = q["ops"]
+        sa, sb = q.get("sub") or (None, None)
+        x = go(a, sa, q["k"])
+        y = go(b, sb, q["k"]) if x is not None else None
+        return (x, y, q) if y is not None else None
+    t = step(s)
+    return t if t is not None and not any(left) else None
+
+
+def chain_order(t):
+    """An unfolded chain `((a + b) + c) + d` -> ([a, b, c, d], why the order of its first two is not visible or None);
+    (None, why) when it is grouped otherwise (`(a + b) + (c + d)`), which no sorted list gives."""
+    rest = []
+    while True:
+        a, b, q = t
+        if isinstance(a, tuple) and isinstance(b, tuple):
+            return None, "grouped as (..) + (..), not one term after the other: a source grouping, not a sort"
+        if isinstance(a, tuple) or isinstance(b, tuple):
+            t, x = (a, b) if isinstance(a, tuple) else (b, a)
+            rest.insert(0, x)
+            continue
+        why = None
+        if q.get("form") is not None:
+            if q["form"] != q["ops"]:
+                a, b = b, a
+        elif q.get("hide"):
+            why = q["hide"]
+        elif q["mem"]:
+            why = "`%s`: the same code whichever comes first" % q["text"]
+        return [a, b] + rest, why
+
+
+# The compilers before 14.00 load the operand that is a variable (a frame symbol, a parameter, a global) with `fld` and
+# make the one read through a pointer (`[p + d]`) the operand of fmul / fadd whichever the sort put first; every other
+# pair keeps the sort's order (first loaded).  14.00 and later load both in the IL and keep the order (docs/c2/symkeys.md
+# section 13, "x87: a variable against [p + d]")
+X87_VAR_FIRST = c2trace.c2build.name().startswith(("12.", "13."))
+
+
+def either(a, b):
+    """x87: one of the two sort operands is a variable, the other a load through a pointer, on such a compiler."""
+    def var(o):
+        return o["kind"] in (1, 2) and o.get("sym") is not None and o["sym"].cls in ("frame", "glob")
+    return X87_VAR_FIRST and (a["kind"] == 6 and var(b) or b["kind"] == 6 and var(a))
+
+
+def load_first(a, b, opn, x64add=False):
+    """x86, an integer +, |, ^ or * of a load through a pointer and something else: codegen loads into the destination and
+    applies the other one (`mov t, [p]; xor t, v`) for either order (`&` keeps the sort's order)."""
+    return (opn in ("OPADD", "OPOR", "OPXOR", "OPMUL") if not X64 else x64add and opn == "OPADD") and \
+        (a["kind"] == 6) != (b["kind"] == 6)
+
+
+EITHER_INT = "a load operand: codegen loads it into the destination whatever the sort, the code is the same for both orders"
+EITHER = "a variable and a load through a pointer: this compiler loads the variable first whatever the sort, the code is " \
+    "the same for both orders"
+
+
 def analyse(f, bundle_f, orig, symkeys):
     """-> [rec] per pass-2 sort of f: dict(e, idx, status, why, want (operand indices in the wanted order), ours,
     theirs)."""
@@ -909,8 +1080,10 @@ def analyse(f, bundle_f, orig, symkeys):
     taddr = getattr(orig, "addrs", None)
     # past a jump table inside the function (tsweep cuts its addresses there) is data, not code
     tc_ = column_orig(orig[:len(taddr)] if taddr is not None and len(taddr) < len(orig) else orig)
-    ours_sites = run_column(V, oc_, gid_for(0), block_starts(oc_, [x[0] for x in listing]))
-    orig_sites = run_column(V, tc_, gid_for(1), block_starts(tc_, taddr))
+    ours_x, orig_x = [], []
+    ours_sites = run_column(V, oc_, gid_for(0), block_starts(oc_, [x[0] for x in listing]), ours_x)
+    orig_sites = run_column(V, tc_, gid_for(1), block_starts(tc_, taddr), orig_x)
+    ours_all, orig_all = (sorted(x + y, key=lambda t: t["k"]) for x, y in ((ours_sites, ours_x), (orig_sites, orig_x)))
     al = align_final(final, listing)
     by_k = collections.defaultdict(list)
     for s in ours_sites:
@@ -942,48 +1115,34 @@ def analyse(f, bundle_f, orig, symkeys):
             return None, "no site in the original with these operand values"
         return None, "the original has %d such sites, ours %d" % (len(b) or len(tlc.get(lkey(s), [])),
                                                                   len(a) if b else len(olc[lkey(s)]))
-    folded = fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing)
-    recs = []
-    for (i, e), p in zip(sorts, ptrs):
-        if e[1] != 2:
-            continue
-        r = dict(e=e, idx=i, ptr=p, status="?", why="", want=None, ours=None, theirs=None)
-        recs.append(r)
-        nc = nonconst(e)
-        if len(e[4]) < 2:
-            r["status"], r["why"] = "fixed", "one operand"
-            continue
-        if len(nc) < 2:
-            r["status"], r["why"] = "fixed", "a constant operand sorts last"
-            continue
-        if len(e[4]) > 2 and not (i in folded and folded[i][0]):   # `[a + b + 8]`: the constant sorts last
-            r["status"], r["why"] = "n-ary", "%d operands: chains are not read" % len(e[4]) + (
-                "; " + folded[i][1] if i in folded else "")
-            continue
-        if forced(codegen.get(p)):
-            r["status"], r["why"] = "forced", "the codegen IL writes one of the operands (`x = x op y`): `op x, y` " \
-                "whatever the order"
-            continue
-        fams = SORT_FAM.get(e[2], set())
-        cand = [s for k in al if final[al[k]][0] == p for s in by_k.get(k, []) if s["fam"] in fams]
+    by_kx = collections.defaultdict(list)
+    for s in ours_all:
+        by_kx[s["k"]].append(s)
+    by_ptr = collections.defaultdict(list)
+    for k_, j_ in al.items():
+        by_ptr[final[j_][0]].append(k_)
+
+    def find_sites(p, opn, by_k=by_k):
+        """-> (sites of the final instruction the node p (an OPADD, ..) became, how it was found, verdict when it is an
+        intrinsic that became none)."""
+        fams = SORT_FAM.get(opn, set())
+        cand = [s for k in by_ptr.get(p, []) for s in by_k.get(k, []) if s["fam"] in fams]
         how = ""
         dn = il_dst(codegen.get(p))
-        if not cand and e[2] == "OPINTRINSIC" and low:
+        if not cand and opn == "OPINTRINSIC" and low:
             # an intrinsic is lowered into new tuples (`movaps T <- x; andps T <- T, y; movaps R <- T`) made in
             # the memory of freed ones (its OPARGs' among them, but in no fixed relation to this intrinsic): the
             # instruction is the one that computes its result R in the lowered IL, found through the copies
             q = lowered_op(dn) if dn else None
-            js = [k for k in al if final[al[k]][0] == q] if q is not None else []
+            js = by_ptr.get(q, []) if q is not None else []
             cand = [s for k in js for s in by_k.get(k, []) if s["fam"] in fams]
             if not cand:
-                r["status"] = "gone"
-                r["why"] = ("its lowered instruction `%s` is `%s` in the final code, no site" % (
+                return [], "", ("its lowered instruction `%s` is `%s` in the final code, no site" % (
                     low_text[q], listing[js[0]][1] + " " + listing[js[0]][2]) if js else
                     "its lowered instruction `%s` is no instruction of the final code" % low_text[q] if q is not None
                     else "no single lowered instruction computes its result %s" % dn)
-                continue
             how = " (its lowered instruction)"
-        if not cand and dn and re.fullmatch(r"t\d+", dn) and not (e[2] == "OPINTRINSIC" and low):
+        if not cand and dn and re.fullmatch(r"t\d+", dn) and not (opn == "OPINTRINSIC" and low):
             # lowered into a new tuple (an intrinsic): the final instruction that writes the sort's result temp
             cand = [s for k in al if il_dst(final[al[k]][2]) == dn for s in by_k.get(k, []) if s["fam"] in fams]
             how = " (found by its result %s)" % dn
@@ -1003,6 +1162,153 @@ def analyse(f, bundle_f, orig, symkeys):
                     todo += [(y, d + 1) for y in il_srcs(codegen[q])[:1]]
             cand = [s for k in al if final[al[k]][0] in dps for s in by_k.get(k, []) if s["fam"] in fams]
             how = " (found by the tuple of a source's definition)" if cand else ""
+        return cand, how, None
+
+    cg_use = collections.defaultdict(list)      # temp -> the codegen tuples that read it
+    for q_, _m, t in cgl:
+        for x in set(il_srcs(t)):
+            cg_use[x].append(q_)
+    ptr_sort = {}                               # a sorted node's tuple -> its (last) pass-2 sort
+    for (i, e), p in zip(sorts, ptrs):
+        if e[1] == 2:
+            ptr_sort[p] = i
+
+    def nary(r, p, e, nc):
+        """The verdict of a sort of three or more operands.  The codegen IL has the sorted list [a, b, c, d] as
+        `t1 = a + b; t2 = t1 + c; t3 = t2 + d`, the node p the first of them; the original's sum of the same terms is
+        taken apart step by step (unfold) and gives the order its compile sorted them in."""
+        opn = e[2]
+        m = len(nc)
+        ch = [p]
+        while len(ch) < m - 1:
+            d = il_dst(codegen.get(ch[-1]))
+            us = [q for q in cg_use.get(d, []) if d and re.fullmatch(r"t\d+", d)]
+            if len(us) != 1 or cg_op.get(us[0]) not in ({opn, "add", "lea"} if opn == "OPADD" else {opn}):
+                break
+            ch.append(us[0])
+        r["chain"] = ch
+        # each operand's own sort (a product in the sum), for the report
+        src = il_srcs(codegen.get(p))
+        opnd = src[:2] if len(src) == 2 else [None, None]
+        for q in ch[1:]:
+            z = [x for x in il_srcs(codegen[q]) if x != il_dst(codegen[ch[ch.index(q) - 1]])]
+            opnd.append(z[0] if len(z) == 1 else None)
+        r["inner"] = [ptr_sort.get(cg_def.get(x)) if x else None for x in opnd] + [None] * (m - len(opnd))
+        # the final instruction of each step; an integer sum's last one may be folded into the address that uses it
+        steps = []
+        for q in ch:
+            c, _how, _bad = find_sites(q, opn, by_kx)
+            c = [s for s in c if s["kind"] != "sib"] or c
+            if len(c) != 1:
+                break
+            steps.append(c[0])
+
+        def tail(x, v):
+            """The operand of step x that is not the sum so far (value v), or None."""
+            z = [pieces(V, x, y) == pieces(V, x, v) for y in x["ops"]]
+            return x["ops"][z.index(False)] if sorted(z) == [False, True] else None
+        if len(steps) == len(ch) == m - 2 and steps[-1]["kind"] != "x87" and opn == "OPADD":
+            c = [x for x in ours_all if x["kind"] == "sib" and x["k"] >= steps[-1]["k"] and x is not steps[-1] and
+                 tail(x, steps[-1]["res"]) is not None]
+            if c and len({x["ops"] for x in c}) == 1:
+                steps.append(c[0])
+        if len(steps) != m - 1:
+            r["status"], r["why"] = "n-ary", "%d operands: %d of its %d additions found in our final code" % (
+                m, len(steps), m - 1)
+            return
+        r["ours"] = steps[-1]
+        terms = list(steps[0].get("form") or steps[0]["ops"])
+        for x, y in zip(steps, steps[1:]):
+            z = tail(y, x["res"])
+            if z is None:
+                r["status"], r["why"] = "n-ary", "%d operands: our final code does not add them one after the other" % m
+                return
+            terms.append(z)
+        compare_chain(r, nc, [pieces(V, steps[-1], t) for t in terms], steps[-1])
+
+    def compare_chain(r, nc, terms, last):
+        m, mine, theirs = len(nc), ours_all, orig_all
+        if len(set(terms)) < m or not all(terms):
+            r["status"], r["why"] = "equal", "two of its operands hold the same value"
+            return
+        tot = tuple(sorted(x for t in terms for x in t))
+
+        def same_total(col):
+            return [s for s in col if s["kind"] == last["kind"] and s["fam"] == last["fam"] and
+                    s.get("res") is not None and tuple(sorted(pieces(V, last, s["res"]))) == tot]
+        a, b = same_total(mine), same_total(theirs)
+        if not b:
+            r["status"], r["why"] = "unpaired", "no sum of these %d values in the original" % m
+            return
+        us = unfold(V, mine, last, terms)
+        us = chain_order(us) if us is not None else (None, "our own code is not read back")
+        if us[0] is None or sorted(us[0][:2]) != [0, 1] or us[0][2:] != list(range(2, m)):
+            r["status"], r["why"] = "n-ary", "our own final code does not show the sort's order: %s" % (us[1] or us[0])
+            return
+        got = []
+        for s in b:
+            t = unfold(V, theirs, s, terms)
+            got.append(chain_order(t) if t is not None else (None, "its steps are no sums of our terms"))
+        if len(a) == len(b):
+            k = a.index(last)
+        elif len({(tuple(x[0] or ()), x[1]) for x in got}) == 1:
+            k = 0
+        else:
+            r["status"], r["why"] = "unpaired", "the original has %d such sums with different orders, ours %d" % (len(b), len(a))
+            return
+        r["theirs"] = b[k]
+        od, why = got[k]
+        if od is None:
+            r["status"], r["why"] = "unpaired", "the original's sum is %s" % why
+            return
+        why = why or us[1]
+        if last["kind"] == "x87" and (either(r["e"][4][nc[od[0]]], r["e"][4][nc[od[1]]]) or either(r["e"][4][nc[0]], r["e"][4][nc[1]])):
+            why = EITHER
+        elif last["kind"] != "x87" and any(load_first(r["e"][4][nc[i]], r["e"][4][nc[j]], r["e"][2], True)
+                                           for i, j in ((0, 1), od[:2])):
+            why = EITHER_INT
+        elif us[0][0] == 1 and not us[1]:
+            # our listing shows the first two the other way round than the sort: the scheduler moved them
+            why = "our own code shows the first two the other way round than the sort (moved after it)"
+        r["order"] = [nc[j] for j in od]
+        if why and set(od[:2]) == {0, 1} and od[2:] == list(range(2, m)):
+            r["status"], r["why"] = "part", "the operands after the first two are in the original's order; the first two " \
+                "are not read: %s" % why
+            return
+        if why:
+            r["loose"] = why          # which two come first, and that the rest differs, is read; not which of them leads
+        r["status"] = "same" if od == list(range(m)) else "swap"
+        r["want"] = r["order"]
+
+    folded = fold_addresses(sorts, ptrs, cgl, codegen, final, al, by_k, listing)
+    recs = []
+    for (i, e), p in zip(sorts, ptrs):
+        if e[1] != 2:
+            continue
+        r = dict(e=e, idx=i, ptr=p, status="?", why="", want=None, ours=None, theirs=None)
+        recs.append(r)
+        nc = nonconst(e)
+        if len(e[4]) < 2:
+            r["status"], r["why"] = "fixed", "one operand"
+            continue
+        if len(nc) < 2:
+            r["status"], r["why"] = "fixed", "a constant operand sorts last"
+            continue
+        if len(nc) > 2 and any(o.get("w") is None for o in e[4]):
+            r["status"], r["why"] = "n-ary", "%d or more operands: the trace has only the first four" % len(e[4])
+            continue
+        if len(nc) > 2:
+            nary(r, p, e, nc)
+            continue
+        if forced(codegen.get(p)):
+            r["status"], r["why"] = "forced", "the codegen IL writes one of the operands (`x = x op y`): `op x, y` " \
+                "whatever the order"
+            continue
+        dn = il_dst(codegen.get(p))
+        cand, how, bad = find_sites(p, e[2])
+        if bad:
+            r["status"], r["why"] = "gone", bad
+            continue
         if not cand and i in folded:
             # an OPADD folded into an address (`[base + index]`): its first operand is the base (M&B 0x4caa40)
             cand, how = folded[i]
@@ -1040,14 +1346,25 @@ def analyse(f, bundle_f, orig, symkeys):
             r["why"] = "a load operand (%s): placed by codegen, not by the sort" % ", ".join(
                 symkeys.opname(e[4][i]) for i in nc[:2] if e[4][i]["kind"] == 6)
             continue
+        x, y = e[4][nc[0]], e[4][nc[1]]
+        if s["kind"] == "x87" and either(x, y):
+            r["status"], r["why"] = "either", EITHER
+            continue
+        if s["kind"] == "int" and load_first(x, y, e[2]):
+            o = y if x["kind"] == 6 else x
+            r["status"] = "either" if o["kind"] in (1, 2) else "memory"      # (measured for a variable or a temporary)
+            r["why"] = EITHER_INT
+            continue
         t, why = partner(s)
         if t is None:
             r["status"], r["why"] = "unpaired", why
             continue
         r["theirs"] = t
         if s.get("hide") or t.get("hide"):
-            r["status"], r["why"] = "hidden", (s.get("hide") or t.get("hide")) + why
-            continue
+            if not all(x.get("form") or not x.get("hide") for x in (s, t)):
+                r["status"], r["why"] = "hidden", next(x["hide"] for x in (s, t) if x.get("hide") and not x.get("form")) + why
+                continue
+            s, t = (dict(x, ops=x["form"] or x["ops"]) for x in (s, t))
         if s["mem"] or t["mem"]:
             r["status"] = "memory"
             r["why"] = "a memory operand (%s): the encoding is the same whichever operand comes first" % (
@@ -1069,74 +1386,117 @@ def analyse(f, bundle_f, orig, symkeys):
     for rs in claim.values():
         if len({r["ptr"] for r in rs}) > 1:
             for r in rs:
-                if r["want"] is not None or r["status"] in ("memory", "unpaired", "equal"):
+                if r["want"] is not None or r["status"] in ("memory", "unpaired", "equal", "part"):
                     r["status"], r["want"] = "ambiguous", None
                     r["why"] = "its instruction is also the one found for %d other sort(s)" % (len(rs) - 1)
     return recs
 
 
+def order_pairs(r):
+    """The (first, second) operand pairs that say a read order: neighbours of the original's order; where its first two
+    terms are not told apart (r["loose"]), each of them before the third."""
+    w = r["want"]
+    ps = list(zip(w, w[1:]))
+    return [(w[0], w[2]), (w[1], w[2])] + ps[2:] if r.get("loose") and len(w) > 2 else ps
+
+
 def site_specs(f, recs, symkeys):
-    """`LINE:A>B` per verdict (same and swap); a spec that also selects a sort with the other wanted order (same
-    line, same operand names) is dropped, with both sorts marked ambiguous."""
-    specs, by_spec = [], collections.OrderedDict()
+    """[(--site spec, [rec])] per read order (same and swap; a sort of n operands gives n - 1).  `LINE:A>B` where that
+    names this sort alone (or others that want the same); where another sort of the line has the same operand names,
+    or the two print alike (`(?h1778 ..)`), the exact form `K234:2nd>1st` (the sort's ordinal, the operands by their
+    present place)."""
+    by_spec = collections.OrderedDict()
+    ordk = symkeys.sort_ordinals(f)
+    rec_of = {r["idx"]: r for r in recs}
+    at = {id(x): i for i, x in enumerate(f.events)}
     for r in recs:
         if r["want"] is None:
             continue
         e = r["e"]
-        a, b = (symkeys.opname(e[4][i]) for i in r["want"])
-        if a == b or ">" in a:
-            r["status"], r["why"] = "ambiguous", "the two operands print alike (%s): no --site names them" % a
-            r["want"] = None
-            continue
-        sp = "%d:%s>%s" % (e[3], a, b)
-        by_spec.setdefault(sp, []).append(r)
-    want_of = {r["idx"]: r["want"] for r in recs if r["want"] is not None}
-    for sp, rs in by_spec.items():
-        st = symkeys.parse_site(sp)
-        bad = []
-        for e, ia, ib in symkeys.site_events(f, st, 2):
-            idx = next((i for i, x in enumerate(f.events) if x is e), None)
-            w = want_of.get(idx)
-            if w is not None and w != [ia, ib] and w == [ib, ia]:
-                bad.append(idx)
-        if bad:
-            for r in rs:
-                r["status"], r["why"], r["want"] = "ambiguous", "%s also selects a sort that wants the other order" % sp, None
-            for r in recs:
-                if r["idx"] in bad and r["want"] is not None:
-                    r["status"], r["why"], r["want"] = "ambiguous", "%s selects it too, with the other order" % sp, None
-            continue
-        specs.append((sp, rs))
-    return [(sp, rs) for sp, rs in specs if all(r["want"] is not None for r in rs)]
+        nm = [symkeys.opname(o) for o in e[4]]
+        for i, j in order_pairs(r):
+            sp = "%d:%s>%s" % (e[3], nm[i], nm[j])
+            ok = nm.count(nm[i]) == nm.count(nm[j]) == 1 and ">" not in nm[i]
+            for x, ia, ib in symkeys.site_events(f, symkeys.parse_site(sp), 2) if ok else ():
+                q = rec_of.get(at[id(x)])
+                if q is r:
+                    ok = ok and (ia, ib) == (i, j)
+                else:
+                    w = q["want"] if q is not None else None
+                    ok = ok and w is not None and ia in w and ib in w and w.index(ia) < w.index(ib)
+            if not ok:
+                sp = "K%d:%s>%s" % (ordk[r["idx"]], symkeys.PLACE[i], symkeys.PLACE[j])
+            by_spec.setdefault(sp, []).append(r)
+    return list(by_spec.items())
+
+
+WORD = {"same": "right", "swap": "WRONG"}
+
+
+def tally(f, recs):
+    """(right, WRONG, constant, [(why kind, opcode, operands, n)] of the sorts not compared, one-line text)."""
+    cnt = collections.Counter(r["status"] for r in recs)
+    open_ = collections.Counter()
+    for r in recs:
+        if r["status"] not in ("same", "swap", "fixed", "either"):
+            n = len(nonconst(r["e"]))
+            open_[(r["status"], r["e"][2], n)] += 1
+    nopen = sum(open_.values())
+    kinds = ", ".join("%d %s %s%s" % (n, st, op, " of %d operands" % k if k > 2 else "")
+                      for (st, op, k), n in sorted(open_.items(), key=lambda t: (-t[1], t[0])))
+    n = len(recs) - cnt["fixed"]
+    text = "%d operand orders: %d right, %d WRONG, %s%s" % (
+        n, cnt["same"], cnt["swap"], "%d NOT COMPARED (%s)" % (nopen, kinds) if nopen else "0 not compared",
+        ", %d that change no code (`either`)" % cnt["either"] if cnt["either"] else "")
+    return cnt["same"], cnt["swap"], cnt["fixed"], nopen, text
 
 
 def report(f, recs, specs, listing, orig, symkeys, out=sys.stdout, show_all=True):
-    cnt = collections.Counter(r["status"] for r in recs)
     oaddr = [x[0] for x in listing]
     taddr = getattr(orig, "addrs", None) or list(range(len(orig)))
     w = out.write
-    w("#### %s: wanted operand orders read off the original's code (opsites; DovaSinS's value pairing)\n" % f.name)
-    w("# %d pass-2 sorts: %d same, %d swap (wanted orders: %d --site specs); not read: %s\n" % (
-        len(recs), cnt["same"], cnt["swap"], len(specs),
-        ", ".join("%d %s" % (n, k) for k, n in cnt.most_common() if k not in ("same", "swap")) or "none"))
-    w("# K = the sort's ordinal as `swap FUNC K` takes it (c2force; every pass counted, 0-based): a `swap` row is "
-      "`swap %s K`\n" % f.name)
+    _r, _w, nfix, _o, text = tally(f, recs)
+    w("#### %s: %s\n" % (f.name, text))
+    w("# read off the original's code (opsites; DovaSinS's value pairing), pass 2; %d more sorts against a constant, which "
+      "sorts last\n" % nfix)
+    w("# K = the sort's ordinal as `swap FUNC K` takes it (c2force; every pass counted, 0-based): a WRONG row of two "
+      "operands is `swap %s K`\n" % f.name)
     ordk = symkeys.sort_ordinals(f)
+    of = {r["idx"]: r for r in recs}
+
+    def oadr(s):
+        ta = taddr[s["k"]] if s["k"] < len(taddr) else "#%d" % s["k"]
+        return "%s %s" % (("0x%x" % ta) if isinstance(ta, int) else ta, s["text"])
     for r in recs:
-        if not show_all and r["status"] not in ("same", "swap"):
+        if not show_all and r["status"] in ("same", "fixed", "either"):
             continue
         e = r["e"]
         names = [symkeys.opname(o) for o in e[4]]
-        w("K %4s line %4d %-11s %-9s ours: %s" % (ordk.get(r["idx"], "?"), e[3], e[2], r["status"], ", ".join(names)))
+        w("K %4s line %4d %-11s %-9s ours: %s" % (ordk.get(r["idx"], "?"), e[3], e[2], WORD.get(r["status"], r["status"]),
+                                                  ", ".join(names)))
         if r["want"] is not None:
             w("   want: %s" % ", ".join(names[i] for i in r["want"] + [j for j in range(len(names)) if j not in r["want"]]))
         w("\n")
+        if r["status"] == "swap" and len(r["want"]) > 2:
+            w("%34s the original adds our %s\n" % ("", ", then ".join(symkeys.PLACE[i] for i in r["want"])) if e[2] == "OPADD"
+              else "%34s the original takes our %s\n" % ("", ", then ".join(symkeys.PLACE[i] for i in r["want"])))
+        if r.get("loose"):
+            w("%34s (which of the first two leads is not read: %s)\n" % ("", r["loose"]))
+        if any(i is not None for i in r.get("inner") or ()):
+            # both levels: the order of each term's own operands is a sort of its own
+            t = []
+            for j, i in enumerate(r["inner"]):
+                q = of.get(i)
+                if q is not None:
+                    st = q["status"]
+                    t.append("%s = K %s %s" % (symkeys.PLACE[j], ordk.get(i, "?"), WORD.get(st, {"fixed": "constant", "either": "either order"}
+                                                                                .get(st, "not compared"))))
+            if t:
+                w("%34s its terms' own operands: %s\n" % ("", ", ".join(t)))
         if r["ours"] is not None:
             w("%34s ours %s\n" % ("", "+0x%x %s" % (oaddr[r["ours"]["k"]], r["ours"]["text"])))
         if r["theirs"] is not None:
-            tk = r["theirs"]["k"]
-            ta = taddr[tk] if tk < len(taddr) else "#%d" % tk
-            w("%34s orig %s\n" % ("", "%s %s" % (("0x%x" % ta) if isinstance(ta, int) else ta, r["theirs"]["text"])))
+            w("%34s orig %s\n" % ("", oadr(r["theirs"])))
         if r["why"] and r["status"] not in ("same", "swap"):
             w("%34s (%s)\n" % ("", r["why"].strip()))
 
@@ -1285,7 +1645,12 @@ def truth(f, recs, g, symkeys):
         if k is None or k not in sb or set(symkeys.sigord(sa[k])) != set(symkeys.sigord(sb[k])):
             out[r["status"] + "/nopair"] += 1
             continue
-        out[r["status"] + "/" + ("same" if symkeys.sigord(sa[k]) == symkeys.sigord(sb[k]) else "swap")] += 1
+        x, y = symkeys.sigord(sa[k]), symkeys.sigord(sb[k])
+        real = "same" if x == y else "swap"
+        if real == "swap" == r["status"] and len(r["want"]) > 2 and not r.get("loose"):
+            w = r["want"] + [i for i in range(len(x)) if i not in r["want"]]
+            real = "swap" if [x[i] for i in w] == list(y) else "other"        # another order than the one read
+        out[r["status"] + "/" + real] += 1
     return out
 
 
@@ -1329,14 +1694,30 @@ def prepare(a, cl, symkeys):
     report(f, recs, specs, rows, orig, symkeys, show_all=a.cmd == "sites" or a.asm_all)
     if a.cmd == "sites":
         return True
-    want = [(sp, rs) for sp, rs in specs if a.asm_keep or any(r["status"] == "swap" for r in rs)]
-    a.site = list(a.site or []) + [sp for sp, _rs in want]
-    print("# %d --site specs from the original's code (%s): %s" % (
-        len(want), "every order read, kept ones included" if a.asm_keep else
-        "the orders to change; --asm-keep also holds the %d read as already right" % (len(specs) - len(want)),
-        " ".join("'%s'" % sp for sp, _ in want)))
+    nr, nw, _fix, nopen, text = tally(f, recs)
+    # every sort the original was not compared with is named again at the end of levers' answer
+    a.note = "against the original: %s%s" % (text, "; an answer says nothing about those not compared" if nopen else "")
+    ordk = symkeys.sort_ordinals(f)
+    only = {int(x.strip().lstrip("K")) for x in a.only.split(",")} if a.only else None
+    if only and only - {ordk[r["idx"]] for r in recs if r["status"] == "swap"}:
+        sys.exit("--only: K %s: not WRONG in the report above" % ", ".join(
+            str(k) for k in sorted(only - {ordk[r["idx"]] for r in recs if r["status"] == "swap"})))
+    want = [sp for sp, rs in specs if any(r["status"] == "swap" and (only is None or ordk[r["idx"]] in only) for r in rs)]
+    a.site = list(a.site or []) + want
+    print("# %d --site constraints from %s: %s" % (len(want), "--only %s" % a.only if only else "the %d WRONG orders" % nw,
+                                                   " ".join("'%s'" % sp for sp in want) or "none"))
+    a.classes = a.classes or "frame,tmp,glob,move"
+    a.free_sorts = ",".join(str(ordk[r["idx"]]) for r in recs if r["status"] == "either") or None
+    keep = sorted(ordk[r["idx"]] for r in recs if r["status"] == "same")
+    if a.asm_no_keep or a.keep_rest:
+        print("# not kept: the %d orders read as right (--asm-no-keep): an answer may break them, listed as other flips" % nr
+              if not a.keep_rest else "# --keep-rest: every other sort keeps its order, read or not")
+    elif keep:
+        a.keep_sorts = ",".join(([a.keep_sorts] if a.keep_sorts else []) + [str(k) for k in keep])
+        print("# %d constraints added: the orders read as right are kept (--asm-no-keep drops these): K %s" % (
+            len(keep), " ".join(map(str, keep))))
     if not a.site and not a.sites_file:
-        print("# nothing to search for: no wanted order read")
+        print("# nothing to search for: no WRONG order read; %s" % a.note)
         return True
     fd, tmp = tempfile.mkstemp(suffix=".json", prefix="opsites_")
     with os.fdopen(fd, "w") as fp:

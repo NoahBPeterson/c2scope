@@ -41,6 +41,7 @@ pub fn parse_args(argv: Vec<String>) -> Args {
             "--no-inline" => flag(&mut a.no_inline),
             "--per-expansion" => flag(&mut a.per_expansion),
             "--compact" => flag(&mut a.compact),
+            "--keep-rest" => flag(&mut a.keep_rest),
             "--leaves" | "--imm" => usage(&format!("{} is not ported", name)),
             _ => {
                 let v = match inline {
@@ -92,6 +93,9 @@ pub fn parse_args(argv: Vec<String>) -> Args {
                     "--pool" => a.pool = int(&v).max(0) as usize,
                     "--jobs" => a.jobs = Some(int(&v).max(0) as usize),
                     "--batch" => a.batch = Some(v),
+                    "--keep-sorts" => a.keep_sorts = Some(v),
+                    "--free-sorts" => a.free_sorts = Some(v),
+                    "--note" => a.note = Some(v),
                     "--c2" => a.c2 = Some(v),
                     _ => usage(&format!("unknown option {}", name)),
                 }

@@ -94,7 +94,9 @@ def edit_sets(S, f, cap=40):
         sets.append("add:frame@#%d:4 add:tmp@#%d:1" % (i, i))
     if len(named) >= 2:
         sets.append("add:frame@%s:2 sub:frame@%s:1" % (S.anchor_of(f, named[0]), S.anchor_of(f, named[-1])))
-    sets += ["bogus:x", "add:frame@no_such_symbol_xyz:1"]
+    locs = [s for s in named if s.cls == "frame" and s.kind == 4 and not s.inl]
+    sets += ["move:%s,%s" % (S.anchor_of(f, b), S.anchor_of(f, a)) for a, b in list(zip(locs, locs[1:]))[:6]]
+    sets += ["move:no_such,also_none", "bogus:x", "add:frame@no_such_symbol_xyz:1"]
     return sets
 
 
@@ -143,6 +145,14 @@ def func_cases(D, S, path, f, nlev, match=None, sites=True):
             D.case("levers --match %s" % fn, ["levers"] + sel + ["--var", S.anchor_of(f, s), "--above", "0", "--match", match,
                                                                "--n", "1,2,16", "--classes", "frame,tmp,hash"])
     if sites:
+        # a sort named by its K, the rest kept (whole, listed, some free), declarations moved
+        ks = [k for k, i in enumerate(i for i, e in enumerate(f.events) if S.is_sort(e)) if f.events[i][1] == 2 and
+              len(f.events[i][4]) > 1 and any(S.key_dependent(o) for o in f.events[i][4])]
+        for k in (ks[len(ks) // 2:][:1] if ks else []):
+            K = ["levers"] + sel + ["--site", "K%d:2nd>1st" % k, "--max", "3", "--top", "6", "--classes", "frame,tmp,move"]
+            D.case("levers --keep-rest K%d %s" % (k, fn), K + ["--keep-rest", "--note", "a note"])
+            D.case("levers --keep-sorts --free-sorts K%d %s" % (k, fn), K + ["--keep-sorts", ",".join(map(str, ks[::2])),
+                                                                            "--free-sorts", ",".join(map(str, ks[1::3]))])
         for st in sites_for(S, f, nlev):
             D.case("levers --site %s %s" % (st, fn), ["levers"] + sel + ["--site", st, "--max", "3", "--top", "5"])
         ss = sites_for(S, f, 3)
