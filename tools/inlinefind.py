@@ -2159,6 +2159,42 @@ def why_gone(key, new_rows):
     return "rule", "reported with %s confidence, %.0f bits" % (hs[0]["confidence"], hs[0]["evidence"]) if hs else "not reported"
 
 
+def source_body(text, func):
+    """The text between the braces of every definition of `func` (Class::name or name) in a source file, comments and strings
+    blanked; "" when there is none (a macro made it, or it is defined inside its class under a bare name: then that)."""
+    text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', " ", text, flags=re.S)
+    parts = func.split("::")
+    for name in dict.fromkeys(("::".join(parts[-2:]), parts[-1])):
+        out = []
+        for m in re.finditer(r"(?<![\w~])%s\s*\(" % r"\s*::\s*".join(map(re.escape, name.split("::"))), text):
+            i, deep = m.end(), 1
+            while i < len(text) and deep:
+                deep += {"(": 1, ")": -1}.get(text[i], 0)
+                i += 1
+            k = re.match(r"[^;{}()=]*(?::(?!:)[^;{}]*)?\{", text[i:])   # (const, a constructor's initialisers)
+            if not k:
+                continue
+            i = b = i + k.end()
+            deep = 1
+            while i < len(text) and deep:
+                deep += {"{": 1, "}": -1}.get(text[i], 0)
+                i += 1
+            out.append(k.group() + text[b:i])
+        if out:
+            return "\n".join(out)
+    return ""
+
+
+def named_in(body, names):
+    """The functions of `names` (decorated) whose bare name is called in a source text."""
+    out = []
+    for n in names:
+        b = undecorate(n).split("::")[-1]
+        if re.fullmatch(r"\w+", b) and re.search(r"(?<!\w)%s\s*(?:<[^<>;()]*>)?\s*\(" % b, body):
+            out.append(undecorate(n))
+    return list(dict.fromkeys(out))
+
+
 def leads_main(argv):
     ap = argparse.ArgumentParser(prog="inlinefind.py leads")
     ap.add_argument("scan", help="the output of `scan --drafts` (its drafts with ob0)")
@@ -2168,7 +2204,11 @@ def leads_main(argv):
     ap.add_argument("--note", action="append", default=[], help="a line for the head of the file")
     ap.add_argument("--image", help="with --drafts: put the leads first at whose place draft and original differ")
     ap.add_argument("--drafts", help="the drafts of the scan")
+    ap.add_argument("--source", metavar="DIR", help="with --drafts: the project's folder (their `unit` is relative to it); say where the "
+                    "row's own source names the helper, or a function that fits as well")
     a = ap.parse_args(argv)
+    if a.source and not a.drafts:
+        ap.error("--source needs --drafts")
     rows, last = read_scan(a.scan)
     leads = leads_of(rows)
     apart, cannot = {}, {}                                 # row -> its differing instructions; why a row's are not known
@@ -2190,6 +2230,18 @@ def leads_main(argv):
             x["has"] = FORM
         elif x["has"] == FORM and there is not None and not x["form"]:
             x["has"] = HAS[3]                                                     # registers and slots only
+    unread = []
+    if a.source:
+        ds, texts = {"%08x" % (int(r["va"], 16) & M32): r for r in map(json.loads, open(a.drafts))}, {}
+        for (va, k), x in leads.items():
+            u = ds.get(va, {}).get("unit") or ""
+            if u not in texts:
+                p = os.path.join(a.source, u)
+                texts[u] = open(p, errors="replace").read() if u and os.path.isfile(p) else None
+            body = source_body(texts[u], undecorate(x["row"]["name"])) if texts[u] else ""
+            if not body:
+                unread.append(va)
+            x["named"] = named_in(body, [k] + [n for h in x["hits"] for n in [h.get("shown", k)] + [s[0] for s in h["also"]]])
     cell = lambda t: str(t).replace("|", "/").replace("\n", " ")
 
     def short(n, k=80):
@@ -2205,8 +2257,9 @@ def leads_main(argv):
         if x["has"] == CALLED:
             n = max(y.get("twin_calls", 0) if "source_twin" in y else y["draft_calls"] for y in x["hits"])
             d += "; the draft calls %s %d time%s, the original %d" % (short(h.get("source_twin", name)), n, "s" * (n > 1), h["original_calls"])
-        return "| %s | %s | %s | %s | %d of %d | %.0f, %d%% | %s | %s | %s |" % tuple(cell(t) if isinstance(t, str) else t for t in (
-            r["va"], short(r["name"]), short(name) + (" (0x%x)" % h["va"] if h["va"] and name == key[1] else ""), d, x["have"], len(x["hits"]), x["evidence"],
+        have = "%d of %d" % (x["have"], len(x["hits"])) + ("; the source names " + ", ".join(x["named"][:3]) if x.get("named") else "")
+        return "| %s | %s | %s | %s | %s | %.0f, %d%% | %s | %s | %s |" % tuple(cell(t) if isinstance(t, str) else t for t in (
+            r["va"], short(r["name"]), short(name) + (" (0x%x)" % h["va"] if h["va"] and name == key[1] else ""), d, have, x["evidence"],
             call_share(key[1], h["size"], len(x["hits"])),
             "; ".join(", ".join("%x..%x" % tuple(t) for t in y["ranges"][:4]) for y in x["hits"][:6]), "; ".join(h["args"])[:200],
             ", ".join(short(s[0], 50) for s in also[:4]) + (" and %d more" % (len(also) - 4) if len(also) > 4 else "")))
@@ -2233,6 +2286,8 @@ def leads_main(argv):
             "forms before dropping a lead.", ""] + a.note
     if apart:
         out += ["Ordered by how much of what differs between draft and original (neartriage's alignment) lies at the place."]
+    if unread:
+        out += ["No definition of the row found in its unit, so not checked for the helper's name: " + ", ".join(sorted(set(unread)))]
     if cannot:
         out += ["Not aligned, so without that order: " + ", ".join(sorted(cannot))]
     if lim:

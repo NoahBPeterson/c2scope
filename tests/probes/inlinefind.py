@@ -86,6 +86,15 @@ check("inlinefind leads: the source calls it: nothing to report where its code i
       [_kind(_hit("h")), _kind(_hit("h", draft_inlined=1)), _kind(_hit("h", source_has=True, draft_inlined=1)), _kind(_hit("h", source_has=True)),
        _kind(_hit("h", source_twin="t", draft_inlined=1)), _kind(_hit("h", source_has=True, draft_calls=2, original_calls=1))],
       [["nothing"], ["the same code"], [], ["in other instructions"], ["in other instructions"], ["calls it"]])
+_text = """int C::f(int a);
+int g(int a) { return C::f(near(a)); }   // old(1)
+C::C(int a) : x(a), y(0) { clamp<int>(a); }
+int C::f(int a) const
+{ /* gone(a) */ if (a) { return near (a); } return "far(" ? a : other_near; }
+"""
+check("inlinefind leads --source: the functions a definition's own text calls",
+      [_if.named_in(_if.source_body(_text, f), ["?near@@YAHH@Z", "?old@@YAHH@Z", "?gone@@YAHH@Z", "?far@@YAHH@Z", "?f@C@@QBEHH@Z", "?clamp@@YAHH@Z"])
+       for f in ("C::f", "g", "C::C", "C::h")], [["near"], ["near", "C::f"], ["clamp"], []])
 if ARCH != "ppc":
     _s = {n: os.path.join(_d, n) for n in ("ok.cpp", "bad.cpp")}
     open(_s["ok.cpp"], "w").write("inline int k(int a) { return (a * 37 + 11) ^ 0x51; } int f(int a) { return k(a) + k(a + 5); }\n")

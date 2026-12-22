@@ -111,6 +111,10 @@ difference (`c2inline.py`, inline.md), not a missing helper. Another section has
 more than registers and stack slots differs, or where its source calls the function and the code is not there: the body's form is
 the question, not whether there is a helper.
 
+`leads --source DIR` (DIR: the folder the drafts' `unit` paths are relative to) adds "the source names X" where the row's own
+definition calls the helper, or a function that fits as well, by that name: then look at the form of the body first. It reads the text
+as it is now, not as it was when the draft was compiled, and rows whose definition it does not find are listed.
+
 With `--draft`, each hit ends with what the draft has: the same code (inlined or written out), a CALL, some of the copies, or
 `the code of X is here; the draft has no such code`.
 
@@ -217,4 +221,4 @@ result in a frame slot, and at 4b3a37..4b3a49 on the caller's own object, result
 
 The Rust engine is checked against the Python one by `tests/inlinefind_find_diff.py` (`programs`, `image`, `scans`) and
 `tests/inlinefind_rs_diff.py` (the analysis): every field of every hit equal on all 4,080 Mount & Blade functions (6,224 hits),
-on 103 of its open rows with their drafts (852 hits), on 600 Spore functions (116 hits) and on generated programs of five builds.
+on 171 of its open rows with their drafts (1,432 hits, 68 of the rows after the fix for globals), on 600 Spore functions (116 hits) and on generated programs of five builds.
