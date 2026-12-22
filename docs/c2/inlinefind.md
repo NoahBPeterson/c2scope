@@ -123,10 +123,10 @@ while the rules were made; 13.10.3052, 14.00, 15.00, 17.00 x86 and x64 together,
 |---|---|---|---|---|---|
 | up to 15 bytes | 207 | 17 | 8% | 17 | 17 |
 | 16 to 25 | 409 | 288 | 70% | 333 | 333 |
-| 26 to 40 | 1,139 | 804 | 71% | 799 | 799 |
-| 41 to 60 | 736 | 573 | 78% | 592 | 592 |
-| over 60 | 231 | 212 | 92% | 216 | 216 |
-| all | 2,722 | 1,894 | 70% | 1,957 | 1,957 |
+| 26 to 40 | 1,139 | 804 | 71% | 795 | 795 |
+| 41 to 60 | 736 | 570 | 77% | 585 | 585 |
+| over 60 | 231 | 210 | 91% | 214 | 214 |
+| all | 2,722 | 1,889 | 69% | 1,944 | 1,944 |
 
 **What a report proves: that this code is there.** Not that the original's source called the function. Byte-exact functions say
 how often it did: there the source is known, and it either calls the helper or writes its statements out, with the same bytes.
@@ -146,6 +146,10 @@ The project's own helpers, counted once per function and helper:
 | 41 to 60 | 78 of 286 (27%) | 22 of 68 (32%) |
 | over 60 | 61 of 225 (27%) | 23 of 51 (45%) |
 
+A sample of 150 byte-exact functions with the whole report counted (`inlinefind_truth.py --corpus`): 243 reports, 77 (32%) of
+functions the source calls; 62 of the 744 inlined callees are found (8%). 446 of the
+744 are 25 bytes or less, where little can be proved (22 found).
+
 These are the shares the report prints. They are a lower bound for the original: where writing the code out gives the same
 bytes too, nobody can tell which it had, and for matching it makes no difference there. Several copies raise the share a
 little; that the same helper is found in other functions of the unit does not; nor could anything in the copy itself (loads
@@ -161,13 +165,18 @@ listed as "the draft has this code", whatever the source says.
 |---|---|---|
 | 0x516ac0 | `Timer::elapsed`, 7 places, 28 of the 65 differing instructions there | 65 to 39 with the helper alone, then 0 with three ordinary fixes |
 | 0x4876e0 | `Timer::elapsed`, 2 places, 8 of 33 | 33 to 4 with the helper alone, 0 with another method of the class for the store behind it |
+| 0x47b7b0 | `rgl::centre`, 3 places, 19 of 82 | 71 to 36: the place was right, the name was not. The gain came from the form of the project's own transform helpers: a named local filled member by member and returned. A constructor call with the same expressions gave 59, explicit parentheses 87 |
+| 0x412c30 | `push_back`, 35 of 54 | 50 to 26 by rewriting the search loop there; the draft already called `push_back`, it was not the missing piece |
 | 0x47c1d0 | an inline `normalize` | 188 to 9, together with a change of the indexing; the same helper out of line gave 146 where the inline one gave 36 |
 | 0x4b3910 | `Party::map_speed`, no differing instruction there | worse: 10 to 42 |
 | 0x43dd70, 0x451710, 0x46bc70, 0x432c40 | `frand`, which the drafts already had | no change |
 
-The first two were at the head of the list that `leads` orders by differing instructions; the last five came from a list that
-did not order, and had a fault besides (drafts were not searched for helpers that begin with a call). The helper's own form
-counts too: in 0x516ac0 a float local for its result kept cl from folding a constant into the next factor.
+The first four headed the list that `leads` orders by differing instructions. The last five, and 0x47c1d0, came from a list
+that did not order, and had a fault besides (drafts were not searched for helpers that begin with a call).
+
+**A lead says where to look.** The exact form of the inline body (a named local or a direct return) can decide the match, so
+try both forms before dropping a lead: in 0x516ac0 a float local for the helper's result kept cl from folding a constant into
+the next factor, in 0x47b7b0 the named local was the whole gain.
 
 Recall by name on real code is low: of 688 callees inlined in 150 byte-exact functions 64 were reported (9%; 16% from 26 to
 100 bytes). Most of the rest are the standard library's one-line functions, below what can be told apart.
@@ -200,4 +209,4 @@ result in a frame slot, and at 4b3a37..4b3a49 on the caller's own object, result
 
 The Rust engine is checked against the Python one by `tests/inlinefind_find_diff.py` (`programs`, `image`, `scans`) and
 `tests/inlinefind_rs_diff.py` (the analysis): every field of every hit equal on all 4,080 Mount & Blade functions (6,224 hits),
-on generated programs of five builds and on a sample of Spore.
+on 103 of its open rows with their drafts (852 hits), on 600 Spore functions (116 hits) and on generated programs of five builds.

@@ -209,7 +209,7 @@ fn template_arg(t: &str) -> String {
     if !plain.is_empty() {
         return plain.into();
     }
-    let (con, ptr, rest) = match (t.strip_prefix("PA"), t.strip_prefix("PB")) {
+    let (con, ptr, rest) = match (t.strip_prefix("PA").or(t.strip_prefix("PEA")), t.strip_prefix("PB").or(t.strip_prefix("PEB"))) {
         (Some(r), _) => ("", "*", r),
         (_, Some(r)) => ("const ", "*", r),
         _ => ("", "", t),
@@ -850,6 +850,7 @@ mod tests {
             ("?push_back@?$vector@PAUmesh@rgl@@V?$allocator@PAUmesh@rgl@@@std@@@std@@QAEXABQAUmesh@rgl@@@Z", "vector<rgl::mesh*>::push_back"),
             ("?size@?$vector@HV?$allocator@H@std@@@std@@QBEIXZ", "vector<int>::size"),
             ("?a@?$v@V?$l@H@@@@QAEXXZ", "v<..>::a"),
+            ("?a@?$v@PEBUn@@@@QEAAXXZ", "v<const n*>::a"),
         ] {
             assert_eq!(undecorate(n), want);
         }

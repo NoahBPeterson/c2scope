@@ -304,6 +304,8 @@ def project(a):
                     print("MISSED", key, r["va"], r["sym"][:40], "|", m[:70], code(m), "%d of %d" % (got[m], k))
     if a.log:
         open(a.log, "w").write("\n".join(log) + "\n")
+    if not n:
+        sys.exit("no matched function was checked: no /Ob0 object of a unit in the cache for build %s (--c2? run inlinefind.py lib first)" % c2build.name())
     for key, fd in finders:
         print("\n%s: %d matched functions, candidates from %s (%d searched, %d too generic)" % (
             os.path.basename(a.image), n, dict(image="the image", project="the project's units", both="both").get(key, key),

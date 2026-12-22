@@ -28,8 +28,8 @@ check("inlinefind: the getter is left out as too generic", (_fd.considered, _fd.
 check("inlinefind: a draft that has one of the two copies", [r["draft"] for r in _rows], ["the draft has 1 of the 2 copies"] * 2)
 check("inlinefind: decorated names", [_if.undecorate(n) for n in ("?f@C@ns@@QAEHXZ", "??0C@ns@@QAE@XZ", "??1C@@QAE@XZ", "??YV2@@QAEXABU0@@Z", "_memcpy",
       "??$f@H@@YAXH@Z", "?push_back@?$vector@PAUmesh@rgl@@V?$allocator@PAUmesh@rgl@@@std@@@std@@QAEXABQAUmesh@rgl@@@Z",
-      "?size@?$vector@HV?$allocator@H@std@@@std@@QBEIXZ", "?a@?$v@V?$l@H@@@@QAEXXZ")],
-      ["ns::C::f", "ns::C::C", "C::~C", "V2::operator+=", "memcpy", "??$f@H@@YAXH@Z", "vector<rgl::mesh*>::push_back", "vector<int>::size", "v<..>::a"])
+      "?size@?$vector@HV?$allocator@H@std@@@std@@QBEIXZ", "?a@?$v@V?$l@H@@@@QAEXXZ", "?a@?$v@PEBUn@@@@QEAAXXZ")],
+      ["ns::C::f", "ns::C::C", "C::~C", "V2::operator+=", "memcpy", "??$f@H@@YAXH@Z", "vector<rgl::mesh*>::push_back", "vector<int>::size", "v<..>::a", "v<const n*>::a"])
 check("inlinefind: instances of one template are a family", [_if.family(n) for n in ("?push_back@?$vector@PAUa@@V?$x@H@@@std@@QAEXXZ", "??$copy@PAH@std@@YAXXZ",
       "??0?$vector@H@std@@QAE@XZ", "?f@C@@QAEXXZ")], ["?push_back@?$vector", "??$copy", "??0?$vector", None])
 

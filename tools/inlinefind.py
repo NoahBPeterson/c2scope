@@ -1598,8 +1598,8 @@ def syms(e):
 def template_arg(t):
     """The first argument of a template as short text: `PAUmesh@rgl` -> rgl::mesh*, H -> int; `..` for one of several parts."""
     p = {"H": "int", "I": "unsigned", "M": "float", "N": "double", "D": "char", "E": "unsigned char", "_J": "__int64", "_N": "bool"}.get(t)
-    m = re.fullmatch(r"(P[AB])?[UV](\w+(?:@\w+)*)", t)
-    return p or (("const " if m.group(1) == "PB" else "") + "::".join(reversed(m.group(2).split("@"))) + "*" * bool(m.group(1)) if m else "..")
+    m = re.fullmatch(r"(PE?[AB])?[UV](\w+(?:@\w+)*)", t)
+    return p or (("const " if (m.group(1) or "").endswith("B") else "") + "::".join(reversed(m.group(2).split("@"))) + "*" * bool(m.group(1)) if m else "..")
 
 
 def undecorate(n):
@@ -2189,7 +2189,9 @@ def leads_main(argv):
     out += ["%d rows compared. **This code is there; whether the original called the function is not known.** In byte-exact functions the source calls the "
             "helper at such a place in the share given beside the bits (\"calls\"); in the rest, writing the code out gave the same bytes. Untested: no "
             "draft was compiled with the call. High confidence only. \"fits as well\": other functions with the same code, which the binary cannot "
-            "tell apart." % (len(rows) - len(miss))] + a.note
+            "tell apart." % (len(rows) - len(miss)),
+            "", "**A lead says where to look.** The exact form of the inline body (a named local or a direct return) can decide the match: try both "
+            "forms before dropping a lead.", ""] + a.note
     if apart:
         out += ["Ordered by how much of what differs between draft and original (neartriage's alignment) lies at the place."]
     if cannot:
