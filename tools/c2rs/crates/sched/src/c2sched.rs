@@ -16,11 +16,18 @@ pub struct Params {
     pub cyc_entry: bool,
     /// table key sched_p6_slots (cl 13.00.9466): readiness per slot, busy counters updated after the cycle
     pub p6_slots: bool,
+    pub packed_flags: bool,
+    pub p5_paren: i64,
+    pub p5_opmax: i64,
+    pub g6_model: Option<String>,
+    pub g6_hwt: Option<Vec<i64>>,
+    pub g6_p6_slots: bool,
 }
 
 impl Params {
     pub fn from_value(v: &Value) -> Params {
         let ints = |x: &Value| -> Vec<i64> { x.as_array().map(|a| a.iter().filter_map(|y| y.as_i64()).collect()).unwrap_or_default() };
+        let g6 = v.get("g6").filter(|x| x.is_object());
         Params {
             cost: v["cost"].as_array().map(|a| a.iter().map(|r| {
                 let r = ints(r);
@@ -32,7 +39,22 @@ impl Params {
             ready: v["ready"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()),
             cyc_entry: v["cyc_entry"].as_bool().unwrap_or(false),
             p6_slots: v["p6_slots"].as_bool().unwrap_or(false),
+            packed_flags: v["packed_flags"].as_bool().unwrap_or(false),
+            p5_paren: v["p5_paren"].as_i64().unwrap_or(0x263),
+            p5_opmax: v["p5_opmax"].as_i64().unwrap_or(0x246),
+            g6_model: g6.and_then(|g| g["model"].as_str()).map(|s| s.to_string()),
+            g6_hwt: g6.map(|g| ints(&g["hwt"])).filter(|w| !w.is_empty()),
+            g6_p6_slots: g6.and_then(|g| g["p6_slots"].as_bool()).unwrap_or(false),
         }
+    }
+
+    fn region_cfg<'a>(&'a self, r: &Region) -> (&'a [i64], &'a str, bool) {
+        if r.cpu == Some(6) {
+            if let Some(ref hw) = self.g6_hwt {
+                return (hw.as_slice(), self.g6_model.as_deref().unwrap_or(""), self.g6_p6_slots);
+            }
+        }
+        (&self.hwt, &self.model, self.p6_slots)
     }
 
     /// c2sched.op_cost
@@ -70,6 +92,7 @@ pub struct Region {
     pub issue: Vec<(i64, Vec<i64>)>,
     pub events: Vec<Ev>,
     pub edges: Vec<(i64, i64, i64, i64, i64, i64)>,
+    pub cpu: Option<i64>,
 }
 
 pub struct Func {
@@ -190,8 +213,12 @@ pub fn parse(log: &str, funcpat: &str, p: &Params) -> Result<Vec<Func>, Fail> {
                     edges = edges.into_iter().map(|(a, b, lat, typ, plat, eb)| (a, b, lat, typ, plat, *m.get(&(a, b)).unwrap_or(&eb))).collect();
                 }
             }
+            let cpu = match v.get(1) {
+                Some(s) if s != "?" => Some(hex(s)?),
+                _ => None,
+            };
             let c = cur.unwrap();
-            funcs[c].regions.push(Region { edges, ..Default::default() });
+            funcs[c].regions.push(Region { edges, cpu, ..Default::default() });
             rptr = Some((c, funcs[c].regions.len() - 1));
             region_on = true;
         } else if hk == 2 && region_on && p.ready.is_some() {
@@ -219,8 +246,10 @@ pub fn parse(log: &str, funcpat: &str, p: &Params) -> Result<Vec<Func>, Fail> {
                 x[k] = hq(v.get(k).ok_or_else(|| Fail("ValueError: not enough values to unpack".into()))?)?;
             }
             let (t, prio, hl, pn, fl, est, cyc, lu, op) = (x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8]);
-            let mut n = N { prio, ht: hl & 0xffff, lex: hl >> 16, ns: pn >> 16, np: pn & 0xffff, fl: fl & 0xff, est, rdy: cyc,
-                            lat: lu & 0xff, unit: lu >> 16, op, x: None };
+            let fl_v = if p.packed_flags { (fl >> 6) & 0xf } else { fl & 0xff };
+            let unit_v = if p.packed_flags { (lu >> 8) & 7 } else { lu >> 16 };
+            let mut n = N { prio, ht: hl & 0xffff, lex: hl >> 16, ns: pn >> 16, np: pn & 0xffff, fl: fl_v, est, rdy: cyc,
+                            lat: lu & 0xff, unit: unit_v, op, x: None };
             if v.len() >= 12 {
                 n.x = Some(v[9..12].iter().map(|y| hq(y)).collect::<Result<Vec<_>, _>>()?);
             }
@@ -315,13 +344,13 @@ fn node<'a>(n: &'a HashMap<i64, N>, t: i64) -> Result<&'a N, Fail> {
 
 /// c2sched.verify -> its text
 pub fn verify(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> Result<(), Fail> {
-    let w = &p.hwt;
     let (mut np_, mut nbad_p, mut nsel, mut nbad_sel, mut nbad_noest) = (0, 0, 0, 0, 0);
     let mut snap: Vec<i64> = vec![];
     for f in funcs {
         let txt = instr_text(&f.pre);
         let tx = |t: i64| short(txt.get(&t).map(|s| s.as_str()).unwrap_or("?"));
         for (k, r) in f.regions.iter().enumerate() {
+            let w = p.region_cfg(r).0;
             let nn = &r.nodes;
             for &t in &r.keys {
                 if t == 0 {
@@ -420,7 +449,19 @@ pub fn verify(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> Re
     }
     let _ = writeln!(out, "rule 6 (static priority): {} of {} nodes match", np_ - nbad_p, np_);
     let mut sim = String::new();
-    let (a, b) = if p.model == "p5" { simulate_p5(funcs, verbose, p, &mut sim)? } else { simulate_p6(funcs, verbose, p, &mut sim)? };
+    let (mut a, mut b) = (0i64, 0i64);
+    for f in funcs {
+        for (k, r) in f.regions.iter().enumerate() {
+            let (_, model, p6_slots) = p.region_cfg(r);
+            let (ra, rb) = if model == "p5" {
+                simulate_region_p5(&f.name, k, r, verbose, p, &mut sim)?
+            } else {
+                simulate_region_p6(&f.name, k, r, verbose, p, p6_slots, &mut sim)?
+            };
+            a += ra;
+            b += rb;
+        }
+    }
     out.push_str(&sim);
     let _ = writeln!(out, "rule 7 with the unit/busy model (simulate): {} of {} picks match", a, b);
     let _ = writeln!(out, "rule 7, simplified (pick max (prio, -lex) among ready with est <= cycle): {} of {} picks match", nsel - nbad_sel, nsel);
@@ -444,11 +485,11 @@ fn sorted_ready(nn: &HashMap<i64, N>, ready: &[i64]) -> Vec<i64> {
 }
 
 /// c2sched.simulate_p5 -> (matches, picks)
-fn simulate_p5(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> Result<(i64, i64), Fail> {
+fn simulate_region_p5(fname: &str, k: usize, r: &Region, verbose: bool, p: &Params, out: &mut String) -> Result<(i64, i64), Fail> {
     let (mut n, mut bad) = (0i64, 0i64);
     let bidx = |u: i64| -> Result<usize, Fail> { if (0..4).contains(&u) { Ok(u as usize) } else { Err(Fail("IndexError: list index out of range".into())) } };
-    for f in funcs {
-        for (k, r) in f.regions.iter().enumerate() {
+    {
+        {
             let nn = &r.nodes;
             let mut preds: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
             for &(a, b, _lat, _typ, _plat, eb) in &r.edges {
@@ -538,7 +579,7 @@ fn simulate_p5(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
                                     Some(l) => node(nn, l)?,
                                 };
                                 let lx = l.x.as_ref();
-                                if !(l.op == 0x5f || (l.op == 0x263 && lx.ok_or_else(|| Fail("KeyError: 'x'".into()))?[2] == 0x5f)) {
+                                if !(l.op == 0x5f || (l.op == p.p5_paren && lx.ok_or_else(|| Fail("KeyError: 'x'".into()))?[2] == 0x5f)) {
                                     return Ok(false);
                                 }
                                 let x0 = node(nn, x)?.x.as_ref().ok_or_else(|| Fail("KeyError: 'x'".into()))?[0];
@@ -584,7 +625,7 @@ fn simulate_p5(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
                                         Some(b) => format!("lex {} (prio {})", nn[&b].lex, pyhex(nn[&b].prio)),
                                         None => "nothing".into(),
                                     };
-                                    let _ = writeln!(out, "SIM  {} r{} cyc {} slot {}: issued lex {} (prio {}), model says {}", f.name, k, cyc, j,
+                                    let _ = writeln!(out, "SIM  {} r{} cyc {} slot {}: issued lex {} (prio {}), model says {}", fname, k, cyc, j,
                                                      tn.lex, pyhex(tn.prio), says);
                                 }
                             }
@@ -599,7 +640,7 @@ fn simulate_p5(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
                         add_all(&mut ready, &after1);
                         for &(t, u) in &units {
                             let op = node(nn, t)?.op;
-                            if 0 < op && op < 0x246 {
+                            if 0 < op && op < p.p5_opmax {
                                 let ui = bidx(u)?;
                                 busy[ui] = busy[ui].max(0) + p.op_cost(op).1;
                                 if op == 0x46 {
@@ -617,11 +658,11 @@ fn simulate_p5(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
 }
 
 /// c2sched.simulate_p6 -> (matches, picks)
-fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> Result<(i64, i64), Fail> {
+fn simulate_region_p6(fname: &str, k: usize, r: &Region, verbose: bool, p: &Params, p6_slots: bool, out: &mut String) -> Result<(i64, i64), Fail> {
     let (mut n, mut bad) = (0i64, 0i64);
     let dly = &p.delay_cmp;
-    for f in funcs {
-        for (k, r) in f.regions.iter().enumerate() {
+    {
+        {
             let nn = &r.nodes;
             let mut succs: HashMap<i64, HashSet<i64>> = HashMap::new();
             let mut preds: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -634,7 +675,7 @@ fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
             // cl 13.00.9466 (c2sched.py simulate_p6, sched_p6_slots): a node first made ready by slot j's issue is
             // visible to slots j+1.. only, and the busy counters take a cycle's costs after all its picks
             let mut spreds: HashMap<i64, HashSet<i64>> = HashMap::new();
-            if p.p6_slots {
+            if p6_slots {
                 for e in &r.edges {
                     if e.5 & 0x1f == 0 {
                         spreds.entry(e.1).or_default().insert(e.0);
@@ -652,7 +693,7 @@ fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
             for e in &r.events {
                 match e {
                     Ev::Add(t) => {
-                        if p.p6_slots && added.insert(*t) {
+                        if p6_slots && added.insert(*t) {
                             pending.push(*t);
                         }
                         ready.push(*t)
@@ -736,13 +777,13 @@ fn simulate_p6(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> R
                                         Some(b) => format!("lex {} (prio {})", nn[&b].lex, pyhex(nn[&b].prio)),
                                         None => "nothing".into(),
                                     };
-                                    let _ = writeln!(out, "SIM  {} r{} cyc {}: issued lex {} (prio {}), model says {}", f.name, k, c, tn.lex,
+                                    let _ = writeln!(out, "SIM  {} r{} cyc {}: issued lex {} (prio {}), model says {}", fname, k, c, tn.lex,
                                                      pyhex(tn.prio), says);
                                 }
                             }
                             let u = unit_ok(t, &busy, &used)?.unwrap_or(0);
                             used.insert(u);
-                            if p.p6_slots {
+                            if p6_slots {
                                 late.push(u);
                             } else {
                                 busy[u as usize] = busy[u as usize].max(0) + p.op_cost(node(nn, t)?.op).1;

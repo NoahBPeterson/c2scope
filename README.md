@@ -20,7 +20,8 @@ of `c2.dll` (setup checks its SHA-256):
 .NET 2002) is `--c2 9466`. VC7.0's version also starts with 13.00, like the VC6 Processor Pack back end, but it is a
 different compiler; plain `--c2 13.00` means 9044. Not supported, because their `c2.dll` is a different build (setup
 refuses it):
-- **Plain VC6 without the Processor Pack** (`c2.dll` 12.00.8168 and the later 12.00 builds of the service packs).
+- **Plain VC6 without the Processor Pack**, except SP5's `c2.dll` 12.00.8966 (`--c2 12.00`, docs/c2/port-1200-8966.md, a
+  contributed port that needs testing). 12.00.8168 (the 1998 release) and SP6's 12.00.9782 are other builds.
   The Processor Pack replaces VC6's `c2.dll` with 13.00.9044.
 - Other service packs or updates of the products in the table, e.g. VS2005 RTM, VS2008 RTM or VS .NET 2003 SP1
   (13.10.6030).
