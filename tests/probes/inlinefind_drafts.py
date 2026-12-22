@@ -53,7 +53,7 @@ if ARCH != "ppc" and not _OLD:
                 _o = os.path.join(_d, "out.jsonl")
                 _t = _tool("scan", *_base, "--vas", os.path.join(_d, "vas"), "--drafts", _j, "--out", _o, py=_py)
                 _rows = {int(r["va"], 16): r.get("hits", []) for r in map(_js.loads, open(_o)) if "va" in r} if os.path.exists(_o) else {}
-                _got[_m] = {k: _has(_rows.get(_at[n], []), k) if _rows else _t for k, n in _fn.items()}
+                _got[_m] = {k: _has(_rows.get(_at[n] & 0xffffffff, []), k) if _rows else _t for k, n in _fn.items()}
                 _lgot[_m] = {}
                 for k, n in _fn.items():
                     _t = _tool(*_base, "--va", "%x" % _at[n], "--draft", _obj[_m][:-3] + "asm", "--func", n, "--json", py=_py)

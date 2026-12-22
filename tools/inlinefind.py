@@ -2005,6 +2005,7 @@ def differing(image, va, size, obj, func):
     """The original's instructions that the draft does not have (neartriage's alignment): [address]; an instruction only the
     draft has counts at the original's instruction before it."""
     import neartriage as N, tsweep
+    va |= CF.Img(image).base64 & ~M32                      # (a scan gives the low 32 bits)
     a, (b, _n) = N.read_orig(image=image, va=va, size=size), N.read_draft(obj, func)
     va0 = getattr(a, "va0", None)
     rng = [tsweep.address_range(x, va0) for x in (b, a)]
@@ -2019,7 +2020,7 @@ def differing(image, va, size, obj, func):
     for j in extra:
         k = next((at[x] for x in range(j - 1, -1, -1) if x in at), 0)
         out.add(k)
-    return sorted(A[i].va for i in out if A[i].va is not None)
+    return sorted(A[i].va & M32 for i in out if A[i].va is not None)
 
 
 def leads_of(rows):
@@ -2069,7 +2070,7 @@ def leads_main(argv):
     leads = leads_of(rows)
     apart, cannot = {}, {}                                 # row -> its differing instructions; why a row's are not known
     if a.image and a.drafts:
-        ds = {r["va"]: r for r in map(json.loads, open(a.drafts))}
+        ds = {"%08x" % (int(r["va"], 16) & M32): r for r in map(json.loads, open(a.drafts))}
         for va in sorted({k[0] for k in leads}):
             try:
                 apart[va] = differing(a.image, int(va, 16), rows[va]["size"], ds[va]["obj"], ds[va]["func"])
@@ -2155,7 +2156,7 @@ def read_names(paths):
 
 
 def read_vas(path):
-    return [int(x.split()[0], 16) for x in open(path) if x.strip() and not x.startswith("#")]
+    return [int(x.split()[0], 16) & M32 for x in open(path) if x.strip() and not x.startswith("#")]
 
 
 def main_rust(cmd, a):
@@ -2313,7 +2314,7 @@ def main(argv):
                                  searched=fd.considered - fd.generic, generic=fd.generic))
         return told(units, [], a.allow_missing)
     vas = read_vas(a.vas) if a.vas else [r[0] for r in ix.rows]
-    drafts = {int(r["va"], 16): r for r in map(json.loads, open(a.drafts))} if a.drafts else {}
+    drafts = {int(r["va"], 16) & M32: r for r in map(json.loads, open(a.drafts))} if a.drafts else {}
     n, skipped = 0, []
     with open(a.out, "w") as f:
         for va in vas:

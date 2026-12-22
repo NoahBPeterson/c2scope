@@ -151,7 +151,7 @@ result in a frame slot, and at 4b3a37..4b3a49 on the caller's own object, result
 - Dot products, lengths and other plain arithmetic match any code that does the same sum.
 - Stores the scheduler or tail merging moved into another block are missed, and so is a copy whose blocks were merged
   with another's.
-- 64-bit constants are compared by their low 32 bits. PowerPC is not supported.
+- 64-bit constants are compared by their low 32 bits, and an x64 image's addresses are printed by theirs. PowerPC is not supported.
 - An indirect call's stack arguments are guessed (all pushes since the last call) unless `add esp` follows it; a wrong
   guess renames frame slots behind it in that function.
 - A /FAsc listing as draft has no jump table contents: give the object for functions with a `switch`.
