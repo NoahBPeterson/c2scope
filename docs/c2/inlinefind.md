@@ -177,6 +177,10 @@ listed as "the draft has this code", whatever the source says.
 | 0x4792d0 | `Timer::elapsed`, 2 places | 127 to 122 |
 | 0x514d40, 0x444370 | `Timer::elapsed` | no change |
 | 0x4b3910 | `Party::map_speed`, no differing instruction there | worse: 10 to 42 |
+| 0x43db90 | `AgentTable::get`, 17 of 46 | 41 to 0: the table's own operator[] at the call site in place of a helper through a pointer, and one comparison of two calls; seven forms of the helper alone gave 41 to 51 |
+| 0x44f3c0 | a rotation, 4 of 13 | 13 to 0: two inline helpers in place of running totals, then one frame key more, as `symkeys levers` predicted |
+| 0x44eb00 | `matrix::rot`, 30 of 47 | 56 to 52 (their measure) |
+| 0x4260a0 | `cross`, 14 of 40 | 37 to 20 |
 | 0x463cc0 | `sphere::transform`, 2 of 6 | 7 to 2: an inlined point transform in place of sums spelled by hand |
 | 0x4b2880 | `face::plane_z`, said to be 14 of 16 | 15 to 0, not through the lead: its place was given too long (a copy now ends at its last instruction) and none of the 16 lies in it. The cause: a helper returned `&v[0]` and was then indexed, where the original uses the vector's operator[]; the same change took 0x4b36a0 from 125 to 107 |
 | 0x49ebd0 (`map_uv::rot`), 0x4ec4d0 (`push_back`) | | no gain in nine forms; worse |
@@ -200,7 +204,21 @@ Recall by name on real code is low: of 688 callees inlined in 150 byte-exact fun
 result in a frame slot, and at 4b3a37..4b3a49 on the caller's own object, result in eax; also `Party::map_speed` (0x4b25c0) at
 4b3926..4b3968, code that the draft writes out.
 
-## 6. Limits
+## 6. The other way round: `inlinefind.py expanded`
+
+```sh
+uv run tools/inlinefind.py expanded --image GAME.exe --functions functions.csv --drafts drafts.jsonl --out expanded.md
+```
+
+Helpers the original *calls* and the draft *expands*. The original's direct calls are counted against the draft's object and
+its /Ob0 object (which still calls everything the source names); listed is a helper the source reaches, itself or through
+another one the draft expands, that the object calls less often than the original does. No search and no evidence score: calls
+are facts. The list needs names in LIST as the objects spell them. Usual reasons: the original's helper was defined in another
+unit or later, is a virtual or a larger body, or the caller had no inlining budget left. Marking it `noinline` only tests the
+idea (Mount & Blade 0x4552c0: 48 to 63 alone); all uses in the unit being calls (the column over the whole image) says more.
+Mount & Blade, 281 open rows: 18 places in 14 rows, in 2 s. Its request.
+
+## 7. Limits
 
 - What a constant argument folds away completely cannot be found, nor results the compiler rewrote with their use
   (`(x >> 5) ^ 24` becomes `(x ^ 768) >> 5`; a test of a value that is never 0).

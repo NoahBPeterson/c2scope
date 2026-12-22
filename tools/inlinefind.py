@@ -6,6 +6,7 @@ usage: inlinefind.py --image EXE --functions LIST --va VA [--size N] [--lib LIB 
        inlinefind.py lib UNIT.cpp|UNIT.obj .. --out LIB [--jobs N] -- FLAGS       the project's own inline functions
        inlinefind.py scan --image EXE --functions LIST [--lib LIB ..] [--vas FILE] --out HITS.jsonl
        inlinefind.py leads HITS.jsonl --out LEADS.md [--against OLD.jsonl] [--title TEXT]     a scan with --drafts as a list to read
+       inlinefind.py expanded --image EXE --functions LIST --drafts FILE --out FILE   helpers the original calls, the draft expands
        inlinefind.py index --image EXE --functions LIST                           (made on the first use, cached)
        (--c2 BUILD picks the compiler `lib` uses)
 
@@ -2339,6 +2340,90 @@ def read_vas(path):
     return [int(x.split()[0], 16) & M32 for x in open(path) if x.strip() and not x.startswith("#")]
 
 
+def object_calls(path):
+    """{function: Counter of the functions its code calls or jumps to} of an object."""
+    import coff
+    ob, out = coff.Object(path), {}
+    for name, si, off, size in ob.functions:
+        d, c = ob.sections[si]["data"], collections.Counter()
+        for r in ob.sections[si]["relocs"]:
+            if off < r[0] < off + size and d[r[0] - 1] in (0xe8, 0xe9):
+                c[ob.names[r[1]]] += 1
+        out[name] = c
+    return out
+
+
+def expanded_main(argv):
+    """inlinefind.py expanded --image EXE --functions LIST --drafts FILE --out FILE: the other way round: helpers the original
+    CALLS and the draft expands. From the original's direct calls, the draft's object, and its /Ob0 object, which still calls
+    everything the source names; a helper reached only through another one the draft expands is said so."""
+    ap = argparse.ArgumentParser(prog="inlinefind.py expanded", description=expanded_main.__doc__)
+    ap.add_argument("--image", required=True)
+    ap.add_argument("--functions", required=True, help="with names (decorated, as in the objects)")
+    ap.add_argument("--drafts", required=True, help="as for scan, with ob0")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args(argv)
+    import capstone
+    img, rows = CF.Img(a.image), read_list(a.functions)
+    name = {va & M32: n for va, _s, n in rows if n}
+    size = {va & M32: s for va, s, _n in rows}
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if img.arch == "x64" else capstone.CS_MODE_32)
+
+    def calls(va):
+        c, lo = collections.Counter(), va & M32
+        for i in md.disasm(img.read(va, size[lo]), lo):
+            if i.mnemonic in ("call", "jmp") and re.fullmatch(r"0x[0-9a-f]+", i.op_str):
+                t = int(i.op_str, 16) & M32
+                if not lo <= t < lo + size[lo] and t in size:
+                    c[t] += 1
+        return c
+    every = collections.Counter()
+    for va in size:
+        every.update(calls(va))
+    cache, found, left = {}, [], []
+    get = lambda p: cache.setdefault(p, object_calls(p)) if p not in cache else cache[p]
+    drafts = [json.loads(x) for x in open(a.drafts) if x.strip()]
+    for d in drafts:
+        va = int(d["va"], 16) & M32
+        try:
+            o2, ob0 = get(d["obj"])[d["func"]], get(d["ob0"])
+            src = ob0[d["func"]]
+        except (KeyError, OSError, ValueError) as e:
+            left.append((d["va"], d.get("unit", ""), d.get("error") or "%s: %s" % (type(e).__name__, e)))
+            continue
+        for t, n in calls(va).items():
+            x = name.get(t)
+            if not x or o2[x] >= n:
+                continue
+            if src[x] <= o2[x] and src[x]:         # every call the source has is a call: it has fewer, nothing was expanded
+                continue
+            seen, todo, via = {d["func"]}, [(d["func"], None)], None
+            while todo and via is None:             # through helpers the draft expands as well
+                f, first = todo.pop(0)
+                for y in ob0.get(f, ()):
+                    if y == x:
+                        via = first or ""
+                        break
+                    if y not in seen and not o2[y] and y in ob0:
+                        seen.add(y)
+                        todo.append((y, first or y))
+            if via is not None:
+                found.append((d["va"], undecorate(d["func"]), undecorate(x), "%x" % t, size[t], n, o2[x], src[x], undecorate(via) if via else "", every[t], d.get("unit", "")))
+    by = collections.Counter(r[3] for r in found)
+    found.sort(key=lambda r: (-by[r[3]], r[3], r[0]))
+    with open(a.out, "w") as f:
+        f.write("# Helpers the original calls and the draft expands\n\nMade by c2scope `inlinefind.py expanded`: %d places in %d of %d rows, %d helpers. Ordered by "
+                "how many rows the helper stands in: one that is a call everywhere in the original was not visible there, or not inline.\n\n" % (
+                    len(found), len({r[0] for r in found}), len(drafts), len(by)))
+        for x in left:
+            f.write("- not compared: %s %s: %s\n" % x)
+        f.write("\n| helper | bytes | calls in the whole image | row | function | original calls it | draft calls it | the source names it | through | unit |\n|" + "---|" * 10 + "\n")
+        for va, fn, x, t, sz, n, m, k, via, al, unit in found:
+            f.write("| %s (0x%s) | %d | %d | %s | %s | %d | %d | %d | %s | %s |\n" % (x, t, sz, al, va, fn, n, m, k, via, unit))
+    print("%s: %d places in %d rows, %d helpers; %d rows not compared" % (a.out, len(found), len({r[0] for r in found}), len(by), len(left)))
+    return 3 if left else 0
+
+
 def main_rust(cmd, a):
     args = ["--image", a.image, "--functions", a.functions]
     if cmd == "index":
@@ -2392,6 +2477,8 @@ def main_rust(cmd, a):
 def main(argv):
     if argv[:1] == ["leads"]:
         return leads_main(argv[1:])
+    if argv[:1] == ["expanded"]:
+        return expanded_main(argv[1:])
     own, cl = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     cmd = own.pop(0) if own and own[0] in ("lib", "scan", "index", "find") else "find"
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

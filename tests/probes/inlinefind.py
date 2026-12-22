@@ -120,3 +120,30 @@ if ARCH != "ppc":
     _r = _run()
     check("inlinefind lib: a unit that does not compile is named, exit status 3; 0 with --allow-missing",
           (_r.returncode, "did not compile: " + _s["bad.cpp"] in _r.stderr, _run("--allow-missing").returncode), (3, True, 0))
+
+if ARCH not in ("ppc", "x64"):           # the other way round: the original calls what the draft expands (Mount & Blade 0x4552c0)
+    import inlinefind_rs_diff as _rd
+    _src = os.path.join(_d, "exp.cpp")
+    open(_src, "w").write("""int g(int); struct T { int a, b; int name() { return g(a) + g(b) * 3; } int id() { return a; } };
+inline int wrap(T* t) { return t->name() + 5; }
+int once(T* t) { return t->name() ^ 9; }
+int through(T* t, int n) { return n ? wrap(t) : g(n); }
+int plain(T* t) { return g(t->a); }
+#pragma auto_inline(off)
+int g(int x) { return x * 7; }
+""")
+    _obj = {}
+    for _o in ("/O2", "/Ob0"):
+        _obj[_o] = os.path.join(_d, "exp%s.obj" % _o[1:])
+        _sp.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c", "/O2", "/Gy", "/TP", _o, "/Fo" + _obj[_o], _src], capture_output=True, cwd=HERE)
+    _exe, _lst = _rd.make_image(_obj["/Ob0"], os.path.join(_d, "expimg"))
+    _im = {n: va for va, _s, n in _if.read_list(_lst)}
+    with open(os.path.join(_d, "exp.jsonl"), "w") as f:
+        for n, va in _im.items():
+            if n.split("@")[0] in ("?once", "?through", "?plain"):
+                f.write(_js.dumps(dict(va="%08x" % va, unit="exp.cpp", func=n, obj=_obj["/O2"], ob0=_obj["/Ob0"])) + "\n")
+    with _cl.redirect_stdout(_io.StringIO()):
+        _rc = _if.main(["expanded", "--image", _exe, "--functions", _lst, "--drafts", os.path.join(_d, "exp.jsonl"), "--out", os.path.join(_d, "exp.md")])
+    _t = [[c.strip() for c in l.split("|")[1:-1]] for l in open(os.path.join(_d, "exp.md")) if l.startswith("| ") and "(0x" in l]
+    check("inlinefind expanded: a helper the original calls and the draft expands, direct or through another; plain calls are not listed",
+          (_rc, sorted((r[0].split(" (")[0], r[4], r[8]) for r in _t)), (0, [("T::name", "once", ""), ("wrap", "through", "")]))
