@@ -17,7 +17,17 @@ uv run tools/inlinefind.py --image GAME.exe --functions functions.csv --lib game
 uv run tools/inlinefind.py ... --va 0x4b3910 --draft unit.obj --func 'Party::collect_targets'
 # many functions, JSON lines
 uv run tools/inlinefind.py scan ... --vas open_rows.txt --drafts drafts.jsonl --out hits.jsonl
+uv run tools/inlinefind.py leads hits.jsonl --against earlier.jsonl --out leads.md      # that scan as a list to read
 ```
+
+**Nothing is left out silently.** A unit that does not compile is not in the library, and a row whose draft does not compile
+(or whose function is not found in it) is searched but not compared. `lib` and `scan` name each on stderr and in their output
+(`missing_units`, `not_compared` in the scan's last line), `leads` at the head of its file, and all three exit with status 3;
+`--allow-missing` makes that 0. In `leads --against`, a lead of the earlier scan that is gone stands under the reason: compared
+again and no longer reported, the draft has it now, or not known because the row was not compared this time.
+
+A line of `--drafts`: `{"va", "obj", "func", "ob0", "unit"}`. `ob0` is the unit's /Ob0 object: from it the scan reads what the
+draft's *source* calls, so that a helper the source has is no lead. `{"va", "unit", "error"}` for a draft that does not compile.
 
 The search runs in Rust (`tools/c2rs`, `c2scope inlinefind`); without that binary, or with `C2SCOPE_PY=1`, the Python engine in
 inlinefind.py gives the same hits some 50 times slower. A LIB belongs to the engine that made it.
