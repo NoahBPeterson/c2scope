@@ -1528,7 +1528,7 @@ def il_passes():
 def trace_bundle(src, cl, keep=None, func=None, trim=False):
     """One traced compile: the symkeys events (Func list), and per function the sort pointers, the IL at codegen and
     at the encoder, and our listing.  -> (funcs, bundle dict).  func: only the functions c2trace.func_match()es
-    (symkeys.parse's want: the rest of a big unit is neither parsed nor exported). trim: symkeys --trim (the unit
+    (symkeys.byfunc: the rest of a big unit is neither logged nor parsed nor exported). trim: symkeys --trim (the unit
     without the definitions func does not reach)."""
     import symkeys, c2il, tsweep
     roles = [r for r in symkeys.HOOKS if r not in symkeys.IMM_ROLES]
@@ -1543,10 +1543,11 @@ def trace_bundle(src, cl, keep=None, func=None, trim=False):
     keep = keep or tempfile.mkdtemp(prefix="opsites_")
     tr = symkeys.trimmed(src, func, keep) if trim else None
     symkeys.progress("tracing %s (%s, IL dumps)" % (os.path.basename(src), "trimmed: " + tr[2] if tr else
-                                                    "one compile of the whole unit, every function logged"))
+                                                    "one compile of the whole unit, %s logged" % (
+                                                        "only --func's functions" if func else "every function")))
     img, hooks, rc, out, text = c2trace.run_trace(tr[0] if tr else src, specs + [p + c2il.SPEC for p in ils],
                                                   (tr[1] + cl) if tr else cl, maxn=None, func=False, keep=keep,
-                                                  quiet=True)
+                                                  quiet=True, byfunc=symkeys.byfunc(func, roles))
     if rc:
         sys.stdout.write(out)
     symkeys.progress("traced: log %.1f MB; parsing" % (len(text) / 1e6))

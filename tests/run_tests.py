@@ -480,6 +480,43 @@ def symkeys_export_tests():
            bool(re.search(r"tracing symkeys\.cpp \(trimmed: \d+ of \d+ file-scope definitions removed\)", outs["trim"])),
            norm(js["trim"]) == norm(js["one"])),
           (True, True, True, True, True, True))
+    # the DLL's own filter (`begin` / `named` / `bfunc`): the log of --func's trace holds that function alone
+    code = ("import sys, json; sys.path.insert(0, 'tools'); import c2trace, symkeys as S\n"
+            "sys.argv = ['x']; src, out = %r, {}\n"
+            "roles = [r for r in S.HOOKS if r not in S.IMM_ROLES]; S.ROLE.update(enumerate(roles))\n"
+            "for tag, bf in (('all', None), ('one', S.byfunc('kinl', roles)), ('none', S.byfunc('no_such_fn', roles))):\n"
+            "    img, hk, rc, o, log = c2trace.run_trace(src, [S.HOOKS[r] for r in roles], %r, quiet=True, func=False, byfunc=bf)\n"
+            "    sel = lambda n: 'kinl' in n\n"
+            "    ev = [ln.split('|')[0].split()[3] for ln in log.splitlines() if ln[:2] == 'E ']\n"
+            "    out[tag] = dict(named=[f.name for f in S.parse(log, hk, img) if f.name], events=len(ev),\n"
+            "                    marker='\\n# byfunc 1\\n' in log, other=[ln[8:] for ln in log.splitlines() if ln.startswith('# other ')],\n"
+            "                    lines=[ln for f in S._select(list(enumerate(log.splitlines())), sel) for ln in f[1:] if ln[:2] in ('E ', 'X ')])\n"
+            "print(json.dumps(out))\n" % (SK, FLAGS[1:]))
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE,
+                       env=dict(os.environ, C2TRACE_REMOTE="0"))
+    o = json.loads(r.stdout.splitlines()[-1]) if r.returncode == 0 else {}
+    names = o["all"]["named"] if o else []
+    kinl = [n for n in names if "kinl" in n]
+    check("symkeys: --func's trace logs that function alone from its SymInit on, every other one as `# other NAME`; with no "
+          "match, none",
+          o and (o["all"]["marker"], o["one"]["marker"], o["one"]["named"] == kinl and len(kinl) == 1,
+                 sorted(o["one"]["other"]) == sorted(n for n in names if n not in kinl), o["none"]["named"],
+                 sorted(o["none"]["other"]) == sorted(names), o["one"]["events"] < o["all"]["events"] / 2),
+          (False, True, True, True, [], True, True))
+    if "17.00" not in BUILD:         # (17.00 compiles on several threads: other line numbers and pointers each run)
+        seq = lambda ls: [ln.split()[:4] for ln in ls]
+        check("symkeys: its lines there are the full log's lines, sequence numbers included",
+              o and (len(o["all"]["lines"]) > 50, seq(o["one"]["lines"]) == seq(o["all"]["lines"])), (True, True))
+    out = symkeys("keys", SK, "--func", "no_such_fn", *FLAGS)
+    check("symkeys: --func that matches nothing still lists the functions compiled",
+          "no function matching no_such_fn" in out and all(n in out for n in names), True)
+    code = ("import sys; sys.path.insert(0, 'tools'); import c2trace as c\n"
+            "print(c.byfunc_said('begin 0\\n', '# c2trace base 1 hooks 2\\n# byfunc 1\\n'), c.byfunc_said('hook 0\\n', ''),"
+            " c.byfunc_said('hook 0\\nbegin 0\\n', '# c2trace base 1 hooks 2\\n'))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
+    check("c2trace: a c2trace.dll without `begin` is named once on stderr (its full log is read as before)",
+          (r.stdout.split(), "every function was logged" in r.stderr and "tools/c2trace.py install" in r.stderr),
+          (["True", "True", "False"], True))
 
 
 def symkeys_more_tests():

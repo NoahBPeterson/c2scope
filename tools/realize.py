@@ -524,13 +524,11 @@ def key_delta(src_a, src_b, func_a, func_b, cl, want=None):
     """Symbol-key difference of two traced functions: allocation counts per class, named symbols whose key moved,
     and (with a requested add:/sub: edit) whether symkeys' replay of base + edit gives the variant's keys."""
     import symkeys
-    fa = [f for f in symkeys.trace(src_a, cl) if f.name and c2trace.func_match(func_a, f.name)]
-    fb = fa if (src_b == src_a and func_b == func_a) else \
-        [f for f in symkeys.trace(src_b, cl) if f.name and c2trace.func_match(func_b, f.name)]
-    if src_a == src_b:
-        allf = symkeys.trace(src_a, cl)
-        fa = [f for f in allf if f.name and c2trace.func_match(func_a, f.name)]
-        fb = [f for f in allf if f.name and c2trace.func_match(func_b, f.name)]
+    one = src_a == src_b and func_a != func_b          # two functions of one compile: traced once, both logged
+    ta = symkeys.trace(src_a, cl, func=None if one else func_a)
+    tb = ta if src_a == src_b else symkeys.trace(src_b, cl, func=func_b)
+    fa = [f for f in ta if f.name and c2trace.func_match(func_a, f.name)]
+    fb = [f for f in tb if f.name and c2trace.func_match(func_b, f.name)]
     if not fa or not fb:
         return None
     return key_delta_f(fa[0], fb[0], want)
@@ -2981,7 +2979,7 @@ def g_keys(c, w):
         if c.a.keys_from:                    # a `symkeys.py export` of the same source: no second traced compile
             fs = [f for f in symkeys.from_json(json.load(open(c.a.keys_from))) if f.name == c.func]
         else:
-            fs = [f for f in symkeys.trace(c.base_path, c.cl) if f.name == c.func]
+            fs = [f for f in symkeys.trace(c.base_path, c.cl, func=c.func) if f.name == c.func]
         if not fs:
             return
         c.keybase = fs[0]
@@ -3148,7 +3146,7 @@ def measure(c, cands, want, tag0):
             return r
         if want["kind"] == "key":
             import symkeys
-            fs = [x for x in symkeys.trace(path, c.cl) if x.name == c.func]
+            fs = [x for x in symkeys.trace(path, c.cl, func=c.func) if x.name == c.func]
             r["keys"] = key_delta_f(c.keybase, fs[0], want) if fs else None
             kd = r["keys"]
             ok = kd and kd.get("pred_n") and kd["pred_ok"] == kd["pred_n"]

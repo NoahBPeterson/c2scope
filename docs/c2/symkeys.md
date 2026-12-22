@@ -177,17 +177,46 @@ uv run tools/symkeys.py levers --from a.json --var 'X' --hash-below 0x9b41 [--ma
 uv run tools/symkeys.py compare --from a.json 'add:frame@_r:1' --vs variant.json  # prediction vs a real compile
 ```
 
-**Big units (2026-12-01).** The trace is one compile of the whole unit with every function logged (it cannot use the
-tracer's function filter: keys are assigned before `_CurFunc` names the function), so on a big unit it is the
-other functions that cost: Mount & Blade 0x44eb00 (`rgl::mesh::append_skinned`, agent_logic.cpp, 11,800 lines and
-1000+ functions compiled) ran into a 900 s timeout with no output. Now:
+**Big units, `--func` (2026-12-22, asked for by the Mount & Blade decompilation).** The trace is one compile of the whole
+unit, but with `--func` only that function's events are read and logged, so it costs about the plain compile. The
+tracer's usual function filter cannot do this: a function's keys are handed out from `SymInit` on, and `_CurFunc` names
+the function only in the IL reader. c2 has the name earlier, though: `RdrReadProc`'s argument is the function's
+front-end symbol, and the first `RdrReadProc` after a `SymInit` is the function's own (the later ones read inlinees).
+Between the two there are only the allocator's first key blocks (some ten lines). So the DLL (config directives `begin`,
+`named`, `bfunc`; tracer.md "Function filter") starts a function at SymInit, decides at the reader, takes the few lines
+back when the name does not match, and then reads and formats nothing until the thread's next SymInit; it writes
+`# other NAME` for each function left out. Where the name is, per build: table key `reader_name` (14.00: `s1>4`).
+
+- Nothing carries over between functions that the export needs. The key counters, the free lists and the inline
+  bookkeeping all restart at SymInit; `glob` keys are per function; an inlinee read earlier for another caller is read
+  again (`GetInlinee`) inside this one's events; front-end temps (`$T<n>`) are named in the events themselves.
+- Checked: each function of the 61 sources in tests/data exported alone and from a full trace, all equal, symbol
+  pointers and event sequence numbers included: 416 functions on 13.10.3052, 14.00 and 15.00 each, 444 on 14.00.6251,
+  308 of 309 on 12.00.8966 and 13.00.9044 (the other one is in an anonymous namespace, whose name has a new random
+  number in every compile there: select it by its short name). A few sources do not compile on some builds. 17.00 x64
+  compiles on several threads, so two full traces already differ in pointers, sequence numbers, `$T` numbers and the
+  order of the functions; 409 functions equal but for those. 30 functions spread over agent_logic.cpp (13.10.3052)
+  equal but for symbol pointers, which change with every run there. opsites' bundle (sort nodes, IL dumps, listing):
+  14 or 15 functions on each of 13.10.3052, 14.00, 15.00, 17.00 x64 and 6251.
+- Mount & Blade agent_logic.cpp (11,900 lines, 1,437 functions, 13.10.3052, local wine, a loaded Mac): the export
+  of `append_skinned` took 287 s with a 248 MB log (7 minutes and more when the machine is busier), now 19 to 23 s with
+  2.3 MB; the plain compile takes 14 to 24 s. tests/data/realize.cpp (22 functions): 1.9 s before, 0.8 s now, 0.7 s plain.
+- The cost was reading and formatting the events (2.7 million lines; `sortx` alone follows 72 pointer chains per event),
+  not the log file: the same trace with its log discarded was no faster, and parsing the one function took 1.5 s.
+- `sites` / `levers --asm-vs`, `addrwhy`, c2force's `swap` derive, sulever, effectmine's `keys` feature and realize's key
+  edits trace the same way. `--asm-save` without a function to keep, and any command without `--func`, log everything.
+- An older c2trace.dll ignores the directives and logs every function; the tools read the function from that log as
+  before and say so once (`every function was logged, slower with the same result; reinstall it`).
+
+**Big units, before that (2026-12-01).** Mount & Blade 0x44eb00 (`rgl::mesh::append_skinned`, agent_logic.cpp) ran into a
+900 s timeout with no output. Since then:
 
 - every traced command prints progress to stderr, flushed: `symkeys: [N s] tracing agent_logic.cpp (...)`, every
   30 s `compiling (N s): K functions started by c2, log M MB`, then `traced: log M MB; parsing` and `parsed 1
   function` (the symkeys command line only; tools that call `symkeys.trace()` stay quiet);
 - only the functions `--func` selects are parsed (`parse(..., want=)`: each function's events run from its SymInit
   to the next and nothing carries over, so the Func is the one a full parse gives; run_tests checks it);
-- `--trim` (with `--func` naming one function): the unit is traced without the file-scope definitions the function
+- `--trim` (with `--func` naming one function; with the filter above rarely worth it): the unit is traced without the file-scope definitions the function
   does not reach by name (tools/cheapunit.py's trim, the plan rwsweep's cheap units use), written with `#line` so
   every line keeps its number and `__FILE__` is the source's, compiled with `/I<the source's directory>` first. On
   tests/data/symkeys.cpp the export of `kinl`, `kx87` and `kthis` is the full unit's but for raw symbol and SSR

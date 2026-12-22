@@ -4442,7 +4442,7 @@ def derive_swaps(src, cl, keep, fname, asm_vs, bundle=None):
     (tools/opsites.py: a value graph over both listings pairs each commutative instruction by its operand values,
     docs/c2/symkeys.md section 13), K their ordinal among the function's sorts; and the verdict counts."""
     import opsites, symkeys
-    funcs, b = bundle or opsites.trace_bundle(src, cl, keep=keep)     # (bundle: main's prefetch of the same trace)
+    funcs, b = bundle or opsites.trace_bundle(src, cl, keep=keep, func=fname)     # (bundle: main's prefetch of the same trace)
     sel = [f for f in funcs if f.name and c2trace.func_match(fname, f.name)]
     exact = [f for f in sel if f.name in (fname, "_" + fname)]
     sel = exact or sel
@@ -8991,8 +8991,8 @@ def _main(argv):
             return
         ran.extend(k for k in on if k not in ran)
         progress("derive %s" % "/".join(on))
-    # the derive's first traces are unforced and independent: the swap derive's whole-unit trace (the longest: every
-    # function's sorts are logged), regmap's, and the slots' when no line forces them yet. With --jobs > 1 they run at
+    # the derive's first traces are unforced and independent: the swap derive's trace (fname's sorts and IL),
+    # regmap's, and the slots' when no line forces them yet. With --jobs > 1 they run at
     # once; each later call is then a ccache hit (or, for the swap trace, the bundle itself). Joined before any compile
     # that sets C2FORCE in the environment.
     pre = {}
@@ -9002,7 +9002,7 @@ def _main(argv):
         ex = cf.ThreadPoolExecutor(max_workers=JOBS[0])
         if "swap" in derive:
             import opsites
-            pre["swap"] = ex.submit(opsites.trace_bundle, src, cl, keep=os.path.join(keep, "swap"))
+            pre["swap"] = ex.submit(opsites.trace_bundle, src, cl, keep=os.path.join(keep, "swap"), func=fname)
         if ccache.mode() == "1":
             if derive & {"reg", "unspill", "spill"}:
                 import c2scratch

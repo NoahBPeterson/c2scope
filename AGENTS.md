@@ -24,8 +24,9 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 - A candidate checked inside a bigger unit (hoisted headers, unit headers, a pragma): pass `--unit SPEC.json` (or
   `--f3pack PACKDIR` for an f3decomp pack) to any tool; SRC is the candidate, the tool traces the composed unit and
   reports candidate line numbers. docs/c2/tracer.md "Composed units".
-- A traced compile logs only the compile of the tool's `--func` (symkeys excepted), so a large unit traces about as
-  fast as a small one. `C2TRACE_FUNC=PAT` picks another function; `C2TRACE_FUNC=` (empty) logs every function.
+- A traced compile logs only the compile of the tool's `--func` (symkeys too, with a current c2trace.dll), so
+  a large unit traces about as fast as a small one. `C2TRACE_FUNC=PAT` picks another function; `C2TRACE_FUNC=` (empty)
+  logs every function (not symkeys: there, leave `--func` out).
 - Compiles are cached by content (source, includes, flags, compiler build). `CCACHE=0` bypasses the cache.
 - Changed a tool? `uv run python tests/run_tests.py --changed` runs the tests your edit can reach, `--only NAME` the
   named ones; the full suite (no option; about 5 minutes for 14.00 on a 10-core laptop, half the cores used) before a

@@ -218,8 +218,10 @@ def parse(text, hooks, img, want=None):
     are parsed on their own; functions are ordered by their SymInit.
     want(name): parse only the functions whose name (OptFuncExpr's) it accepts; the others' lines are dropped first
     (each function's events start at its SymInit and nothing carries over, so this is the same Func for those kept).
-    A big unit's log holds hundreds of functions and the target is one (Mount & Blade 0x44eb00)."""
+    A big unit's full log holds hundreds of functions and the target is one (Mount & Blade 0x44eb00); trace() has the
+    DLL log only that one, with an `# other NAME` line for each function it dropped."""
     lines = text.splitlines()
+    del SEEN_NAMES[:]
     if not any(ln.startswith("# thread ") for ln in lines):
         return _parse(_select(list(enumerate(lines)), want), img)
     groups, head, thr = {}, [], "0"
@@ -237,7 +239,7 @@ def parse(text, hooks, img, want=None):
     return funcs
 
 
-SEEN_NAMES = []         # the function names _select saw (for "no function matching" when it kept none)
+SEEN_NAMES = []         # the function names _select saw, those the DLL dropped included (for "no function matching")
 
 
 def _select(lines, want):
@@ -251,9 +253,11 @@ def _select(lines, want):
         return lines
     pi, po = re.compile(r"E \S+ \S+ %d\b" % init), re.compile(r"E \S+ \S+ %d\b" % opt)
     out, cur, name = [], None, None
-    del SEEN_NAMES[:]
     for item in lines:
         ln = item[1]
+        if ln.startswith("# other "):
+            SEEN_NAMES.append(ln[8:])
+            continue
         if ln[:2] == "E " and pi.match(ln):
             if cur is not None and name is not None and want(name):
                 out += cur
@@ -3067,9 +3071,9 @@ def progress(msg):
 
 def _watch_log(path, init_idx, stop):
     """While the traced compile runs: every PROGRESS_EVERY s, the log's size and the functions c2 has started (SymInit
-    entries), read incrementally from the growing log."""
+    entries, and the `# other NAME` lines of the functions left out), read incrementally from the growing log."""
     pos, nfun, rest = 0, 0, b""
-    pat = re.compile(rb"^E \S+ \S+ %d\b" % init_idx, re.M)
+    pat = re.compile(rb"^(?:E \S+ \S+ %d\b|# other )" % init_idx, re.M)
     t0 = time.time()
     while not stop.wait(PROGRESS_EVERY):
         try:
@@ -3108,9 +3112,16 @@ def trimmed(src, func, keep):
     return p, u.cl_extra(), "%d of %d file-scope definitions removed" % (len(u.cut), len(cheapunit._fs_functions(text)))
 
 
+def byfunc(func, roles):
+    """run_trace's byfunc for these roles: log only `func`'s events, from its SymInit on. c2trace's own function filter
+    (func=) cannot: a function's keys are handed out from SymInit on, _CurFunc names it only in the reader."""
+    return (func, roles.index("init"), roles.index("read")) if func and "init" in roles and "read" in roles else None
+
+
 def trace(src, cl, imm=False, func=None, trim=False):
     """The unit's Func list (every function, or with `func` only those whose name c2trace.func_match()es it: the
-    others' events are skipped before they are parsed). Progress lines go to stderr (progress()).
+    others' events are not logged, byfunc(), and an older c2trace.dll's log of all of them is cut down before it is
+    parsed). Progress lines go to stderr (progress()).
     trim: compile the unit without the definitions `func` does not reach (trimmed()): on a big unit most of the
     traced compile is the other functions (Mount & Blade agent_logic.cpp: 1000+ functions logged for one)."""
     import shutil, tempfile, threading
@@ -3126,15 +3137,15 @@ def trace(src, cl, imm=False, func=None, trim=False):
     w = threading.Thread(target=_watch_log, args=(os.path.join(keep, "c2trace.log"), roles.index("init"), stop),
                          daemon=True)
     progress("tracing %s (%s)" % (os.path.basename(src), "trimmed: " + tr[2] if tr else
-                                  "one compile of the whole unit, every function logged%s" % (
-                                      "" if trim or not func else "; --trim compiles only what --func reaches")))
+                                  "one compile of the whole unit, %s logged" % (
+                                      "only --func's functions" if func else "every function")))
     if SHOW_PROGRESS:
         w.start()
     try:
-        # unfiltered (func=False): keys are assigned before _CurFunc names the function
+        # not c2trace's _CurFunc filter (func=False): keys are assigned before _CurFunc names the function
         img, hooks, rc, out, text = c2trace.run_trace(tr[0] if tr else src, [HOOKS[r] for r in roles],
                                                       (tr[1] + cl) if tr else cl, maxn=None, keep=keep, quiet=True,
-                                                      func=False)
+                                                      func=False, byfunc=byfunc(func, roles))
     finally:
         stop.set()
         if w.is_alive():
@@ -3151,7 +3162,7 @@ def trace(src, cl, imm=False, func=None, trim=False):
         sys.stdout.write(out)
     funcs = parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None)
     progress("parsed %d function%s%s" % (len(funcs), "" if len(funcs) == 1 else "s",
-                                         " (those matching --func; the others skipped unparsed)" if func else ""))
+                                         " (those matching --func; the others left out)" if func else ""))
     return funcs
 
 
@@ -3299,9 +3310,12 @@ def run_rust(a, cl):
     else:
         if not a.src:
             sys.exit("need <src> or --from")
+        funcs = trace(a.src, cl, func=a.func, trim=a.trim)
+        if a.func and not any(f.name for f in funcs):      # the export would not hold the other functions' names
+            sys.exit("no function matching %s (compiled: %s)" % (a.func, ", ".join(SEEN_NAMES)))
         fd, tmp = tempfile.mkstemp(suffix=".json", prefix="symkeys_")
         with os.fdopen(fd, "w") as fp:
-            json.dump(to_json(trace(a.src, cl, func=a.func, trim=a.trim)), fp)
+            json.dump(to_json(funcs), fp)
         path = tmp
     argv = [a.cmd] + edits + ["--from", path, "--func", a.func or ""]
     for opt, v in (("--phase", a.phase), ("--grep", a.grep), ("--show", a.show), ("--var", a.var), ("--to", a.to),
