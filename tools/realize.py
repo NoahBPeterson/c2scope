@@ -69,7 +69,7 @@ pairs    the same for a probe file: every function named X__base is compared wit
 
 Variants are kept in work/realize/<tu>-<dirhash>[@build]/ (or --keep DIR).
 """
-import argparse, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading
+import argparse, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading, seqmatch
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -253,7 +253,7 @@ class Trace:
 
 
 def adiff(a, b):
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     return len(a) + len(b) - 2 * sum(m.size for m in sm.get_matching_blocks())
 
 
@@ -266,7 +266,7 @@ def blockmap(a, b):
         return {x[0]: x[0] for x in a.blocks}, [], []
     ka = [(x[1], tuple(x[3])) for x in a.blocks]
     kb = [(x[1], tuple(x[3])) for x in b.blocks]
-    sm = difflib.SequenceMatcher(None, ka, kb, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, ka, kb, autojunk=False)
     m = {}
     for blk in sm.get_matching_blocks():
         for k in range(blk.size):
@@ -897,7 +897,7 @@ class PickDelta:
     def __init__(self, sa, sb):
         self.pa, self.pb = _body_picks(sa), _body_picks(sb)
         ka, kb = [_pick_key(p) for p in self.pa], [_pick_key(p) for p in self.pb]
-        sm = difflib.SequenceMatcher(None, ka, kb, autojunk=False)
+        sm = seqmatch.SequenceMatcher(None, ka, kb, autojunk=False)
         self.pairs, self.ins, self.drop = [], [], []
         for op, i1, i2, j1, j2 in sm.get_opcodes():
             if op == "equal":

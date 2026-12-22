@@ -57,7 +57,7 @@ our traces); where it differs is said below.
    one value however it is grouped, so the original's sum of the same terms is found by value and taken apart step by
    step (unfold): which term each step adds is its place in the original's order, and the first two are ordered as in 4.
 """
-import argparse, collections, difflib, json, os, re, sys
+import argparse, collections, json, os, re, sys, seqmatch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace
 
@@ -752,7 +752,7 @@ def align_final(final, listing):
         return REGS[o][0] if o in REGS else ""
 
     def run(fk, lk):
-        sm = difflib.SequenceMatcher(None, fk, lk, autojunk=False)
+        sm = seqmatch.SequenceMatcher(None, fk, lk, autojunk=False)
         out = {}
         for op, i1, i2, j1, j2 in sm.get_opcodes():
             if op == "equal":

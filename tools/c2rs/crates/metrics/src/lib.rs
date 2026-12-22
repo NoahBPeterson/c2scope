@@ -150,6 +150,53 @@ pub fn matching_blocks(a: &[u32], b: &[u32]) -> Vec<(usize, usize, usize)> {
     out
 }
 
+/// tools/icount.py `align`: the global alignment that maximises the summed similarity of its pairs. Scores are the
+/// Python ones (4, 3, 2, 1.5, 0.5) doubled, so exact; ties go to skipping an item of a, then of b, then to pairing.
+/// None when a side is not five lists of one length.
+pub fn level_align(a: &[Vec<u32>], b: &[Vec<u32>]) -> Option<Vec<(usize, usize)>> {
+    const SCORE: [u32; 5] = [8, 6, 4, 3, 1];
+    let ok = |s: &[Vec<u32>]| s.len() == 5 && s.iter().all(|l| l.len() == s[0].len());
+    if !ok(a) || !ok(b) {
+        return None;
+    }
+    let (n, m) = (a[0].len(), b[0].len());
+    let w = m + 1;
+    let mut back = vec![0u8; n * w];
+    let (mut prev, mut cur) = (vec![0u32; w], vec![0u32; w]);
+    for i in 0..n {
+        cur[0] = 0;
+        for j in 1..=m {
+            let (mut best, mut how) = (prev[j], 1);
+            if cur[j - 1] > best {
+                (best, how) = (cur[j - 1], 2);
+            }
+            if let Some(k) = (0..5).find(|&k| a[k][i] == b[k][j - 1]) {
+                let s = prev[j - 1] + SCORE[k];
+                if s > best {
+                    (best, how) = (s, 3);
+                }
+            }
+            cur[j] = best;
+            back[i * w + j] = how;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let (mut i, mut j, mut out) = (n, m, vec![]);
+    while i > 0 && j > 0 {
+        match back[(i - 1) * w + j] {
+            3 => {
+                out.push((i - 1, j - 1));
+                i -= 1;
+                j -= 1;
+            }
+            1 => i -= 1,
+            _ => j -= 1,
+        }
+    }
+    out.reverse();
+    Some(out)
+}
+
 /// difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
 pub fn opcodes(a: &[u32], b: &[u32]) -> Vec<(Tag, usize, usize, usize, usize)> {
     let (mut i, mut j) = (0, 0);

@@ -25,7 +25,7 @@ that a choice fixes (a spill, an x87 stack choice) turns a frozen region into a 
 Regions is built once (base listing, original listing); score(listing) -> (bdiff, rdiff) is what the searches compare.
 report(listing) is the per-region summary the run prints. tools/c2force.py: --score auto|whole|regions.
 """
-import bisect, difflib, re
+import bisect, re, seqmatch
 import tsweep
 
 _REG = re.compile(r"\b(?:e?[abcd]x|[abcd][lh]|e?[sd]i|e?[sb]p|xmm\d|st\(\d\)|st)\b", re.I)
@@ -135,7 +135,7 @@ class Regions:
     def align(self, lst):
         """(our keys, our instruction index per key, {original key index: our key index})."""
         keys, pos = prep(lst)
-        sm = difflib.SequenceMatcher(None, keys, self.okeys, autojunk=False)
+        sm = seqmatch.SequenceMatcher(None, keys, self.okeys, autojunk=False)
         amap = {m.b + k: m.a + k for m in sm.get_matching_blocks() for k in range(m.size)}
         return keys, pos, amap
 

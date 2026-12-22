@@ -50,7 +50,7 @@ Batch: DIR holds pairs NAME.orig.s + NAME.draft.{s,asm,cod,obj} or NAME/orig.s +
 is JSONL rows {"name", "orig", "draft", "func"?, "src"?, "truth"?}. A row with "truth" (a class or a list of
 classes it may be) is scored: the summary then prints the accuracy per true class and the confusions.
 """
-import argparse, bisect, collections, difflib, json, os, random, re, sys, tempfile
+import argparse, bisect, collections, json, os, random, re, sys, tempfile, seqmatch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -302,12 +302,12 @@ def align(A, B, coarse=False):
     def both_there(a, b):       # each shape as often on both sides: two instructions that moved, not one that changed
         return a.mid != b.mid and na[a.mid] == nb[a.mid] and na[b.mid] == nb[b.mid]
     pairs, miss, extra = [], [], []
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, sa, sb, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in seqmatch.SequenceMatcher(None, sa, sb, autojunk=False).get_opcodes():
         if op == "equal":
             pairs += zip(range(i1, i2), range(j1, j2))
             continue
         ca, cb = [A[i].coarse for i in range(i1, i2)], [B[j].coarse for j in range(j1, j2)]
-        for o2, a1, a2, b1, b2 in difflib.SequenceMatcher(None, ca, cb, autojunk=False).get_opcodes():
+        for o2, a1, a2, b1, b2 in seqmatch.SequenceMatcher(None, ca, cb, autojunk=False).get_opcodes():
             if o2 == "equal":
                 pairs += zip(range(i1 + a1, i1 + a2), range(j1 + b1, j1 + b2))
             elif o2 == "replace" and a2 - a1 == b2 - b1 and all(
@@ -598,7 +598,7 @@ def unbias(A, B):
         return B, [], set(), set()
     (ua, ra, alla), (ub, rb, _allb) = stretches(A), stretches(B)
     pairs = []
-    sm = difflib.SequenceMatcher(None, [x.coarse for x in A], [x.coarse for x in B], autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, [x.coarse for x in A], [x.coarse for x in B], autojunk=False)
     for m in sm.get_matching_blocks():
         pairs += [(m.a + t, m.b + t) for t in range(m.size)]
     amap = dict(pairs)

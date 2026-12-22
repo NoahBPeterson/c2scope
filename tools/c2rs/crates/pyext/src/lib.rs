@@ -19,6 +19,14 @@ fn opcodes(a: Vec<String>, b: Vec<String>) -> Vec<(&'static str, usize, usize, u
     metrics::opcodes(&x, &y).into_iter().map(|(t, i1, i2, j1, j2)| (t.name(), i1, i2, j1, j2)).collect()
 }
 
+/// icount_align(a, b) -> [(i, j)]: tools/icount.py's align. a and b hold five id lists, the instructions' keys from the
+/// strictest to the loosest; two instructions score by the first level whose ids are equal.
+#[pyfunction]
+fn icount_align(a: Vec<Vec<u32>>, b: Vec<Vec<u32>>) -> PyResult<Vec<(usize, usize)>> {
+    metrics::level_align(&a, &b)
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("icount_align: five id lists of one length per side"))
+}
+
 /// split(s) -> [str]: c2trace._split (an event line's values after `|`).
 #[pyfunction]
 fn split(s: &str) -> Vec<String> {
@@ -47,6 +55,7 @@ fn split_sval(py: Python<'_>, s: &str) -> PyResult<Vec<PyObject>> {
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lev, m)?)?;
     m.add_function(wrap_pyfunction!(opcodes, m)?)?;
+    m.add_function(wrap_pyfunction!(icount_align, m)?)?;
     m.add_function(wrap_pyfunction!(split, m)?)?;
     m.add_function(wrap_pyfunction!(split_sval, m)?)?;
     Ok(())

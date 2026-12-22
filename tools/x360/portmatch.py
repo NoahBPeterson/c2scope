@@ -16,7 +16,7 @@ probe: for a mid-function hook (c2trace's 5-byte detour): is it an instruction b
 steals, and does anything in the function branch into them (c2trace cannot check this on a build without a PDB).
 RVAs are hex; x86 code (the c2.dll's own), any image base.
 """
-import collections, csv, difflib, re, struct, sys
+import collections, csv, re, struct, sys, seqmatch
 import capstone, pefile
 
 
@@ -143,7 +143,7 @@ def key(mn, ops):
 
 def pairmap(R, T, a, b):
     ra, ta = R.func(a)[0], T.func(b)[0]
-    sm = difflib.SequenceMatcher(None, [key(m, o) for _x, m, o in ra], [key(m, o) for _x, m, o in ta], autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, [key(m, o) for _x, m, o in ra], [key(m, o) for _x, m, o in ta], autojunk=False)
     mp = {}
     for i, j, n in sm.get_matching_blocks():
         for k in range(n):

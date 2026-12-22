@@ -8,7 +8,7 @@ written in one polarity (its arms exchanged with it). What is left of the block 
 are paired by switch value. Code most cases reach (more than two thirds of a switch's targets: what follows the switch,
 the loop around it) belongs to no case; it and everything else is the row `outside`.
 """
-import collections, difflib, re
+import collections, re, seqmatch
 import jumptables, tsweep
 
 POLARITY = dict(jne="je", jge="jl", jg="jle", jae="jb", ja="jbe", jns="js", jnp="jp", jno="jo")
@@ -280,7 +280,7 @@ def rows(orig, draft, read=None):
         note = None
         for x, y, va, vb in zip(pa.exits, pb.exits, ea, eb):
             u, w = A.looks(x), B.looks(y)
-            if va != vb or va is None and difflib.SequenceMatcher(None, u, w, autojunk=False).ratio() < 0.5:
+            if va != vb or va is None and seqmatch.SequenceMatcher(None, u, w, autojunk=False).ratio() < 0.5:
                 note = "leaves to another place: %#x in the original, %#x in the draft" % (A.addrs[x], B.addrs[y])
                 break
         out.append(dict(name=name, values=values, orig=pa, draft=pb, note=note))

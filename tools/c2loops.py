@@ -416,8 +416,8 @@ def compare(L, rows, listing_path, func, orig_path):
     kb = [tsweep._key(x) for x in orig]
     ra = [k for k, x in enumerate(ka) if x != ("npad", ())]
     rb = [k for k, x in enumerate(kb) if x != ("npad", ())]
-    import difflib
-    sm = difflib.SequenceMatcher(None, [ka[k] for k in ra], [kb[k] for k in rb], autojunk=False)
+    import seqmatch
+    sm = seqmatch.SequenceMatcher(None, [ka[k] for k in ra], [kb[k] for k in rb], autojunk=False)
     amap = {}
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":

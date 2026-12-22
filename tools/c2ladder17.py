@@ -26,7 +26,7 @@ change). The edit counts per rung are printed so a region that gets better but n
 Forced compiles are an oracle: they say what a decision would have to be, never a match."""
 import argparse
 import collections
-import difflib
+import seqmatch
 import glob
 import json
 import os
@@ -85,7 +85,7 @@ def _pairs(orig, ours):
     a, b = [norm(t) for _, t in orig], [norm(t) for _, t in ours]
     sa, sb = [mask_disp(mask_regs(t)) for t in a], [mask_disp(mask_regs(t)) for t in b]
     out = []
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, sa, sb, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in seqmatch.SequenceMatcher(None, sa, sb, autojunk=False).get_opcodes():
         for k in range(max(i2 - i1, j2 - j1)):
             own = k < i2 - i1
             i = i1 + k if own else min(i2, len(orig) - 1)

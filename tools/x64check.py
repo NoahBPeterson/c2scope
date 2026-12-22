@@ -20,7 +20,7 @@ The target is the defined function whose name carries FUN_<va>, else the one non
 
 Exit codes: 0 match, 1 no match / does not build, 2 usage.
 """
-import difflib, os, re, shlex, shutil, struct, subprocess, sys, tempfile
+import os, re, shlex, shutil, struct, subprocess, sys, tempfile, seqmatch
 
 BASE_FLAGS = ["/c", "/nologo", "/Gy"]
 PLACEHOLDER = re.compile(r"(?:^|[?@_])(?:FUN|DAT|PTR|LAB|g|thunk_FUN)_([0-9a-fA-F]{5,16})(?![0-9a-fA-F])")
@@ -272,7 +272,7 @@ def check(pe, va, size, src, flags, warn_clean=False, full_diff=None):
         sec = coff.sections[target["section"]]["data"]
         a, b = listing(pe.read(va, size), va), listing(sec[target["value"]:target["value"] + max(size, 1)], 0)
         lines = []
-        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [x[1] for x in a], [x[1] for x in b],
+        for op, i1, i2, j1, j2 in seqmatch.SequenceMatcher(None, [x[1] for x in a], [x[1] for x in b],
                                                           autojunk=False).get_opcodes():
             for k in range(max(i2 - i1, j2 - j1)):
                 o = a[i1 + k] if i1 + k < i2 else ("", "")

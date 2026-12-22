@@ -28,7 +28,7 @@ The sample is stratified by status and deterministic (seed); --same-as reuses an
 two lifter versions are compared on the same set. Output: work/lbench/<corpus>/<tag>/{results.jsonl,summary.json,
 src/<va>.cpp}. Nothing of the image is written beyond addresses and counts.
 """
-import argparse, collections, difflib, hashlib, json, os, random, re, subprocess, sys, time
+import argparse, collections, hashlib, json, os, random, re, subprocess, sys, time, seqmatch
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -163,7 +163,7 @@ def score(obj, row, img, sym=None):
                     bare.append(o)
     rk = [w8_diff.canon_ins(i) for i in w8_diff.dis(theirs, va)]
     ok = [w8_diff.canon_ins(i) for i in w8_diff.dis(mine, va)]
-    same = sum(b.size for b in difflib.SequenceMatcher(None, rk, ok, autojunk=False).get_matching_blocks())
+    same = sum(b.size for b in seqmatch.SequenceMatcher(None, rk, ok, autojunk=False).get_matching_blocks())
     st = "MATCH" if (len(mine) == size and bdiff == 0 and not stray and not bare) else "DIFF"
     import diffclass
     if st == "MATCH":

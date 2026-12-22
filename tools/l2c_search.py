@@ -42,10 +42,10 @@ def rank(res):
 def exact(theirs, mine, va):
     """Aligned share of instructions with registers kept (canon_ins erases them: a register choice is a
     difference here), addresses masked."""
-    import difflib, w8_diff
+    import w8_diff, seqmatch
     f = lambda b: [re.sub(r"0x[0-9a-f]{5,}", "A", "%s %s" % (i.mnemonic, i.op_str)) for i in w8_diff.dis(b, va)]
     a, b = f(theirs), f(mine)
-    same = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    same = sum(m.size for m in seqmatch.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
     return round(100.0 * same / max(1, len(a), len(b)), 2)
 
 

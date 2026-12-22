@@ -1598,7 +1598,7 @@ def map_approx(fj, c, rows, final, ins, labels, img, unmapped, notes, strict=0.6
     constant; from each matched pair the successors, a jcc's two either way round (scored by their similarity and by
     the condition: the same jcc or its negation). A branch is mapped when its block's similarity is at least `strict`
     and its orientation is decided (successor scores apart, or the condition agrees). -> as map_code."""
-    import difflib
+    import seqmatch
     lens, labpos, jumps = final
     pairs, why = pair_code(lens, ins)
     if pairs is None:
@@ -1636,7 +1636,7 @@ def map_approx(fj, c, rows, final, ins, labels, img, unmapped, notes, strict=0.6
         k = (u, o)
         if k not in cache:
             a, b = ub[u]["toks"], ob[o]["toks"]
-            cache[k] = difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() if a or b else 1.0
+            cache[k] = seqmatch.SequenceMatcher(None, a, b, autojunk=False).ratio() if a or b else 1.0
         return cache[k]
 
     def thru_u(u, n=0):          # through blocks that are only a jmp (c2 keeps or drops them by layout)

@@ -12,7 +12,7 @@ function:
 
 usage: w8_stats.py [VA..] [--dir DIR] [--jobs N] [--json OUT] [--flags ...] [--quiet]
 """
-import argparse, collections, difflib, hashlib, json, os, sys
+import argparse, collections, hashlib, json, os, sys, seqmatch
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,7 +77,7 @@ def main():
         bdiff = sum(1 for i in range(n) if i not in mask and theirs[i] != mine[i])
         rk = [w8_diff.canon_ins(i) for i in w8_diff.dis(theirs, va)]
         ok = [w8_diff.canon_ins(i) for i in w8_diff.dis(mine, va)]
-        sm = difflib.SequenceMatcher(None, rk, ok, autojunk=False)
+        sm = seqmatch.SequenceMatcher(None, rk, ok, autojunk=False)
         same = sum(b.size for b in sm.get_matching_blocks())
         ins = 100.0 * same / max(1, len(rk))
         status = "MATCH" if (bdiff == 0 and len(mine) == size) else "DIFF"

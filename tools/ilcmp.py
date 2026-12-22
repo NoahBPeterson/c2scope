@@ -31,8 +31,8 @@ def tokens(il):
 
 def align(a, b):
     """aligned stretches where the token lists differ: [(i0, i1, j0, j1)]"""
-    import difflib
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    import seqmatch
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     return [(i1, i2, j1, j2) for op, i1, i2, j1, j2 in sm.get_opcodes() if op != "equal"], \
         sum(bl.size for bl in sm.get_matching_blocks())
 

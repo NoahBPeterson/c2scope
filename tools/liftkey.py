@@ -15,7 +15,7 @@ blocks' order, ..). When all of them together make the two ILs equal, the ones t
 function's mistakes, and with only one of them the function has a *sole* mistake. When even all of them leave a
 difference, the statements that remain on one side only name it (RESIDUE).
 """
-import argparse, collections, difflib, hashlib, json, os, random, re, sys
+import argparse, collections, hashlib, json, os, random, re, sys, seqmatch
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1098,7 +1098,7 @@ def cmd_show(a, corp):
         if a.level == "full":
             A, B = norm(A, a.skip.split(",")), norm(B, a.skip.split(","))
         ra, rb = render(A), render(B)
-        for op, i0, i1, j0, j1 in difflib.SequenceMatcher(None, ra, rb, autojunk=False).get_opcodes():
+        for op, i0, i1, j0, j1 in seqmatch.SequenceMatcher(None, ra, rb, autojunk=False).get_opcodes():
             for k in range(max(i1 - i0, j1 - j0)):
                 print("%s %-70s | %s" % (" " if op == "equal" else "!", ra[i0 + k][:70] if i0 + k < i1 else "",
                                          rb[j0 + k][:80] if j0 + k < j1 else ""))

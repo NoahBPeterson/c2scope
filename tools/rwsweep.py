@@ -94,7 +94,7 @@ FOUND (docs/c2/ncolor.md 10).
 Output: every variant that changed something, best first; then combinations of the code-neutral ones that
 helped (gaps add up, as in helpersweep), compiled and reported. Variants stay in work/rwsweep/<tu>-<dirhash>/.
 """
-import argparse, difflib, itertools, json, os, re, shutil, sys, time
+import argparse, itertools, json, os, re, shutil, sys, time, seqmatch
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1280,7 +1280,7 @@ def _mask(ins):
 
 
 def adiff(a, b):
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     matched = sum(m.size for m in sm.get_matching_blocks())
     return len(a) + len(b) - 2 * matched
 

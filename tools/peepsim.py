@@ -63,7 +63,7 @@ in order, after the same survivor) is predicted.
 """
 import glob
 import os
-import difflib
+import seqmatch
 import json
 import re
 import sys
@@ -1157,7 +1157,7 @@ def color_trace(before, snap):
     il = snap["il"]
     el = [l for k in il["order"] for l in il["blocks"][k] if l.startswith("I")]
     bi = [x for x in instrs(before) if x.kind == "I"]
-    sm = difflib.SequenceMatcher(None, [_ilkey(l) for l in el], [_ilkey(x.text) for x in bi], autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, [_ilkey(l) for l in el], [_ilkey(x.text) for x in bi], autojunk=False)
     e2l = {}
     for a, b, n in sm.get_matching_blocks():
         for k in range(n):
@@ -1201,7 +1201,7 @@ def color_trace(before, snap):
                     w[1] = t[1]
                     have.add(t[1])
                     break
-    sm = difflib.SequenceMatcher(None, [(w[1], opname.get(w[2], w[2])) for w in S],
+    sm = seqmatch.SequenceMatcher(None, [(w[1], opname.get(w[2], w[2])) for w in S],
                                  [(l.split()[1], l.split()[2]) for l in el], autojunk=False)
     colour = {}
     for pp in snap.get("pops", []):

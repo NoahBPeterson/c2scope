@@ -115,7 +115,7 @@ missing return value or argument. An x64 run (cl 17.00) ends 0, or 7 for the sam
 Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
 source exists for them. Do not submit or land it as a match.
 """
-import argparse, bisect, collections, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, bisect, collections, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, seqmatch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2regs, tsweep, msvc
 
@@ -1885,7 +1885,7 @@ def show_diff(ours, orig, n=40):
     """The forced listing against the original, as aligned shape keys: lines only on one side or differing."""
     a = [" ".join(x) for x in tsweep.cs_text(ours)]
     b = [" ".join(x) for x in orig]
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     shown = 0
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -1930,7 +1930,7 @@ def pad_diffs(ours, orig):
     kb = [tsweep._key(x) for x in orig]
     ra, pa = strip(ka, at_a if len(at_a) == len(ka) else None)
     rb, pb = strip(kb, at_b if len(at_b) == len(kb) else None)
-    sm = difflib.SequenceMatcher(None, [x[1] for x in ra], [x[1] for x in rb], autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, [x[1] for x in ra], [x[1] for x in rb], autojunk=False)
     amap, other = {}, 0
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -3754,7 +3754,7 @@ def diff_keys(ours, orig):
             a.append(k)
         kidx.append(len(a) - 1)
     b = tsweep._bside(orig, va0)[0]
-    sm = difflib.SequenceMatcher(None, [tsweep._bshape(x) for x in a], [tsweep._bshape(x) for x in b], autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, [tsweep._bshape(x) for x in a], [tsweep._bshape(x) for x in b], autojunk=False)
     bad = set()
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op == "equal":
@@ -4188,7 +4188,7 @@ def call_stretches(a, b, srcl, targets, x64=False):
         t = re.sub(r"\b(?:[re]?[abcd]x|[abcd][lh]|[re]?[sd]i|[sd]il|[re]?[sb]p|[sb]pl|r(?:[89]|1[0-5])[dwb]?|"
                    r"x?mm\d+)\b" if x64 else r"\b(?:e?[abcd]x|[abcd][lh]|e?[sd]i|[sd]il|e?[sb]p)\b", "R", t)
         return re.sub(r"\b(?:0x[0-9a-f]+|\d+)\b", "N", t)
-    sm = difflib.SequenceMatcher(None, [sh(x) for x in a], [sh(x) for x in b], autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, [sh(x) for x in a], [sh(x) for x in b], autojunk=False)
     near, mine, more, less = [], [], [], []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -4679,7 +4679,7 @@ def unspill_votes(asm, asm_func, asm_vs):
     def key(x):
         return (x[0],) + tuple("M" if "[" in o else "V" for o in ops(x))
     a, b = [key(x) for x in ours], [key(x) for x in orig]
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     votes = collections.defaultdict(collections.Counter)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag not in ("equal", "replace") or i2 - i1 != j2 - j1:

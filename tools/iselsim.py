@@ -1523,7 +1523,7 @@ def otext(o):
 
 def score_lower(path):
     """per-function counts: kept tuples with operands right, actual new tuples matched, exact function."""
-    import difflib
+    import seqmatch
     S = sections(path)
     a = instrs(S[CODEGEN])
     b = instrs(S[POST])
@@ -1548,7 +1548,7 @@ def score_lower(path):
         return "N%s:%s" % (o.op, o.line)
     pk = [key(o, True) for o in pred]
     ak = [key(y, False) for y in b]
-    sm = difflib.SequenceMatcher(None, pk, ak, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, pk, ak, autojunk=False)
     ren = {}
     res = Counter()
     pairs_ = []

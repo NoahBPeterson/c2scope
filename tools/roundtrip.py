@@ -101,7 +101,7 @@ class Sigs(collections.Counter):
 
 def order_off(ko, lo):
     """Anchors both sides have, minus the longest run of them in the same order: how many are out of place."""
-    import difflib
+    import seqmatch
     common = collections.Counter(ko) & collections.Counter(lo)
     def keep(seq):
         left, out = collections.Counter(common), []
@@ -111,7 +111,7 @@ def order_off(ko, lo):
                 out.append(x)
         return out
     a, b = keep(ko), keep(lo)
-    lcs = sum(bl.size for bl in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    lcs = sum(bl.size for bl in seqmatch.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
     return len(a) - lcs, len(a)
 
 
@@ -204,13 +204,13 @@ def main(argv):
         lmap = {lab: sg for lab, sg, _ in ls}     # anchor ORDER per pass (multisets hide reordering)
         res["order_by_pass"] = [(lab, *order_off(sg.order, lmap[lab].order)) for lab, sg, _ in ks if lab in lmap]
         res["order_final"] = order_off(kf.order, lf.order)
-        import difflib
+        import seqmatch
         ka, la = list(ks.asm), list(ls.asm)
-        sm = difflib.SequenceMatcher(None, ka, la, autojunk=False)
+        sm = seqmatch.SequenceMatcher(None, ka, la, autojunk=False)
         res.update(asm_k_raw=list(ks.raw), asm_l_raw=list(ls.raw))
         res.update(procs_known=list(ks.procs), procs_lift=list(ls.procs), asm_known=len(ka), asm_lift=len(la), asm_equal=ka == la and bool(ka),
                    asm_mnem_equal=[x[0] for x in ka] == [x[0] for x in la] and bool(ka),
-                   asm_mnem_diff=sum(max(i2 - i1, j2 - j1) for t, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                   asm_mnem_diff=sum(max(i2 - i1, j2 - j1) for t, i1, i2, j1, j2 in seqmatch.SequenceMatcher(
                        None, [x[0] for x in ka], [x[0] for x in la], autojunk=False).get_opcodes() if t != "equal"),
                    asm_reg_only=sum(1 for a, b in zip(ka, la) if a[0] == b[0] and a != b and REG.sub("R", a[1]) == REG.sub("R", b[1])),
                    asm_diff=sum(max(i2 - i1, j2 - j1) for t, i1, i2, j1, j2 in sm.get_opcodes() if t != "equal"))

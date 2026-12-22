@@ -19,7 +19,7 @@ Tokens (one per tuple / instruction, the same vocabulary on both sides: `ld`, `s
 `push`, `call`, `copy`, `f.OP`), what is dropped as back-end artefacts, and how the original is aligned to our IL
 through our own code: docs/c2/lift.md. icount prints the same comparison under its runs (no compile more).
 """
-import argparse, collections, difflib, json, os, re, sys
+import argparse, collections, json, os, re, sys, seqmatch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 REGS = set("eax ebx ecx edx esi edi ebp esp ax bx cx dx si di bp sp al ah bl bh cl ch dl dh".split())
@@ -467,7 +467,7 @@ def lift_il(lines):
 
 def align(a, b):
     """difflib opcodes between two token lists."""
-    return difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    return seqmatch.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
 
 
 def match(a, b, window=8):

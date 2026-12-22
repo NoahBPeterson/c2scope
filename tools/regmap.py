@@ -30,7 +30,7 @@ constraints: of two interfering values with the same candidates, the one coloure
 register (regalloc.md section 5). The names are the IL's (`_this`, `s386` = regs' `local386`, `t591`), and the
 `regs` names are shown next to them for `rasim need`.
 """
-import argparse, collections, difflib, os, re, sys
+import argparse, collections, os, re, sys, seqmatch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2scratch, tsweep
 
@@ -190,7 +190,7 @@ def align(ours, orig):
     """[(our index, orig index)] for aligned instructions with the same mnemonic and operand shape."""
     a = [shape(x) for x in ours]
     b = [shape(y) for y in orig]
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     pairs = []
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op == "equal":

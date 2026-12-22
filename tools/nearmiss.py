@@ -23,7 +23,7 @@ Every rewrite keeps what the function computes: statements move only past statem
 nor read what they write (no call is crossed by a memory access; two memory accesses, one a store, only at disjoint
 offsets of the same base), and a load is repeated or delayed only over code that stores nothing.
 """
-import argparse, collections, difflib, itertools, json, os, re, struct, sys
+import argparse, collections, itertools, json, os, re, struct, sys, seqmatch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -65,7 +65,7 @@ class Diff:
         self.A = list(w8_diff.dis(_blank(theirs, mask_fields(mask)), va))
         self.B = list(w8_diff.dis(_blank(mine, rels), va))
         a, b = [_norm(i) for i in self.A], [_norm(i) for i in self.B]
-        self.ops = [o for o in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if o[0] != "equal"]
+        self.ops = [o for o in seqmatch.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if o[0] != "equal"]
         self.dist = sum(max(o[2] - o[1], o[4] - o[3]) for o in self.ops)
         self.size = (size, len(mine))
         self.va = va

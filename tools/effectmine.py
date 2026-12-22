@@ -82,7 +82,7 @@ Outputs: work/effectmine/effects.jsonl (one record per measured variant; never p
 (each base source, gzipped, so a record's edits can be re-applied), work/effectmine/runs/<tu>-<hash>[@build]/<run>/
 (per run: the base and the --keep-variants best variants, sources and listings; traces are deleted once read).
 """
-import argparse, collections, difflib, gzip, hashlib, itertools, json, os, random, re, shutil, sys, threading, time
+import argparse, collections, gzip, hashlib, itertools, json, os, random, re, shutil, sys, threading, time, seqmatch
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image import ROOT
@@ -1153,7 +1153,7 @@ def sched_regions(path, func, cl, keep):
 
 def sched_effects(ra, rb):
     sa, sb = [tuple(r["lex"]) for r in ra], [tuple(r["lex"]) for r in rb]
-    sm = difflib.SequenceMatcher(None, sa, sb, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, sa, sb, autojunk=False)
     eff, changed = [], 0
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op != "equal":

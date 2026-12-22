@@ -11,7 +11,7 @@ Per function: "diff" is positional (byte i vs byte i, relocations masked on both
 (difflib; branch targets compared by mnemonic only). Judge progress by "aligned". --show prints the aligned diff.
 Exit 0 iff every bound function matches.
 """
-import argparse, difflib, hashlib, os, re, shutil, struct, sys
+import argparse, hashlib, os, re, shutil, struct, sys, seqmatch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import capstone
 from image import Image, ROOT
@@ -73,7 +73,7 @@ def tokens(data, mask):
 
 def align(theirs, omask, mine, rmask):
     a, b = tokens(theirs, omask), tokens(mine, rmask)
-    sm = difflib.SequenceMatcher(None, [t[0] for t in a], [t[0] for t in b], autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, [t[0] for t in a], [t[0] for t in b], autojunk=False)
     d, ops = 0, []
     for t, i1, i2, j1, j2 in sm.get_opcodes():
         if t != "equal":

@@ -67,7 +67,7 @@ plus
                         (moves that cross no true register dependence of X; the allocation's anti / output edges
                         between X and the crossed nodes are left out)
 """
-import argparse, itertools, os, re, sys
+import argparse, functools, itertools, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace
 import c2sched
@@ -100,6 +100,7 @@ def okey(ins):
     return mn, frozenset(r for r in re.findall(REG, ops) if r not in ("esp", "rsp")) if mn != "call" else frozenset()
 
 
+@functools.lru_cache(1 << 16)           # one search asks again for the same few thousand instructions, per replay
 def oshape(ins):
     """An instruction with its registers masked and its esp offsets too (the same push depth is not the same esp
     offset once a pop or push issues elsewhere); other displacements and immediates kept: `mov [r+4], r`."""
@@ -480,19 +481,19 @@ def anchor_map(ours, orig, text=False):
     """{our listing index: orig index} over the equal blocks of an alignment on (mnemonic, registers); text: on the
     whole instruction text first, the gaps between its blocks then on (mnemonic, registers) (x64: in a short
     function `mov [rcx], r8d` and `mov [rcx+4], r8d` have one key, and a store moved past them anchors wrongly)."""
-    import difflib
+    import seqmatch
     a = [okey(x) for x in ours]
     b = [okey(x) for x in orig]
     m = {}
     if not text:
-        for i, j, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
+        for i, j, n in seqmatch.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
             for k in range(n):
                 m[i + k] = j + k
         return m
     ta, tb = [_norm(x) for x in ours], [_norm(x) for x in orig]
     pi = pj = 0
-    for i, j, n in difflib.SequenceMatcher(None, ta, tb, autojunk=False).get_matching_blocks():
-        for i2, j2, n2 in difflib.SequenceMatcher(None, a[pi:i], b[pj:j], autojunk=False).get_matching_blocks():
+    for i, j, n in seqmatch.SequenceMatcher(None, ta, tb, autojunk=False).get_matching_blocks():
+        for i2, j2, n2 in seqmatch.SequenceMatcher(None, a[pi:i], b[pj:j], autojunk=False).get_matching_blocks():
             for k in range(n2):
                 m[pi + i2 + k] = pj + j2 + k
         for k in range(n):
@@ -569,8 +570,18 @@ def final_offsets(log, func, hk):
     return {int(k, 16): o for k, (o, _op) in c2scratch.offsets(final).items()}
 
 
+@functools.lru_cache(1 << 16)
 def _norm(ins):
     return ins[0].lower(), re.sub(r"\s+", " ", ins[1].lower()).strip()
+
+
+@functools.lru_cache(8)
+def _listing_keys(instrs):
+    """What want_from_listing compares of a whole listing, once per listing instead of once per region and replay:
+    (_norm texts, push depths, ftexts, fshapes, oshapes, okeys). Not to be changed by the caller."""
+    on, d = [_norm(x) for x in instrs], esp_depths(instrs)
+    return (on, d, [ftext(x, d[j]) for j, x in enumerate(instrs)], [fshape(x, d[j]) for j, x in enumerate(instrs)],
+            [oshape(x) for x in on], [okey(x) for x in on])
 
 
 def want_from_listing(reg, offmap, ours, orig, amap, near=8, loose=False):
@@ -612,24 +623,20 @@ def want_from_listing(reg, offmap, ours, orig, amap, near=8, loose=False):
         cand = [anchors[x] for x in (k - 1, k) if 0 <= x < len(anchors)]
         a = min(cand, key=lambda x: abs(x - p))
         return p + amap[a] - a if abs(a - p) <= 2 * near else None
-    on = [_norm(x) for x in orig]
+    on, dorig, to, fo, oo, ko = _listing_keys(tuple(map(tuple, orig)))
     mine = {t: _norm(ours.cs[pos[t]]) for t in pos}
     dj = {t: diag(pos[t]) for t in pos}
     used, match = set(), {}
     # text compared with each esp offset read as a frame offset (offset minus the push depth, esp_depths): where ours
     # issues a pop or push elsewhere, [esp+0x28] after two pops is the original's [esp+0x30], and an equal raw text
     # can be another slot (M&B 0x43f560: our `mov ecx, [esp+8]` after the pops is not the original's before them)
-    dour, dorig = esp_depths(ours.cs), esp_depths(orig)
+    dour = _listing_keys(tuple(map(tuple, ours.cs)))[1]
     tm = {t: ftext(ours.cs[pos[t]], dour[pos[t]]) for t in pos}
-    to = [ftext(x, dorig[j]) for j, x in enumerate(orig)]
     fm = {t: fshape(ours.cs[pos[t]], dour[pos[t]]) for t in pos}
-    fo = [fshape(x, dorig[j]) for j, x in enumerate(orig)]
     om = {t: oshape(mine[t]) for t in pos}
-    oo = [oshape(x) for x in on]
     mm = {t: mine[t][0] for t in pos}
     mo = [x[0] for x in on]
     km = {t: okey(mine[t]) for t in pos}
-    ko = [okey(x) for x in on]
 
     def take(t, j):
         match[t] = j

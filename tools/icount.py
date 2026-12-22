@@ -598,6 +598,13 @@ def align(a, b, kinds_a=None, kinds_b=None):
     fb = [(x, _bshape(x), _mask(x), _nodisp(_mask(x)), x[0]) for x in b]
     ka = kinds_a or [None] * n
     kb = kinds_b or [None] * m
+    import x64metrics
+    rs = getattr(x64metrics._RS, "icount_align", None)      # n * m steps: 3,000 instructions a side took minutes here
+    if rs:
+        ids = {}
+        levels = [[[ids.setdefault((k, x[k] if k < 4 else (x[4], q, len(x[0]))), len(ids)) for x, q in zip(f, kk)]
+                   for k in range(5)] for f, kk in ((fa, ka), (fb, kb))]
+        return rs(*levels)
 
     def sim(i, j):
         x, y = fa[i], fb[j]
@@ -884,6 +891,7 @@ def ppc_orig_s(image, va, size, out):
 class Analysis:
     def __init__(self, func, snaps, asm, orig_path, asm_func=None):
         self.func, self.snaps = func, snaps
+        self._losses = None
         self.hist = History(snaps)
         enc = [s for s in snaps if s.name == "Encode"] or [s for s in snaps if s.name == "EncEmitFunc"]
         if not enc:
@@ -1290,6 +1298,25 @@ class Analysis:
             k += step
         return None
 
+    def losses(self):
+        """Per snapshot before the final code, in stream order: [(tuple dict, 'removed'|'changed', new text)] of the
+        tuples that are gone in the next one or lose a memory operand there. The same for every run, so read once
+        (removed_between and removed_near went through every tuple of every snapshot for each missing instruction:
+        minutes on a function of 3,000)."""
+        if self._losses is None:
+            self._losses = []
+            for s in self.snaps[:self.final_idx]:
+                nxt = self.snaps[s.idx + 1].by_tup if s.idx + 1 < len(self.snaps) else {}
+                out = []
+                for i in s.ins:
+                    t = i["tup"]
+                    if self.hist.last(t, s.idx) == s.idx:
+                        out.append((i, "removed", None))
+                    elif t in nxt and self._lost_mem(i, nxt[t]):
+                        out.append((i, "changed", norm(nxt[t])))
+                self._losses.append(out)
+        return self._losses
+
     def removed_between(self, run):
         """[(snapshot idx k (last present), tuple dict, 'removed'|'changed', new text)] near the run: between the
         run's surviving neighbours in each snapshot's stream, and (when those are far apart) at their source lines"""
@@ -1299,27 +1326,22 @@ class Analysis:
         ls = [x for x in (l0, l1) if x is not None]
         lwin = (min(ls) - 1, max(ls) + 1) if ls else None
         width = len(run["idx"])
-        for s in self.snaps[:final]:
+        for s, lost in zip(self.snaps[:final], self.losses()):
+            if not lost:
+                continue
             lo, hi = self.anchors(run, s)
             lo = -1 if lo is None else lo
             hi = len(s.ins) if hi is None else hi
             if hi < lo:                      # block layout moved the anchors: use a window
                 lo, hi = min(lo, hi) - 2, max(lo, hi) + 2
             tight = hi - lo <= 3 * width + 8
-            for i in s.ins:
+            for i, how, new in lost:
                 inwin = lo < i["pos"] < hi and (tight or not lwin or lwin[0] <= i["line"] <= lwin[1])
                 inline = lwin and lwin[0] <= i["line"] <= lwin[1] and (l0 is None or l1 is None or l1 - l0 <= 3)
                 if not (inwin or inline):
                     continue
-                t = i["tup"]
-                last = self.hist.last(t, s.idx)
                 d = (0 if inwin else 1, abs(i["line"] - (l0 if l0 is not None else l1 or 0)))
-                if last == s.idx and s.idx < final:
-                    out.append((s.idx, i, "removed", None, d))
-                elif s.idx + 1 < len(self.snaps) and t in self.snaps[s.idx + 1].by_tup:
-                    n = self.snaps[s.idx + 1].by_tup[t]
-                    if self._lost_mem(i, n):
-                        out.append((s.idx, i, "changed", norm(n), d))
+                out.append((s.idx, i, how, new, d))
         return out
 
     @staticmethod
@@ -1480,9 +1502,9 @@ class Analysis:
         var = self.slot_var(run, j)
         ok = COMPAT.get(kind, {kind}) | ({"copy"} if kind in ("store", "load") else set())
         best = None
-        for s in self.snaps[:self.final_idx]:
-            for i in s.ins:
-                if i["op"] in ASSERT_OPS or i["op"] in NOCODE_OPS or self.hist.last(i["tup"], s.idx) != s.idx:
+        for s, lost in zip(self.snaps, self.losses()):
+            for i, how, _new in lost:
+                if how != "removed" or i["op"] in ASSERT_OPS or i["op"] in NOCODE_OPS:
                     continue
                 if (s.idx, i["tup"], "removed") in used:
                     continue

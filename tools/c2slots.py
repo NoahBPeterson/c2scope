@@ -1543,10 +1543,10 @@ def align_ins(ours, orig):
     import regmap
     if not is_x64():
         return regmap.align(ours, orig)
-    import difflib
+    import seqmatch
     a = [_shape64(x) for x in ours]
     b = [_shape64(y) for y in orig]
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     pairs = []
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op == "equal":

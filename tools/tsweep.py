@@ -41,7 +41,7 @@ Example (Fallout 3 0x008e7d40):
   tsweep.py t.cpp --func FUN_00c7e9a0@SceneOwner \\
       --metric "hinge(prio('this',2), 79) + 10*(sat(0xa8)!='eax')" --show "prio('scene',2)" -- /TP /MT /GS /EHsc /Gy
 """
-import argparse, hashlib, difflib, itertools, math, os, re, shutil, sys, time
+import argparse, hashlib, itertools, math, os, re, shutil, sys, time, seqmatch
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image import ROOT
@@ -510,7 +510,7 @@ def regdiff(ours, orig):
                 out.append(k)
         return out
     a, b = keys(cs_text(ours)), keys(orig)       # our listing as capstone reads its bytes: operand order (test)
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     blocks = [m for m in sm.get_matching_blocks() if m.size]
     if not blocks:
         return len(a) + len(b)
@@ -644,7 +644,7 @@ def _bside(lst, va0=None, rng=None):
 def _lcs_count(a, b):
     """Both sides' unmatched count of an LCS-style alignment; a's lines past its last match are ignored (our listing
     may carry EH funclets the original's function range lacks)."""
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
     blocks = [m for m in sm.get_matching_blocks() if m.size]
     if not blocks:
         return len(a) + len(b)
@@ -681,7 +681,7 @@ def _bparts(ours, orig):
     a, at_a, tg_a = _bside(ours, va0, rng)
     b, at_b, tg_b = _bside(orig, va0, rng)
     sa, sb = [_bshape(x) for x in a], [_bshape(x) for x in b]
-    sm = difflib.SequenceMatcher(None, sa, sb, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, sa, sb, autojunk=False)
     blocks = [m for m in sm.get_matching_blocks() if m.size]
     if not blocks:
         return dict(n=len(a) + len(b), fields=0, jumps=0, shifts=0, moved=0)
@@ -837,7 +837,7 @@ def _rparts1(ka, kb, win, why, keyed):
     va, vb = _rview(ka), _rview(kb)
     sa, sb = [x[0] for x in va], [x[0] for x in vb]
     al_a, al_b = ([_bshape(x) for x in ka], [_bshape(x) for x in kb]) if keyed else (sa, sb)
-    blocks = [m for m in difflib.SequenceMatcher(None, al_a, al_b, autojunk=False).get_matching_blocks() if m.size]
+    blocks = [m for m in seqmatch.SequenceMatcher(None, al_a, al_b, autojunk=False).get_matching_blocks() if m.size]
     if not blocks:
         return dict(n=len(sa) + len(sb), unmatched=len(sa) + len(sb), moved=0, fields=0, reads=0, order=0, renamed=0)
     last = blocks[-1]

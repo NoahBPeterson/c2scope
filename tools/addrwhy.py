@@ -44,7 +44,7 @@ when an unscaled address is present; x86 one compile with RegAssign's and Color'
 hooks), the sites bundle, and `regs --export` when a Color web is involved; Xbox one opsites bundle (the sort
 pointers, the IL at dop2_Codegen, after lowering and at EncEmitFunc), plus `regs --export` with --regs.
 """
-import argparse, difflib, json, os, re, struct, subprocess, sys, tempfile
+import argparse, json, os, re, struct, subprocess, sys, tempfile, seqmatch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -105,7 +105,7 @@ def align(ours, orig):
     a = [shape(m, o) for m, o in ours]
     b = [shape(m, o) for _v, m, o in orig]
     out = {}
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in seqmatch.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if op == "equal":
             for x, y in zip(range(i1, i2), range(j1, j2)):
                 out[x] = y
@@ -616,7 +616,7 @@ def ppc_align(ours, orig):
     def sh(t):
         return re.sub(r"\b(v?r|f|fr|vr)\d+\b", "R", re.sub(r"0x[0-9a-f]+|\b\d+\b", "N", t))
     out = {}
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [sh(t) for t in ours], [sh(t) for t in orig],
+    for op, i1, i2, j1, j2 in seqmatch.SequenceMatcher(None, [sh(t) for t in ours], [sh(t) for t in orig],
                                                       autojunk=False).get_opcodes():
         if op == "equal":
             out.update(zip(range(i1, i2), range(j1, j2)))

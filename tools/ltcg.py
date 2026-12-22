@@ -890,8 +890,8 @@ def load_probe(dll):
 
 def side_by_side(row, theirs, omask, va, mine, rmask, out=sys.stdout):
     a, b = tokens(theirs, omask), tokens(mine, rmask)
-    import difflib
-    sm = difflib.SequenceMatcher(None, [t[0] for t in a], [t[0] for t in b], autojunk=False)
+    import seqmatch
+    sm = seqmatch.SequenceMatcher(None, [t[0] for t in a], [t[0] for t in b], autojunk=False)
     W = 52
     print("  --- %s: original %08x (%d bytes, %d insns) | ours %08x (%d bytes, %d insns)"
           % (row["symbol"], row["va"], len(theirs), len(a), va, len(mine), len(b)), file=out)

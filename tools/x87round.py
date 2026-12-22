@@ -29,7 +29,7 @@ For each of OUR points the report adds, from the traced compile:
              volatile / address-taken, float temporary); the evidence is printed after it.  14.00 / 15.00 also read the
              call's kill set from LoAddCallScratchRegs (c2x87's hook): a call to an x87-free callee does not kill.
 """
-import argparse, collections, difflib, os, re, sys
+import argparse, collections, os, re, sys, seqmatch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2scratch, tsweep
 
@@ -490,7 +490,7 @@ def pair(sa, sb):
     # keep: every operation value, and any value that is rounded
     ka = [key(n) for n, _ in A]
     kb = [key(n) for n, _ in B]
-    sm = difflib.SequenceMatcher(None, ka, kb, autojunk=False)
+    sm = seqmatch.SequenceMatcher(None, ka, kb, autojunk=False)
     out = []
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op == "equal":

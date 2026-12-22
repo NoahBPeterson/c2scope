@@ -10,7 +10,7 @@ symbol names and signedness erased; SequenceMatcher). `table` sums, per pass, th
 a pass that adds is one whose decision turns a small difference in the source into a larger one.
 A distance is of shapes: two temps swapped in one shape do not count (the register passes show only as added copies).
 """
-import argparse, collections, difflib, json, os, re, sys, time
+import argparse, collections, json, os, re, sys, time, seqmatch
 from concurrent.futures import ProcessPoolExecutor
 os.environ.setdefault("C2_BUILD", "15.00.30729.1")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -98,7 +98,7 @@ def one(a):
             if p in A and p in B:
                 x, y = shape(A[p]), shape(B[p])
                 d, ops = 0, collections.Counter()
-                for op, i, j, k, l in difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes():
+                for op, i, j, k, l in seqmatch.SequenceMatcher(None, x, y, autojunk=False).get_opcodes():
                     if op != "equal":
                         d += max(j - i, l - k)
                         ops.update("-" + s.split()[0] for s in x[i:j]); ops.update("+" + s.split()[0] for s in y[k:l])

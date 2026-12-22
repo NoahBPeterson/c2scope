@@ -27,7 +27,7 @@ operands and B lines dropped; an OPBLKSTART/OPBLKEND word (a scope address) is k
 
 Wraps tools/c2trace.py il. Build 15.00 by default (C2_BUILD), local wine.
 """
-import collections, concurrent.futures as cf, difflib, json, os, re, subprocess, sys, tempfile
+import collections, concurrent.futures as cf, json, os, re, subprocess, sys, tempfile, seqmatch
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -280,7 +280,7 @@ def run_file(src, writer, cl, func_sub, keep, verbose, pp=False):
             r["result"] = "same-tuples"
         else:
             r["result"] = "diff"
-            sm = difflib.SequenceMatcher(None, a_tup, b_tup, autojunk=False)
+            sm = seqmatch.SequenceMatcher(None, a_tup, b_tup, autojunk=False)
             r["ratio"] = round(sm.ratio(), 3)
             k = next((i for i, (x, y) in enumerate(zip(a_tup, b_tup)) if x != y), min(len(a_tup), len(b_tup)))
             r["first"] = [a_tup[k] if k < len(a_tup) else "<end>", b_tup[k] if k < len(b_tup) else "<end>"]
