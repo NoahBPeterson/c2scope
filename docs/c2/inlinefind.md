@@ -177,9 +177,12 @@ listed as "the draft has this code", whatever the source says.
 | 0x4792d0 | `Timer::elapsed`, 2 places | 127 to 122 |
 | 0x514d40, 0x444370 | `Timer::elapsed` | no change |
 | 0x4b3910 | `Party::map_speed`, no differing instruction there | worse: 10 to 42 |
+| 0x463cc0 | `sphere::transform`, 2 of 6 | 7 to 2: an inlined point transform in place of sums spelled by hand |
+| 0x4b2880 | `face::plane_z`, said to be 14 of 16 | 15 to 0, not through the lead: its place was given too long (a copy now ends at its last instruction) and none of the 16 lies in it. The cause: a helper returned `&v[0]` and was then indexed, where the original uses the vector's operator[]; the same change took 0x4b36a0 from 125 to 107 |
+| 0x49ebd0 (`map_uv::rot`), 0x4ec4d0 (`push_back`) | | no gain in nine forms; worse |
 | 0x43dd70, 0x451710, 0x46bc70, 0x432c40 | `frand`, which the drafts already had | no change |
 
-The first four headed the list that `leads` orders by differing instructions. The last five, and 0x47c1d0, came from a list
+The first four headed the list that `leads` orders by differing instructions. 0x4b3910, the four `frand` rows and 0x47c1d0 came from a list
 that did not order, and had a fault besides (drafts were not searched for helpers that begin with a call). All these lists had
 another: a helper that indexes a global table, or reads a field inside a global, was never found in a draft (the image has one
 constant there, the object a symbol and an offset). Every draft was said to lack `Timer::elapsed`; those of 0x4876e0, 0x4792d0,
