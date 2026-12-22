@@ -240,8 +240,8 @@ DLL_SRC = r'''/* c2trace.dll: in-process function-entry/exit tracer for c2.dll (
  *   ilmax <n>     cap on tuples per '%' IL dump (default 2000000; env C2TRACE_ILMAX on the Python side)
  *   set <name> <hex>  another c2 build (tools/c2build.py): base = preferred image base, regname / opname = the
  *                 _RegName / _TupOpcodeName tables, opcount = entries in the latter, blk / len / mem = tuple layout
- *                 (extended dump only: ext / extin / labtup / labsym / brcc / casen / casenx / fcoff / fc64 / ehop /
- *                 ulabop, see dumpilx; its tuple and leaf fields follow the plain dump's lop / lkind / lsrc ..);
+ *                 (extended dump only: ext / extin / labtup / labsym / brcc / casen / casenx / fcoff / fc64 / fcp / ssrn /
+ *                 ehop / ulabop, see dumpilx; its tuple and leaf fields follow the plain dump's lop / lkind / lsrc ..);
  *                 fename 1 = the plain dump
  *                 prints a CODEADDR leaf (call target) by the front-end name at sym+4 (13.10; logs "# fename 1")
  *   op <hex> <name>   name of an opcode the build's own table lacks (after `set opcount`)
@@ -553,16 +553,19 @@ static void symname(DWORD x) {
     else out("%c%d", k == 3 ? 't' : k == 0xd ? 'k' : 's', rd(x + SNUM));
 }
 static int LEXT = 0x30, LLABT = 0x33, LBRCC = 0x0a, LFC = 0x18, FCDBG = 0;   /* extended dump layout, below */
+static int SSRN = 4;           /* `set ssrn <off>`: the name pointer in a front-end symbol (CODEADDR leaf, label; the VC6
+                                * back ends 12.00.8966 / 13.00.9044: 0x18) */
+static int FCP = 0;            /* `set fcp 1`: an FCONST leaf holds a pointer to its 80-bit value at `fcoff` (VC6) */
 static int FENAME = 0;         /* `set fename 1` (13.10): CODEADDR leaves print the front-end symbol's name at sym+4 */
 static int ILPAS = 0;          /* `set ilpas <off>` (env C2TRACE_ILPAS): memory leaves also print "@<word at leaf+off>",
                                 * the INDIR points-at-set index (14.00: +0x1c); 0 = off, the dump is unchanged */
-static int cdname(DWORD s) {   /* a call / tail-jump target: its symbol is the front end's, name pointer at +4 ([sym+0]
+static int cdname(DWORD s) {   /* a call / tail-jump target: its symbol is the front end's, name pointer at +4, `ssrn` ([sym+0]
                                 * is not a name record there: 13.10 printed another symbol's name or s0) */
     char c[80]; DWORD p, t;
     if (!s) return 0;
     t = rd(s + LLABT);
     if (t && kindof(t) == 27) return 0;                 /* a label (branch target): keep the old text */
-    p = rd(s + 4);
+    p = rd(s + SSRN);
     if (!p || !rstr(p, c, sizeof c) || !(c[0] == '_' || c[0] == '?' || c[0] == '@' || isalpha((BYTE)c[0]))) return 0;
     out("%s", c); return 1;
 }
@@ -720,14 +723,15 @@ static void xopname(DWORD op, char *c, int max) {
     if (op >= OPCOUNT && op - OPCOUNT < 1024 && opx[op - OPCOUNT][0]) strcpy(c, opx[op - OPCOUNT]);
     else if (op >= OPCOUNT || !rstr(rd(OPNAME + delta + 4 * op), c, max)) sprintf(c, "op%x", op);
 }
-static int ssrname(DWORD s, const char *pre) {   /* front-end symbol (CODEADDR leaves, labels): name pointer at +4 */
-    char c[80]; DWORD p = s ? rd(s + 4) : 0;
+static int ssrname(DWORD s, const char *pre) {   /* front-end symbol (CODEADDR leaves, labels): name pointer at +4, `ssrn` */
+    char c[80]; DWORD p = s ? rd(s + SSRN) : 0;
     if (p && rstr(p, c, sizeof c)) { out("%s%s", pre, c); return 1; }
     return 0;
 }
 static DWORD labtup(DWORD s) { DWORD l = s ? rd(s + LLABT) : 0; return l && kindof(l) == 27 ? l : 0; }
 static void xfconst(DWORD l) {         /* FCONST leaf: 80-bit x87 value at +LFC (`set fcoff`; 14.00: 0x18) */
     DWORD w[3]; double d; int i;
+    if (FCP) l = rd(l + LFC) - LFC;
     if (FCDBG) { out("raw["); for (i = 0; i < 12; i++) out(i ? " %x" : "%x", rd(l + 4 * i)); out("]"); }
     if (!readd(l + LFC, &w[0]) || !readd(l + LFC + 4, &w[1]) || (!FC64 && !readd(l + LFC + 8, &w[2]))) {
         out("?"); return;
@@ -6459,6 +6463,8 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "ext")) LEXT = (int)v;
     else if (!strcmp(nm, "labtup")) LLABT = (int)v;
     else if (!strcmp(nm, "fcoff")) LFC = (int)v;
+    else if (!strcmp(nm, "ssrn")) SSRN = (int)v;
+    else if (!strcmp(nm, "fcp")) FCP = (int)v;
     else if (!strcmp(nm, "fcdbg")) FCDBG = (int)v;
     else if (!strcmp(nm, "brcc")) LBRCC = (int)v;
     else if (!strcmp(nm, "extin")) LEXTI = (int)v;

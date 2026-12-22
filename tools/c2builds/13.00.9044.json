@@ -9,10 +9,6 @@
   "inlined": "@OptFuncExpr@8",
   "lower": "@Lower@4"
  },
- "il_ext": {
-  "ehop": 733,
-  "ulabop": 770
- },
  "setup": {
   "from": "work/port1300/stage",
   "sdk": "",
@@ -43,7 +39,15 @@
   "blk": "14",
   "len": "12",
   "mem": "28",
-  "lms": "10"
+  "lms": "10",
+  "ext": "24",
+  "labsym": "18",
+  "labtup": "30",
+  "fcoff": "14",
+  "fcp": "1",
+  "ssrn": "18",
+  "ehop": "2a2",
+  "ulabop": "2bd"
  },
  "kinds": {
   "0": "0",
@@ -1022,11 +1026,11 @@
    "107479fd=esi,esi>0x38,eax"
   ],
   "sched": [
-   "@Schedule@8=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
+   "@Schedule@8=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
    "@SchSchedGraph@4=g107b1b60>0,g107b1a40>0,g107b1a48>0,g107c45a0>0,g107b1a08>0,g107b1b5c>0,g107b1a04>0",
    "@SchAddToReadyList@4=ecx>0x1c,ecx>0x28,ecx>0x34,ecx>0x20,ecx>0x3c,ecx>0x30,g107b1b60>0,ecx>0x38,ecx>0x1c>4,ecx>0x1c>8,ecx>0x24,ecx>0x1c>0xc>4",
    "@SchSelectInstrs@4=g107b1b60>0/xeax,g107b1b60>0,g107b1b74>0>0x1c,g107b1b78>0>0x1c,g107b1b7c>0>0x1c",
-   "@MdmSuperHack@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
+   "@MdmSuperHack@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
    "10714faa=esi>0x1c,eax>0xc>0x1c,eax>0x14,eax>0x10,esi>0x38",
    "107150d4=edi>8>0x1c,edi>0xc>0x1c,edi>0x14"
   ],
@@ -1034,7 +1038,7 @@
    "@RegSimpleAssign@4=g107c44bc>0>0>0x18$,g107c45a0>0",
    "@RegAssign@8=ecx>0x18>0x1c,g107b1418>0>0~107bbce8$,edx,edx!,ecx>0x18,ecx>8,ecx>0x18>4,ecx>0x18>0x2c>0x1c,g107b12e8#9,g107b12e8#9,g107b1418>0>0/xeax>0x1c~107bbce8$,esi>0x18>0x2c>0x1c~107bbce8$,eax>0x1c,g107b1418>0>0,esi>0x18>0x2c>0x1c",
    "@CmdSetNextPos@8=edx,ecx",
-   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
+   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
    "@RegResetRegMap@4=ecx>0x14",
    "@RegSpill@12",
    "@RegFixConflict@8=edx",
@@ -1052,7 +1056,7 @@
    "@Spillcosts@12=ecx,edx,s1"
   ],
   "regs": [
-   "@Color@4=g107c44bc>0>0>0x18$,g107c44bc>0>0x24,g107c44bc>0>8>0>0x1c%",
+   "@Color@4=g107c44bc>0>0>0x18$,g107c44bc>0>0x24,g107c44bc>0>8>0>0x1c%+",
    "@OrderGlobregs@12=edx",
    "107314e2=ecx,ecx>0xc,ecx>0x40,ecx>0x24,ecx>0x44,ecx>0x1c,ecx>0>0x1c,ecx>0>4,ecx>0>0>0x18$,edi",
    "@ChoosePhysReg@12=ecx/xesi,esi>0x10>0x1c~107bbce8$",
@@ -1139,7 +1143,7 @@
    "107280be=esi,esi>0x10,esi>0xa,esi>0x14,esi>0x14>4,esi>0x14>8>0,esi>0x14>0x1c,esi>0x14>0>0x18$",
    "107280f3=esi>0x14"
   ],
-  "il_spec": "=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%,fe.Inlineg107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%,fe.OptFuncExprg107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%,fe.Lowerg107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
+  "il_spec": "=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
   "il_plgo": [
    "1073e0fe",
    "1073e113",
@@ -1172,7 +1176,7 @@
    "@RegSimpleAssign@4=g107c44bc>0>0>0x18$",
    "@RegAssign@8=ecx>0x18>0x1c,g107b1418>0>0~107bbce8$,edx,edx!/xeax>0x1c~107bbce8$,esi>0x18>0x2c>0x1c~107bbce8$",
    "@CmdSetNextPos@8=edx",
-   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%"
+   "@Encode@4=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+"
   ]
  },
  "opnames": {
@@ -1212,7 +1216,7 @@
   "268": "OPLEA",
   "26b": "OPMBARG",
   "26c": "OPMBASSIGN",
-  "26d": "OPINLINEARGS",
+  "26d": "OPRET",
   "26e": "OPADD",
   "26f": "OPSUB",
   "270": "OPMUL",
@@ -1262,7 +1266,21 @@
   "2bd": "OPUSERLABEL",
   "2be": "OPSEGMENT",
   "2bf": "OPSTATEMENT",
-  "2c0": "OPUSERSTATEMENT"
+  "2c0": "OPUSERSTATEMENT",
+  "290": "OPSWITCH",
+  "2b2": "OPENTRY",
+  "2b3": "OPEXIT",
+  "2b5": "OPPROLOGEND",
+  "2a2": "OPPUSHSTATE",
+  "2a3": "OPPOPSTATE",
+  "2a4": "OPDTORACTION",
+  "2a5": "OPDTOREND",
+  "2a6": "OPEHTRY",
+  "2a7": "OPCATCH",
+  "2a8": "OPEHENDTRY",
+  "2a9": "OPEHRET",
+  "2aa": "OPNEWSTATE",
+  "2ab": "OPSETSTATE"
  },
  "regs_events": {
   "27": [

@@ -9,10 +9,6 @@
   "inlined": "@OptFuncExpr@8",
   "lower": "@Lower@4"
  },
- "il_ext": {
-  "ehop": 416,
-  "ulabop": 444
- },
  "setup": {
   "from": "",
   "sdk": "",
@@ -58,7 +54,14 @@
   "fq_unit_mask": "7",
   "fq_pickreg": "1",
   "fw_list": "18",
-  "fw_weight": "c"
+  "fw_weight": "c",
+  "ehop": "1a0",
+  "ulabop": "1bc",
+  "ext": "20",
+  "labsym": "18",
+  "fcoff": "14",
+  "fcp": "1",
+  "ssrn": "18"
  },
  "kinds": {
   "0": "0",
@@ -862,7 +865,7 @@
    "@Color@4=ecx",
    "@Spillcosts@12=ecx,edx,s1"
   ],
-  "il_spec": "=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%",
+  "il_spec": "=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%+",
   "il_default": [
    "@dop2_PreLowerGlobalOpts@4",
    "@dop2_PostLowerPreRegAllocGlobalOpts@4",
@@ -1082,7 +1085,7 @@
   "167": "OPLEA",
   "16a": "OPMBARG",
   "16b": "OPMBASSIGN",
-  "16c": "OPINLINEARGS",
+  "16c": "OPRET",
   "16d": "OPADD",
   "16e": "OPSUB",
   "16f": "OPMUL",
@@ -1128,7 +1131,11 @@
   "1b5": "OPBLKEND",
   "1b6": "OPINLINE",
   "1ba": "OPALIGNCODE",
-  "1bc": "OPUSERLABEL"
+  "1bc": "OPUSERLABEL",
+  "187": "OPCATCHRET",
+  "18d": "OPSWITCH",
+  "1b0": "OPENTRY",
+  "1b1": "OPEXIT"
  },
  "lacks": {
   "sse2": "VC6: no /arch:SSE2, no emmintrin.h",

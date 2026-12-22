@@ -91,12 +91,15 @@ def c2force_retval_tests():
     if c2build.table() is not None and "force" not in c2build.table():
         skip("c2force return review (2 compiled checks)", "no c2force table for this build (13.00.9044)")
         return
-    src = os.path.join(HERE, "tests", "data", "c2force", "retval.c")
+    # cl 12.00 gives the void sum's s eax itself (sum's stock code is sum_r's: nothing is forced, nothing to review):
+    # there the pair is last / last_r, whose stock codes differ in s's register
+    stem, fn = ("review_vc6", "last") if c2build.name() == "12.00.8966" else ("retval", "sum")
+    src = os.path.join(HERE, "tests", "data", "c2force", stem + ".c")
     d = _tf.mkdtemp(prefix="c2force_retval_")
     # "retail": sum_r as stock cl compiles it (the unforced compile of a run on it)
-    _c2f(src, "--func", "sum_r", "--force", "reg:s=eax", "--keep", os.path.join(d, "r"))
-    orig = _orig_of(os.path.join(d, "r", "base", "retval.obj"), "_sum_r", os.path.join(d, "sum_r.s"))
-    rc, out = _c2f(src, "--func", "sum", "--asm-vs", orig, "--derive", "reg", "--json", os.path.join(d, "v.json"))
+    _c2f(src, "--func", fn + "_r", "--force", "reg:s=eax", "--keep", os.path.join(d, "r"))
+    orig = _orig_of(os.path.join(d, "r", "base", stem + ".obj"), "_%s_r" % fn, os.path.join(d, "sum_r.s"))
+    rc, out = _c2f(src, "--func", fn, "--asm-vs", orig, "--derive", "reg", "--json", os.path.join(d, "v.json"))
     try:
         j = _json.load(open(os.path.join(d, "v.json")))
     except (OSError, ValueError):
@@ -116,7 +119,7 @@ def c2force_retval_tests():
         check("c2force return review: void sum derived to sum_r's bytes (s into eax) is REVIEW, exit 7, not MATCH; the "
               "REVIEW line names eax and the void return; --json carries it", got, (7, True, True, "REVIEW", 0, "void", 1))
     # sum_r itself (an int return) forced to its own registers: eax is its return value, nothing to review
-    rc, out = _c2f(src, "--func", "sum_r", "--asm-vs", orig, "--force", "reg:s=eax")
+    rc, out = _c2f(src, "--func", fn + "_r", "--asm-vs", orig, "--force", "reg:s=eax")
     check("c2force return review: an int function whose eax is its return value: no REVIEW, no NOTE, exit 0",
           (rc, "# REVIEW" in out, "# NOTE: " in out, "# verdict: MATCH (exit 0)" in out), (0, False, False, True))
 
