@@ -1308,6 +1308,13 @@ fn levers_sites(m: &Model, a: &Args) {
     if let Some(n) = &a.note {
         println!("# {}", n);
     }
+    let first = a.classes.as_deref().unwrap_or("frame,tmp,glob");
+    if full == 0 && (a.classes.is_none() || first == "frame,tmp,glob,move") {        // (temporaries of the optimiser: many more points, so only when needed)
+        println!("#\n# no edit of frame, tmp and glob keys gives them all: once more with hash, the optimiser's temporaries");
+        let mut b = a.clone();
+        b.classes = Some(format!("{first},hash"));
+        levers_sites(m, &b);
+    }
 }
 
 fn line_note(f: &Func) -> String {

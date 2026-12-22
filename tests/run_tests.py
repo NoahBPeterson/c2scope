@@ -3917,6 +3917,16 @@ def symkeys_helper_spelling_tests():
             out = [bool(re.search(r"source: `dot` with \d+ initialised locals? more: it has 1 now, \d+ in total", r)), same[0] == same[1]]
             break
     check("symkeys levers: `dot` has 1 local and needs N in total; Rust = Python", out, [True, True])
+    # nothing reachable by frame / tmp / glob keys: a second search with hash, by itself; not when --classes is given
+    two = []
+    for k in re.findall(r"^K +(\d+) pass 2", sk("sites", "--from", x, "--func", "?kinl@@", "--pass", "2"), re.M):
+        a = ["levers", "--from", x, "--func", "?kinl@@", "--site", "K%s:2nd>1st" % k, "--keep-rest", "--max", "2", "--top", "4"]
+        r = sk(*a, C2SCOPE_PY="0")
+        if "once more with hash" in r:
+            same = [re.sub(r" in [0-9.]+ s\b", "", t) for t in (r, sk(*a, C2SCOPE_PY="1"))]
+            two = [same[0] == same[1], r.count("edit sets satisfy"), "once more" in sk(*(a + ["--classes", "frame"]), C2SCOPE_PY="0")]
+            break
+    check("symkeys levers: no answer, so once more with hash; Rust = Python; an explicit --classes is kept to", two, [True, 2, False])
 
 
 symkeys_helper_spelling_tests()

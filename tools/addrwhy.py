@@ -144,8 +144,6 @@ def sort_rows(src, func, cl, orig_path, keep):
     """{listing offset: (K, status, text lines)} from `symkeys.py sites --asm-vs` (opsites)."""
     cmd = [sys.executable, os.path.join(HERE, "symkeys.py"), "sites", src, "--func", func, "--asm-vs", orig_path,
            "--c2", c2build.name()]
-    if keep:
-        cmd += ["--asm-save", os.path.join(keep, "sites_bundle.json")]
     cmd += ["--"] + list(cl)
     p = subprocess.run(cmd, capture_output=True, text=True)
     rows, cur = {}, None

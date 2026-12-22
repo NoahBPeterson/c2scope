@@ -44,6 +44,8 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2026-12-22: `symkeys levers` searches once more with hash keys when frame, tmp and glob give no answer, and names the source line of a
+  hash answer; `addrwhy` traces one function (Mount & Blade 0x44df30: over 280 s to 16 s). Reported by Mount & Blade.
 - 2026-12-22: symkeys, opsites, addrwhy, sulever and the other users of symkeys' trace log only `--func`'s function, from its
   SymInit on (c2trace.dll directives `begin` / `named` / `bfunc`; tracer.md "Function filter", symkeys.md "Big units"):
   12.00.8966, 13.00.9044, 13.00.9466, 13.10.3052, 13.10.3077, 14.00, 15.00, 17.00.61030 x64 and both Xbox 360 builds. Their

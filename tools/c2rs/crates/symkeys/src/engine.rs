@@ -425,6 +425,12 @@ impl<'a> Model<'a> {
                                     short(&helper(at[0])), n, if n == 1 { "" } else { "s" }, own, own + n));
             }
         }
+        static RH: OnceLock<Regex> = OnceLock::new();
+        if let (false, Some(m)) = (e.contains('|'), rx(&RH, r"^(add|sub):hash@([^#].*):(\d+)$").captures(e)) {
+            let (n, s): (i64, _) = (m[3].parse().ok()?, &self.f.syms[self.find(&m[2]).ok()?]);
+            return Some(format!("{} optimiser temporar{} {} before `{}` (line {}): a value the statements there compute, named, repeated or no longer distinct (docs/c2/symkeys.md 8.2)",
+                                n, if n == 1 { "y" } else { "ies" }, if &m[1] == "add" { "more" } else { "fewer" }, s.label, s.line));
+        }
         if e.contains('|') {
             return None;
         }
@@ -459,7 +465,7 @@ impl<'a> Model<'a> {
 
     /// ease: how far a frame edit is from an ordinary source change (1000: no spelling).
     pub fn ease(&self, e: &str) -> i64 {
-        if self.spelling(e).map_or(true, |t| t.ends_with("(parameters do not count)")) {   // (inside a helper: every expansion changes)
+        if e.contains(":hash@") || self.spelling(e).map_or(true, |t| t.ends_with("(parameters do not count)")) {   // (inside a helper: every expansion changes)
             return 1000;
         }
         static RE: OnceLock<Regex> = OnceLock::new();

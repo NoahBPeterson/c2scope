@@ -1707,7 +1707,7 @@ def prepare(a, cl, symkeys):
     a.site = list(a.site or []) + want
     print("# %d --site constraints from %s: %s" % (len(want), "--only %s" % a.only if only else "the %d WRONG orders" % nw,
                                                    " ".join("'%s'" % sp for sp in want) or "none"))
-    a.classes = a.classes or "frame,tmp,glob,move"
+    a.classes = a.classes or symkeys.ASM_CLASSES
     a.free_sorts = ",".join(str(ordk[r["idx"]]) for r in recs if r["status"] == "either") or None
     keep = sorted(ordk[r["idx"]] for r in recs if r["status"] == "same")
     if a.asm_no_keep or a.keep_rest:

@@ -2550,6 +2550,11 @@ def spelling(f, e):
                                               and s.kind != 5 and s.name and "+" not in s.name and not s.name.startswith("$")]
             return "`%s` with %d initialised local%s more: it has %d now, %d in total (parameters do not count)" % (
                 short(inl.pop() + "#1")[:-2], n, "" if n == 1 else "s", len(own), len(own) + n)
+    m = re.match(r"^(add|sub):hash@([^#].*):(\d+)$", e)
+    if m and "|" not in e:
+        n, s = int(m.group(3)), find(f, m.group(2))
+        return "%d optimiser temporar%s %s before `%s` (line %d): a value the statements there compute, named, repeated or no longer " \
+            "distinct (docs/c2/symkeys.md 8.2)" % (n, "y" if n == 1 else "ies", "more" if m.group(1) == "add" else "fewer", label(s), s.line)
     if "|" in e:
         return None
     m = re.match(r"^(swap|move):(.+),(.+)$", e)
@@ -2583,12 +2588,15 @@ def ease(f, e):
     """How far a frame edit is from an ordinary source change (among edits of one effect the easiest is shown): the lines
     a declaration moves, then the locals added or removed; 1000 for an edit without a spelling."""
     t = spelling(f, e)
-    if t is None or t.endswith("(parameters do not count)"):       # (inside a helper: every expansion changes)
+    if t is None or ":hash@" in e or t.endswith("(parameters do not count)"):       # (inside a helper: every expansion changes)
         return 1000
     m = re.match(r"^(?:swap|move):(.+),(.+)$", e)
     if m:
         return abs(find(f, m.group(1)).line - find(f, m.group(2)).line)
     return int(e.rsplit(":", 1)[1]) + (100 if "@#" in e else 10)
+
+
+ASM_CLASSES = "frame,tmp,glob,move"         # what `levers --asm-vs` searches first (opsites.prepare)
 
 
 def levers_sites(f, a):
@@ -2849,6 +2857,13 @@ def levers_sites(f, a):
                 show(x)
     if a.note:
         print("# %s" % a.note)
+    if not full and a.classes in (None, ASM_CLASSES):              # (temporaries of the optimiser: many more points, so only when needed)
+        print("#\n# no edit of frame, tmp and glob keys gives them all: once more with hash, the optimiser's temporaries")
+        own, a.classes = a.classes, (a.classes or "frame,tmp,glob") + ",hash"
+        try:
+            return levers_sites(f, a)
+        finally:
+            a.classes = own
     return [x[:7] for x in best]
 
 
