@@ -503,12 +503,19 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
             if len(seen) == 1:
                 r.update(first_order=order, first=e[:2])
             if not e:
-                more = ["%s %s" % (x.split()[0], x.split(None, 2)[2]) for x in pre]
+                more = [marker_text(x) for x in pre]
                 return dict(r, result="proven", line="; ".join(pre + [line]), order="; ".join([order] + more),
                             compiles=len(seen))
         return dict(r, result="not proven in %d orders" % len(seen))
     except (Exception, SystemExit) as e:
         return dict(r, result="error: %s %s" % (type(e).__name__, str(e)[-200:]))
+
+
+def marker_text(line):
+    """A c2force line as a marker writes it: without our function's name (`given_lines` puts it back). `conv CALLEE ...`
+    names the callee, not our function, so it stays whole."""
+    k, _name, args = (line.split(None, 2) + ["", ""])[:3]
+    return line.strip() if k == "conv" else (k + " " + args).strip()
 
 
 def force(image, repo, va, path, keep, texts, record=False):
@@ -542,24 +549,32 @@ def force(image, repo, va, path, keep, texts, record=False):
             sys.exit("--record: not byte-exact with these lines; the marker is unchanged")
         order, rest = "", []
         for x in lines:
-            k, _fn, args = (x.split(None, 2) + [""])[:3]
+            k, text = x.split()[0], marker_text(x)
             if k == "layout":
-                order = args
+                order = text.split(None, 1)[1]
             elif k in c2force17.LISTS:
                 continue
-            elif markers.forced_parts((k + " " + args).strip()) is None:
+            elif markers.forced_parts(text) is None:
                 # the project's markers.py says which lines a forced marker may hold (MSVC-2012-Decomp: the kinds
                 # in KINDS, and `frame align pad` as a whole line but not `frame align on`)
                 sys.exit("--record: `%s` changes what the code does or how it is called (docs/acceptance.md); not "
-                         "recorded" % (k + " " + args).strip())
+                         "recorded" % text)
             else:
-                rest.append((k + " " + args).strip())
+                rest.append(text)
         note = "; ".join(([order] if order else []) + rest)
         if markers.forced_parts(note) is None:
             sys.exit("--record: the project's markers.py cannot read `forced %s` (%s); the marker is unchanged" % (
                 note, UNREADABLE))
-        markers.set_state(os.path.join(repo, path), va, "forced", note)
-        print("recorded: // @ 0x%08x forced %s" % (va, note))
+        src = os.path.join(repo, path)
+        with open(src, "rb") as fh:
+            before = fh.read()
+        markers.set_state(src, va, "forced", note)
+        r = prove(image, repo, va, path, os.path.join(keep, "again"), 1, note, [])     # as a later run reads the marker
+        if r["result"] != "proven":
+            with open(src, "wb") as fh:
+                fh.write(before)
+            sys.exit("--record: the marker `forced %s` does not prove again (%s); the file is unchanged" % (note, r["result"]))
+        print("recorded and proven again: // @ 0x%08x forced %s" % (va, note))
     return 0
 
 
