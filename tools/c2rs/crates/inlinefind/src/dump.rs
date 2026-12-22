@@ -11,7 +11,8 @@ pub fn run(args: Vec<String>) -> i32 {
     let a: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
     let r = match a.as_slice() {
         ["algebra", f] => algebra(f),
-        _ => Err("usage: c2scope inlinefind-dump algebra FILE".into()),
+        ["find", f] => crate::replay::find(f),
+        _ => Err("usage: c2scope inlinefind-dump algebra|find FILE".into()),
     };
     match r {
         Ok(()) => 0,

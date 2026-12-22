@@ -1578,7 +1578,7 @@ def key_of(h):
 
     def nm(e):
         if isinstance(e, tuple):
-            if e[:1] == ("a",):
+            if e[:1] == ("a",) and e[1] != "imp":
                 return ("v", num.setdefault(e, len(num)))
             return tuple(nm(x) for x in e)
         return e
@@ -1586,7 +1586,7 @@ def key_of(h):
     for b in order:
         ev, _v, t, _c = h.seg(b)
         out.append([(e[0], nm(e[1:-1])) for _n, e in ev])
-        out.append((t[0], nm(t[1]) if len(t) > 1 and isinstance(t[1], tuple) else None, [order.get(x) for x in t[2:4] if isinstance(x, int)]))
+        out.append((t[0], nm(t[1]) if len(t) > 1 and isinstance(t[1], tuple) else None, [order.get(x) for x in t[2:4] if isinstance(x, int)] if t[0] == "cond" else []))
     return hashlib.md5(repr(out).encode()).hexdigest()
 
 
