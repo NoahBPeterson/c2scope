@@ -43,6 +43,8 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2026-12-22: Visual C++ 6.0 SP5 without the Processor Pack (c2.dll 12.00.8966), by kylechoidev (PR #18):
+  port-1200-8966.md lists what runs. Not in the table above: it has not been re-run on the compiler since the merge.
 - 2026-12-22: c2force takes 8,192 flow lines (512 before), 17.00 stops when lines are dropped, and the flowlog list says
   what `cse ... call 0` means (combined). Reported by MSVC-2012-Decomp.
 - 2026-12-20: first version (c2scope 3f4195e2).

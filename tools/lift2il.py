@@ -53,8 +53,8 @@ CCINV = {"e": "ne", "ne": "e", "l": "ge", "ge": "l", "le": "g", "g": "le", "b": 
 ARITH = {"add": "add", "sub": "sub", "and": "and", "or": "or", "xor": "xor", "shl": "shl", "sal": "shl",
          "shr": "shr", "sar": "sar"}
 MTY = {1: "2001", 2: "2002", 4: "1004", 8: "1008"}
-# x87 at Lower's entry is plain IL with float types: 5004/5008 on 14.00 and 15.00, 4004/4008 on 13.10 (canon_il)
-F4, F8 = ("4004", "4008") if os.environ.get("C2_BUILD", "").startswith("13") else ("5004", "5008")
+# x87 at Lower's entry is plain IL with float types: 5004/5008 on 14.00 and 15.00, 4004/4008 on 12.x/13.x (canon_il)
+F4, F8 = ("4004", "4008") if os.environ.get("C2_BUILD", "").startswith(("12", "13", "8966", "vc6stock")) else ("5004", "5008")
 FOPS = {"fadd": "add", "fsub": "sub", "fmul": "OPMUL", "fdiv": "OPDIV", "fsubr": "subr", "fdivr": "divr"}
 # fcom* + fnstsw ax + test ah, MASK + jcc: (mask, jcc) -> the IL condition of `st0 cmp operand`
 # (C0 = st0 < x, C3 = st0 == x; C2 = unordered)
@@ -4196,8 +4196,15 @@ class Lifter:
         n = "%s:1004" % self.var_read(k, "ecx")
         self.note_aggregate(k, ("edi",), n, unit)
         c = self.consts.get(n.rsplit(":", 1)[0])
-        if c and c > 0:
-            n, unit = "%d:1004" % (c * unit), 1
+        nb = self.var_tail(k, unit, c, kind="stos")
+        if nb is not None:
+            n, unit = nb, 1
+        elif c and c > 0:
+            extra = 0
+            if unit == 4 and k + 1 < len(self.ins) and self.ins[k + 1].mnemonic == "stosb":
+                extra = 1
+                self.skip.add(k + 1)
+            n, unit = "%d:1004" % (c * unit + extra), 1
         if unit > 1:
             t = self.temp()
             self.emit(k, "shl", [t], [n, "2:1004"])
@@ -4276,8 +4283,8 @@ class Lifter:
             return (d, r)
         return None
 
-    def var_tail(self, k, unit, c):
-        """cl's memcpy of a variable byte count n: `shr ecx, 2; rep movsd; [mov ecx, n;] and ecx, 3; rep movsb`
+    def var_tail(self, k, unit, c, kind="mov"):
+        """cl's memcpy/memset of a variable byte count n: `shr ecx, 2; rep movsd/stosd; [mov ecx, n;] and ecx, 3; rep movsb/stosb`
         (ecx = n both times). -> n's IL token, the tail in self.skip; None when it is not that shape."""
         if unit != 4 or c:
             return None
@@ -4285,14 +4292,16 @@ class Lifter:
         if ds is None or self.ins[ds].mnemonic != "shr" or self.ins[ds].op_str != "ecx, 2":
             return None
         root = self.copy_root(ds, "ecx")
+        tail_mn = "stosb" if kind == "stos" else "movsb"
         for j in range(k + 1, min(k + 4, len(self.ins))):
             i = self.ins[j]
             if i.mnemonic == "and" and i.op_str == "ecx, 3":
                 nx = self.ins[j + 1] if j + 1 < len(self.ins) else None
                 if root is None or self.copy_root(j, "ecx") != root or nx is None or \
-                        "movsb" not in nx.mnemonic + " " + nx.op_str:
+                        tail_mn not in nx.mnemonic + " " + nx.op_str:
                     return None
-                if any("esi" in self.regs(self.ins[x])[1] or "edi" in self.regs(self.ins[x])[1]
+                if any(("esi" if kind == "mov" else "eax") in self.regs(self.ins[x])[1] or
+                       "edi" in self.regs(self.ins[x])[1]
                        for x in range(k + 1, j)):
                     return None
                 self.skip.update(range(k + 1, j + 2))

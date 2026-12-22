@@ -172,6 +172,8 @@ pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
                 ((v[0], v[1]), v[2])
             }).collect(),
             p5: req["p5"].as_bool().unwrap_or(false),
+            p5_paren: req["p5_paren"].as_i64().unwrap_or(0x263),
+            p5_opmax: req["p5_opmax"].as_i64().unwrap_or(0x246),
             cycles: req["cycles"].as_bool().unwrap_or(true),
             cost,
             hwt: ints(req.get("hwt")),

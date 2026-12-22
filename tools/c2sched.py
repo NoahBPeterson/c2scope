@@ -44,6 +44,11 @@ HOOKS = c2trace.c2build.hooks("sched", HOOKS)    # another c2 build: its own tab
 # SchSelectInstrs' own argument (logged at its entry) instead of a global (the Xbox 360 back end).
 READY = c2trace.c2build.get("sched_ready")
 CYC_ENTRY = bool(c2trace.c2build.get("sched_cyc_entry"))
+PACKED_FLAGS = bool(c2trace.c2build.get("sched_packed_flags"))
+_P5_OPS = c2trace.c2build.get("sched_p5_ops") or {}
+P5_PAREN = int(_P5_OPS.get("paren", "263"), 16)
+P5_OPMAX = int(_P5_OPS.get("opmax", "246"), 16)
+G6_CFG = c2trace.c2build.get("sched_g6")
 
 
 def parse(log, funcpat):
@@ -92,7 +97,8 @@ def parse(log, funcpat):
             edges = pend_edges or []
             if pend_marks:
                 edges = [(a, b, lat, typ, plat, pend_marks.get((a, b), eb)) for a, b, lat, typ, plat, eb in edges]
-            region = dict(nodes={}, issue=[], ready=[], events=[], edges=edges)
+            cpu = int(v[1], 16) if len(v) >= 2 and v[1] != "?" else None
+            region = dict(nodes={}, issue=[], ready=[], events=[], edges=edges, cpu=cpu)
             sel_cyc = None                                    # (a stale cycle of the last region otherwise)
             pend_edges = pend_marks = None
             cur[3].append(region)
@@ -110,8 +116,10 @@ def parse(log, funcpat):
             region["events"].append(("add", t))
         elif hk == 2 and region is not None:
             t, prio, hl, pn, fl, est, cyc, lu, op = [int(x, 16) if x != "?" else 0 for x in v[:9]]
+            fl_v = (fl >> 6) & 0xf if PACKED_FLAGS else (fl & 0xff)
+            unit_v = (lu >> 8) & 7 if PACKED_FLAGS else (lu >> 16)
             region["nodes"][t] = dict(prio=prio, ht=hl & 0xffff, lex=hl >> 16, ns=pn >> 16, np=pn & 0xffff,
-                                      fl=fl & 0xff, est=est, rdy=cyc, lat=lu & 0xff, unit=lu >> 16, op=op)
+                                      fl=fl_v, est=est, rdy=cyc, lat=lu & 0xff, unit=unit_v, op=op)
             if len(v) >= 12:      # optional (15.00 table): tuple kind/type word, kind words of the first two sources
                 region["nodes"][t]["x"] = [int(x, 16) if x != "?" else 0 for x in v[9:12]]
             region["ready"].append(t)
@@ -177,21 +185,28 @@ def _sh(x, n):
     return x << n if n >= 0 else x >> -n
 
 
+def _region_cfg(r):
+    if G6_CFG and r.get("cpu") == 6:
+        return tuple(G6_CFG["hwt"]), G6_CFG.get("model", ""), bool(G6_CFG.get("p6_slots"))
+    return HWT, c2trace.c2build.get("sched_model") or "", bool(c2trace.c2build.get("sched_p6_slots"))
+
+
 def verify(funcs, verbose=False):
     """Check sched.md rules 5 (height), 6 (static priority) and 7 (selection) against every scheduled region."""
     np_ = nbad_p = nsel = nbad_sel = nbad_noest = 0
     for name, pre, post, regions in funcs:
         txt = instr_text(pre, regions)
         for k, r in enumerate(regions):
+            w = _region_cfg(r)[0]
             N = r["nodes"]
             for t, n in N.items():
                 if not t:
                     continue
                 fl = n["fl"]
-                want = (_sh(fl >> 1 & 1, HWT[0]) + _sh(n["ht"], HWT[1]) + _sh(n["ns"], HWT[2]) + _sh(fl & 1, HWT[3])
-                        + _sh(fl >> 2 & 1, HWT[5]))
+                want = (_sh(fl >> 1 & 1, w[0]) + _sh(n["ht"], w[1]) + _sh(n["ns"], w[2]) + _sh(fl & 1, w[3])
+                        + _sh(fl >> 2 & 1, w[5]))
                 np_ += 1
-                if n["prio"] not in (want, want + (1 << HWT[6])):
+                if n["prio"] not in (want, want + (1 << w[6])):
                     nbad_p += 1
                     if verbose:
                         print("PRIO %s r%d lex %d: %x want %x  %s" % (name, k, n["lex"], n["prio"], want,
@@ -269,11 +284,17 @@ def op_cost(op):
 
 
 def simulate_check(funcs, verbose=False):
-    if c2trace.c2build.get("sched_model") == "p5":
-        return simulate_p5(funcs, verbose)
     if c2trace.c2build.get("sched_model") == "xenon":
         return simulate_xenon(funcs, verbose)
-    return simulate_p6(funcs, verbose)
+    hit = tot = 0
+    for name, pre, post, regions in funcs:
+        for k, r in enumerate(regions):
+            _, model, slot_ready = _region_cfg(r)
+            fn = _simulate_region_p5 if model == "p5" else (lambda nm, rk, rg, v: _simulate_region_p6(nm, rk, rg, slot_ready, v))
+            a, b = fn(name, k, r, verbose)
+            hit += a
+            tot += b
+    return hit, tot
 
 
 class Xenon:
@@ -445,6 +466,16 @@ def _p5_pairable(f, s):
 
 
 def simulate_p5(funcs, verbose=False):
+    n = bad = 0
+    for name, pre, post, regions in funcs:
+        for k, r in enumerate(regions):
+            a, b = _simulate_region_p5(name, k, r, verbose)
+            n += b
+            bad += b - a
+    return n - bad, n
+
+
+def _simulate_region_p5(name, k, r, verbose=False):
     """Table key sched_model "p5" (13.00.9044; port-1300.md): SchSelectInstrs 0x10715a7c with the Pentium unit
     model. Each cycle fills up to 2 issue slots; for each slot the ready list is walked in (prio desc, lex asc)
     order and the first node that passes these tests is taken (the walk stops at the region's exit node):
@@ -466,8 +497,8 @@ def simulate_p5(funcs, verbose=False):
     the cycle's entry and exit probes (the entry re-sort 15c7d re-adds the whole list), so a first add is placed by
     whether slot 1's node is one of its non-breakable predecessors, not by its position in the log."""
     n = bad = 0
-    for name, pre, post, regions in funcs:
-        for k, r in enumerate(regions):
+    if True:
+        if True:
             N = r["nodes"]
             preds = {}
             for a, b, lat, typ, plat, eb in r["edges"]:
@@ -521,7 +552,7 @@ def simulate_p5(funcs, verbose=False):
 
                     def badfp(x):
                         if last is None or not (N[last]["op"] == 0x5f or
-                                                (N[last]["op"] == 0x263 and N[last]["x"][2] == 0x5f)):
+                                                (N[last]["op"] == P5_PAREN and N[last]["x"][2] == 0x5f)):
                             return False
                         if not (1 << (N[x]["x"][0] >> 28) & 0xe):
                             return False
@@ -554,7 +585,7 @@ def simulate_p5(funcs, verbose=False):
                         ready.update(after0)     # slot 0's issue walk added these: slot 1 (or the next cycle) sees them
                 ready.update(after1)             # slot 1's issue walk added these: the next cycle sees them
                 for t, u in units:
-                    if 0 < N[t]["op"] < 0x246:
+                    if 0 < N[t]["op"] < P5_OPMAX:
                         busy[u] = max(busy[u], 0) + op_cost(N[t]["op"])[1]
                         if N[t]["op"] == 0x46:
                             fdiv = 2
@@ -564,12 +595,23 @@ def simulate_p5(funcs, verbose=False):
 
 
 def simulate_p6(funcs, verbose=False):
+    slot_ready = c2trace.c2build.get("sched_p6_slots")
+    n = bad = 0
+    for name, pre, post, regions in funcs:
+        for k, r in enumerate(regions):
+            a, b = _simulate_region_p6(name, k, r, slot_ready, verbose)
+            n += b
+            bad += b - a
+    return n - bad, n
+
+
+def _simulate_region_p6(name, k, r, slot_ready=None, verbose=False):
     """Replay each region's picks with SchSelectInstrs' unit model: 4 units, each takes one instruction per
     cycle while its busy counter is below 3; an issue adds the op's cost to its unit's counter, every cycle
     subtracts 1; a node is eligible once its est <= cycle + max(busy, 0). Units >= 4 mean 'any' (unit 0)."""
     n = bad = 0
-    for name, pre, post, regions in funcs:
-        for k, r in enumerate(regions):
+    if True:
+        if True:
             N = r["nodes"]
             # cl 15.00 only (table key sched_delay_cmp = [cmp, test, jcc opcodes]): SchmdShouldDelayCmp keeps a
             # cmp/test whose single successor is a jcc out of the pick while that jcc has another unissued
@@ -600,7 +642,6 @@ def simulate_p6(funcs, verbose=False):
             # non-breakable predecessors (the edge marks of hook 6). (2) The busy counters change only after the
             # cycle (SchSchedGraph adds the issued nodes' costs once SchSelectInstrs returns, 1075f768), so every
             # slot of a cycle tests the counters the cycle began with.
-            slot_ready = c2trace.c2build.get("sched_p6_slots")
             spreds, added, pending = {}, set(), []
             for ea, eb_, _lat, _typ, _plat, mark in r["edges"] if slot_ready else ():
                 spreds.setdefault(eb_, set()).add((ea, mark & 0x1f))
@@ -718,7 +759,8 @@ def run_rust(a, log=None):
             json.dump(dict(cost=[list(r) for r in (_COST or [])] if a.verify else [], hwt=list(HWT),
                            delay_cmp=[int(x, 16) for x in c2trace.c2build.get("sched_delay_cmp", [])],
                            model=c2trace.c2build.get("sched_model") or "", ready=READY, cyc_entry=CYC_ENTRY,
-                           p6_slots=bool(c2trace.c2build.get("sched_p6_slots"))), fp)
+                           p6_slots=bool(c2trace.c2build.get("sched_p6_slots")),
+                           packed_flags=PACKED_FLAGS, p5_paren=P5_PAREN, p5_opmax=P5_OPMAX, g6=G6_CFG), fp)
         tmp.append(pp)
         argv = ["sched", "log", path, "--params", pp, "--func", a.func]
         argv += ["--verify"] if a.verify else []
