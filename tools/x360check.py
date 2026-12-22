@@ -22,7 +22,8 @@ import os, re, struct, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import ppcvmx
+import ppcvmx, updatecheck
+updatecheck.at_start()
 XBOX_BUILDS = {"15.00.8153-xbox360": ("15.00.8153", "xbox360", "8153", "xenon"),
                "14.00.6251-xbox360": ("14.00.6251", "6251", "xbox360-6251", "xenon-6251", "xdk6274")}
 if "--c2" in sys.argv[:-1]:                             # --c2 BUILD: c2build would take it too; one of the Xbox builds

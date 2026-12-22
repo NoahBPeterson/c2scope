@@ -71,6 +71,10 @@ packer, and docs/c2/port-1700.md lists which tools run there. For 9044, docs/c2/
 work) and VC7.1's link.exe in `extra/`, then `uv run tools/c2build.py setup --c2 9466 --from STAGE`
 (docs/c2/port-1300-9466.md section 10; /LTCG needs VC7.0's own linker). `tools/c2build.py` explains where it looks for each toolchain.
 
+Updating: the tools say on stderr when your checkout is behind, by how many commits, and what to run. They ask GitHub at
+most once a day (`git ls-remote` / `git fetch` of this public repository; nothing about you or your project is sent) and
+never update anything themselves. `uv run tools/updatecheck.py` asks now; `C2SCOPE_NO_UPDATE_CHECK=1` turns it off.
+
 Coding agents: read `AGENTS.md` first (which tool for which symptom, and the rules that avoid wrong answers).
 
 The decompiled VS2005 toolchain that `chk.py`, `ltcg.py`, `c2judge.py` and `c2fltcg.py` build is a separate

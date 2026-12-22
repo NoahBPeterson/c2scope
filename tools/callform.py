@@ -39,7 +39,8 @@ note, and a mangled destructor (`??1...`) is never an artifact -- it is a findin
 """
 import argparse, collections, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import jumptables
+import jumptables, updatecheck
+updatecheck.at_start()
 
 LINE = re.compile(r"^\s*(?:[0-9a-f]{8,16}|\+?0x[0-9a-f]+):?\s+([a-z][a-z0-9]*)\s*(.*)$", re.I)
 REG = r"(?:[re](?:ax|bx|cx|dx|si|di|bp|sp)|r(?:[0-9]|1[0-5])[dwb]?)"

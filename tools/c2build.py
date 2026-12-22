@@ -99,6 +99,11 @@ def _argv():
 
 
 _argv()
+try:                            # a note on stderr when this checkout is behind the published one (at most hourly)
+    import updatecheck
+    updatecheck.at_start()
+except ImportError:             # tools copied elsewhere without it
+    pass
 
 
 def name():

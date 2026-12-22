@@ -28,6 +28,9 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
   a large unit traces about as fast as a small one. `C2TRACE_FUNC=PAT` picks another function; `C2TRACE_FUNC=` (empty)
   logs every function (not symkeys: there, leave `--func` out).
 - Compiles are cached by content (source, includes, flags, compiler build). `CCACHE=0` bypasses the cache.
+- A tool prints `c2scope: this checkout is N commits behind the published version` on stderr when it is (GitHub is asked
+  at most once a day, the note comes at most once an hour): tell your user, with the commands under it. Update between
+  runs, not in the middle of one. `uv run tools/updatecheck.py` asks now; `C2SCOPE_NO_UPDATE_CHECK=1` turns it off.
 - Changed a tool? `uv run python tests/run_tests.py --changed` runs the tests your edit can reach, `--only NAME` the
   named ones; the full suite (no option; about 5 minutes for 14.00 on a 10-core laptop, half the cores used) before a
   push. One suite runs at a time per machine: a second one waits. `C2_BUILD=...` picks the build, as for the tools.

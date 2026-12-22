@@ -8,6 +8,7 @@ wrong (another c2.dll, a wine problem) or a tool regressed.
 """
 import io
 import json, os, re, subprocess, sys, tempfile
+os.environ["C2SCOPE_NO_UPDATE_CHECK"] = "1"         # its note on stderr would be in outputs the tests compare
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(HERE, "tests", "data", "eh_helpers.cpp")
 FLAGS = ["--", "/TP", "/MT", "/GS", "/EHsc", "/Gy"]
