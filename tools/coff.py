@@ -69,7 +69,7 @@ def is_object(path):
 
 class Object:
     """An x86 or AMD64 object: `arch`, `sections` (parse_coff's), `functions` [(name, section index, offset, size)]
-    without EH funclets, `target(section, relocation)`."""
+    without EH funclets, `target(section, relocation)`, `cold(name)` (a function's cold parts)."""
 
     def __init__(self, path):
         with open(path, "rb") as f:
@@ -82,13 +82,17 @@ class Object:
         self.arch, self.sizes = MACHINES[mach], _SIZES[mach]
         self.sections, _syms, self.names = parse_coff(path)
         self.where = {}                         # symbol index -> (section index or None, value)
+        self.owner = {}                         # COMDAT section -> the section it is associated with
         starts, i = [], 0
         while i < nsym:
             val, sec, typ, cls, naux = struct.unpack_from("<IhHBB", b, symoff + i * 18 + 8)
             self.where[i] = (sec - 1 if sec > 0 else None, val)
             if sec > 0 and cls in (2, 3) and typ & 0x20 and self.sections[sec - 1]["code"]:
                 starts.append((sec - 1, val, self.names[i]))
+            if sec > 0 and cls == 3 and naux and val == 0 and not typ and b[symoff + (i + 1) * 18 + 14] == 5:
+                self.owner[sec - 1] = struct.unpack_from("<H", b, symoff + (i + 1) * 18 + 12)[0] - 1
             i += 1 + naux
+        self.starts = starts
         self.functions = []
         for si, off, name in starts:
             end = min([o for s, o, _n in starts if s == si and o > off] or [len(self.sections[si]["data"])])
@@ -102,3 +106,56 @@ class Object:
         add = int.from_bytes(self.sections[si]["data"][off:off + n], "little", signed=True)
         sec, val = self.where.get(sym, (None, 0))
         return sec, val + add
+
+    def refs(self, si, lo, hi):
+        """[(section index, offset)] of the code in other sections that sections[si][lo:hi] refers to without naming a
+        function: jumps and jump table entries across a split function's parts."""
+        fn = {(s, o) for s, o, _n in self.starts}
+        out = []
+        for r in self.sections[si]["relocs"]:
+            if lo <= r[0] < hi:
+                s, o = self.target(si, r)
+                if s is not None and s != si and self.sections[s]["code"] and (s, o) not in fn:
+                    out.append((s, o))
+        return out
+
+    def cold(self, name):
+        """([(section index, start, end)], [warning]) of the function's code outside its own section: the cold part of
+        a profile-split function. cl puts it into a section `.text$zy`, a COMDAT associated with the function's own
+        (/Gy), without a symbol: only the jumps (and jump table entries) between the parts lead there. Without /Gy the
+        functions of an object share one: a part then goes from the first place its function reaches to the next
+        function's, and is left out with a warning when the functions' places are mixed."""
+        def of(fsec, off, size):
+            """{section: offsets reached} from one function, through its cold parts"""
+            got, todo = {}, self.refs(fsec, off, off + size)
+            while todo:
+                s, o = todo.pop()
+                if s == fsec or self.sections[s]["name"].startswith(".text$x") or any(fs == s for fs, _o, _n in self.starts):
+                    continue                    # a funclet, or another function's own code
+                new = s not in got
+                got.setdefault(s, set()).add(o)
+                if new and self.owner.get(s) == fsec:       # all of it is this function's
+                    todo += self.refs(s, 0, len(self.sections[s]["data"]))
+            return got
+        _n, si, off, size = next(f for f in self.functions if f[0] == name)
+        out, warn, others = [], [], None
+        for s, at in sorted(of(si, off, size).items()):
+            end = len(self.sections[s]["data"])
+            if self.owner.get(s) == si:
+                out.append((s, 0, end))
+                continue
+            if others is None:
+                others = [of(*f[1:]) for f in self.functions if f[0] != name]
+            rest = [g[s] for g in others if s in g]
+            lo, hi = min(at), min([min(g) for g in rest if min(g) > min(at)] or [end])
+            if any(max(g) > lo and min(g) < lo for g in rest) or max(at) >= hi:
+                warn.append("the cold part of %s in section %d (%s) is mixed with other functions' and not read"
+                            % (name, s + 1, self.sections[s]["name"]))
+            else:
+                out.append((s, 0 if not any(min(g) < lo for g in rest) else lo, hi))
+        for s, o in self.owner.items():
+            if o == si and self.sections[s]["code"] and s not in [x[0] for x in out] and self.sections[s]["data"] and \
+                    not self.sections[s]["name"].startswith(".text$x"):
+                warn.append("section %d (%s, %d bytes) belongs to %s and nothing jumps there: not read"
+                            % (s + 1, self.sections[s]["name"], len(self.sections[s]["data"]), name))
+        return out, warn

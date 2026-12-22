@@ -13,12 +13,17 @@ The Mount & Blade decompilation (cl 13.10.3052) tried it on ten of its near miss
 on 2026-12-21: jump targets compared by the instruction they land on, a biased loop pointer read as a wrong constant,
 and no way to give it an object file. Section 4 has the ten rows before and after.
 
+The MSVC-2012-Decomp project (cl 17.00 x86, c2.dll) reported on 2026-12-21, from its work on LgoEvaluateZero, that the cold
+part of a profile-split function was not read, that the `structure` text gave the wrong reason, and that one row says
+little about a big switch; its own one-off cut that function into cases. Sections 1.1 and 1.2 are the result.
+
 ```sh
 uv run tools/neartriage.py orig.s my.s                         # one function, both in orig.s form
 uv run tools/neartriage.py orig.s build/f.asm --func F          # the draft as a /FAsc listing (code bytes)
 uv run tools/neartriage.py orig.s build/f.obj --func F          # the draft as a COFF object, no listing needed
 uv run tools/neartriage.py --image GAME.exe --va 0x4c25e0 --size 412 build/f.asm
 uv run tools/neartriage.py orig.s my.s --src f.cpp --func F -- /O2 /MD /Gy   # fill the next-step command in
+uv run tools/neartriage.py orig.s build/f.obj --func F --by-case --image GAME.exe        # one row per switch case (1.2)
 uv run tools/neartriage.py batch DIR | MANIFEST.jsonl [--rows] [-v] [--json OUT]
 uv run tools/neartriage.py perturb orig.s KIND [--seed S] [-o OUT.s]       # a synthetic near miss of a known class
 uv run tools/neartriage.py --c2 13.10 ...                       # any build; x64: --c2 17.00
@@ -39,14 +44,14 @@ other than 14.00 it carries `--c2 BUILD`.
 ## 1. Input
 
 - The original: an orig.s (`VA mnemonic operands`, capstone style, or `+0xOFF mnemonic operands`), or
-  `--image EXE --va VA --size N` (read with pefile, disassembled with capstone, jump tables cut off the code as
-  `c2judge.orig_listing` does).
+  `--image EXE --va VA --size N` (read with pefile, disassembled with capstone, jump tables taken out as
+  `c2judge.orig_listing` does; `--cold VA:SIZE[,VA:SIZE]` names the function's parts elsewhere in the image).
 - The draft: the same orig.s form (`my.s`), our /FAsc listing, or a COFF object. A listing needs its code bytes (`/FAsc`, not
   `/FAs`): they are decoded with capstone, so both sides are compared in one spelling. `--func` picks the PROC; by
   default the one whose name holds the original's address (`FUN_005c50b0`), else the largest (`FUN_<address>` before other names that hold it).
 - An object (`.obj`, x86, or x64 with `--c2 17.00`; recognised by its header, not its name) is read with `tools/coff.py`:
   `--func` picks the symbol as it picks a PROC (decorated name, part of one, `Class::method`), the same defaults
-  otherwise. The function ends at the next function symbol or at the first jump table it reads; fields under a
+  otherwise. The function ends at the next function symbol; its jump tables are left out; fields under a
   relocation are masked like a listing's symbols, a tail jump goes outside the function. /GL and /bigobj objects are
   refused with a message.
 - The original may be a listing or an object too (say, another build's): `--func` then names the function on both sides.
@@ -56,6 +61,45 @@ other than 14.00 it carries `--c2 BUILD`.
   it: M&B's globals reach 0x8f00000. `bdiff` still counts those), call targets `T`, jump targets `L` (compared by
   place, section 3), alignment pads one `npad`. The row's `bdiff` is tsweep's.
 
+### 1.1 Jump tables and split functions
+
+A profile (or c2force's `counts` / `layout` lines) splits a function: the hot part, its jump tables, and a cold part
+elsewhere. All of it is compared **[C]**:
+
+- An orig.s. A jump table read as code gives garbage rows. `tools/jumptables.py` finds each table from the instructions
+  that read it (the indirect jump, the byte index table's `movzx`, the bounds check for the length; x64: the image-relative
+  forms) and leaves out its bytes, no more. Code behind a table stays when it belongs to the function: a jump leads there, or,
+  where the table's entries are not known, two jumps lead back. Anything else is taken for the next function of a listing
+  that is too long (M&B 0x4b9110) and left out; the row then has a `note:` with the number of rows, and bdiff's users a
+  warning. A switch without a bounds check (`__assume(0)`) leaves the table's end unknown: its rows are left out up to the
+  first place the code jumps to, and the note says so. `#table ADDR T1 T2 ..` and `#btable ADDR B1 B2 ..` lines state the
+  tables; the listing must then not have their bytes.
+- A /FAsc listing. The cold part follows the tables inside the PROC, with offsets from 0 again. Its rows get addresses behind
+  the hot part, and jumps between the parts their targets. EH funclets restart the same way but no jump reaches them.
+- An object. The cold part is a section `.text$zy`, a COMDAT associated with the function's own; no symbol names it
+  (`coff.Object.cold`). Without /Gy the functions share one: the jumps into it say where each function's part starts. When that
+  is not clear, or nothing leads to an associated section, a `note:` says what is not read.
+
+### 1.2 By case (`--by-case`)
+
+A switch with 40 cases seldom has them in the original's order, and one alignment then pairs little. `--by-case` reads both
+sides as control flow and compares one row per case:
+
+- The switches come from the indirect jumps (1.1), the cases from the tables' contents: an object and a listing have them,
+  an orig.s needs `#table` / `#btable` lines or `--image EXE` next to it (the tables are read at the addresses the code
+  names). Several switches are paired by the case values they share.
+- A row is a set of values that go to one place on each side (`case 4,6`), `default`, or `outside`: everything else. Its
+  blocks come in walk order: jumps followed, pads dropped, each jcc in one polarity (`jne` as `je` with its arms
+  exchanged). What most cases reach (more than two thirds of a switch's targets) is the code behind the switch and is in
+  `outside`. A case that goes on into another case ends there when both sides do so; otherwise both are walked through.
+- The table is one line per row, then `batch`'s summary and the next command per class; `-v` prints the details, `--json` both.
+- Notes name what is not compared: a switch of one side only, a table that is not known, cases that only leave the switch,
+  instructions no path reaches.
+
+Limits: a jump the walk writes where it meets code it had written is `block-order`, never `count`. A row that matches but
+leaves to another place than the original's is `block-order`; the place is compared by the next six mnemonics only. `bdiff`
+of a row is that of the rewritten blocks, so the rows do not add up to the function's.
+
 ## 2. The classes
 
 One class per row: the first of this list that the row has, in the order AGENTS.md "Workflow for one function"
@@ -64,7 +108,7 @@ works on a function (instructions first, then registers, scratch, operand and is
 | class | what the two listings show | next |
 |---|---|---|
 | `match` | nothing bdiff counts | |
-| `structure` | over 40% of the instructions on one side only (or under half paired): another statement or function, not a near miss | `lift.py SRC --func F --asm-vs orig.s` (what the original computes), `judge.py --listing` (equivalent?) |
+| `structure` | over 40% of the instructions on one side only, or under half paired in order: another statement or function, not a near miss. The detail line says which test it was, with its numbers; in the second case most instructions may stand elsewhere on the other side (blocks in another order: try `--by-case`) | `lift.py SRC --func F --asm-vs orig.s` (what the original computes), `judge.py --listing` (equivalent?) |
 | `calls` | the call census differs: a call more or fewer, or one through another dispatch form (direct, `[reg+N]`, register, global) | `callform.py orig.s my.s --targets` |
 | `tail-merge` | a run of 2+ instructions ending in `ret` / `jmp` on one side only that also stands elsewhere on that side: a tail copied where the other side jumps to it | `c2trace.py merges SRC --func F --pairs`, then `c2force --derive flow` |
 | `saved-set` | only `push` / `pop` of callee-saved registers on one side: one saved register more or fewer | `icount.py`; `c2trace.py regs` (which value took it) |
@@ -147,7 +191,8 @@ Rules that keep renames apart from reversals (each found on a real row; the synt
 
 The object reader gives the /FAsc reader's instructions and jump targets on all 4,127 functions compared (13.10.3052
 824, 13 with jump tables; 15.00 2,404; 17.00 x64 899), up to the EH funclets a listing keeps in the PROC (67) and
-tail jumps, which the listing reader takes for a jump to the next instruction.
+tail jumps, which the listing reader took for a jump to the next instruction (neartriage since reads them as leaving the
+function).
 
 Mount & Blade's ten rows (13.10.3052):
 
@@ -238,6 +283,32 @@ shape once addresses are masked (`push X; call F` both) stays `block-order`: an 
 The oracle abstains on mixed differences (6% of the pairs), and permutations of the source seldom give a pure register
 difference on this compiler (about 20 rows a seed): the register classes rest on the sets above.
 
+### 4.2 Split functions (2026-12-21)
+
+LgoEvaluateZero (0x1006d150, cl 17.00 x86; the original has 3,354 instructions, 1,424 before its table) **[C]**:
+
+| pair | before | after |
+|---|---|---|
+| the original against itself | match, n 1422/1422 | match, n 3353/3353 |
+| against the object of a split build | structure, n 1422/1404 | calls, n 3353/3442 |
+| against the same build's listing | structure, n 1422/3442 | calls, n 3353/3442 |
+| that listing against that object | - | match, n 3442/3442 |
+
+By case, on their best build: 41 rows, count 18, slots 8, issue-order 5, block-order 3, calls 3, match 2, structure 1,
+tail-merge 1, and 2 cases that only leave the switch. Their own cut of the same pair, written for this function alone, has 43
+rows: count 18, slots 8, issue-order 5, block-order 3, calls 4, match 4, structure 1; its 2 more matches are those 2 cases.
+Two rows read differently: a copied tail is `tail-merge` here and `count` there, and case 318 goes on into another case on
+both sides, so it ends there here (`count`) and takes that case's calls along there (`calls`).
+
+Existing rows: 6,392 orig.s files are read as before except the two of that function and two listings that start at
+address 0, where a member offset was taken for a table (15 of 1,696 and 4 of 1,491 instructions read). 2,981 x86 listing /
+original pairs (Spore, M&B, Fallout 3) keep bdiff, rdiff and class; regdiff drops on 5 of them, by the 9 or 16 table rows it
+counted. On x64 a jump's target was never found in an image above 4 GB, so 884 Fallout 4 pairs changed in class 100 times:
+80 went from `block-order` to `match` (all of them byte matches) and 20 to `block-order`, and 15 bdiffs rose by 1 or 2; the
+two read by hand (0x140480c70, 0x14035d330) are the 1 and 2 bytes their forced builds were known to differ in.
+656 functions of c2.dll and c1xx.dll with a table, listed 3,000 bytes too far, keep no row of the next function.
+tests/oddsyntax seed 9 (17.00 x64 and x86, 13.10.3052; 17,586 pairs of objects): no verdict changed.
+
 ## 5. Limits
 
 - Two loads exchanged around an equality compare in different places (`mov ecx, [rdi]; cmp [rsp+80], ecx` against
@@ -269,7 +340,8 @@ difference on this compiler (about 20 rows a seed): the register classes rest on
 - `tests/run_tests.py` `neartriage_tests`: a synthetic 37-instruction function against hand-made drafts, one per
   class, every perturbation kind, a /FAsc listing and a batch manifest; Mount & Blade's three points on hand-made
   functions and x86 / x64 objects the test writes (no game bytes).
-- `tools/coff.py` `Object`: the object reader (x86 and x64).
+- `tools/coff.py` `Object`: the object reader (x86 and x64), with a function's cold parts.
+- `tools/jumptables.py`: the tables in a listing (shared with tsweep and c2judge); `tools/neartriage_cases.py`: `--by-case`.
 - Batch manifests: JSONL rows `{"name", "orig" | "image" + "va" + "size", "draft", "func"?, "src"?, "flags"?,
   "truth"?}`; `truth` is a class, `class/sub`, or a list of acceptable ones. A directory holds `NAME.orig.s` +
   `NAME.draft.{s,asm,cod,obj}` or `NAME/orig.s` + `NAME/draft.{s,asm,cod,obj}`.

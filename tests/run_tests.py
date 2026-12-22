@@ -1025,6 +1025,75 @@ def operator_def_tests():
 operator_def_tests()
 
 
+def bdiff_table_checks(d):
+    """tsweep's readers on a function with a jump table and a cold part (bdiff_tests; on cl 17.00 x64 x64_table_tests)."""
+    import tsweep
+    # jump tables in the original's listing: their bytes left out, the code behind them kept when it is the function's
+    # (a cold part, MSVC-2012-Decomp's report of 2026-12-21), left out and counted when it is the next function
+    def hot(guard=True, jt=0x1080, bt=0x1088):
+        look = ["401004 cmp ecx, 3", "401007 ja 0x401060"] if guard else []
+        look += (["40100d movzx eax, byte ptr [ecx + 0x%x]" % (0x400000 + bt),
+                  "401014 jmp dword ptr [eax*4 + 0x%x]" % (0x400000 + jt)] if not tsweep.X64 else
+                 ["40100a lea r8, [rip - 0x100d]", "40100d movzx eax, byte ptr [r8 + rcx + 0x%x]" % bt,
+                  "401010 mov edx, dword ptr [r8 + rax*4 + 0x%x]" % jt, "401014 add rdx, r8", "401016 jmp rdx"])
+        return ["401000 push %ssi" % "er"[tsweep.X64]] + look + [
+            "401018 mov eax, 1", "40101d jmp 0x401064", "401020 test edx, edx", "401022 jne 0x401090",
+            "401028 mov eax, 2", "40102d jmp 0x401064", "401060 xor eax, eax", "401064 pop %ssi" % "er"[tsweep.X64],
+            "401065 ret"]
+    data = ["401080 sbb byte ptr [eax], dl", "401082 inc eax", "401083 add byte ptr [eax], ah", "401085 adc byte ptr [eax], al",
+            "401088 add byte ptr [ecx], al", "40108a add dword ptr [eax], eax"]
+    cold = ["401090 mov eax, dword ptr [edx + 4]", "401093 jmp 0x40102d"]
+    nxt = ["4010a0 push ebx", "4010a1 mov ebx, ecx", "4010a3 call 0x402000", "4010a8 pop ebx", "4010a9 ret"]
+
+    def rd(lines, name="t.s"):
+        q = os.path.join(d, name)
+        open(q, "w").write("\n".join(lines) + "\n")
+        return tsweep._orig_instrs(q)
+    h = hot()
+    whole = rd(h + data + cold)
+    check("orig.s: a jump table and its byte table are left out, the cold part behind them stays",
+          (len(whole), whole.addrs[-2:], whole.dropped, len(whole.decoded)), (len(h) + 2, [0x401090, 0x401093], None, len(h) + 2))
+    check("bdiff: another displacement in the cold part behind a table counts (it was never compared)",
+          tsweep.bdiff(rd(h + data + ["401090 mov eax, dword ptr [edx + 8]"] + cold[1:]), whole), 1)
+    check("orig.s: a listing that has the tables' bytes out already, the cold part far away or directly behind: all of it",
+          (len(rd(h + cold)), len(rd([x.replace("0x401090", "0x702000") for x in h] + ["702000 mov eax, 2", "702005 jmp 0x40102d"]))),
+          (len(h) + 2, len(h) + 2))
+    a, b = rd(h + data + nxt), rd(h + data + cold + ["401098 int3", "401099 int3"] + nxt)
+    check("orig.s: the next function behind the tables is left out and the rows are counted (M&B 0x4b9110)",
+          (len(a), (a.dropped or "")[:30], len(b), (b.dropped or "")[:30]),
+          (len(h), "5 row(s) from 0x4010a0 on, beh", len(h) + 2, "5 row(s) from 0x4010a0 on, beh"))
+    a = rd(hot(False) + data)
+    check("orig.s: a table without a bounds check: its rows are left out, the note says that its end is not known",
+          (len(a), "end is not known" in (a.dropped or "")), (len(hot(False)), True))
+    a = rd(["0 push esi", "1 movzx eax, byte ptr [ecx + 0xa]", "5 test eax, eax", "7 je 0xe", "a mov eax, 1", "f ret"])
+    check("orig.s: a byte field whose offset falls into a listing from address 0 is no byte table", len(a), 6)
+    if not tsweep.X64:
+        import jumptables as J
+        rows = lambda t: [(int(x.split()[0], 16), x.split()[1], x.split(None, 2)[2] if len(x.split()) > 2 else "") for x in t]
+        u, = J.uses(rows(["401000 lea eax, [ecx - 0x64]", "401003 cmp eax, 5", "401006 ja 0x401090", "401008 jmp dword ptr [ecx*4 + 0x400f00]"]))
+        v, = J.uses(rows(["401000 add eax, -4", "401003 cmp eax, 0x10", "401006 jbe 0x401010", "40100a ret", "401010 xor ecx, ecx",
+                          "401012 mov cl, byte ptr [eax + 0x401080]", "401018 jmp dword ptr [ecx*4 + 0x401070]"]))
+        w, = J.uses(rows(["401000 mov eax, 3", "401005 cmp edx, eax", "401007 ja 0x401040", "401009 jmp dword ptr [edx*4 + 0x401050]"]))
+        check("jump tables: indexed by the unreduced value; a jbe guard and `mov cl` byte table; a bound in a register",
+              [(x.n, x.first, x.bias, x.default, x.bt) for x in (u, v, w)],
+              [(6, 100, 0, 0x401090, None), (17, 0, 4, 0x40100a, 0x401080), (4, 0, 0, 0x401040, None)])
+    # our own listing of a split function: the cold part's offsets start again behind the hot part
+    cl_ = os.path.join(d, "cold.asm")
+    open(cl_, "w").write(
+        "_c\tPROC\n  00000\t85 c9\t\t test\t ecx, ecx\n  00002\t0f 85 00 00 00\n\t00\t\t jne\t $LN9@c\n"
+        "  00008\t33 c0\t\t xor\t eax, eax\n$LN3@c:\n  0000a\tc3\t\t ret\t 0\n  0000b\t90\t\t npad\t 1\n"
+        "  0000c\t0a 00 00 00\t DD\t $LN3@c\n$LN9@c:\n"
+        "  00000\t8b 42 04\t mov\t eax, DWORD PTR [edx+4]\n  00003\te9 00 00 00 00\t jmp\t $LN3@c\n_c\tENDP\n")
+    o = lambda t="0x401040", back="0x40100a": rd(["401000 test ecx, ecx", "401002 jne " + t, "401008 xor eax, eax", "40100a ret",
+                                                  "401040 mov eax, dword ptr [%sdx + 4]" % "er"[tsweep.X64], "401043 jmp " + back])
+    L = tsweep.listing_instrs(cl_, "_c")
+    check("listing: a cold part gets addresses behind the hot part and its jumps their targets",
+          (L.cold, L.addrs[-2:], L.decoded[1][1], L.decoded[-1][1]), (6, [0x10, 0x13], "0x10", "0xa"))
+    parts = tsweep._bparts(L, o())
+    check("bdiff: jumps into and out of the cold part are compared by target",
+          (parts["jumps"], tsweep._bparts(L, o("0x401043"))["jumps"], tsweep._bparts(L, o(back="0x401008"))["jumps"]), (0, 1, 1))
+
+
 def bdiff_tests():
     """tsweep.bdiff: displacements and immediates count, relocations / call targets / padding do not (synthetic
     listing); a compile's listing against the linked image of its own object scores 0 (every c2 build)."""
@@ -1075,6 +1144,7 @@ def bdiff_tests():
     check("bdiff: a pad in several jumps (npad 14) is one pad",
           (tsweep.bdiff(tsweep.listing_instrs(pl, "_p"), tsweep.orig_instrs(po)),
            tsweep.regdiff(tsweep.listing_instrs(pl, "_p"), tsweep.orig_instrs(po))), (0, 0))
+    bdiff_table_checks(d)
     # the real thing: cl's listing (relocations unresolved) against the image link makes of the same object
     src = os.path.join(HERE, "tests", "data", "bdiff.c")
     ms = [sys.executable, os.path.join(HERE, "tools", "msvc.py")]
@@ -1322,6 +1392,149 @@ def callform_tests():
     plus = listing("plus.s", ["+0x0000 call qword ptr [rax]", "+0x0005 call [rip -> __imp_TlsGetValue]"])
     check("callform: +0xN listings and a census of one listing",
           ("2 calls, 2 forms" in run(plus), "call [reg] (slot 0)" in run(plus)), (True, True))
+
+
+def neartriage_split_checks(d, emit):
+    """neartriage on a split function: an object's cold part, --by-case (neartriage_tests, x64_table_tests)."""
+    import io, contextlib, struct, coff, neartriage as N
+
+    def name(r):
+        return r["class"] + ("/" + r["sub"] if r.get("sub") else "")
+    # -- MSVC-2012-Decomp's report (2026-12-21) --
+    # an object's cold part: .text$zy, a COMDAT associated with the function's section; no symbol names it
+    def split_obj(path, shared=False, stray=False):
+        """f: test ecx,ecx; jne COLD; xor eax,eax; BACK: ret   COLD: mov eax,1; jmp BACK   (g, h: with shared, two more
+        functions; their cold parts in the same section, not associated). stray: nothing jumps to the cold part."""
+        x64 = N.X64
+        hot = bytes.fromhex("85c9" "0f8500000000" "33c0" "c3")
+        cold = bytes.fromhex("b801000000" "e900000000")
+        if stray:
+            hot = bytes.fromhex("85c9" "7502" "33c0" "c3" "90909090")
+        n = 2 if shared else 1
+        secs = [(b".text", hot, [(4, 2 * k + n + 1, 4 if x64 else 0x14)][:not stray]) for k in range(n)]
+        cb = cold * n
+        secs.append((b".text$zy", cb, [(10 * k + 6, 2 * k + n + 2, 4 if x64 else 0x14) for k in range(n)]))
+        S = lambda name, v, sec, typ, cls_, aux=0: struct.pack("<8sIhHBB", name, v, sec, typ, cls_, aux)
+        syms = b"".join(S(b"f%d" % k, 0, k + 1, 0x20, 2) for k in range(n))
+        syms += S(b"$pad", 0, 1, 0, 3)
+        for k in range(n):
+            syms += S(b"$C%d" % k, 10 * k, n + 1, 0, 6) + S(b"$B%d" % k, 10, k + 1, 0, 6)
+        if not shared:
+            syms += S(b".text$zy", 0, n + 1, 0, 3, 1) + struct.pack("<IHHIHBxxx", len(cb), 1, 0, 0, 1, 5)
+        nsym = len(syms) // 18
+        at = 20 + 40 * len(secs)
+        head, body = b"", b""
+        for name, code, rel in secs:
+            head += struct.pack("<8sIIIIIIHHI", name, 0, 0, len(code), at + len(body), at + len(body) + len(code), 0, len(rel), 0,
+                                0x60001020)
+            body += code + b"".join(struct.pack("<IIH", *r) for r in rel)
+        with open(path, "wb") as f:
+            f.write(struct.pack("<HHIIIHH", 0x8664 if x64 else 0x14c, len(secs), 0, at + len(body), nsym, 0, 0) + head + body +
+                    syms + struct.pack("<I", 4))
+    so = os.path.join(d, "split.obj")
+    split_obj(so)
+    lo = N.read_draft(so, "f0")[0]
+    check("neartriage: an object's cold part (.text$zy, associated) follows the hot part, the jumps between them resolved",
+          ([x[:2] for x in lo.decoded], lo.cold),
+          ([("test", "ecx, ecx"), ("jne", "0x10"), ("xor", "eax, eax"), ("ret", ""), ("mov", "eax, 1"), ("jmp", "0xa")], 4))
+    split_obj(so, shared=True)
+    ob = coff.Object(so)
+    check("neartriage: two functions' cold parts in one section are told apart by the jumps",
+          (ob.cold("f0"), ob.cold("f1")), (([(2, 0, 10)], []), ([(2, 10, 20)], [])))
+    split_obj(so, stray=True)
+    r = N.triage(N.read_draft(so, "f0")[0], N.read_draft(so, "f0")[0])
+    check("neartriage: a section of the function nothing leads to is reported, not left out silently",
+          (len(r["notes"]), "10 bytes) belongs to f0" in r["notes"][0]), (2, True))
+    # which test makes a row `structure`
+    blk = lambda k: ["mov eax, dword ptr [esi + 0x%x]" % (16 * k + 16), "add eax, 0x%x" % (k + 16), "mov dword ptr [edi + 0x%x], eax"
+                     % (16 * k + 16), "test al, 0x%x" % (k + 1)]
+    many = [x for k in range(12) for x in blk(k)]
+    turned = [x for k in reversed(range(12)) for x in blk(k)]
+    asm = lambda t: "".join("%08x  %s\n" % (0x401000 + 4 * k, x) for k, x in enumerate(t))
+
+    def texts(x, y):
+        got = []
+        for t in (x, y):
+            q = os.path.join(d, "st.s")
+            open(q, "w").write(asm(t))
+            got.append(N.read_draft(q)[0])
+        r = N.triage(*got)
+        return r["class"], r["detail"][0]
+    a, b = texts(many + ["ret"], turned + ["ret"]), texts(many + ["ret"], many[:16] + ["ret"])
+    check("neartriage: `structure` names the test that made it: too few pairs in order, or too much on one side",
+          (a[0], a[1].startswith("only ") and "under half" in a[1] and " 0 are on one side only" in a[1], b[0],
+           b[1].startswith("32 instructions on one side only, 65%")), ("structure", True, "structure", True))
+    if not N.X64:
+        q = os.path.join(d, "nt.s")
+        open(q, "w").write(asm(many))
+        run = lambda *w: subprocess.run([sys.executable] + list(w), capture_output=True, text=True,
+                                        env=dict(os.environ, C2_BUILD="17.00-x86"))
+        tl = os.path.dirname(N.__file__)
+        x = run(os.path.join(tl, "neartriage.py"), q, q)
+        y = run("-c", "import sys; sys.path.insert(0, %r); import neartriage" % tl)
+        check("neartriage: no note about events a build has no hooks for; a tool that imports it keeps them",
+              ("match" in x.stdout, x.stderr, "events are not ported" in y.stderr), (True, "", True))
+    # --by-case: the cases of a switch, placed in another order in the draft
+    def sw(order, body, inv=False, table=True, name="sw.s", n=5, lo_=3):
+        """switch (x) { case 3: case 4: case 5: case 6: case 7: default } with a byte table; 4 and 6 share a case"""
+        r = "er"[N.X64]
+        b = [(None, "push", r + "si"), (None, "mov", r + "si, " + r + "cx"), (None, "mov", "eax, dword ptr [%ssi]" % r),
+             (None, "sub", "eax, %d" % lo_), (None, "cmp", "eax, %d" % (n - 1)), (None, "ja", "@D")]
+        b += [(None, "movzx", "ecx, byte ptr [eax + 0x402010]"), (None, "jmp", "dword ptr [ecx*4 + 0x402000]")] if not N.X64 else [
+            (None, "lea", "rdx, [rip - 0x101c]"), (None, "movzx", "ecx, byte ptr [rdx + rax + 0x2010]"),
+            (None, "mov", "eax, dword ptr [rdx + rcx*4 + 0x2000]"), (None, "add", "rax, rdx"), (None, "jmp", "rax")]
+        for k in order:
+            b += [(l,) + tuple((t + " ").split(" ", 1)) for l, t in body[k]]
+        b += [("J", "mov", "dword ptr [%ssi + 8], eax" % r), (None, "pop", r + "si"), (None, "ret", "")]
+        if inv:                                 # case B's branch the other way round, its arms exchanged
+            k = next(k for k, x in enumerate(b) if x[0] == "B")
+            b[k + 1:k + 6] = [(None, "je", "@B2"), (None, "mov", "eax, 0x15"), (None, "jmp", "@J"), ("B2", "mov", "eax, 0x14"),
+                              (None, "jmp", "@J")]
+        lab = {l: 0x401000 + 4 * k for k, (l, _m, _o) in enumerate(b) if l}
+        q = os.path.join(d, name)
+        open(q, "w").write(emit(b) + ("#table 00402000 %08x %08x %08x %08x\n#btable 00402010 0 1 2 1 3\n" % tuple(
+            lab[x] for x in "ABCE") if table else ""))
+        return q
+    r_ = "er"[N.X64]
+    body = {"A": [("A", "mov eax, dword ptr [%ssi + 0x10]" % r_), (None, "add eax, 7"), (None, "jmp @J")],
+            "B": [("B", "test byte ptr [%ssi + 4], 1" % r_), (None, "jne @B2"), (None, "mov eax, 0x14"), (None, "jmp @J"),
+                  ("B2", "mov eax, 0x15"), (None, "jmp @J")],
+            "C": [("C", "mov ecx, dword ptr [%ssi + 0x14]" % r_), (None, "lea eax, [%scx + 2]" % r_), (None, "jmp @J")],
+            "E": [("E", "mov eax, dword ptr [%ssi + 0x18]" % r_), (None, "shl eax, 2"), (None, "ret")],
+            "D": [("D", "xor eax, eax"), (None, "jmp @J")]}
+    other = dict(body, C=[(l, t.replace("ecx", "edx").replace("rcx", "rdx")) for l, t in body["C"]],
+                 A=[(l, t.replace("7", "9")) for l, t in body["A"]])
+    import neartriage_cases as NC
+    o1, o2 = sw("ABCED", body, name="s1.s"), sw("DECBA", other, inv=True, name="s2.s")
+    rs, notes, n = NC.run(N.read_orig(o1), N.read_draft(o2)[0], {})
+    check("neartriage --by-case: rows by case value, shared cases together, whatever the order and the jcc's polarity",
+          ({r["name"]: name(r) for r in rs}, notes, n),
+          ({"outside": "match", "case 3": "values", "case 4,6": "match", "case 5": "registers/scratch", "case 7": "match",
+            "default": "match"}, [], 1))
+    buf, js = io.StringIO(), os.path.join(d, "bc.json")
+    with contextlib.redirect_stdout(buf):
+        N.main([o1, o2, "--by-case", "--json", js])
+    check("neartriage --by-case: the table and the batch summary, the same in --json",
+          ("case 4,6" in buf.getvalue(), "6 near misses: match 4, " in buf.getvalue(), len(json.load(open(js))["rows"])), (True, True, 6))
+    rs, notes, n = NC.run(N.read_orig(sw("ABCED", body, table=False, name="s3.s")), N.read_draft(o2)[0], {})
+    check("neartriage --by-case: an original without its table's contents asks for them", (n, "--image" in notes[0]), (0, True))
+    moved = dict(body, A=body["A"][:2] + [(None, "jmp @C")])
+    rs, notes, n = NC.run(N.read_orig(o1), N.read_draft(sw("ABCED", moved, name="s4.s"))[0], {})
+    got = {r["name"]: r for r in rs}
+    check("neartriage --by-case: a case that goes on into another case is no match", got["case 3"]["class"] != "match", True)
+
+
+def x64_table_tests():
+    """The two groups above with x64 code: tables of image-relative entries, an AMD64 object."""
+    if not X64:
+        return
+    def emit(body):
+        lab = {l: 0x401000 + 4 * k for k, (l, _m, _o) in enumerate(body) if l}
+        return "".join("%08x  %s  %s\n" % (0x401000 + 4 * k, mn, re.sub(r"@(\w+)", lambda m: "0x%x" % lab[m.group(1)], ops))
+                       for k, (_l, mn, ops) in enumerate(body))
+    d = tempfile.mkdtemp()
+    bdiff_table_checks(d)
+    neartriage_split_checks(d, emit)
 
 
 def neartriage_tests():
@@ -1638,6 +1851,8 @@ def neartriage_tests():
     p = subprocess.run([sys.executable, os.path.join(os.path.dirname(N.__file__), "neartriage.py"), orig, o64],
                        capture_output=True, text=True, env=env)
     check("neartriage: an x64 object under an x86 build says so", "is an x64 object" in p.stderr, True)
+
+    neartriage_split_checks(d, emit)
 
     # conditions, on what cl 17.00 made of odd C++ (tests/oddsyntax/): cmovcc and setcc follow the jcc rules, an
     # inverted condition with the same blocks is a wrong condition, arms exchanged are a block order whichever side is read
@@ -2705,6 +2920,7 @@ ncolsim_tests()
 ncolspill_tests()
 callform_tests()
 neartriage_tests()
+x64_table_tests()
 xdata_tests()
 odslots_tests()
 swdiff_tests()

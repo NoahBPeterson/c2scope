@@ -4,7 +4,8 @@ Doc: docs/c2/neartriage.md. Design after LSC4's nearcause / ppc_diagnostics (Pow
 (a reversed compare with mirrored branches is operand order; an inverted branch is order); the code is c2scope's own.
 
 usage: neartriage.py ORIG DRAFT [--func F] [--src SRC] [--json OUT] [-v] [-- FLAGS]
-       neartriage.py --image EXE --va VA --size N DRAFT [--func F] [...]
+       neartriage.py --image EXE --va VA --size N [--cold VA:SIZE,..] DRAFT [--func F] [...]
+       neartriage.py ORIG DRAFT --by-case [--image EXE] [...]          one row per switch case (big switch functions)
        neartriage.py batch DIR|MANIFEST.jsonl [--json OUT] [--rows] [-v]
        neartriage.py perturb ORIG.s KIND [--seed S] [-o OUT.s]       a synthetic near miss of a known class
        (any form: --c2 BUILD; x64 is --c2 17.00)
@@ -53,6 +54,9 @@ import argparse, bisect, collections, difflib, json, os, random, re, sys, tempfi
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import c2build  # noqa: E402
+if __name__ == "__main__":
+    c2build.no_trace()      # two listings are all this reads: no note about events the build has no hooks for
 import tsweep   # noqa: E402  (imports c2build: --c2 BUILD is taken out of sys.argv here)
 
 X64 = tsweep.X64
@@ -183,7 +187,15 @@ def is_jump(mn):
 class Side(list):
     frame_reg = None                # ebp when the function sets up a frame pointer
     frame = None                    # its frame size (sub esp, N in the prologue), or None
+    walked = False                  # a row of --by-case: its jmps are where the walk met code it had written
     listing = False                 # a /FAsc listing (may end in EH funclets the original's range lacks)
+
+
+def is_table_jump(S):
+    """Side S has a jump through a table (x64: through a register that an address was just added to)."""
+    return any(x.mn == "jmp" and x.ops and (x.ops[0].kind == "m" and any("*4" in r for r in x.ops[0].regs) or
+                                            X64 and x.ops[0].kind == "r" and k and S[k - 1].mn == "add")
+               for k, x in enumerate(S))
 
 
 def frame_info(ins):
@@ -203,7 +215,8 @@ def frame_info(ins):
 
 
 def side(lst, va0=None, rng=None):
-    """A Side (list of Ins) from a tsweep listing_instrs / orig_instrs result."""
+    """A Side (list of Ins) from a tsweep listing_instrs / orig_instrs result. lst.frame_reg: the frame register where
+    the instructions are a part of a function without its prologue (--by-case)."""
     keys, at, tg = tsweep._bside(lst, va0, rng)
     byk = {k: va for va, k in sorted(at.items(), reverse=True)}
     out = Side(Ins(k, byk.get(i)) for i, k in enumerate(keys))
@@ -211,7 +224,9 @@ def side(lst, va0=None, rng=None):
         if t in at:
             out[i].target = at[t]
     out.frame_reg, out.frame = frame_info(out)
+    out.frame_reg = getattr(lst, "frame_reg", None) or out.frame_reg
     out.listing = bool(getattr(lst, "listing", False))
+    out.walked = bool(getattr(lst, "walked", False))
     set_shapes(out, out.frame_reg)
     b = 0
     leaders = {x.target for x in out if x.target is not None}
@@ -788,9 +803,18 @@ def classify(A, B):
     rest_extra = [j for j in rest_extra if j not in gone_b]
     unmatched = len(rest_miss) + len(rest_extra)
     big = max(len(A), len(B), 1)
-    if unmatched > 0.4 * big or len(pairs) < 0.5 * min(len(A), len(B)):
+    small = min(len(A), len(B))
+    if unmatched > 0.4 * big or len(pairs) < 0.5 * small:
         res.update({"class": "structure"})
-        res["detail"].append("%d of %d / %d instructions on one side only" % (unmatched, len(A), len(B)))
+        if unmatched > 0.4 * big:
+            res["detail"].append("%d instructions on one side only, %.0f%% of the longer side's %d (over 40%%; original %d, "
+                                 "draft %d)" % (unmatched, 100.0 * unmatched / big, big, len(A), len(B)))
+        else:
+            res["detail"].append(
+                "only %d instructions paired in order, %.0f%% of the shorter side's %d (under half; original %d, draft %d): "
+                "%d stand elsewhere on the other side, %d are on one side only. Blocks in another order do this too%s" % (
+                    len(pairs), 100.0 * len(pairs) / small, small, len(A), len(B), len(moved), unmatched,
+                    ": --by-case compares a switch case by case" if any(is_table_jump(S) for S in (A, B)) else ""))
         res["components"] = {"structure": unmatched}
         return res
     for n, text in biased:
@@ -823,6 +847,13 @@ def classify(A, B):
             comp["calls"] += sum(abs(v) for v in d.values())
             det["calls"].append("call forms (draft minus original): " +
                                 ", ".join("%s %+d" % kv for kv in d.items()))
+        if A.walked and B.walked:
+            met = [[k for k in lone if S[k].mn == "jmp" and S[k].ops and S[k].ops[0].kind == "t"]
+                   for S, lone in ((A, lone_a), (B, lone_b))]
+            if met[0] or met[1]:
+                comp["block-order"] += len(met[0]) + len(met[1])
+                det["block-order"].append("code reached from two places in another order: %d / %d" % tuple(map(len, met)))
+                lone_a, lone_b = [k for k in lone_a if k not in met[0]], [k for k in lone_b if k not in met[1]]
         mm = collections.Counter(A[i].mn for i in lone_a)
         me = collections.Counter(B[j].mn for j in lone_b)
         allm = set(mm) | set(me)
@@ -1214,18 +1245,35 @@ def _next_step(res, ctx):
 
 # ---- reading ----
 
-def read_orig(path=None, image=None, va=None, size=None, func=None):
-    if image:
-        import capstone, pefile, c2judge
-        pe = pefile.PE(image, fast_load=True)
-        mem = pe.get_memory_mapped_image()
-        base = pe.OPTIONAL_HEADER.ImageBase
+class Img:
+    """A PE image: read(va, n) -> bytes."""
 
-        class Img:
-            def read(self, v, n):
-                return mem[v - base:v - base + n]
+    def __init__(self, path):
+        import pefile
+        pe = pefile.PE(path, fast_load=True)
+        self.mem, self.base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
+
+    def read(self, v, n):
+        return self.mem[max(0, v - self.base):max(0, v - self.base + n)]
+
+
+def parse_cold(text):
+    """[(va, size)] of `VA:SIZE[,VA:SIZE ..]`: where the original's cold parts lie."""
+    out = []
+    for x in (text or "").replace(",", " ").split():
+        m = re.fullmatch(r"(?:0x)?([0-9a-fA-F]+):(0x[0-9a-fA-F]+|\d+)", x)
+        if not m:
+            raise SystemExit("neartriage: --cold wants VA:SIZE[,VA:SIZE ..], not %s" % x)
+        out.append((int(m.group(1), 16), int(m.group(2), 0)))
+    return out
+
+
+def read_orig(path=None, image=None, va=None, size=None, func=None, cold=()):
+    if image:
+        import capstone, c2judge
+        img = Img(image)
         md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if X64 else capstone.CS_MODE_32)
-        text = c2judge.orig_listing(Img(), md, dict(va=va, size=size))
+        text = c2judge.orig_listing(img, md, dict(va=va, size=size, cold=list(cold)), X64)
         fd, tmp = tempfile.mkstemp(suffix=".s")
         with os.fdopen(fd, "w") as f:
             f.write(text)
@@ -1273,8 +1321,9 @@ def pick_func(path, func, va=None):
 
 def read_obj(path, func=None, va=None):
     """(listing_instrs-like result, symbol) of one function of a COFF object: its bytes decoded with capstone, the
-    fields under a relocation masked as they are in a /FAsc listing. The jump tables behind the code are left out
-    (the code ends at the first table it reads); so is the fill after the last instruction."""
+    fields under a relocation masked as they are in a /FAsc listing. Jump tables are left out (kept in
+    `jt` / `bt`), and so is the fill after the last instruction. A split function's cold part (coff.Object.cold: another
+    section) follows the hot part."""
     import capstone, coff
     from c2trace import anon_ns, func_pat
     ob = coff.Object(path)
@@ -1291,43 +1340,76 @@ def read_obj(path, func=None, va=None):
     else:
         name = va and named_after(names, va) or max(ob.functions, key=lambda f: f[3])[0]
     _n, si, start, size = next(f for f in ob.functions if f[0] == name)
-    sec = ob.sections[si]
-    rel = {}                                    # function offset of each relocated field -> its target's, None outside
-    for r in sec["relocs"]:
-        if start <= r[0] < start + size:
-            ts, to = ob.target(si, r)
-            rel[r[0] - start] = to - start if ts == si and 0 <= to - start < size else None
+    cold, warn = ob.cold(name)
+    parts, base = [(si, start, start + size, 0)], (size + 15) & ~15     # (section, start, end, our address of its start)
+    for cs, lo, hi in cold:
+        parts.append((cs, lo, hi, base))
+        base = (base + hi - lo + 15) & ~15
+
+    def ours(ts, to):
+        return next((b + to - lo for s, lo, hi, b in parts if s == ts and lo <= to < hi), None)
+    rel, word = {}, set()                       # our address of each relocated field -> its target's, None outside
+    for s, lo, hi, b in parts:
+        for r in ob.sections[s]["relocs"]:
+            if lo <= r[0] < hi:
+                rel[b + r[0] - lo] = ours(*ob.target(s, r))
+                if r[2] in ((3,) if X64 else (6,)):         # ADDR32NB / DIR32: what a table entry has
+                    word.add(b + r[0] - lo)
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if X64 else capstone.CS_MODE_32)
     md.detail = True
-    code, end, at = sec["data"][start:start + size], size, 0
     out = tsweep.Instrs()
     out.decoded, out.addrs, out.relocs = [], [], True
-    while at < end:
-        x = next(md.disasm(code[at:at + 16], at, 1), None)
-        if code[at:at + 1] == b"\xeb" and code[at + 2:at + 6] == b"WL  " and at + 2 + code[at + 1] < end:
-            n = 2 + code[at + 1]                # an SDK region marker (`jmp` over "WL  " data): data, as in tsweep
-            out.decoded.append(("db", code[at:at + n].hex(), False, False))
+    out.notes = ["%s: warning: %s" % (os.path.basename(path), w) for w in warn]
+    heads, bytetabs = set(), set()              # code addresses jumped to; other tables' addresses
+    for s, lo, hi, b in parts:
+        code, at, end = ob.sections[s]["data"][lo:hi], b, b + hi - lo
+        if b and out.cold is None:
+            out.cold = len(out.decoded)
+        while at < end:
+            raw = code[at - b:at - b + 16]
+            if at in word or at in bytetabs and at not in heads:
+                # a table: entries, then a byte index table up to the next place the code jumps to (the cold part cl's
+                # `counts` puts behind it), or to the end
+                while at in word:
+                    if rel[at] is not None:
+                        out.jt[at] = rel[at]
+                        heads.add(rel[at])
+                    at += 4
+                nxt = min([t for t in heads | word if at <= t < end] or [end])
+                out.bt.update((q, code[q - b]) for q in range(at, nxt))
+                at = nxt
+                continue
+            x = next(md.disasm(raw, at, 1), None)
+            if raw[:1] == b"\xeb" and raw[2:6] == b"WL  " and at + 2 + raw[1] < end:
+                n = 2 + raw[1]                  # an SDK region marker (`jmp` over "WL  " data): data, as in tsweep
+                out.decoded.append(("db", code[at - b:at - b + n].hex(), False, False))
+                out.addrs.append(at)
+                at += n
+                continue
+            if x is None:                       # not an instruction (data the source put in the code)
+                out.decoded.append(("db", raw[:1].hex(), False, False))
+                out.addrs.append(at)
+                at += 1
+                continue
+            ops, imm, mem = x.op_str, False, False
+            if x.disp_size and at + x.disp_offset in rel:
+                mem = True
+                t = rel[at + x.disp_offset]
+                if t is not None and t >= at:
+                    out.tabref[len(out.decoded)] = t
+                    if "*4" not in ops or not any(w >= t for w in word):    # (a dword table starts at its entries: one
+                        bytetabs.add(t)                                     # indexed from 1 has its base before them)
+            jump = x.mnemonic.startswith(("j", "loop"))
+            if x.imm_size and at + x.imm_offset in rel:
+                imm = True
+                if jump:                        # into another part, or a tail jump: outside, not the next instruction
+                    t = rel[at + x.imm_offset]
+                    ops = "0xffffff0" if t is None else "0x%x" % t
+            if jump and ops.startswith("0x"):
+                heads.add(int(ops, 16))
+            out.decoded.append((x.mnemonic, ops, imm, mem))
             out.addrs.append(at)
-            at += n
-            continue
-        if x is None:                           # not an instruction (data the source put in the code)
-            out.decoded.append(("db", code[at:at + 1].hex(), False, False))
-            out.addrs.append(at)
-            at += 1
-            continue
-        ops, imm, mem = x.op_str, False, False
-        if x.disp_size and at + x.disp_offset in rel:
-            mem = True
-            t = rel[at + x.disp_offset]
-            if t is not None and t > at:
-                end = min(end, t)               # a jump table or its byte index table: the code ends there
-        if x.imm_size and at + x.imm_offset in rel:
-            imm = True
-            if x.mnemonic.startswith("j"):      # a tail jump: outside the function, not the next instruction
-                ops = "0xffffff0"
-        out.decoded.append((x.mnemonic, ops, imm, mem))
-        out.addrs.append(at)
-        at += x.size
+            at += x.size
     while out.decoded and out.decoded[-1][0] in ("int3", "nop"):
         out.decoded.pop(), out.addrs.pop()
     # a long pad is a `jmp` over the padding (cl's npad 5 and more): one pad, as tsweep reads it in an orig.s
@@ -1352,6 +1434,10 @@ def read_draft(path, func=None, va=None):
         lst = tsweep.listing_instrs(path, f)
         if getattr(lst, "decoded", None) is None:
             raise SystemExit("neartriage: %s has no code bytes (compile with /FAsc)" % path)
+        for k, d in enumerate(lst.decoded):     # a tail jump: relocated, its bytes read as a jump to the next instruction
+            if d[0] == "jmp" and re.fullmatch(r"(?:0x)?[0-9a-f]+", d[1]) and re.match(
+                    r"(?!\$L|SHORT\b)[?@_A-Za-z$]", lst[k][1]):
+                lst.decoded[k] = ("jmp", "0xffffff0") + tuple(d[2:])
         return lst, f
     return tsweep._orig_instrs(path), func
 
@@ -1368,6 +1454,7 @@ def triage(orig_lst, draft_lst, ctx=None):
     if not X64:
         far_addresses(A, B)
     res = classify(A, B)
+    res["notes"] = [n for x in (orig_lst, draft_lst) for n in [getattr(x, "dropped", None)] + getattr(x, "notes", []) if n]
     try:
         res["bdiff"] = tsweep.bdiff(draft_lst, orig_lst)
     except Exception:
@@ -1381,6 +1468,8 @@ def show(name, r, verbose=False):
     other = ", ".join("%s %d" % kv for kv in r["components"].items() if kv[0] != r["class"])
     print("%-24s %-28s bdiff %-4s n %d/%d%s" % (name, cls, r.get("bdiff"), r["n"][0], r["n"][1],
                                                  ("  also: " + other) if other else ""))
+    for d in r.get("notes") or []:
+        print("    note: " + d)
     if verbose:
         for d in r["detail"]:
             print("    " + d)
@@ -1419,7 +1508,8 @@ def manifest_rows(path):
 def run_row(row, flags=None):
     try:
         orig = read_orig(row.get("orig"), row.get("image"), int(str(row["va"]), 16) if row.get("image") else None,
-                         int(str(row["size"]), 0) if row.get("image") else None, row.get("func"))
+                         int(str(row["size"]), 0) if row.get("image") else None, row.get("func"),
+                         parse_cold(row.get("cold")))
         va = getattr(orig, "va0", None)
         draft, f = read_draft(row["draft"], row.get("func"), va)
         r = triage(orig, draft, dict(src=row.get("src"), func=row.get("func") or f, orig=row.get("orig"),
@@ -1899,7 +1989,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1][len("usage: "):],
                                  description="docs/c2/neartriage.md; batch / perturb: `neartriage.py batch --help`")
     ap.add_argument("files", nargs="+", help="ORIG DRAFT, or DRAFT with --image")
-    ap.add_argument("--image")
+    ap.add_argument("--image", help="the original's image: with --va and --size in place of ORIG; next to ORIG with "
+                    "--by-case, to read the jump tables from")
+    ap.add_argument("--cold", help="VA:SIZE[,VA:SIZE ..] of the function's cold parts, with --va and --size")
+    ap.add_argument("--by-case", action="store_true", help="one row per switch case, paired by the case values")
     ap.add_argument("--va")
     ap.add_argument("--size")
     ap.add_argument("--func")
@@ -1907,18 +2000,32 @@ def main(argv=None):
     ap.add_argument("--json")
     ap.add_argument("-v", action="store_true", help="the detail lines")
     a = ap.parse_args(argv)
-    if a.image:
+    if a.image and len(a.files) == 1:
         if not (a.va and a.size) or len(a.files) != 1:
             ap.error("--image needs --va, --size and one DRAFT")
         orig_path, draft = None, a.files[0]
-        orig = read_orig(image=a.image, va=int(a.va, 16), size=int(a.size, 0))
+        orig = read_orig(image=a.image, va=int(a.va, 16), size=int(a.size, 0), cold=parse_cold(a.cold))
     else:
         if len(a.files) != 2:
             ap.error("give ORIG DRAFT")
+        if a.image and not a.by_case or a.cold:
+            ap.error("--image and --cold go with one DRAFT, --va and --size (--image also with --by-case)")
         orig_path, draft = a.files
         orig = read_orig(orig_path, func=a.func)
     lst, f = read_draft(draft, a.func, getattr(orig, "va0", None))
-    r = triage(orig, lst, dict(src=a.src, func=a.func or f, orig=orig_path or "orig.s", draft=draft, flags=flags))
+    ctx = dict(src=a.src, func=a.func or f, orig=orig_path or "orig.s", draft=draft, flags=flags)
+    if a.by_case:
+        import neartriage_cases
+        rows, notes, n = neartriage_cases.run(orig, lst, ctx, Img(a.image).read if a.image else None)
+        notes = [x for y in (orig, lst) for x in [getattr(y, "dropped", None)] + getattr(y, "notes", []) if x] + notes
+        if not n:
+            notes.append("no switch found on both sides: the row is the function in walk order")
+        neartriage_cases.show(rows, notes, a.v)
+        if a.json:
+            with open(a.json, "w") as fo:
+                json.dump(dict(rows=rows, notes=notes), fo, indent=1, sort_keys=True)
+        return 0
+    r = triage(orig, lst, ctx)
     r["name"] = os.path.basename(draft)
     show(r["name"], r, True)
     if a.json:

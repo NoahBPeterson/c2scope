@@ -38,6 +38,8 @@ sides resolve to one callee prints "(resolves to ...: the same callee)" instead 
 note, and a mangled destructor (`??1...`) is never an artifact -- it is a finding.
 """
 import argparse, collections, json, os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import jumptables
 
 LINE = re.compile(r"^\s*(?:[0-9a-f]{8,16}|\+?0x[0-9a-f]+):?\s+([a-z][a-z0-9]*)\s*(.*)$", re.I)
 REG = r"(?:[re](?:ax|bx|cx|dx|si|di|bp|sp)|r(?:[0-9]|1[0-5])[dwb]?)"
@@ -113,11 +115,32 @@ def form_of(ops, ptr_size=None):
     return "other", None, o
 
 
+def code_lines(lines):
+    """The listing without the bytes of a jump table read as instructions, or another function's code behind one
+    (jumptables.strip, as tsweep's readers do); a listing with `#table` lines or in the `+0xN` form as it is."""
+    rows, idx = [], []
+    for k, line in enumerate(lines):
+        if line.startswith(("#table", "#btable")):
+            return lines
+        p = line.split(None, 2)
+        if len(p) >= 2 and re.fullmatch(r"(?:0x)?[0-9a-f]+:?", p[0], re.I):
+            rows.append((int(p[0].rstrip(":"), 16), p[1], p[2].strip() if len(p) > 2 else ""))
+            idx.append(k)
+    x64 = any(re.search(r"\br(?:[abcd]x|sp)\b", r[2]) for r in rows[:200])
+    us = jumptables.uses(rows, x64)
+    if not us:
+        return lines
+    keep = {idx[k] for k in jumptables.strip(rows, jumptables.ranges(us)).keep}
+    return [line for k, line in enumerate(lines) if k in keep]
+
+
 def census(path, ptr_size=None):
     """{form: {target: n}}, plus total calls; misses no-call lines (push/jmp/lea do not call)."""
     out = collections.OrderedDict()
     total = 0
-    for line in open(path):
+    with open(path) as f:
+        lines = list(f)
+    for line in code_lines(lines):
         m = LINE.match(line.rstrip())
         if not m or m.group(1).lower() != "call":
             continue

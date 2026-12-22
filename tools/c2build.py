@@ -138,16 +138,23 @@ def get(key, default=None):
     return default if t is None else t.get(key, default)
 
 
+def no_trace():
+    """For a tool that compiles and traces nothing (neartriage), before it imports the trace tools: their hook lists are
+    built at import whether they are read or not, so a build without them would get Unported's notes for nothing."""
+    Unported.quiet = True
+
+
 class Unported(list):
     """A hook list a partly ported build (table "partial": true, e.g. cl 17.00 x64) does not have: an empty list, so
     the tools import and compile (tsweep's bdiff / rdiff need no trace); what they would have read from those events
     is missing (a metric such as prio() then fails per variant). A note goes to stderr once per key."""
     _said = set()
+    quiet = False
 
     def __init__(self, key):
         super().__init__()
         self.key = key
-        if key not in Unported._said:
+        if key not in Unported._said and not Unported.quiet:
             Unported._said.add(key)
             sys.stderr.write("c2 %s: '%s' events are not ported to this build (docs/c2/port-1700.md); tools that "
                              "read them have no data\n" % (name(), key))
