@@ -171,6 +171,30 @@ def _ncolor_fold():
     return out + [r.returncode != 0 and "ncolor= is not ported to c2 17.00" in r.stdout + r.stderr]
 
 
+def _many_lines():
+    """The directive lines past the first 512 of a flow kind count (the old limit), and lines past the limit stop the run
+    instead of being left out. -> [statuses of the last line at 1 and at 601 lines, stopped at 8193 lines, note]"""
+    src = os.path.join(HERE, "tests", "data", "c2f17", "cse.cpp")
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+
+    def run(*more):
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00-x86", src, "--func", "cs"] +
+                    list(more) + ["--", "/nologo", "/O2"], capture_output=True, text=True, cwd=HERE, env=env)
+        return r.stdout + r.stderr
+    sites = run("--force", "flowlog:")
+    m = _re.search(r"flow (\S+) cse (\S+) call 0   \(combined", sites)
+    if not m:
+        return "no cse site: " + sites[-300:]
+    out = []
+    for n in (0, 600, 8192):
+        p = os.path.join(_tf.mkdtemp(prefix="c2f17_"), "d")
+        open(p, "w").write("".join("cse %s L999#%d off\n" % (m[1], k + 1) for k in range(n)) + "cse %s %s off\n" % (m[1], m[2]))
+        o = run("--directives", p)
+        last = _re.search(r"^  (\w+) +cse \S+ %s off" % _re.escape(m[2]), o, _re.M)
+        out.append(last[1] if last else "1 directive line(s) dropped" in o)
+    return out
+
+
 def c2force17_tests():
     need = [os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x) for x in ("x86", "x64")]
     if not all(os.path.isdir(x) for x in need):
@@ -182,6 +206,8 @@ def c2force17_tests():
     check("c2force17 17.00-x86 speed ncolor=off: in3's load folded into its 3 compares and the constants still `mov`, both "
           "for size under `speed off`; ncolor= refused on x64", _ncolor_fold(),
           ["0 3 2 0", "3 0 2 0", "0 3 2 0", "3 0 0 2", True])
+    check("c2force17 17.00-x86: a cse line behind 600 others is applied, one line past 8,192 stops the run; flowlog says "
+          "that `cse .. call 0` was combined", _many_lines(), ["applied", "applied", True])
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):

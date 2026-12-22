@@ -2264,15 +2264,17 @@ Lines can differ between builds by one statement (13.10 gives a jump the line of
 flow.c `tshort`'s pair is L4,L8 on 14.00 and 15.00, L5,L8 on 13.10), so a directive file belongs to one build, like
 every other kind. `flowlog` (and every compile with a flow line for the function) logs each site as `# c2force flow
 FUNC KIND SITE walk M` / `size S limit L` / `call R` (R: the skippable call's return value, nonzero when it merged,
-moved or removed something there).
+moved or removed something there; **`cse` is the other way round**: GoptCantCse's 0 means nothing forbade it, so the
+expression was combined there and `off` changes the code, nonzero means c2 kept it apart itself).
 
 **Legality [C].** Each flip is the other outcome of a heuristic over code that is correct either way: the size rules
 only weigh bytes against a jump (a tail merge needs the matched instructions to be identical, `FgMdInstrsMatch`,
 which still decides what matched; a copy copies whole instructions up to a branch or return, and the checks before
 the size test, EH labels and POGO probes, still apply); `off` of a call is the call finding nothing to do, which it
 reports with 0 and no change. Nothing is refused; a directive whose site c2 never met is `not reached`, one whose
-site already went that way `same` (both are left out of `--write-directives`). At most 512 flow lines a compile: a
-line past that is reported `bad (too many flow lines: at most 512)`, never cut; a function with more than 4096 sites
+site already went that way `same` (both are left out of `--write-directives`). At most 8,192 flow lines a compile (512
+until 2026-12-22): a line past that is reported `bad (too many flow lines: ...)`, and c2force17 and prove_layout stop
+with the number of lines dropped; a function with more than 4096 sites
 of one kind logs `# c2force flow FUNC: more than 4096 KIND sites, the rest not named` once for that kind, and a
 directive for an unnamed site is not reached. The cap was 4096 sites of all kinds together until 2026-12-18: copyprop
 and cse are met long before the late flow passes, so in a large function (LgoEvaluateZero: 14,102 copyprop sites) they

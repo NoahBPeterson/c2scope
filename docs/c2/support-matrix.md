@@ -43,6 +43,8 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2026-12-22: c2force takes 8,192 flow lines (512 before), 17.00 stops when lines are dropped, and the flowlog list says
+  what `cse ... call 0` means (combined). Reported by MSVC-2012-Decomp.
 - 2026-12-20: first version (c2scope 3f4195e2).
 - 2026-12-20: Xbox 360 `c2sched` edges and issue model, `schedwant` on both Xbox builds (dded4d25).
 - 2026-12-20: PR #25 (6251 two-slot replay, ready-list fields) merged (04ef8b4b).

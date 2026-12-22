@@ -235,10 +235,20 @@ def check_supported(log, lines=()):
     bad = re.findall(r"^# c2force \d+ unsupported (.*)$", log or "", re.M)
     if any(" ncolor=" in x for x in lines) and not re.search(r"^# c2force \d+ directive speed .* ncolor=", log or "", re.M):
         bad += [x for x in lines if " ncolor=" in x]    # (an older DLL reads the on|off and drops the rest)
+    over = re.findall(r"^# c2force \d+ bad \((too many .*)\)$", log or "", re.M)
+    if over:                                    # (said once per dropped line: a compile without them proves nothing)
+        sys.exit("c2force: %d directive line(s) dropped, nothing forced by them: %s" % (len(over), "; ".join(sorted(set(over)))))
     if bad:
         sys.exit("c2force: the traced c2 does not know %s; its c2trace.dll is older than these tools: run "
                  "`uv run tools/c2build.py setup --c2 %s` (or `C2_BUILD=%s uv run tools/c2trace.py install`) and try "
                  "again" % ("; ".join(sorted(set(x.strip() for x in bad))), c2trace.c2build.name(), c2trace.c2build.name()))
+
+
+def flow_note(row):
+    """What `call 0` of a cse site means: GoptCantCse said "nothing forbids it", so the expression was combined."""
+    m = re.search(r" cse \S+ call ([0-9a-f]+)$", row)
+    return "" if not m else "   (combined: `off` computes it again here)" if int(m.group(1), 16) == 0 else \
+        "   (not combined: c2 may not)"
 
 
 def events(log):
@@ -488,7 +498,7 @@ def main(argv):
                 print("      %s %s" % (w, t))
     for r in rows:
         if any(x.split()[0] in LISTS for x in lines):
-            print("  " + r)
+            print("  " + r + flow_note(r))
     d = diff_rows(f0.get(fn, []), f1.get(fn, []))
     print("# %s: %d rows changed by the directives; %d other function(s) changed" % (fn, len(d), sum(
         bool(diff_rows(f0[n], f1.get(n, []))) for n in f0 if n != fn)))

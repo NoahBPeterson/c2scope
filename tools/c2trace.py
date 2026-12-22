@@ -3316,7 +3316,7 @@ static void force_getreg_exit(Regs *r) {          /* GetReg's return: eax the re
  * walks (force_pull). A
  * point with ret N >= 0 is a function entry that is skipped for a site turned off: its trampoline ends in `jmp [jt]`,
  * pointed at a `ret N` stub with eax 0 (the function's "nothing done") instead of the displaced instructions. */
-#define MAXFL 512
+#define MAXFL 8192          /* one cse or copyprop line per site of a large function: LgoEvaluateZero has 1,362 cse sites */
 #define MAXSITE 4096        /* per kind: copyprop alone can name thousands before the late flow passes run */
 typedef struct { int n; char func[FNMAX]; int kind; int a, b, nth, on, hits; } FLDir;   /* kind -1 flowlog */
 static FLDir fldir[MAXFL]; static int nfldir;
