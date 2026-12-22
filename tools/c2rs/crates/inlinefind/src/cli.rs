@@ -8,7 +8,7 @@
 //!        [--min-evidence BITS] [--min-ratio R] [--only TEXT]
 //!
 //! A line of `scan`: {va, name, size, limited, cut_short, hits: [..]}; the last line: {searched, generic}.
-use crate::candidates::Collector;
+use crate::candidates::{make, Collector, Raw};
 use crate::code::Obj;
 use crate::expr::{Arena, Key, Node};
 use crate::flow::{analyse, pool, Callee};
@@ -261,6 +261,9 @@ fn load_draft(ar: &mut Arena, path: &str, func: &str) -> Result<Draft, String> {
     Ok(Draft { slim: f.slim(ins.len() as u32), calls })
 }
 
+/// Functions made into candidates at a time.
+const PART: usize = 128;
+
 /// What a scan shares between its threads.
 struct Shared<'a> {
     ix: &'a Index,
@@ -283,6 +286,7 @@ struct Job {
 }
 
 fn scan(o: &Opts) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
     let ix = index(o)?;
     let known = read_names(&o.names)?;
     let mut names = Names::new();
@@ -297,38 +301,67 @@ fn scan(o: &Opts) -> Result<(), String> {
     }
     let known: HashMap<u32, String> = known.into_iter().collect();
     let mut ar = Arena::new();
-    let (mut col, none) = (Collector::default(), HashMap::new());
+    let mut col = Collector::default();
     let mut data = HashMap::new();
-    {
-        // (the match of a candidate with itself needs no string's bytes: the symbol is the same)
-        let mut m = Matcher::new(&ix.tables.stats, Some(&ix.img), &names, &none);
-        if !o.no_image {
-            for r in ix.rows.iter().filter(|r| 5 < r.size && r.size <= o.max_size) {
-                let Some(raw) = ix.slim(r.va, &mut ar) else { continue };
+    // the candidates are made in parts, each in an arena of its own, and taken in the order of their sources
+    let none = HashMap::new(); // (a candidate matched with itself needs no string's bytes: the symbol is the same)
+    let matcher = || Matcher::new(&ix.tables.stats, Some(&ix.img), &names, &none);
+    let fits = |size: u32| 5 < size && size <= o.max_size;
+    if !o.no_image {
+        let rows: Vec<_> = ix.rows.iter().filter(|r| fits(r.size)).collect();
+        let made = rows.par_chunks(PART).map(|part| {
+            let (mut own, mut m) = (Arena::new(), matcher());
+            let mut out = vec![];
+            for r in part {
+                let Some(slim) = ix.slim(r.va, &mut own) else { continue };
                 let name = known.get(&r.va).cloned().or((!r.name.is_empty()).then(|| r.name.clone()));
                 let name = Sym::new(&name.unwrap_or_else(|| format!("FUN_{:08x}", r.va)));
-                col.take(&mut ar, &mut m, &names, Source::Image, name, Some(r.va), r.size, &raw, vec![]);
+                let raw = Raw { src: Source::Image, name, va: Some(r.va), size: r.size, slim, spliced: vec![] };
+                out.push(make(&mut own, &mut m, &names, raw));
             }
+            (own, out)
+        });
+        made.collect::<Vec<_>>().into_iter().for_each(|(own, x)| col.take(&mut ar, &own, x));
+    }
+    let project = |own: &mut Arena, m: &mut Matcher, out: &mut Vec<_>, e: Entry| {
+        let va = names.get(&e.name).copied();
+        let raw = |slim, spliced| Raw { src: Source::Project, name: e.name, va, size: e.size, slim, spliced };
+        out.push(make(own, m, &names, raw(e.raw, vec![])));
+        if let Some(w) = e.whole {
+            out.push(make(own, m, &names, raw(w, e.spliced)));
         }
-        let mut add = |ar: &mut Arena, e: Entry| {
-            if e.size > o.max_size || e.size <= 5 || skipped(e.name.as_str()) {
-                return;
-            }
-            let va = names.get(&e.name).copied();
-            col.take(ar, &mut m, &names, Source::Project, e.name, va, e.size, &e.raw, vec![]);
-            if let Some(w) = &e.whole {
-                col.take(ar, &mut m, &names, Source::Project, e.name, va, e.size, w, e.spliced.clone());
-            }
-        };
-        for l in &o.libs {
-            if l.to_lowercase().ends_with(".obj") || l.to_lowercase().ends_with(".o") {
-                let l = library::make(&mut ar, std::slice::from_ref(l), o.max_size);
-                l.fns.into_iter().for_each(|e| add(&mut ar, e));
-                data.extend(l.data);
-            } else {
-                data.extend(Library::read(l, &mut ar, &mut add)?);
-            }
+    };
+    for l in &o.libs {
+        let own = |n: Sym, size: u32| fits(size) && !skipped(n.as_str());
+        if l.to_lowercase().ends_with(".obj") || l.to_lowercase().ends_with(".o") {
+            let mut a = Arena::new();
+            let l = library::make(&mut a, std::slice::from_ref(l), o.max_size);
+            let mut out = vec![];
+            l.fns.into_iter().filter(|e| own(e.name, e.size)).for_each(|e| project(&mut a, &mut matcher(), &mut out, e));
+            col.take(&mut ar, &a, out);
+            data.extend(l.data);
+            continue;
         }
+        let mut st = Library::open(l)?;
+        st.fns.retain(|e| own(e.name, e.size));
+        let made = st.fns.par_chunks(PART).map(|part| {
+            let (mut a, mut m) = (Arena::new(), matcher());
+            let mut out = vec![];
+            for e in part {
+                match e.unpack(&mut a) {
+                    Some(e) => project(&mut a, &mut m, &mut out, e),
+                    None => return Err(format!("{l} is damaged: run `inlinefind.py lib` again")),
+                }
+            }
+            Ok((a, out))
+        });
+        for (a, x) in made.collect::<Result<Vec<_>, String>>()? {
+            col.take(&mut ar, &a, x);
+        }
+        data.extend(st.data);
+    }
+    if std::env::var_os("INLINEFIND_TIME").is_some() {
+        eprintln!("candidates after {:.2} s, {} nodes", t0.elapsed().as_secs_f64(), ar.len());
     }
     let (seen, generic) = col.counts();
     let only = o.only.as_ref().map(|t| {

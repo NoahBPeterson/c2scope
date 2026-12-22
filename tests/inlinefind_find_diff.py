@@ -2,6 +2,7 @@
 """The Rust search of tools/inlinefind.py against the Python one, on the same analysed functions: candidates kept, bits,
 hits, bindings, work counts.
 usage: uv run python tests/inlinefind_find_diff.py programs [--c2 BUILD] [--first N] [--seeds N]     generated programs
+       uv run python tests/inlinefind_find_diff.py scans PYTHON.jsonl RUST.jsonl
        uv run python tests/inlinefind_find_diff.py image EXE LIST LIB [--names FILE] [--vas A,B|--every N [--at K]]
 """
 import argparse, collections, json, os, subprocess, sys, time
@@ -133,9 +134,26 @@ def image(a):
     return bad
 
 
+def scans(a):
+    """Two files of `inlinefind.py scan`, the first made with C2SCOPE_PY=1: every field of every hit, for the functions both have."""
+    one, two = ({r["va"]: r for r in map(json.loads, open(p)) if "va" in r} for p in a.args)
+    both = [v for v in one if v in two]
+    bad = [v for v in both if one[v] != two[v] and not ("error" in one[v] and "error" in two[v])]
+    print("%d functions in both, %d hits, %d functions differ" % (len(both), sum(len(one[v].get("hits", ())) for v in both), len(bad)))
+    for v in bad[:3]:
+        x, y = one[v], two[v]
+        print(v, [(k, x[k], y.get(k)) for k in x if k != "hits" and x[k] != y.get(k)])
+        for h, g in zip(x.get("hits", ()), y.get("hits", ())):
+            d = [(k, h[k], g.get(k)) for k in h if h[k] != g.get(k)]
+            if d:
+                print("   ", h["helper"][:70], str(d)[:700])
+                break
+    return len(bad)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=("programs", "image"))
+    ap.add_argument("what", choices=("programs", "image", "scans"))
     ap.add_argument("args", nargs="*")
     ap.add_argument("--first", type=int, default=1)
     ap.add_argument("--seeds", type=int, default=2)
@@ -144,4 +162,4 @@ if __name__ == "__main__":
     ap.add_argument("--every", type=int, default=100)
     ap.add_argument("--at", type=int, default=0)
     a = ap.parse_args()
-    sys.exit(1 if (programs if a.what == "programs" else image)(a) else 0)
+    sys.exit(1 if dict(programs=programs, image=image, scans=scans)[a.what](a) else 0)

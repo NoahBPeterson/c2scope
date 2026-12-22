@@ -7,7 +7,7 @@ use crate::slim::{get, num, Arch, Slim};
 use crate::sym::Sym;
 use std::collections::HashMap;
 
-const MAGIC: &[u8] = b"c2scope inlinefind library 1\n";
+const MAGIC: &[u8] = b"c2scope inlinefind library 2\n";
 
 pub struct Entry {
     pub name: Sym,
@@ -110,36 +110,57 @@ impl Library {
             num(&mut o, f.size as u64);
             num(&mut o, f.spliced.len() as u64);
             f.spliced.iter().for_each(|n| text(&mut o, n.as_str().as_bytes()));
-            f.raw.write(ar, &mut o);
+            let mut b = vec![];
+            f.raw.write(ar, &mut b);
             if let Some(w) = &f.whole {
-                w.write(ar, &mut o);
+                w.write(ar, &mut b);
             }
+            text(&mut o, &b);
         }
         std::fs::write(path, o).map_err(|e| format!("{path}: {e}"))
     }
 
-    /// Hand each function of the file to `each`, one at a time: together they are large.
-    pub fn read(path: &str, ar: &mut Arena, mut each: impl FnMut(&mut Arena, Entry)) -> Result<HashMap<Sym, Vec<u8>>, String> {
+    /// The library of a file: its string constants, its functions still as bytes.
+    pub fn open(path: &str) -> Result<Stored, String> {
         let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        let mut d = b.strip_prefix(MAGIC).ok_or_else(|| {
-            format!("{path} is not a library this version made: run `inlinefind.py lib` again")
-        })?;
+        let again = |what: &str| format!("{path} {what}: run `inlinefind.py lib` again");
+        let mut d = b.strip_prefix(MAGIC).ok_or_else(|| again("is not a library this version made"))?;
         (|| {
             get(&mut d)?;
             let mut data = HashMap::new();
             for _ in 0..get(&mut d)? {
                 data.insert(name(&mut d)?, take(&mut d)?.to_vec());
             }
+            let mut fns = vec![];
             for _ in 0..get(&mut d)? {
                 let n = name(&mut d)?;
                 let size = get(&mut d)? as u32;
                 let spliced = (0..get(&mut d)?).map(|_| name(&mut d)).collect::<Option<Vec<_>>>()?;
-                let raw = Slim::read(&mut d, ar)?;
-                let whole = if spliced.is_empty() { None } else { Some(Slim::read(&mut d, ar)?) };
-                each(ar, Entry { name: n, size, raw, whole, spliced });
+                fns.push(Packed { name: n, size, spliced, bytes: take(&mut d)?.to_vec() });
             }
-            Some(data)
+            Some(Stored { data, fns })
         })()
-        .ok_or_else(|| format!("{path} is damaged: run `inlinefind.py lib` again"))
+        .ok_or_else(|| again("is damaged"))
+    }
+}
+
+pub struct Stored {
+    pub data: HashMap<Sym, Vec<u8>>,
+    pub fns: Vec<Packed>,
+}
+
+pub struct Packed {
+    pub name: Sym,
+    pub size: u32,
+    spliced: Vec<Sym>,
+    bytes: Vec<u8>,
+}
+
+impl Packed {
+    pub fn unpack(&self, ar: &mut Arena) -> Option<Entry> {
+        let mut d = &self.bytes[..];
+        let raw = Slim::read(&mut d, ar)?;
+        let whole = if self.spliced.is_empty() { None } else { Some(Slim::read(&mut d, ar)?) };
+        Some(Entry { name: self.name, size: self.size, raw, whole, spliced: self.spliced.clone() })
     }
 }

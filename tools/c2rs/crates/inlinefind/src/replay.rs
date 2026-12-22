@@ -1,6 +1,6 @@
 //! `c2scope inlinefind-dump find FILE`: the search on functions and candidates that Python wrote as JSON
 //! (tests/inlinefind_rs_diff.py), its hits printed for comparison.
-use crate::candidates::Collector;
+use crate::candidates::{make, Collector, Raw};
 use crate::expr::{Arena, Arg, Id, Key};
 use crate::index::{features, Ctx, FKey, Feature, Stats};
 use crate::pattern::{Item, Names, Source};
@@ -199,14 +199,17 @@ pub fn find(path: &str) -> Result<(), String> {
         }
         let mut ar = Arena::new();
         let mut m = Matcher::new(&stats, if img.parts.is_empty() { None } else { Some(&img) }, &names, &data);
-        let mut col = Collector::default();
+        let (mut col, mut own) = (Collector::default(), Arena::new());
         let mut line = next();
         while let Some(v) = line.take_if(|v| v.get("src").is_some()) {
-            let raw = slim(&mut ar, &v["slim"])?;
+            own.reset();
+            let raw = slim(&mut own, &v["slim"])?;
             let src = if v["src"] == "image" { Source::Image } else { Source::Project };
             let spliced = v["spliced"].as_array()?.iter().filter_map(|x| x.as_str()).map(Sym::new).collect();
             let va = int(&v["va"]).map(|x| x as u32);
-            col.take(&mut ar, &mut m, &names, src, Sym::new(v["name"].as_str()?), va, int(&v["size"])? as u32, &raw, spliced);
+            let r = Raw { src, name: Sym::new(v["name"].as_str()?), va, size: int(&v["size"])? as u32, slim: raw, spliced };
+            let made = make(&mut own, &mut m, &names, r);
+            col.take(&mut ar, &own, vec![made]);
             line = next();
         }
         let (seen, generic) = col.counts();

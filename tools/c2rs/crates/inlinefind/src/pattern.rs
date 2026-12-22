@@ -316,6 +316,27 @@ impl Helper {
         h
     }
 
+    /// Its expressions put into another arena.
+    pub fn map(&mut self, f: &mut impl FnMut(Id) -> Id) {
+        for g in self.segs.values_mut() {
+            for (_, e) in &mut g.events {
+                match e {
+                    Event::St { a, v, .. } => (*a, *v) = (f(*a), f(*v)),
+                    Event::Call { target, this, args, .. } => {
+                        (*target, *this) = (f(*target), f(*this));
+                        args.iter_mut().for_each(|a| *a = f(*a));
+                    }
+                    Event::Rep { count, src, dst, .. } => (*count, *src, *dst) = (f(*count), f(*src), f(*dst)),
+                }
+            }
+            match &mut g.term {
+                PTerm::Cond { c: e, .. } | PTerm::Switch { x: e, .. } | PTerm::Ret { v: Some(e) } => *e = f(*e),
+                _ => (),
+            }
+        }
+        self.ptrs.iter_mut().for_each(|e| *e = f(*e));
+    }
+
     /// Helper.features and the tokens of Search.prepare.
     fn features(&mut self, ar: &Arena, raw: &Slim, names: &Names) {
         let imps: HashSet<Sym> = raw
