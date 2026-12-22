@@ -4051,6 +4051,88 @@ Names: on x86 `s` and `_s` are the same variable; a C++ callee of an `inline` li
 value's name, temporaries included. A region that asks for a register again after `spill` took it away keeps it (its
 instruction cannot do without one; denying it twice crashed c2).
 
+### Several files in one process: `compile_many` (x86, 2026-12-22)
+
+One traced compile is mostly start-up (wine, Python, cl, the compiler DLLs). For a search that compiles one source with 50 to
+100 sets of lines per step, `cl a.cpp a.cpp ..` does that once for up to 64 files, each with its own directives.
+Requested by MSVC-2012-Decomp for hill climbing over `reg` lines.
+
+```python
+# tools/prove_layout.py, after load(repo): the project's flags per file; objects as compile_ returns them
+res = prove_layout.compile_many(repo, [(path, ["reg F x esi"], keep1), (path, ["reg F x edi"], keep2)], procs=4)
+# tools/c2force17.py: any source, one set of flags (C2_BUILD=17.00-x86); the object's path
+res = c2force17.compile_many([(src, lines, keep), ...], cl_args, procs=1, batch=64, timeout=None)
+```
+
+Both return `[(log, object), ...]` in the caller's order. Each log is what a single compile writes to `keep/c2trace.log`:
+its line numbers N in `# c2force N applied ..` are the caller's, from 0. `keep` is one directory per job (two jobs
+with one directory are refused); the object, log and `c2force.txt` are written there. A source may appear any number of
+times and is compiled in place, not copied (a copy elsewhere changes `?A0x..` names and relative includes).
+
+- **What fails alone.** A file that does not compile, or in which c2 dies, is compiled again by itself; when that fails too its
+  entry is `(message, None)`. The files it took with it go into a new process. `timeout` (seconds a process): the file c2 was
+  in when it ran out gives `(message, None)`.
+- **What is compiled one by one**, by the same call: `// build: ltcg` files, flags such as `/GL`, `/MP`, `/Zi`, `/Yu`, and
+  every build except 17.00.61030 x86, for which the proof below was not made. No kind of line is excluded.
+- **The compile cache** is neither read nor written for a batch. Files compiled one by one use it as always.
+
+**How cl does it [C].** cl loads c2.dll once, keeps the handle and calls `_InvokeCompilerPassW(argc, argv, ..)` once per
+file, in its own process. cl 17.00 first runs c1xx on every file and then c2 on every file, in an order of its own (seen: `b`
+before `a` for `cl a.cpp b.cpp`), so counting files would give one file another's lines. The DLL hooks that function
+(table key `force.invoke`) and reads the source's name from c2's own `-f` argument.
+
+**The directive file** then has one section per file:
+
+```text
+reg  ?f@@YAHH@Z k edi                   # before the first `file` line: for every file, numbered first
+file a.cpp                              # the source as c2 gets it (full path), or its last component; "quotes" for blanks
+reg  ?f@@YAHH@Z i esi
+file "Z:\src\a.cpp" "Z:\out\2\a.obj"   # optional: where the object goes instead of cl's /Fo (the listing beside it, .asm)
+reg  ?f@@YAHH@Z i ebx
+```
+
+The k-th time c2 gets a name it takes that name's k-th section; copies of one source give c2 the same input, so which copy
+is which does not matter. The log is split the same way: `# file S NAME` (S: the section, from 1; 0: none), a single
+compile's log up to its `# end seq`, `# file S end rc RC`. In a compile that is not a batch a `file` line is
+`unsupported`, which stops the run.
+
+**Nothing of ours is left over [C].** Every variable of c2trace.dll (557, function-local ones too) is in two sections,
+`.c2td` and `.c2tb`. They are copied when the DLL has installed its hooks, and copied back whole at each
+`_InvokeCompilerPassW` entry: there is no list of things to reset that could miss one. What lives as long as the process is
+one struct, `bt`: the log's handle, the lock, c2's address, the copies, the names seen so far, c2's replaced arguments.
+`c2trace.py install` reads the DLL's object file and stops when any other variable is outside the two sections
+(`check_statics`), and a test adds one to see it reported.
+
+**c2's own leftovers.** After a file whose c2 returned an error or faulted, nothing from that process is used. Otherwise the
+evidence is comparison: object bytes, relocations, symbols and logs (heap addresses in order of appearance) against single
+compiles, files in random orders.
+
+| compared | runs | different |
+|---|---|---|
+| tests/data/c2f17, every kind of line, files without lines, bad and refused lines | 612 | 0 |
+| MSVC-2012-Decomp functions, 1 to 8 random lines each | 602 (160 functions) | 0 |
+
+The first trials did differ, for a reason that has nothing to do with sharing a process: a batch asked for no listing. With
+`/FAsc`, which every traced compile passes, c2 gives some tuples (jumps mostly) other line numbers than without, so
+`L<a>` sites and `blocks` rows moved by a line, and `codemotion _tm L2 off` found no site (f.cpp: other code). A batch
+passes `/FAsc` too. The same holds for a line written by hand: take `L<a>` from a compile with `/FAsc`.
+
+**Time.** 64 sets of three random `reg` lines on one source of MSVC-2012-Decomp, seconds a file, wine on an M1 with a load of
+22 to 40 from other work (so only the ratios carry over):
+
+| | physreg.cpp (49 instructions) | good_candidate.cpp (252) |
+|---|---|---|
+| one by one, 1 process | 1.98 | 1.40 |
+| one by one, 4 processes | 0.69 | 0.43 |
+| batches of 4, 1 process | 0.59 | 0.44 |
+| batches of 16, 1 process | 0.26 | 0.25 |
+| batches of 64, 1 process | 0.15 | 0.19 |
+| batches of 4, 4 processes | 0.16 | 0.18 |
+| batches of 16, 4 processes | 0.094 | 0.102 |
+
+Tracing costs nothing that shows: the stock compiler took 0.13 to 0.14 s a file for the same 64, `compile_many` 0.13 to 0.16. What
+is left is parsing: `/Zs` alone (c1xx, no code) took 0.10 to 0.13 s of it, once per file although the source is the same.
+
 ## Profile counts: `counts FUNC KEY ...` on cl 17.00 (2026-12-18)
 
 ```

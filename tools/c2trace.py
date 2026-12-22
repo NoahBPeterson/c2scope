@@ -280,6 +280,7 @@ typedef void *LPVOID, *PVOID, *HANDLE, *HMODULE, *HINSTANCE; typedef unsigned lo
 #define HEAP_ZERO_MEMORY 8
 #define MEM_COMMIT 0x1000
 #define PAGE_EXECUTE_READWRITE 0x40
+#define PAGE_READWRITE 4
 #define EXCEPTION_EXECUTE_HANDLER 1
 #define EXCEPTION_CONTINUE_SEARCH 0
 typedef struct { DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
@@ -331,6 +332,31 @@ typedef struct { DWORD edi, esi, ebp, esp, ebx, edx, ecx, eax, eflags, slot; } R
 
 #define MAXDER 12             /* '>' / '~' steps per spec (was 6: longer PREF-chain specs were cut short) */
 typedef struct { int base; DWORD idx; int nder; int der[MAXDER]; char tbl[MAXDER]; int n; int w1, w2, nx; } Spec; /* base: 0..7 reg, 8 s, 9 a, 10 g, 11 t */
+/* One cl process, several files (`cl a.cpp b.cpp ..`; docs/c2/c2force.md "Several files in one process"): c2.dll is
+ * loaded once and _InvokeCompilerPassW is called once per file, so every variable of this file would carry from one
+ * file into the next. None can: every variable defined below, function-local ones too, is in the sections .c2td / .c2tb,
+ * which are copied once after install() and copied back as a whole at each _InvokeCompilerPassW entry (batch_enter).
+ * What must outlive a file is in the one struct `bt` (and only there), in the compiler's own .bss; check_statics in
+ * tools/c2trace.py reads the object file and stops the build when anything else of ours is outside the two sections. */
+#if !defined(_MSC_VER) || _MSC_VER >= 1310
+#define C2T_BATCH 1
+#endif
+#define BTMAX 4096
+static struct {
+    HMODULE hi;                          /* this DLL */
+    HANDLE logf;                         /* the log, one per process */
+    CRITICAL_SECTION lk; int lkinit;     /* held by the hook that copies the sections back */
+    BYTE *base;                          /* c2.dll */
+    int on, hook, sec, nsec, n, in;      /* the cfg has a `batch` line; its hook; the running file's `file` line (0: none);
+                                          * files so far; 1 inside _InvokeCompilerPassW */
+    BYTE *at[2], *copy[2]; DWORD size[2];
+    unsigned __int64 seen[BTMAX];        /* the names compiled so far: the k-th run of a name takes its k-th `file` line */
+    unsigned short **argp[3], *arg[3], text[3][1100]; int narg;   /* c2's arguments that were replaced (-Fo, -Fa) */
+} bt;
+#ifdef C2T_BATCH
+#pragma data_seg(".c2td")
+#pragma bss_seg(".c2tb")
+#endif
 static DWORD delta;            /* actual c2 base - imgbase */
 static DWORD TLSIDX;           /* `set tlsidx <VA>`: c2.dll's __tls_index (cl 17.00); base 't' and `set curfunctls` */
 static int readd(DWORD a, DWORD *v);
@@ -369,7 +395,6 @@ static int nhooks;
 static Frame frames[MAXDEPTH];      /* tid 0 = free */
 #define MAXTHR 64
 static DWORD tids[MAXTHR]; static int tdep[MAXTHR], ntids, lastthr = -1;
-static CRITICAL_SECTION lk; static int lkinit;
 /* Name limits, the same in tools/c2force.py (FUNC_MAX, VAR_MAX): FNMAX - 1 characters for a function's decorated name
  * (a directive's FUNC, a `func` filter, c2's name of the function being compiled: fcurname; EASTL hashtable / rbtree
  * instantiations run to 797, audit B4) and for a string an event logs (`$` fields: names the readers take directives'
@@ -396,7 +421,6 @@ static int thr(void) {             /* this thread's ordinal; logs the change of 
  * one function's candidate with another's uses that way). A single-threaded log is unchanged. */
 static void thrmark(int i) { if (i != lastthr && (lastthr >= 0 || i != 0)) out("# thread %d\n", i); lastthr = i; }
 static unsigned long seq, maxev = 0xffffffff;
-static HANDLE logf = INVALID_HANDLE_VALUE;
 static char buf[1 << 17];
 static int blen;
 static int eachflush;
@@ -408,14 +432,14 @@ static BYTE *exits;           /* per-depth exit stubs */
 static unsigned __int64 logtotal, logcap;
 static void flush(void) {
     DWORD w;
-    if (blen && logf != INVALID_HANDLE_VALUE) {
-        WriteFile(logf, buf, blen, &w, NULL);
+    if (blen && bt.logf != INVALID_HANDLE_VALUE) {
+        WriteFile(bt.logf, buf, blen, &w, NULL);
         logtotal += (DWORD)blen;
         if (logcap && logtotal > logcap) {
             char m[160]; int k = _snprintf(m, sizeof m, "\n# log cap reached: %lu MB (C2TRACE_MAXLOG_MB); the compile "
                                            "is stopped\n", (DWORD)(logtotal >> 20));
-            if (k > 0) WriteFile(logf, m, (DWORD)k, &w, NULL);
-            CloseHandle(logf);
+            if (k > 0) WriteFile(bt.logf, m, (DWORD)k, &w, NULL);
+            CloseHandle(bt.logf);
             TerminateProcess(GetCurrentProcess(), 0xc2);
         }
     }
@@ -1090,7 +1114,7 @@ static void fload(void) {
     static int done;                                 /* once: several points may ask for the directives */
     static char line[32768];                    /* a corder line of 256 names (M&B 0x49fa10: 111) */
     char path[MAX_PATH], fn[FNMAX], var[VNMAX], rg[16], kw[16];
-    FILE *fp;
+    FILE *fp; int sect = 0;
     if (done) return;
     done = 1;
     if (!GetEnvironmentVariableA("C2FORCE", path, sizeof path)) { out("# c2force none\n"); return; }
@@ -1099,6 +1123,15 @@ static void fload(void) {
     while (fgets(line, sizeof line, fp)) {
         char *c = strchr(line, '#'), *h;
         FDir *d;
+        if (bt.on && sscanf(line, "%15s", kw) == 1) {  /* several files: the lines before the first `file` line, and ours */
+            int skip = !strcmp(kw, "file");
+            if (skip) sect++;
+            if (skip || (sect && sect != bt.sec)) {
+                int ch;
+                if (!strchr(line, '\n')) while ((ch = fgetc(fp)) != EOF && ch != '\n') ;
+                continue;
+            }
+        }
         if (!strchr(line, '\n') && !feof(fp)) {        /* longer than the buffer: one bad line, not several pieces */
             int ch;
             while ((ch = fgetc(fp)) != EOF && ch != '\n') ;
@@ -6270,17 +6303,21 @@ static void feed_point(Regs *r, DWORD *stk) {
 
 /* called from the entry trampoline: pushfd; pushad; push esp; push i; call */
 static void __cdecl on_entry_(int i, Regs *r);
+static void batch_enter(int i, DWORD *stk);
+static void batch_leave(DWORD rc);
 static void __cdecl on_entry(int i, Regs *r) {
-    if (lkinit) EnterCriticalSection(&lk);
+    if (bt.lkinit) EnterCriticalSection(&bt.lk);
     on_entry_(i, r);
-    if (lkinit) LeaveCriticalSection(&lk);
+    if (bt.lkinit) LeaveCriticalSection(&bt.lk);
 }
 static void __cdecl on_entry_(int i, Regs *r) {
     Hook *h = &hooks[i];
     DWORD *stk = &r->slot;             /* esp at function entry: [0] = return address */
     DWORD esp0 = (DWORD)stk, tid = GetCurrentThreadId();
     Frame *f = NULL;
-    int k, me = thr(), depth;
+    int k, me, depth;
+    if (bt.on && i == bt.hook) { batch_enter(i, stk); return; }   /* the next file: everything below starts afresh */
+    me = thr();
     if (i == FHOOK) { if (FX64) force_ncol(r, stk); else force_reg(r, stk); return; }   /* c2force: no event line */
     if (i == IHOOK) { feed_point(r, stk); return; }   /* c2feed: no event line */
     if (i == FSHOOK || i == FSHOOK2) { if (FS64 && !FS86) force_slot64(r, stk); else force_slot(r, stk); return; }  /* c2force slots: no event line */
@@ -6389,10 +6426,12 @@ static void __cdecl on_entry_(int i, Regs *r) {
 
 /* called from the common exit stub: (push k) ; pushfd; pushad; push esp; call.  r->slot = k, becomes ret */
 static void __cdecl on_exit2(Regs *r) {
-    int k = (int)r->slot, me = thr(), d;
+    int k = (int)r->slot, me, d;
     Frame *f = &frames[k];
     Hook *h = &hooks[f->hook];
     r->slot = f->ret;
+    if (bt.on && f->hook == bt.hook) { batch_leave(r->eax); return; }
+    me = thr();
     d = f->d;
     if (f->tid) { f->tid = 0; tdep[me] = d; }
     if (f->hook == FEHOOK) { force_elem_exit(); return; }   /* c2force colour membership: no event line */
@@ -6412,9 +6451,9 @@ static void __cdecl on_exit2(Regs *r) {
     seq++;
 }
 static void __cdecl on_exit_(Regs *r) {
-    if (lkinit) EnterCriticalSection(&lk);
+    if (bt.lkinit) EnterCriticalSection(&bt.lk);
     on_exit2(r);
-    if (lkinit) LeaveCriticalSection(&lk);
+    if (bt.lkinit) LeaveCriticalSection(&bt.lk);
 }
 
 static BYTE *put32(BYTE *p, DWORD v) { *(DWORD *)p = v; return p + 4; }
@@ -6552,6 +6591,216 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "pas_psp")) PAS_PSP = v;
     else if (!strcmp(nm, "pas_ovl")) PAS_OVL = v;
 }
+
+/* The head of a file's log: which points are hooked, the directives. Once per process, or per file (`batch`). */
+static void points(void) {
+    int i;
+    out("# c2trace base %x hooks %d\n", (DWORD)bt.base, nhooks);
+    if (nffilt) out("# func %d\n", nffilt);             /* marker: this DLL filters by function (`func`) */
+    if (IHOOKID >= 0) {                                 /* c2feed */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == IHOOKID) IHOOK = i;
+        fd_load();
+        out("# c2feed point %d %s %s\n", IHOOK, fd_text ? fd_mode : "-", fd_fname);
+    }
+    for (i = 0; i < nhooks; i++)                        /* c2force callee conventions (T41): a cfg with only */
+        if (cvpoint[i] == 1) { out("# c2force convpoint %d\n", i); fload(); break; }   /* that point reads them too */
+    if (FHOOKID >= 0) {                                 /* c2force: the decision hook, then the directives */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FHOOKID) FHOOK = i;
+        out("# c2force point %d\n", FHOOK);
+        if (FHOOK >= 0) fload();
+    }
+    if (FXOHOOKID >= 0) {                               /* c2force prio on NColor */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FXOHOOKID) FXOHOOK = i;
+        out("# c2force orderpoint %d\n", FXOHOOK);
+    }
+    if (FCHOOKID >= 0) {                                /* c2force scratch picks */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FCHOOKID) FCHOOK = i;
+        out("# c2force scratchpoint %d\n", FCHOOK);
+    }
+    if (FQPICKID >= 0) {                                /* c2force schedule (T32 M4) */
+        for (i = 0; i < nhooks; i++) { if (hooks[i].id == FQPICKID) FQPICK = i; if (hooks[i].id == FQREGID) FQREG = i; }
+        out("# c2force schedpoint %d %d\n", FQPICK, FQREG);
+        if (FQPICK >= 0 && FQREG >= 0 && FHOOK < 0 && FSHOOK < 0) fload();
+    }
+    if (FSHOOKID >= 0) {                                /* c2force slots (T32 M2) */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FSHOOKID) FSHOOK = i;
+        if (FSHOOK2ID >= 0) for (i = 0; i < nhooks; i++) if (hooks[i].id == FSHOOK2ID) FSHOOK2 = i;
+        out("# c2force slotpoint %d\n", FSHOOK);
+        if (FSHOOK >= 0 && FHOOK < 0 && !(FQPICK >= 0 && FQREG >= 0)) fload();
+    }
+    if (FFHOOKID >= 0) {                                /* c2force x87 stack or memory (T35 M3b) */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FFHOOKID) FFHOOK = i;
+        out("# c2force fppoint %d\n", FFHOOK);
+    }
+    if (FRC7HOOKID >= 0) {                              /* c2force recalc, step 7 */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FRC7HOOKID) FRC7HOOK = i;
+        out("# c2force recalc7point %d\n", FRC7HOOK);
+    }
+    if (FRLHOOKID >= 0) {                               /* c2force recalcload */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FRLHOOKID) FRLHOOK = i;
+        out("# c2force recalcloadpoint %d\n", FRLHOOK);
+    }
+    if (FGHOOKID >= 0) {                                /* c2force riscify */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FGHOOKID) FGHOOK = i;
+        out("# c2force riscifypoint %d\n", FGHOOK);
+    }
+    if (FBHOOKID >= 0) {                                /* c2force spill */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FBHOOKID) FBHOOK = i;
+        out("# c2force spillpoint %d\n", FBHOOK);
+    }
+    {                                                   /* c2force inline decisions: all four points or none */
+        int pts = 0;
+        for (i = 0; i < nhooks; i++) if (inpt[i]) pts |= 1 << inpt[i];
+        if (pts && (pts & 0x1e) != 0x1e) for (i = 0; i < nhooks; i++) inpt[i] = 0;
+        inprobe = (pts & 0x3e) == 0x3e;                 /* point 5: SICT's own node (cl 17.00) */
+        if (pts) out("# c2force inlinepoint %d\n", (pts & 0x1e) == 0x1e ? 4 : -1);
+    }
+    if (FWHOOKID >= 0) {                                /* c2force operand swaps (T35 M3a) */
+        for (i = 0; i < nhooks; i++) { if (hooks[i].id == FWHOOKID) FWHOOK = i; if (hooks[i].id == FWPREID) FWPRE = i; }
+        if (FWPREID >= 0 && FWPRE < 0) FWHOOK = -1;
+        out("# c2force swappoint %d\n", FWHOOK);
+    }
+    if (FKHOOKID >= 0) {                                /* c2force colour order / width (needs the fslot globals) */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FKHOOKID) FKHOOK = i;
+        if (FSHOOK < 0) FKHOOK = -1;
+        out("# c2force colourpoint %d\n", FKHOOK);
+    }
+    if (FEHOOKID >= 0) {                                /* c2force colour membership (needs the fslot globals) */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FEHOOKID) FEHOOK = i;
+        if (FSHOOK < 0) FEHOOK = -1;
+        out("# c2force elempoint %d\n", FEHOOK);
+    }
+}
+
+/* Several files in one process (cfg `batch <hook id>`): c2.dll is loaded once, and cl calls _InvokeCompilerPassW(argc,
+ * argv, ..) once per file, on the main thread, after c1xx has read all of them, in an order of its own (17.00: not the
+ * command line's). At its entry our sections are copied back, so the hooks run as in a fresh process; the file is known
+ * by c2's own `-f NAME` argument, never by counting. The C2FORCE file has one section per file:
+ *     file NAME [OBJECT]      NAME: the source as c2 gets it (a full path), or its last component; a name with blanks in
+ *                             "..". OBJECT: where the object goes in place of cl's /Fo (the listing beside it, .asm)
+ * The lines before the first `file` line belong to every file, first. The k-th run of a name takes its k-th section (copies
+ * of one source give the same IL, so which run is which does not matter). A section's lines are numbered from 0, after the
+ * common ones. The log: `# file S NAME` (S: the section, from 1; 0: no section, no lines but the common ones), then what a
+ * single compile logs to its `# end seq N`, then `# file S end rc RC` (RC: what c2 returned, hex). */
+#ifdef C2T_BATCH
+static void batch_start(void) {          /* the end of install(): our sections as every file finds them */
+    BYTE *m = (BYTE *)bt.hi; DWORD pe = *(DWORD *)(m + 0x3c); int k, q, n = *(WORD *)(m + pe + 6);
+    BYTE *sh = m + pe + 24 + *(WORD *)(m + pe + 20);
+    out("# batch hook %d", bt.hook);
+    flush();
+    for (k = 0; k < n; k++, sh += 40)
+        for (q = 0; q < 2; q++)
+            if (!strncmp((char *)sh, q ? ".c2tb" : ".c2td", 8)) { bt.at[q] = m + *(DWORD *)(sh + 12); bt.size[q] = *(DWORD *)(sh + 8); }
+    for (q = 0; q < 2; q++) {
+        if (!bt.size[q] || !(bt.copy[q] = (BYTE *)VirtualAlloc(NULL, bt.size[q], MEM_COMMIT, PAGE_READWRITE))) {
+            out(" failed\n"); flush(); TerminateProcess(GetCurrentProcess(), 0xc3);
+        }
+        memcpy(bt.copy[q], bt.at[q], bt.size[q]);
+    }
+    out(" reset %lu\n", bt.size[0] + bt.size[1]);
+}
+static void bnarrow(const unsigned short *w, char *c, int max) {     /* UTF-16 to UTF-8 (surrogates one by one) */
+    int m = 0;
+    for (; *w && m < max - 4; w++) {
+        if (*w < 0x80) c[m++] = (char)*w;
+        else if (*w < 0x800) { c[m++] = (char)(0xc0 | *w >> 6); c[m++] = (char)(0x80 | (*w & 63)); }
+        else { c[m++] = (char)(0xe0 | *w >> 12); c[m++] = (char)(0x80 | (*w >> 6 & 63)); c[m++] = (char)(0x80 | (*w & 63)); }
+    }
+    c[m] = 0;
+}
+static int bwide(const char *s, unsigned short *w, int max) {
+    const BYTE *p = (const BYTE *)s; int m = 0;
+    while (*p && m < max - 1) {
+        if (*p < 0x80) w[m++] = *p++;
+        else if ((*p & 0xe0) == 0xc0 && p[1]) { w[m++] = (WORD)((*p & 31) << 6 | (p[1] & 63)); p += 2; }
+        else if ((*p & 0xf0) == 0xe0 && p[1] && p[2]) { w[m++] = (WORD)((*p & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63)); p += 3; }
+        else return 0;
+    }
+    w[m] = 0;
+    return !*p;
+}
+static int bch(char c) { return c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? c + 32 : (BYTE)c; }
+static int bsame(const char *want, const char *path) {               /* a `file` line's NAME against c2's -f */
+    const char *p; int full = strchr(want, '/') || strchr(want, '\\');
+    if (!full) for (p = path; *p; p++) if (*p == '\\' || *p == '/') path = p + 1;
+    while (*want && bch(*want) == bch(*path)) want++, path++;
+    return !*want && !*path;
+}
+static const char *bword(const char *c, char *w, int max) {          /* the next word, or "a quoted one" */
+    int m = 0, q;
+    while (*c == ' ' || *c == '\t') c++;
+    q = *c == '"';
+    if (q) c++;
+    while (*c && *c != '\r' && *c != '\n' && (q ? *c != '"' : *c != ' ' && *c != '\t') && m < max - 1) w[m++] = *c++;
+    w[m] = 0;
+    return q && *c == '"' ? c + 1 : c;
+}
+static int bsection(const char *path, int k, char *obj, int max) {   /* the k-th `file` line for path: its number, OBJECT */
+    char p[MAX_PATH], kw[16], w[3300]; static char line[32768]; FILE *fp; int sect = 0, part = 0, hit = 0;
+    obj[0] = 0;
+    if (!GetEnvironmentVariableA("C2FORCE", p, sizeof p) || !(fp = fopen(p, "r"))) return 0;
+    while (!hit && fgets(line, sizeof line, fp)) {
+        int head = !part;
+        part = !strchr(line, '\n');                                  /* (a piece of a longer line is no line) */
+        if (!head || sscanf(line, "%15s", kw) != 1 || strcmp(kw, "file")) continue;
+        sect++;
+        { const char *c = bword(strstr(line, "file") + 4, w, sizeof w); if (bsame(w, path) && --k < 0) { bword(c, obj, max); hit = sect; } }
+    }
+    fclose(fp);
+    return hit;
+}
+static void barg(unsigned short **p, const char *opt, const char *path) {   /* argument p of c2: opt and path instead */
+    unsigned short *w = bt.text[bt.narg]; int n, k;
+    if (!(*p)[strlen(opt)]) p++, opt = "";                           /* (`-Fa PATH` comes as two arguments, `-FoPATH` as one) */
+    n = (int)strlen(opt);
+    for (k = 0; k < n; k++) w[k] = (BYTE)opt[k];
+    if (!bwide(path, w + n, 1100 - n)) return;
+    bt.argp[bt.narg] = p; bt.arg[bt.narg++] = *p; *p = w;
+}
+static void batch_enter(int i, DWORD *stk) {     /* _InvokeCompilerPassW(argc, argv, ..): a new file */
+    int argc = (int)stk[1], q, k = 0; unsigned short **argv = (unsigned short **)stk[2]; Frame *f;
+    char path[3300], obj[3300]; unsigned __int64 h = 14695981039346656037ui64; const char *c;
+    flush();
+    for (q = 0; q < 2; q++) memcpy(bt.at[q], bt.copy[q], bt.size[q]);
+    /* from here on this DLL is as install() left it */
+    path[0] = 0;
+    for (q = 0; q + 1 < argc; q++) if (argv[q][0] == '-' && argv[q][1] == 'f' && !argv[q][2]) bnarrow(argv[q + 1], path, sizeof path);
+    for (c = path; *c; c++) h = (h ^ (BYTE)bch(*c)) * 1099511628211ui64;
+    for (q = 0; q < bt.n && q < BTMAX; q++) k += bt.seen[q] == h;
+    if (bt.n < BTMAX) bt.seen[bt.n] = h;
+    bt.sec = path[0] && bt.n < BTMAX ? bsection(path, k, obj, sizeof obj) : (obj[0] = 0);
+    bt.n++; bt.in = 1; bt.narg = 0;
+    out("# file %d %s\n", bt.sec, path[0] ? path : "?");
+    if (obj[0]) for (q = 0; q < argc; q++) {
+        if (argv[q][0] != '-' || argv[q][1] != 'F' || !argv[q][2] || (!argv[q][3] && q + 1 == argc)) continue;
+        if (argv[q][2] == 'o' && bt.narg < 3) barg(&argv[q], "-Fo", obj);
+        else if (argv[q][2] == 'a' && bt.narg < 3) {
+            char *e;
+            strcpy(path, obj); e = strrchr(path, '.');
+            if (!e || strchr(e, '\\') || strchr(e, '/')) e = path + strlen(path);
+            strcpy(e, ".asm");
+            barg(&argv[q], "-Fa", path);
+        }
+    }
+    points();
+    f = &frames[MAXDEPTH - 1];                   /* the last slot, and no depth: events and frames are a single compile's */
+    f->hook = i; f->esp = (DWORD)stk; f->ret = stk[0]; f->tid = GetCurrentThreadId(); f->d = 0;
+    stk[0] = (DWORD)(exits + 10 * (MAXDEPTH - 1));
+    flush();
+}
+static void ending(void);
+static void batch_leave(DWORD rc) {
+    int q;
+    for (q = 0; q < bt.narg; q++) *bt.argp[q] = bt.arg[q];           /* cl's own strings back */
+    bt.narg = 0; bt.in = 0;
+    ending();
+    out("# file %d end rc %lx\n", bt.sec, rc);
+    flush();
+}
+#else
+static void batch_enter(int i, DWORD *stk) { }
+static void batch_leave(DWORD rc) { }
+#endif
 
 static void install(BYTE *base) {
     char path[MAX_PATH], line[4096];
@@ -6796,89 +7045,23 @@ static void install(BYTE *base) {
         } else if (!strcmp(a, "func") && nffilt < MAXFF) {
             if (sscanf(line, "func %1023s", ffilt[nffilt]) == 1) nffilt++;
         } else if (!strcmp(a, "flush")) eachflush = 1;
+#ifdef C2T_BATCH
+        else if (!strcmp(a, "batch")) {              /* batch <hook id>: _InvokeCompilerPassW, once per file */
+            int id, q;
+            if (sscanf(line, "batch %d", &id) == 1)
+                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) { bt.hook = q; bt.on = 1; }
+        }
+#endif
     }
     fclose(fp);
     if (GetEnvironmentVariableA("C2TRACE_LOG", path, sizeof path))
-        logf = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+        bt.logf = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
     logcap = (unsigned __int64)4096 << 20;
     if (GetEnvironmentVariableA("C2TRACE_MAXLOG_MB", path, sizeof path)) logcap = (unsigned __int64)atoi(path) << 20;
-    InitializeCriticalSection(&lk); lkinit = 1;
+    InitializeCriticalSection(&bt.lk); bt.lkinit = 1;
     delta = (DWORD)base - imgbase;
-    out("# c2trace base %x hooks %d\n", (DWORD)base, nhooks);
-    if (nffilt) out("# func %d\n", nffilt);             /* marker: this DLL filters by function (`func`) */
-    if (IHOOKID >= 0) {                                 /* c2feed */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == IHOOKID) IHOOK = i;
-        fd_load();
-        out("# c2feed point %d %s %s\n", IHOOK, fd_text ? fd_mode : "-", fd_fname);
-    }
-    for (i = 0; i < nhooks; i++)                        /* c2force callee conventions (T41): a cfg with only */
-        if (cvpoint[i] == 1) { out("# c2force convpoint %d\n", i); fload(); break; }   /* that point reads them too */
-    if (FHOOKID >= 0) {                                 /* c2force: the decision hook, then the directives */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FHOOKID) FHOOK = i;
-        out("# c2force point %d\n", FHOOK);
-        if (FHOOK >= 0) fload();
-    }
-    if (FXOHOOKID >= 0) {                               /* c2force prio on NColor */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FXOHOOKID) FXOHOOK = i;
-        out("# c2force orderpoint %d\n", FXOHOOK);
-    }
-    if (FCHOOKID >= 0) {                                /* c2force scratch picks */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FCHOOKID) FCHOOK = i;
-        out("# c2force scratchpoint %d\n", FCHOOK);
-    }
-    if (FQPICKID >= 0) {                                /* c2force schedule (T32 M4) */
-        for (i = 0; i < nhooks; i++) { if (hooks[i].id == FQPICKID) FQPICK = i; if (hooks[i].id == FQREGID) FQREG = i; }
-        out("# c2force schedpoint %d %d\n", FQPICK, FQREG);
-        if (FQPICK >= 0 && FQREG >= 0 && FHOOK < 0 && FSHOOK < 0) fload();
-    }
-    if (FSHOOKID >= 0) {                                /* c2force slots (T32 M2) */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FSHOOKID) FSHOOK = i;
-        if (FSHOOK2ID >= 0) for (i = 0; i < nhooks; i++) if (hooks[i].id == FSHOOK2ID) FSHOOK2 = i;
-        out("# c2force slotpoint %d\n", FSHOOK);
-        if (FSHOOK >= 0 && FHOOK < 0 && !(FQPICK >= 0 && FQREG >= 0)) fload();
-    }
-    if (FFHOOKID >= 0) {                                /* c2force x87 stack or memory (T35 M3b) */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FFHOOKID) FFHOOK = i;
-        out("# c2force fppoint %d\n", FFHOOK);
-    }
-    if (FRC7HOOKID >= 0) {                              /* c2force recalc, step 7 */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FRC7HOOKID) FRC7HOOK = i;
-        out("# c2force recalc7point %d\n", FRC7HOOK);
-    }
-    if (FRLHOOKID >= 0) {                               /* c2force recalcload */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FRLHOOKID) FRLHOOK = i;
-        out("# c2force recalcloadpoint %d\n", FRLHOOK);
-    }
-    if (FGHOOKID >= 0) {                                /* c2force riscify */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FGHOOKID) FGHOOK = i;
-        out("# c2force riscifypoint %d\n", FGHOOK);
-    }
-    if (FBHOOKID >= 0) {                                /* c2force spill */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FBHOOKID) FBHOOK = i;
-        out("# c2force spillpoint %d\n", FBHOOK);
-    }
-    {                                                   /* c2force inline decisions: all four points or none */
-        int pts = 0;
-        for (i = 0; i < nhooks; i++) if (inpt[i]) pts |= 1 << inpt[i];
-        if (pts && (pts & 0x1e) != 0x1e) for (i = 0; i < nhooks; i++) inpt[i] = 0;
-        inprobe = (pts & 0x3e) == 0x3e;                 /* point 5: SICT's own node (cl 17.00) */
-        if (pts) out("# c2force inlinepoint %d\n", (pts & 0x1e) == 0x1e ? 4 : -1);
-    }
-    if (FWHOOKID >= 0) {                                /* c2force operand swaps (T35 M3a) */
-        for (i = 0; i < nhooks; i++) { if (hooks[i].id == FWHOOKID) FWHOOK = i; if (hooks[i].id == FWPREID) FWPRE = i; }
-        if (FWPREID >= 0 && FWPRE < 0) FWHOOK = -1;
-        out("# c2force swappoint %d\n", FWHOOK);
-    }
-    if (FKHOOKID >= 0) {                                /* c2force colour order / width (needs the fslot globals) */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FKHOOKID) FKHOOK = i;
-        if (FSHOOK < 0) FKHOOK = -1;
-        out("# c2force colourpoint %d\n", FKHOOK);
-    }
-    if (FEHOOKID >= 0) {                                /* c2force colour membership (needs the fslot globals) */
-        for (i = 0; i < nhooks; i++) if (hooks[i].id == FEHOOKID) FEHOOK = i;
-        if (FSHOOK < 0) FEHOOK = -1;
-        out("# c2force elempoint %d\n", FEHOOK);
-    }
+    bt.base = base;
+    if (!bt.on) points();                               /* (several files: at the start of each one, batch_enter) */
 
     code = (BYTE *)VirtualAlloc(NULL, 64 * MAXHOOK + 10 * MAXDEPTH + 64, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     if (!code) return;
@@ -6931,6 +7114,9 @@ static void install(BYTE *base) {
         VirtualProtect(tgt, h->steal, old, &old);
     }
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+#ifdef C2T_BATCH
+    if (bt.on) batch_start();
+#endif
     flush();
 }
 
@@ -6957,23 +7143,29 @@ static LONG WINAPI fault_log(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static void ending(void) {              /* the end of a log: once per process, or per file (`batch`) */
+    LONG k;
+    for (k = 0; k < nfault && k < 4; k++) out("\n%s", fault_txt[k]);
+    if (nfault > 4) out("# exceptions in c2: %ld (the first 4 above)\n", nfault);
+    out("# end seq %lu\n", seq);
+}
+
 BOOL WINAPI DllMain(HINSTANCE hi, DWORD reason, LPVOID res) {
     if (reason == DLL_PROCESS_ATTACH) {
         HMODULE c2 = GetModuleHandleA("c2.dll");
+        bt.logf = INVALID_HANDLE_VALUE; bt.hi = hi;
         DisableThreadLibraryCalls(hi);
         if (c2) install((BYTE *)c2);
-        if (c2 && logf != INVALID_HANDLE_VALUE) {
+        if (c2 && bt.logf != INVALID_HANDLE_VALUE) {
             typedef PVOID (WINAPI *aveh_fn)(DWORD, LONG (WINAPI *)(EXCEPTION_POINTERS *));
             aveh_fn aveh = (aveh_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler");
             if (aveh) aveh(1, fault_log);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (logf != INVALID_HANDLE_VALUE) {
-            LONG k;
-            for (k = 0; k < nfault && k < 4; k++) out("\n%s", fault_txt[k]);
-            if (nfault > 4) out("# exceptions in c2: %ld (the first 4 above)\n", nfault);
-            out("# end seq %lu\n", seq);
-            flush(); CloseHandle(logf); logf = INVALID_HANDLE_VALUE;
+        if (bt.logf != INVALID_HANDLE_VALUE) {
+            if (!bt.on) ending();
+            else out(bt.in ? "\n# batch ended inside file %d\n" : "# batch end %d\n", bt.in ? bt.sec : bt.n);
+            flush(); CloseHandle(bt.logf); bt.logf = INVALID_HANDLE_VALUE;
         }
     }
     return TRUE;
@@ -7119,6 +7311,41 @@ def kernel32_lib(root, cl, env, d):
     return out_lib
 
 
+DLL_KEPT = {"bt"}      # c2trace.dll's variables that live as long as the process; every other one is reset per file
+
+
+def check_statics(obj):
+    """[(section, name)] of c2trace.obj's variables outside .c2td / .c2tb (what batch_enter copies back for each file of a
+    process) that are not in DLL_KEPT: such a variable would carry one file's state into the next. None when the
+    compiler that built it is too old for the sections (13.00, VC6: the DLL has no `batch` there)."""
+    b = open(obj, "rb").read()
+    nsec, _, st, ns, oh = struct.unpack_from("<HIIIH", b, 2)
+    strs = st + 18 * ns
+
+    def text(o):
+        if b[o:o + 4] != b"\0\0\0\0":
+            return b[o:o + 8].rstrip(b"\0").decode("latin-1")
+        p = strs + struct.unpack_from("<I", b, o + 4)[0]
+        return b[p:b.index(b"\0", p)].decode("latin-1")
+    secs = [text(20 + oh + 40 * k) for k in range(nsec)]
+    flags = [struct.unpack_from("<I", b, 20 + oh + 40 * k + 36)[0] for k in range(nsec)]
+    if ".c2tb" not in secs:
+        return None
+    out, i = [], 0
+    while i < ns:
+        o = st + 18 * i
+        val, sec, _ty, cl, aux = struct.unpack_from("<IhHBB", b, o + 8)
+        name = text(o)
+        i += 1 + aux
+        if sec == 0 and cl == 2 and val:                               # a common variable: the linker puts it in .bss
+            out.append(("common", name))
+        if sec <= 0 or not flags[sec - 1] & 0x80000000 or secs[sec - 1] in (".c2td", ".c2tb") or name == secs[sec - 1]:
+            continue                                                   # (0x80000000: a writable section)
+        if name.lstrip("_") not in DLL_KEPT:
+            out.append((secs[sec - 1], name))
+    return out
+
+
 def install():
     if not os.path.isdir(TRACE):
         sys.exit("missing %s: cp -RL work/toolchain/vs2005 work/toolchain/vs2005-trace" % TRACE)
@@ -7145,6 +7372,10 @@ def install():
         rc, out = run_tool(cl, trace=False, extra_env=env)
         if rc:
             sys.exit(out)
+        bad = check_statics(os.path.join(d, "c2trace.obj"))
+        if bad:
+            sys.exit("c2trace.dll: variables outside the sections that are reset for each file (docs/c2/c2force.md "
+                     "\"Several files in one process\"): %s" % ", ".join("%s in %s" % (n, x) for x, n in bad))
         _replace(os.path.join(TBIN, "c2trace.dll"), open(os.path.join(d, "c2trace.dll"), "rb").read())
     _installed()
 
@@ -7217,22 +7448,35 @@ def _fast_cl(root):
         return _FAST[root]
 
 
-def run_tool(args, trace=True, extra_env=None):
+def run_tool(args, trace=True, extra_env=None, timeout=None):
+    """(exit status, output) of a tool of the (traced) toolchain. timeout: seconds, then it is killed with what it
+    started and subprocess.TimeoutExpired raised."""
     fast = _fast_cl(TRACE) if trace and not (args[:1] and (args[0] == "--tool" or args[0].lower() in msvc.TOOLS)) \
         else None
     if fast:                                           # cl.exe straight (what msvc.py would start), no Python start
         e = dict(fast[1])
         e["VS8_ROOT"] = TRACE
         e.update(extra_env or {})
-        p = subprocess.run([fast[0]] + list(args), env=e, stdin=subprocess.DEVNULL, capture_output=True)
+        p = subprocess.run([fast[0]] + list(args), env=e, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         return p.returncode, (p.stdout + p.stderr).decode("latin-1")
     e = os.environ.copy()
     if trace:
         e["VS8_ROOT"] = TRACE
     e.update(extra_env or {})
-    p = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "msvc.py")] + args, env=e,
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
-    return p.returncode, p.stdout + p.stderr
+    cmd = [sys.executable, os.path.join(ROOT, "tools", "msvc.py")] + args
+    if timeout is None or os.name == "nt":
+        p = subprocess.run(cmd, env=e, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                           timeout=timeout)
+        return p.returncode, p.stdout + p.stderr
+    with subprocess.Popen(cmd, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          errors="replace", start_new_session=True) as p:
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except BaseException:
+            os.killpg(p.pid, 9)                        # msvc.py and the cl it waits for (the wine keeper has its own)
+            p.wait()
+            raise
+    return p.returncode, out + err
 
 
 def run_pch(args, remote=True):
@@ -7573,6 +7817,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                 f.writelines("i %d %d %d %x\n" % t for t in ins)
             f.writelines("e %s\n" % s for s in h["e"])
             f.writelines("x %s\n" % s for s in h["x"])
+            if h.get("batch"):                  # several files in one process: _InvokeCompilerPassW, once per file
+                f.write("batch %d\n" % k)
             if h.get("fslot") and h["fslot"].get("kind") == "stackpack":   # x64 (17.00): force_slot64's layout
                 f.write("fslot64 %d %s\n" % (k, " ".join(h["fslot"][x] for x in SLOT64_KEYS)))
                 if h["fslot"].get("x86"):       # 17.00 x86: 14.00's frame rules on StackPack (force_slot)

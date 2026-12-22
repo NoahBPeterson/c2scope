@@ -68,6 +68,29 @@ def compile_(repo, path, lines, keep):
     return log, coff.Object(obj)
 
 
+def compile_many(repo, jobs, procs=1, batch=64, timeout=None):
+    """compile_ for many: jobs [(path, lines, keep), ...] -> [(log, object), ...] in the same order, with up to `batch`
+    files in one cl process and `procs` processes at a time (c2force17.compile_many: the same results as one by one;
+    docs/c2/c2force.md "Several files in one process"). path may repeat (one source, many sets of lines); one keep
+    directory per job. A job that does not compile gives (message, None) and leaves the others alone. `// build: ltcg`
+    files are linked one by one, as compile_ does."""
+    out, groups = [None] * len(jobs), {}
+    for k, (path, lines, keep) in enumerate(jobs):
+        if build.settings(open(os.path.join(repo, path)).read())[0]:
+            try:
+                out[k] = compile_ltcg(repo, path, lines, keep)
+            except (Exception, SystemExit) as e:
+                out[k] = ("%s: %s" % (type(e).__name__, e), None)
+        else:
+            groups.setdefault(tuple(cl_flags(repo, path)), []).append(k)
+    for fl, ks in groups.items():
+        res = c2force17.compile_many([(os.path.join(repo, jobs[k][0]),) + tuple(jobs[k][1:]) for k in ks], list(fl), procs,
+                                     batch, timeout)
+        for k, (log, obj) in zip(ks, res):
+            out[k] = (log, coff.Object(obj) if obj else None)
+    return out
+
+
 def compile_ltcg(repo, path, lines, keep):
     """A `// build: ltcg` file: the project's own build (cl /GL, then link /LTCG with its stand-ins), the link run by
     the traced toolchain's link.exe, in which c2 does its work; the lines go to the tracing DLL as in a compile."""
