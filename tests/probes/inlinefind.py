@@ -24,6 +24,22 @@ _rows = _if.describe(_fd, _c, _fd.find(_c.slim, None, _c.name, 0, None, _c), Fal
 check("inlinefind: is_wet found twice in pair_up, its argument and its result named",
       [(_if.undecorate(r["helper"]), ["%x..%x" % t for t in r["ranges"]], r["args"], r["result"]) for r in _rows],
       [("is_wet", ["2c..41"], ["arg 0 = [esi+0x14]"], "in edx from 4a on"), ("is_wet", ["4f..61"], ["arg 0 = [edi+0x14]"], "in eax from 6a on")])
+# a helper that reads p->x and p->y, and a caller that reads both again behind it for something else (own code, 13.10.3052):
+#   float Slope::at(const Pt& p) const { return oz - ((p.y - oy) * ny + (p.x - ox) * nx) / nz; }
+#   void put(Slope* s, Pt* p, Pt* out) { out[0].z = s->at(*p); out[1].x = p->x; out[1].y = p->y; ... }
+_AT, _PUT = (bytes.fromhex(x) for x in (
+    "8b442404d94004d86108d84914d900d86104d84910dec1d87118d8690cc20400",
+    "8b442408d940048b4c2404d86108d84914d900d86104d84910dec1d87118d8690c8b4c240cd959088b1089510c8b50048951108b50088951148b108951188b500489511c8b50048951248b00894128c3"))
+_f2 = {n: (_cf.decode(b, 0, "x86", {}), len(b)) for n, b in (("?at@Slope@@QBEMABUPt@@@Z", _AT), ("?put@@YAXPAUSlope@@PAUPt@@1@Z", _PUT))}
+_a2 = {n: _cf.analyse(i, 0, "x86") for n, (i, _s) in _f2.items()}
+_s2 = {n: _cf.Slim(a, _f2[n][1]) for n, a in _a2.items()}
+_x2 = _tr.ObjStats(_s2, "x86")
+_F2 = _if.Finder(_x2, [_if.Lib("x86", {}, {n: dict(size=_f2[n][1], raw=_s2[n], whole=None, spliced=()) for n in _s2 if "Slope@@QBE" in n})], 300, False)
+_c2 = _if.Caller(_a2["?put@@YAXPAUSlope@@PAUPt@@1@Z"], "?put@@YAXPAUSlope@@PAUPt@@1@Z", 0, len(_PUT), _f2["?put@@YAXPAUSlope@@PAUPt@@1@Z"][0])
+_r2 = _if.describe(_F2, _c2, _F2.find(_c2.slim, None, _c2.name, 0, None, _c2), False)
+_store = min((x for x, i in _f2["?put@@YAXPAUSlope@@PAUPt@@1@Z"][0].items() if i.mn.startswith("fst")), default=None)
+check("inlinefind: a copy ends at its last instruction, not at a later read of the same place (Mount & Blade 0x4b2880)",
+      [(len(r["ranges"]), r["ranges"][0][1] <= _store) for r in _r2], [(1, True)])
 check("inlinefind: the getter is left out as too generic", (_fd.considered, _fd.generic), (2, 1))
 check("inlinefind: a draft that has one of the two copies", [r["draft"] for r in _rows], ["the draft has 1 of the 2 copies"] * 2)
 check("inlinefind: decorated names", [_if.undecorate(n) for n in ("?f@C@ns@@QAEHXZ", "??0C@ns@@QAE@XZ", "??1C@@QAE@XZ", "??YV2@@QAEXABU0@@Z", "_memcpy",

@@ -1368,14 +1368,17 @@ class Caller:
         """[(first, past the last)] of the instructions that belong to the copy."""
         bound = {v for v in w.s.values() if v[0] not in ("c",)}
         at, seen = set(w.at), set()
-        blocks = {self.block_of.get(x) for x in w.at}
+        last = {}                          # block -> its last matched instruction: what the copy reads it reads before that
+        for x in w.at:                     # (a later load of the same place belongs to the code behind it)
+            b = self.block_of.get(x)
+            last[b] = max(last.get(b, 0), x)
 
         def go(e):
             if e in bound or e in seen or not isinstance(e, tuple) or e[0] in ("a", "c", "k"):
                 return
             seen.add(e)
             for x in self.where.get(e, ()):
-                if self.block_of.get(x) in blocks:
+                if x <= last.get(self.block_of.get(x), -1):
                     at.add(x)
             for x in e[1:]:
                 if isinstance(x, tuple):

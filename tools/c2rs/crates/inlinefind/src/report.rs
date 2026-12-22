@@ -193,7 +193,13 @@ impl<'a> Caller<'a> {
     /// [(first, past the last)] of the instructions that belong to the copy.
     pub fn ranges(&self, ar: &Arena, w: &Walk) -> Vec<(u32, u32)> {
         let bound: HashSet<Id> = w.s.b.iter().map(|x| x.1).filter(|c| !ar.is_c(*c)).collect();
-        let blocks: HashSet<Option<u32>> = w.at.iter().map(|x| self.block_of.get(x).copied()).collect();
+        // block -> its last matched instruction: what the copy reads it reads before that (a later load of the same
+        // place belongs to the code behind it)
+        let mut last: HashMap<Option<u32>, u32> = HashMap::new();
+        for x in &w.at {
+            let l = last.entry(self.block_of.get(x).copied()).or_insert(0);
+            *l = (*l).max(*x);
+        }
         let mut at: HashSet<u32> = w.at.iter().copied().collect();
         let (mut seen, mut todo) = (HashSet::new(), w.exprs.clone());
         while let Some(e) = todo.pop() {
@@ -202,7 +208,7 @@ impl<'a> Caller<'a> {
                 continue;
             }
             for x in self.found.get(&e).into_iter().flatten() {
-                if blocks.contains(&self.block_of.get(x).copied()) {
+                if last.get(&self.block_of.get(x).copied()).is_some_and(|l| x <= l) {
                     at.insert(*x);
                 }
             }
