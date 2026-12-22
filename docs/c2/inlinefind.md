@@ -93,7 +93,41 @@ With `--draft`, each hit ends with what the draft has: the same code inlined, a 
 
 ## 5. Measured
 
-(numbers to follow)
+**Generated programs** (`tests/inlinefind_truth.py`): random helpers and callers compiled with /Ob0 and with /Ob2; a callee
+called in the first and not in the second was inlined (this agrees with c2's own log, `c2force --force inlinelog:`, on
+30 of 30 callers checked, 13.10.3052 and 14.00). Half as many helpers again are never called, as decoys. Seeds 101 to 104, not used
+while the rules were made; 13.10.3052, 14.00, 15.00, 17.00 x86 and x64 together, per caller and callee:
+
+| helper's size | inlined | found | recall | reports | right |
+|---|---|---|---|---|---|
+| up to 15 bytes | 207 | 17 | 8% | 17 | 17 |
+| 16 to 25 | 409 | 288 | 70% | 333 | 333 |
+| 26 to 40 | 1,139 | 804 | 71% | 799 | 799 |
+| 41 to 60 | 736 | 573 | 78% | 592 | 592 |
+| over 60 | 231 | 212 | 92% | 216 | 216 |
+| all | 2,722 | 1,894 | 70% | 1,957 | 1,957 |
+
+Generated code is kind to precision: its helpers use many different constants. Real code is not:
+
+**Mount & Blade** (13.10.3052), 150 of its byte-exact functions, the candidates from the image and from its units (8,041
+searched, 2,891 left out). The truth here is only what the *project's source* calls, and that source often repeats a
+helper's statements where the original probably called it:
+
+| confidence | reports | the source calls it | the source calls a function with this code under another name |
+|---|---|---|---|
+| high | 195 | 61 | 17 |
+| medium | 73 | 24 | 7 |
+| low | 8 | 0 | 2 |
+
+40 of the high reports whose helper the source does not name were read by hand (one reader, so an estimate): 26 are the
+helper (`frand`, `rand_below`, `vector4::out_length`, a blend function six times in one caller ..), 6 are the same code with
+another purpose, 8 are wrong. Over all high reports that makes about 4 of 5 right; of the ones a draft does not have,
+about 2 of 3. Recall by name is low: 64 of 688 inlined callees (9%; 16% from 26 to 100 bytes). Most of the rest are the
+standard library's one-line functions, which are below what can be told apart.
+
+`Party::collect_targets` (0x4b3910), the request's example: `terrain_is_water` (0x4893b0) at 4b3a09..4b3a23 on `[edi+0x5978]`,
+result in a frame slot, and at 4b3a37..4b3a49 on the caller's own object, result in eax; also `Party::map_speed` (0x4b25c0) at
+4b3926..4b3968, which the draft did not have either.
 
 ## 6. Limits
 
