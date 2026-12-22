@@ -195,6 +195,37 @@ def _many_lines():
     return out
 
 
+def _batch_logs():
+    """Offline: which files of a batch log are taken: not one whose c2 failed, faulted or did not end, nor any after it."""
+    import importlib
+    _sys.path.insert(0, os.path.join(HERE, "tools"))
+    try:
+        bl = importlib.import_module("c2force17").batch_logs
+    finally:
+        _sys.path.pop(0)
+
+    def f(n, rc="0", more="", end=True):
+        return "# file %d a.cpp\nx%d\n%s# end seq 0\n" % (n, n, more) + ("# file %d end rc %s\n" % (n, rc) if end else "")
+    out = []
+    for t in (f(2) + f(1), f(2) + f(1, "1") + f(3), f(2) + f(1, more="# exception c0000005 at 1\n") + f(3),
+              f(2) + f(1, end=False), f(2) + f(2) + f(3), f(0) + f(1), ""):
+        done, bad, seen, at = bl("# batch hook 3 reset 9\n" + t)
+        out.append([sorted(done), sorted(bad), sorted(seen), at])
+    return out
+
+
+def _many():
+    """tests/data/c2f17/many.py on every x86 row: a batch against single compiles."""
+    k = os.path.join(_tf.mkdtemp(prefix="c2f17_"), "rows.json")
+    with open(k, "w") as f:
+        _json.dump([[t[0], t[1], t[2], t[4]] for t in _F17 if t[5] in (0, 86)], f)
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+    r = _sp.run([_sys.executable, os.path.join(HERE, "tests", "data", "c2f17", "many.py"), k], capture_output=True, text=True,
+                cwd=HERE, env=dict(env, C2_BUILD="17.00-x86"))
+    m = _re.search(r"^MANY (.*)$", r.stdout, _re.M)
+    return _json.loads(m[1]) if m else {"differ": "no result: " + (r.stdout + r.stderr)[-1500:]}
+
+
 def c2force17_tests():
     need = [os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x) for x in ("x86", "x64")]
     if not all(os.path.isdir(x) for x in need):
@@ -215,6 +246,22 @@ def c2force17_tests():
             check("c2force17 %s %s %s: %s, code %s, same output" % (c, t[1], " ".join(t[2]), t[3],
                                                                   "changed" if moves else "unchanged"),
                   (got, n > 0, same), (t[3], moves, True))
+    check("c2force17 several files in one process, the log: a file whose c2 failed, faulted or did not end is at fault, "
+          "and nothing after it is taken", _batch_logs(),
+          [[[1, 2], [], [1, 2], None], [[2], [1], [1, 2, 3], None], [[2], [1], [1, 2, 3], None], [[2], [1], [1, 2], 1],
+           [[], [2], [2, 3], None], [[1], [], [0, 1], None], [[], [], [], None]])
+    m = _many()
+    ks = {x.split(":")[0] for t in _F17 if t[5] in (0, 86) for x in t[2]}
+    ks = (ks - {"sswap"}) | {"slot", "blocks"}
+    check("c2force17 17.00-x86 several files in one process: objects, relocations and logs as one by one, in two orders, "
+          "every kind a batch takes (%s runs in %s processes)" % (m.get("runs"), m.get("processes")),
+          (m["differ"], sorted(ks - set(m.get("kinds", []))), m.get("processes", 99) <= 40), ([], [], True))
+    check("c2force17 17.00-x86 several files: one that does not compile in the middle fails alone",
+          m.get("middle"), [True] * 6 + [None, True])
+    check("c2force17 17.00-x86 several files: the process killed, each file compiled on its own", m.get("killed"), [True] * 6)
+    check("c2force17 17.00-x86 several files: one keep directory for two jobs is refused", m.get("dirs"), "refused")
+    check("c2trace.dll: no variable outside the sections reset for each file; an added one is reported", m.get("statics"),
+          [[], ["forgotten", "late"]])
 
 
 c2force17_tests()

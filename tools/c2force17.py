@@ -21,6 +21,7 @@ import difflib
 import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -228,6 +229,171 @@ def compile17(src, cl, keep, lines):
     return log, obj
 
 
+BATCH_MAX = 64          # files per cl process: more gain little (docs/c2/c2force.md "Several files in one process")
+BATCH_NOT = set()       # kinds a batch does not take (compiled one by one): none is known to differ
+# flags a batch does not take (one file for all, child processes, or c2 working elsewhere): compiled one by one
+BATCH_FLAGS = re.compile(r"[-/](GL|LTCG|MP\d*|Z[iI]|Gm|Y[cuX].*|Fp.*|FR.*|Fr.*|analyze.*|clr.*|Fe.*|Fm.*|LD.*|link)$")
+
+
+def batch_point():
+    """_InvokeCompilerPassW's VA when this build is proven for several files in one process, else None."""
+    return c2trace.force_point("invoke")
+
+
+def _response(args):
+    """The text of a cl response file: one argument a line, quoted where it has a blank."""
+    out = []
+    for a in args:
+        if re.search(r"\s", a):
+            a = '"%s"' % (a + "\\" if a.endswith("\\") else a)
+        out.append(a)
+    return "\r\n".join(out) + "\r\n"
+
+
+def batch_logs(text):
+    """({section: log} of the files of a batch log that can be trusted, the sections at fault, the one c2 was in when the
+    process ended or None). A file is `# file S NAME` .. `# file S end rc 0` with its `# end seq` line; one after a file
+    whose c2 failed or faulted in the same process is not trusted (it may have found leftovers) and not at fault."""
+    out, cur, rows, bad, seen = {}, None, [], set(), set()
+    for ln in text.splitlines(True):
+        m = re.match(r"# file (\d+) (?:end rc ([0-9a-f]+)$)?", ln)
+        if m and m.group(2) is None:
+            cur, rows = int(m.group(1)), []
+            seen.add(cur)
+        elif m and cur == int(m.group(1)):
+            body = "".join(rows)
+            if m.group(2) != "0" or "\n# exception" in body or "\n# end seq " not in body or cur in out:
+                bad = bad or {cur}
+                out.pop(cur, None)                # (a section seen twice: neither)
+            elif cur and not bad:
+                out[cur] = body
+            cur = None
+        elif cur is not None:
+            rows.append(ln)
+    if cur is not None and not bad:
+        bad = {cur}
+    return out, bad, seen, cur
+
+
+def _batch(jobs, cl, timeout, errs):
+    """One cl process over jobs [(k, src, lines, keep)] -> ({k: (log, object)}, the k at fault for what is missing, the k
+    c2 was in when the process was killed at the timeout or None)."""
+    d = tempfile.mkdtemp(prefix="c2batch_")
+    try:
+        ff, cfg, log, rsp = (os.path.join(d, x) for x in ("c2force.txt", "c2trace.cfg", "c2trace.log", "cl.rsp"))
+        objs = {}
+        with open(ff, "w", encoding="utf-8") as f:
+            for k, src, lines, keep in jobs:
+                os.makedirs(keep, exist_ok=True)
+                objs[k] = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".obj")
+                for x in (objs[k], os.path.join(keep, "c2trace.log")):
+                    if os.path.exists(x):
+                        os.remove(x)
+                f.write('file "%s" "%s"\n' % (c2trace.msvc.winpath(src), c2trace.msvc.winpath(objs[k])))
+                f.writelines(x + "\n" for x in lines)
+        ik = (c2trace.c2build.name(), c2trace.ORIG_C2)
+        img = c2trace._IMAGES.get(ik) or c2trace.Image("c2")
+        c2trace._IMAGES[ik] = img
+        hooks = c2trace.force_hooks(img, [], [], ff) + [dict(c2trace.parse_hook(img, batch_point()), batch=True)]
+        c2trace.write_cfg(cfg, img, hooks, func=False, forced=True)
+        args = c2trace.msvc.convert(["/nologo", "/c", "/O2"] + list(cl)) + [
+            # the listing as run_trace asks for it: without one, c2's tuples carry other line numbers (`L<a>` sites move)
+            "/FAsc"] + [x + c2trace.msvc.winpath(d) + "\\" for x in ("/Fa", "/Fo")] + [
+            c2trace.msvc.winpath(src) for _k, src, _l, _d in jobs]
+        text = _response(args)
+        with open(rsp, "wb") as f:
+            f.write(text.encode("ascii") if text.isascii() else b"\xff\xfe" + text.encode("utf-16-le"))
+        c2trace.ccache.disk_guard(d)
+        hung, said = False, ""
+        try:
+            _rc, said = c2trace.run_tool(["@" + c2trace.msvc.winpath(rsp)], timeout=timeout, extra_env={
+                k: c2trace.msvc.winpath(v) for k, v in (("C2TRACE_CFG", cfg), ("C2TRACE_LOG", log), ("C2FORCE", ff))})
+        except subprocess.TimeoutExpired:
+            hung = True
+        c2trace.ccache.disk_guard(d, when="after a compile")
+        c2trace.STATS["compiles"] += 1
+        text = open(log, errors="replace").read() if os.path.exists(log) else ""
+        if text and not re.search(r"^# batch hook \d+ reset \d+$", text, re.M):
+            sys.exit("c2force: the installed c2trace.dll cannot compile several files in one process: run `uv run "
+                     "tools/c2build.py setup --c2 %s` and try again" % c2trace.c2build.name())
+        done, bad, seen, at = batch_logs(text)
+        res = {}
+        for s, (k, _src, lines, keep) in enumerate(jobs, 1):
+            if s not in done or not os.path.exists(objs[k]) or not os.path.getsize(objs[k]):
+                continue
+            check_supported(done[s], lines)
+            with open(os.path.join(keep, "c2trace.log"), "w", errors="replace") as f:
+                f.write(done[s])
+            with open(os.path.join(keep, "c2force.txt"), "w") as f:
+                f.writelines(x + "\n" for x in lines)
+            res[k] = (done[s], objs[k])
+        if not bad:                               # c2 never saw it: a front-end error
+            bad = {s for s in range(1, len(jobs) + 1) if s not in seen}
+        for k, src, _l, _d in jobs:
+            if k not in res:                      # what cl said about that source, for `single`'s message
+                errs[k] = [x.strip() for x in said.splitlines() if re.search(r"\berror [CD]\d{4}\b", x) and
+                           os.path.basename(src).lower() in x.lower()]
+        return res, {jobs[s - 1][0] for s in bad if s}, jobs[at - 1][0] if hung and at else None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def compile_many(jobs, cl, procs=1, batch=BATCH_MAX, timeout=None):
+    """compile17 for many files with the same flags: jobs [(src, lines, keep), ...] -> [(log, object), ...] in that order,
+    each what compile17(src, cl, keep, lines) gives (the same object, relocations and events), with up to `batch` files
+    in one cl process and `procs` processes at a time. The same source may come many times. A keep directory per job.
+    A file that did not come back from its process is compiled again: the one at fault (it does not compile, c2 died in
+    it) by compile17, those it took with it in a new process. When compile17 fails too, its entry is (the message, None) and the others are unaffected. timeout: seconds for one process; the file c2 was in then
+    gives (message, None). Line kinds in BATCH_NOT, flags BATCH_FLAGS names and builds without a proof (batch_point) are
+    compiled one by one. Batch results are neither read from nor written to the compile cache."""
+    import concurrent.futures as cf
+    jobs = [(k, os.path.abspath(src), list(lines), c2trace.keep_path(keep)) for k, (src, lines, keep) in enumerate(jobs)]
+    dirs = [os.path.realpath(j[3]) for j in jobs]
+    if len(set(dirs)) != len(dirs):
+        raise ValueError("compile_many: one keep directory per job (their objects would overwrite each other)")
+    for j in jobs:
+        check_speed(j[2])
+        if any("\n" in x or x.split()[:1] == ["file"] for x in j[2]):
+            raise ValueError("compile_many: a line is one directive, and `file` lines are written here")
+    res, errs, was = {}, {}, os.environ.get("C2FORCE")
+
+    def single(j):
+        k, src, lines, keep = j
+        try:
+            res[k] = compile17(src, cl, keep, lines)
+        except SystemExit as e:
+            res[k] = ("compile failed (%s)\n%s" % (e.code, "\n".join(errs.get(k, []))), None)
+
+    def run(group):
+        """One process after another until every file of the group is done or sent to `single`."""
+        alone = []
+        while len(group) > 1:
+            got, bad, hung = _batch(group, cl, timeout, errs)
+            res.update(got)
+            if hung is not None:
+                res[hung] = ("c2 ran over %g s with this file and these lines" % timeout, None)
+            left = [j for j in group if j[0] not in res]
+            alone += [j for j in left if j[0] in bad]
+            group = [j for j in left if j[0] not in bad]
+            if len(group) == len(left) and hung is None:     # nobody at fault: no second try as a batch
+                break
+        return alone + group
+    can = batch_point() and not any(BATCH_FLAGS.match(x) for x in cl) and not any(
+        os.environ.get(x) for x in ("C2FORCE_MORE", "C2FEED", "C2TRACE_LTCG"))      # (what run_trace adds to a compile)
+    many = [j for j in jobs if can and not any(x.split()[:1] and x.split()[0] in BATCH_NOT for x in j[2])]
+    alone = [j for j in jobs if j not in many] if len(many) < len(jobs) else []
+    n = max(1, min(batch, -(-len(many) // max(1, procs))))
+    with cf.ThreadPoolExecutor(max(1, procs)) as ex:
+        for x in ex.map(run, [many[i:i + n] for i in range(0, len(many), n)]):
+            alone += x
+        list(ex.map(single, alone))
+    if was is None:                                   # (compile17 names the file of a failed compile there)
+        os.environ.pop("C2FORCE", None)
+    else:
+        os.environ["C2FORCE"] = was
+    return [res[j[0]] for j in jobs]
+
+
 def check_supported(log, lines=()):
     """Stop when the traced c2 did not know a line's kind (`# c2force N unsupported LINE`): the installed c2trace.dll is
     older than the tools, and a compile without that line would be judged as if it had applied (a prove_layout run
@@ -357,6 +523,8 @@ def points():
     out = {"reg": f["reg"]["at"], "slot": f["slot"]["at"], "colour": f["slot"]["colour"], "elem": f["slot"]["elem"]["at"],
            "layout": f["layout"][0], "speed": f["speed"][0], "conv": f["conv"][0], "order": f["order"]["at"],
            "swap": f["swap"]["at"], "pick": f["sched"]["pick"], "region": f["sched"]["region"]}
+    if f.get("invoke"):                               # several files in one process: _InvokeCompilerPassW's entry
+        out["invoke"] = f["invoke"]
     for k in ("spill", "fpreg", "recalcload", "recalc7"):
         if f.get(k):
             out[k] = f[k]["at"]

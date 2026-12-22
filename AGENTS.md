@@ -310,6 +310,9 @@ Workflow:
      `c2trace.py scratch`; the derive misses pairs that no chain names (Spore 00bff010 needed `order 0 12 < 13` added).
    - the original was built /GL + /LTCG and its functions have custom conventions: derive with `--ltcg` (c2force.md
      "Deriving under /LTCG"); a plain /c compile has other conventions, its code another shape, and the derive stalls on it.
+   Many directive sets on one source (cl 17.00 x86, a search over `reg` lines): `compile_many` in tools/c2force17.py
+   and tools/prove_layout.py compiles up to 64 in one cl process, 7 to 13 times faster than one by one, with the same
+   results (docs/c2/c2force.md "Several files in one process").
 5. Try to remove each directive with a real source edit before recording: `schedwant` levers for `order` (a store
    pinned through a pointer, `{ int* q = (int*)(p + off); *q = v; }`, gave 4 Spore stock matches), `rasim want` /
    `realize --from-rasim auto` for `reg`, `realize --c2 17.00 --from-ncol --want-regs VAR=REG` on x64 (plain

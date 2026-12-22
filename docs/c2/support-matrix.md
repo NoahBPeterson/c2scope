@@ -46,6 +46,9 @@ has no table: every tool was written for it first.
 - 2026-12-21: neartriage prints `value types` evidence under any class (neartriage.md 3.1; asked for by Mount & Blade).
 - 2026-12-22: Visual C++ 6.0 SP5 without the Processor Pack (c2.dll 12.00.8966), by kylechoidev (PR #18):
   port-1200-8966.md lists what runs. Not in the table above: 1,001 of 1,070 suite checks pass on it, the rest are being sorted.
+- 2026-12-22: c2force on 17.00 x86: several files in one cl process, each with its own lines (`compile_many` in
+  c2force17.py and prove_layout.py; c2force.md "Several files in one process"); other builds compile one by one. Requested
+  by MSVC-2012-Decomp.
 - 2026-12-22: c2force takes 8,192 flow lines (512 before), 17.00 stops when lines are dropped, and the flowlog list says
   what `cse ... call 0` means (combined). Reported by MSVC-2012-Decomp.
 - 2026-12-20: first version (c2scope 3f4195e2).
