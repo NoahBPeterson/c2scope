@@ -1,7 +1,7 @@
 # tools/inlinefind.py against a draft: one that has the helper (inlined, called or written out) must be reported as having it, one that
 # lacks it as lacking it, for helpers that begin with a call, a load, a push and a compare, for objects and /FAsc listings, in both
 # engines. A real image: tests/data/inlinefind/drafts.cpp compiled and linked by this build. (A probe module of run_tests.py.)
-# 2026-12-22: a helper that began with a call was never found in a draft, and nothing here noticed.
+# 2026-12-22: a helper that began with a call was never found in a draft, and nothing here noticed; nor was one that indexes a global.
 import json as _js, subprocess as _sp, tempfile as _tf
 sys.path[:0] = [os.path.join(HERE, "tools")]
 import inlinefind as _if, codeflow as _cf, msvc as _ms
@@ -69,5 +69,12 @@ if ARCH != "ppc" and not _OLD:
             check("inlinefind drafts (%s): the draft's call of a template's member, where the original has it inlined" % _name,
                   [(_if.undecorate(h["shown"]), h.get("twin_calls", h["draft_calls"]), h["original_calls"], _has([h], _if.undecorate(h["helper"]))) for h in _h[:1]],
                   [("Bag<Node*>::add", 1, 0, "calls")])
+            # a helper of the image that reads globals: its addresses are constants there, symbols with offsets in the draft
+            _n, _g = next(n for n in _at if n.startswith("?use_lap@")), []
+            for _m in (0, 2, 3):
+                _t = _tool("--image", _exe, "--functions", _lst, "--va", "%x" % _at[_n], "--draft", _obj[_m], "--func", _n, "--json", py=_py)
+                _g.append(_has(_js.loads(_t)["hits"], "lap") if _t.startswith("{") else _t)
+            check("inlinefind drafts (%s): a table at an index and a field of a global, an address there and a symbol here" % _name,
+                  _g, ["has", "has", "lacks"])
             check("inlinefind drafts (%s): inlined, called, written out, lacking; objects" % _name, _got, _all)
             check("inlinefind drafts (%s): the same from /FAsc listings" % _name, _lgot, _all)

@@ -107,7 +107,9 @@ a body in the image: `vector<A*>::push_back` fits where the source has `vector<B
 looks for the function the draft's source calls that is another instance of a template that fits, or whose code lies there
 under looser limits (`source_twin`), and shows that name (`shown`). `leads` has a section of its own for places where the
 original has the code and the draft calls the function or its twin, more often than the original does: an inlining
-difference (`c2inline.py`, inline.md), not a missing helper.
+difference (`c2inline.py`, inline.md), not a missing helper. Another section has the places where the draft computes the same and
+more than registers and stack slots differs, or where its source calls the function and the code is not there: the body's form is
+the question, not whether there is a helper.
 
 With `--draft`, each hit ends with what the draft has: the same code (inlined or written out), a CALL, some of the copies, or
 `the code of X is here; the draft has no such code`.
@@ -168,11 +170,17 @@ listed as "the draft has this code", whatever the source says.
 | 0x47b7b0 | `rgl::centre`, 3 places, 19 of 82 | 71 to 36: the place was right, the name was not. The gain came from the form of the project's own transform helpers: a named local filled member by member and returned. A constructor call with the same expressions gave 59, explicit parentheses 87 |
 | 0x412c30 | `push_back`, 35 of 54 | 50 to 26 by rewriting the search loop there; the draft already called `push_back`, it was not the missing piece |
 | 0x47c1d0 | an inline `normalize` | 188 to 9, together with a change of the indexing; the same helper out of line gave 146 where the inline one gave 36 |
+| 0x4792d0 | `Timer::elapsed`, 2 places | 127 to 122 |
+| 0x514d40, 0x444370 | `Timer::elapsed` | no change |
 | 0x4b3910 | `Party::map_speed`, no differing instruction there | worse: 10 to 42 |
 | 0x43dd70, 0x451710, 0x46bc70, 0x432c40 | `frand`, which the drafts already had | no change |
 
 The first four headed the list that `leads` orders by differing instructions. The last five, and 0x47c1d0, came from a list
-that did not order, and had a fault besides (drafts were not searched for helpers that begin with a call).
+that did not order, and had a fault besides (drafts were not searched for helpers that begin with a call). All these lists had
+another: a helper that indexes a global table, or reads a field inside a global, was never found in a draft (the image has one
+constant there, the object a symbol and an offset). Every draft was said to lack `Timer::elapsed`; those of 0x4876e0, 0x4792d0,
+0x514d40 and 0x444370 have it in every place, 0x516ac0's in 3 of 7. That the helper took 0x4876e0 from 33 to 4 all the same is
+why `leads` lists code the draft has, but in other instructions, as a section of its own.
 
 **A lead says where to look.** The exact form of the inline body (a named local or a direct return) can decide the match, so
 try both forms before dropping a lead: in 0x516ac0 a float local for the helper's result kept cl from folding a constant into

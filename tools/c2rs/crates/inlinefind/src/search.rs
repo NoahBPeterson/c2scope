@@ -482,10 +482,18 @@ impl<'a> Matcher<'a> {
                 if let Some(k2) = ar.as_c(c) {
                     return if k == k2 { Some(self.fact(st, Feature::int(ctx, k))) } else { None };
                 }
-                let n = ar.as_sym(c)?;
                 if k <= 0x10000 {
                     return None;
                 }
+                let Some(n) = ar.as_sym(c) else {
+                    // a field of a global: symbol + offset
+                    let (cc, mut ct) = ar.lin(c);
+                    if !matches!(ar.node(c), Node::Sum(..)) || ct.len() != 1 || k >= 1 << 31 {
+                        return None;
+                    }
+                    let (v, bits) = self.address(ar, st, k, cc, &mut ct)?;
+                    return if v.wrapping_add(cc) != k { None } else { Some(bits.unwrap_or_else(|| self.fact(st, Feature::int(ctx, k)))) };
+                };
                 if let Some(v) = self.names.get(&n) {
                     return if *v == k { Some(self.fact(st, Feature::int(ctx, k))) } else { None };
                 }
@@ -627,6 +635,32 @@ impl<'a> Matcher<'a> {
         None
     }
 
+    /// The draft writes `symbol + cc + ..` where the image has one constant pc: (the symbol's address, bits), and the symbol
+    /// is taken out of the terms ct. bits is None for a symbol with a known address (the constant is then a fact like any
+    /// other); another symbol stands for whatever address it is first seen with, everywhere the same.
+    fn address(&mut self, ar: &mut Arena, st: &mut State, pc: u32, cc: u32, ct: &mut Vec<(Id, u32)>) -> Option<(u32, Option<f64>)> {
+        let i = ct.iter().position(|x| x.1 == 1 && ar.as_sym(x.0).is_some())?;
+        let n = ar.as_sym(ct[i].0)?;
+        let a = ar.atom(kinds().adr, Key::Str(n));
+        let known = self.names.get(&n).copied();
+        let bound = st.b.iter().find(|x| x.0 == a).and_then(|x| ar.as_c(x.1));
+        let out = match (known, bound) {
+            (Some(v), _) => (v, None),
+            (_, Some(v)) => (v, Some(0.5)),
+            _ => {
+                let v = pc.wrapping_sub(cc);
+                if v <= 0x10000 || v >= 1 << 31 {
+                    return None;
+                }
+                let c = ar.c(v);
+                st.b.push((a, c));
+                (v, Some(1.0))
+            }
+        };
+        ct.remove(i);
+        Some(out)
+    }
+
     fn sums(&mut self, ar: &mut Arena, st: &mut State, mut p: Id, c: Id, ctx: Ctx) -> Option<f64> {
         if coef_any(ar, p, |t| st.has(t)) {
             p = self.subst(ar, p, st);
@@ -635,8 +669,15 @@ impl<'a> Matcher<'a> {
             }
         }
         let (pc, pt) = ar.lin(p);
-        let (cc, mut ct) = ar.lin(c);
+        let (mut cc, mut ct) = ar.lin(c);
         let mut r = if ctx != Ctx::Addr { self.op_bits(s::SUM) } else { 0.0 };
+        let mut known = None;
+        let named = pt.iter().any(|x| ar.as_sym(x.0).is_some() || matches!(ar.node(x.0), Node::A(kd, _) if kd == kinds().sym));
+        if pc > 0x10000 && pc < 1 << 31 && !named {
+            if let Some((v, bits)) = self.address(ar, st, pc, cc, &mut ct) {
+                (cc, known) = (cc.wrapping_add(v), bits);
+            }
+        }
         let mut free: Vec<(u32, Id)> = vec![];
         let parts: Vec<Id> = st.b.iter().flat_map(|x| ar.terms(x.1).iter().map(|t| t.1)).collect();
         let mut order = pt.clone();
@@ -676,7 +717,7 @@ impl<'a> Matcher<'a> {
             if !ct.is_empty() || cc != pc {
                 return None;
             }
-            return Some(r + self.offset(ar, st, octx, &pt, pc));
+            return Some(r + known.unwrap_or_else(|| self.offset(ar, st, octx, &pt, pc)));
         }
         free.sort_by_key(|x| std::cmp::Reverse(if x.0 < 1 << 31 { x.0 } else { x.0.wrapping_neg() }));
         let (k, t) = free.pop()?;
@@ -694,7 +735,7 @@ impl<'a> Matcher<'a> {
                 return None;
             }
             let q = self.bind(ar, st, t, rest)?;
-            return Some(r + q + if pc != 0 && plain { self.fact(st, Feature::int(octx, pc)) } else { 0.0 });
+            return Some(r + q + known.unwrap_or_else(|| if pc != 0 && plain { self.fact(st, Feature::int(octx, pc)) } else { 0.0 }));
         }
         let (rc, rt) = ar.lin(rest);
         if rc % k == 0 && rt.iter().all(|x| x.1 % k == 0) {

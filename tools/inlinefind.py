@@ -515,6 +515,9 @@ class Matcher:
                     return self.fact(s, ctx, p[1]) if v == p[1] else None
                 a = ("a", "?adr", c[2])
                 return self.bind(s, a, p) if a in s else (s.__setitem__(a, p), 1.0)[1]
+            if c[0] == "sum" and 0x10000 < p[1] < 1 << 31 and len(c[2]) == 1:      # a field of a global: symbol + offset
+                v = self.address(s, p[1], c[1], dict((t, k) for k, t in c[2]))
+                return None if v is None or (v[0] + c[1]) & M32 != p[1] else self.fact(s, ctx, p[1]) if v[1] is None else v[1]
             return None
         if k == "k":
             return self.fact(s, "fk", p[1]) if p == c else None
@@ -605,6 +608,25 @@ class Matcher:
                     return r + q
         return None
 
+    def address(self, s, pc, cc, ct):
+        """The draft writes `symbol + cc + ..` where the image has one constant pc: (the symbol's address, bits), and the
+        symbol is taken out of the terms ct. bits is None for a symbol with a known address (the constant is then a fact
+        like any other); another symbol stands for whatever address it is first seen with, everywhere the same."""
+        y = next((t for t, k in ct.items() if t[:2] == ("a", "sym") and k == 1), None)
+        if y is None:
+            return None
+        v, a = self.resolve(y[2]), ("a", "?adr", y[2])
+        bits = None
+        if v is None and a in s:
+            v, bits = s[a][1], 0.5
+        elif v is None:
+            v, bits = (pc - cc) & M32, 1.0
+            if not 0x10000 < v < 1 << 31:
+                return None
+            s[a] = C(v)
+        del ct[y]
+        return v, bits
+
     def sums(self, s, p, c, ctx):
         if any(t in s for t in lin(p)[1]):                 # a bound parameter may be a sum itself
             p = self.subst(p, s)
@@ -614,6 +636,11 @@ class Matcher:
         cc, ct = lin(c)
         ct = dict(ct)
         r = self.bits("op", "sum") if ctx != "addr" else 0.0
+        known = None
+        if 0x10000 < pc < 1 << 31 and not any(t[0] == "a" and t[1] in ("sym", "?sym") for t in pt):
+            v = self.address(s, pc, cc, ct)
+            if v:
+                cc, known = (cc + v[0]) & M32, v[1]
         free = []
         parts = {u for b in s.values() if b[0] == "sum" for _c, u in b[2]}
         for t, k in sorted(pt.items(), key=lambda x: var(x[0])):
@@ -638,7 +665,7 @@ class Matcher:
         if not free:
             if ct or (cc - pc) & M32:
                 return None
-            return r + self.offset(s, octx, pt, pc)
+            return r + (self.offset(s, octx, pt, pc) if known is None else known)
         free.sort(key=lambda x: -(x[0] if x[0] < 1 << 31 else (1 << 32) - x[0]))
         for k, t in free[:-1]:
             us = [u for u, m in ct.items() if m == k]
@@ -657,7 +684,7 @@ class Matcher:
                 return None
             q = self.bind(s, t, rest)
             # the offset is evidence only when what is left is a plain value: `p->f8` against [esi+8], not [esi+0xe8]
-            return None if q is None else r + q + (self.fact(s, octx, pc) if pc and rest[0] != "sum" and rest[0] != "c" else 0)
+            return None if q is None else r + q + (known if known is not None else self.fact(s, octx, pc) if pc and rest[0] != "sum" and rest[0] != "c" else 0)
         rc, rt = lin(rest)
         if all(m % k == 0 for m in rt.values()) and rc % k == 0:
             q = self.bind(s, t, mk_sum(rc // k, {u: m // k for u, m in rt.items()}))
@@ -2065,12 +2092,13 @@ def read_scan(path):
 
 
 CALLED = "calls it"             # another kind of lead: an inlining difference
+FORM = "in other instructions"  # and another: the same is computed there, compiled to something else
 HAS = ("nothing", "some copies", "a call", "the same code")
 
 
 def differing(image, va, size, obj, func):
-    """The original's instructions that the draft does not have (neartriage's alignment): [address]; an instruction only the
-    draft has counts at the original's instruction before it."""
+    """The original's instructions that the draft does not have (neartriage's alignment): {address: True where
+    more than registers and slots differs}; an instruction only the draft has counts at the original's instruction before it."""
     import neartriage as N, tsweep
     va |= CF.Img(image).base64 & ~M32                      # (a scan gives the low 32 bits)
     a, (b, _n) = N.read_orig(image=image, va=va, size=size), N.read_draft(obj, func)
@@ -2083,16 +2111,17 @@ def differing(image, va, size, obj, func):
         N.set_shapes(A, fr), N.set_shapes(B, fr)
     pairs, missing, extra = N.align(A, B)
     at = {j: i for i, j in pairs}
-    out = {i for i, j in pairs if A[i].key != B[j].key} | set(missing)
+    out = {i: A[i].mid != B[j].mid for i, j in pairs if A[i].key != B[j].key}
+    out.update(dict.fromkeys(missing, True))
     for j in extra:
         k = next((at[x] for x in range(j - 1, -1, -1) if x in at), 0)
-        out.add(k)
-    return sorted(A[i].va & M32 for i in out if A[i].va is not None)
+        out[k] = True
+    return {A[i].va & M32: x for i, x in sorted(out.items()) if A[i].va is not None}
 
 
 def leads_of(rows):
     """{(va, helper): lead}: high confidence hits of the rows compared with a draft whose source does not call the helper, or
-    where it does and the draft's code has a call left that the original inlined (has: CALLED)."""
+    where it does and the draft's code has a call left that the original inlined (has: CALLED), or not that code (FORM)."""
     out = {}
     for va, r in rows.items():
         if "error" in r or "not_compared" in r:
@@ -2101,11 +2130,15 @@ def leads_of(rows):
         for h in r["hits"]:
             left = h.get("twin_calls", 0) if "source_twin" in h else h.get("draft_calls", 0) if h.get("source_has") else 0
             left = left > h.get("original_calls", 0)       # (some calls the original has as well)
-            if h["confidence"] == "high" and not h["twin"] and "draft" in h and (left or not h.get("source_has") and "source_twin" not in h):
-                by.setdefault(h["helper"], []).append(h)
+            source = h.get("source_has") or "source_twin" in h
+            if h["confidence"] == "high" and not h["twin"] and "draft" in h:
+                by.setdefault(h["helper"], []).append((h, CALLED if left else FORM if source else None))
         for k, hs in by.items():
+            kinds, hs = {t for _h, t in hs}, [h for h, _t in hs]
             have = max(h["draft_inlined"] for h in hs)
-            has = CALLED if any(h.get("source_has") or "source_twin" in h for h in hs) else "a call" if any(h["draft_calls"] for h in hs) else HAS[3] if have >= len(hs) else HAS[1] if have else HAS[0]
+            if CALLED not in kinds and FORM in kinds and have >= len(hs) and not any("source_twin" in h for h in hs):
+                continue                                   # the source calls this very function, and its code is there
+            has = CALLED if CALLED in kinds else FORM if FORM in kinds else "a call" if any(h["draft_calls"] for h in hs) else HAS[3] if have >= len(hs) else HAS[1] if have else HAS[0]
             out[va, k] = dict(row=r, hits=hs, have=have, has=has, evidence=max(h["evidence"] for h in hs))
     return out
 
@@ -2148,9 +2181,15 @@ def leads_main(argv):
                 cannot[va] = "%s: %s" % (type(e).__name__, e)
                 print("inlinefind: %s: draft and original not aligned: %s" % (va, cannot[va]), file=sys.stderr)
     for (va, _h), x in leads.items():
-        x["diff"] = None if va not in apart else sum(any(lo <= i < hi for h in x["hits"] for lo, hi in h["ranges"]) for i in apart[va])
+        there = None if va not in apart else [k for i, k in apart[va].items() if any(lo <= i < hi for h in x["hits"] for lo, hi in h["ranges"])]
+        x["diff"] = None if there is None else len(there)
+        x["form"] = sum(there or ())
         if x["diff"] == 0 and x["has"] != CALLED:                                 # nothing to gain there, whatever the source says
             x["has"] = HAS[3]
+        elif x["has"] == HAS[3] and x["form"]:
+            x["has"] = FORM
+        elif x["has"] == FORM and there is not None and not x["form"]:
+            x["has"] = HAS[3]                                                     # registers and slots only
     cell = lambda t: str(t).replace("|", "/").replace("\n", " ")
 
     def short(n, k=80):
@@ -2202,7 +2241,9 @@ def leads_main(argv):
              ("The same, library templates", lambda k: leads[k]["has"] in HAS[:3] and library(k)),
              ("An inlining difference: the original has the code here, the draft calls the function (or its twin, a template for another type)",
               lambda k: leads[k]["has"] == CALLED),
-             ("The draft has this code (compiled the same, or no instruction differs there)", lambda k: leads[k]["has"] == HAS[3]))
+             ("The draft computes the same here, in other instructions (not registers only): the form of the inline body is the lead",
+              lambda k: leads[k]["has"] == FORM),
+             ("The draft has this code (at most registers and stack slots differ there)", lambda k: leads[k]["has"] == HAS[3]))
     for n, (t, f) in enumerate(parts, 1):
         ks = [k for k in order if f(k)]
         out += ["", "## %d. %s (%d)" % (n, t, len(ks)), ""] + head + [line(k) for k in ks]
@@ -2211,7 +2252,7 @@ def leads_main(argv):
         old = leads_of(old_rows)
         new, gone = [k for k in order if k not in old], sorted((k for k in old if k not in leads), key=lambda k: (-old[k]["evidence"], k))
         out += ["", "## New since the earlier list (%d)" % len(new), ""] + head + [line(k) for k in new]
-        moved = [k for k in order if k in old and old[k]["has"] in HAS[:3] and leads[k]["has"] == HAS[3]]
+        moved = [k for k in order if k in old and old[k]["has"] in HAS[:3] and leads[k]["has"] in (HAS[3], FORM)]
         out += ["", "## Was listed as not in the draft, and the draft has it (%d)" % len(moved), ""] + [
             "- %s %s: %s" % (k[0], short(leads[k]["row"]["name"]), short(k[1])) for k in moved]
         why = {k: why_gone(k, rows) for k in gone}

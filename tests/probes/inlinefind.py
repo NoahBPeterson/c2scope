@@ -69,7 +69,7 @@ def _scan(name, rows, **last):
 
 
 _old = _scan("old", [_row("01", _hit("a"), _hit("b")), _row("02", _hit("c")), _row("03", _hit("e"))])
-_new = _scan("new", [_row("01", _hit("a"), _hit("d")), _row("02", _hit("c"), not_compared="it did not compile"), _row("03", _hit("e", source_has=True))],
+_new = _scan("new", [_row("01", _hit("a"), _hit("d")), _row("02", _hit("c"), not_compared="it did not compile"), _row("03", _hit("e", source_has=True, draft_inlined=1))],
              not_compared=[dict(va="02", unit="u.cpp", why="it did not compile")])
 with _cl.redirect_stdout(_io.StringIO()):
     _rc = _if.leads_main([_new, "--against", _old, "--out", os.path.join(_d, "leads.md")])
@@ -81,6 +81,11 @@ check("inlinefind leads: gone by the rules, gone because the draft has it, and n
       [_part(h) for h in ("Gone: compared again", "Gone: the draft has it", "NOT KNOWN")],
       [["- 01 f01: b (30 bits before): not reported"], ["- 03 f03: e (30 bits before): the draft's source calls it now"],
        ["- 02 f02: c (30 bits before): it did not compile"]])
+_kind = lambda *hs: [x["has"] for x in _if.leads_of({"1": dict(hits=hs)}).values()]
+check("inlinefind leads: the source calls it: nothing to report where its code is there, a lead where it is not or a call is left",
+      [_kind(_hit("h")), _kind(_hit("h", draft_inlined=1)), _kind(_hit("h", source_has=True, draft_inlined=1)), _kind(_hit("h", source_has=True)),
+       _kind(_hit("h", source_twin="t", draft_inlined=1)), _kind(_hit("h", source_has=True, draft_calls=2, original_calls=1))],
+      [["nothing"], ["the same code"], [], ["in other instructions"], ["in other instructions"], ["calls it"]])
 if ARCH != "ppc":
     _s = {n: os.path.join(_d, n) for n in ("ok.cpp", "bad.cpp")}
     open(_s["ok.cpp"], "w").write("inline int k(int a) { return (a * 37 + 11) ^ 0x51; } int f(int a) { return k(a) + k(a + 5); }\n")

@@ -36,6 +36,26 @@ int fill(Bag<int>* b, int v)
     return v * 3;
 }
 
+// Globals: in the image an address is one constant with the offsets beside it, the draft's object has a symbol and an offset. A table
+// read at an index, and a field inside a structure.
+struct Clock { int slot, from; };
+struct World { int day, hour, rate; };
+int ticks[16];
+World world;
+HELPER int lap(Clock* c) { return (ticks[c->slot + 3] - c->from) * 611 + world.hour; }
+int use_lap(Clock* c, int n)
+{
+    out[3] = n;
+#if MODE < 2
+    return lap(c + 1) ^ n;
+#elif MODE == 2
+    int d = ticks[c[1].slot + 3] - c[1].from;
+    return (d * 611 + world.hour) ^ n;
+#else
+    return c[1].from ^ n;
+#endif
+}
+
 int use_roll(Node* p)
 {
     out[1] = p->b;
@@ -90,4 +110,4 @@ int use_band(Node* p, int n)
     return n + 9;
 }
 
-int start() { Node n = { 1, 2, 0 }; Bag<int> c = { out, 1, 2 }; Bag<Node*> d = { &n.next, 0, 1 }; return use_bag(&d, &n) + fill(&c, 5) + use_roll(&n) + use_reach(&n) + use_total(&n, 3) + use_band(&n, 4); }
+int start() { Node n = { 1, 2, 0 }; Bag<int> c = { out, 1, 2 }; Bag<Node*> d = { &n.next, 0, 1 }; Clock k[2] = { { 0, 1 }, { 1, 2 } }; return use_lap(k, 3) + use_bag(&d, &n) + fill(&c, 5) + use_roll(&n) + use_reach(&n) + use_total(&n, 3) + use_band(&n, 4); }
