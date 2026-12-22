@@ -1,4 +1,4 @@
-/* docs/guides/scarface.md example 5: two locals of the function's own scope in one stack slot (cl 13.10, /O2). */
+/* docs/c2/slots.md section 1: two locals of the function's own scope in one stack slot (cl 13.10, /O2). */
 int get(int);
 void use(int);
 void take(int *);

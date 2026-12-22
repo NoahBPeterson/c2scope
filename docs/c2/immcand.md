@@ -483,8 +483,10 @@ above and in il_fg.md 7.4 give it together. `FgEarlyTailDup` copies a last block
 predecessors before Globregs, so two stores are four references at Color entry (benefit 4 - 1 = 3); three
 instructions are not copied (3 - 1 = 2), four are 4 - 1 = 3. `CmdPostspill` gives a callee-saved register back below benefit 3. The
 prediction that follows, two stores of 0 and one of 5 (three instructions, benefit 1), gives immediates.
-Probe: `tests/data/guides/zero_register.cpp`; `constregs.py` prints the benefits. Between two calls the limit is four stores for
-the same reason: nothing is copied there.
+Probe: `tests/data/zero_register.cpp`; `constregs.py` prints the benefits. Between two calls the limit is four stores for
+the same reason: nothing is copied there. A store to offset 0 (`mov [esi], 0`) saves no displacement and adds nothing
+(6.1 rule 2): with the first zeroed member there, 2 and 4 stores give immediates too and it takes 5 (24
+compiles, /G6 and /G7).
 
 ## 7. cl 17.00 x64: when a constant is held in a register or rebuilt as an immediate (NColor)
 

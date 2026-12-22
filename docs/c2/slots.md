@@ -73,6 +73,10 @@ Consequences seen in real code (M&B, 13.10.3077, from their probes; each is a ru
   shows the conflicts]
 - Frames with T <= 128 and no GS keep creation order (frame.md 4.7). (Rule 7.)
 
+Address-taken locals: an address that leaves makes a local of the function's own scope live over the whole scope, so it
+shares with nothing there; a plain local shares as soon as the lives do not meet. Probe `tests/data/shared_slot.cpp`
+(13.10.3052: `a` and `e` in one slot in `plain`, two slots in `address`). **[C, 13.10.3052]**
+
 ## 2. Probe addresses per build (hooks key `slots`)
 
 `c2trace.py slots` uses 18 hooks, in the order of `c2slots.ROLES`; 14.00's are `c2slots.HOOKS`, the others are
