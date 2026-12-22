@@ -3,8 +3,8 @@
 # register masks: the Xbox 360 vector class) and the Python extension.
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
-default-members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim"]
+members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/inlinefind"]
+default-members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/inlinefind"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +22,7 @@ symkeys = { path = "crates/symkeys" }
 metrics = { path = "crates/metrics" }
 trace = { path = "crates/trace" }
 ncolsim = { path = "crates/ncolsim" }
+inlinefind = { path = "crates/inlinefind" }
 slots = { path = "crates/slots" }
 sched = { path = "crates/sched" }
 
