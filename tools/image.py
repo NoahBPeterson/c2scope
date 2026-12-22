@@ -33,7 +33,8 @@ class Image:
         self.pe = pefile.PE(self.path, fast_load=True)
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
         self.size = self.pe.OPTIONAL_HEADER.SizeOfImage
-        self.data = self.pe.get_memory_mapped_image()
+        import pemem
+        self.data = pemem.mapped(self.pe)
         self.rows, self.by_va, self.by_sym = [], {}, {}
         idx = os.path.join(ROOT, "work", "index", self.name + ".csv")
         if tbl:

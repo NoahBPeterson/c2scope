@@ -104,7 +104,8 @@ def main(argv):
     print("%s: %d .pdata entries%s, %d bodies smaller than 0x20 bytes" % (
         os.path.basename(a.image), len(ents),
         " in the band at 0x%x" % a.band if a.band else "", tiny))
-    mm = pe.get_memory_mapped_image()
+    import pemem
+    mm = pemem.mapped(pe)
     if a.va:
         va = a.va - image
         frags = body_fragments(ents, va)

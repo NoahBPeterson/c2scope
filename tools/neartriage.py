@@ -1251,7 +1251,8 @@ class Img:
     def __init__(self, path):
         import pefile
         pe = pefile.PE(path, fast_load=True)
-        self.mem, self.base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
+        import pemem
+        self.mem, self.base = pemem.mapped(pe), pe.OPTIONAL_HEADER.ImageBase
 
     def read(self, v, n):
         return self.mem[max(0, v - self.base):max(0, v - self.base + n)]

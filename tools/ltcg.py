@@ -883,7 +883,8 @@ def load_probe(dll):
     import pefile
     ours = Image.__new__(Image)          # reuse the PE helpers on our probe DLL
     ours.pe = pefile.PE(dll); ours.base = ours.pe.OPTIONAL_HEADER.ImageBase; ours.size = ours.pe.OPTIONAL_HEADER.SizeOfImage
-    ours.data = ours.pe.get_memory_mapped_image(); ours.relocs = Image._relocs(ours)
+    import pemem
+    ours.data = pemem.mapped(ours.pe); ours.relocs = Image._relocs(ours)
     return ours
 
 

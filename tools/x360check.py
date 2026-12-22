@@ -115,7 +115,8 @@ def image(path):
     d = open(path, "rb").read()
     if pe.FILE_HEADER.Machine == 0x1F2:
         return pe.OPTIONAL_HEADER.ImageBase, d
-    return pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    import pemem
+    return pe.OPTIONAL_HEADER.ImageBase, pemem.mapped(pe)
 
 
 def compare(code, rel, orig, va):

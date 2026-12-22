@@ -24,7 +24,8 @@ class Img:
     def __init__(s, path):
         pe = pefile.PE(path, fast_load=True)
         s.base = pe.OPTIONAL_HEADER.ImageBase
-        s.mem = pe.get_memory_mapped_image()
+        import pemem
+        s.mem = pemem.mapped(pe)
         t = pe.sections[0]
         s.lo, s.hi = t.VirtualAddress, t.VirtualAddress + t.Misc_VirtualSize
         s.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)

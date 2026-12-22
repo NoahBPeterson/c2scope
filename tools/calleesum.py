@@ -89,7 +89,8 @@ class Exe:
         self.pe = pefile.PE(path, fast_load=True)
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
         self.size = self.pe.OPTIONAL_HEADER.SizeOfImage
-        self.data = self.pe.get_memory_mapped_image()
+        import pemem
+        self.data = pemem.mapped(self.pe)
         self.x64 = self.pe.FILE_HEADER.Machine == 0x8664
         self.text = [(self.base + s.VirtualAddress, self.base + s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData))
                      for s in self.pe.sections if s.Characteristics & 0x20000000]

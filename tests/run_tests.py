@@ -3862,6 +3862,32 @@ def prove_layout_orders_tests():
 prove_layout_orders_tests()
 
 
+def pemem_tests():
+    """tools/pemem.py: a PE image in memory with pefile's bytes at pefile's offsets, slices, items, unpack and pickle alike; a
+    section lying over another as pefile has it; a big uninitialised section is not written out."""
+    import pefile, pickle, pemem, struct
+    path = _c2b.orig_c2() if _c2b.table() is not None else os.path.join(HERE, "Bin", "c2.dll")
+    pe = pefile.PE(path, fast_load=True)
+    m, old = pemem.mapped(pe), pe.get_memory_mapped_image()
+    again = pickle.loads(pickle.dumps(m))
+    check("pemem: pefile's image, sliced, indexed, unpacked, searched and pickled",
+          (bytes(m) == old, m[4096], struct.unpack_from("<I", m, 4096), m.find(old[5000:5032]), bytes(again) == old),
+          (True, old[4096], struct.unpack_from("<I", old, 4096), old.find(old[5000:5032]), True))
+    for s in pe.sections[1:2]:                      # overlapping, then a hole of 200 MB without bytes in the file
+        s.VirtualAddress = pe.sections[0].VirtualAddress + 0x1000
+    check("pemem: overlapping sections as pefile lays them", bytes(pemem.mapped(pe)) == pe.get_memory_mapped_image(), True)
+    pe.sections[-1].VirtualAddress = 0xc800000
+    code = ("import sys, resource; sys.path.insert(0, 'tools'); import pefile, pemem; pe = pefile.PE(sys.argv[1], fast_load=True); "
+            "pe.sections[-1].VirtualAddress = 0xc800000; r = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1 if sys.platform == 'darwin' else 1 / 1024); "
+            "a = r(); m = pemem.mapped(pe); m[0x1000:0x9000]; print(len(m) > 0xc800000, r() - a < 60e6)")
+    if os.name != "nt":
+        check("pemem: a 200 MB hole costs no memory", subprocess.run([sys.executable, "-c", code, path], capture_output=True, text=True,
+              cwd=HERE).stdout.split(), ["True", "True"])
+
+
+pemem_tests()
+
+
 def derive17_tls_tests():
     """derive17.rows_of: an unlinked draft's `[__tls_index]` is the original's `[tls_index]` (MSVC-2012-Decomp)."""
     import derive17
