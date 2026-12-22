@@ -3,5 +3,6 @@
 //! (machine code to values), `index` the functions of an image and their constants.
 pub mod dump;
 pub mod expr;
+pub mod index;
 pub mod slim;
 pub mod sym;

@@ -40,6 +40,9 @@ symbols! {
     E = "e", NE = "ne", L = "l", GE = "ge", LE = "le", G = "g", B = "b", AE = "ae", BE = "be", A = "a", S = "s", NS = "ns",
     P = "p", NP = "np", O = "o", NO = "no",
     CMP = "cmp", TEST = "test", RAW = "raw", FCMP = "fcmp",
+    SUM = "sum", LD = "ld", ICALL = "icall", SWITCH = "switch",
+    // instructions
+    JMP = "jmp", CALL = "call", PUSH = "push", SPLICE = "splice", UNSPLICE = "unsplice", JMPOUT = "jmpout",
     // floats
     F0 = "0.0", F1 = "1.0", PI = "3.141592653589793",
 }
