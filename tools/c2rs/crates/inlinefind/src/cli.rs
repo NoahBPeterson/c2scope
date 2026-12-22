@@ -14,7 +14,7 @@ use crate::expr::{Arena, Key, Node};
 use crate::flow::{analyse, pool, Callee};
 use crate::image::Img;
 use crate::index::{features, Index};
-use crate::library::{self, Library};
+use crate::library::{self, Entry, Library};
 use crate::pattern::{Alias, Names, Source};
 use crate::report::{confidence, missing, Caller};
 use crate::search::{round_to, Candidates, Hit, Image, Limits, Matcher, Stopped, Target, WORK_EACH};
@@ -231,6 +231,14 @@ fn pick_name(names: &[Sym], func: &str) -> Result<Sym, String> {
 }
 
 fn load_draft(ar: &mut Arena, path: &str, func: &str) -> Result<Draft, String> {
+    if path.ends_with(".slim.json") {
+        // a listing, read by inlinefind.py
+        let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| format!("{path}: {e}"))?;
+        let slim = crate::replay::slim(ar, &v["slim"]).ok_or_else(|| format!("{path}: not a draft"))?;
+        let calls = v["calls"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(Sym::new).collect();
+        return Ok(Draft { slim, calls });
+    }
     let o = Obj::open(path)?;
     let names: Vec<Sym> = o.fns.iter().map(|f| f.0).collect();
     let n = pick_name(&names, func)?;
@@ -302,17 +310,24 @@ fn scan(o: &Opts) -> Result<(), String> {
                 col.take(&mut ar, &mut m, &names, Source::Image, name, Some(r.va), r.size, &raw, vec![]);
             }
         }
+        let mut add = |ar: &mut Arena, e: Entry| {
+            if e.size > o.max_size || e.size <= 5 || skipped(e.name.as_str()) {
+                return;
+            }
+            let va = names.get(&e.name).copied();
+            col.take(ar, &mut m, &names, Source::Project, e.name, va, e.size, &e.raw, vec![]);
+            if let Some(w) = &e.whole {
+                col.take(ar, &mut m, &names, Source::Project, e.name, va, e.size, w, e.spliced.clone());
+            }
+        };
         for l in &o.libs {
-            data.extend(Library::read(l, &mut ar, |ar, e| {
-                if e.size > o.max_size || e.size <= 5 || skipped(e.name.as_str()) {
-                    return;
-                }
-                let va = names.get(&e.name).copied();
-                col.take(ar, &mut m, &names, Source::Project, e.name, va, e.size, &e.raw, vec![]);
-                if let Some(w) = &e.whole {
-                    col.take(ar, &mut m, &names, Source::Project, e.name, va, e.size, w, e.spliced.clone());
-                }
-            })?);
+            if l.to_lowercase().ends_with(".obj") || l.to_lowercase().ends_with(".o") {
+                let l = library::make(&mut ar, std::slice::from_ref(l), o.max_size);
+                l.fns.into_iter().for_each(|e| add(&mut ar, e));
+                data.extend(l.data);
+            } else {
+                data.extend(Library::read(l, &mut ar, &mut add)?);
+            }
         }
     }
     let (seen, generic) = col.counts();
@@ -424,7 +439,7 @@ fn one(sh: &Shared, ar: &mut Arena, j: &Job) -> Value {
     let state = draft.map(|d| draft_state(sh, ar, &hits, &d)).unwrap_or_default();
     let rows: Vec<Value> = hits.iter().map(|x| describe(sh, ar, &mut c, x, state.get(&x.h))).collect();
     let Stopped { limited, cut_short } = stop;
-    json!({"va": va, "name": j.name, "size": j.size, "limited": limited.map(|x| [x.0, x.1]), "cut_short": cut_short, "hits": rows})
+    json!({"va": va, "name": j.name, "size": j.size, "blocks": slim.blocks.len(), "limited": limited.map(|x| [x.0, x.1]), "cut_short": cut_short, "hits": rows})
 }
 
 fn others<'a>(sh: &'a Shared, x: &'a Hit) -> impl Iterator<Item = Alias> + 'a {

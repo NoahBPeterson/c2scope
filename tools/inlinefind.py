@@ -17,7 +17,7 @@ Per hit: the candidate, where its code lies in the caller, what each parameter i
 much of the candidate matched and what did not, and a confidence. A match says the code is there; that the original's
 source called that function (and did not repeat its statements) is the likely reading, not a proof.
 """
-import argparse, collections, csv, glob, hashlib, json, math, os, pickle, re, sys, time, zlib
+import argparse, collections, csv, glob, hashlib, json, math, os, pickle, re, subprocess, sys, time, zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import c2build                                             # takes --c2 out of the command line
@@ -31,6 +31,20 @@ VERSION = 4
 WORK_LIMIT = 3000000            # steps (code stretches walked, stores and calls compared) spent on one function
 WORK_EACH = 30000               # and on one candidate in it; both are the same count on every machine
 CAP = 12.0                      # bits one constant, address or callee can add at most
+
+
+# The engine is Rust (tools/c2rs/crates/inlinefind: `c2scope inlinefind`), some 50 times faster; this program compiles the
+# units and prints the hits. C2SCOPE_PY=1, or a checkout without the binary, runs the Python engine below: the same hits
+# (tests/inlinefind_find_diff.py). A change to the rules must be made in both.
+RUST_BIN = os.path.join(HERE, "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
+
+
+def rust(args, capture=False):
+    r = subprocess.run([RUST_BIN, "inlinefind"] + [str(x) for x in args] + ["--cache", WORK], stdout=subprocess.PIPE if capture else None,
+                       text=True)
+    if r.returncode:
+        raise SystemExit(r.returncode)
+    return r.stdout
 
 
 # ------------------------------------------------------------------------------------------- features of code
@@ -917,9 +931,10 @@ class Walk:
             s2 = dict(self.s)
             r = m.cond(s2, v[2], ct[1])
             if r is not None and (best is None or r[1] >= best[0] - 2):
-                best = (r[1] + m.bits("op", "bool"), s2, ct[4], "branch", ct[1])
+                best = (r[1], s2, ct[4], "branch", ct[1])   # (no value was made: `bool` itself is no evidence)
         if best:
-            self.got[item] = best[0]
+            # two returns of the candidate that are one place in the caller: one fact
+            self.got[item] = min(best[0], 1.0) if best[2] in self.at else best[0]
             self.s = best[1]
             self.at.add(best[2])
             self.valued = (best[4], best[2], best[3])
@@ -1525,6 +1540,9 @@ class Lib:
     @staticmethod
     def load(path):
         with open(path, "rb") as f:
+            if f.read(8) == b"c2scope ":
+                raise SystemExit("inlinefind: %s was made by the Rust engine: run `inlinefind.py lib` again for the Python one" % path)
+            f.seek(0)
             d = pickle.load(f)
         if not isinstance(d, dict) or d.get("version") != VERSION:
             raise SystemExit("inlinefind: %s was made by another version: run `inlinefind.py lib` again" % path)
@@ -1655,7 +1673,9 @@ class Finder:
             k = key_of(h)
             old = keys.get(k)
             if old is None:
-                big = self.search.total(h) >= min_bits     # (the match with itself needs h.raw's values: before strip)
+                # worth little: generic; worth little for its size: most of it is code that cannot be compared (the
+                # building of its own locals), and what is left says nothing about the rest
+                big = self.search.total(h) >= max(min_bits, 0.25 * h.size)     # (the match with itself needs h.raw's values: before strip)
                 h.raw.strip(table)
                 h.memo, h.segs = {}, {}
                 keys[k] = h if big else False
@@ -1758,6 +1778,12 @@ def load_draft(path, func, arch):
     return Slim(a, len(ins)), calls, n
 
 
+def slim_json(s):
+    """A Slim as the Rust engine reads it (crates/inlinefind/src/replay.rs)."""
+    return dict(entry=s.entry, arch=s.arch, size=s.size, balanced=s.balanced, big=list(s.big.values()),
+                blocks=[[b, e, v, t, p, x, s.last[b]] for b, (e, v, t, p, x) in s.blocks.items()])
+
+
 def pick_name(names, func):
     if func in names:
         return func
@@ -1858,9 +1884,10 @@ def describe(finder, caller, hits, with_df=True, draft=None):
     return rows
 
 
-def show_rows(rows, caller, finder, verbose=False):
+def show_rows(rows, d):
+    """The hits as text. d: name, va, size, blocks of the function; limited, cut_short; searched, generic."""
     print("%s at %x, %d bytes, %d blocks: %d inlined cop%s of known functions" %
-          (caller.name or "function", caller.va, caller.size, len(caller.slim.blocks), len(rows), "y" if len(rows) == 1 else "ies"))
+          (undecorate(d["name"]) or "function", d["va"], d["size"], d["blocks"], len(rows), "y" if len(rows) == 1 else "ies"))
     for r in rows:
         nm = undecorate(r["helper"])
         same = [s for s in r["also"] if s[0] != r["helper"]]
@@ -1868,7 +1895,7 @@ def show_rows(rows, caller, finder, verbose=False):
         where = ("0x%x, " % r["va"] if r["va"] else "") + "%d bytes%s" % (r["size"], "" if r["source"] == "image" else ", project")
         if twin:
             where += "; = %s%s" % (undecorate(twin[0]), " at 0x%x" % twin[1] if twin[1] and not r["va"] else "")
-        print("\n%s  %s (%s)%s" % (", ".join("%x..%x" % t for t in r["ranges"]), nm, where,
+        print("\n%s  %s (%s)%s" % (", ".join("%x..%x" % tuple(t) for t in r["ranges"]), nm, where,
                                    "   second copy, compiled differently" if r["kind"] != "first" else ""))
         if r["args"]:
             print("    " + "; ".join(r["args"]))
@@ -1888,12 +1915,11 @@ def show_rows(rows, caller, finder, verbose=False):
                   (" and %d more" % (len(rest) - 5) if len(rest) > 5 else ""))
         if r.get("draft"):
             print("    draft: " + r["draft"])
-    if finder.limited:
-        print("\nLIMIT: the search stopped after %d of %d possible candidates (%d steps)" % (finder.limited + (WORK_LIMIT,)))
-    if finder.cut_short:
-        print("\nLIMIT: %d candidate(s) not tried at every place (%d steps each)" % (finder.cut_short, WORK_EACH))
-    print("\n%d candidates searched, %d more left out as too generic (they would match by chance)" %
-          (finder.considered - finder.generic, finder.generic))
+    if d["limited"]:
+        print("\nLIMIT: the search stopped after %d of %d possible candidates (%d steps)" % (*d["limited"], WORK_LIMIT))
+    if d["cut_short"]:
+        print("\nLIMIT: %d candidate(s) not tried at every place (%d steps each)" % (d["cut_short"], WORK_EACH))
+    print("\n%d candidates searched, %d more left out as too generic (they would match by chance)" % (d["searched"], d["generic"]))
 
 
 def load_libs(paths, max_size):
@@ -1913,6 +1939,53 @@ def read_names(paths):
 
 def read_vas(path):
     return [int(x.split()[0], 16) for x in open(path) if x.strip() and not x.startswith("#")]
+
+
+def main_rust(cmd, a):
+    args = ["--image", a.image, "--functions", a.functions]
+    if cmd == "index":
+        rust(["index"] + args)
+        return 0
+    for k in ("lib", "names"):
+        for x in getattr(a, k):
+            args += ["--" + k, x]
+    args += ["--max-size", a.max_size, "--min-evidence", a.min_evidence, "--min-ratio", a.min_ratio] + \
+        ["--no-image-helpers"] * a.no_image_helpers + (["--only", a.only] if a.only else [])
+    if cmd == "scan":
+        for k in ("vas", "drafts"):
+            if getattr(a, k):
+                args += ["--" + k, getattr(a, k)]
+        rust(["scan"] + args + ["--df"] * a.df + ["--out", a.out])
+        hits = [json.loads(x) for x in open(a.out)]
+        print("%s: %d hits in %d functions; %d candidates searched, %d too generic" % (
+            a.out, sum(len(r.get("hits", ())) for r in hits), len(hits) - 1, hits[-1]["searched"], hits[-1]["generic"]))
+        return 0
+    args += ["--va", a.va + (":%d" % a.size if a.size else ""), "--df"]
+    tmp = None
+    if a.draft:
+        import coff
+        draft = a.draft
+        if not coff.is_object(draft):                      # a listing is read here
+            if not a.func:
+                raise SystemExit("inlinefind: --draft LISTING needs --func")
+            s, calls, _n = load_draft(draft, a.func, CF.Img(a.image).arch)
+            os.makedirs(WORK, exist_ok=True)
+            draft = tmp = os.path.join(WORK, "draft_%d.slim.json" % os.getpid())
+            json.dump(dict(slim=slim_json(s), calls=calls), open(tmp, "w"))
+        args += ["--draft", draft] + (["--func", a.func] if a.func else [])
+    try:
+        lines = [json.loads(x) for x in rust(["scan"] + args, True).splitlines()]
+    finally:
+        if tmp:
+            os.remove(tmp)
+    d = lines[0]
+    if "error" in d:
+        raise SystemExit("inlinefind: " + d["error"])
+    if a.json:
+        print(json.dumps(d))
+    else:
+        show_rows(d["hits"], dict(d, va=int(d["va"], 16), **lines[-1]))
+    return 0
 
 
 def main(argv):
@@ -1944,6 +2017,15 @@ def main(argv):
                 objs.append(o) if o else bad.append((s, err))
                 if not o:
                     print("inlinefind: %s does not compile, left out: %s" % (s, err), file=sys.stderr)
+        if c2build.rust_bin(RUST_BIN):
+            os.makedirs(WORK, exist_ok=True)
+            lst = os.path.join(WORK, "objects_%d.txt" % os.getpid())
+            open(lst, "w").write("".join(os.path.abspath(o) + "\n" for o in objs))
+            try:
+                rust(["lib", "@" + lst, "--out", a.out, "--max-size", a.max_size])
+            finally:
+                os.remove(lst)
+            return 0 if objs else 1
         lib = make_lib(objs, a.max_size)
         lib.save(a.out)
         print("%s: %d functions of up to %d bytes from %d of %d units" % (a.out, len(lib.sizes), a.max_size, len(objs), len(jobs)))
@@ -1965,13 +2047,14 @@ def main(argv):
         ap.add_argument("--size", type=lambda x: int(x, 0))
         ap.add_argument("--draft", help="our object or /FAsc listing of the function")
         ap.add_argument("--func", help="the function in --draft")
-        ap.add_argument("-v", action="store_true")
     if cmd == "scan":
         ap.add_argument("--vas", help="addresses to search, one per line (default: every function)")
         ap.add_argument("--drafts", help="JSONL {va, obj, func}: the draft of each address")
         ap.add_argument("--df", action="store_true", help="count each candidate's hits over the whole image")
         ap.add_argument("--out", required=True)
     a = ap.parse_args(own)
+    if c2build.rust_bin(RUST_BIN):
+        return main_rust(cmd, a)
     ix = Index(a.image, a.functions)
     if cmd == "index":
         print("%s: %d functions" % (ix.path, len(ix.at)))
@@ -1994,9 +2077,11 @@ def main(argv):
         draft = load_draft(a.draft, a.func or (row and row[2]) or "", ix.img.arch) if a.draft else None
         c, rows = one(va, a.size or row[1], row[2] if row else "", draft)
         if a.json:
-            print(json.dumps(dict(va="%x" % va, hits=rows, limited=fd.limited, cut_short=fd.cut_short, generic=fd.generic, searched=fd.considered - fd.generic)))
+            print(json.dumps(dict(va="%08x" % va, name=c.name, size=c.size, blocks=len(c.slim.blocks), limited=fd.limited,
+                                  cut_short=fd.cut_short, hits=rows)))
         else:
-            show_rows(rows, c, fd, a.v)
+            show_rows(rows, dict(name=c.name, va=c.va, size=c.size, blocks=len(c.slim.blocks), limited=fd.limited, cut_short=fd.cut_short,
+                                 searched=fd.considered - fd.generic, generic=fd.generic))
         return 0
     vas = read_vas(a.vas) if a.vas else [r[0] for r in ix.rows]
     drafts = {int(r["va"], 16): r for r in map(json.loads, open(a.drafts))} if a.drafts else {}
@@ -2014,7 +2099,7 @@ def main(argv):
                 f.write(json.dumps(dict(va="%08x" % va, error="%s: %s" % (type(e).__name__, e))) + "\n")
                 continue
             n += len(rows)
-            f.write(json.dumps(dict(va="%08x" % va, name=row[2], size=row[1], limited=fd.limited, cut_short=fd.cut_short, hits=rows)) + "\n")
+            f.write(json.dumps(dict(va="%08x" % va, name=row[2], size=row[1], blocks=len(_c.slim.blocks), limited=fd.limited, cut_short=fd.cut_short, hits=rows)) + "\n")
             f.flush()
     print("%s: %d hits in %d functions; %d candidates searched, %d too generic" % (a.out, n, len(vas), fd.considered - fd.generic, fd.generic))
     return 0

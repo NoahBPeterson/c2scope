@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 /// A candidate whose own code is worth fewer bits than this is not searched.
 pub const MIN_BITS: f64 = 16.0;
+pub const BITS_PER_BYTE: f64 = 0.25;
 
 #[derive(Default)]
 pub struct Collector {
@@ -39,7 +40,8 @@ impl Collector {
         match self.keys.get(&key) {
             None => {
                 m.prepare(ar, &mut h, raw);
-                let big = h.whole >= MIN_BITS;
+                // worth little: generic; worth little for its size: most of it is code that cannot be compared
+                let big = h.whole >= MIN_BITS.max(BITS_PER_BYTE * size as f64);
                 self.keys.insert(key, big.then_some(self.list.len()));
                 if big {
                     self.list.push(h);

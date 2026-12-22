@@ -1105,7 +1105,7 @@ impl<'a> Matcher<'a> {
                     let mut s2 = w.s.clone();
                     if let Some((_, r)) = self.cond(ar, &mut s2, vc, *c) {
                         if best.as_ref().is_none_or(|b| r >= b.0 - 2.0) {
-                            best = Some((r + self.op_bits(s::BOOL), s2, *at, Found::Branch, *c));
+                            best = Some((r, s2, *at, Found::Branch, *c)); // (no value was made: `bool` is no evidence)
                         }
                     }
                 }
@@ -1113,7 +1113,8 @@ impl<'a> Matcher<'a> {
         }
         match best {
             Some((r, st, at, place, x)) => {
-                w.put(item, r);
+                // two returns of the candidate that are one place in the caller: one fact
+                w.put(item, if w.at.contains(&at) { r.min(1.0) } else { r });
                 w.s = st;
                 once(&mut w.at, at);
                 w.valued = Some((x, at, place));

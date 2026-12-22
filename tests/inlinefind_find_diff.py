@@ -15,9 +15,7 @@ import inlinefind_truth as T
 BIN = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope")
 
 
-def slim(s):
-    return dict(entry=s.entry, arch=s.arch, size=s.size, balanced=s.balanced, big=list(s.big.values()),
-                blocks=[[b, e, v, t, p, x, s.last[b]] for b, (e, v, t, p, x) in s.blocks.items()])
+slim = I.slim_json
 
 
 def head(count, names, data, img):
