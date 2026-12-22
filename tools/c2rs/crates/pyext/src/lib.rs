@@ -4,6 +4,8 @@
 //! loads it too for `split` / `split_sval`, the event-line tokenizer every trace parser runs (tests/trace_rs_diff.py).
 
 use pyo3::prelude::*;
+use pyo3::types::{PyList, PyString};
+use std::collections::HashMap;
 
 /// lev(a, b) -> int: x64metrics.lev over two sequences of str.
 #[pyfunction]
@@ -25,6 +27,52 @@ fn opcodes(a: Vec<String>, b: Vec<String>) -> Vec<(&'static str, usize, usize, u
 fn icount_align(a: Vec<Vec<u32>>, b: Vec<Vec<u32>>) -> PyResult<Vec<(usize, usize)>> {
     metrics::level_align(&a, &b)
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("icount_align: five id lists of one length per side"))
+}
+
+/// icount_events(log, snap_ids, nm) -> ([(E line, [T text])], merge lines): tools/icount.py's log_events. Texts that
+/// recur are one Python string.
+#[pyfunction]
+fn icount_events<'py>(
+    py: Python<'py>, log: &str, snap_ids: Vec<i64>, nm: i64,
+) -> PyResult<(Vec<(Bound<'py, PyString>, Bound<'py, PyList>)>, String)> {
+    let mut out: Vec<(Bound<'py, PyString>, Bound<'py, PyList>)> = vec![];
+    let mut one: HashMap<&str, Bound<'py, PyString>> = HashMap::new();
+    let (mut sub, mut keep, mut on) = (String::new(), false, false);
+    let mut add = |ln: &str| {
+        if !sub.is_empty() {
+            sub.push('\n');
+        }
+        sub.push_str(ln);
+    };
+    for ln in log.split(['\r', '\n']).filter(|l| !l.is_empty()) {
+        if let Some(x) = ln.strip_prefix("T ") {
+            if on {
+                out[out.len() - 1].1.append(&*one.entry(x).or_insert_with(|| PyString::new(py, x)))?;
+            }
+            if keep {
+                add(ln);
+            }
+        } else if ln.starts_with("E ") || ln.starts_with("X ") {
+            let head = ln.split('|').next().unwrap_or("");
+            let hid = head.split_whitespace().nth(3).and_then(|x| x.parse::<i64>().ok());
+            let hid = hid.ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("no hook number: {ln}")))?;
+            if ln.starts_with('E') {
+                on = snap_ids.contains(&hid);
+                if on {
+                    out.push((PyString::new(py, ln), PyList::empty(py)));
+                }
+            }
+            if head.len() < ln.len() {
+                keep = hid < nm;
+                if keep {
+                    add(ln);
+                }
+            }
+        } else if nm > 0 && ln.starts_with("# thread ") {
+            add(ln);
+        }
+    }
+    Ok((out, sub))
 }
 
 /// split(s) -> [str]: c2trace._split (an event line's values after `|`).
@@ -56,6 +104,7 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lev, m)?)?;
     m.add_function(wrap_pyfunction!(opcodes, m)?)?;
     m.add_function(wrap_pyfunction!(icount_align, m)?)?;
+    m.add_function(wrap_pyfunction!(icount_events, m)?)?;
     m.add_function(wrap_pyfunction!(split, m)?)?;
     m.add_function(wrap_pyfunction!(split_sval, m)?)?;
     Ok(())

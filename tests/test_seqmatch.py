@@ -46,6 +46,19 @@ class SeqmatchTests(unittest.TestCase):
                 with mock.patch.object(x64metrics, "_RS", None):
                     self.assertEqual(rs, icount.align(a, b, *kinds))
 
+    @unittest.skipUnless(hasattr(x64metrics._RS, "icount_events"), "tools/c2rs built before icount_events")
+    def test_icount_events(self):
+        import icount
+        r = random.Random(3)
+        for _ in range(200):
+            log = "".join(r.choice(("T I %d mov é\n" % r.randrange(5), "T I 1\r\n", "\n", "# thread 7\n", "# note\n",
+                                    'E 1 2 %d | "f" x\n' % r.randrange(5), "X 1 2 %d | 5\n" % r.randrange(5),
+                                    "E 1 2 %d\n" % r.randrange(5))) for _ in range(40))
+            for nm in (0, 2):
+                rs = icount.log_events(log, {1, 3, 4}, nm)
+                with mock.patch.object(x64metrics, "_RS", None):
+                    self.assertEqual(rs, icount.log_events(log, {1, 3, 4}, nm))
+
 
 if __name__ == "__main__":
     unittest.main()

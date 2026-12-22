@@ -44,7 +44,7 @@ Examples:
       --asm-vs work/bench/mb/0047cfe0/orig.s -- /O2 /MT /Gy /TP /I...
   uv run tools/icount.py tests/data/icount_cse.cpp --func f --asm-vs want.s -- /O2
 """
-import argparse, collections, json, os, re, sys
+import argparse, bisect, collections, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, c2il, tsweep, loadcse, c2merges, c2scratch  # noqa: E402
 import unitcompose  # noqa: E402  (a composed unit, --unit: reports print the candidate's lines)
@@ -302,28 +302,20 @@ def run(src, func, cl, fine=False, keep=None):
     snap_ids = set(range(nm, len(hk)))
     if nm:
         snap_ids |= {c2merges.KEYS.index("once"), c2merges.KEYS.index("final")}
-    snaps = parse_snaps(log, hk, passes, func, snap_ids)
+    events, sub = log_events(log, snap_ids, nm)
+    del log
+    snaps = parse_snaps(events, hk, passes, func)
     merges = None
     if nm:
-        sub = []
-        keep_t = False
-        for ln in log.splitlines():                  # the merge events alone, as c2merges.parse reads them
-            if ln[:2] in ("E ", "X ") and "|" in ln:
-                keep_t = int(ln.split()[3]) < nm
-                if keep_t:
-                    sub.append(ln)
-            elif ln.startswith("T ") and keep_t:
-                sub.append(ln)
-            elif ln.startswith("# thread "):         # cl 17.00's worker threads: c2merges.parse demuxes by them
-                sub.append(ln)
         try:
-            merges = [g for g in c2merges.parse("\n".join(sub), hk[:nm]) if c2trace.func_match(func, g["name"])]
+            merges = [g for g in c2merges.parse(sub, hk[:nm]) if c2trace.func_match(func, g["name"])]
         except Exception as e:                          # never let the merge model take the report down
             merges = {"error": repr(e)}
     stem = os.path.splitext(os.path.basename(src))[0]
     return passes, snaps, os.path.join(kd, stem + ".asm"), rc, out, merges
 
 
+LOG_LINE = re.compile(r"[^\r\n]+")
 _IDICT = {}             # (IL line text, position) -> the instruction dict Snap() hands out
 _IPARSE = {}            # IL line text -> its parsed fields (or None): one line recurs in up to ~2,000 pass snapshots
 
@@ -382,32 +374,53 @@ class Snap:
         return self._stage
 
 
-def parse_snaps(log, hooks, passes, func, snap_ids=None):
+def log_events(log, snap_ids, nm):
+    """One reading of the trace log: ([(an "E " line of a hook in snap_ids, its "T " lines' text)], the lines of the
+    merge hooks 0..nm-1 alone, as c2merges.parse reads them). A text that recurs (most do, in every snapshot) is one
+    string. The log of a big function is hundreds of MB: in Rust when tools/c2rs is built (tests/test_seqmatch.py)."""
+    import x64metrics
+    rs = getattr(x64metrics._RS, "icount_events", None)
+    if rs:
+        return rs(log, sorted(snap_ids), nm)
+    out, cur, one = [], None, {}
+    sub, keep_t = [], False
+    for m in LOG_LINE.finditer(log):
+        ln = m.group()
+        if ln.startswith("T "):
+            if cur is not None:
+                x = ln[2:]
+                cur.append(one.setdefault(x, x))
+            if keep_t:
+                sub.append(ln)
+        elif ln[:2] in ("E ", "X "):
+            hid = int(ln.partition("|")[0].split()[3])
+            if ln[0] == "E":
+                cur = None
+                if hid in snap_ids:
+                    cur = []
+                    out.append((ln, cur))
+            if "|" in ln:
+                keep_t = hid < nm
+                if keep_t:
+                    sub.append(ln)
+        elif nm and ln.startswith("# thread "):         # cl 17.00's worker threads: c2merges.parse demuxes by them
+            sub.append(ln)
+    return out, "\n".join(sub)
+
+
+def parse_snaps(events, hooks, passes, func):
     short = {va: n for n, va, _ in passes}
     for h in hooks:                                     # the merge hooks that double as snapshots
         base = re.sub(r"^[@?_]|@.*$", "", h["name"])
         if base in ("FgDoLateFlowOptsOnce", "Encode"):
             short.setdefault(h["va"], base)
-    out, cur, occ = [], None, collections.Counter()
-    for ln in log.splitlines():
-        if ln.startswith("T "):
-            if cur is not None:
-                cur[1].append(ln[2:])
-            continue
-        if not ln.startswith("E "):
-            continue
+    out, occ = [], collections.Counter()
+    for ln, texts in events:
         head, _, rest = ln.partition("|")
-        hid = int(head.split()[3])
-        if snap_ids is not None and hid not in snap_ids:
-            cur = None
-            continue
-        hk = hooks[hid]
+        hk = hooks[int(head.split()[3])]
         name = rest.split('"')[1] if '"' in rest else "?"
-        if not c2trace.func_match(func, name):
-            cur = None
-            continue
-        cur = (short.get(hk["va"], hk["name"]), [], name)
-        out.append(cur)
+        if c2trace.func_match(func, name):
+            out.append((short.get(hk["va"], hk["name"]), texts, name))
     snaps = []
     fns = collections.Counter(fn for _, _, fn in out)
     main = fns.most_common(1)[0][0] if fns else None
@@ -438,14 +451,14 @@ class History:
                         L[-1].append(s.idx)
                         continue
                 L.append([s.idx])
-        self._at = {}
-        for t, L in self.lives.items():
-            for life in L:
-                for k in life:
-                    self._at[(t, k)] = life
 
     def life(self, tup, k):
-        return self._at.get((tup, k))
+        """The life of tup that holds snapshot k (a life is ascending, with gaps where it was bridged), or None."""
+        for life in reversed(self.lives.get(tup, ())):
+            if life[0] <= k:
+                n = bisect.bisect_left(life, k)
+                return life if n < len(life) and life[n] == k else None
+        return None
 
     def born(self, tup, k=None):
         L = self.lives.get(tup)
@@ -1305,15 +1318,20 @@ class Analysis:
         minutes on a function of 3,000)."""
         if self._losses is None:
             self._losses = []
+            ends = collections.defaultdict(set)                 # snapshot idx -> the tuples it is the last to hold
+            for t, L in self.hist.lives.items():
+                for life in L:
+                    ends[life[-1]].add(t)
             for s in self.snaps[:self.final_idx]:
                 nxt = self.snaps[s.idx + 1].by_tup if s.idx + 1 < len(self.snaps) else {}
                 out = []
                 for i in s.ins:
                     t = i["tup"]
-                    if self.hist.last(t, s.idx) == s.idx:
+                    n = nxt.get(t)
+                    if t in ends[s.idx]:
                         out.append((i, "removed", None))
-                    elif t in nxt and self._lost_mem(i, nxt[t]):
-                        out.append((i, "changed", norm(nxt[t])))
+                    elif n is not None and n is not i and self._lost_mem(i, n):     # (the same dict: unchanged)
+                        out.append((i, "changed", norm(n)))
                 self._losses.append(out)
         return self._losses
 
@@ -1667,14 +1685,11 @@ def moved_pairs(an, runs, window=48):
     mi = [j for r in runs if r["kind"] == "missing" for j in r["idx"]]
     key = _mask
 
+    firsts = [a_ for a_, _b in an.pairs]                # ascending
+
     def opos(i):                                        # an ours index as an orig position (through the pairs)
-        best = None
-        for (a_, b_) in an.pairs:
-            if a_ <= i:
-                best = b_
-            else:
-                break
-        return (best if best is not None else 0) + 0.5
+        n = bisect.bisect_right(firsts, i)
+        return (an.pairs[n - 1][1] if n else 0) + 0.5
     cands = []
     stack = lambda k: any(isinstance(o, str) and STACK_KEY.search(o) for o in k[1:])
     isreg = PPC_REG.fullmatch if PPC else tsweep.REG.fullmatch
