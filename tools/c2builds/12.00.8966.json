@@ -1526,5 +1526,6 @@
   "getsym",
   "tailmatch"
  ],
- "symkeys_inl_ret": "107187b3"
+ "symkeys_inl_ret": "107187b3",
+ "regs_cands_all": true
 }

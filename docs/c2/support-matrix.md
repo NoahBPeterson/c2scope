@@ -12,23 +12,23 @@ How the cells were filled (2026-12-20): the hook lists in each build table (`too
 `port-1700.md`, `port-x360.md`, `port-x360-6251.md`) and the test suites. 14.00.50727.762 is the default build and
 has no table: every tool was written for it first.
 
-| Tool (what it answers) | VC6 13.00.9044 | VS2002 13.00.9466 | VS2003 13.10 (3052, 3077) | VS2005 14.00.50727.762 | VS2008 15.00.30729.1 | VS2012 x86 17.00.61030 | VS2012 x64 17.00.61030 | Xbox 360 14.00.6251 (XDK 6274) | Xbox 360 15.00.8153 (XDK 9328) |
-|---|---|---|---|---|---|---|---|---|---|
-| **`neartriage`**: which kind of difference a near miss is, from two listings (no compile) | ✅ (x86 rules) | ✅ | ✅ (M&B bench read) | ✅ | ✅ (Spore 110 / 110 c2force rows) | ✅ (registers point at `c2ncol`) | ✅ (FO4 43 / 43 c2force rows) | — (LSC4's `nearcause.py` for PowerPC) | — |
-| **`c2force`**: force one compiler choice; "only the choices differ" proofs | — | ✅ | ✅ (+ `riscify`) | ✅ | ✅ (+ `frame`) | ✅ (`layout`, `counts`, `frame`, `shrinkwrap`, `speed` (also for NColor alone), `inline`, `reg`; registers derived by `derive17.py`) | ✅ | — | — |
-| **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ as `c2ncol` / `ncolsim` (this compiler runs NColor, not Color): 97.0% of zlib's choices replayed, 98.6% simulated; Python only | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ✅ every integer pick (zlib 1,424 / 1,424) and float pick (GTA IV 2,766 / 2,766, a class view) predicted; `check --predict` 0 misses (zlib /O2 and /O1, 243 GTA IV integer passes); `--why`, `need`, `want`, `--class 1`; `realize_ppc.py` against the game's words; vector registers (vr0 .. vr127, `--class 5`, the 128-bit build `rasim128`): GTA IV 2,186 / 2,186 picks, every decision | ✅ same (zlib 1,304 / 1,304; `--predict` 0 misses on zlib, 1 split-round miss in 2,409 GTA IV pops; float 1,829 / 1,829; vector 2,528 / 2,528 with 8153's second vector order; some vector values are not Color webs here) |
-| **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ✅ (30 passes from `icount_passes`) | ✅ | ✅ | ✅ | ✅ | ✅ (x64's pipeline: Schedule, Encode, NColor) | ✅ | ✅ PowerPC listings, `--image` for the game's words; GTA IV 147 near misses: 142 equal counts, 5 explained | ✅ same (37 passes from `icount_passes`) |
-| **IL dump** (`c2trace il`, `il --diff`): the compiler's internal code at each pass | ◐ plain dump only | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (16 passes) | ✅ (16 passes) |
-| **`c2sched`**: why the instructions are in this order | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ✅ edges: every node height; issue model 299,626 / 299,662 slots on 40 vector-heavy GTA IV sources (x360_ops.cpp 1,139 / 1,140); the load-hit-store window is read from the trace, not predicted |
-| **`schedwant`**: the source edit that gives the original's order | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | ✅ `--want-lex`, `--dagdiff`, `--asm-vs` / `--image` (alliebyte's PowerPC aligner: 1,783 / 1,787 GTA IV regions placed, 0 wrong), Xbox perturbations `dep:`, `barrier@`, `slot@`, `noslot:` | ◐ same (aligner: 827 / 837 regions placed on own compiles, 0 wrong), trust the replay only in regions without the store-to-load wait |
-| **`symkeys`**: operand order and the edits that flip it | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ (27,226 / 27,226 keys) | ✅ (27,233 / 27,233 keys) |
-| **`addrwhy`**: which decision fixes base and index of an address (the allocator or the folded add's sort) | — | ✅ | ✅ (3077 traced) | ✅ | ✅ | — | ✅ | ✅ (X-form rA / rB; no c2force: levers lines) | ✅ (same) |
-| **`slots` / `slotwant`**: stack-slot layout | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
-| **`scratch`**: eax / ecx / edx picks | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
-| **Lifter** (`il2c_lift.py`, `lift2il64.py`): machine code to a first C++ draft | — | — | ✅ (Havok) | ✅ | ✅ | — | ✅ (`lift2il64`) | — | — |
-| **`judge`**: is a non-matching draft still equivalent? | ? | ? | ? | ✅ | ✅ | ? | — (x86 only) | — | — |
-| **Profile and block-order forcing** (`prove_layout.py`, `counts`, `c2count.py`, `shrinkwrap`) | n/a | n/a | n/a | `frame` pad only | `frame` pad only | ✅ | ◐ (`counts`, `layout`) | — | — |
-| **`x360check` / `x360img`**: compare with an Xbox 360 game image | n/a | n/a | n/a | n/a | n/a | n/a | n/a | ✅ (Grand Theft Auto IV TU8) | ✅ (Left 4 Dead 2) |
+| Tool (what it answers) | VC6 SP5 12.00.8966 | VC6 13.00.9044 | VS2002 13.00.9466 | VS2003 13.10 (3052, 3077) | VS2005 14.00.50727.762 | VS2008 15.00.30729.1 | VS2012 x86 17.00.61030 | VS2012 x64 17.00.61030 | Xbox 360 14.00.6251 (XDK 6274) | Xbox 360 15.00.8153 (XDK 9328) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **`neartriage`**: which kind of difference a near miss is, from two listings (no compile) | ✅ (x86 rules) | ✅ (x86 rules) | ✅ | ✅ (M&B bench read) | ✅ | ✅ (Spore 110 / 110 c2force rows) | ✅ (registers point at `c2ncol`) | ✅ (FO4 43 / 43 c2force rows) | — (LSC4's `nearcause.py` for PowerPC) | — |
+| **`c2force`**: force one compiler choice; "only the choices differ" proofs | ✅ reg, prio, spill, unspill, slot, corder, cwidth, csplit, cjoin, scratch, order, hold, swap, fpreg; no inline, flow, riscify, frame | — | ✅ | ✅ (+ `riscify`) | ✅ | ✅ (+ `frame`) | ✅ (`layout`, `counts`, `frame`, `shrinkwrap`, `speed` (also for NColor alone), `inline`, `reg`; registers derived by `derive17.py`) | ✅ | — | — |
+| **`regs` + `rasim`**: which register each value gets, why, and the edit that changes it | ✅ (`rasim check --predict` reproduces every column of the suite's functions; no `--pieces`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ as `c2ncol` / `ncolsim` (this compiler runs NColor, not Color): 97.0% of zlib's choices replayed, 98.6% simulated; Python only | ✅ as `c2ncol` / `ncolsim` (NColor, a different allocator) | ✅ every integer pick (zlib 1,424 / 1,424) and float pick (GTA IV 2,766 / 2,766, a class view) predicted; `check --predict` 0 misses (zlib /O2 and /O1, 243 GTA IV integer passes); `--why`, `need`, `want`, `--class 1`; `realize_ppc.py` against the game's words; vector registers (vr0 .. vr127, `--class 5`, the 128-bit build `rasim128`): GTA IV 2,186 / 2,186 picks, every decision | ✅ same (zlib 1,304 / 1,304; `--predict` 0 misses on zlib, 1 split-round miss in 2,409 GTA IV pops; float 1,829 / 1,829; vector 2,528 / 2,528 with 8153's second vector order; some vector values are not Color webs here) |
+| **`icount`**: why an instruction is extra or missing (pass attribution, verdict) | ◐ counts and verdicts; no pass attribution (GlobalOptimize's sub-passes are not hooked) | ✅ (30 passes from `icount_passes`) | ✅ | ✅ | ✅ | ✅ | ✅ (x64's pipeline: Schedule, Encode, NColor) | ✅ | ✅ PowerPC listings, `--image` for the game's words; GTA IV 147 near misses: 142 equal counts, 5 explained | ✅ same (37 passes from `icount_passes`) |
+| **IL dump** (`c2trace il`, `il --diff`): the compiler's internal code at each pass | ✅ (conditions, targets, callees, constants) | ✅ (the extended dump since 2026-12-21) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (16 passes) | ✅ (16 passes) |
+| **`c2sched`**: why the instructions are in this order | ✅ (/G5 and /G6 models) | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ as `c2sched17` | ✅ edges (rule 5) and a Xenon issue model: 109,417 / 109,417 issue slots on 332 GTA IV functions | ✅ edges: every node height; issue model 299,626 / 299,662 slots on 40 vector-heavy GTA IV sources (x360_ops.cpp 1,139 / 1,140); the load-hit-store window is read from the trace, not predicted |
+| **`schedwant`**: the source edit that gives the original's order | ✅ | ? | ? | ✅ | ✅ | ✅ | — | ✅ (over `c2sched17`) | ✅ `--want-lex`, `--dagdiff`, `--asm-vs` / `--image` (alliebyte's PowerPC aligner: 1,783 / 1,787 GTA IV regions placed, 0 wrong), Xbox perturbations `dep:`, `barrier@`, `slot@`, `noslot:` | ◐ same (aligner: 827 / 837 regions placed on own compiles, 0 wrong), trust the replay only in regions without the store-to-load wait |
+| **`symkeys`**: operand order and the edits that flip it | ✅ (every key replayed; inlinees named) | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ (27,226 / 27,226 keys) | ✅ (27,233 / 27,233 keys) |
+| **`addrwhy`**: which decision fixes base and index of an address (the allocator or the folded add's sort) | ✅ | ✅ (no c2force there: no oracle line) | ✅ | ✅ (3077 traced) | ✅ | ✅ | — | ✅ | ✅ (X-form rA / rB; no c2force: levers lines) | ✅ (same) |
+| **`slots` / `slotwant`**: stack-slot layout | ✅ (no /GS) | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
+| **`scratch`**: eax / ecx / edx picks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
+| **Lifter** (`il2c_lift.py`, `lift2il64.py`): machine code to a first C++ draft | ? | — | — | ✅ (Havok) | ✅ | ✅ | — | ✅ (`lift2il64`) | — | — |
+| **`judge`**: is a non-matching draft still equivalent? | ? | ? | ? | ? | ✅ | ✅ | ? | — (x86 only) | — | — |
+| **Profile and block-order forcing** (`prove_layout.py`, `counts`, `c2count.py`, `shrinkwrap`) | n/a | n/a | n/a | n/a | `frame` pad only | `frame` pad only | ✅ | ◐ (`counts`, `layout`) | — | — |
+| **`x360check` / `x360img`**: compare with an Xbox 360 game image | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | ✅ (Grand Theft Auto IV TU8) | ✅ (Left 4 Dead 2) |
 
 ## In progress (2026-12-20)
 
@@ -43,8 +43,11 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2026-12-21: the 12.00.8966 column: the suite's 69 failures sorted and fixed (port-1200-8966.md section 7); its c2trace.dll and
+  13.00.9044's must be reinstalled. 13.00.9044: the extended IL dump, `il2c` round trips with branches, `addrwhy`,
+  constants in `regs`.
 - 2026-12-22: Visual C++ 6.0 SP5 without the Processor Pack (c2.dll 12.00.8966), by kylechoidev (PR #18):
-  port-1200-8966.md lists what runs. Not in the table above: 1,001 of 1,070 suite checks pass on it, the rest are being sorted.
+  port-1200-8966.md lists what runs.
 - 2026-12-22: c2force takes 8,192 flow lines (512 before), 17.00 stops when lines are dropped, and the flowlog list says
   what `cse ... call 0` means (combined). Reported by MSVC-2012-Decomp.
 - 2026-12-20: first version (c2scope 3f4195e2).

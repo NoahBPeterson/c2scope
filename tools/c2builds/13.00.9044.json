@@ -1562,5 +1562,6 @@
   "LoFinalLower": "aa47 dop2_CodegenFinish's first call, as 9466's (callee 59b45 439/73 = CgiFinalLowerHardIntrin 439/51)",
   "FgLowerSwitches": "16e4d dop2_EncodeAndRelated's first call, as 9466's",
   "MdmEnsureNotEndInCall": "16ea7 dop2_EncodeAndRelated's call before EncEmitFunc, as 9466's"
- }
+ },
+ "regs_cands_all": true
 }

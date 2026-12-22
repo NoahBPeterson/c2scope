@@ -318,6 +318,7 @@ POSTCHOICE = bool(HOOKS) and not HOOKS[3].startswith("@ChoosePhysReg")
 FPEV = {int(k): e for k, e in (c2trace.c2build.get("regs_events") or {}).items()}   # hook index -> extra event
 KIND = {3: "temp", 4: "local", 5: "param", 0xd: "imm"}
 CLASS = {0: "int", 1: "x87 (GFx)"}
+CANDS_ALL = bool(c2trace.c2build.get("regs_cands_all"))
 
 
 def _strlit(nm):
@@ -996,6 +997,16 @@ def kname(im):
     return "k%d" % im["value"] if im and im.get("kind") == "const" and isinstance(im.get("value"), int) else None
 
 
+def _open_cands(r):
+    """The candidates printed for a row. The VC6 back ends (table key `regs_cands_all`) log every register of the class
+    before the test that skips the ones not in the web's avail set; those are dropped here when the set was traced."""
+    av = (r.get("choice") or {}).get("avail")
+    if not CANDS_ALL or av is None:
+        return r["cands"]
+    ok = {REGNUM.get(q) for q in av}
+    return [c for c in r["cands"] if c.split(":")[0] in ok]
+
+
 def _immnote(im):
     """'   = 1000 (const, 4 bytes) k1000' for an immediate candidate's description, '' otherwise."""
     if not im:
@@ -1315,7 +1326,7 @@ def report(funcs, all_classes, why=()):
         for r in rows:
             out.append("  %3d  %-*s %-5s %6s %7s %4s %4s  %-12s  %s%s" % (
                 r["pop"], w, r["name"], r["kind"], r["prio"], r["ben"], r["refs"], r["dord"], r["out"] or "-",
-                " ".join(r["cands"]), "  [%s]" % CLASS.get(r["cls"], "class %s" % r["cls"]) if all_classes else "")
+                " ".join(_open_cands(r)), "  [%s]" % CLASS.get(r["cls"], "class %s" % r["cls"]) if all_classes else "")
                 + _immnote(r.get("imm")))
         ms = missing(fn)
         if ms:
