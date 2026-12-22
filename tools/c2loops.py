@@ -104,7 +104,9 @@ BUILDS = {
 def table():
     t = BUILDS.get(c2build.name())
     if t is None:
-        sys.exit("loopheads: no loop-head sites for c2 %s (ported: %s)" % (c2build.name(), ", ".join(BUILDS)))
+        why = (c2build.get("lacks") or {}).get("loopheads")
+        sys.exit("loopheads: no loop-head sites for c2 %s%s (ported: %s)" % (c2build.name(), ": " + why if why else "",
+                                                                             ", ".join(BUILDS)))
     return t
 
 

@@ -45,24 +45,25 @@ def c2force_dll_names_tests():
         skip("c2force DLL names: #k order, long FUNC (5 checks)", "no decision point in this build's table")
         return
     force = os.path.join(HERE, "tests", "data", "c2force", "force.c")
+    w = "s" if c2build.name() == "12.00.8966" else "i"      # the variable with two webs (12.00: i has one, s two)
     # B3: i#1 and i#2 each reach their own web in either line order (before, `i#1` first left `i#2` not reached)
-    a, la = _forced(force, ["reg _twowebs i#1 edi", "reg _twowebs i#2 edi"], func="twowebs")
-    b, lb = _forced(force, ["reg _twowebs i#2 edi", "reg _twowebs i#1 edi"], func="twowebs")
+    a, la = _forced(force, ["reg _twowebs %s#1 edi" % w, "reg _twowebs %s#2 edi" % w], func="twowebs")
+    b, lb = _forced(force, ["reg _twowebs %s#2 edi" % w, "reg _twowebs %s#1 edi" % w], func="twowebs")
     check("c2force DLL #k: i#1 then i#2: each applied on its own sighting (#1, #2)",
           _verdicts(a), {0: [("applied", 1)], 1: [("applied", 2)]})
     check("c2force DLL #k: i#2 then i#1: the same webs, the same code",
           (_verdicts(b), _code(la) == _code(lb) and bool(_code(la))), ({0: [("applied", 2)], 1: [("applied", 1)]}, True))
     # #k beats a plain line of the same name, in either order (FPICKS): `i edi` takes every sighting but the one an
     # `i#2` line names (before, the first line that fit decided: `i edi` first left `i#2 esi` never applied)
-    c, lc = _forced(force, ["reg _twowebs i edi", "reg _twowebs i#2 esi"], func="twowebs")
-    d, ld = _forced(force, ["reg _twowebs i#2 esi", "reg _twowebs i edi"], func="twowebs")
+    c, lc = _forced(force, ["reg _twowebs %s edi" % w, "reg _twowebs %s#2 esi" % w], func="twowebs")
+    d, ld = _forced(force, ["reg _twowebs %s#2 esi" % w, "reg _twowebs %s edi" % w], func="twowebs")
     ks = lambda v: {n: [k for _w, k in x] for n, x in v.items()}
     check("c2force DLL #k: `i edi` with `i#2 esi`, either order: the #2 line takes the second sighting, the plain "
           "line the first; the same code",
           (ks(_verdicts(c)), ks(_verdicts(d)), _code(lc) == _code(ld) and bool(_code(lc))),
           ({0: [1], 1: [2]}, {0: [2], 1: [1]}, True))
     # a VAR over 255 characters is one bad line (c2force.py VAR_MAX: the same limit; it stops on such a line first)
-    log, _l = _forced(force, ["reg _twowebs %s edi" % ("v" * 256), "reg _twowebs i#1 edi"], func="twowebs")
+    log, _l = _forced(force, ["reg _twowebs %s edi" % ("v" * 256), "reg _twowebs %s#1 edi" % w], func="twowebs")
     import c2force as _cf
     try:
         _cf.name_limits("x", "reg _twowebs %s edi" % ("v" * 256))
@@ -77,20 +78,20 @@ def c2force_dll_names_tests():
     _log, lst = _forced(longsrc, ["reg _nothing x eax"], flags=("/O2", "/TP"))
     m = _re.search(r"^(\?twowebs@\S+) PROC", lst, _re.M)
     name = m.group(1) if m else "?"
-    log, _l = _forced(longsrc, ["reg %s i#1 edi" % name, "reg %s i#2 edi" % name], flags=("/O2", "/TP"))
+    log, _l = _forced(longsrc, ["reg %s %s#1 edi" % (name, w), "reg %s %s#2 edi" % (name, w)], flags=("/O2", "/TP"))
     check("c2force DLL FUNC: a 279-character name read whole and applied (i#1, i#2)",
           (len(name), _verdicts(log)), (279, {0: [("applied", 1)], 1: [("applied", 2)]}))
-    log, _l = _forced(longsrc, ["reg ?%s i edi" % ("x" * 1023), "reg %s i#1 edi" % name], flags=("/O2", "/TP"))
+    log, _l = _forced(longsrc, ["reg ?%s i edi" % ("x" * 1023), "reg %s %s#1 edi" % (name, w)], flags=("/O2", "/TP"))
     check("c2force DLL FUNC: one over 1023 characters is `bad`, and the next line still applies",
           (bool(_re.search(r"^# c2force 0 bad \(FUNC longer than 1023 characters\)$", log, _re.M)),
            _verdicts(log).get(1)), (True, [("applied", 1)]))
     # the trace's own `$` strings carry the whole name (they were cut at 79): c2force --func twowebs names the function
     # by its 279 characters and applies (before: "is cut to 79 characters in the trace", exit)
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), longsrc, "--func", "twowebs", "--force",
-                 "reg:i=edi", "--", "/TP"], capture_output=True, text=True, cwd=HERE)
+                 "reg:%s=edi" % w, "--", "/TP"], capture_output=True, text=True, cwd=HERE)
     check("c2force on a 279-character name: the trace logs it whole, the directives name it, both webs of i applied",
           (r.returncode, r.stdout.startswith(name + "  c2 ") or ("\n" + name + "  c2 ") in r.stdout,
-           len(_re.findall(r"^  reg i\s+edi\s+applied", r.stdout, _re.M))), (0, True, 2))
+           len(_re.findall(r"^  reg %s\s+edi\s+applied" % w, r.stdout, _re.M))), (0, True, 2))
     # the trace config's `func` filter takes the whole name too (`=NAME`: whole name parts; cut at 255 it matched none)
     log, _l = _forced(longsrc, [], func="=" + name, flags=("/O2", "/TP"))
     check("c2force DLL FUNC: a `func =NAME` filter of 279 characters logs that function's events",

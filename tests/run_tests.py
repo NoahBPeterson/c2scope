@@ -105,7 +105,10 @@ check("il: 7 calls (3 use, take, InterlockedIncrement, D ctor and dtor)", int(m.
 
 ssnap = os.path.join(tempfile.mkdtemp(), "eA_scratch.json")
 out = tool("scratch", DATA, "--func", "?eA@@", "--why", "--export", ssnap, *FLAGS)
-m = re.search(r"^\s+1\s+eax>edx\s+-\s+ROT\s+ecx\s+ecx,edx\s+\S+\s+\[eax busy phys\]", out, re.M)
+# (12.00.8966: RegAssignSrcs 107384c2 clears _RegMap[reg] at every use of a coloured value, not only its last, so eax is
+# not busy there: RegBuildGlobalConflict's set refuses it)
+_eax = "eax conflict" if _c2b.name() == "12.00.8966" else "eax busy phys"
+m = re.search(r"^\s+1\s+eax>edx\s+-\s+ROT\s+ecx\s+ecx,edx\s+\S+\s+\[%s\]" % _eax, out, re.M)
 check("scratch --why: pick 1 skips eax (held by a coloured value), cursor -> edx", bool(m), True)
 r = subprocess.run([rasim, "scratch", ssnap], capture_output=True, text=True).stdout
 m = re.search(r"scratch: (\d+) of (\d+) integer picks predicted .*cursor right at (\d+) of \d+; (\d+) not modelled", r)
@@ -260,13 +263,16 @@ int f3(unsigned char *p, int n, int k) { unsigned char a=p[0],b=p[1],c=p[2],d=p[
     check("rasim check --predict: 9 rounds of byte-register code: list head, branch, spill/defer, register, no-reg sets, "
           "cut sets, split rounds, SpillObvious", m.groups() if m else None,
           ("34/34", "34/34", "24/24", "10/10", "2/2", "3/3", "5/5", "46/46") if BUILD == "13.00.9044" else
+          # every column n/n: rasim's decision is the traced one each time (12.00 makes other candidates, so n differs)
+          ("39/39", "39/39", "28/28", "11/11", "1/1", "4/4", "5/5", "53/53") if BUILD == "12.00.8966" else
           ("34/34", "34/34", "24/24", "10/10", "4/4", "4/4", "8/8", "44/44" if c2build.v13(BUILD) else "45/45"))
     m = re.search(r"state: (\d+) places", r)
     check("rasim check --predict: the model's records never differ from c2's", m.group(1) if m else None, "0")
     m = re.search(r"record numbers .*?: (\d+) of (\d+) records .*\n.*ascending number: (\S+); enterloads at one place in "
                   r"ascending piece number: (\S+)", r)
     check("rasim check --predict: every piece's record number (LIFO free list), parent order, reload order (f3)",
-          m.groups() if m else None, ("26", "26", "1/1", "2/2") if BUILD == "13.00.9044" else ("28", "28", "3/3", "4/4"))
+          m.groups() if m else None, ("26", "26", "1/1", "2/2") if BUILD == "13.00.9044" else
+          ("31", "31", "1/1", "2/2") if BUILD == "12.00.8966" else ("28", "28", "3/3", "4/4"))
     # the reload order after a loop follows the record numbers, which a dead mention of y moves (regalloc.md 3.6.9)
     SN = os.path.join(HERE, "tests", "data", "splitnum.c")
     order = {}
@@ -420,9 +426,9 @@ def symkeys_tests():
           int(ka.get("_tB", 99)) < int(ka.get("_tA", 0)), True)
     out = symkeys("keys", SK, *FLAGS)
     rep = re.findall(r"replay: (\d+)/(\d+) keys reproduced", out)
-    # (13.00.9044: VC6's front end emits no body for the unreferenced inline functions, so 6 functions, not 10)
+    # (13.00.9044, 12.00.8966: VC6's front end emits no body for the unreferenced inline functions, so 6 functions, not 10)
     check("symkeys: the allocator replay reproduces every traced key (all functions)",
-          (len(rep) >= (6 if BUILD == "13.00.9044" else 8), all(a == b for a, b in rep)), (True, True))
+          (len(rep) >= (6 if BUILD in ("13.00.9044", "12.00.8966") else 8), all(a == b for a, b in rep)), (True, True))
     out = symkeys("sites", SK, "--func", "kx87", "--pass", "2", *FLAGS)
     check("symkeys sites: [p+0] (p key 3: hash 0x6000+d) is loaded before s (key 1)",
           bool(re.search(r"1st .*h60[0-9a-f]{2}\n\s+2nd .*_s \(?key 1", out)), True)
@@ -646,11 +652,14 @@ def symkeys_hash_tests():
     d = {k: tuple(c.get(x, 0) - b.get(x, 0) for x in ("walk", "assign", "later")) for k, c in cnt.items()}
     check("symkeys hash: per construct (walk, assignment tail, later) against hb",
           [d.get(k) for k in ("hparen1", "hparen3", "hnoparen", "hleaf", "hcast", "hflag", "hdbl")],
-          [(1, 0, 0), (3, 0, 0), (-2, 0, 0), (1 if BUILD.startswith("13.00") else 0, 0, 0), (1, 0, 0), (1, 2, 1),
-           (3, 0, 0) if BUILD.startswith(("13.10", "13.00")) else (1, 0, 0)])   # 9044 / 9466: the VC6 / VC7.0 front
+          [(1, 0, 0), (3, 0, 0), (-2, 0, 0), (1 if BUILD.startswith(("13.00", "12.00")) else 0, 0, 0), (1, 0, 0),
+           (1, 2, 0 if BUILD.startswith("12.00") else 1),
+           (3, 0, 0) if BUILD.startswith(("13.10", "13.00", "12.00")) else (1, 0, 0)])   # 9044 / 9466: the VC6 / VC7.0 front
     check("symkeys hash: walk / assign / later counts of hb",                                # end parenthesises a load
           tuple(b.get(x, 0) for x in ("walk", "assign", "later")),
-          (51, 4, 6) if BUILD.startswith(("13.10", "13.00")) else (65, 4, 6))
+          # (12.00: fewer passes after the assignment tail number values again; every key of hb is replayed, so none is
+          # missed: `keys --func hb` prints 305/305)
+          (50, 4, 2) if BUILD.startswith("12.00") else (51, 4, 6) if BUILD.startswith(("13.10", "13.00")) else (65, 4, 6))
     ranks = [sorted(v) for v in hs.values() if v]
     check("symkeys hash: key mod 32 = rank among the function's hash temps (own blocks of 32, no reuse in class)",
           (len(ranks) >= 8, all(key % 32 == i % 32 for r in ranks for i, (_, key) in enumerate(r))), (True, True))
@@ -853,9 +862,10 @@ def realize2_tests():
     row = lambda k: rows.get(k, dict(code=-1, more=""))
     v13 = BUILD.startswith("13.10")
     like13 = v13 or BUILD.startswith("13.00")      # 13.00.9044 behaves as 13.10 in both (port-1300.md)
+    v6 = BUILD == "12.00.8966"     # merges the equal arms but keeps their dead `test` in both (its listing), so neither is code 0
     check("realize2: a test of the stack local a in equal arms is uses:_a 2>3 for the packer (code 0 on 14.00/15.00, "
           "the memory test stays on 13.10)",
-          ("slots: uses:_a:2>3" in row(("sc", "eqa"))["more"], row(("sc", "eqa"))["code"] == 0), (True, not like13))
+          ("slots: uses:_a:2>3" in row(("sc", "eqa"))["more"], row(("sc", "eqa"))["code"] == 0), (True, not like13 and not v6))
     check("realize2: a statement reading a in equal arms on a register value: uses:_a 2>3 (code 0 on 13.10)",
           ("slots: uses:_a:2>3" in row(("sp", "eqb"))["more"], row(("sp", "eqb"))["code"] == 0), (True, like13))
     check("realize2: the statement after an if at the end of both arms: one hidden pick (ins:3), same instructions",
@@ -864,9 +874,12 @@ def realize2_tests():
         skip("realize2: named keys moved (kd early, kp h4)", lacking("symkeys"))
     else:
         check("realize2: an initialised declaration two statements earlier moves 3 named keys, same code",
-              ("3 of 12 named keys moved" in row(("kd", "early"))["more"], row(("kd", "early"))["code"]), (True, 0))
+              # (12.00: 3 of 10, its front end names no $T temporaries here)
+              ("3 of %d named keys moved" % (10 if v6 else 12) in row(("kd", "early"))["more"], row(("kd", "early"))["code"]), (True, 0))
         check("realize2: an empty inline helper with 4 parameters is tmp+4 frame+4 keys, same code",
-              ("keys: tmp+4 frame+4" in row(("kp", "h4"))["more"], row(("kp", "h4"))["code"]), (True, 0))
+              # (12.00: one more temporary, the empty call's unused result, made and freed before the inlinee is read;
+              # `symkeys.py events` lists it and replays every key)
+              ("keys: tmp+%d frame+4" % (5 if v6 else 4) in row(("kp", "h4"))["more"], row(("kp", "h4"))["code"]), (True, 0))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "realize.py"), "edit", RZ, "--func", "pt__base", "ins:3",
                         "--keep", os.path.join(tempfile.mkdtemp(), "rz")] + fl, capture_output=True, text=True, cwd=HERE)
     if VERBOSE:
@@ -877,8 +890,8 @@ def realize2_tests():
                         "--keep", os.path.join(tempfile.mkdtemp(), "rz")] + fl, capture_output=True, text=True, cwd=HERE)
     if VERBOSE:
         print(r.stdout[-3000:], r.stderr[-2000:])
-    check("realize2 edit uses:_a$=3: an equal-arms construct gives the packer's count%s" % (" with code 0" if not v13 else ""),
-          bool(re.search(r"^\s+(exact|yes)\s+eqif\s+code 0 bag 0", r.stdout, re.M)) if not v13 else "uses:_a:2>3" in r.stdout, True)
+    check("realize2 edit uses:_a$=3: an equal-arms construct gives the packer's count%s" % (" with code 0" if not v13 and not v6 else ""),
+          bool(re.search(r"^\s+(exact|yes)\s+eqif\s+code 0 bag 0", r.stdout, re.M)) if not v13 and not v6 else "uses:_a:2>3" in r.stdout, True)
 
     # the load-reuse levers: loads / stores / read-modify-writes of [reg+92] in the variant realize generates
     import tsweep
@@ -906,6 +919,8 @@ def realize2_tests():
             got.append(str(e)[:60])
     check("realize2 load levers: alias2 1 -> 3 loads, ptrlocal 2 -> 1, subobj read+store -> one RMW (13.10: 2 loads)",
           got, [((1, 0, 0), (3, 0, 0)), ((1, 1, 0), (1, 1, 0)), ((1, 1, 0), (2, 1, 0))] if BUILD.startswith("13.00") else
+          # (12.00: subobj changes nothing, its CSE reuses the load through the accessor; `no instruction changed`)
+          [((1, 0, 0), (3, 0, 0)), ((1, 1, 0), (1, 1, 0)), ((1, 1, 0), (1, 1, 0))] if v6 else
           [((1, 0, 0), (3, 0, 0)), ((2, 1, 0), (1, 1, 0)), ((1, 1, 0), (2, 1, 0) if v13 else (1, 0, 1))])
     # (13.00.9044: ptrlocal's base already reads p->q once, so the lever has nothing to remove)
 
@@ -919,7 +934,7 @@ def realize_ins_tests():
     one hidden pick, the same instructions; 13.10 keeps both copies."""
     RZ = os.path.join(HERE, "tests", "data", "realize_ins.cpp")
     fl = ["--", "/TP", "/MT", "/EHsc", "/Gy", "/O2"]
-    v13 = BUILD.startswith(("13.10", "13.00"))     # 13.00.9044 keeps both copies too (port-1300.md)
+    v13 = BUILD.startswith(("13.10", "13.00", "12.00"))     # 13.00.9044 and 12.00.8966 keep both copies too
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "realize.py"), "pairs", RZ, "--scratch"] + fl,
                        capture_output=True, text=True, cwd=HERE)
     if VERBOSE:
@@ -3096,6 +3111,9 @@ def loopheads_tests():
     """T36: `c2trace.py loopheads` (tools/c2loops.py, layout.md 6a): where a label's loop-head flag is set, moved and
     lost on every x86 build, AlignmentWins' answer, the offset-or-flag verdict against an original, the spelling
     search. tests/data/loopheads.cpp."""
+    if lacking("loopheads"):
+        skip("loopheads (7 checks)", lacking("loopheads"))
+        return
     src = os.path.join(HERE, "tests", "data", "loopheads.cpp")
     d = tempfile.mkdtemp()
     out = tool("loopheads", src, "--keep", os.path.join(d, "k"), "--", "/TP", "/O2")
@@ -3233,7 +3251,7 @@ def slots_tests():
           (srt(w("add:zz,4,1")), srt(w("add:zz,200,3")), srt(w("size:_a=200"))),
           (" (sorted False)", " (sorted False -> True)", " (sorted False -> True)"))
     gh = offs(snap("gshome"))
-    want = 8 if BUILD.startswith(("13.10", "13.00")) else -24       # 13.00.9044: no /GS at all (cl ignores it)
+    want = 8 if BUILD.startswith(("13.10", "13.00", "12.00")) else -24       # VC6 (9044, 8966): no /GS at all (cl ignores it)
     check("slots /GS: x in p's home on 13.10, a new slot on 14.00/15.00 (x at %d)" % want, gh.get("_x"), want)
     # the original's slot map, with our own listing as the original: every element agrees
     import c2slots, tsweep
@@ -3475,7 +3493,7 @@ def toolgap_tests():
             return sum("+92]" in o for _, o in tsweep.listing_instrs(asm, func))
         except Exception as e:
             return str(e)[:40]
-    v13 = c2trace.c2build.name().startswith(("13.10", "13.00"))      # 13.00.9044 as 13.10: one load
+    v13 = c2trace.c2build.name().startswith(("13.10", "13.00", "12.00"))      # 13.00.9044, 12.00.8966 as 13.10: one load
     check("realize alias2:p->m with two reads: a construct, 1 -> %d loads" % (1 if v13 else 2),
           ("read 2 of 2 through it (one use)" in r.stdout, loads(os.path.join(d, "base", "base.asm"), "lt__base"),
            loads(os.path.join(d, "e0_000", "e0_000.asm"), "lt__base")), (True, 1, 1 if v13 else 2))
@@ -4031,9 +4049,13 @@ def cheapunit_more_tests():
     check("cheapunit: rwsweep --cheap pch on a head that does not compile alone: `pch at line 19 (head) did not build`, "
           "the unit is the whole-unit pch and reproduces the full unit's bytes; every variant compiles",
           (bool(re.search(r"^unit trial: pch +pch at line 19 \(head\) did not build: pch\.cpp\(13\) : error C20(27|36)", o, re.M)),
+           # (13.00.9044 compiles this file to other code through a pch, 30 instructions against 25: rwsweep must say so
+           # and keep the full unit)
+           bool(re.search(r"^unit trial: pch +DIFFERENT code .*\nunit: full", o, re.M)) if BUILD == "13.00.9044" else
            bool(re.search(r"^unit: pch \(pch of \d+ of \d+ bytes, to line 19, /Yc over the whole unit, 1 pch attempt "
                           r"before failed: line 19 head: .*reproduces the full unit's \d+ instructions", o, re.M)),
-           m and int(m.group(1)) >= 2, m and m.group(2)), (True, True, True, "0"))
+           m and int(m.group(1)) >= 2, m and m.group(2)),
+          (True, True, True, "0"))
     o2 = rw("s2", "--cheap", "full", "--budget", "1")
     vd2 = re.search(r"^variants: (\S+)/v<id>/v<id>\.cpp", o2, re.M)
     check("rwsweep --stage: stage directories side by side under the unit's (s1 kept when s2 runs); variants.jsonl "
@@ -4380,9 +4402,9 @@ def untraced_tests():
     asm = os.path.join(k, "twoaddr.asm")
     lst = tsweep.listing_instrs(asm, "_addsum")
     rows = [list(x) for x in zip(lst.addrs, (dd[0] for dd in lst.decoded), (dd[1] for dd in lst.decoded))]
-    # 9044 sets the cdecl cleanup `add esp, 4` between the call and the sum; 14.00 / 13.10 / 15.00 have the sum
+    # 9044 and 8966 set the cdecl cleanup `add esp, 4` between the call and the sum; 14.00 / 13.10 / 15.00 have the sum
     # right after the call (or a mov). The sum is the same commutative two-address op either way: `add eax, esi`.
-    prev = ("call", "mov", "add") if BUILD == "13.00.9044" else ("call", "mov")
+    prev = ("call", "mov", "add") if BUILD in ("13.00.9044", "12.00.8966") else ("call", "mov")
     for i, (o, mn, ops) in enumerate(rows):
         mm = re.fullmatch(r"(e\w\w), (e\w\w)", ops)
         if mn == "add" and mm and i and rows[i - 1][1] in prev:
@@ -4493,10 +4515,9 @@ def icount_tests():
         return j.get("ours", 0) - j.get("orig", 0), sorted(j.get("classes", {}))
     hints = {}
 
-    old13 = BUILD.startswith(("13.10", "13.00"))      # 13.00.9044: no /fp option either
+    old13 = BUILD.startswith(("13.10", "13.00", "12.00"))      # VC6 (9044, 8966): no /fp option either
     g17 = bool(_c2b.get("gen17"))                     # 17.00 x86 (VS2012): x64's pipeline (icount.md 3.1)
-    # 13.00.9044 has the plain IL dump only (no branch targets): loadcse reads the alias probe's reload as R6
-    alias_cls = "kept:path" if BUILD == "13.00.9044" else "kept:alias"
+    alias_cls = "kept:alias"
     if lacking("gopt"):
         skip("icount: pass attribution (cse, alias, kill, range, dead, tail: 6 checks)", lacking("gopt"))
     else:
@@ -5397,6 +5418,9 @@ def addrwhy86_tests():
           (bool(re.search(r"^  K 13 line \d+ OPADD swap: \$o\d+ \(key \d+\), _k", o, re.M)),
            bool(re.search(r"^    c2force \(oracle, not a match\): `swap \S+ 13`", o, re.M)),
            bool(re.search(r"^  K 12 line 4 OPADD same: _p", o, re.M))), (True, True, True))
+    if _c2b.table() is not None and not (_c2b.get("force") or {}).get("swap"):
+        skip("addrwhy x86: the oracle `swap F 13`", "no swap decision point in this build's table (force.swap)")
+        return
     fk = os.path.join(d, "f")
     subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "f1", "--force", "swap:13",
                     "--keep", fk] + cl, capture_output=True, text=True, cwd=HERE)

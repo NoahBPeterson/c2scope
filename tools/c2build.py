@@ -113,6 +113,12 @@ def v13(build=None):
     return b.startswith("13.10") or b == "13.00.9466"
 
 
+def has_fp_switch(build=None):
+    """Does this build's cl have /fp:fast (Visual C++ 2005 on)? The 12.00 and 13.x compilers have only /Op."""
+    b = ALIASES.get(build, build) if build else name()
+    return not b.startswith(("12.", "13."))
+
+
 def cli_name():
     """The shortest `--c2` spelling of this build (15.00 for 15.00.30729.1, 13.10 for 13.10.3077, 3052 for
     13.10.3052): what a printed command line passes to name it."""

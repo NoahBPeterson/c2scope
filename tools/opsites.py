@@ -1152,12 +1152,15 @@ def _node_reg():
 
 def il_passes():
     """(codegen pass, lowered pass, final pass) hook names of this build's IL dump: the IL at the entry of
-    dop2_Codegen, of the pass after it (dop2_PostLowerPreRegAllocGlobalOpts: the tuples just lowered, before
+    dop2_Codegen (the VC6 back ends: Lower), of the pass after it (dop2_PostLowerPreRegAllocGlobalOpts: the tuples just lowered, before
     any optimisation or register allocation of the machine instructions) and of EncEmitFunc."""
     import c2il
     names = list(c2il.DEFAULT)
     final = next((n for n in names if "EncEmitFunc" in n), names[-1])
     cg = next((n for n in names if re.search(r"dop2_Codegen@", n)), None)
+    # the VC6 back ends (table key `frontend`): 12.00.8966 has no dop2_Codegen, and 13.00.9044's runs before the adds are
+    # folded into addresses; the IL dop2_Codegen has elsewhere is Lower's there
+    cg = (c2trace.c2build.get("frontend") or {}).get("lower") or cg
     low = next((n for n in names if re.search(r"dop2_PostLower", n)), None)
     return cg, low, final
 

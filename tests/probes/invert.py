@@ -6,6 +6,9 @@ from invert import odframe as _odf
 
 print("invert.md probes (tools/invert)")
 
+# cl 12.00.8966 has the VC6 front end 13.00.9044 is used with; what differs with its back end is given beside the check
+RK6 = "13.00.9044" if RKEY == "12.00.8966" else RKEY
+
 # 1. /Od frame: c1xx's block-scope hash walk (16 buckets, later declaration first in a bucket), no compile:
 #    the orders RF_oddecl.cpp / RE_odframe.cpp measured.
 check("invert odframe: hash walk gives RF_oddecl v4 / v5 / v6 and RE_odframe orders",
@@ -17,7 +20,7 @@ check("invert odframe: hash walk gives RF_oddecl v4 / v5 / v6 and RE_odframe ord
        "y x z", "q3 q2 q5 q4 q1"))
 
 # the solver's layout (names, declaration order, filler for dead room, an 8-aligned array split) compiled at /Od
-if RKEY != "13.00.9044":                     # VC6's front end orders /Od locals alphabetically (frame.py)
+if RK6 != "13.00.9044":                     # VC6's front end orders /Od locals alphabetically (frame.py)
     _asm = rule_compile("RI_odsolve.cpp", "/Od")
     _got = dict((n, int(o)) for n, o in _re.findall(r"^_(\w+)\$ = (-?\d+)", _asm, _re.M))
     check("invert odframe: solved frame lands at the wanted offsets (RI_odsolve.cpp)", _got,
@@ -25,7 +28,7 @@ if RKEY != "13.00.9044":                     # VC6's front end orders /Od locals
 
 # a frame realigned to 16 is allocated in first-reference order (f1: VC's constructor references it at its
 # declaration; f2: a 16-aligned POD); f3 without one keeps the hash walk
-if RKEY != "13.00.9044":
+if RK6 != "13.00.9044":
     _asm = rule_compile("RI_odalign.cpp", "/Od", "/GS-")
     _fr = {}
     for _f in ("f1", "f2", "f3"):

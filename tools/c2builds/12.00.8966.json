@@ -9,10 +9,6 @@
   "inlined": "@OptFuncExpr@8",
   "lower": "@Lower@4"
  },
- "il_ext": {
-  "ehop": 416,
-  "ulabop": 444
- },
  "setup": {
   "from": "",
   "sdk": "",
@@ -58,7 +54,17 @@
   "fq_unit_mask": "7",
   "fq_pickreg": "1",
   "fw_list": "18",
-  "fw_weight": "c"
+  "fw_weight": "c",
+  "ehop": "1a0",
+  "ulabop": "1bc",
+  "ext": "20",
+  "labsym": "18",
+  "fcoff": "14",
+  "fcp": "1",
+  "ssrn": "18",
+  "ebpok": "107ac198",
+  "fs_dalign": "107ac0f4",
+  "fs_dbl8": "600000"
  },
  "kinds": {
   "0": "0",
@@ -71,8 +77,8 @@
   "7": "7",
   "8": "8",
   "9": "9",
-  "a": "a",
-  "b": "b",
+  "a": "b",
+  "b": "c",
   "c": "d",
   "d": "e",
   "e": "f",
@@ -862,7 +868,7 @@
    "@Color@4=ecx",
    "@Spillcosts@12=ecx,edx,s1"
   ],
-  "il_spec": "=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%",
+  "il_spec": "=g107ac380>0>0>0x18$,g107ac380>0>8>0>0x1c%+",
   "il_default": [
    "@dop2_PreLowerGlobalOpts@4",
    "@dop2_PostLowerPreRegAllocGlobalOpts@4",
@@ -982,13 +988,13 @@
    null,
    "1074b815=s4,ebx,s7,s6",
    "1074b874=s4",
-   "1074b839=g1079f224>0,s4,s7,g1079f21c>0,g1079f230>0,g107ac108>0,g107ac0f4>0",
+   "1074b839=g1079f224>0,s4,s7,g1079f21c>0,g1079f230>0,g107ac108>0,g107ac0f4>0,g107ac380>0>0x34",
    "1074ba04=s10,ebp",
    "1074ba5c=esi,esi>0x38,ebp",
    null,
    null,
    "1074b93e=s10,s5",
-   "1074b9c2=esi,esi>0x38,esi>0>0xc"
+   "1074b9c2=esi,esi>0x38,esi>0>0xc,esi>0x28,esi>4"
   ],
   "scratch": [
    "@RegSimpleAssign@4=g107ac380>0>0>0x18$",
@@ -1029,8 +1035,8 @@
    "free2": "10706279=esi>0x1c,esi>4",
    "uservar": "1071db20=ecx>0x18$,ecx,ecx>0x28/xeax",
    "equivp": "10703c39=eax,edi,s6,s4,ebp",
-   "read": "1071ba73/xeax",
-   "opt": "1070fc45=ecx>0>0x18$,ecx>0x24",
+   "read": "1071ba73=ecx>0x18$,ebx>4>0x10,a0/xeax",
+   "opt": "1070fc45=ecx>0>0x18$",
    "gc": "1070fcda",
    "hshwalk": "10711209/xeax",
    "hshasg": "10708c14/xeax",
@@ -1082,7 +1088,7 @@
   "167": "OPLEA",
   "16a": "OPMBARG",
   "16b": "OPMBASSIGN",
-  "16c": "OPINLINEARGS",
+  "16c": "OPRET",
   "16d": "OPADD",
   "16e": "OPSUB",
   "16f": "OPMUL",
@@ -1128,7 +1134,11 @@
   "1b5": "OPBLKEND",
   "1b6": "OPINLINE",
   "1ba": "OPALIGNCODE",
-  "1bc": "OPUSERLABEL"
+  "1bc": "OPUSERLABEL",
+  "187": "OPCATCHRET",
+  "18d": "OPSWITCH",
+  "1b0": "OPENTRY",
+  "1b1": "OPEXIT"
  },
  "lacks": {
   "sse2": "VC6: no /arch:SSE2, no emmintrin.h",
@@ -1137,7 +1147,6 @@
   "noinline": "the VC6 front end has no __declspec(noinline)",
   "x87view": "the x87 view (c2x87 / x87 snapshot key) is not ported to 12.00.8966",
   "pieces": "regs --pieces is not ported to 12.00.8966",
-  "regs_imm": "immediate candidates in regs are not ported to 12.00.8966",
   "merges": "merges.py has no 12.00.8966 events",
   "loadcse": "loadcse needs the PAS-index dump (GdfInsertArtificialAssigns), not mapped for 12.00.8966",
   "gopt": "icount's pass attribution needs GlobalOptimize sub-pass hooks, not mapped for 12.00.8966",
@@ -1146,8 +1155,7 @@
   "probe:regalloc.py": "this probe has no 12.00.8966 arm",
   "probe:regalloc_cost.py": "this probe has no 12.00.8966 arm",
   "rules": "rule probe addresses and MdmFlexParams are not mapped for 12.00.8966",
-  "loopheads": "c2loops has no 12.00.8966 loop-head sites (LgFindLoops/AlignmentWins absent)",
-  "symkeys_inline": "GetInlinee/InlineInlinee are merged into recursive inline worker 107181a8 (no standalone E/X inlinee tags)"
+  "loopheads": "cl 12.00 pads no loop head: no npad before a loop label under /O2, /G5 or /G6 (it pads only a switch's table)"
  },
  "regs_events": {
   "27": [
@@ -1173,7 +1181,10 @@
   "enterload": "163",
   "last": "144"
  },
- "regs_imm": false,
+ "regs_imm": {
+  "pay": "0x14",
+  "name": "0x18"
+ },
  "regs_cand_xclass": "4000",
  "slots": {
   "sbv": {
@@ -1192,8 +1203,10 @@
    "nparams",
    "ebpadj",
    "alloc",
-   "dalign"
+   "dalign",
+   "dflags"
   ],
+  "dbl8": "600000",
   "undo": true,
   "tround": 1
  },
@@ -1283,13 +1296,13 @@
    "cookie": "0",
    "gscopy": "0",
    "overlays": "107ae23c",
-   "colour": "1074b839",
+   "colour": "1074b841",
    "nparams": "1079f21c",
    "step": "s7",
    "elem": {
-    "at": "1074bae6",
+    "at": "1074baee",
     "sym": "ecx",
-    "ret": "s0",
+    "ret": "s2",
     "npar": "g1079f21c"
    },
    "csize": "14",
@@ -1512,5 +1525,7 @@
   "dop2_PreEncode",
   "getsym",
   "tailmatch"
- ]
+ ],
+ "symkeys_inl_ret": "107187b3",
+ "regs_cands_all": true
 }

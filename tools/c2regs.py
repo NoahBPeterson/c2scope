@@ -274,8 +274,12 @@ def _imm_specs(hooks):
     10b56700; the same offsets on 13.10 and 15.00): leaf +0x18 = the value (ICONST, kind 7) or the symbol (DATAADDR 3,
     CODEADDR 4), leaf +8 = kind byte, flags, type word.  Added after the existing specs, so their positions keep
     their meaning; IMMPOS[event] = index of the first added value.  The pop event has room for two specs only
-    (12 per hook), so the symbol's name, read at the block events, is carried over by symbol pointer."""
+    (12 per hook), so the symbol's name, read at the block events, is carried over by symbol pointer.
+    A build whose leaf has the symbol elsewhere (the VC6 back ends: a constant's value at +0x18, a symbol at +0x14, its
+    name at +0x18 of the name record) gives `regs_imm` = {"pay": symbol offset, "name": name pointer's offset}: its
+    block events read the symbol last, and the pop event takes an address candidate's text from them (parse)."""
     out, pos = list(hooks), {}
+    pay, name = (IMMLAY.get("pay", "0x18"), IMMLAY.get("name", "4"))
     for ev, full in ((2, False), (9, True), (10, True), (11, True)):
         if ev >= len(out) or "/x" in out[ev]:
             continue
@@ -287,7 +291,9 @@ def _imm_specs(hooks):
         leaf = sym + ">0x28"
         add = [leaf + ">0x18", leaf + ">8"]
         if full:                # data symbol: name of its base and offset inside it; code symbol: name at +4
-            add += [leaf + ">0x18>8>0>4$", leaf + ">0x18>4$", leaf + ">0x18>0x24"]
+            add += [leaf + ">%s>8>0>%s$" % (pay, name), leaf + ">%s>%s$" % (pay, name), leaf + ">%s>0x24" % pay]
+            if IMMLAY:
+                add.append(leaf + ">" + pay)
         if len(sp) + len(add) > 12:
             continue
         pos[ev] = len(sp)
@@ -296,7 +302,9 @@ def _imm_specs(hooks):
 
 
 IMMPOS = {}
-if c2trace.c2build.get("regs_imm", True):
+_ri = c2trace.c2build.get("regs_imm", True)
+IMMLAY = _ri if isinstance(_ri, dict) else {}
+if _ri:
     HOOKS, IMMPOS = _imm_specs(HOOKS)
 REGNUM = {1: "eax", 2: "ecx", 3: "edx", 4: "ebx", 5: "esp", 6: "ebp", 7: "esi", 8: "edi"}   # _RegName 10cec7b8
 # Another target's registers (Xbox 360: r0 .. r31, fp0 .. fp31): _RegName's first entries and _RegOrders per class, from
@@ -310,6 +318,7 @@ POSTCHOICE = bool(HOOKS) and not HOOKS[3].startswith("@ChoosePhysReg")
 FPEV = {int(k): e for k, e in (c2trace.c2build.get("regs_events") or {}).items()}   # hook index -> extra event
 KIND = {3: "temp", 4: "local", 5: "param", 0xd: "imm"}
 CLASS = {0: "int", 1: "x87 (GFx)"}
+CANDS_ALL = bool(c2trace.c2build.get("regs_cands_all"))
 
 
 def _strlit(nm):
@@ -675,6 +684,8 @@ def parse(log, funcpat):
             ip = IMMPOS.get(2)
             if kind == 0xd and ip is not None and not x and len(v) > ip + 1:
                 im = immtext(v[ip], v[ip + 1], cur.setdefault("immnames", {}))
+                if IMMLAY and im and im["kind"] != "const":      # the pop event has the constant's word only
+                    im = cur.get("immof", {}).get((npass, gp))
                 if im:
                     row["imm"] = im
             first = grs.get(gp)
@@ -721,6 +732,8 @@ def parse(log, funcpat):
             ip = IMMPOS.get(hk, len(v))
             sn, key, knd = v[ip - 3], v[ip - 2], v[ip - 1]
             if isinstance(knd, int) and knd & 0xff == 0xd and len(v) >= ip + 5:
+                if IMMLAY and len(v) > ip + 5 and isinstance(v[ip + 1], int) and v[ip + 1] & 0xff != 7:
+                    v[ip] = v[ip + 5]                            # the symbol, not the word a constant's value is in
                 inm = _immname(v[ip + 2:ip + 5])
                 if inm and isinstance(v[ip], int):
                     # two symbols can print alike (a struct and its first member are different candidates
@@ -982,6 +995,16 @@ def kname(im):
     DLL call it; every constant's regs row is `imm0`), else None. Takes a row or its `imm` dict."""
     im = im.get("imm", im) if isinstance(im, dict) else None
     return "k%d" % im["value"] if im and im.get("kind") == "const" and isinstance(im.get("value"), int) else None
+
+
+def _open_cands(r):
+    """The candidates printed for a row. The VC6 back ends (table key `regs_cands_all`) log every register of the class
+    before the test that skips the ones not in the web's avail set; those are dropped here when the set was traced."""
+    av = (r.get("choice") or {}).get("avail")
+    if not CANDS_ALL or av is None:
+        return r["cands"]
+    ok = {REGNUM.get(q) for q in av}
+    return [c for c in r["cands"] if c.split(":")[0] in ok]
 
 
 def _immnote(im):
@@ -1303,7 +1326,7 @@ def report(funcs, all_classes, why=()):
         for r in rows:
             out.append("  %3d  %-*s %-5s %6s %7s %4s %4s  %-12s  %s%s" % (
                 r["pop"], w, r["name"], r["kind"], r["prio"], r["ben"], r["refs"], r["dord"], r["out"] or "-",
-                " ".join(r["cands"]), "  [%s]" % CLASS.get(r["cls"], "class %s" % r["cls"]) if all_classes else "")
+                " ".join(_open_cands(r)), "  [%s]" % CLASS.get(r["cls"], "class %s" % r["cls"]) if all_classes else "")
                 + _immnote(r.get("imm")))
         ms = missing(fn)
         if ms:

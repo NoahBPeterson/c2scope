@@ -1656,6 +1656,16 @@ def call_review(arch, calls, how, forced, orig, unforced, lines):
     return out
 
 
+def unpaired_calls(calls, keys):
+    """The callee keys of IL calls (il_calls) that no call site of the listing has (keys: _occurrences' values); for the
+    indirect ones, as many as the IL has more than the listing. (il_calls also has the jumps to labels: not calls.)"""
+    have = {}
+    for key, _occ in keys.values():
+        have[key] = have.get(key, 0) + 1
+    ind = sum(1 for key, _s, _n in calls if key == "indirect") - have.get("indirect", 0)
+    return [key for key, _s, _n in calls if key[:1] in "_?@" and key not in have] + ["indirect"] * max(0, ind)
+
+
 def call_check(arch, src, fname, cl, keep, forced, orig, unforced, lines):
     """The register-argument review of one forced compile (call_review), printed: `# REVIEW: ...` / `# NOTE: ...`
     lines. Our calls are read (one IL trace) only when the forced code leaves some argument register written at a call.
@@ -1677,6 +1687,14 @@ def call_check(arch, src, fname, cl, keep, forced, orig, unforced, lines):
         return res
     kf = _occurrences(forced, sf)
     res["helpers"] = sorted({kf[k][0] or "?" for k, v in call_passed(calls, kf).items() if v is None})
+    lost = unpaired_calls(calls, kf)
+    if res["helpers"] and lost:
+        # a call c2 adds after lowering (a helper) has no IL call; an IL call without a listing call means the names do
+        # not pair on this build (12.00.8966 before its extended IL dump: every callee read as `indirect`)
+        res["unpaired"] = lost
+        print("# register arguments: %d of our call(s) in c2's IL (%s) pair with no call of the listing; the call review "
+              "did not cover: %s. Check ecx / edx at them by hand" % (len(lost), ", ".join(sorted(set(lost))[:4]),
+                                                                      ", ".join(res["helpers"][:4])))
     for sev, _r, text in call_review(arch, calls, how, forced, orig, unforced, lines):
         print("# %s: %s" % (sev, text))
         res["review" if sev == "REVIEW" else "note"].append(text)
@@ -6035,7 +6053,8 @@ def hookchk_more(build):
                 probs.append("sched_pick: the busy table %s is not read in the 0x40 bytes before %x" % (q["busy"], at))
         if kind == "elem":                            # colorElemental, after its first instructions: the colour loop
             fn_ = list(md.disasm(img[at - base:at - base + 0x30], at))   # reads the colour count and the colours below
-            if not any("[0x%x]" % int(fp["ncolours"], 16) in i.op_str for i in fn_[:8]):
+            back = md.disasm(img[at - 5 - base:at - base], at - 5)      # 12.00.8966: the count is read just before `at`
+            if not any("[0x%x]" % int(fp["ncolours"], 16) in i.op_str for i in list(back) + fn_[:8]):
                 probs.append("elem: %x: the colour count %s is not read within 8 instructions (not colorElemental?)" % (
                     at, fp["ncolours"]))
             k2, n2 = 0, 0

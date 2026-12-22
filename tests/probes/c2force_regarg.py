@@ -120,6 +120,12 @@ def c2force_regarg_offline_tests():
     for rows_, key_, sl_ in cases:
         f_, u_ = _pair_rows(rows_, key_)
         got.append([(s_, r) for s_, r, _t in C.call_review("x86", [(key_, frozenset(sl_), [])], "", f_, f_, u_, [])])
+    fs = frozenset
+    check("c2force call review: unpaired_calls: IL calls whose callee names are missing (all `indirect`) do not pair with "
+          "the listing's named call; a helper only the listing has is no loss (offline)",
+          (C.unpaired_calls([("indirect", fs(), [])], {3: ("_h", 0)}),
+           C.unpaired_calls([("_h", fs(), []), ("L1234", fs(), [])], {3: ("_h", 0), 5: ("__ftol", 0)}),
+           C.unpaired_calls([("indirect", fs(), [])], {3: ("indirect", 0)})), (["indirect"], [], []))
     check("c2force call review: no review of a value pushed as the call's argument, read by the call (a vtable), or a "
           "64-bit half (sub / sbb); edx at a __thiscall member's call is a NOTE (offline)",
           got, [[], [], [], [("NOTE", "edx")]])
@@ -188,7 +194,13 @@ def c2force_regarg_tests():
     check("c2force call review: a call whose callee takes ecx in our source: no REVIEW, exit 0, MATCH",
           (rc, "# REVIEW" in out, "# verdict: MATCH (exit 0)" in out), (0, False, True))
     # walk: stock cl leaves s in edx at the call to hf(i), as walk_r's code (hf2(i, s)) has it: a NOTE, still MATCH
-    rc, out = _c2f_ra(src, "--func", "walk", "--asm-vs", orig["walk_r"], "--force", "reg:s=edx")
+    wsrc, wf, force = src, "walk", "reg:s=edx"
+    if c2build.name() == "12.00.8966":
+        # cl 12.00 gives walk's s esi and p edx; its case is keep / keep_r, whose stock codes are the same
+        wsrc, wf, force = os.path.join(HERE, "tests", "data", "c2force", "review_vc6.c"), "keep", "reg:n=ecx"
+        _c2f_ra(wsrc, "--func", "keep_r", "--force", force, "--keep", os.path.join(d, "w"))
+        orig["walk_r"] = _orig_ra(os.path.join(d, "w", "base", "review_vc6.obj"), "_keep_r", os.path.join(d, "keep_r.s"))
+    rc, out = _c2f_ra(wsrc, "--func", wf, "--asm-vs", orig["walk_r"], "--force", force)
     check("c2force call review: edx left by stock cl too (walk vs walk_r) is a NOTE; MATCH, exit 0",
           (rc, "# REVIEW" in out, bool(_re.search(r"^# NOTE: the forced code and the original leave a value written "
                                                   r"in edx at 1 call", out, _re.M)), "# verdict: MATCH (exit 0)" in out),

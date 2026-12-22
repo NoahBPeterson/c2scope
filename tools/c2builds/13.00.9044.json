@@ -9,10 +9,6 @@
   "inlined": "@OptFuncExpr@8",
   "lower": "@Lower@4"
  },
- "il_ext": {
-  "ehop": 733,
-  "ulabop": 770
- },
  "setup": {
   "from": "work/port1300/stage",
   "sdk": "",
@@ -43,7 +39,15 @@
   "blk": "14",
   "len": "12",
   "mem": "28",
-  "lms": "10"
+  "lms": "10",
+  "ext": "24",
+  "labsym": "18",
+  "labtup": "30",
+  "fcoff": "14",
+  "fcp": "1",
+  "ssrn": "18",
+  "ehop": "2a2",
+  "ulabop": "2bd"
  },
  "kinds": {
   "0": "0",
@@ -56,8 +60,8 @@
   "7": "7",
   "8": "8",
   "9": "9",
-  "a": "a",
-  "b": "b",
+  "a": "b",
+  "b": "c",
   "c": "d",
   "d": "e",
   "e": "f",
@@ -987,7 +991,7 @@
    "splice": "1075d1dc=s3>0x1c>0x14>0x18$,s3>0x10/xeax",
    "getinl": "1075ceda=ecx>4>0x1c>0x14>0x18$,ecx>4>0x10/xeax",
    "read": "1073426e/xeax",
-   "opt": "1071d3dd=ecx>0>0x18$,ecx>0x24",
+   "opt": "1071d3dd=ecx>0>0x18$",
    "gc": "1071ce7b",
    "hshwalk": "107338f0/xeax",
    "hshasg": "107224d5/xeax",
@@ -1139,7 +1143,7 @@
    "107280be=esi,esi>0x10,esi>0xa,esi>0x14,esi>0x14>4,esi>0x14>8>0,esi>0x14>0x1c,esi>0x14>0>0x18$",
    "107280f3=esi>0x14"
   ],
-  "il_spec": "=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%,fe.Inlineg107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%,fe.OptFuncExprg107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%,fe.Lowerg107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%",
+  "il_spec": "=g107c44bc>0>0>0x18$,g107c44bc>0>8>0>0x1c%+",
   "il_plgo": [
    "1073e0fe",
    "1073e113",
@@ -1212,7 +1216,7 @@
   "268": "OPLEA",
   "26b": "OPMBARG",
   "26c": "OPMBASSIGN",
-  "26d": "OPINLINEARGS",
+  "26d": "OPRET",
   "26e": "OPADD",
   "26f": "OPSUB",
   "270": "OPMUL",
@@ -1262,7 +1266,21 @@
   "2bd": "OPUSERLABEL",
   "2be": "OPSEGMENT",
   "2bf": "OPSTATEMENT",
-  "2c0": "OPUSERSTATEMENT"
+  "2c0": "OPUSERSTATEMENT",
+  "290": "OPSWITCH",
+  "2b2": "OPENTRY",
+  "2b3": "OPEXIT",
+  "2b5": "OPPROLOGEND",
+  "2a2": "OPPUSHSTATE",
+  "2a3": "OPPOPSTATE",
+  "2a4": "OPDTORACTION",
+  "2a5": "OPDTOREND",
+  "2a6": "OPEHTRY",
+  "2a7": "OPCATCH",
+  "2a8": "OPEHENDTRY",
+  "2a9": "OPEHRET",
+  "2aa": "OPNEWSTATE",
+  "2ab": "OPSETSTATE"
  },
  "regs_events": {
   "27": [
@@ -1288,7 +1306,10 @@
   "enterload": "264",
   "last": "247"
  },
- "regs_imm": false,
+ "regs_imm": {
+  "pay": "0x14",
+  "name": "0x18"
+ },
  "slots": {
   "sbv": {
    "bits": 32,
@@ -1321,13 +1342,13 @@
   "noinline": "the VC6 front end has no __declspec(noinline)",
   "x87view": "the x87 view (c2x87 / x87 snapshot key) is not ported to 13.00.9044",
   "pieces": "regs --pieces is not ported to 13.00.9044",
-  "regs_imm": "immediate candidates in regs are not ported to 13.00.9044",
   "merges": "merges.py has no 13.00.9044 events",
   "loadcse": "loadcse needs the PAS-index dump (GdfInsertArtificialAssigns), not mapped for 13.00.9044",
   "probe:misc.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
   "probe:opt.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
   "probe:regalloc.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
-  "probe:regalloc_cost.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)"
+  "probe:regalloc_cost.py": "this probe has no 13.00.9044 arm (its _all4 has 14.00 / 15.00 / 13.10 only)",
+  "loopheads": "c2loops has no 13.00.9044 loop-head sites; it pads loop heads only under /G6, never by default"
  },
  "sched_hwt": [
   -1,
@@ -1541,5 +1562,6 @@
   "LoFinalLower": "aa47 dop2_CodegenFinish's first call, as 9466's (callee 59b45 439/73 = CgiFinalLowerHardIntrin 439/51)",
   "FgLowerSwitches": "16e4d dop2_EncodeAndRelated's first call, as 9466's",
   "MdmEnsureNotEndInCall": "16ea7 dop2_EncodeAndRelated's call before EncEmitFunc, as 9466's"
- }
+ },
+ "regs_cands_all": true
 }
