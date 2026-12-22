@@ -321,7 +321,7 @@ the same offsets on 13.10, 14.00 and 15.00) and shows it wherever the name is sh
   `{text, kind, size, value | sym}`; rasim and the other readers ignore them.
 - How: two specs are appended to the pop event and five to each end-of-block event (after the existing ones;
   `c2regs._imm_specs`, positions in `IMMPOS`), derived from each build's own hook strings, so the build tables
-  did not change. A table can switch it off with `"regs_imm": false`. The IL dump (`--blocks`, `il`) still prints
+  did not change. A table can switch it off with `"regs_imm": false`, or give the leaf's layout (`{"pay": "0x14", "name": "0x18"}`: the VC6 back ends). The IL dump (`--blocks`, `il`) still prints
   `k0`: that text comes from c2trace.dll and was left alone; the load `OPENTERLOAD k0 <- 1000` names the constant.
 
 What decides whether a constant is a candidate and in which blocks it counts is in docs/c2/immcand.md.
@@ -507,6 +507,8 @@ also used for the +0x20 word of `P` lines. Since 2026-11-21 `dumpilx` also reads
 variables (`lop`, `lkind`, `lflg`, `lline`, `lsrc`, `ldst`, `lnext`, `lpay`, the `kind` map; defaults = 14.00, so the
 x86 builds are unchanged) and has `extin` (INTRINSIC number, default `ext`), `labsym` (LABEL tuple -> symbol, 0x24),
 `casen` / `casenx` (CASE node: low, high +4, label +8 / next; 0xc / 0), `fc64 1` (FCONST is a double at `fcoff`).
+`ssrn` is the name pointer's offset in a front-end symbol (4; the VC6 back ends: 0x18) and `fcp 1` says an FCONST leaf holds
+a pointer to its value (VC6; port-1200-8966.md section 2).
 cl 17.00 x64 sets them all (port-1700.md 3.1: its notes agree with 14.00's on 16 of 20 ilx functions, the rest is
 other IL); its `il_spec` stays `%` because the x64 parsers of c2ncol / c2sched17 read the plain lines. Still not
 parameterised: the name pointer at symbol +4, the EH record {+0, +4, +8, +0xc} and ehinfo {+0x10, +0x14, +0x18,

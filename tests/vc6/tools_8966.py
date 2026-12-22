@@ -115,7 +115,9 @@ def main():
     lev = run_tool([sys.executable, os.path.join(TOOLS, "symkeys.py"), "levers",
                     os.path.join(HERE, "tests", "data", "symkeys_lev.cpp"),
                     "--func", "?kh@", "--var", "_s@8", "--above", "6", "--classes", "frame", "--top", "5"])
-    check("symkeys levers (?kh@): finds frame edits", (lev.returncode, "add:frame@_s@8:1" in lev.stdout), (0, True))
+    # one edit in the helper sq2's body reaches all three expansions, as on 13.00.9044
+    check("symkeys levers (?kh@): finds frame edits, named by expansion",
+          (lev.returncode, "sub:frame@_s@sq2#1:1|sub:frame@_s@sq2#2:1|sub:frame@_s@sq2#3:1" in lev.stdout), (0, True))
 
     passed = sum(results)
     total = len(results)
