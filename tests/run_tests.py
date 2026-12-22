@@ -1573,6 +1573,24 @@ def neartriage_tests():
     open(orig, "w").write(emit(F))
     O = N.read_orig(orig)
 
+    def types(orig_body, draft_body):
+        """The facts `value types:` names, without counts and places."""
+        q = [os.path.join(d, x) for x in ("ty_o.s", "ty_d.s")]
+        for path, b in zip(q, (orig_body, draft_body)):
+            open(path, "w").write(emit(b))
+        r = N.triage(N.read_orig(q[0]), N.read_draft(q[1])[0], {})
+        return [re.sub(r" \(.*| \d+/\d+", "", t) for t in r["types"]]
+    I = lambda *x: [(None,) + tuple(y.split(" ", 1)) for y in x]
+    head, tail = I("sub esp, 0x10", "mov esi, ecx"), I("add esp, 0x10", "ret 4")
+    narrow = head + I("mov dword ptr [esp + 4], eax", "call 0x402000", "cmp byte ptr [esp + 4], al", "sar edx, 4") + tail
+    wide = head + I("mov dword ptr [esp + 4], eax", "call 0x402000", "cmp dword ptr [esp + 4], eax", "shr edx, 4") + tail
+    more = head + I("mov dword ptr [esp + 4], eax", "call 0x402000", "cmp byte ptr [esp + 4], al", "cmp byte ptr [esp + 4], cl",
+                    "cmp edx, eax", "sar edx, 4", "sar ecx, 4") + tail
+    check("neartriage value types: narrow against wide compares, a dword local read as a byte, sar against shr, whatever the "
+          "class; more code of both kinds, and a function against itself, say nothing",
+          (types(narrow, wide), types(narrow, more), types(F, F)),
+          (["8-bit compare, 32-bit compare", "sar, shr", "dword local read as a byte"], [], []))
+
     def cls(body, text=None):
         p = os.path.join(d, "draft.s")
         open(p, "w").write(text if text is not None else emit(body))

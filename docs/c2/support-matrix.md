@@ -43,6 +43,7 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2026-12-21: neartriage prints `value types` evidence under any class (neartriage.md 3.1; asked for by Mount & Blade).
 - 2026-12-22: Visual C++ 6.0 SP5 without the Processor Pack (c2.dll 12.00.8966), by kylechoidev (PR #18):
   port-1200-8966.md lists what runs. Not in the table above: 1,001 of 1,070 suite checks pass on it, the rest are being sorted.
 - 2026-12-22: c2force takes 8,192 flow lines (512 before), 17.00 stops when lines are dropped, and the flowlog list says

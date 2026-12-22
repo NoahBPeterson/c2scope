@@ -1442,6 +1442,78 @@ def read_draft(path, func=None, va=None):
     return tsweep._orig_instrs(path), func
 
 
+INT_FLAGS = {"cmp", "test", "sub", "add", "and", "or", "xor", "dec", "inc", "neg", "sbb", "adc", "shl", "shr", "sar"}
+SIGNED_CC, UNSIGNED_CC = {"l", "le", "g", "ge"}, {"b", "be", "a", "ae"}
+
+
+def op_width(o):
+    """8, 16, 32 or 64 of a register or memory operand, else None."""
+    if o.kind == "r":
+        w = width(o.reg)
+        return int(w) if w.isdigit() else None
+    return {"byte ptr ": 8, "word ptr ": 16, "dword ptr ": 32, "qword ptr ": 64}.get(o.size.lower()) if o.kind == "m" else None
+
+
+def type_facts(S):
+    """{fact: [Ins]} of one side: what its instructions say about the types of the values, no pairing needed."""
+    out = collections.defaultdict(list)
+    flags, stored, narrow = None, collections.defaultdict(set), {}
+    for x in S:
+        c = cond(x.mn)
+        if c and flags == "int" and c[1] in SIGNED_CC | UNSIGNED_CC:
+            out["signed branch" if c[1] in SIGNED_CC else "unsigned branch"].append(x)
+        if x.mn in INT_FLAGS:
+            flags = "int"
+        elif x.mn in CMPS or x.mn in ("sahf", "call"):
+            flags = "float"
+        ws = [w for w in map(op_width, x.ops) if w]
+        # a test with a mask is encoded as short as the mask allows, whatever the type
+        if ws and x.mn in ("cmp", "test") and not (x.mn == "test" and x.ops[-1].kind == "i"):
+            out["%d-bit compare" % min(ws)].append(x)
+        if x.mn in ("movsx", "movzx", "movsxd") and len(x.ops) == 2:
+            out["%s of %s bits" % (x.mn, op_width(x.ops[1]) or "?")].append(x)
+        if x.mn in ("sar", "shr", "idiv", "div"):
+            out[x.mn].append(x)
+        for q, o in enumerate(x.ops):
+            if o.kind == "m" and is_frame(o, S.frame_reg) and o.disp and len(o.regs) == 1:
+                if q == 0 and x.mn == "mov":
+                    stored[o.text.split("[")[1]].add(op_width(o))
+                elif op_width(o) == 8 and x.mn in ("cmp", "mov", "movsx", "movzx", "test"):
+                    narrow.setdefault(o.text.split("[")[1], x)
+    for at, x in narrow.items():
+        if stored.get(at) == {32}:
+            out["dword local read as a byte"].append(x)
+    return out
+
+
+# (fact, its opposite): evidence when one goes up where the other goes down; both up or both down is more or less code
+TYPE_PAIRS = [("8-bit compare", "32-bit compare"), ("16-bit compare", "32-bit compare"), ("8-bit compare", "16-bit compare"),
+              ("signed branch", "unsigned branch"), ("sar", "shr"), ("idiv", "div"),
+              ("movsx of 8 bits", "movzx of 8 bits"), ("movsx of 16 bits", "movzx of 16 bits")]
+TYPE_ALONE = ["dword local read as a byte"]     # evidence when only one side has it at all
+
+
+def type_evidence(A, B):
+    """Texts for `value types:`: facts about widths and signedness in which the two sides differ, whichever class won."""
+    a, b = type_facts(A), type_facts(B)
+    n = lambda f: (len(a.get(f, ())), len(b.get(f, ())))
+
+    def where(f):
+        s, xs = ("original", a[f]) if len(a.get(f, ())) > len(b.get(f, ())) else ("draft", b[f])
+        return "" if len(xs) > 3 else " (%s: %s)" % (s, "; ".join(
+            ("%x " % x.va if x.va is not None and s == "original" else "") + x.mn + " " + ", ".join(o.text for o in x.ops) for x in xs))
+    out = []
+    for f, g in TYPE_PAIRS:
+        (fa, fb), (ga, gb) = n(f), n(g)
+        if (fa - fb) * (ga - gb) < 0:
+            out.append("%s %d/%d, %s %d/%d%s" % (f, fa, fb, g, ga, gb, where(f) or where(g)))
+    for f in TYPE_ALONE:
+        fa, fb = n(f)
+        if bool(fa) != bool(fb):
+            out.append("%s %d/%d%s" % (f, fa, fb, where(f)))
+    return out
+
+
 def triage(orig_lst, draft_lst, ctx=None):
     ctx = dict(ctx or {})
     va0 = getattr(orig_lst, "va0", None)
@@ -1460,6 +1532,7 @@ def triage(orig_lst, draft_lst, ctx=None):
     except Exception:
         res["bdiff"] = None
     res["next"] = next_step(res, ctx)
+    res["types"] = type_evidence(A, B) if res["class"] != "match" else []
     return res
 
 
@@ -1470,6 +1543,8 @@ def show(name, r, verbose=False):
                                                  ("  also: " + other) if other else ""))
     for d in r.get("notes") or []:
         print("    note: " + d)
+    for d in r.get("types") or []:
+        print("    value types (original/draft): " + d)
     if verbose:
         for d in r["detail"]:
             print("    " + d)
