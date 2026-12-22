@@ -1595,7 +1595,19 @@ def syms(e):
             yield from syms(x)
 
 
+def template_arg(t):
+    """The first argument of a template as short text: `PAUmesh@rgl` -> rgl::mesh*, H -> int; `..` for one of several parts."""
+    p = {"H": "int", "I": "unsigned", "M": "float", "N": "double", "D": "char", "E": "unsigned char", "_J": "__int64", "_N": "bool"}.get(t)
+    m = re.fullmatch(r"(P[AB])?[UV](\w+(?:@\w+)*)", t)
+    return p or (("const " if m.group(1) == "PB" else "") + "::".join(reversed(m.group(2).split("@"))) + "*" * bool(m.group(1)) if m else "..")
+
+
 def undecorate(n):
+    m = re.match(r"\?(\w+)@\?\$(\w+)@(.*?)(?:@@|@|$)", n)
+    if m:                                                  # a member of a class template: vector<rgl::mesh*>::push_back
+        name, cls, rest = m.group(1), m.group(2), n[m.end(2) + 1:]
+        arg = rest.split("@@")[0] if rest[:1] in "PUV" else rest[:2] if rest[:1] == "_" else rest[:1]
+        return "%s<%s>::%s" % (cls, template_arg(arg), name)
     m = re.match(r"\?(\?.)?([\w$@]+?)@@", n)
     if not n.startswith("?"):
         return n.lstrip("_")
@@ -1803,6 +1815,13 @@ def load_draft(path, func, arch):
     return Slim(a, len(ins)), calls, n
 
 
+class Source:
+    """What a draft's unit says: calls (source_calls), unit (the functions with a body in its /Ob0 object)."""
+
+    def __init__(self, path, func):
+        self.calls, self.unit = source_calls(path, func), set(CF.Obj(path).fns)
+
+
 def source_calls(path, func):
     """Every function that `func` calls in an /Ob0 object, directly or through one with a body there."""
     o = CF.Obj(path)
@@ -1902,8 +1921,44 @@ def draft_state(finder, hits, draft):
     return out
 
 
+def family(n):
+    """What the instances of one template have in common: "?push_back@?$vector" of vector<A> and vector<B>, "??$copy"."""
+    m = re.match(r"\?\?\$\w+|\?[\w$]+@\?\$\w+|\?\?[0-9A-Z_]\?\$\w+", n)
+    return m and m.group(0)
+
+
+def source_twin(finder, f, x, source, names):
+    """The function the draft's source calls that is a twin of hit x: another instance of a template that fits the place (names:
+    all that do), or one whose code lies there under looser limits. Their own callees differ, so they are no "fits as well".
+    (name, address) or None."""
+    fam = {family(n) for n in names} - {None}
+    n = min((n for n in source.calls if family(n) in fam), default=None)
+    if n is not None:
+        return n, finder.by_name.get(n)
+    s = Search(finder.ix.bits, finder.ix.img, 3.0, 0.5, 0.5, 3.0)
+    s.m.resolve, best = finder.by_name.get, None
+    for h in finder.helpers:
+        n = next((g for g in [h] + h.same if g.name in source.calls), None)
+        if n is None or h is x.h or not 0.6 * x.h.size <= h.size <= 1.7 * x.h.size:
+            continue
+        s.m.stop = s.m.work + WORK_EACH
+        k = max([len(y.w.at & x.w.at) for y in s.place(h, f)] or [0])
+        if k * 2 > len(x.w.at) and (best is None or k > best[0]):
+            best = (k, n)
+    return best and (best[1].name, best[1].va)
+
+
+def shown_name(names, source):
+    """Of the names that fit a place, the one to show: what the draft's source calls, what its unit has, a library template."""
+    for s in (source.calls, source.unit) if source else ():
+        for n in names:
+            if n in s:
+                return n
+    return next((n for n in names if "@std@@" in n), names[0])
+
+
 def describe(finder, caller, hits, with_df=True, draft=None, source=None):
-    """JSON-able rows of the hits. source: what the draft's source calls (source_calls)."""
+    """JSON-able rows of the hits. source: the draft's Source."""
     rows = []
     state = draft_state(finder, hits, draft) if draft else {}
     dfs = {}
@@ -1924,7 +1979,15 @@ def describe(finder, caller, hits, with_df=True, draft=None, source=None):
         if draft:
             r["draft_inlined"], r["draft_calls"], r["draft"] = state[h]
         if source is not None:
-            r["source_has"] = h.name in source or any(s[0] in source for s in same)
+            r["source_has"] = h.name in source.calls or any(s[0] in source.calls for s in same)
+            t = None if r["source_has"] or r["confidence"] != "high" else source_twin(finder, caller.slim, x, source, [h.name] + [s[0] for s in same])
+            if t:
+                r["source_twin"] = t[0]
+                r["twin_calls"] = sum(c == t[0] or t[1] is not None and finder.by_name.get(c) == t[1] for c in draft[1])
+            # (the linker folds equal code: a call of any of these may be this one)
+            vas = {h.va} | {s[1] for s in same} | ({t[1]} if t else set())
+            r["original_calls"] = sum(e[0] == "call" and is_c(e[1]) and e[1][1] in vas for b in caller.slim.blocks.values() for e in b[0])
+        r["shown"] = shown_name([r[k] for k in ("source_twin",) if k in r] + [h.name] + [s[0] for s in same], source)
         rows.append(r)
     return rows
 
@@ -1945,16 +2008,18 @@ def show_rows(rows, d):
     """The hits as text. d: name, va, size, blocks of the function; limited, cut_short; searched, generic."""
     print("%s at %x, %d bytes, %d blocks: the code of known functions is there at %d place%s" %
           (undecorate(d["name"]) or "function", d["va"], d["size"], d["blocks"], len(rows), "" if len(rows) == 1 else "s"))
-    n = collections.Counter(r["helper"] for r in rows)
+    n, seen = collections.Counter(r["helper"] for r in rows), collections.Counter()
     for r in rows:
-        nm = undecorate(r["helper"])
-        same = [s for s in r["also"] if s[0] != r["helper"]]
+        seen[r["helper"]] += 1
+        copy = "   copy %d of %d%s" % (seen[r["helper"]], n[r["helper"]], ", compiled differently: less of it found" if r["kind"] != "first" else "") \
+            if n[r["helper"]] > 1 else ""
+        nm = undecorate(r["shown"])
+        same = [s for s in [[r["helper"], r["va"], r["source"]]] + r["also"] if s[0] != r["shown"]]
         twin = next((s for s in same if s[2] != r["source"]), None)
         where = ("0x%x, " % r["va"] if r["va"] else "") + "%d bytes%s" % (r["size"], "" if r["source"] == "image" else ", project")
         if twin:
             where += "; = %s%s" % (undecorate(twin[0]), " at 0x%x" % twin[1] if twin[1] and not r["va"] else "")
-        print("\n%s  %s (%s)%s" % (", ".join("%x..%x" % tuple(t) for t in r["ranges"]), nm, where,
-                                   "   second copy, compiled differently" if r["kind"] != "first" else ""))
+        print("\n%s  %s (%s)%s" % (", ".join("%x..%x" % tuple(t) for t in r["ranges"]), nm, where, copy))
         if r["args"]:
             print("    " + "; ".join(r["args"]))
         if r["result"]:
@@ -1999,6 +2064,7 @@ def read_scan(path):
     return rows, last
 
 
+CALLED = "calls it"             # another kind of lead: an inlining difference
 HAS = ("nothing", "some copies", "a call", "the same code")
 
 
@@ -2025,18 +2091,21 @@ def differing(image, va, size, obj, func):
 
 
 def leads_of(rows):
-    """{(va, helper): lead}: high confidence hits of the rows compared with a draft whose source does not call the helper."""
+    """{(va, helper): lead}: high confidence hits of the rows compared with a draft whose source does not call the helper, or
+    where it does and the draft's code has a call left that the original inlined (has: CALLED)."""
     out = {}
     for va, r in rows.items():
         if "error" in r or "not_compared" in r:
             continue
         by = {}
         for h in r["hits"]:
-            if h["confidence"] == "high" and not h["twin"] and not h.get("source_has") and "draft" in h:
+            left = h.get("twin_calls", 0) if "source_twin" in h else h.get("draft_calls", 0) if h.get("source_has") else 0
+            left = left > h.get("original_calls", 0)       # (some calls the original has as well)
+            if h["confidence"] == "high" and not h["twin"] and "draft" in h and (left or not h.get("source_has") and "source_twin" not in h):
                 by.setdefault(h["helper"], []).append(h)
         for k, hs in by.items():
             have = max(h["draft_inlined"] for h in hs)
-            has = "a call" if any(h["draft_calls"] for h in hs) else HAS[3] if have >= len(hs) else HAS[1] if have else HAS[0]
+            has = CALLED if any(h.get("source_has") or "source_twin" in h for h in hs) else "a call" if any(h["draft_calls"] for h in hs) else HAS[3] if have >= len(hs) else HAS[1] if have else HAS[0]
             out[va, k] = dict(row=r, hits=hs, have=have, has=has, evidence=max(h["evidence"] for h in hs))
     return out
 
@@ -2050,8 +2119,8 @@ def why_gone(key, new_rows):
     if "error" in r or "not_compared" in r:
         return "skipped", r.get("error") or r["not_compared"]
     hs = [h for h in r["hits"] if h["helper"] == helper or helper in [s[0] for s in h["also"]]]
-    if any(h.get("source_has") for h in hs):
-        return "draft", "the draft's source calls it now"
+    if any(h.get("source_has") or "source_twin" in h for h in hs):
+        return "draft", "the draft's source calls it%s" % (" (as %s)" % undecorate(hs[0]["source_twin"]) if "source_twin" in hs[0] else " now")
     if hs and hs[0]["helper"] != helper and hs[0]["confidence"] == "high":
         return "renamed", "reported as %s, the same code" % undecorate(hs[0]["helper"])
     return "rule", "reported with %s confidence, %.0f bits" % (hs[0]["confidence"], hs[0]["evidence"]) if hs else "not reported"
@@ -2080,7 +2149,7 @@ def leads_main(argv):
                 print("inlinefind: %s: draft and original not aligned: %s" % (va, cannot[va]), file=sys.stderr)
     for (va, _h), x in leads.items():
         x["diff"] = None if va not in apart else sum(any(lo <= i < hi for h in x["hits"] for lo, hi in h["ranges"]) for i in apart[va])
-        if x["diff"] == 0:                                 # nothing to gain there, whatever the source says
+        if x["diff"] == 0 and x["has"] != CALLED:                                 # nothing to gain there, whatever the source says
             x["has"] = HAS[3]
     cell = lambda t: str(t).replace("|", "/").replace("\n", " ")
 
@@ -2091,10 +2160,14 @@ def leads_main(argv):
     def line(key):
         x = leads[key]
         r, h = x["row"], x["hits"][0]
-        also = [s for s in h["also"] if s[0] != key[1]]
         d = "?" if x["diff"] is None else "%d of %d" % (x["diff"], len(apart[key[0]]))
+        name = h.get("shown", key[1])
+        also = [s for s in [[key[1], h["va"]]] + h["also"] if s[0] != name]
+        if x["has"] == CALLED:
+            n = max(y.get("twin_calls", 0) if "source_twin" in y else y["draft_calls"] for y in x["hits"])
+            d += "; the draft calls %s %d time%s, the original %d" % (short(h.get("source_twin", name)), n, "s" * (n > 1), h["original_calls"])
         return "| %s | %s | %s | %s | %d of %d | %.0f, %d%% | %s | %s | %s |" % tuple(cell(t) if isinstance(t, str) else t for t in (
-            r["va"], short(r["name"]), short(key[1]) + (" (0x%x)" % h["va"] if h["va"] else ""), d, x["have"], len(x["hits"]), x["evidence"],
+            r["va"], short(r["name"]), short(name) + (" (0x%x)" % h["va"] if h["va"] and name == key[1] else ""), d, x["have"], len(x["hits"]), x["evidence"],
             call_share(key[1], h["size"], len(x["hits"])),
             "; ".join(", ".join("%x..%x" % tuple(t) for t in y["ranges"][:4]) for y in x["hits"][:6]), "; ".join(h["args"])[:200],
             ", ".join(short(s[0], 50) for s in also[:4]) + (" and %d more" % (len(also) - 4) if len(also) > 4 else "")))
@@ -2125,6 +2198,8 @@ def leads_main(argv):
         out += ["The search stopped early (work limit) in: " + ", ".join(lim)]
     parts = (("Not in the draft in any form, or not in every place", lambda k: leads[k]["has"] in HAS[:3] and not library(k)),
              ("The same, library templates", lambda k: leads[k]["has"] in HAS[:3] and library(k)),
+             ("An inlining difference: the original has the code here, the draft calls the function (or its twin, a template for another type)",
+              lambda k: leads[k]["has"] == CALLED),
              ("The draft has this code (compiled the same, or no instruction differs there)", lambda k: leads[k]["has"] == HAS[3]))
     for n, (t, f) in enumerate(parts, 1):
         ks = [k for k in order if f(k)]
@@ -2210,7 +2285,7 @@ def main_rust(cmd, a):
         show_rows(d["hits"], dict(d, va=int(d["va"], 16), searched=lines[-1]["searched"], generic=lines[-1]["generic"]))
         if "not_compared" in d:
             print("\nNOT COMPARED with the draft: " + d["not_compared"])
-    return rc
+    return rc if "not_compared" in d else 0                # (units missing from the library are named; `lib` has failed for them)
 
 
 def main(argv):
@@ -2312,11 +2387,11 @@ def main(argv):
         if a.json:
             print(json.dumps(dict(va="%08x" % va, name=c.name, size=c.size, blocks=len(c.slim.blocks), limited=fd.limited,
                                   cut_short=fd.cut_short, hits=rows)))
-            return told(units, [], a.allow_missing)
+            return told(units, [], True)
         else:
             show_rows(rows, dict(name=c.name, va=c.va, size=c.size, blocks=len(c.slim.blocks), limited=fd.limited, cut_short=fd.cut_short,
                                  searched=fd.considered - fd.generic, generic=fd.generic))
-        return told(units, [], a.allow_missing)
+        return told(units, [], True)
     vas = read_vas(a.vas) if a.vas else [r[0] for r in ix.rows]
     drafts = {int(r["va"], 16) & M32: r for r in map(json.loads, open(a.drafts))} if a.drafts else {}
     n, skipped = 0, []
@@ -2331,7 +2406,7 @@ def main(argv):
                 try:
                     if not why:
                         draft = load_draft(d["obj"], d["func"], ix.img.arch)
-                        source = source_calls(d["ob0"], draft[2]) if d.get("ob0") else None
+                        source = Source(d["ob0"], draft[2]) if d.get("ob0") else None
                 except (Exception, SystemExit) as e:
                     draft, why = None, str(e)
             name = row[2] or (draft[2] if draft else "")   # (named by its draft, it is no candidate for itself)

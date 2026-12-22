@@ -27,7 +27,11 @@ check("inlinefind: is_wet found twice in pair_up, its argument and its result na
 check("inlinefind: the getter is left out as too generic", (_fd.considered, _fd.generic), (2, 1))
 check("inlinefind: a draft that has one of the two copies", [r["draft"] for r in _rows], ["the draft has 1 of the 2 copies"] * 2)
 check("inlinefind: decorated names", [_if.undecorate(n) for n in ("?f@C@ns@@QAEHXZ", "??0C@ns@@QAE@XZ", "??1C@@QAE@XZ", "??YV2@@QAEXABU0@@Z", "_memcpy",
-      "??$f@H@@YAXH@Z")], ["ns::C::f", "ns::C::C", "C::~C", "V2::operator+=", "memcpy", "??$f@H@@YAXH@Z"])
+      "??$f@H@@YAXH@Z", "?push_back@?$vector@PAUmesh@rgl@@V?$allocator@PAUmesh@rgl@@@std@@@std@@QAEXABQAUmesh@rgl@@@Z",
+      "?size@?$vector@HV?$allocator@H@std@@@std@@QBEIXZ", "?a@?$v@V?$l@H@@@@QAEXXZ")],
+      ["ns::C::f", "ns::C::C", "C::~C", "V2::operator+=", "memcpy", "??$f@H@@YAXH@Z", "vector<rgl::mesh*>::push_back", "vector<int>::size", "v<..>::a"])
+check("inlinefind: instances of one template are a family", [_if.family(n) for n in ("?push_back@?$vector@PAUa@@V?$x@H@@@std@@QAEXXZ", "??$copy@PAH@std@@YAXXZ",
+      "??0?$vector@H@std@@QAE@XZ", "?f@C@@QAEXXZ")], ["?push_back@?$vector", "??$copy", "??0?$vector", None])
 
 if _if.c2build.rust_bin(_if.RUST_BIN):      # the two engines on these functions, then on a generated program
     import inlinefind_find_diff as _fdiff
@@ -53,7 +57,8 @@ if _if.c2build.rust_bin(_if.RUST_BIN):      # the two engines on these functions
 # what was left out is named, and the exit status says so
 _d = _tf.mkdtemp()
 _hit = lambda n, **k: dict(dict(helper=n, va=None, size=30, source="project", kind="first", ranges=[[16, 32]], args=[], result="", evidence=30.0, ratio=1.0,
-                                confidence="high", twin=False, also=[], draft_inlined=0, draft_calls=0, draft="", source_has=False), **k)
+                                confidence="high", twin=False, also=[], draft_inlined=0, draft_calls=0, draft="", source_has=False,
+                                original_calls=0, shown=n), **k)
 _row = lambda va, *hits, **k: dict(dict(va=va, name="f" + va, size=9, limited=None, cut_short=0, hits=list(hits)), **k)
 
 

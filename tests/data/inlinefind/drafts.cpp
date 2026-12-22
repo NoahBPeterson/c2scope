@@ -14,6 +14,28 @@ HELPER int reach(Node* s) { return (s->a * 77 + s->b) ^ 0x3c5; }
 HELPER int total(Node* s, int k) { int t = 13; while (s) { t += ext0(s->a ^ 0x155) * k; s = s->next; } return t; }
 HELPER int band(int v) { if (v == 1907) return 3; if (v > 611) return 88; return v * 5 + 1; }
 
+// MODE 0 has a template's member inlined, MODE 1 calls it. What fits the place by its code is the instance for another type
+// (its own callee is another function): the draft's call of the twin must be named.
+template <class T> __declspec(noinline) void grow(T* to, int n) { seed += n * 3 + sizeof(T); to[0] = T(); }
+template <class T> struct Bag {
+    T* data; int used, room;
+    HELPER void add(T v) { if (used == room) { grow(data, used + 1907); room += 611; } data[used++] = v; }
+};
+int use_bag(Bag<Node*>* b, Node* p)
+{
+    out[5] = p->a;
+#if MODE != 3
+    b->add(p);
+#endif
+    return out[5] + 6;
+}
+int fill(Bag<int>* b, int v)
+{
+    out[4] = v;
+    b->add(v);
+    return v * 3;
+}
+
 int use_roll(Node* p)
 {
     out[1] = p->b;
@@ -68,4 +90,4 @@ int use_band(Node* p, int n)
     return n + 9;
 }
 
-int start() { Node n = { 1, 2, 0 }; return use_roll(&n) + use_reach(&n) + use_total(&n, 3) + use_band(&n, 4); }
+int start() { Node n = { 1, 2, 0 }; Bag<int> c = { out, 1, 2 }; Bag<Node*> d = { &n.next, 0, 1 }; return use_bag(&d, &n) + fill(&c, 5) + use_roll(&n) + use_reach(&n) + use_total(&n, 3) + use_band(&n, 4); }

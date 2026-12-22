@@ -59,5 +59,15 @@ if ARCH != "ppc" and not _OLD:
                     _t = _tool(*_base, "--va", "%x" % _at[n], "--draft", _obj[_m][:-3] + "asm", "--func", n, "--json", py=_py)
                     _lgot[_m][k] = _has(_js.loads(_t)["hits"], k) if _t.startswith("{") else _t
             _all = {m: {k: w for k in _fn} for m, w in _want.items()}
+            # the twin: a library that has only Bag<int>::add against the draft that calls Bag<Node*>::add
+            _n = next(n for n in _at if n.startswith("?use_bag@"))
+            _j, _o = os.path.join(_d, "t.jsonl"), os.path.join(_d, "t.out")
+            open(_j, "w").write(_js.dumps(dict(va="%x" % _at[_n], obj=_obj[1], func=_n, ob0=_obj["lib"])) + "\n")
+            open(os.path.join(_d, "vas"), "w").write("%x\n" % _at[_n])
+            _t = _tool("scan", *_base, "--vas", os.path.join(_d, "vas"), "--drafts", _j, "--out", _o, "--min-evidence", 10, py=_py)
+            _h = [h for h in _js.loads(open(_o).readline() or "{}").get("hits", []) if "add@?$Bag" in h["helper"] or "add@?$Bag" in h["shown"]]
+            check("inlinefind drafts (%s): the draft's call of a template's member, where the original has it inlined" % _name,
+                  [(_if.undecorate(h["shown"]), h.get("twin_calls", h["draft_calls"]), h["original_calls"], _has([h], _if.undecorate(h["helper"]))) for h in _h[:1]],
+                  [("Bag<Node*>::add", 1, 0, "calls")])
             check("inlinefind drafts (%s): inlined, called, written out, lacking; objects" % _name, _got, _all)
             check("inlinefind drafts (%s): the same from /FAsc listings" % _name, _lgot, _all)

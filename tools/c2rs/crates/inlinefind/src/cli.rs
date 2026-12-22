@@ -193,8 +193,58 @@ fn read_names(paths: &[String]) -> Result<Vec<(u32, String)>, String> {
     Ok(out)
 }
 
+/// The first argument of a template as short text: `PAUmesh@rgl` -> rgl::mesh*, H -> int; `..` for one of several parts.
+fn template_arg(t: &str) -> String {
+    let plain = match t {
+        "H" => "int",
+        "I" => "unsigned",
+        "M" => "float",
+        "N" => "double",
+        "D" => "char",
+        "E" => "unsigned char",
+        "_J" => "__int64",
+        "_N" => "bool",
+        _ => "",
+    };
+    if !plain.is_empty() {
+        return plain.into();
+    }
+    let (con, ptr, rest) = match (t.strip_prefix("PA"), t.strip_prefix("PB")) {
+        (Some(r), _) => ("", "*", r),
+        (_, Some(r)) => ("const ", "*", r),
+        _ => ("", "", t),
+    };
+    let word = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    match rest.strip_prefix(['U', 'V']) {
+        Some(r) if r.split('@').all(word) => format!("{con}{}{ptr}", r.split('@').rev().collect::<Vec<_>>().join("::")),
+        _ => "..".into(),
+    }
+}
+
+/// `?name@?$class@..`: a member of a class template, class<argument>::name.
+fn member_of_template(n: &str) -> Option<String> {
+    let word = |t: &str| t.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    let r = n.strip_prefix('?')?;
+    let (name, r) = r.split_at(word(r));
+    let r = r.strip_prefix("@?$")?;
+    let (cls, r) = r.split_at(word(r));
+    let r = r.strip_prefix('@')?;
+    if name.is_empty() || cls.is_empty() {
+        return None;
+    }
+    let arg = match r.bytes().next() {
+        Some(b'P' | b'U' | b'V') => r.split("@@").next().unwrap_or(""),
+        Some(b'_') => r.get(..2).unwrap_or(r),
+        _ => r.get(..1).unwrap_or(""),
+    };
+    Some(format!("{cls}<{}>::{name}", template_arg(arg)))
+}
+
 /// inlinefind.undecorate: a short readable form of a decorated name.
 pub fn undecorate(n: &str) -> String {
+    if let Some(t) = member_of_template(n) {
+        return t;
+    }
     if !n.starts_with('?') {
         return n.trim_start_matches('_').to_string();
     }
@@ -240,7 +290,14 @@ struct Draft {
     slim: Slim,
     calls: Vec<Sym>,
     /// what the source calls, also through functions the compiler inlined; None when no /Ob0 object was given
-    source: Option<HashSet<Sym>>,
+    source: Option<Unit>,
+}
+
+/// What a draft's unit says.
+struct Unit {
+    calls: HashSet<Sym>,
+    /// the functions with a body in its /Ob0 object
+    unit: HashSet<Sym>,
 }
 
 /// One line of --drafts.
@@ -253,8 +310,8 @@ struct DraftOf {
     error: String,
 }
 
-/// Every function that `func` calls in an /Ob0 object, directly or through one with a body there.
-fn source_calls(ar: &mut Arena, path: &str, func: Sym) -> Result<HashSet<Sym>, String> {
+/// `calls`: every function that `func` calls in an /Ob0 object, directly or through one with a body there.
+fn source_of(ar: &mut Arena, path: &str, func: Sym) -> Result<Unit, String> {
     let o = Obj::open(path)?;
     if o.function(func).is_none() {
         return Err(format!("{path} has no {}", func.as_str()));
@@ -272,7 +329,7 @@ fn source_calls(ar: &mut Arena, path: &str, func: Sym) -> Result<HashSet<Sym>, S
             }
         }
     }
-    Ok(seen)
+    Ok(Unit { calls: seen, unit: o.fns.iter().map(|f| f.0).collect() })
 }
 
 fn pick_name(names: &[Sym], func: &str) -> Result<Sym, String> {
@@ -326,7 +383,7 @@ fn load_draft(ar: &mut Arena, d: &DraftOf) -> Result<Draft, String> {
             _ => None,
         })
         .collect();
-    let source = if d.ob0.is_empty() { None } else { Some(source_calls(ar, &d.ob0, n)?) };
+    let source = if d.ob0.is_empty() { None } else { Some(source_of(ar, &d.ob0, n)?) };
     Ok(Draft { name: Some(n), slim: f.slim(ins.len() as u32), calls, source })
 }
 
@@ -556,7 +613,7 @@ fn one(sh: &Shared, ar: &mut Arena, j: &Job) -> Value {
     let (hits, stop) = sh.cand.find(ar, &mut m, &mut t, &feats, Some(j.va), name, sh.only.as_ref(), &sh.lim, |ar, w| c.result(ar, w).1);
     let state = draft.as_ref().map(|d| draft_state(sh, ar, &hits, d)).unwrap_or_default();
     let source = draft.as_ref().and_then(|d| d.source.as_ref());
-    let rows: Vec<Value> = hits.iter().map(|x| describe(sh, ar, &mut c, x, state.get(&x.h), source)).collect();
+    let rows: Vec<Value> = hits.iter().map(|x| describe(sh, ar, &mut c, x, state.get(&x.h), draft.as_ref().zip(source))).collect();
     let Stopped { limited, cut_short } = stop;
     let mut r = json!({"va": va, "name": name.map_or("", |n| n.as_str()), "size": j.size, "blocks": slim.blocks.len(), "limited": limited.map(|x| [x.0, x.1]), "cut_short": cut_short, "hits": rows});
     if let Some(e) = not {
@@ -576,7 +633,7 @@ fn others<'a>(sh: &'a Shared, x: &'a Hit) -> impl Iterator<Item = Alias> + 'a {
 
 type DraftHas = (usize, usize, String);
 
-fn describe(sh: &Shared, ar: &mut Arena, c: &mut Caller, x: &Hit, draft: Option<&DraftHas>, source: Option<&HashSet<Sym>>) -> Value {
+fn describe(sh: &Shared, ar: &mut Arena, c: &mut Caller, x: &Hit, draft: Option<&DraftHas>, own: Option<(&Draft, &Unit)>) -> Value {
     let h = &sh.cand.list[x.h];
     let (result, clash) = c.result(ar, &x.w);
     let ranges = c.ranges(ar, &x.w);
@@ -615,10 +672,87 @@ fn describe(sh: &Shared, ar: &mut Arena, c: &mut Caller, x: &Hit, draft: Option<
         r["draft_calls"] = json!(calls);
         r["draft"] = json!(text);
     }
-    if let Some(s) = source {
-        r["source_has"] = json!(s.contains(&h.name) || others(sh, x).any(|a| s.contains(&a.name)));
+    let mut names: Vec<Sym> = std::iter::once(h.name).chain(others(sh, x).map(|a| a.name)).collect();
+    if let Some((d, s)) = own {
+        let has = names.iter().any(|n| s.calls.contains(n));
+        r["source_has"] = json!(has);
+        let mut vas: HashSet<u32> = h.va.into_iter().chain(others(sh, x).filter_map(|a| a.va)).collect();
+        if !has && r["confidence"] == "high" {
+            let twin = source_twin(sh, ar, c.slim, x, s, &names);
+            if let Some((t, va)) = twin {
+                let n = d.calls.iter().filter(|c| **c == t || va.is_some() && sh.names.get(c).copied() == va).count();
+                r["source_twin"] = json!(t.as_str());
+                r["twin_calls"] = json!(n);
+                names.insert(0, t);
+                vas.extend(va); // (the linker folds equal code: a call of any of these may be this one)
+            }
+        }
+        let calls = c.slim.blocks.iter().flat_map(|b| &b.events).filter(|e| match e {
+            Event::Call { target, .. } => ar.as_c(*target).is_some_and(|t| vas.contains(&t)),
+            _ => false,
+        });
+        r["original_calls"] = json!(calls.count());
     }
+    r["shown"] = json!(shown_name(&names, own.map(|x| x.1)).as_str());
     r
+}
+
+/// What the instances of one template have in common: `?push_back@?$vector` of vector<A> and vector<B>, `??$copy`.
+fn family(n: &str) -> Option<&str> {
+    let word = |t: &str| t.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    if let Some(t) = n.strip_prefix("??$") {
+        return (word(t) > 0).then(|| &n[..3 + word(t)]);
+    }
+    let b = n.as_bytes();
+    if b.first() != Some(&b'?') {
+        return None;
+    }
+    // `?name@?$template`, `??0?$template`
+    let own = n[1..].bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$').count();
+    let at = if own > 0 && n[1 + own..].starts_with("@?$") {
+        1 + own + 3
+    } else if b.get(1) == Some(&b'?') && b.get(2).is_some_and(|c| c.is_ascii_digit() || c.is_ascii_uppercase() || *c == b'_') && n[3..].starts_with("?$") {
+        5
+    } else {
+        return None;
+    };
+    (word(&n[at..]) > 0).then(|| &n[..at + word(&n[at..])])
+}
+
+/// The function the draft's source calls that is a twin of hit x: another instance of a template that fits the place (names:
+/// all that do), or one whose code lies there under looser limits. Their own callees differ, so they are no "fits as well".
+fn source_twin(sh: &Shared, ar: &mut Arena, f: &Slim, x: &Hit, s: &Unit, names: &[Sym]) -> Option<(Sym, Option<u32>)> {
+    let fam: HashSet<&str> = names.iter().filter_map(|n| family(n.as_str())).collect();
+    let same = s.calls.iter().map(|n| n.as_str()).filter(|n| family(n).is_some_and(|f| fam.contains(f))).min();
+    if let Some(n) = same.map(Sym::new) {
+        return Some((n, sh.names.get(&n).copied()));
+    }
+    let lim = Limits { evidence: 3.0, ratio: 0.5, second_evidence: 3.0, second_ratio: 0.5 };
+    let mut m = Matcher::new(&sh.ix.tables.stats, Some(&sh.ix.img), &sh.names, &sh.data);
+    let mut t = Target::new(f);
+    let size = sh.cand.list[x.h].size as f64;
+    let mut best: Option<(usize, (Sym, Option<u32>))> = None;
+    for (no, h) in sh.cand.list.iter().enumerate() {
+        let own = std::iter::once((h.name, h.va)).chain(h.same.iter().map(|a| (a.name, a.va))).find(|n| s.calls.contains(&n.0));
+        let Some(own) = own else { continue };
+        if no == x.h || !(0.6 * size <= h.size as f64 && h.size as f64 <= 1.7 * size) {
+            continue;
+        }
+        m.stop = m.work + WORK_EACH;
+        let k = m.place(ar, h, no, &mut t, false, &lim).iter().map(|y| crate::search::overlap(&y.w.at, &x.w.at)).max().unwrap_or(0);
+        if k * 2 > x.w.at.len() && best.is_none_or(|b| k > b.0) {
+            best = Some((k, own));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Of the names that fit a place, the one to show: what the draft's source calls, what its unit has, a library template.
+fn shown_name(names: &[Sym], s: Option<&Unit>) -> Sym {
+    let of = |set: &HashSet<Sym>| names.iter().copied().find(|n| set.contains(n));
+    s.and_then(|s| of(&s.calls).or_else(|| of(&s.unit)))
+        .or_else(|| names.iter().copied().find(|n| n.as_str().contains("@std@@")))
+        .unwrap_or(names[0])
 }
 
 /// Finder.df: in how many functions of the image the candidate's code is found, itself left out, up to 400.
@@ -713,6 +847,9 @@ mod tests {
             ("??YV2@@QAEXABU0@@Z", "V2::operator+="),
             ("_memcpy", "memcpy"),
             ("??$f@H@@YAXH@Z", "??$f@H@@YAXH@Z"),
+            ("?push_back@?$vector@PAUmesh@rgl@@V?$allocator@PAUmesh@rgl@@@std@@@std@@QAEXABQAUmesh@rgl@@@Z", "vector<rgl::mesh*>::push_back"),
+            ("?size@?$vector@HV?$allocator@H@std@@@std@@QBEIXZ", "vector<int>::size"),
+            ("?a@?$v@V?$l@H@@@@QAEXXZ", "v<..>::a"),
         ] {
             assert_eq!(undecorate(n), want);
         }
