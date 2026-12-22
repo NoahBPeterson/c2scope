@@ -3387,7 +3387,7 @@ profile acts on c2 in a few places; each is set directly, in an ordinary compile
 | a profile's effect | line |
 |---|---|
 | block order, hot and cold sections | `layout FUNC ORDER` (`blocks FUNC` lists the blocks) |
-| a function compiled for size or for speed | `speed FUNC on|off` |
+| a function compiled for size or for speed | `speed FUNC on|off` (`ncolor=on|off`: the register allocator alone, x86; no profile does that) |
 | calls inlined or not | `inline FUNC CALLEE[#k] yes|no` |
 | the double-aligned frame (`and esp, -8`) in a function with no 8-byte floating locals, or the frame rounded up to a multiple of 8 (an unused 4-byte slot, `push ecx` / `pop ecx`) (x86) | `frame FUNC align on|off|pad` |
 | callee-saved registers pushed in the prologue or later, past an early return (x86; not the profile: the frame's alignment, "Shrink-wrapping" below) | `shrinkwrap FUNC off|on`, `shrinkwrap FUNC REG entry` |
@@ -3500,6 +3500,76 @@ order tried; 0x10049620 is not this case (the original has a second return block
 
 **Speed.** `speed FUNC off` in an `/O2` compile gives the code of `/Os`, line for line, on both compilers (two functions);
 `on` in an `/O1` compile is checked to apply and to keep the program's output.
+
+**Speed for NColor alone: `ncolor=on|off`** (x86 code, 2026-12-21; asked for by MSVC-2012-Decomp).
+
+```sh
+# everything for speed, the register allocator counting sizes; or only the second half, the rest as compiled
+uv run tools/c2force.py --c2 17.00-x86 tests/data/c2f17/nc.c --func in3 --force speed:on,ncolor=off --run - -- /O2 /GS-
+uv run tools/c2force.py --c2 17.00-x86 SRC --func F --force speed:ncolor=off -- FLAGS      # line: speed FUNC ncolor=off
+```
+
+The flag (TLS +0xdcfc in the x86-code c2, +0xdd08 in the x64-code one) is set in NColor's prologue (50e56839) and put
+back where its two callers go on (dop2_GlobalRegAlloc 50e49285, EhgColor 50f068ac), so every way out of NColor
+restores it. The report has a line for each: `ncolor=off: speed 1 -> 0 in NColor`, `speed is 1 again after NColor`.
+`not reached`: NColor never ran for the function (/Od). Refused with a message on every other compiler, and with an
+older c2trace.dll. **It is an experiment, not something a build does**, as the rest of this section says: a function
+that needs it has another cause.
+
+*What NColor reads the flag for* **[C]**: whether a value is folded (or rebuilt) at its uses instead of kept in a
+register, step 6 of NColProcessCandidateRegion (50e57980; "Constants and recomputation" below). It folds when
+`MdmDefCost(def) << 2*depth * definitions >= the uses' summed benefit`. For a load `mov r, [x+disp8]` used by compares:
+
+| flag | the load costs | each compare gains | folded with |
+|---|---|---|---|
+| speed | 1 << 2*depth | 1 << 2*depth of its own block | 1 use |
+| size | 3 (its bytes) | 1 (the disp8) | up to 3 uses |
+
+(For size, NColor also adds to the benefit when the register found removes a copy, 2, and for some uses of eax: read in
+the code, not measured.) So under size costs a load with three compares is folded and one with **four is not** (tests/data/c2f17/nc.c, `in3` and
+`in4`). MSVC-2012-Decomp's proven functions (exact, forced or layout) agree: 9 runs of three compares on one memory
+operand, none of four or more, and 18 runs of four or more on a register loaded just before.
+
+*Who sets the flag* **[C: every reference to the TLS word in the x86 c2; T: traced]**:
+
+| where | when |
+|---|---|
+| MscProcessPragstat 50e54516 | the function is read: bit 23 of its pragma word (/Ot, /Os, `#pragma optimize`). Not in a profile-use link, which keeps that bit at TLS +0x10704 (5102ad78) |
+| PogoFunctionInit 50f75eb4 | a profile-use link, before the function's body: bit 0 of word +0x16 of its profile record |
+| GetInlinee 50de3ad1, 50de3adf | set to the callee's own while an inline callee is read, then put back |
+| dop2_GetInitialTuples, MSILReadProc, PogoCgExamineCallGraph | the start of a function, before the above |
+
+Nothing writes it between lowering and the end of code generation, and nothing sets it per block: it is one flag for
+the whole function. In real /LTCG:PGO links it was the same word at dop2_GlobalRegAlloc's entry, NColor's entry and
+NColor's exit in every function traced. A profile acts inside NColor in another way, for speed only: the depth in the
+formulas is then the scaled count of the block (NColBuildHotZones 5104f6df, PogoFgScaleCount: 0 to 7), which `counts`
+gives as well. With it a load still costs no more than its first compare in the same block gains, so a second compare
+keeps it in its register. TLS +0xdce8, which step 7 tests, is "optimised" (bit 21 of the pragma word), not "for size".
+
+*LgoEvaluateZero (0x1006d150), the function it was asked for.* The original reads `[r+0x20]` again in each of a range
+test's four compares (`cmp dword ptr [eax+0x20], 0x70 / 0x7f / 0x90 / 0x15f`) and has speed idioms everywhere. The
+idea was: NColor ran with the flag off. It did not:
+
+| build of the committed source | memory / register compares | instructions that differ, registers and slots left out | in the original's order |
+|---|---|---|---|
+| `/O2` | 0 / 186 | 667 | 1320 of 3353 |
+| `/O2`, `speed ncolor=off` | 0 / 186 | 799 | 1366 |
+| `/O1` | 0 / 186 | 1000 | 1316 |
+| `counts` and `frame` lines | 0 / 186 | 620 | 1657 |
+| the same, `speed on ncolor=off` | 0 / 186 | 771 | 1493 |
+| all lines of docs/forced/1006d150.txt (with its `spill` lines) | 184 / 2 | 247 | 1852 |
+| the same, `speed on ncolor=off` | 184 / 2 | 519 | 1265 |
+
+The compares do not fold: the 46 loads with four uses have benefit 4 against cost 3 (`ncollog`). Everything else moves
+away from the original, which has the choices of speed costs: 496 loads from the stack (speed 502, `ncolor=off` 458),
+53 `lea r, [r*4]` (57, 40), 17 `add r, 2` (18, 6). What makes the original read the field again is open. Known: the
+same four memory compares stand in functions compiled for size as well (0x1019dfa0, 0x1019e9e0, 0x1021e6e0; the
+last also keeps the value in a register in three loops), where neither cost explains them; a real /LTCG:PGO build of the same test, for speed or for size, written as a macro or as
+inline functions, orders the compares as the original does (0x7f first, 0x70 in the cold part) and keeps the value in
+a register; with a `volatile` field it reads memory each time and does not reorder. **[I]** the reads were not
+made common before NColor in the original, a property of that expression in the source. `cse FUNC L<a>#k off` gives
+exactly that shape in a function compiled for speed (`in4` of nc.c: one load of the symbol, four memory compares,
+`mov ecx, 9`); not tried on this function in place of the `spill` lines.
 
 **Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; on cl 14.00 and 15.00
 all three: see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
@@ -3907,7 +3977,8 @@ region:
    use benefit is folded (NColFoldAwayRegion 50eb8560: the immediate, or the lea, at each use). With full cover and
    no optimisation it goes to the cold path 510501c7 instead. A use that cannot take an immediate (`cmp word [m],
    k0` has no imm16 form here) makes the benefit INF: never folded.
-2. *step 7* (50e57a90..50e57ac6, only when sizing: TLS dce8 != 0): a kept region that will have loads is weighed
+2. *step 7* (50e57a90..50e57ac6, in an optimised function: TLS dce8 != 0; for speed, dcfc != 0, a definition that reads
+   memory only when the region has one use): a kept region that will have loads is weighed
    again: MdmDefCost times the definitions' and loads' count against NColBenefitOfUsesInRange (50eb37a0) summed over
    its ranges; `cmp eax, ebx; jl` keeps, else fold. This is the test that folds most constants under /O1: a constant
    whose register is lost at a call (eax..edx) costs a reload after it. ncollog prints a `step 7` row for each.
@@ -3951,6 +4022,7 @@ unforced one prints.
 | frame align | run | no such frame |
 | shrinkwrap off, REG entry | run | not ported (the x64 MdmCanShrinkWrap has other tests) |
 | cse, copyprop, ftail, tailmerge, codemotion, inline yes / no, conv dead= | run | run |
+| speed ncolor=on / off | run | not ported |
 | slot | run (through sswap) | run (through sswap) |
 | cwidth | run | applies and changes the code (colours64.cpp), not run |
 | conv sse | applies; by hand against a callee written for xmm0: same output | no such convention |

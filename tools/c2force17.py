@@ -10,8 +10,8 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse
           recalc:VAR=on|off (a region rebuilt at its uses or kept in its register; VAR may be a constant, k0, k0x54d)
           recalcload:VAR[#k|@POS]=on|off (a spilled value's load rebuilt from its definition, or loaded; x86)
-          what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]'; what the whole link decides
-          (x86): frame:align=on|off|pad; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
+          what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]' (x86: speed:on,ncolor=off,
+          size or speed for the register allocator NColor alone, with or without the on|off); what the whole link decides (x86): frame:align=on|off|pad; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
           shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncollog: (NColor's regions: name,
           constant, register, benefit, cost)
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
@@ -70,6 +70,8 @@ def line_of(text, f):
     if kind == "shrinkwrap" and arg:                   # shrinkwrap:off|on, shrinkwrap:REG=entry
         a, eq, b = arg.partition("=")
         return "shrinkwrap %s %s" % (f, "%s %s" % (a, b) if eq else arg)
+    if kind == "speed":                                # speed:on|off, speed:[on|off,]ncolor=on|off
+        arg = arg.replace(",", " ")
     if kind in PROFILE + ONE and arg:
         return "%s %s %s" % (kind, f, arg)
     if kind in TWO:
@@ -191,9 +193,24 @@ def sweep(md, code, val, rel, relto, org=0):
     return rows
 
 
+def check_speed(lines):
+    """Stop on a `speed` line that is no `speed FUNC [on|off] [ncolor=on|off]` (one of the two at least), or whose
+    ncolor= has no hook in this build."""
+    for x in lines:
+        if x.split()[:1] != ["speed"]:
+            continue
+        if not re.fullmatch(r"speed\s+\S+(\s+(on|off)(\s+ncolor=(on|off))?|\s+ncolor=(on|off))(\s+#.*)?\s*", x):
+            sys.exit("c2force: %r: want `speed FUNC on|off`, `speed FUNC on|off ncolor=on|off` or `speed FUNC "
+                     "ncolor=on|off`" % x)
+        if " ncolor=" in x and not c2trace.force_point("speed_ncolor"):
+            sys.exit("c2force: %r: ncolor= is not ported to c2 %s (only cl 17.00.61030's x86 compiler, --c2 17.00-x86)" %
+                     (x, c2trace.c2build.name()))
+
+
 def compile17(src, cl, keep, lines):
     """One traced compile with the lines forced (none: stock code) -> (log, object)."""
     import c2force
+    check_speed(lines)
     os.makedirs(keep, exist_ok=True)
     path = False
     if lines:
@@ -207,15 +224,17 @@ def compile17(src, cl, keep, lines):
         if path:
             os.environ["C2FORCE"] = path
         c2force.compile_failed(out, rc or 1, keep)
-    check_supported(log)
+    check_supported(log, lines)
     return log, obj
 
 
-def check_supported(log):
+def check_supported(log, lines=()):
     """Stop when the traced c2 did not know a line's kind (`# c2force N unsupported LINE`): the installed c2trace.dll is
     older than the tools, and a compile without that line would be judged as if it had applied (a prove_layout run
     reported `proven` for a countsmap line the DLL had skipped)."""
     bad = re.findall(r"^# c2force \d+ unsupported (.*)$", log or "", re.M)
+    if any(" ncolor=" in x for x in lines) and not re.search(r"^# c2force \d+ directive speed .* ncolor=", log or "", re.M):
+        bad += [x for x in lines if " ncolor=" in x]    # (an older DLL reads the on|off and drops the rest)
     if bad:
         sys.exit("c2force: the traced c2 does not know %s; its c2trace.dll is older than these tools: run "
                  "`uv run tools/c2build.py setup --c2 %s` (or `C2_BUILD=%s uv run tools/c2trace.py install`) and try "
@@ -270,6 +289,8 @@ def status(kind, es):
         got = [w for w, t in es if not (w == "refused" and t.split(": ", 1)[-1].startswith("no entry count"))]
     if kind == "counts" and "refused" in got:           # point 4: c2 dropped the profile it was given (a helper's line:
         return "refused"                                # its inlined copies were given theirs, its own body none)
+    if kind == "speed" and any("(ncolor= waits" in t for _w, t in es) and not any(" ncolor=" in t for _w, t in es):
+        return "not reached"                            # the on|off was done, but NColor never ran for the function
     if kind == "frame" and set(got) == {"entered"}:      # the decision was never reached: no such frame for this function
         return "refused" if es[-1][1].endswith(" on") else "same"
     if kind == "shrinkwrap" and set(got) == {"entered"}:  # MdmGenProlog did not ask MdmCanShrinkWrap (or MscShrinkWrap
@@ -329,6 +350,8 @@ def points():
     for k in ("spill", "fpreg", "recalcload", "recalc7"):
         if f.get(k):
             out[k] = f[k]["at"]
+    if f.get("speed_ncolor"):                         # NColor's prologue, and where its two callers go on
+        out.update({"speed_ncolor_%d" % (k + 1): v for k, v in enumerate(f["speed_ncolor"]["points"])})
     if f.get("shrinkwrap"):                           # shrink-wrapping: MdmGenProlog's entry, its answer, the locations
         out.update({"shrinkwrap_" + k: f["shrinkwrap"][k] for k in ("prolog", "gate", "locs")})
     if len(f["conv"]) > 5:
@@ -369,7 +392,24 @@ def hookchk(build):
         if n < 5:
             probs.append("%s: %x does not decode" % (nm, va))
         inner.update({x: nm for x in range(va + 1, va + n)})
+    nc = sorted((k, v) for k, v in pts.items() if k.startswith("speed_ncolor_"))
+    if nc:                                            # 1: FUNC still in ecx, 9 bytes into NColor, before its first call;
+        ent = nc[0][1] - 9                            # the others: where each `call NColor` in .text goes on
+        if [(i.mnemonic, i.op_str) for i in md.disasm(img[ent - base:nc[0][1] + 4 - base], ent)] != [
+                ("push", "ebp"), ("mov", "ebp, esp"), ("sub", "esp, 0x1c"), ("push", "ebx"), ("push", "esi"), ("push", "edi"),
+                ("push", "8"), ("mov", "ebx, ecx")]:
+            probs.append("speed_ncolor_1: %x is not after NColor's prologue" % nc[0][1])
     sec = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    if nc:
+        t0 = sec.VirtualAddress
+        after = {base + o + 5 for o in range(t0, t0 + sec.Misc_VirtualSize - 6) if img[o] == 0xe8 and
+                 base + o + 5 + struct.unpack_from("<i", img, o + 1)[0] == ent}
+        back = {v for _k, v in nc[1:]}
+        for a in after:
+            if a not in back and not (img[a - base] == 0x5f and a + 1 in back):    # (a `pop edi` may come first)
+                probs.append("speed_ncolor: NColor called before %x, where no point puts the flag back" % a)
+        if len(after) != len(back):
+            probs.append("speed_ncolor: %d calls of NColor, %d points after them" % (len(after), len(back)))
     lo, hi = sec.VirtualAddress, sec.VirtualAddress + sec.Misc_VirtualSize - 6
     for o in range(lo, hi):
         b, tg = img[o], None

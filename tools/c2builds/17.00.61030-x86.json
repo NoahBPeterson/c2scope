@@ -2410,6 +2410,7 @@
    "dcfc",
    "ebp-8"
   ],
+  "speed_ncolor": {"points": ["50e56839", "50e49285", "50f068ac"], "flag": "dcfc"},
   "shrinkwrap": {"prolog": "50e7d0e0", "gate": "50e7d2cd", "locs": "50edd0db", "can": "50e7dd70", "wrap": "50edce30",
                  "tls": ["dce8", "830", "11c38", "f5c4"], "glob": ["5117f178", "51170894", "5117077a"],
                  "lists": ["-68", "-8c"]},

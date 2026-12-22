@@ -3761,25 +3761,59 @@ static void force_pull(int h, Regs *r, DWORD *stk) {
 }
 
 /* c2force size or speed (cl 17.00; docs/c2/c2force.md "Speed"): `speed FUNC on|off`, the flag /Ot and /Os set and a
- * profile overrides per function (PogoOverridePragStat), written where c2 does that: the end of MscProcessPragstat.
- * The cfg: fspeed <hook id> <flag tls> <loc of MscProcessPragstat's argument: [arg] is the function's symbol>. */
-static struct { int n, on; char func[FNMAX]; } spdir[256]; static int nspdir, sppoint[MAXHOOK]; static DWORD spflag; static FLoc sploc;
-static void spload(char *line, int n) {
-    char fn[FNMAX], oo[8]; oo[0] = 0;
-    if (nspdir >= 256 || sscanf(line, "speed %1023s %7s", fn, oo) != 2 || (strcmp(oo, "on") && strcmp(oo, "off"))) {
-        out("# c2force %d bad\n", n); return;
+ * profile overrides per function (PogoFunctionInit), written where c2 does that: the end of MscProcessPragstat.
+ * `ncolor=on|off` (x86; with or without the on|off): that flag for NColor alone, set in its prologue and put back where
+ * its two callers go on (dop2_GlobalRegAlloc; EhgColor, an EH funclet's), so every way out of NColor restores it.
+ * The cfg: fspeed <hook id> <flag tls> <loc of MscProcessPragstat's argument: [arg] is the function's symbol>;
+ * fspeednc <hook id> <flag tls> <1 NColor's prologue, 2 after a call of it>. */
+static struct { int n, on, nc; char func[FNMAX]; } spdir[256]; static int nspdir, sppoint[MAXHOOK]; static DWORD spflag; static FLoc sploc;
+static struct { int q; DWORD tls, was; } spnc[16];     /* one per compiling thread: the line, the TLS block, c2's value */
+static void spload(char *line, int n) {                 /* on, nc: -1 = not given */
+    char fn[FNMAX], w[3][16]; int k, i, on = -1, nc = -1;
+    k = nspdir >= 256 ? 0 : sscanf(line, "speed %1023s %15s %15s %15s", fn, w[0], w[1], w[2]) - 1;
+    for (i = 0; i < k && i < 3 && w[i][0] != '#'; i++) {
+        if (on < 0 && nc < 0 && (!strcmp(w[i], "on") || !strcmp(w[i], "off"))) on = !strcmp(w[i], "on");
+        else if (nc < 0 && (!strcmp(w[i], "ncolor=on") || !strcmp(w[i], "ncolor=off"))) nc = !strcmp(w[i], "ncolor=on");
+        else k = 0;
     }
-    spdir[nspdir].n = n; spdir[nspdir].on = !strcmp(oo, "on"); strcpy(spdir[nspdir++].func, fn);
-    out("# c2force %d directive speed %s %s\n", n, fn, oo);
+    if (k < 1 || (on < 0 && nc < 0)) { out("# c2force %d bad\n", n); return; }
+    spdir[nspdir].n = n; spdir[nspdir].on = on; spdir[nspdir].nc = nc; strcpy(spdir[nspdir++].func, fn);
+    out("# c2force %d directive speed %s%s%s\n", n, fn, on < 0 ? "" : on ? " on" : " off",
+        nc < 0 ? "" : nc ? " ncolor=on" : " ncolor=off");
 }
+static int spis(int q, const char *fn) { return !strcmp(spdir[q].func, fn) || (fn[0] == '_' && !strcmp(spdir[q].func, fn + 1)); }
 static void force_speed(Regs *r, DWORD *stk) {
     char fn[1024]; int q; DWORD tls = tlsblock(), *p = (DWORD *)(tls + spflag), sym = rd(*flocp(&sploc, r, stk));
     if (!nspdir || !tls || !sym || !rstr(rd(sym + CFNAME), fn, sizeof fn)) return;
     for (q = 0; q < nspdir; q++)
-        if (!strcmp(spdir[q].func, fn) || (fn[0] == '_' && !strcmp(spdir[q].func, fn + 1))) {
-            out("# c2force %d %s %s speed %s\n", spdir[q].n, (*p != 0) == spdir[q].on ? "same" : "applied", fn,
-                spdir[q].on ? "on" : "off");
+        if (spdir[q].on >= 0 && spis(q, fn)) {
+            out("# c2force %d %s %s speed %s%s\n", spdir[q].n, (*p != 0) == spdir[q].on ? "same" : "applied", fn,
+                spdir[q].on ? "on" : "off", spdir[q].nc < 0 ? "" : " (ncolor= waits for NColor)");
             *p = spdir[q].on;
+        }
+}
+static void force_speednc(int pt) {
+    char fn[1024]; int q, k; DWORD tls = tlsblock(), *p = (DWORD *)(tls + spflag);
+    if (!nspdir || !tls) return;
+    if (pt == 2) {
+        for (k = 0; k < 16; k++) if (spnc[k].tls == tls) {
+            out("# c2force %d %s %s ncolor=%s: speed is %lu again after NColor\n", spdir[spnc[k].q].n,
+                (spnc[k].was != 0) == spdir[spnc[k].q].nc ? "same" : "applied", spdir[spnc[k].q].func,
+                spdir[spnc[k].q].nc ? "on" : "off", (unsigned long)spnc[k].was);
+            *p = spnc[k].was; spnc[k].tls = 0;
+        }
+        return;
+    }
+    if (!fcurname(fn, sizeof fn)) return;
+    for (q = 0; q < nspdir; q++)
+        if (spdir[q].nc >= 0 && spis(q, fn)) {
+            for (k = 0; k < 16 && spnc[k].tls && spnc[k].tls != tls; k++) ;
+            if (k == 16) { out("# c2force %d refused %s ncolor= (too many compiling threads)\n", spdir[q].n, fn); return; }
+            if (spnc[k].tls != tls) spnc[k].was = *p;    /* (two lines for one function: the last one counts) */
+            spnc[k].tls = tls; spnc[k].q = q;
+            out("# c2force %d %s %s ncolor=%s: speed %lu -> %d in NColor\n", spdir[q].n,
+                (*p != 0) == spdir[q].nc ? "same" : "applied", fn, spdir[q].nc ? "on" : "off", (unsigned long)*p, spdir[q].nc);
+            *p = spdir[q].nc;
         }
 }
 
@@ -6287,7 +6321,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
     if (i == FWPRE) { fwmark = 1; return; }
     if (cvpoint[i]) { if (cvpoint[i] == 4) force_convend17(); else if (cvpoint[i] == 3) force_conv17(r); else if (cvpoint[i] == 2) force_convend(); else force_conv(r, stk); return; }   /* T41 */
-    if (sppoint[i]) { force_speed(r, stk); return; }             /* c2force size or speed */
+    if (sppoint[i]) { if (sppoint[i] == 1) force_speed(r, stk); else force_speednc(sppoint[i] - 1); return; }   /* size or speed */
     if (cnpoint[i]) { force_counts(i, r, stk); return; }        /* c2force profile counts */
     if (dalpoint[i] == 8) {                            /* c2force frame alignment on / off (14.00, 15.00): the
                                                       * routine's entry, then its return */
@@ -6609,6 +6643,10 @@ static void install(BYTE *base) {
             char l1[32]; int id, q;
             if (sscanf(line, "fspeed %d %lx %31s", &id, &spflag, l1) == 3 && floc(l1, &sploc))
                 for (q = 0; q < nhooks; q++) if (hooks[q].id == id) sppoint[q] = 1;
+        } else if (!strcmp(a, "fspeednc")) {       /* c2force size or speed for NColor alone (cl 17.00 x86) */
+            int id, q, pt;
+            if (sscanf(line, "fspeednc %d %lx %d", &id, &spflag, &pt) == 3)
+                for (q = 0; q < nhooks; q++) if (hooks[q].id == id) sppoint[q] = pt + 1;
         } else if (!strcmp(a, "fcounts")) {        /* c2force profile counts (cl 17.00): the point, FUNC's location,
                                                      * ret N of a skippable function entry (-1: not one) */
             char l1[32]; int id, q, pt, rn = -1;
@@ -7550,6 +7588,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
                 f.write("fshrink %d %s\n" % (k, " ".join(str(x) for x in h["fshrink"])))
             if h.get("fspeed"):                 # c2force size or speed: the flag's TLS offset
                 f.write("fspeed %d %s\n" % (k, " ".join(h["fspeed"])))
+            if h.get("fspeednc"):               # c2force size or speed for NColor alone: the flag, the point
+                f.write("fspeednc %d %s %d\n" % ((k,) + h["fspeednc"]))
             if h.get("flayout"):                # c2force block layout: FUNC's location, the pragma, c2's functions
                 f.write("flayout %d %s\n" % (k, " ".join(h["flayout"][1:])))
             if h.get("finl"):                   # c2force inline decisions: the point, the CANDIDATES' loc, node / flags
@@ -7797,6 +7837,16 @@ def force_hooks(img, hooks, fhooks, ff):
     sp = force_point("speed")       # size or speed per function (cl 17.00): only with a speed line
     if sp and re.search(r"(?m)^\s*speed\s", open(ff, errors="replace").read()):
         fhooks = fhooks + [dict(parse_hook(img, sp[0]), fspeed=sp[1:])]
+    if re.search(r"(?m)^\s*speed\s[^#\n]*\sncolor=", open(ff, errors="replace").read()):     # NColor alone (x86)
+        np = force_point("speed_ncolor")
+        clash = [at for at in (np or {}).get("points", [])
+                 if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(at, 16)) < 7]]
+        if not np or clash:
+            print("c2force: speed .. ncolor= %s; it is not forced in this compile" % (
+                "overlaps a traced hook (%s)" % ", ".join(clash) if clash else "is ported to cl 17.00.61030 x86 only"),
+                file=sys.stderr)
+        else:
+            fhooks = fhooks + [dict(parse_hook(img, at), fspeednc=(np["flag"], min(k + 1, 2))) for k, at in enumerate(np["points"])]
     wp = force_point("shrinkwrap")  # shrink-wrapping (cl 17.00 x86): only with a shrinkwrap line
     if wp and re.search(r"(?m)^\s*shrinkwrap\s", open(ff, errors="replace").read()):
         pts = [(1, wp["prolog"]), (2, wp["gate"]), (3, wp["locs"])]

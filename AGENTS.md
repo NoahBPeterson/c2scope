@@ -207,6 +207,10 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # with every push in its prologue usually wants `frame FUNC align pad` (which
                                     # also explains a push ecx slot); `off` when the frame is not padded
                                     # (docs/c2/c2force.md "Shrink-wrapping")
+    speed   FUNC on|off [ncolor=on|off]  # cl 17.00: the function compiled for speed or for size. ncolor= (x86, with or
+                                    # without the on|off) sets it for the register allocator alone, then puts it back: an
+                                    # experiment (no build does it) that shows what size costs change in NColor: a load
+                                    # folded into up to 3 compares (docs/c2/c2force.md "Speed for NColor alone")
     recalc  FUNC VAR on|off         # cl 17.00 x86 NColor: a constant (or a one-definition value such as d*4) in a
                                     # register or rebuilt at each use: on folds the region (immediate / lea at each
                                     # use), off keeps its register; both size tests (step 6, and step 7 that /O1
