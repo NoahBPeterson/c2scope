@@ -27,7 +27,9 @@ from judge import mk_sum, returns
 
 ROOT = os.path.dirname(HERE)
 WORK = os.path.join(ROOT, "work", "inlinefind")
-VERSION = 2
+VERSION = 4
+WORK_LIMIT = 3000000            # steps (code stretches walked, stores and calls compared) spent on one function
+WORK_EACH = 30000               # and on one candidate in it; both are the same count on every machine
 CAP = 12.0                      # bits one constant, address or callee can add at most
 
 
@@ -198,7 +200,7 @@ class Index:
             s = pickle.loads(zlib.decompress(self.blob.read(n)))
         if s is not None and keep:
             self.cache[va] = s
-            while len(self.cache) > 200:
+            while len(self.cache) > 40:
                 del self.cache[next(iter(self.cache))]
         return s
 
@@ -349,6 +351,7 @@ LOCAL = "local"                 # what a parameter is bound to that points to a 
 class Matcher:
     def __init__(self, bits, img=None, resolve=lambda n: None):
         self.bits, self.img, self.resolve = bits, img, resolve
+        self.work, self.stop = 0, 1 << 60                  # steps done, and where this candidate's search ends
 
     def subst(self, e, s):
         """The pattern e with the bound variables put in, normalised again (a constant argument folds here)."""
@@ -709,7 +712,7 @@ class Matcher:
                 else:
                     s.update(s2)
                     r += q
-            if bad and bad * 2 >= len(p[3]):
+            if bad > (len(p[3]) >= 4):                     # one of four may be a push read wrongly, no more
                 return None
             s2 = dict(s)
             q = self.uni(s2, self.subst(p[2], s2), c[2], "arg")
@@ -773,6 +776,7 @@ class Walk:
             return
         self.seen.add((ps, cs))
         self.steps += 1
+        m.work += 1
         pev, _pv, pt, _pc = h.seg(ps)
         cev, cv, ct, chain = f.seg(cs)
         self.blocks += [b for b in chain if b not in self.blocks]
@@ -868,12 +872,14 @@ class Walk:
                 continue
             best, p = None, None
             for c in cev:
-                if c[0] != e[0] or (c[-1],) in self.used or e[0] == "st" and c[1] != e[1] or \
+                if c[0] != e[0] or (c[-1],) in self.used or \
+                        e[0] == "st" and (c[1] != e[1] or is_c(e[3]) and is_c(c[3]) and c[3] != e[3]) or \
                         e[0] == "call" and is_c(e[1]) and is_c(c[1]) and e[1] != c[1]:
                     continue
                 if p is None:
                     p = tuple(self.m.subst(x, self.s) if isinstance(x, tuple) and x and isinstance(x[0], str) else x for x in e)
                 s2 = dict(self.s)
+                self.m.work += 1
                 r = self.m.event(s2, p, c)
                 if r is not None and (best is None or r > best[0] + 0.01):
                     best = (r, s2, c)
@@ -952,7 +958,7 @@ class Walk:
         # a part whose offsets went into a parameter (or into the caller's frame) is found all the same: it counts in
         # full for the share matched, and with what it proves for the evidence
         self.ratio = sum(full.get(i, 0) for i in self.got if i[1] not in self.folded) / self.total if self.total else 0.0
-        if self.total < 0.4 * whole:                       # an argument that decides most of it away leaves too little
+        if self.total < 0.5 * whole:                       # an argument that decides most of it away leaves too little
             self.ratio = 0.0
         self.missing = [i for i in full if i[1] in alive and i not in self.got and i[1] not in self.folded]
 
@@ -1013,7 +1019,7 @@ class Search:
                 raw = h.raw.seg(b)
                 evs = [raw[0][n] for n, _e in ev]
                 h.need[b] = tokens([], raw[2]), [tokens([e], ("end",)) for e in evs], t[0]
-            h.feats = h.features()
+            h.feats = sorted(h.features(), key=lambda x: (x[0], isinstance(x[1], str), x[1]))
             h.solid = sum(self.m.bits(*x) for x in h.feats if x[0] in ("cmp", "mask", "fk", "sh", "call", "coef", "add"))
             h.fbits = sum(self.m.bits(*x) for x in h.feats if x[0] != "off")
         return h
@@ -1167,6 +1173,8 @@ class Search:
                 if h.need[hb][2] != "cond" or self.after(h, hb) < 0.65 * sum(h.full.values()) or len(heads) < 4:
                     continue
             for b in self.starts(h, hb, f):
+                if self.m.work > self.m.stop:
+                    break
                 if any(b in w.blocks[:1] and w.ratio > 0.95 for w in walks):
                     continue
                 if want:
@@ -1488,7 +1496,7 @@ def make_lib(objs, max_size, note=None):
 
 class Lib:
     """The functions of the project's objects: id, arch, data {symbol: bytes of a constant}, sizes {name: bytes};
-    functions() -> {name: dict(size, raw, whole, spliced)}, read from the file each time (they are large)."""
+    functions() yields (name, dict(size, raw, whole, spliced)), read from the file one by one (together they are large)."""
 
     def __init__(self, arch, data, fns=None, path=None, id=None, sizes=None):
         self.arch, self.data, self.fns, self.path = arch, data, fns, path
@@ -1496,15 +1504,20 @@ class Lib:
 
     def functions(self):
         if self.fns is not None:
-            return self.fns
+            for n, r in self.fns.items():                  # the library stays in memory: hand out copies, they get stripped
+                yield n, pickle.loads(pickle.dumps(r, 4))
+            return
         with open(self.path, "rb") as f:
             pickle.load(f)
-            return pickle.load(f)
+            for _ in self.sizes:
+                n, z = pickle.load(f)
+                yield n, pickle.loads(zlib.decompress(z))
 
     def save(self, path):
         with open(path, "wb") as f:
             pickle.dump(dict(version=VERSION, id=self.id, arch=self.arch, data=self.data, sizes=self.sizes), f, 4)
-            pickle.dump(self.fns, f, 4)
+            for n, r in self.fns.items():
+                pickle.dump((n, zlib.compress(pickle.dumps(r, 4), 1)), f, 4)
 
     @staticmethod
     def load(path):
@@ -1610,7 +1623,8 @@ class Finder:
             h.resolve, h.data = (by_name.get, data) if h.src == "project" else ({}.get, {})
         self.inverted = collections.defaultdict(list)      # feature -> [(candidate, bits)]
         self.loose = []
-        for h in self.helpers:
+        for n, h in enumerate(self.helpers):
+            h.no = n
             if h.fbits < 4:
                 self.loose.append(h)
                 continue
@@ -1622,10 +1636,10 @@ class Finder:
         """The candidates most of whose constants, callees and operations a function with these features has."""
         got = collections.Counter()
         more = {("cmp", (k + d) & M32) for c, k in feats if c == "cmp" for d in (1, -1)}
-        for x in set(feats) | more:
+        for x in sorted(set(feats) | more, key=lambda x: (x[0], isinstance(x[1], str), x[1])):
             for h, b in self.inverted.get(x, ()):
                 got[h] += b
-        return self.loose + [h for h, b in got.items() if b >= low * h.fbits]
+        return self.loose + sorted((h for h, b in got.items() if b >= low * h.fbits - 1e-6), key=lambda h: h.no)
 
     def collect(self, libs, max_size, image_helpers, min_bits):
         """The candidates of both sources, one per code, those that would match by chance left out."""
@@ -1656,15 +1670,11 @@ class Finder:
                 if 5 < size <= max_size and va in ix.at:
                     take(Helper(self.names.get(va) or name or "FUN_%08x" % va, va, size, "image", ix.slim(va, False)))
         for lib in libs:
-            fns = lib.functions()
-            for n in list(fns):
-                r = fns[n] if lib.path is None else fns.pop(n)
+            for n, r in lib.functions():
                 if r["size"] > max_size or r["size"] <= 5 or re.match(r"\?\?_[EGC]|_?_\$E|\$E|_main$|_WinMain", n):
                     continue
                 for s, inner in ((r["raw"], ()), (r["whole"], r["spliced"])):
                     if s is not None:
-                        if lib.path is None:               # the library stays in memory: do not strip its copy
-                            s = pickle.loads(pickle.dumps(s, 4))
                         take(Helper(n, by_name.get(n), r["size"], "project", s, by_name.get, lib.data, inner))
         self.considered, self.generic = len(seen), len(seen - good)
 
@@ -1673,21 +1683,29 @@ class Finder:
         results are told apart there."""
         if feats is None:
             feats = {x for ev, v, t, _p, _s in f.blocks.values() for x in features(ev, v, t)}
-        hits = []
-        for h in self.possible(feats):
+        hits, todo, m = [], self.possible(feats), self.search.m
+        m.work, m.stop, self.limited, self.cut_short = 0, 1 << 60, None, 0
+        for n, h in enumerate(todo):
+            if m.work > WORK_LIMIT:                        # said in the report, never silent
+                self.limited = (n, len(todo))
+                break
             if va is not None and h.va == va or h.name == name or any(x.va == va and va is not None or x.name == name for x in h.same):
                 continue
             if name is not None and name in h.spliced:
                 continue
+            m.stop = m.work + WORK_EACH
             hits += self.search.place(h, f)
+            self.cut_short += m.work > m.stop
         if caller is not None:                             # returns 1 here and 0 there, and the caller does the same after both
             hits = [x for x in hits if x.evidence >= 40 or not caller.result(x.w)[1]]
         for h in {id(x.h): x.h for x in hits}.values():    # one copy found: look again, less strictly
             have = [x for x in hits if x.h is h]
+            m.stop = m.work + WORK_EACH
             for x in self.search.place(h, f, True):
                 if not any(x.w.at & y.w.at for y in have):
                     x.kind = "second copy"
                     hits.append(x)
+            self.cut_short += m.work > m.stop
         return self.pick(hits)
 
     @staticmethod
@@ -1710,11 +1728,12 @@ class Finder:
 
     def df(self, h, stop=400):
         """In how many functions of the image the candidate's code is found (itself left out)."""
-        n = 0
+        n, m = 0, self.search.m
         self.search.prepare(h)
         for va, fs in self.ix.feat.items():
             if va == h.va or not self.search.possible(h, fs, 0.8):
                 continue
+            m.stop = m.work + WORK_EACH
             n += bool(self.search.place(h, self.ix.slim(va)))
             if n >= stop:
                 break
@@ -1866,6 +1885,10 @@ def show_rows(rows, caller, finder, verbose=False):
                   (" and %d more" % (len(rest) - 5) if len(rest) > 5 else ""))
         if r.get("draft"):
             print("    draft: " + r["draft"])
+    if finder.limited:
+        print("\nLIMIT: the search stopped after %d of %d possible candidates (%d steps)" % (finder.limited + (WORK_LIMIT,)))
+    if finder.cut_short:
+        print("\nLIMIT: %d candidate(s) not tried at every place (%d steps each)" % (finder.cut_short, WORK_EACH))
     print("\n%d candidates searched, %d more left out as too generic (they would match by chance)" %
           (finder.considered - finder.generic, finder.generic))
 
@@ -1968,7 +1991,7 @@ def main(argv):
         draft = load_draft(a.draft, a.func or (row and row[2]) or "", ix.img.arch) if a.draft else None
         c, rows = one(va, a.size or row[1], row[2] if row else "", draft)
         if a.json:
-            print(json.dumps(dict(va="%x" % va, hits=rows, generic=fd.generic, searched=fd.considered - fd.generic)))
+            print(json.dumps(dict(va="%x" % va, hits=rows, limited=fd.limited, cut_short=fd.cut_short, generic=fd.generic, searched=fd.considered - fd.generic)))
         else:
             show_rows(rows, c, fd, a.v)
         return 0
@@ -1988,7 +2011,7 @@ def main(argv):
                 f.write(json.dumps(dict(va="%08x" % va, error="%s: %s" % (type(e).__name__, e))) + "\n")
                 continue
             n += len(rows)
-            f.write(json.dumps(dict(va="%08x" % va, name=row[2], size=row[1], hits=rows)) + "\n")
+            f.write(json.dumps(dict(va="%08x" % va, name=row[2], size=row[1], limited=fd.limited, cut_short=fd.cut_short, hits=rows)) + "\n")
             f.flush()
     print("%s: %d hits in %d functions; %d candidates searched, %d too generic" % (a.out, n, len(vas), fd.considered - fd.generic, fd.generic))
     return 0
