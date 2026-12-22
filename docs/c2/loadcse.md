@@ -42,6 +42,9 @@ stores and RMWs of `[reg+92]` per function; result in `cons/table.txt`). Regress
    into a local (`Q* q = p->q;`) or drop the reference/pointer alias (`rwsweep --families unalias`). To get
    `op [m], y` where ours has load/op/store: make the old value's other read go through another spelling (R3) so it
    is not CSE'd with the RMW's read.
+7. **One field compared several times in memory with nothing in between (`cmp [eax+32], 112`, then 127, 144, 351), or a
+   whole chain `t->src->next->sym->num` walked again for each compare, is an accessor function with an `__assume` in
+   it** (an assertion macro in a release build), called once per read. No `volatile`, no profile, no size rule: §9.
 
 ## 1. Where it is decided
 
@@ -341,3 +344,76 @@ For a decompiler: two RMW instructions on one location with a constant AND mask 
 `m = (m & c) | y` on 17.00, and on 17.00 a `p->q->m` update after a test of it is one load (no need for the 14.00
 local-pointer spelling).
 
+## 9. Accessors with `__assume`, or with the kind checked again: reads that stay apart
+
+Asked by MSVC-2012-Decomp (2026-12-21): c2.dll 17.00 compares one register number four times in memory where every
+plain spelling gives one load, in functions built for speed and for size, trained and untrained, hot and cold. Probe:
+tests/data/assumecse/assume.cpp, tests/probes/assumecse.py (17.00 x86 code, 15.00, 14.00; /O2 and /O1). Addresses are
+the x86-code c2 17.00.61030's (base 50d60000). **[M]** measured, **[C]** code or trace, **[I]** inferred.
+
+```cpp
+static __forceinline SYM* Sym(T* p) { __assume(p != 0); return p->sym; }
+if (d->kind == 1 && ((Sym(d)->num >= 0x70 && Sym(d)->num <= 0x7f) || (Sym(d)->num >= 0x90 && Sym(d)->num <= 0x15f)))
+//  mov eax,[d+40] / cmp [eax+32],112 / cmp [eax+32],127 / cmp [eax+32],144 / cmp [eax+32],351
+```
+
+| how the field is read (four compares) | compares in memory / loads of `sym`, argument a variable | argument itself a load (`t->src->next`) |
+|---|---|---|
+| `x->sym->num`, a macro; an accessor without `__assume`; `if (!p) __assume(0);` | 0 / 1 (one load of `num`) | 0 / 1 |
+| **accessor with `__assume(p != 0)`** | **4 / 1** | **4 / 4, and `next` loaded for every read** |
+| accessor `return p->kind == 1 ? p->sym : 0;` | 4 / 1 (14.00 and 15.00 at /O1: 0) | 4 / 3 to 4, the kind tested again |
+| `volatile` field | 4 / 4 | 4 / 4 |
+
+17.00 x64 code gives the first two rows as well (argument a variable; /O2); on 13.10 the accessor gives two loads of `num`, not four. **[M]**
+
+**"The first load is shared, the deeper ones are not" is not a CSE rule. [M]** With every `cse` site of the plain spelling
+forced off, `d->sym->num` still loads `sym` once: the reload into the register that still holds it is deleted after
+allocation. In a longer chain the register is overwritten (`mov eax,[eax+4]; mov eax,[eax+40]`), so nothing can be
+deleted. GlobalOptimize merged none of these reads, in either shape.
+
+**Why (1): an `__assume` ends the single-use copies before it. [C trace, patch]** The inlined accessor's result is a
+named variable, one per call (`s2 <- [d+40]`, `s3 <- [d+40]`). GoptSingleUseCopyProp (50e11d10) folds each into its one
+use; then all addresses are the same expression and get one value number. Its loop at 50e12697 marks every pending copy whose source is a
+single-definition temp as staying (+0x25 = 0xb), also one already marked to fold (0xa). It runs for tuples of kind
+0x14 except opcodes 0x5c0 and 0x5a8 (test at 50e1267d), and OPASSUME, 0x5be, is not excepted. So each `__assume` keeps
+all accessor results before it as variables, and only those after the last one fold. In sweep 2 the addresses are
+`s2 + 32` and `t131 + 32`; c2 does not put a hash temp in a named variable's place (GoptFindCopyValue, read in 14.00), so CSE never
+sees two equal loads. The `__assume` may be about anything (`z2_other`), and one after the last read is enough.
+*Proof:* with that one byte changed in a private copy of c2 (0x5c0 to 0x5be), every case above whose argument is a variable is one load again.
+
+**Why (2): the accessor's parameter. [C trace]** When the argument is a load, the parameter is used twice, by the
+`__assume` and by the read, so it is never a single-use copy: each call keeps its own `s <- t130`, and everything read
+through it hangs on another name. The change above does not merge these. An argument that is a variable is copied through.
+
+**Why (3), the `? :` form: a copy that is entered but not recorded. [C trace, patch]** `p = kind == 1 ? sym : 0` is a
+variable with two definitions until sweep 2 removes the second kind test. At `t78 <- t134` GoptRehashValue (50dfc0a0)
+notes that what was computed from t134 is available from t78 and enters `t139 <- t152` with HshEnterAssign(t, **0**)
+(50dfc2e0). The real copy, made one instruction later, calls HshEnterAssign(t, 1), which finds the entry and so never
+puts it on t139's list of copies (that happens only when an entry is made). GoptFindCopyValue walks that list, finds nothing,
+and the load through t139 keeps its own number. *Proof:* `mov dl, 1` at 50dfc2e0 gives one load. The first level above
+the copy does merge, so a field at offset 0 (no address add) is one load. **[M]** 14.00 has the same code (hash.c
+HshEnterAssign, globopt.c GoptRehashValue).
+
+**What the profile does. [M]** Nothing to the reads. A real /LTCG:PGO build with the `__assume` accessor gives the
+original's hot shape: `mov eax,[ecx+40]; cmp [eax+32],127; jbe far; cmp 144; jb; cmp 351; ja`, with the 112 test in the far
+block. The compares are reordered because the reads are not volatile; with `volatile` they are not.
+
+**On the two functions of c2.dll. [M]**
+
+- LgoMakeFullRegMov (0x101a7da0, 156 + 126 bytes, 85% before): **byte-exact** with accessors for `->next`, `->sym` and
+  the kind (`unsigned char kind = t->kind; if (kind != 1) return 0; return kind;` gives `mov al / cmp al, 1`), and
+  `RemoveSrc(t, t->src)` in `case 0x33f` and `default` (the draft had `->next` there). Forced: the block order, one
+  register, and Remove's unread argument (`conv`). No `cse` line. Unforced it is 96%.
+- LgoEvaluateZero (0x1006d150): with `IS_XMM` reading through one such accessor and only the `counts` and `frame` lines, the
+  code is **the same bytes** as with the 184 `cse` lines; the project's closeness goes from 91 to 96%. No directive is
+  needed, so none was added.
+
+**Ruled out as causes. [M]** Cold blocks and cold-block splitting (hot tests have it too, and so do untrained functions); a
+limit on function size (282 bytes is enough); NColor's size or speed flag; `volatile` in the source; the profile. Not
+examined: a plain `inline` accessor inlined by the /LTCG inliner instead of `__forceinline`. That c2's own source has
+such accessors is **[I]**: only the code they give is known.
+
+**How far it may reach. [M]** A scan of c2.dll finds 3,165 loads that repeat an earlier load of the same block with no store or
+call in between, in 1,398 of its functions and cold parts, trained or not. Only 160 of them are in the 4,669 functions the project has
+exact, forced or layout. The scan does not say why each is there, but in an open function a repeated load is worth
+an accessor with `__assume` before `volatile`, `_ReadWriteBarrier()` or `cse .. off`.

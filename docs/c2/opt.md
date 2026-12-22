@@ -514,6 +514,9 @@ unless `GoptCantCse` 10b518f0 objects (side effects) or the tuple is marked too 
 **Which reads have the same value number** (alias variables, dereferences of loaded pointers, the PAS index in the
 hash compare) and when `x op= y` becomes one instruction: docs/c2/loadcse.md, with `tools/loadcse.py`.
 
+**An `__assume` between two reads can keep them apart** although it computes nothing: it stops GoptSingleUseCopyProp
+from folding the variables before it (rule 11's `OPASSUME`; loadcse.md 9). **[C trace, patch]**
+
 ## 5. What kills a memory value
 
 The kill rules come from the alias ("points-at") sets built by interf.obj (`ItfBuildInterference` 10b73430) and

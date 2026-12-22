@@ -366,6 +366,8 @@ From `docs/c2/frontend.md`, `immcand.md`, `symkeys.md` and `x87.md`; each is an 
 - A same-unit callee that only reads through a pointer parameter (`calleesum`).
 - `delete p; p = 0;` inside or outside `if (p)` (`--families guard`).
 - Redundant parentheses on float expressions (`--families paren`).
+- `__assume(p != 0)` in an inline accessor (an assertion in a release build): every read through it stays its own load, so
+  one field is compared again and again in memory, or a whole pointer chain is walked again (docs/c2/loadcse.md 9).
 - A class temporary in a folded `&&`/`||` arm leaves a zeroing store to a hidden flag (frontend_il.md addendum).
 - A narrow constant stored through the other signedness stops sharing a constant candidate (`--families const`).
 - A dead mention (`(void)y;`) or first-mention order changes record numbers and reload order.
