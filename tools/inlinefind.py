@@ -1146,6 +1146,8 @@ class Search:
 
     def starts(self, h, hb, f):
         """The blocks of f where the candidate's block hb could lie."""
+        if "open" in f.segs:                               # our draft: it names its callees, the tokens hold addresses
+            return sorted(f.blocks)
         need, evs, kind = h.need[hb]
         ev, _v, t, _c = h.seg(hb)
         need = {x for x in need if x[0] != "cmp" or x[1] not in (0,)}
@@ -1204,7 +1206,7 @@ class Search:
         heads, walks = h.heads(), []
         lo_r, lo_e = (self.second_ratio, self.second_evidence) if second else (self.min_ratio, self.min_evidence)
         slack = math.log2(max(1, len(f.blocks)))
-        want = [(x, self.m.bits(*x)) for x in h.feats if x[0] != "off"] if h.fbits >= 4 else []
+        want = [(x, self.m.bits(*x)) for x in h.feats if x[0] != "off"] if h.fbits >= 4 and "open" not in f.segs else []
         least = (0.6 if not second else 0.4) * h.fbits
         for hb in heads:
             if hb != heads[0]:
@@ -1871,6 +1873,7 @@ def listing_insns(path, func, arch):
 def draft_state(finder, hits, draft):
     """{helper: text} what the draft has of each reported candidate."""
     f, calls, _n = draft
+    f.segs["open"] = True
     out = {}
     for x in hits:
         h = x.h

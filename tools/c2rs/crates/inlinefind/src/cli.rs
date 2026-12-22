@@ -663,6 +663,7 @@ fn draft_state(sh: &Shared, ar: &mut Arena, hits: &[Hit], d: &Draft) -> HashMap<
     let lim = Limits { evidence: 6.0, ratio: 0.75, second_evidence: 6.0, second_ratio: 0.5 };
     let mut m = Matcher::new(&sh.ix.tables.stats, Some(&sh.ix.img), &sh.names, &sh.data);
     let mut t = Target::new(&d.slim);
+    t.open = true;
     for x in hits {
         if out.contains_key(&x.h) {
             continue;

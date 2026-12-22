@@ -48,6 +48,10 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
   `tools/ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` (whatif and the il* commands are Python only).
   tests/trace_rs_diff.py and tests/ncolsim_rs_diff.py diff them (`trace_ncolsim_rs_tests` runs their `--quick`
   subsets); docs/c2/tracer.md "Rust: the trace reader", docs/c2/ncolor.md section 14.
+- `c2scope inlinefind-dump` prints what `crates/inlinefind` computes; tests/inlinefind_rs_diff.py holds it against
+  tools/codeflow.py and judge.py: random expressions, opcodes, cases, objects, an image and its index (`image EXE LIST`
+  takes any image; Mount & Blade's 4,080 functions in about 20 s). A change to codeflow.py or to judge.py's
+  constructors has to be made in the crate too.
 - Without a build, or with `C2SCOPE_PY=1`, both use their Python code. The outputs are the same:
   `tests/symkeys_rs_diff.py` (every command, fixtures or `--export FILE --c2 BUILD`) and
   `tests/x64metrics_rs_diff.py` diff the two; tests/run_tests.py runs both (`symkeys17_rs_tests`).

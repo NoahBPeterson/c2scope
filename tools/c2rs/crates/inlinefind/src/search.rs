@@ -61,6 +61,8 @@ pub struct Target<'a> {
     own: HashMap<u32, Rc<HashSet<Feature>>>,
     region: HashMap<(u32, u32), Rc<HashSet<Feature>>>,
     pub slack: f64,
+    /// a draft: it names its callees where the candidates' tokens hold addresses, so a candidate is tried everywhere
+    pub open: bool,
 }
 
 struct SegTok {
@@ -104,7 +106,7 @@ fn near(set: &mut HashSet<Feature>) {
 impl<'a> Target<'a> {
     pub fn new(f: &'a Slim) -> Target<'a> {
         let slack = (f.blocks.len().max(1) as f64).log2();
-        Target { f, tok: HashMap::new(), ix: None, own: HashMap::new(), region: HashMap::new(), slack }
+        Target { f, tok: HashMap::new(), ix: None, own: HashMap::new(), region: HashMap::new(), slack, open: false }
     }
 
     fn tokens(&mut self, ar: &Arena, b: u32) -> Rc<SegTok> {
@@ -1322,6 +1324,11 @@ impl Matcher<'_> {
 
     /// The blocks of f where the candidate's block hb could lie.
     fn starts(&mut self, ar: &Arena, h: &Helper, hb: u32, f: &mut Target) -> Vec<u32> {
+        if f.open {
+            let mut all: Vec<u32> = f.f.blocks.iter().map(|b| b.start).collect();
+            all.sort_unstable();
+            return all;
+        }
         f.index(ar);
         let Some(ix) = f.ix.as_ref() else { return vec![] };
         let need = &h.need[&hb];
@@ -1371,7 +1378,7 @@ impl Matcher<'_> {
     pub fn place(&mut self, ar: &mut Arena, h: &Helper, no: usize, f: &mut Target, second: bool, lim: &Limits) -> Vec<Hit> {
         let (lo_r, lo_e) = if second { (lim.second_ratio, lim.second_evidence) } else { (lim.ratio, lim.evidence) };
         let want: Vec<(Feature, f64)> =
-            if h.fbits >= 4.0 { h.feats.iter().filter(|x| x.ctx != Ctx::Off).map(|x| (*x, self.bits(*x))).collect() } else { vec![] };
+            if h.fbits >= 4.0 && !f.open { h.feats.iter().filter(|x| x.ctx != Ctx::Off).map(|x| (*x, self.bits(*x))).collect() } else { vec![] };
         let least = if second { 0.4 } else { 0.6 } * h.fbits;
         let mut walks: Vec<Walk> = vec![];
         for (n, &hb) in h.heads.iter().enumerate() {
