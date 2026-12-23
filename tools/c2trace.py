@@ -4979,6 +4979,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
 static struct { int n, mode, al, rel, was; char func[FNMAX]; char own[64]; } daldir[256];   /* mode: 0 off, 1 on, 2 pad;
                                                       * al: on was given at point 8's exit (checked at point 5); rel:
                                                       * 1 pad+callee, 2 pad-callee, was: the node's own bit (point 3) */
+static DWORD cvalfunc;   /* the function in which force_conv17 found a call to an `align` callee */
 static int ndaldir, dalpoint[MAXHOOK], dalcur = -1, dalhint;
 static DWORD dalold, dalfunc;   /* point 3: the FUNC whose stack alignment it set, and the value it had */
 static DWORD dalv[8], dalnode[0x110 / 4];   /* dalnode: a call-graph node with only the relies bit set (point 6) */
@@ -5154,7 +5155,12 @@ static void force_frame(int pt, Regs *r) {
     if (pt >= 3) {                                    /* `pad`: what the call-graph node's bit does */
         sym = pt == 7 || pt == 10 ? func : rd(func);  /* points 7 and 10 have the SYM */
         if ((q = dalfindsym(sym, fn, sizeof fn)) < 0) return;
-        if (daldir[q].mode != 2) { if (!v17) dalonoff(pt, q, fn, func, sym, r); return; }   /* 14.00 / 15.00 on, off */
+        if (daldir[q].mode != 2) {                    /* 14.00 / 15.00 on, off */
+            if (!v17) dalonoff(pt, q, fn, func, sym, r);
+            else if (pt == 3 && daldir[q].mode == 1 && func == cvalfunc)   /* a `conv CALLEE align` line found a call: */
+                *(DWORD *)(func + dal.align) = 8;     /* the call graph's hint gives Lower the 8 this early, point 1 is late */
+            return;
+        }
         if (pt > 7) return;                           /* points 9, 10: on / off only */
         node = sym ? rd(sym + dal.node) : 0;
         rel = daldir[q].rel;
@@ -5453,10 +5459,20 @@ static InThr *inme(int alloc) {                    /* the calling thread's state
  * cl 17.00 (cfg: fconv <hook id> 3 <MscRemoveDeadArgument> <arg op> <arg op 2> <record offset>) has no register map: what
  * is left is `dead=K` (c2's own MscRemoveDeadArgument is called for each such argument) and, on x86, `sse`: floating
  * parameters 0..3 in xmm0..3 and the result in xmm0 (symbol +0x91 bit 4 behind attribute +0x3b bit 15, which /LTCG sets
- * for a callee it compiles itself; MdmUseSseCallingConvention). */
+ * for a callee it compiles itself; MdmUseSseCallingConvention).
+ * `align` (17.00 x86): the callee is padded (`frame FUNC align pad` in its own compile), so each call to it needs an
+ * aligned stack. For such a callee the whole-program link sets 0x400000 in its call-graph node and 0x200000 in each
+ * caller's; Lower runs MdmAlignCallTree on a function with 0x200000, and at a call nested in another call's arguments
+ * MdmAlignCall (fastcall: the call, the bytes pushed so far) puts `sub esp, N` / `add esp, N` (`push ecx` / `pop ecx`)
+ * around the call when those bytes are not a multiple of FUNC+0x4c. An external has no node, so the node test cannot be
+ * answered yes: MscRemoveDeadArguments' entry sets the caller's own bit, and at MdmAlignCall's entry (point 5) c2's
+ * routine for the two instructions is called as MdmAlignCall does, and the byte count goes up by N. MdmAlignCall then
+ * finds nothing left to align. It has no effect when FUNC+0x4c is 4, as in a function that is neither padded nor
+ * aligned itself. The cfg: fconv <hook id> 5 <that routine> <the call's symbol: routine> <tls: FUNC> <node: flags>
+ * <the bit>. */
 #define MAXCV 256
-typedef struct { char func[FNMAX]; DWORD b4, bc; int hasb4, hasbc, sse, n, hits; } CVDir;
-static DWORD cv17[4];
+typedef struct { char func[FNMAX]; DWORD b4, bc; int hasb4, hasbc, sse, al, n, hits; } CVDir;
+static DWORD cv17[4], cval[6];   /* cval: `align` (point 5) */
 static CVDir cvdir[MAXCV]; static int ncvdir, cvpoint[MAXHOOK];   /* 1 MscRemoveDeadArguments, 2 EncProcessSymbols */
 static const char *cvreg[8] = { "-", "eax", "ecx", "edx", "esi", "edi", "ebp", "ebx" };   /* MdmFlexParamMap order */
 static void cvload(char *line, int n) {
@@ -5472,6 +5488,7 @@ static void cvload(char *line, int n) {
         } else if (!strcmp(w, "flex")) {           /* the map valid with no register: every parameter on the stack */
             d->b4 |= 1; d->hasb4 = 1;
         } else if (!strcmp(w, "sse")) { d->sse = 1;
+        } else if (!strcmp(w, "align")) { d->al = 1;
         } else if (!strncmp(w, "dead=", 5)) {
             for (q = w + 5; *q; ) {
                 k = strtol(q, &q, 10);
@@ -5483,7 +5500,8 @@ static void cvload(char *line, int n) {
     }
     if (cv17[0] ? d->hasb4 : d->sse) { out("# c2force %d bad (conv: %s)\n", n, cv17[0] ? "cl 17.00 has no register "
                                            "conventions: dead=K and sse only" : "sse is cl 17.00's"); return; }
-    if (!d->hasb4 && !d->hasbc && !d->sse) { out("# c2force %d bad (conv: nothing to force)\n", n); return; }
+    if (d->al && !cval[0]) { out("# c2force %d bad (conv: align is not ported to this build: 17.00 x86 only)\n", n); return; }
+    if (!d->hasb4 && !d->hasbc && !d->sse && !d->al) { out("# c2force %d bad (conv: nothing to force)\n", n); return; }
     ncvdir++;
 }
 /* A callee defined in another module has a short record (the class byte says 4, but +0xb4 / +0xbc are past its end:
@@ -5523,12 +5541,40 @@ static void force_convend17(void) {               /* cl 17.00: EncProcessSymbols
     for (z = 0; z < ncvcopy; z++) free(cvcopy[z].copy);
     ncvcopy = 0;
 }
+static int cvcallee(DWORD sym, CVDir *d) {        /* is the line's callee this symbol? */
+    char nm[FNMAX];
+    return sym && rb(sym + 0x34) == 4 && rstr(rd(sym + 4), nm, sizeof nm) &&
+           (!strcmp(d->func, nm) || (nm[0] == '_' && !strcmp(d->func, nm + 1)));
+}
+static void force_convalign(Regs *r) {            /* cl 17.00 x86, MdmAlignCall's entry: the call, the bytes pushed */
+    typedef DWORD (__fastcall *Fc1)(DWORD); typedef void (__fastcall *Fc2)(DWORD, DWORD);
+    DWORD tls = tlsblock(), func = tls ? rd(tls + cval[2]) : 0, sym, n, u, t, v; int q, k;
+    if (!func || !r->ecx || !(n = (rd(func + 0x4c) - 1) & r->edx) || !rd(r->ecx + 0x30)) return;
+    for (sym = 0, q = 0; q < ncvdir; q++) {
+        if (!cvdir[q].al) continue;
+        if (!sym && !(sym = ((Fc1)(cval[1] + delta))(rd(r->ecx + 0x30)))) return;
+        if (!cvcallee(sym, &cvdir[q])) continue;
+        ((Fc2)(cval[0] + delta))(r->ecx, n);
+        r->edx += n;
+        for (u = rd(r->ecx + 0x30), k = 0; u && k < 64; u = rd(u + 4), k++) {   /* the temporary's use: see above */
+            if (!((1u << rb(u + 0xc)) & 6) || !(t = rd(rd(u + 0x24) + 0x18)) || rd(t + 8) != 0x32) continue;
+            for (v = rd(t + 0x34); v && rd(v + 4); v = rd(v + 4))
+                if (rd(rd(v + 4) + 0x24) == rd(u + 0x24)) {
+                    ((Fc2)(cval[5] + delta))(r->ecx, u);
+                    *(DWORD *)(v + 4) = rd(rd(v + 4) + 4);
+                    *(DWORD *)(rd(u + 0x24) + 0x18) = 0;
+                    return;
+                }
+        }
+        return;
+    }
+}
 static void force_conv17(Regs *r) {               /* cl 17.00: MscRemoveDeadArguments' entry, FUNC in ecx */
     DWORD t, a, sym, df; char nm[FNMAX]; int q, k, steps = 0, cut;
     fload();
     if (!r->ecx || !ncvdir) return;
     if (ncvcopy) force_convend17();
-    cvfunc = r->ecx;
+    cvfunc = r->ecx; cvalfunc = 0;
     for (t = rd(rd(rd(r->ecx + 8)) + 0x1c); t && steps < 1000000; t = rd(t + 4), steps++) {
         if (rb(t + 0xc) != 0xe || !(a = rd(t + 0x30)) || rb(a + 0xc) != 4 || !(sym = rd(a + 0x24))) continue;
         if (rb(sym + 0x34) != 4 || !rstr(rd(sym + 4), nm, sizeof nm)) continue;
@@ -5557,8 +5603,18 @@ static void force_conv17(Regs *r) {               /* cl 17.00: MscRemoveDeadArgu
                 }
                 *(DWORD *)(rd(t + 0x30) + 0x24) = (DWORD)cvcopy[z].copy;
             }
+            if (d->al) {
+                DWORD node = rd(rd(r->ecx) + 0x5c);
+                if (!node) {
+                    if (!d->hits++) out("# c2force %d refused conv %s align: the caller has no call-graph node\n", d->n, nm);
+                    continue;
+                }
+                *(DWORD *)(node + cval[3]) |= cval[4];
+                cvalfunc = r->ecx;
+            }
             if (d->hasbc && !cut && !d->sse) out("# c2force %d refused conv %s: the call has no such argument\n", d->n, nm);
-            else if (!d->hits++) out("# c2force %d applied conv %s%s dead %d\n", d->n, nm, d->sse ? " sse" : "", cut);
+            else if (!d->hits++) out("# c2force %d applied conv %s%s%s dead %d\n", d->n, nm, d->sse ? " sse" : "",
+                                     d->al ? " align" : "", cut);
         }
     }
 }
@@ -6531,7 +6587,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
     if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
     if (i == FDHOOK) { force_dest(r, stk); return; }   /* c2force the two-address destination (T35 M3c) */
     if (i == FWPRE) { fwmark = 1; return; }
-    if (cvpoint[i]) { if (cvpoint[i] == 4) force_convend17(); else if (cvpoint[i] == 3) force_conv17(r); else if (cvpoint[i] == 2) force_convend(); else force_conv(r, stk); return; }   /* T41 */
+    if (cvpoint[i]) { if (cvpoint[i] == 5) force_convalign(r); else if (cvpoint[i] == 4) force_convend17(); else if (cvpoint[i] == 3) force_conv17(r); else if (cvpoint[i] == 2) force_convend(); else force_conv(r, stk); return; }   /* T41 */
     if (sppoint[i]) { if (sppoint[i] == 1) force_speed(r, stk); else force_speednc(sppoint[i] - 1); return; }   /* size or speed */
     if (cnpoint[i]) { force_counts(i, r, stk); return; }        /* c2force profile counts */
     if (dalpoint[i] == 8) {                            /* c2force frame alignment on / off (14.00, 15.00): the
@@ -7085,9 +7141,10 @@ static void install(BYTE *base) {
                 if (floc(l2, &ffcls)) { FFCOLOR = 1; FFCLSBASE = cb; } else FFHOOKID = -1;
             }
         } else if (!strcmp(a, "fconv")) {          /* c2force callee conventions (T41) */
-            int id, q, pt = 1; DWORD x[4] = {0};
-            if (sscanf(line, "fconv %d %d %lx %lx %lx %lx", &id, &pt, x, x + 1, x + 2, x + 3) >= 1) {
+            int id, q, pt = 1; DWORD x[6] = {0};
+            if (sscanf(line, "fconv %d %d %lx %lx %lx %lx %lx %lx", &id, &pt, x, x + 1, x + 2, x + 3, x + 4, x + 5) >= 1) {
                 if (pt == 3) memcpy(cv17, x, sizeof cv17);
+                if (pt == 5) memcpy(cval, x, sizeof cval);
                 for (q = 0; q < nhooks; q++)
                     if (hooks[q].id == id) cvpoint[q] = pt;
             }
@@ -8440,6 +8497,9 @@ def force_hooks(img, hooks, fhooks, ff):
         if isinstance(cp, list):            # cl 17.00: MscRemoveDeadArguments' entry alone
             fhooks = fhooks + [dict(parse_hook(img, cp[0]), fconv="3 " + " ".join(cp[1:5]))] + [
                 dict(parse_hook(img, x), fconv=4) for x in cp[5:]]          # x86: EncProcessSymbols (`sse` put back)
+            al = force_point("conv_align")  # x86: MdmAlignCall's entry, only with an `align` line
+            if al and re.search(r"(?m)^\s*conv\s+\S+\s.*\balign\b", open(ff, errors="replace").read()):
+                fhooks = fhooks + [dict(parse_hook(img, al[0]), fconv="5 " + " ".join(al[1:]))]
         else:
             ch, eh = parse_hook(img, cp["entry"]), parse_hook(img, cp["end"])
             ch["fconv"], eh["fconv"] = 1, 2

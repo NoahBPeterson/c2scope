@@ -7,7 +7,7 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
                   [--asm-vs ORIG.txt] [--run DRIVER.c[pp]] [--write-directives FILE] [--keep DIR] [--json FILE] [-- <cl args>]
   --force reg:VAR=REG slot:VAR=OFF corder:A<B cwidth:VAR=N csplit:VAR cjoin:A=B prio:VAR=first|last|N spill:VAR
           unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
-          ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse
+          ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse|align
           recalc:VAR=on|off (a region rebuilt at its uses or kept in its register; VAR may be a constant, k0, k0x54d)
           recalcload:VAR[#k|@POS]=on|off (a spilled value's load rebuilt from its definition, or loaded; x86)
           what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]' (x86: speed:on,ncolor=off,
@@ -80,7 +80,7 @@ def line_of(text, f):
         a, eq, b = arg.rpartition("=")
         if eq and a and b:
             return "%s %s %s %s" % (kind, f, a, b)
-    if kind == "conv" and "=" in arg:                  # conv:CALLEE=dead=K[,K..] | conv:CALLEE=sse (every call to it)
+    if kind == "conv" and "=" in arg:                  # conv:CALLEE=dead=K[,K..] | conv:CALLEE=sse | =align (every call to it)
         return "conv %s %s" % tuple(arg.split("=", 1))
     if kind == "sswap" and "=" in arg:
         return "sswap %s %s %s" % ((f,) + tuple(arg.split("=", 1)))
@@ -535,6 +535,8 @@ def points():
         out.update({"shrinkwrap_" + k: f["shrinkwrap"][k] for k in ("prolog", "gate", "locs")})
     if len(f["conv"]) > 5:
         out["convend"] = f["conv"][5]
+    if f.get("conv_align"):
+        out["convalign"] = f["conv_align"][0]
     out.update({"flow_" + k: v[0] for k, v in f["flow"].items()})
     out.update({"inline_" + k: f["inline"][k] for k in ("top", "sict", "icgd", "cc", "nodeat") if f["inline"].get(k)})
     out.update({"counts_%d" % p[1]: p[0] for p in f.get("counts", {}).get("points", [])})
