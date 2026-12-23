@@ -175,6 +175,48 @@ class MsvcPortabilityTests(unittest.TestCase):
                 msvc.run_no_uac_virt(["cl.exe"])
         self.assertTrue(killed)
 
+    @unittest.skipIf(os.name == "nt", "fcntl is POSIX")
+    def test_ensure_wine_recovers_a_prefix_whose_server_is_gone(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td) / "wineprefix"
+            prefix.mkdir()
+            with mock.patch.object(msvc, "NATIVE", False), mock.patch.object(msvc, "PREFIX", prefix), \
+                 mock.patch.object(msvc, "KEEP", True), \
+                 mock.patch.object(msvc, "server_alive", return_value=False), \
+                 mock.patch.object(msvc, "recover_wine", side_effect=lambda e: calls.append("recover")), \
+                 mock.patch.object(msvc, "start_keeper", side_effect=lambda e: calls.append("keeper")), \
+                 mock.patch.dict(os.environ, {"MSVC_ENSURE_WINE": "1"}):
+                msvc.ensure_wine({})
+        self.assertEqual(calls, ["recover", "keeper"])
+
+    def test_run_retries_once_after_a_stale_server_port(self):
+        resets, runs = [], []
+
+        class R:
+            def __init__(self, rc):
+                self.returncode = rc
+
+        def fake_run(cmd, **kw):
+            runs.append(cmd)
+            if len(runs) == 1:
+                kw["stdout"].write(b"wine: cannot find the server port: 0x0000044e\n")
+                return R(1)
+            kw["stdout"].write(b"ok\n")
+            return R(0)
+
+        with mock.patch.object(msvc, "NATIVE", False), \
+             mock.patch.object(msvc, "run_remote", return_value=None), \
+             mock.patch.object(msvc, "env", return_value={}), \
+             mock.patch.object(msvc, "ensure_wine", side_effect=lambda e, reset=False: resets.append(reset)), \
+             mock.patch.object(msvc, "tc", return_value=Path("cl.exe")), \
+             mock.patch.object(msvc, "convert", side_effect=lambda a: a), \
+             mock.patch.object(subprocess, "run", side_effect=fake_run):
+            rc, text = msvc.run("cl", ["/c", "x.c"], capture=True)
+        self.assertEqual((rc, text), (0, "ok\n"))
+        self.assertEqual(resets, [False, True])
+        self.assertEqual(len(runs), 2)
+
     def test_c2trace_uses_dynamic_add_vectored_exception_handler(self):
         src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "c2trace.py")
         with open(src_path, "r", encoding="utf-8") as f:

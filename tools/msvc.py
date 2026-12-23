@@ -185,13 +185,18 @@ def run_no_uac_virt(cmd, env=None, stdout=None, stderr=subprocess.STDOUT, timeou
             raise
 
 
-def server_alive():
-    """True if the prefix's wineserver accepts connections (its socket is /tmp/.wine-<uid>/server-<dev>-<ino>/socket)."""
-    import socket
+def server_dir():
+    """The prefix's wineserver directory: /tmp/.wine-<uid>/server-<dev>-<ino> (keyed by the prefix directory itself)."""
     st = PREFIX.stat()
+    return "/tmp/.wine-%d/server-%x-%x" % (os.getuid(), st.st_dev, st.st_ino)
+
+
+def server_alive():
+    """True if the prefix's wineserver accepts connections (its socket is server_dir()/socket)."""
+    import socket
     s = socket.socket(socket.AF_UNIX)
     try:
-        s.connect("/tmp/.wine-%d/server-%x-%x/socket" % (os.getuid(), st.st_dev, st.st_ino))
+        s.connect(server_dir() + "/socket")
         return True
     except OSError:
         return False
@@ -234,13 +239,71 @@ def start_keeper(e):
     KEEPER.write_text(str(p.pid))
 
 
-def ensure_wine(e):
+def stop_keeper():
+    """End this prefix's keeper and drop its pid file.
+
+    A keeper can outlive its wineserver (the server died or was killed under it): it then holds no server, and a new
+    one would be started beside it. Its pid is only signalled when it still looks like the keeper (a pid can be
+    reused after the keeper died)."""
+    pid = keeper_pid()
+    if pid:
+        cmd = ""
+        try:
+            if os.path.isdir("/proc"):
+                cmd = open("/proc/%d/cmdline" % pid, "rb").read().replace(b"\0", b" ").decode("latin-1")
+            else:
+                cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+        except OSError:
+            pass
+        if any(w in cmd.lower() for w in ("wine", "ping", "cmd")):
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+    try:
+        KEEPER.unlink()
+    except OSError:
+        pass
+
+
+def recover_wine(e):
+    """Reset a prefix whose wineserver is gone or wedged, then start a fresh one through wine.
+
+    The keeper may still be running with no server under it, and a stale server socket makes `wine` fail with
+    `cannot find the server port: 0x...` instead of starting one (2026-12-03, M&B: every traced compile failed that
+    way until VS8_PREFIX pointed at another prefix; `wine cmd /c exit` alone did not recover it, `wineserver -k`
+    first does). `wineserver -k` runs only after the first start failed, so an ordinary cold start (no server yet)
+    does not kill one another compile has just started. Caller holds the prefix lock."""
+    quiet = dict(env=e, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stop_keeper()
+
+    def start():
+        # bounded: a start that hangs (a server half-killed under it) held this lock for every later compile
+        # (2026-12-12: 26 parallel feeds stuck 12 minutes behind one `wine cmd /c exit`)
+        try:
+            return subprocess.run(["wine", "cmd", "/c", "exit"], start_new_session=True, timeout=120,
+                                  **quiet).returncode
+        except (OSError, subprocess.TimeoutExpired):
+            return -1
+    if start() == 0:
+        return
+    try:
+        subprocess.run(["wineserver", "-k"], timeout=30, **quiet)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    start()
+
+
+def ensure_wine(e, reset=False):
     """Start the prefix's wineserver if it is not running, under a lock file, and keep it resident.
 
     Without this, parallel runs from a cold start each made wine start its own server, and one of them could exit
     rc 0 with no output at all (9 parallel compiles from cold: about one in three rounds; this was the "parallel
     traces come back empty" bug). A bare `wineserver` cannot start on this install ("failed to load l_intl.nls"),
-    so the server is started through wine itself. With the server up, `start_keeper` keeps it up. Windows: nothing."""
+    so the server is started through wine itself. With the server up, `start_keeper` keeps it up. Windows: nothing.
+
+    reset: the server answered a connect but a wine client failed on it (`cannot find the server port`): kill the
+    server and the keeper and start both again."""
     if NATIVE or os.environ.get("MSVC_ENSURE_WINE") == "0":
         # (0: a wine wrapper gives each call its own prefix from a pool; a start here would wait for a busy slot
         # while holding this lock)
@@ -253,13 +316,8 @@ def ensure_wine(e):
         if not PREFIX.exists():
             PREFIX.mkdir(parents=True)
             subprocess.run(["wineboot", "-i"], start_new_session=True, **quiet)
-        if not server_alive():
-            # bounded: a start that hangs (a server half-killed under it) held this lock for every later compile
-            # (2026-12-12: 26 parallel feeds stuck 12 minutes behind one `wine cmd /c exit`)
-            try:
-                subprocess.run(["wine", "cmd", "/c", "exit"], start_new_session=True, timeout=120, **quiet)
-            except subprocess.TimeoutExpired:
-                pass
+        if reset or not server_alive():
+            recover_wine(e)
             if KEEP:
                 start_keeper(e)
         elif KEEP and not keeper_pid():
@@ -320,19 +378,26 @@ def run(tool, args, capture=False, timeout=None):
         return r[0]
     e = env()
     ensure_wine(e)
-    with tempfile.TemporaryFile() as out:
-        try:
-            cmd = ([] if NATIVE else ["wine"]) + [str(tc("VC/Bin/" + tool + ".exe"))] + convert(args)
-            if NATIVE:
-                rc = run_no_uac_virt(cmd, env=e, stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
-            else:
-                rc = subprocess.run(cmd, env=e, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    timeout=timeout).returncode
-        except subprocess.TimeoutExpired:
-            rc = -9
-            out.write(b"\nTIMEOUT: %s ran over %d s\n" % (tool.encode(), timeout))
-        out.seek(0)
-        text = out.read(1 << 20).decode("latin-1")     # (cl can print gigabytes: Spore 0070aed0, 16 GB in memory)
+    for attempt in (0, 1):
+        with tempfile.TemporaryFile() as out:
+            try:
+                cmd = ([] if NATIVE else ["wine"]) + [str(tc("VC/Bin/" + tool + ".exe"))] + convert(args)
+                if NATIVE:
+                    rc = run_no_uac_virt(cmd, env=e, stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
+                else:
+                    rc = subprocess.run(cmd, env=e, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                        timeout=timeout).returncode
+            except subprocess.TimeoutExpired:
+                rc = -9
+                out.write(b"\nTIMEOUT: %s ran over %d s\n" % (tool.encode(), timeout))
+            out.seek(0)
+            text = out.read(1 << 20).decode("latin-1")    # (cl can print gigabytes: Spore 0070aed0, 16 GB in memory)
+        # A stale server socket can answer a connect while wine cannot reach the server: the first client then
+        # fails with `cannot find the server port`. Reset the prefix (server and keeper) once and retry.
+        if attempt == 0 and not NATIVE and rc != 0 and "cannot find the server port" in text:
+            ensure_wine(e, reset=True)
+            continue
+        break
     if capture:
         return rc, text
     sys.stdout.write(text)
