@@ -330,8 +330,7 @@ class Run:
             return r
         if f.startswith('mm_'):
             U=lambda b:struct.unpack('<4f',b); P=lambda z:struct.pack('<4f',*[f32(q) for q in z])
-            o={'mm_add_ps':lambda p,q:p+q,'mm_sub_ps':lambda p,q:p-q,'mm_mul_ps':lambda p,q:p*q}
-            if f in o: return P([o[f](p,q) for p,q in zip(U(a[0]),U(a[1]))])
+            if f in('mm_add_ps','mm_sub_ps','mm_mul_ps'): return ilsimd.ps(f[3:6],a[0],a[1])
             if f=='mm_shuffle_ps':
                 p,q,k=U(a[0]),U(a[1]),a[2]; return P([p[k&3],p[k>>2&3],q[k>>4&3],q[k>>6&3]])
             if f=='mm_setzero_ps': return bytes(16)
@@ -794,7 +793,22 @@ def compare(ea,ei,mem,done):
     if done and len(ea)!=len(ei): raise Wrong('flow','one side goes on')
 FP=[]; SWT={}; HELP=collections.Counter()
 HELPLO=0x11e0000 if 'SporeApp' in IMG else 1<<32       # Spore's runtime library lies above this; elsewhere only the export's `helpers`
+def entry_esp(o,img):
+    """The esp to enter with. An `and esp, -16` takes 0 to 12 bytes, by where the caller's stack is; the IL's frame has it
+    taking none. Entering where that is so puts both frames at the same addresses (what a local holds before it is set
+    depends on them)."""
+    d=0
+    for i in o['ins'][:12]:
+        b=img.mem[i[0]-img.base:i[0]-img.base+6]
+        if 0x50<=b[0]<=0x57: d+=4
+        elif b[:2]==b'\x83\xec': d+=b[2]-(b[2]>>7<<8)
+        elif b[:2]==b'\x81\xec': d+=int.from_bytes(b[2:6],'little')
+        elif b[:2]==b'\x83\xe4': return 0x7E080000+d%16
+        elif i[2]=='call' or i[2][0]=='j': break
+    return 0x7E080004
 def check(o,asm,seeds=24):
+    global ESP0
+    ESP0=entry_esp(o,asm.img)
     il=IL(o); il.argty={}
     for x in il.L:
         if x['op']=='OPARG':

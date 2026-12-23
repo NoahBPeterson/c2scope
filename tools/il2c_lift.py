@@ -4970,12 +4970,13 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
                 lf.alt_variants = (getattr(lf, "alt_variants", None) or [("lib", v)]) + [("nolib", text)]
             text = v
     def last_(t):
-        # an inline-asm operand that became an array element; C has no extern "C"; 13.10's headers no _mm_cvtss_f32
+        # an inline-asm operand that became an array element; C has no extern "C"; the headers before
+        # 15.00 no _mm_cvtss_f32
         t = re.sub(r"(__asm \{ \w+ \w+ ptr )\[\(\*\([\w ]+\*\)&(\w+)\[(\d+)\]\)\]",
                    lambda m_: "%s%s[%d]" % (m_.group(1), m_.group(2), 4 * int(m_.group(3))), t)
         if flags and "/TC" in flags.split():
             t = t.replace('extern "C" ', "")
-        if "_mm_cvtss_f32(" in t and os.environ.get("C2_BUILD", "").startswith("13"):
+        if "_mm_cvtss_f32(" in t and (os.environ.get("C2_BUILD") or "14").startswith(("13", "14")):
             t = "#define _mm_cvtss_f32(v) ((v).m128_f32[0])\n" + t
         return t
     if "__asm" in text or (flags and "/TC" in flags.split()) or "_mm_cvtss" in text:

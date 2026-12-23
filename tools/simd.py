@@ -54,6 +54,7 @@ DBL2.update({"cmp%spd" % c: "cmp%s_pd" % c for c in ("eq", "lt", "le", "neq", "n
 DBIT = {"andpd": "and_pd", "andnpd": "andnot_pd", "orpd": "or_pd", "xorpd": "xor_pd"}    # (scalar abs / negation too)
 DSD = {"addsd": "add_sd", "subsd": "sub_sd", "mulsd": "mul_sd", "divsd": "div_sd", "minsd": "min_sd", "maxsd": "max_sd",
        "sqrtsd": "sqrt_sd"}                                                             # (scalar unless the web is a vector)
+DSD.update({"cmp%ssd" % c: "cmp%s_sd" % c for c in ("eq", "lt", "le", "neq", "nlt", "nle", "ord", "unord")})
 # d = f(s): (intrinsic, type written, type read, bytes read from memory)
 CVT = {"cvtps2dq": ("cvtps_epi32", I, S, 16), "cvttps2dq": ("cvttps_epi32", I, S, 16), "cvtpd2dq": ("cvtpd_epi32", I, D, 16),
        "cvttpd2dq": ("cvttpd_epi32", I, D, 16), "sqrtpd": ("sqrt_pd", D, D, 16), "cvtps2pi": ("cvtps_pi32", M, S, 8),
@@ -91,11 +92,10 @@ CASTS = {(S, I): "castps_si128", (S, D): "castps_pd", (I, S): "castsi128_ps", (I
 COMPAT = "#if _MSC_VER < 1500\n" + "".join(
     "__forceinline %s _mm_%s(%s v) { return *(%s*)&v; }\n" % (VEC[b], f, VEC[a], VEC[b]) for (a, b), f in sorted(
         CASTS.items(), key=lambda x: x[1])) + "__forceinline double _mm_cvtsd_f64(__m128d v) { return *(double*)&v; }\n#endif\n"
-# cl 14.00 (and 13.10) makes cvtps2pd / cvtpd2ps of these two, which do not keep the first operand's high part
-COMPAT_LOW = """#if _MSC_VER < 1500
-#define _mm_cvtss_sd(a, b) _mm_move_sd(a, _mm_cvtss_sd(a, b))
+# cl (13.10 to 15.00) makes cvtps2pd / cvtpd2ps of these two where the source is loaded, and those do not keep the first
+# operand's high part
+COMPAT_LOW = """#define _mm_cvtss_sd(a, b) _mm_move_sd(a, _mm_cvtss_sd(a, b))
 #define _mm_cvtsd_ss(a, b) _mm_move_ss(a, _mm_cvtsd_ss(a, b))
-#endif
 """
 
 
@@ -178,6 +178,109 @@ def mmx_x87(lf):
                 todo.append(s)
 
 
+LANE = re.compile(r"^p(?:add|sub|mull|mulh|cmpeq|cmpgt|max|min|avg|mulhu|addus?|subus?|adds|subs)(?:u|s|us)?([bwdq])$")
+
+
+def wants(i, need):
+    """the bytes of the register operands (0, 1) that decide the bytes `need` (a mask) of what the instruction leaves in
+    its destination: all of them unless the instruction works on lanes or moves them"""
+    m, o = i.mnemonic, i.operands
+    size = max([x.size for x in o if x.type == 1] or [16])
+    full = (1 << size) - 1
+    reg = o[0].type == 1
+    need &= full
+    lanes = lambda w: sum(((1 << w) - 1) << k for k in range(0, size, w) if need >> k & (1 << w) - 1)
+
+    def moved(at):                                           # byte k of the result is byte q of operand n
+        r = [0, 0]
+        for k, (n, q) in enumerate(at):
+            if need >> k & 1:
+                r[n] |= 1 << q
+        return r
+
+    if not reg:                                              # stores
+        return full, {"movlps": 0xFF, "movlpd": 0xFF, "movsd": 0xFF, "movss": 0xF, "movd": 0xF, "movhps": 0xFF00,
+                      "movhpd": 0xFF00, "movq": 0xFF}.get(m, full)
+    if m in ("movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "pand", "pandn", "por", "pxor", "andps", "andnps",
+             "orps", "xorps", "andpd", "andnpd", "orpd", "xorpd") or m == "movq" and size == 8:
+        return need, need
+    g = LANE.match(m)
+    if g:
+        w = {"b": 1, "w": 2, "d": 4, "q": 8}[g.group(1)]
+        return lanes(w), lanes(w)
+    if m[:-2] in ("add", "sub", "mul", "div", "min", "max") and m[-2:] in ("ps", "pd"):
+        w = 4 if m[-1] == "s" else 8
+        return lanes(w), lanes(w)
+    if m in ("movlps", "movlpd", "movhps", "movhpd"):        # half from memory
+        return need & (0xFF00 if m[3] == "l" else 0xFF), 0
+    if m == "cvtpi2ps":
+        return need & 0xFF00, 0xFF if need & 0xFF else 0
+    if m == "cvtps2pi" or m == "cvttps2pi":
+        return 0, 0xFF
+    if m == "movlhps":
+        return moved([(0, k) for k in range(8)] + [(1, k) for k in range(8)])
+    if m == "movhlps":
+        return moved([(1, k + 8) for k in range(8)] + [(0, k + 8) for k in range(8)])
+    if m in ("shufps", "pshufd"):
+        c = o[2].imm
+        return moved([(1 if m == "pshufd" or d > 1 else 0, (c >> 2 * d & 3) * 4 + b) for d in range(4) for b in range(4)])
+    g = re.match(r"^punpck([lh])(bw|wd|dq|qdq)$", m) or re.match(r"^unpck([lh])(ps|pd)$", m)
+    if g:
+        w = {"bw": 1, "wd": 2, "dq": 4, "qdq": 8, "ps": 4, "pd": 8}[g.group(2)]
+        h = size // 2 if g.group(1) == "h" else 0
+        return moved([(n, h + k + b) for k in range(0, size // 2, w) for n in (0, 1) for b in range(w)])
+    g = re.match(r"^ps(ll|rl|ra)([wdq])$", m)
+    if g and o[1].type == 2:
+        w, c, r = {"w": 2, "d": 4, "q": 8}[g.group(2)], min(o[1].imm & 0xFF, 64), 0
+        for k in range(size):
+            if need >> k & 1:
+                lo, b = k // w * w, 8 * (k % w)              # the bits of byte k come from these bits of its lane
+                for q in range(b - c, b - c + 8) if g.group(1) == "ll" else range(b + c, b + c + 8):
+                    if g.group(1) == "ra":
+                        q = min(q, 8 * w - 1)
+                    if 0 <= q < 8 * w:
+                        r |= 1 << lo + q // 8
+        return r, 0
+    return full, full
+
+
+def unread(lf, k, r):
+    """No byte that instruction k takes from register r decides anything: `movlps xmm0, [esi]` keeps the upper half of
+    whatever xmm0 held, `punpckhwd mm1, mm4; psrad mm1, 16` shifts mm1's old words out. (The source loads into a
+    variable it never set.)"""
+    if getattr(lf, "_wants_of", None) is not lf.reach_defs:
+        need, todo = {}, []                                  # definition -> the bytes of it that something needs
+        at = [q for q, i in enumerate(lf.ins) if any(x.type == 1 and lf.md.reg_name(x.reg)[:1] in "xm" and "mm" in
+                                                     lf.md.reg_name(x.reg) for x in i.operands)]
+        mine = set(at)
+        use, changed = {}, True
+        out = {}                                             # instruction -> the bytes needed of its result
+        for (q, x), ds in lf.reach_defs.items():             # (anything else that reads one: a ret, a call)
+            if "mm" in x and q not in mine and x in lf.regs(lf.ins[q])[0]:
+                for d in ds:
+                    if isinstance(d[0], int):
+                        out[d[0]] = 0xFFFF
+        while changed:
+            changed = False
+            for q in reversed(at):
+                i, o = lf.ins[q], lf.ins[q].operands
+                r0 = lf.md.reg_name(o[0].reg) if o[0].type == 1 else ""
+                w = wants(i, out.get(q, 0) if "mm" in r0 else 0xFFFF)
+                u = {}
+                for n in (0, 1):
+                    if n < len(o) and o[n].type == 1 and "mm" in lf.md.reg_name(o[n].reg):
+                        x = lf.md.reg_name(o[n].reg)
+                        u[x] = u.get(x, 0) | w[n]
+                use[q] = u
+                for x, b in u.items():
+                    for d in lf.reach_defs.get((q, x), ()):
+                        if isinstance(d[0], int) and b & ~out.get(d[0], 0):
+                            out[d[0]] = out.get(d[0], 0) | b
+                            changed = True
+        lf._wants_of, lf._wants = lf.reach_defs, use
+    return lf._wants.get(k, {}).get(r) == 0
+
+
 def vec_ret(lf):
     """A __m128 / __m128i / __m128d result is in xmm0, an __m64 in mm0 (cl). Nothing in the function reads the last write
     of the register, which cl does not leave behind for nothing: with a write on the way to every ret it is the
@@ -255,7 +358,9 @@ class Simd:
         v = lf.var_read(k, r)
         if self.is_vec(n):
             if not self.known(n):
-                raise self.U("a vector argument in %s" % r)
+                if not unread(lf, k, r):
+                    raise self.U("a vector argument in %s" % r)
+                return self.call("setzero_si64" if ty == M else "setzero_ps", lf.temp(M if ty == M else S), [])[:-4] + ty
             return "%s:%s" % (v, ty)
         t = lf.temp(ty)                                      # a scalar read as a vector: its low element
         self.call("set_sd" if ty == D else "set_ss", t, ["%s:%s" % (v, "e008" if ty == D else "e004")])

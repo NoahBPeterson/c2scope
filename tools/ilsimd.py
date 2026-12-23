@@ -3,7 +3,7 @@
 model(f, a, place, mem) -> the result of the intrinsic f (`mm_add_epi16`): bytes for a vector, an int or a float else,
 None where it has none. a: its operands (bytes, int, float); place(n): the address of operand n; mem: rd(a, n), wr(a, b).
 Written from the instruction set manual, not from the lifter's tables, so that a wrong table shows. Every value is
-computed on its bits: a NaN operand passes on quieted (the first one wins), an invalid operation gives the default NaN.
+computed on its bits: a NaN operand passes on quieted (of two, nan2), an invalid operation gives the default NaN.
 Raises KeyError for a name it does not know.
 """
 import math, re, struct
@@ -40,6 +40,29 @@ def isnan(u):
     return u & 0x7FFFFFFFFFFFFFFF > 0x7FF0000000000000
 
 
+def nan2(a, b, m=52):
+    """the NaN an operation on a and b gives, one of them a NaN (bits; m: the significand's). Of two, the emulator that
+    runs the code keeps the quiet one, then the larger significand (a processor the first operand: C says neither)"""
+    top, inf = 1 << m, ((1 << (11 if m == 52 else 8)) - 1) << m
+    na, nb = (x & (inf | top - 1) > inf for x in (a, b))
+    q = top >> 1
+    if na and nb and (a & q) == (b & q):
+        return max((a, b), key=lambda x: (x & (top - 1), not x >> (63 if m == 52 else 31))) | q
+    return (a if na and (not nb or a & q) else b) | q
+
+
+def ps(op, a, b):
+    """addps, subps, mulps on 16 bytes"""
+    r = []
+    for x, y in zip(U(a, 4), U(b, 4)):
+        if max(x & 0x7FFFFFFF, y & 0x7FFFFFFF) > 0x7F800000:
+            r.append(nan2(x, y, 23))
+            continue
+        z = narrow(arith(op, widen(x), widen(y)))
+        r.append(z)
+    return P(r, 4)
+
+
 def arith(op, a, b):
     """one double operation on bits"""
     if op in ("min", "max"):                                 # (the second operand, whenever the compare is false)
@@ -47,10 +70,8 @@ def arith(op, a, b):
         return a if (x < y if op == "min" else x > y) else b
     if op == "sqrt":
         a = b
-    if isnan(a):
-        return a | 1 << 51
-    if isnan(b):
-        return b | 1 << 51
+    if isnan(a) or isnan(b):
+        return nan2(a, b)
     x, y = d_of(a), d_of(b)
     if op == "sqrt":
         r = math.nan if x < 0 else math.sqrt(x)
@@ -240,9 +261,10 @@ def model(f, a, place, mem):
         y = U(a[1], 8) if len(a) > 1 else x
         r = [arith(g.group(1), p, q) for p, q in zip(x, y)]
         return P(r if g.group(2) == "pd" else [r[0], x[1]], 8)
-    g = re.match(r"^cmp(\w+)_pd$", f)
+    g = re.match(r"^cmp(\w+)_(pd|sd)$", f)
     if g:
-        return P([-compare(g.group(1), p, q) for p, q in zip(U(v, 8), U(a[1], 8))], 8)
+        r = P([-compare(g.group(1), p, q) for p, q in zip(U(v, 8), U(a[1], 8))], 8)
+        return r if g.group(2) == "pd" else r[:8] + v[8:]
     if f in ("unpacklo_pd", "unpackhi_pd"):
         n = 0 if "lo" in f else 8
         return v[n:n + 8] + a[1][n:n + 8]

@@ -395,6 +395,17 @@ def simd_cases():
          "mov [edx+36], ecx", mi, "emms")
     case("mm across a jump", "mov eax, [esp+8]|test eax, eax|je skip|paddw mm0, mm1|skip:", mi, qi)
     case("xmm across a jump", "mov eax, [esp+8]|test eax, eax|je skip|paddw xmm0, xmm1|skip:", pi, zi)
+    case("mulss xmm,m32; the low float of a vector", "movss xmm2, dword ptr [edx+16]|mulss xmm2, xmm0|movss dword ptr [edx+32], xmm2|"
+         "addps xmm0, xmm1|movups [edx+36], xmm0", ps, "")
+    # variables loaded by halves or lanes and never set: what the registers held on entry does not reach the result
+    case("movlps xmm (unset),m64", "movlps xmm2, qword ptr [edx]|mulps xmm2, xmm1|cvtps2pi mm0, xmm2|"
+         "movq qword ptr [edx+32], mm0", ps, "emms")
+    case("cvtpi2ps xmm (unset),mm", "movq mm0, qword ptr [edx]|movq mm1, qword ptr [edx+8]|cvtpi2ps xmm2, mm0|cvtpi2ps xmm3, mm1|"
+         "shufps xmm2, xmm3, 44h|emms|movups [edx+32], xmm2", "mov edx, [esp+4]", "")
+    case("punpckhwd mm (unset),mm; psrad", "punpckhwd mm2, mm0|punpcklwd mm3, mm0|psrad mm2, 16|psrad mm3, 16|packssdw mm2, mm3|"
+         "movq qword ptr [edx+32], mm2", mi, "emms")
+    case("punpcklwd xmm (unset),xmm; psrad", "punpcklwd xmm2, xmm0|punpckhwd xmm3, xmm0|psrad xmm2, 16|psrad xmm3, 20|"
+         "packssdw xmm2, xmm3|movdqa xmm0, xmm2", pi, zi)
     # MMX, then x87 after emms
     case("emms; x87", "paddw mm0, mm1|movq qword ptr [edx+40], mm0|emms|fld qword ptr [edx+16]|fadd qword ptr [edx+24]|"
          "fstp qword ptr [edx+32]", mi, "")
@@ -414,13 +425,14 @@ def simd_cases():
     for op in ("movlpd", "movhpd"):
         case("%s xmm,m64 (packed)" % op, "%s xmm0, qword ptr [edx+24]" % op, pd, zd)
         case("%s m64,xmm" % op, "%s qword ptr [edx+48], xmm0" % op, pd, "")
-    for op in "addsd subsd mulsd divsd minsd maxsd sqrtsd".split():      # the low half of a vector
+    for op in "addsd subsd mulsd divsd minsd maxsd sqrtsd cmpltsd cmpneqsd".split():      # the low half of a vector
         case("%s xmm,xmm (packed)" % op, "%s xmm0, xmm1" % op, pd, zd)
         case("%s xmm,m64 (packed)" % op, "%s xmm0, qword ptr [edx+24]" % op, pd, zd)
     case("movsd xmm,xmm (packed)", "movsd xmm0, xmm1", pd, zd)
     case("movsd xmm,m64 (packed)", "movsd xmm0, qword ptr [edx+24]", pd, zd)
     case("movsd m64,xmm (packed)", "addpd xmm0, xmm1|movsd qword ptr [edx+32], xmm0", pd, "")
     case("movss xmm,xmm (packed)", "movss xmm0, xmm1", ps, zs)
+    case("movss xmm (zeroed),xmm (packed)", "xorps xmm2, xmm2|movss xmm2, xmm0|addps xmm2, xmm1|movaps xmm0, xmm2", ps, zs)
     case("cvtsi2sd xmm,r32 (packed)", "mov eax, [esp+8]|cvtsi2sd xmm0, eax", pd, zd)
     case("cvtsi2ss xmm,r32 (packed)", "mov eax, [esp+8]|cvtsi2ss xmm0, eax", ps, zs)
     case("cvtss2sd xmm,m32 (packed)", "cvtss2sd xmm0, dword ptr [edx+16]", pd, zd)

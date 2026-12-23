@@ -2261,7 +2261,11 @@ class Lifter:
         v = self.var_read(k, x)
         if v in self.vecs:
             if any(d[0] == "entry" for d in self.reach_defs.get((k, x), ())):
-                raise Unsupported("a vector argument in %s" % x)
+                if not simd.unread(self, k, x):
+                    raise Unsupported("a vector argument in %s" % x)
+                t = self.temp("e016")
+                self.vcall(k, "setzero_ps", t, [])
+                return t
             return v + ":e016"
         t = self.temp("e016")                                 # a scalar read as a vector
         self.vcall(k, "set_ss", t, [v + ":e004"])
@@ -2351,6 +2355,9 @@ class Lifter:
                 self.xmm_of(self.ins[k - 1], 1)
             if x1 and not zero and self.reach_defs.get((k, x0)) and self.var_read(k, x0) in self.vecs:
                 self.vcall(k, "move_ss", dv, [self.vread(k, i, 0, esp, ebp), self.vread(k, i, 1, esp, ebp)])
+            elif x1 and self.var_read(k, x1) in self.vecs and (zero or self.reach_defs.get((k, x0)) and not any(
+                    d[0] == "entry" for d in self.reach_defs[(k, x0)])):      # over a scalar or 0: the low float alone
+                self.vcall(k, "set_ss", dv, [self.opnd(k, ops[1], esp, ebp)])
             elif x1 and self.var_read(k, x1) in self.vecs:
                 self.emit(k, "OPASSIGN", [dv], [self.vread(k, i, 1, esp, ebp)])
             else:
@@ -7812,6 +7819,14 @@ class Lifter:
         nslots = sum(1 for q in out if q < first_flow and self.ins[q].mnemonic == "push" and
                      self.ins[q].op_str in ("ecx", "eax", "edx"))
         ebpf = any(self.ins[q].op_str == "ebp, esp" for q in out)
+        # an aligned frame that keeps its arguments' address in ebx (cl 14.00 on, 16-byte vectors): `push ebx; mov ebx,
+        # esp; sub esp, 8; and esp, -16; add esp, 4; push ebp; mov ebp, [ebx+4]; mov [esp+4], ebp` (the return address
+        # copied for a debugger's stack walk); `mov ebp, esp` .. `mov esp, ebp; pop ebp; mov esp, ebx; pop ebx; ret`
+        ebxf = [i.op_str for i in self.ins[:2]] == ["ebx", "ebx, esp"]
+        if ebxf:
+            c = next((q for q in range(2, min(first_flow, 14)) if self.ins[q].op_str == "ebp, dword ptr [ebx + 4]"), None)
+            if c and self.ins[c + 1].op_str == "dword ptr [esp + 4], ebp":
+                out |= {c, c + 1}
         for k, i in enumerate(self.ins):
             if i.mnemonic != "ret":
                 continue
@@ -7824,7 +7839,7 @@ class Lifter:
                 slots -= 1
                 j -= 1
             while j >= 0 and (j in self.eh_ins or (self.ins[j].mnemonic == "pop" and self.ins[j].op_str in CALLEE_SAVED) or
-                              self.ins[j].op_str in ("esp, ebp",) or self.ins[j].mnemonic == "leave" or
+                              self.ins[j].op_str in ("esp, ebp",) or ebxf and self.ins[j].op_str == "esp, ebx" or self.ins[j].mnemonic == "leave" or
                               (self.ins[j].mnemonic == "add" and self.ins[j].op_str.startswith("esp, "))):
                 if self.ins[j].mnemonic == "add" and j not in self.eh_ins and (movesp or added):
                     break                           # `add esp, N; mov esp, ebp` (/Od) and `add esp, N; pop edi; ..;
