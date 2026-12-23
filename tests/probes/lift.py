@@ -7,8 +7,15 @@ check("lift: instruction tokens (read-modify-write, add of a negative constant, 
       [_lift.norm((_lift.canon_asm(t) or (None,))[0]) for t in (
           "or dword ptr [eax + 0x184], 1", "add eax, -1", "mov eax, dword ptr [esp + 8]",
           "mov dword ptr [0x4a1000], ecx", "xor eax, eax", "mov ecx, dword ptr [esi + 4]", "test eax, eax",
-          "imul eax, ecx, 0x1c", "fstp dword ptr [esi + 8]", "push 0x3d4ccccd")],
-      ["rmw.or", "sub:R,R", None, None, None, "ld", "cmp:R,R", "imul:R,R", "st", "push"])
+          "imul eax, ecx, 0x1c", "fstp dword ptr [esi + 8]", "push 0x3d4ccccd",
+          "mov edx, dword ptr [esi + 0x138d0]", "and eax, 0xf", "imul eax, eax, 0x5ac8", "sar ecx, 4",
+          "lea ecx, [edx + ecx*4]", "mov ecx, dword ptr [ecx]")],
+      ["rmw.or", "sub:R,R", None, None, None, "ld", "cmp:R,R", "imul:R,R", "st", "push",
+       "ld", "and:R,R", "imul:R,R", "shr:R,R", "add:R,R", "ld"])
+check("lift: the alignment's residue pass pairs a stretch difflib left after its last anchor (the window cannot reach)",
+      sorted(_lift.match(["call", "A", "B", "C", "shr:R,R", "ld", "add:R,R", "D", "E", "F"],
+                         ["shr:R,R", "ld", "add:R,R", "D", "E", "F"] + ["g%d" % k for k in range(9)] + ["call"]).items()),
+      [(0, 15), (4, 0), (5, 1), (6, 2), (7, 3), (8, 4), (9, 5)])
 check("lift: IL tokens at Lower's entry (a store of a constant, a compare, an argument, an RMW from Opeq)",
       [_lift.norm((_lift.canon_il(l) or (None,))[0]) for l in (
           "I 1cafe34 OPASSIGN 5 0 | [t130:1004+0]:1004 <- 0:1004 t130:1004",

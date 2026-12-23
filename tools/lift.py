@@ -473,7 +473,10 @@ def align(a, b):
 def match(a, b, window=8):
     """{index in a: index in b}: the sequence alignment, then each still unmatched token paired with an equal unmatched
     one within `window` positions of where the alignment puts it (the scheduler moved it: a load issued before a
-    store of the same block)."""
+    store of the same block), then the residue: what is still unmatched on both sides, aligned against each other
+    once. The residue reaches partners the window cannot - a stretch difflib left after its last anchor (an
+    expansion the optimiser merged away: its code sits before the anchor) - without letting a token cross the
+    whole function: the residue alignment is order-respecting within what is left."""
     pairs, where = {}, {}
     for tag, i1, i2, j1, j2 in align(a, b):
         for k, i in enumerate(range(i1, i2)):
@@ -492,6 +495,13 @@ def match(a, b, window=8):
         if best is not None:
             pairs[i] = best
             used.add(best)
+    ua = [i for i in range(len(a)) if i not in pairs]
+    ub = [j for j in range(len(b)) if j not in used]
+    if ua and ub:
+        for tag, i1, i2, j1, j2 in align([a[i] for i in ua], [b[j] for j in ub]):
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    pairs[ua[i1 + k]] = ub[j1 + k]
     return pairs
 
 

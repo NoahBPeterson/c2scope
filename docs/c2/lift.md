@@ -50,8 +50,13 @@ pseudo-instructions.
 ## 3. Alignment and the report
 
 Our IL against our code: a sequence alignment, then each still unmatched token paired with an equal one within 8
-positions (the scheduler moved it). The original against our IL goes **through our code**: the two codes come from
-one compiler, so their alignment follows the real instruction order (two equal stores are not swapped), and the
+positions (the scheduler moved it), then the residue: what is still unmatched on both sides, aligned against each
+other once. The residue reaches partners the window cannot - a stretch the alignment left after its last anchor,
+typically an expansion the optimiser merged away (Mount & Blade `remove_troops`' two `PARTY(...)` expansions share
+one address computation: their `call shr ld add` sits before the anchor), without letting a token roam the whole
+function: the residue alignment is order-respecting within what is left. The original against our IL goes **through
+our code**: the two codes come from one compiler, so their alignment follows the real instruction order (two equal
+stores are not swapped), and the
 self-check ties each of our instructions to its tuple. The report lists the unmatched stretches at our tuples'
 source lines (`~line` for an original-only stretch: the line of the matched token after it). Left out, and counted:
 an original token that pairs with one of our own code's tokens the rules could not lift (our code has it too), and
