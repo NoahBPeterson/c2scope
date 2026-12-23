@@ -15,7 +15,7 @@ from unicorn import *
 from unicorn.x86_const import *
 import os
 IMG=os.environ.get('ILCHECK_IMAGE') or os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','spore-decomp','work','SporeApp.analysis.bin')
-M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7E000000,0x7E100000; RET=0x7D000000; TR=0x7C000000
+M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7D800000,0x7E100000; RET=0x7D000000; TR=0x7C000000
 MAXEV=int(400); MAXCALL=40; MAXSTEP=6000
 REGS=dict(eax=UC_X86_REG_EAX,ecx=UC_X86_REG_ECX,edx=UC_X86_REG_EDX,ebx=UC_X86_REG_EBX,esi=UC_X86_REG_ESI,edi=UC_X86_REG_EDI,ebp=UC_X86_REG_EBP)
 import unicorn
@@ -125,15 +125,16 @@ class IL:
             elif x['op']=='OPCALL' : s.calls.setdefault(x['a'],[])
             if x['op']=='OPBRANCH': s.br[x['a']]=x
             if x['op']=='OPSWITCH': s.sw[x['a']]=x
+        s.regargs={int(a):v for a,v in o.get('regargs',{}).items()}      # the arguments the lifter says are in registers
         s.swc={a:sorted({int(p.split(':')[1][1:],16) for p in x['n']['sw'].split(',')}|({int(x['n']['def'][1:],16)} if 'def' in x['n'] else set())) for a,x in s.sw.items()}
     def words(s,x):
         """(has this, stack words or None) of a call line"""
-        n=x['n']; a=x['s'][1:]
+        n=x['n']; a=x['s'][1:]; rg=s.regargs.get(x['a'],())
         if any(k.startswith(('bc','sret')) for k in n): return 'thiscall' in n,None
         w=0
         ty=s.argty
         for k,t in enumerate(a):
-            if k==0 and 'thiscall' in n: continue
+            if k==0 and 'thiscall' in n or k<len(rg) and rg[k]: continue
             b=n.get('bv%d'%k)
             if b: w+=(int(b)+3)//4; continue
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
@@ -600,11 +601,11 @@ class Asm:
                 x=lines[0]; this,w=il.words(x)
                 if w is None: raise NotJudged('by-value object')
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
-                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,uc.reg_read(UC_X86_REG_EDX)),mem.segment(),stack))
+                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in il.regargs.get(key,())]),mem.segment(),stack))
                 ncall+=1
                 if ncall>MAXCALL: raise Stop()
                 mem.g+=1
-                for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+stack:
+                for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if z is not None]+stack:
                     if FLO<=q<FHI: mem.poke(q)
                 ra,rd,rf=result(seed,mem.g); info=i[4] if i and len(i)>4 else None
                 if info and info[0] and info[0]!=4*w: raise Wrong('argument count' if not tail else 'thunk argument','the callee at %x takes %d stack bytes, the IL passes %d (call at %x)'%(tg,info[0],4*w,a if not tail else key))
@@ -748,7 +749,7 @@ def compare(ea,ei,mem,done):
             if a[1]!=b[1]: raise Wrong('flow','calls at %x and %x'%(a[1],b[1]))
             if a[2]!=b[2]: raise Wrong('call','another target at %x'%a[1])
             seg(a[4],b[4],mem,a[1])
-            st=list(a[5]); this=a[3][0]
+            st=list(a[5]); this,rg=a[3]
             for j,(y,w,by) in enumerate(b[3]):
                 if j==0 and this is not None:
                     if (w&M32)!=this: raise Wrong('argument','this of the call at %x'%a[1])
@@ -758,6 +759,7 @@ def compare(ea,ei,mem,done):
                     if any(p!=q and h for p,q,h in zip(x,by,kn)): raise Wrong('argument','by-value struct at %x'%a[1])
                     continue
                 kind,sz,_=TY.get(y,('i',4,0))
+                if j<len(rg) and rg[j] is not None: st.insert(0,rg[j])      # its value is the register's
                 if kind=='f':
                     if sz==8: x=struct.unpack('<d',struct.pack('<II',*st[:2]))[0]; st=st[2:]
                     else: x=struct.unpack('<f',struct.pack('<I',st[0]))[0]; st=st[1:]
