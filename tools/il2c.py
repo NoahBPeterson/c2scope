@@ -472,7 +472,10 @@ class Emitter:
             dt = self.ty(d[0])                         # Opeq's `[m] <- [m] op x`: the source's `m op= x`;
             vol = any(re.match(r"^pas\d+", t) for t in L["dsts"])   # a `pas` operand on it: a volatile access
             if BINOP[op] in ("<<", ">>"):
-                return "%s %s= %s;" % (self.mem(strip_reg(d[0]), vol), BINOP[op], self.rvalue(s[1], L))
+                m0 = strip_reg(d[0])
+                if op == "shr" and dt[0] == "1" or op == "sar" and dt[0] == "2":     # C++ shifts by the operand's sign
+                    m0 = m0[:-len(dt)] + ("2" if op == "shr" else "1") + dt[1:]
+                return "%s %s= %s;" % (self.mem(m0, vol), BINOP[op], self.rvalue(s[1], L))
             return "%s %s= %s;" % (self.mem(strip_reg(d[0]), vol), BINOP[op], self.rvalue(s[1], L, dt))
         if op in BINOP:
             dt = self.ty(d[0])

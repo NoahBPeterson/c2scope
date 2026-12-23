@@ -10,4 +10,5 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+liftcheck = ["unicorn==2.1.4"]   # tools/liftforms.py, tools/ilcheck.py: runs lifted code beside the original
 ghidra = ["pyghidra==3.0.2"]   # tools/ghidra_analyze.py: uv run --extra ghidra tools/ghidra_analyze.py

@@ -380,4 +380,7 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
 
 ## Done
 
+- 2026-12-23: every instruction form cl can write (5,122, `tools/liftforms.py`) lifts to IL and to C++ that does the same
+  thing. On real functions (lifted IL run beside the code): Mount & Blade 229 -> 236 of 332 agree, Spore 446 -> 458 of
+  543. Next of the same kind: arguments and results in other registers, x87 values across jumps and calls.
 - 2026-12-10: lift-alone measured for the first time; held-out set chosen; every function Spore had not matched was run.

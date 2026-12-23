@@ -50,6 +50,39 @@ import sassign
 from il2c import CTYPE, Unsupported, strip_reg
 
 
+
+def _x87(op, n):
+    ld = "".join(" __asm { fld qword ptr [%s] }" % "ab"[k] for k in reversed(range(n)))     # st0 = a, st1 = b
+    drop = " __asm { fstp st(0) }" if op in ("fprem", "fprem1", "fscale") else ""
+    return "double", ["double"] * n, "double r;%s __asm { %s } __asm { fstp qword ptr [r] }%s return r;" % (ld, op, drop)
+
+
+# lift2il's helpers for instructions with no C++ operator: name -> (result type, parameter types, body of a, b, c)
+HELPERS = {op: _x87(op, n) for op, n in (("frndint", 1), ("f2xm1", 1), ("fyl2x", 2), ("fyl2xp1", 2), ("fprem", 2),
+                                         ("fprem1", 2), ("fscale", 2), ("fldpi", 0), ("fldl2e", 0), ("fldl2t", 0),
+                                         ("fldlg2", 0), ("fldln2", 0))}
+HELPERS.update({
+    "x87round16": ("int", ["double"], "short r; __asm { fld qword ptr [a] } __asm { fistp word ptr [r] } return r;"),
+    "x87round64": ("__int64", ["double"],
+                   "__int64 r; __asm { fld qword ptr [a] } __asm { fistp qword ptr [r] } return r;"),
+    "bsf": ("int", ["int"], "int r; __asm { bsf eax, dword ptr [a] } __asm { mov dword ptr [r], eax } return r;"),
+    "bsr": ("int", ["int"], "int r; __asm { bsr eax, dword ptr [a] } __asm { mov dword ptr [r], eax } return r;"),
+    "asfloat": ("float", ["int"], "return *(float*)&a;"),
+    "asint": ("int", ["float"], "return *(int*)&a;"),
+    "cvtsd2si": ("int", ["double"], "return _mm_cvtsd_si32(_mm_set_sd(a));"),
+    "memcmp": ("int", ["const void*", "const void*", "unsigned int"],
+               "const unsigned char *p = (const unsigned char*)a, *q = (const unsigned char*)b; "
+               "for (; c; --c, ++p, ++q) if (*p != *q) return *p < *q ? -1 : 1; return 0;"),
+    "scasb": ("int", ["const char*", "char", "unsigned int"],
+              "while (c) { --c; if (*a++ == b) break; } return (int)c;")})
+for _op in ("and", "andn", "or", "xor"):          # the bits of floats
+    _i = {"andn": "andnot"}.get(_op, _op)
+    HELPERS["f%s4" % _op] = ("float", ["float", "float"], "float r; _mm_store_ss(&r, _mm_%s_ps(_mm_set_ss(a), "
+                             "_mm_set_ss(b))); return r;" % _i)
+    HELPERS["f%s8" % _op] = ("double", ["double", "double"], "double r; _mm_store_sd(&r, _mm_%s_pd(_mm_set_sd(a), "
+                             "_mm_set_sd(b))); return r;" % _i)
+
+
 class LiftEmitter(il2c.Emitter):
     signed_cc = os.environ.get("L2C_SIGNEDCC", "1") == "1"
 
@@ -293,6 +326,9 @@ class LiftEmitter(il2c.Emitter):
             a, b = (self.rvalue(x, L) for x in L["srcs"][:2])
             op = {"e": "==", "ne": "!=", "l": "<", "le": "<=", "g": ">", "ge": ">=", "b": "<", "be": "<=", "a": ">",
                   "ae": ">="}[cc]
+            fty = [CTYPE.get(self.ty(x) or "") for x in L["srcs"][:2]]
+            if "float" in fty or "double" in fty:        # comiss / fcomi and a setcc
+                ty = "double" if "double" in fty else "float"
             if L["notes"].get("pre0") == "1" and self.od and self.inl:      # `xor r, r; cmp; setcc r8`: an inlined bool-returning compare
                 self.cc_helpers.add((cc, uns))
                 return ("stmt", "%s = (unsigned char)(il2c_cc_%s%s((%s)(%s), (%s)(%s)));" % (
@@ -311,6 +347,16 @@ class LiftEmitter(il2c.Emitter):
             cc = L["notes"]["cc"]
             ty = "unsigned int" if cc in ("b", "be", "a", "ae") else "int"
             a, b, x, y = (self.rvalue(t, L) for t in L["srcs"][:4])
+            fty = {"float", "double"}
+            if CTYPE.get(self.ty(L["srcs"][0]) or "") in fty:
+                ty = CTYPE[self.ty(L["srcs"][0])]
+            to = CTYPE.get(self.ty(L["dsts"][0]) or "")
+            if ty in fty or to in fty:               # fcmovcc, minsd / maxsd
+                to = to if to in fty else "int"
+                op = {"e": "==", "ne": "!=", "l": "<", "le": "<=", "g": ">", "ge": ">=", "b": "<", "be": "<=", "a": ">",
+                      "ae": ">="}[cc]
+                return ("stmt", "%s = ((%s)(%s) %s (%s)(%s)) ? (%s)(%s) : (%s)(%s);" % (
+                    self.lvalue(L["dsts"][0]), ty, a, op, ty, b, to, x, to, y))
             op = {"e": "==", "ne": "!=", "l": "<", "le": "<=", "g": ">", "ge": ">=", "b": "<", "be": "<=", "a": ">",
                   "ae": ">="}[cc]
             return ("stmt", "%s = (int)(((%s)(%s) %s (%s)(%s)) ? (int)(%s) : (int)(%s));" % (
@@ -634,6 +680,14 @@ class LiftEmitter(il2c.Emitter):
                 srcs = srcs[:1] + srcs[2:]
                 argv.append("(float*)&%s" % a0 if not a0.startswith("*") else
                             "(float*)" + re.sub(r"^\*\(\w[\w ]*\*\)", "", a0))
+            elif re.match(r"_mm_(load|store)[lh]_pi$", fn):
+                n = 1 if "store" in fn else 2
+                a0 = self.lvalue(srcs[n])
+                pt = "(__m64*)&%s" % a0 if not a0.startswith("*") else "(__m64*)" + re.sub(r"^\*\(\w[\w ]*\*\)", "", a0)
+                v = self.rvalue(srcs[3 - n], L)
+                if n == 1:
+                    return "%s(%s, %s);" % (fn, pt, v)
+                return "%s = %s(%s, %s);" % (self.lvalue(d[0]), fn, v, pt)
             elif fn == "_mm_load_ss":
                 fn = "_mm_set_ss"
             for a in srcs[1:]:
@@ -663,6 +717,19 @@ class LiftEmitter(il2c.Emitter):
         if tgt == "?__lift_bswap@@YAXXZ":
             self.intrin.add("_byteswap_ulong")
             return "%s = (int)_byteswap_ulong((unsigned long)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        mh = re.match(r"^\?__lift_(\w+)@@YAXXZ$", tgt)
+        if mh and mh.group(1) in HELPERS:        # an instruction C++ has no operator for: a helper of this unit
+            rty, ptys, body = HELPERS[mh.group(1)]
+            fn = "il2c_" + mh.group(1)
+            if "_mm_" in body:
+                self.vectors = True
+            if "_sd(" in body or "_pd(" in body or "_sd32" in body or "sd_si32" in body:
+                self.sse2 = True
+            if not any((" %s(" % fn) in x for x in self.prelude_late):
+                self.prelude_late.append("__forceinline %s %s(%s) { %s }" % (
+                    rty, fn, ", ".join("%s %s" % (t, "abc"[n]) for n, t in enumerate(ptys)), body))
+            e = "%s(%s)" % (fn, ", ".join("(%s)(%s)" % (t, self.rvalue(a, L)) for t, a in zip(ptys, srcs[1:])))
+            return ("%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)) if d else e + ";"
         if tgt == "?__lift_x87round@@YAXXZ":     # `fld; fistp dword`: round to nearest through inline asm
             if not any("il2c_x87round(" in x for x in self.prelude):
                 self.prelude.append("__forceinline int il2c_x87round(float f) { int r; __asm { fld dword ptr [f] } "
@@ -6758,7 +6825,7 @@ def sse_helpers_text():
 def heads(em, lang_c, cxx=False):
     """The declarations a unit needs: headers, il2c's prelude, the globals, the callees. cxx: callees get C++
     linkage (in an EH unit an extern "C" callee is assumed not to throw, and cl would drop the state stores)."""
-    head = (["#include <xmmintrin.h>"] if getattr(em, "vectors", False) or any(
+    head = (["#include <emmintrin.h>"] if getattr(em, "sse2", False) else ["#include <xmmintrin.h>"] if getattr(em, "vectors", False) or any(
         v == "__m128" for v in em.decl.values()) else []) + (["#include <string.h>"] if em.needs_string else []) + \
         ["#pragma intrinsic(%s)" % f for f in sorted(getattr(em, "intrin_pragma", ()))] + (["#include <math.h>"] if em.needs_math else []) + \
         ["".join(em.prelude)] * bool(em.prelude) + \

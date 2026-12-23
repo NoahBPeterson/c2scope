@@ -85,7 +85,7 @@ class Mem:
         if a>=0xffff0000 or ((a&0xfff)+len(b)>0x1000 and not FLO<=a<FHI): s.wild=True
         for k,x in enumerate(b):
             t=(a+k)&M32
-            if t<0x1000 or t>=0xfffff000: continue
+            if t<0x1000 or t>=0xfffff000: s.wild=True; continue       # (a store to the null page is dropped: a read back differs)
             s.w[t]=(x,s.g)
             if not(FLO<=t<FHI) and t>=0x1000: s.log[t]=x
         if flt: s.flt.add((a,len(b)))
@@ -244,7 +244,8 @@ class Run:
         if f in('xadd','xchg','dec','inc','cas'):
             p=a[0]&M32; old=sx(int.from_bytes(m.rd(p,4),'little'),4)
             new={'xadd':lambda:old+a[1],'xchg':lambda:a[1],'dec':lambda:old-1,'inc':lambda:old+1,'cas':lambda:a[1] if sx(old,4)==sx(a[2],4) else old}[f]()
-            m.wr(p,struct.pack('<I',new&M32)); return new if f in('dec','inc') else old
+            if f!='cas' or sx(old,4)==sx(a[2],4): m.wr(p,struct.pack('<I',new&M32))
+            return new if f in('dec','inc') else old
         g=re.match(r'^newsz(\d+)$',f)
         if g: v=(a[0]&M32)*int(g.group(1)); return v if v<=M32 else M32
         if f=='strlen':
@@ -281,6 +282,45 @@ class Run:
             if f=='SseMin': return mn(z,a[1])
             return mn(mx(z,a[1]),a[2])
         if f=='SseTruncToInt': return s.toint(a[0])
+        if f in('rotl','rotr'): n=a[1]&31; z=a[0]&M32; n=n if f=='rotl' else -n&31; return (z<<n|z>>(32-n))&M32
+        if f=='bswap': return int.from_bytes((a[0]&M32).to_bytes(4,'little'),'big')
+        if f in('bsf','bsr'):
+            z=a[0]&M32
+            if not z: raise Stop()
+            return (z&-z).bit_length()-1 if f=='bsf' else z.bit_length()-1
+        if f=='fill16': m.wr(a[0]&M32,struct.pack('<H',a[1]&0xffff)*s.lim(a[2])); return a[0]
+        if f=='memcmp':
+            for k in range(s.lim(a[2])):
+                p,q=m.byte((a[0]+k)&M32),m.byte((a[1]+k)&M32)
+                if p!=q: return -1 if p<q else 1
+            return 0
+        if f=='scasb':
+            n=s.lim(a[2])
+            for k in range(n):
+                if m.byte((a[0]+k)&M32)==a[1]&255: return n-k-1
+            return 0
+        if f=='x87round64':
+            if s.cw: raise NotJudged('x87 rounding mode')
+            return round(a[0]) if a[0]==a[0] and abs(a[0])<2**63 else -2**63
+        if f=='x87round16': return round(a[0]) if a[0]==a[0] and -32768.5<=a[0]<32767.5 else -32768
+        if f in('x87round','cvtsd2si'):
+            if s.cw and f=='x87round': raise NotJudged('x87 rounding mode')
+            return round(a[0]) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
+        if f=='asfloat': return struct.unpack('<f',struct.pack('<I',a[0]&M32))[0]
+        if f=='asint': return struct.unpack('<i',struct.pack('<f',f32(a[0])))[0]
+        g=re.match(r'^f(xor|and|or|andn)([48])$',f)
+        if g:
+            w=int(g.group(2)); c='<f' if w==4 else '<d'; p,q=(int.from_bytes(struct.pack(c,f32(float(z)) if w==4 else float(z)),'little') for z in a)
+            r={'xor':p^q,'and':p&q,'or':p|q,'andn':~p&q&((1<<8*w)-1)}[g.group(1)]
+            return struct.unpack(c,r.to_bytes(w,'little'))[0]
+        X=dict(frndint=lambda x:float(round(x)),f2xm1=lambda x:2.0**x-1 if abs(x)<=1 else math.nan,fldpi=lambda:math.pi,fldl2e=lambda:1/math.log(2),fldl2t=lambda:math.log2(10),
+            fldlg2=lambda:math.log10(2),fldln2=lambda:math.log(2),fyl2x=lambda x,y:y*math.log2(x),fyl2xp1=lambda x,y:y*math.log2(x+1),
+            fprem=lambda x,y:math.fmod(x,y),fprem1=lambda x,y:math.remainder(x,y),fscale=lambda x,y:math.ldexp(x,int(y)))
+        if f in X:
+            try: r=X[f](*map(float,a))
+            except (ValueError,OverflowError): raise Stop()
+            if r!=r or f in('fprem','fprem1') and (a[1]==0 or abs(a[0]/a[1])>2.0**60): raise Stop()
+            return r
         if f.startswith('mm_'):
             U=lambda b:struct.unpack('<4f',b); P=lambda z:struct.pack('<4f',*[f32(q) for q in z])
             o={'mm_add_ps':lambda p,q:p+q,'mm_sub_ps':lambda p,q:p-q,'mm_mul_ps':lambda p,q:p*q}
@@ -288,6 +328,42 @@ class Run:
             if f=='mm_shuffle_ps':
                 p,q,k=U(a[0]),U(a[1]),a[2]; return P([p[k&3],p[k>>2&3],q[k>>4&3],q[k>>6&3]])
             if f=='mm_setzero_ps': return bytes(16)
+            pt=lambda n: s.addr(x['s'][n]) if x['s'][n][0]=='[' else s.faddr(x['s'][n].rsplit(':',1)[0])
+            if f in('mm_loadu_ps',): return m.rd(pt(1)&M32,16)
+            if f=='mm_storeu_ps': m.wr(pt(1)&M32,a[1]); return None
+            if f in('mm_loadl_pi','mm_loadh_pi'): b=m.rd(pt(2)&M32,8); return b+a[0][8:] if f[7]=='l' else a[0][:8]+b
+            if f in('mm_storel_pi','mm_storeh_pi'): m.wr(pt(1)&M32,a[1][:8] if f[8]=='l' else a[1][8:]); return None
+            if f=='mm_set_ss' or f=='mm_load_ss': return P([a[0],0.0,0.0,0.0])
+            if f=='mm_set_ps1': return P([a[0]]*4)
+            if f=='mm_move_ss': return a[1][:4]+a[0][4:]
+            if f=='mm_cvtss_f32': return U(a[0])[0]
+            if f=='mm_movemask_ps': return sum((a[0][4*k+3]>>7)<<k for k in range(4))
+            if f in('mm_movehl_ps',): return a[1][8:]+a[0][8:]
+            if f=='mm_movelh_ps': return a[0][:8]+a[1][:8]
+            if f=='mm_unpacklo_ps': p,q=a; return p[:4]+q[:4]+p[4:8]+q[4:8]
+            if f=='mm_unpackhi_ps': p,q=a; return p[8:12]+q[8:12]+p[12:]+q[12:]
+            I=lambda b:int.from_bytes(b,'little')
+            if f in('mm_and_ps','mm_or_ps','mm_xor_ps','mm_andnot_ps'):
+                p,q=I(a[0]),I(a[1]); r={'and':p&q,'or':p|q,'xor':p^q,'andnot':~p&q&((1<<128)-1)}[f[3:-3]]; return r.to_bytes(16,'little')
+            def dv(p,q):
+                if q==0 or p!=p or q!=q: raise Stop()
+                return p/q
+            def sq(p):
+                if p<0 or p!=p: raise Stop()
+                return math.sqrt(p)
+            B={'mm_div_ps':dv,'mm_min_ps':lambda p,q:p if p<q else q,'mm_max_ps':lambda p,q:p if p>q else q}
+            if f in B: return P([B[f](p,q) for p,q in zip(U(a[0]),U(a[1]))])
+            if f in('mm_rcp_ps','mm_rsqrt_ps'): return P([dv(1.0,p if f[4]=='c' else f32(sq(p))) for p in U(a[0])])
+            if f=='mm_sqrt_ps': return P([sq(p) for p in U(a[0])])
+            if f=='mm_sqrt_ss': return P([sq(U(a[0])[0])])[:4]+a[0][4:]
+            g=re.match(r'^mm_(add|sub|mul|div|min|max)_ss$',f)
+            if g:
+                p,q=U(a[0])[0],U(a[1])[0]; r={'add':lambda:p+q,'sub':lambda:p-q,'mul':lambda:p*q,'div':lambda:dv(p,q),'min':lambda:p if p<q else q,'max':lambda:p if p>q else q}[g.group(1)]()
+                return P([r,0,0,0])[:4]+a[0][4:]
+            g=re.match(r'^mm_cmp(\w+)_ps$',f)
+            if g:
+                o={'eq':lambda p,q:p==q,'lt':lambda p,q:p<q,'le':lambda p,q:p<=q,'neq':lambda p,q:p!=q,'nlt':lambda p,q:not p<q,'nle':lambda p,q:not p<=q,'ord':lambda p,q:p==p and q==q,'unord':lambda p,q:p!=p or q!=q}[g.group(1)]
+                return b''.join(b'\xff'*4 if o(p,q) else bytes(4) for p,q in zip(U(a[0]),U(a[1])))
             if f=='mm_set_ps': return P(a[::-1])
         raise NotJudged('intrinsic '+f)
     def lim(s,n):

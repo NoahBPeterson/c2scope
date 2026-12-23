@@ -71,6 +71,28 @@ FCC = {(0x41, "jne"): "!g", (0x41, "je"): "g", (0x01, "jne"): "!ge", (0x01, "je"
        ("fcomi", "jnb"): "ge", ("fcomi", "jnbe"): "g", ("fcomi", "jna"): "!g", ("fcomi", "jnae"): "!ge"}
 FIOPS = {"fiadd": "fadd", "fisub": "fsub", "fimul": "fmul", "fidiv": "fdiv", "fisubr": "fsubr", "fidivr": "fdivr"}
 FUNARY = {"fsin": "sin", "fcos": "cos"}
+for _j, _c in (("je", "e"), ("jne", "ne"), ("jp", "unord"), ("jnp", "ord")):
+    FCC[("fcomi", _j)] = _c
+FCC[(0x05, "jne")], FCC[(0x05, "je")] = "!ge", "ge"        # unordered sets C0 as well: the same as mask 1
+# x87 instructions with no IL operator, each a helper of its own: (operands taken off the stack, results)
+X87FN = {"frndint": (1, 1), "f2xm1": (1, 1), "fyl2x": (2, 1), "fyl2xp1": (2, 1), "fprem": (2, 2), "fprem1": (2, 2),
+         "fscale": (2, 2), "fldpi": (0, 1), "fldl2e": (0, 1), "fldl2t": (0, 1), "fldlg2": (0, 1), "fldln2": (0, 1)}
+# the instructions Lifter.extra lifts
+EXTRA = {"rol", "ror", "rcl", "rcr", "shld", "shrd", "bt", "bts", "btr", "btc", "bsf", "bsr", "xchg", "cwd", "sahf", "lahf", "jecxz",
+         "lock inc", "lock dec", "lock add", "lock sub", "lodsb", "lodsw", "lodsd", "stosb", "stosw", "stosd", "movsb",
+         "movsw", "cmpsb", "cmpsw", "cmpsd", "scasb", "scasw", "scasd", "rep movsw", "rep stosw", "repe cmpsb",
+         "repe cmpsw", "repe cmpsd", "repne scasb"}
+XSSE = {"andps", "andnps", "orps", "xorps", "andpd", "andnpd", "orpd", "xorpd", "minsd", "maxsd", "sqrtsd", "sqrtss", "cvtsd2si",
+        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvtdq2pd", "movd", "movq", "movlpd", "movlps", "movhps"}
+
+
+class Flags(tuple):
+    """What the flags compare, (a, b), and what set them: kind "cmp" / "logic" / "sub" / "add" / "incdec" / "neg" /
+    "shift" / "carry"; x, y: the operands before the operation (kept only when a reader needs them)."""
+    def __new__(cls, a, b, kind, x=None, y=None):
+        t = tuple.__new__(cls, (a, b))
+        t.kind, t.x, t.y = kind, x, y
+        return t
 
 
 def full(name):
@@ -261,6 +283,306 @@ class Lifter:
         return X.X86_REG_EFLAGS in i.regs_access()[1] or i.mnemonic in ("add", "sub", "and", "or", "xor", "cmp", "test",
                                                                        "inc", "dec", "neg", "imul", "shl", "shr", "sar")
 
+    FLAGCC = {"jz": "e", "je": "e", "jne": "ne", "jnz": "ne"}
+
+    def flag_reads(self, k):
+        """The conditions read of the flags instruction k sets, on every path to the next instruction that sets them:
+        cc names as in jcc ("s", "l", "b" ..), "b" also for adc / sbb / rcl / rcr."""
+        memo = self.__dict__.setdefault("_flag_reads", {})
+        if k in memo:
+            return memo[k]
+        out, seen = set(), set()
+        at = {b[0]: n for n, b in enumerate(self.bl)}
+        home = self.__dict__.setdefault("_blk_of", {q: n for n, b in enumerate(self.bl) for q in b})
+        todo = [(home.get(k), k + 1, False)] if k in home else []
+        while todo:
+            n, q, conly = todo.pop()
+            b, stop = self.bl[n], False
+            while q in home and home[q] == n:
+                i = self.ins[q]
+                m = i.mnemonic
+                c = m[1:] if m[0] == "j" and m not in ("jmp", "jecxz") else m[3:] if m.startswith("set") else \
+                    m[4:] if m.startswith("cmov") else m[5:] if m.startswith("fcmov") else \
+                    "b" if m in ("adc", "sbb", "rcl", "rcr") else None
+                if c is not None:
+                    c = {"z": "e", "nz": "ne", "c": "b", "nc": "ae", "nb": "ae", "nbe": "a", "nae": "b", "na": "be"}.get(c, c)
+                    if not conly or c in ("b", "ae", "be", "a"):
+                        out.add(c)
+                if m in ("call", "ret"):
+                    stop = True
+                    break
+                if m in ("inc", "dec"):
+                    conly = True
+                elif X.X86_REG_EFLAGS in i.regs_access()[1] and not (m in ("shl", "shr", "sar", "rol", "ror") and
+                                                                     i.op_str.endswith(", cl")):
+                    stop = True
+                    break
+                q += 1
+            if not stop:
+                for t in self.succ.get(n, ()):
+                    if (t, conly) not in seen:
+                        seen.add((t, conly))
+                        todo.append((t, self.bl[t][0], conly))
+        memo[k] = out
+        return out
+
+    def cond(self, k, flags, cc):
+        """The condition cc (a jcc's suffix: "s", "l", "b" ..) of the flags, as an IL compare (a, b, cc)."""
+        a, b = flags
+        std = {"s": "l", "ns": "ge", "z": "e", "nz": "ne"}.get(cc, cc)
+        kind = getattr(flags, "kind", None)
+        sized = lambda t: t[:-5] + {":2001": ":1001", ":2002": ":1002"}[t[-5:]] if t[-5:] in (":2001", ":2002") else t
+        if kind is None:
+            return self.fcond(k, a, b, cc) if re.search(r":[45e]00[48]$", a) else (a, b, std)
+        if kind == "cmp" and cc in ("s", "ns") and not b.startswith("0:"):
+            t = "%s:%s" % (self.temp().rsplit(":", 1)[0], a.rsplit(":", 1)[-1])
+            self.emit(k, "sub", [t], [a, b])                    # the sign of a - b, not a < b
+            a, b = t, "0:1004"
+        elif kind == "sub" and cc in ("l", "ge", "g", "le", "b", "ae", "be", "a") and flags.x is not None:
+            a, b = flags.x, flags.y
+        elif kind in ("add", "incdec", "neg", "carry", "shift") and cc in ("b", "ae", "be", "a"):
+            if self.carry is None:
+                raise Unsupported("the carry of an instruction it is not kept for")
+            ca, cb, c3 = self.carry
+            if cc in ("b", "ae"):
+                return ca, cb, c3 if cc == "b" else CCINV[c3]
+            c, z, t = (self.temp() for _ in range(3))            # below or equal: carry or zero
+            self.emit(k, "OPSETCC", [c], [ca, cb], "cc=%s" % c3)
+            self.emit(k, "OPSETCC", [z], [a, b], "cc=e")
+            self.emit(k, "or", [t], [c, z])
+            return t, "0:1004", "ne" if cc == "be" else "e"
+        if std in ("l", "ge", "g", "le"):
+            a, b = sized(a), sized(b)
+        return a, b, std
+
+    def fcond(self, k, a, b, cc):
+        """The condition cc of comiss / fcomi flags as an IL compare. A NaN sets ZF, PF and CF: b is !(x >= y), be is
+        !(x > y), e is "equal or unordered"."""
+        cc = {"nb": "ae", "nbe": "a", "z": "e", "nz": "ne"}.get(cc, cc)
+        if cc in ("a", "ae"):
+            return a, b, {"a": "g", "ae": "ge"}[cc]
+        t = self.temp()
+        if cc in ("b", "be"):
+            self.emit(k, "OPSETCC", [t], [a, b], "cc=%s" % ("ge" if cc == "b" else "g"))
+            return t, "0:1004", "e"
+        if cc not in ("e", "ne", "p", "np"):
+            raise Unsupported("condition %s of a float compare" % cc)
+        c1, c2 = self.temp(), self.temp()
+        two = ((a, b, "l"), (a, b, "g")) if cc in ("e", "ne") else ((a, a, "ne"), (b, b, "ne"))
+        for c, (x, y, o) in zip((c1, c2), two):
+            self.emit(k, "OPSETCC", [c], [x, y], "cc=%s" % o)
+        self.emit(k, "or", [t], [c1, c2])
+        return t, "0:1004", "ne" if cc in ("ne", "p") else "e"
+
+    SUBPART = {"l": (0, 0xFF), "h": (8, 0xFF00), "x": (0, 0xFFFF), "i": (0, 0xFFFF), "p": (0, 0xFFFF)}
+
+    def part_writes(self, k):
+        """{register: (low bit, mask)} of the registers instruction k writes only a part of"""
+        i, out = self.ins[k], {}
+        for o in i.operands:
+            if o.type == X.X86_OP_REG and o.size < 4 and o.access & capstone.CS_AC_WRITE:
+                n = self.md.reg_name(o.reg)
+                if full(n) in GPR and n != full(n):
+                    out[full(n)] = self.SUBPART[n[-1]]
+        m = i.mnemonic
+        if m in ("cbw", "lodsw") or m in ("mul", "imul", "div", "idiv") and len(i.operands) == 1 and i.operands[0].size < 4:
+            out["eax"] = (0, 0xFFFF)
+        elif m == "lodsb":
+            out["eax"] = (0, 0xFF)
+        if m == "cwd" or m in ("mul", "imul", "div", "idiv") and len(i.operands) == 1 and i.operands[0].size == 2:
+            out["edx"] = (0, 0xFFFF)
+        return out
+
+    def find_merges(self):
+        """Writes of a part of a register (`mov al, 1`, `or ah, 4`) whose other bits are read afterwards and are not
+        known to be 0: the lift writes the whole register then (merge_part). self.merge: {(k, reg): (low bit, mask)};
+        self.merge_old: the definitions whose value such a write keeps a part of. A value pushed, returned or in a
+        register at a call counts as read only as far as it was written: cl leaves the rest of a char argument's or a
+        bool result's register as it is."""
+        self.merge, self.merge_old, self.merge_lost = {}, set(), set()
+        if self.od_ret and os.environ.get("L2C_MERGEOD", "1") != "1" or os.environ.get("L2C_MERGE", "1") != "1":
+            return
+        parts = {k: p for k in range(len(self.ins)) for p in [self.part_writes(k)] if p and
+                 self.ins[k].mnemonic not in ("fnstsw", "lahf")}
+        if not parts:
+            return
+        ALL = 0xFFFFFFFF
+        uses = collections.defaultdict(list)
+        for (k, r), ds in self.reach_defs.items():
+            for d in ds:
+                uses[(d[0], d[1])].append(k)
+        fill = lambda v: (1 << v.bit_length()) - 1
+        D = collections.defaultdict(int)
+
+        def need(k, r):
+            i = self.ins[k]
+            m, o, v = i.mnemonic, i.operands, 0
+            if m in ("push", "ret", "call") or self.is_tailjmp(i):
+                return ALL if any(x.type == X.X86_OP_MEM and r in {full(self.md.reg_name(q)) for q in (
+                    x.mem.base, x.mem.index) if q} for x in o) or m == "call" and any(x.type == X.X86_OP_REG for x in o) \
+                    and r == full(self.md.reg_name(o[0].reg)) else 0
+            if m in ("fnstsw", "lahf"):
+                return 0
+            pw = parts.get(k, {}).get(r)
+            if pw:
+                v |= D[(k, r)] & ~pw[1] & ALL                   # what it keeps
+            imm = o[1].imm & ALL if len(o) == 2 and o[1].type == X.X86_OP_IMM else None
+            if len(o) == 2 and o[0].type == X.X86_OP_REG and o[0].size == 4 and full(self.md.reg_name(o[0].reg)) == r and \
+                    imm is not None and m in ("and", "test", "shl", "shr"):
+                d = D[(k, r)]
+                return v | (imm if m in ("and", "test") else (d >> (imm & 31)) if m == "shl" and not self.flag_reads(k)
+                            else ALL)
+            named = False
+            for n, x in enumerate(o):
+                if x.type == X.X86_OP_MEM and r in {full(self.md.reg_name(q)) for q in (x.mem.base, x.mem.index) if q}:
+                    return ALL
+                if x.type != X.X86_OP_REG or full(self.md.reg_name(x.reg)) != r:
+                    continue
+                named = True
+                if n == 0 and (m in ("mov", "movzx", "movsx", "lea") or m.startswith("set")) or \
+                        m in ("xor", "sub") and len(o) == 2 and o[1].type == X.X86_OP_REG and o[1].reg == o[0].reg:
+                    continue                                    # written, not read
+                if x.size < 4:
+                    v |= self.SUBPART[self.md.reg_name(x.reg)[-1]][1]
+                elif m == "mov" and o[0].type == X.X86_OP_REG:
+                    v |= D[(k, full(self.md.reg_name(o[0].reg)))]
+                elif m in ("add", "sub", "or", "xor", "neg", "not", "inc", "dec") and o[0].type == X.X86_OP_REG and \
+                        not self.flag_reads(k):
+                    v |= fill(D[(k, full(self.md.reg_name(o[0].reg)))])
+                else:
+                    return ALL
+            if not named:
+                if m == "cbw":
+                    v |= 0xFF
+                elif m in ("cwde", "cwd", "sahf"):
+                    v |= 0xFFFF
+                elif m in ("mul", "imul", "div", "idiv") and o and o[0].size == 1:
+                    v |= 0xFF if m in ("mul", "imul") else 0xFFFF
+                elif m in ("mul", "imul", "div", "idiv") and o and o[0].size == 2:
+                    v |= 0xFFFF
+                elif m.startswith(("stosb", "rep stosb", "scasb", "repne scasb")) and r == "eax":
+                    v |= 0xFF
+                elif not pw:
+                    return ALL
+            return v
+        change = True
+        while change:
+            change = False
+            for d, ks in uses.items():
+                v = D[d]
+                for k in ks:
+                    if v == ALL:
+                        break
+                    v |= need(k, d[1])
+                if v != D[d]:
+                    D[d], change = v, True
+        Z = {}
+
+        def zero(d):
+            k, r = d[0], d[1]
+            if not isinstance(k, int):
+                return 0 if r in ("ecx", "esi", "edi", "ebx", "ebp") and k == "entry" else ALL
+            i = self.ins[k]
+            m, o = i.mnemonic, i.operands
+            if m in ("fnstsw", "lahf"):
+                return ALL
+            if m == "call":
+                return 0 if r == "eax" or r in self.kept.get(k, ()) or k in self.edx_ret else ALL
+            if (k, r) in self.reach_defs:
+                old = ALL
+                for e in self.reach_defs[(k, r)]:
+                    old &= Z.get((e[0], e[1]), ALL)
+            else:
+                old = 0
+            pw = parts.get(k, {}).get(r)
+            if pw:
+                return old & ~pw[1] & ALL | (0xFE if m.startswith("set") and pw[0] == 0 else 0)
+            if not o or o[0].type != X.X86_OP_REG or full(self.md.reg_name(o[0].reg)) != r or o[0].size != 4:
+                return 0
+            if m == "movzx":
+                return ALL & ~((1 << 8 * o[1].size) - 1)
+            if len(o) == 2 and m in ("xor", "sub") and o[1].type == X.X86_OP_REG and o[1].reg == o[0].reg:
+                return ALL
+            if len(o) == 2 and o[1].type == X.X86_OP_IMM:
+                n = o[1].imm & ALL
+                return {"mov": lambda: ~n & ALL, "and": lambda: old | ~n & ALL, "or": lambda: old & ~n,
+                        "shr": lambda: ~(ALL >> (n & 31)) & ALL | old >> (n & 31),
+                        "shl": lambda: old << (n & 31) & ALL | (1 << (n & 31)) - 1}.get(m, lambda: 0)()
+            if m == "mov" and o[1].type == X.X86_OP_REG:
+                old = ALL
+                s = full(self.md.reg_name(o[1].reg))
+                for e in self.reach_defs.get((k, s), {("undef", s)}):
+                    old &= Z.get((e[0], e[1]), ALL)
+                return old
+            return 0
+        change = True
+        while change:
+            change = False
+            for d in uses:
+                v = zero(d)
+                if v != Z.get(d, ALL):
+                    Z[d], change = v, True
+        for k, ps in parts.items():
+            for r, (lo, mask) in ps.items():
+                old = ALL
+                for e in self.reach_defs.get((k, r), ()):
+                    old &= zero((e[0], e[1]))
+                rest = D[(k, r)] & ~mask & ~old & ALL
+                if (k, r) not in self.reach_defs and D[(k, r)] & ~mask & ALL:
+                    self.merge_lost.add((k, r))             # (mul cx keeps edx's upper half: not followed)
+                if rest or lo:
+                    self.merge[(k, r)] = (lo, mask, bool(rest))
+                    if rest:
+                        self.merge_old |= {(e[0], e[1]) for e in self.reach_defs.get((k, r), ())}
+
+    def part_dst(self, k, r, ty):
+        """The IL name instruction k's result of type ty goes to when it is a part of register r: the register's, or a
+        temporary merge_part puts into it."""
+        if (k, r) not in self.merge:
+            return "%s:%s" % (self.var_written(k, r), ty)
+        for q in self.part_pend:
+            if q[:2] == (k, r):
+                return q[2]
+        t = "%s:%s" % (self.temp().rsplit(":", 1)[0], ty)
+        self.part_pend.append((k, r, t))
+        return t
+
+    def merge_part(self):
+        """After an instruction that wrote a part of a register: the whole register, the rest of it as it was."""
+        for k, r, t in self.part_pend:
+            lo, mask, rest = self.merge[(k, r)]
+            n = t.rsplit(":", 1)[0]
+            v = "%s:%s" % (n, "2002" if mask == 0xFFFF else "2001")
+            d = "%s:1004" % self.var_written(k, r)
+            if lo:
+                u = self.temp()
+                self.emit(k, "shl", [u], [v, "8:1004"])
+                v = u
+            if rest:
+                w = self.temp()
+                self.emit(k, "and", [w], ["%s:1004" % self.var_read(k, r), "%d:1004" % ~mask])
+                self.emit(k, "or", [d], [w, v])
+            else:
+                self.emit(k, "OPASSIGN", [d], [v])
+        self.part_pend = []
+
+    def part_logic(self, k, i):
+        """`or al, 8` / `and ah, 0xfb` / `xor cl, 1` whose register is read whole afterwards: cl's short form of the
+        same operation on the whole register. -> the IL emitted?"""
+        o = i.operands
+        if len(o) != 2 or o[0].type != X.X86_OP_REG or o[1].type != X.X86_OP_IMM:
+            return False
+        r = full(self.md.reg_name(o[0].reg))
+        if (k, r) not in self.merge or not self.merge[(k, r)][2] or self.flag_reads(k):
+            return False
+        lo, mask, _ = self.merge[(k, r)]
+        v = (o[1].imm << lo) & mask
+        if i.mnemonic == "and":
+            v |= ~mask & 0xFFFFFFFF
+        self.emit(k, i.mnemonic, ["%s:1004" % self.var_written(k, r)],
+                  ["%s:1004" % self.var_read(k, r), "%d:1004" % (v - (1 << 32) if v & 0x80000000 else v)])
+        return True
+
     def find_flagjoins(self):
         """Blocks whose first use of the flags reads those of different compares, one per way in: `cmp a, b; jne L;
         cmp c, d; jne L; cmp e, f; L: setb dl` (an inlined `a != b ? a < b : c != d ? ..`, every map keyed on
@@ -443,6 +765,9 @@ class Lifter:
                 (i.operands[1].imm & 0xFFFFFFFF) == (0xFFFFFFFF if m == "or" else 0) and \
                 os.environ.get("L2C_ORCONST", "1") == "1":
             rn.discard(full(self.md.reg_name(i.operands[0].reg)))        # or r, -1 / and r, 0: a constant
+        if m == "cwd":
+            wn.discard("eax")
+            rn.add("edx")                              # (dx alone is written)
         if m == "cdq":
             wn.discard("eax")                          # capstone lists eax as written; cdq only sets edx
         if m in ("test", "cmp"):                       # capstone drops the register of `test [m], r` (M&B 00403ab0)
@@ -1826,7 +2151,7 @@ class Lifter:
         `_mm_set_ps` -> its (x, y, z, w) as (instruction, register); self.skip gains the two inner ones."""
         self.vecs, self.set4, self.set4_in = set(), {}, set()
         if os.environ.get("L2C_VEC", "1") != "1" or not any(
-                i.mnemonic in PONLY or i.mnemonic in PBIT or (i.mnemonic in ("movaps", "movups") and any(
+                i.mnemonic in PONLY or i.mnemonic in PBIT or i.mnemonic in ("movlps", "movhps") or (i.mnemonic in ("movaps", "movups") and any(
                     o.type == X.X86_OP_MEM for o in i.operands)) for i in self.ins):
             return
         rd = lambda k, n: self.var_read(k, self.xmm_of(self.ins[k], n)) if self.xmm_of(self.ins[k], n) else None
@@ -1851,6 +2176,8 @@ class Lifter:
                         V.add(rd(k, 1))
             elif m == "movmskps":
                 V.add(rd(k, 1))
+            elif m in ("movlps", "movhps"):
+                V.update((wr(k, 0), rd(k, 0)) if x0 else (rd(k, 1),))
             elif m in ("movaps", "movups"):
                 if x0 and x1:
                     links.append((wr(k, 0), rd(k, 1)))
@@ -2177,9 +2504,7 @@ class Lifter:
                     self.vcall(k, "cvtss_f32", t, [v_ + ":e016"])
                     return t
                 return "%s:%s" % (v_, self.sse_ty(i))
-            if n in ("ah", "bh", "ch", "dh") and i.mnemonic in ("movzx", "movsx", "mov", "or", "xor", "and", "add", "cmp", "test") and \
-                    len(i.operands) == 2 and (op is i.operands[1] or i.mnemonic in ("test", "cmp")) and \
-                    os.environ.get("L2C_HIBYTE", "1") == "1":
+            if n in ("ah", "bh", "ch", "dh") and os.environ.get("L2C_HIBYTE", "1") == "1":
                 t = self.temp("1004")                        # bits 8 to 15 of the register, not its low byte
                 self.emit(k, "shr", [t], ["%s:2004" % self.var_read(k, full(n)), "8:1004"])
                 return "%s:2001" % t.rsplit(":", 1)[0]
@@ -2201,7 +2526,7 @@ class Lifter:
         if i.mnemonic.startswith("f") and not i.mnemonic.startswith(("fi", "fnst", "fst" + "sw")):
             ty = F8 if op.size == 8 else F4
         elif self.is_sse(i) and i.mnemonic not in ("cvtsi2ss", "cvtsi2sd"):
-            ty = "e008" if op.size == 8 else "e004"
+            ty = "e008" if op.size == 8 or i.mnemonic in ("comisd", "ucomisd") else "e004"
         base = self.md.reg_name(m.base) if m.base else None
         idx = self.md.reg_name(m.index) if m.index else None
         if m.segment == X.X86_REG_FS:
@@ -2267,7 +2592,7 @@ class Lifter:
         return m in SSE_OPS or m in SSE_MOVES or m in ("comiss", "ucomiss", "comisd", "ucomisd", "xorps", "xorpd",
                                                        "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd",
                                                        "cvtsd2ss", "cvtss2si", "maxss", "minss") or \
-            m in PONLY or m in PBIT or m in PS1 or (m in ("movmskps",))
+            m in PONLY or m in PBIT or m in PS1 or m in XSSE or (m in ("movmskps",))
 
     def sse_ty(self, i):
         m = i.mnemonic
@@ -2278,7 +2603,9 @@ class Lifter:
             n = self.md.reg_name(op.reg)
             if n.startswith("xmm"):
                 return "%s:%s" % (self.var_written(k, n), self.sse_ty(self.ins[k]))
-            return "%s:%s" % (self.var_written(k, full(n)), "1004" if op.size == 4 else MTY.get(op.size, "1004"))
+            if op.size < 4:
+                return self.part_dst(k, full(n), MTY.get(op.size, "1004"))
+            return "%s:1004" % self.var_written(k, full(n))
         return self.opnd(k, op, esp, ebp)
 
     def temp(self, ty="1004"):
@@ -2538,6 +2865,8 @@ class Lifter:
             self.void_ret = True
             self.webs()
         self.find_vecs()
+        self.part_pend = []
+        self.find_merges()
         pro = self.prologue()
         self.pro = pro
         self.find_tls()
@@ -2703,6 +3032,8 @@ class Lifter:
                 self.carry = (zero, t_, "b")
                 self.fcmp = self.fmask = None
             for k in b:
+                if self.part_pend:
+                    self.merge_part()
                 try:
                     i = self.ins[k]
                     m, ops = i.mnemonic, i.operands
@@ -2911,6 +3242,14 @@ class Lifter:
                             self.out_args[esp - 4] = (phi[k][0], 4)
                         esp -= 4
                     elif m == "pop":
+                        a_ = self.out_args.get(esp) if k not in pro and not self.od_ret else None
+                        if a_ is not None and (ops[0].type == X.X86_OP_MEM or self.readers((k, full(self.md.reg_name(ops[0].reg))))):
+                            self.out_args.pop(esp)            # `push 8; pop ecx`: a move
+                            if not self.out_args:
+                                self.out_top = None
+                            esp += 4
+                            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], esp, ebp)], [a_[0]])
+                            continue
                         esp += 4
                     elif m in ("add", "sub") and ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg) == "esp":
                         if m == "sub" and self.out_top is None:
@@ -3258,7 +3597,8 @@ class Lifter:
                         used = self.used_after((k, "eax"))
                         # the web joins eax across a partial write: `call; ..; mov al, 1; ret` (a bool function)
                         # reaches the ret through al's write, which reads nothing of the call's result
-                        if used and os.environ.get("L2C_EAXREAD", "1") == "1" and not self.readers((k, "eax")):
+                        if used and os.environ.get("L2C_EAXREAD", "1") == "1" and not self.readers((k, "eax")) and \
+                                (k, "eax") not in self.merge_old:
                             used = False
                         d = ["%s:1004" % self.var_written(k, "eax")] if used else []
                         if k in self.call64:                # its edx:eax is one __int64 an add / sub reads
@@ -3394,8 +3734,18 @@ class Lifter:
                             pushes, ecx_set = [], False
                         else:
                             raise Unsupported("indirect jmp (a switch table?)")
+                    elif m.startswith("fcmov") and len(ops) == 2 and m[5:] in ("b", "nb", "e", "ne", "be", "nbe"):
+                        if flags is None or not self.fpu:
+                            raise Unsupported("%s without a compare" % m)
+                        a, b2, cc = self.cond(k, flags, {"nb": "ae", "nbe": "a"}.get(m[5:], m[5:]))
+                        t = self.temp(F8)
+                        self.emit(k, "OPSELECT", [t], [a, b2, self.fpu[self.st(ops[1])], self.fpu[-1]], "cc=%s" % cc)
+                        self.fpu[-1] = t
                     elif m.startswith("f") or m == "wait":
+                        self.xflags = None
                         self.x87(k, i, esp, ebp)
+                        if self.xflags is not None:           # fcomi: the flags themselves
+                            flags = self.last_comiss = self.xflags
                     elif self.is_sse(i):
                         flags = self.sse(k, i, esp, ebp, flags)
                     elif m == "test" and self.fcmp is not None and ops[0].type == X.X86_OP_REG and \
@@ -3415,6 +3765,10 @@ class Lifter:
                                     self.fmask if isinstance(self.fmask, str) else "mask 0x%x" % self.fmask, m))
                             t = self.temp("9000")
                             fa, fb = self.fcmp
+                            near = {self.ins[q].mnemonic for q in (k - 1, k + 1) if 0 <= q < len(self.ins)}
+                            if cc in ("ord", "unord") or self.fmask == "fcomi" and cc in ("e", "ne") and \
+                                    not near & {"jp", "jnp"}:     # (`jp; je`: the NaN has gone by the jp)
+                                fa, fb, cc = self.fcond(k, fa, fb, {"ord": "np", "unord": "p"}.get(cc, cc))
                             if fa.endswith(":" + F8) or fb.endswith(":" + F8):   # fldz / fld1 against a double:
                                 fa, fb = (re.sub(r"^(-?\d+):%s$" % F4, r"\1:%s" % F8, x) for x in (fa, fb))
                             self.emit(k, "OPCMP", [t], [fa, fb])
@@ -3452,15 +3806,16 @@ class Lifter:
                             depth.setdefault(tgt, esp)
                             self.fpu_at.setdefault(tgt, list(self.fpu))
                             continue
+                        a, b2, cj = self.cond(k, (a, b2) if flags is None else flags, m[1:])
                         self.emit(k, "OPCMP", [t], [a, b2])
                         if fj_:                             # this edge's own copy of the reader
                             self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (
-                                CCINV[CCOF[m]], self.ins[k + 1].address))
+                                CCINV[cj], self.ins[k + 1].address))
                             self.lines.append("L %x" % (i.address + 1))
                             self.join_edge(k, tgt, flags, self.carry)
                             depth.setdefault(tgt, esp)
                             continue
-                        self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (CCOF[m], tgt))
+                        self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (cj, tgt))
                         depth.setdefault(tgt, esp)
                         self.fpu_at.setdefault(tgt, list(self.fpu))
                         self.fpu_branch(tgt, len(self.lines) - 2)
@@ -3471,22 +3826,45 @@ class Lifter:
                         if self.carry is None:
                             raise Unsupported("sbb after an unknown carry")
                         a, b2, cc = self.carry
-                        dn = self.var_written(k, full(self.md.reg_name(ops[0].reg)))
-                        self.emit(k, "OPSETCC", ["%s:1004" % dn], [a, b2], "cc=%s neg=1" % cc)
-                        self.bform[dn] = ("mask", (a, b2, cc))
-                        flags, self.carry = None, None
+                        d = self.dst(k, ops[0], esp, ebp)
+                        self.emit(k, "OPSETCC", [d], [a, b2], "cc=%s neg=1" % cc)
+                        if ops[0].size == 4:
+                            self.bform[d.rsplit(":", 1)[0]] = ("mask", (a, b2, cc))
+                        flags = Flags(d, "0:1004", "carry")
+                        self.carry = (d, "0:1004", "ne")
                     elif m in ("adc", "sbb") and len(ops) == 2 and self.carry is not None:
                         # adc / sbb outside an __int64 pair the pre-pass folded (a pair kept in registers, pushed as
                         # an argument: M&B Operation::execute): d = x +/- y +/- CF, CF as the 0 / 1 of its compare
                         ca, cb, cc = self.carry
                         x, y = self.opnd(k, ops[0], esp, ebp), self.opnd(k, ops[1], esp, ebp)
                         d = self.dst(k, ops[0], esp, ebp)
-                        c, t = "%s:1004" % self.temp().rsplit(":", 1)[0], self.temp()
+                        c, t = "%s:1004" % self.temp().rsplit(":", 1)[0], self.temp(d.rsplit(":", 1)[1])
                         self.emit(k, "OPSETCC", [c], [ca, cb], "cc=%s" % cc)
-                        self.emit(k, "add" if m == "adc" else "sub", [t], [x, y])
-                        self.emit(k, "add" if m == "adc" else "sub", [d], [t, c])
-                        flags, self.carry = (d, "0:1004"), None
-                    elif m.startswith("set") and ("j" + m[3:]) in CCOF and ops and ops[0].type == X.X86_OP_REG:
+                        more = self.flag_reads(k) & {"b", "ae", "be", "a"}
+                        op_ = "add" if m == "adc" else "sub"
+                        if more and m == "sbb":          # the carry out: of either step
+                            c1 = self.temp()
+                            self.emit(k, "OPSETCC", [c1], [x, y], "cc=b")
+                        elif more:
+                            c1, y0 = self.temp(), self.temp(y.rsplit(":", 1)[1])
+                            self.emit(k, "OPASSIGN", [y0], [y])
+                            y = y0
+                        self.emit(k, op_, [t], [x, y])
+                        if more:
+                            c2, co = self.temp(), self.temp()
+                            if m == "adc":
+                                self.emit(k, "OPSETCC", [c1], [t, y], "cc=b")
+                            else:
+                                self.emit(k, "OPSETCC", [c2], [t, c], "cc=b")
+                        self.emit(k, op_, [d], [t, c])
+                        if more:
+                            if m == "adc":
+                                self.emit(k, "OPSETCC", [c2], [d, c], "cc=b")
+                            self.emit(k, "or", [co], [c1, c2])
+                        flags = Flags(d, "0:1004", "carry")
+                        self.carry = (co, "0:1004", "ne") if more else None
+                    elif m.startswith("set") and (("j" + m[3:]) in CCOF or m in ("setp", "setnp") and flags is not None and
+                                                  re.search(r":[45e]00[48]$", flags[0])) and ops and ops[0].type == X.X86_OP_REG:
                         # setcc r8 after cmp / test: the comparison's value (0 / 1) in a byte register
                         a, b2 = flags or ("0:1004", "0:1004")
                         if flags is None:
@@ -3495,25 +3873,26 @@ class Lifter:
                         pre0 = self.od_ret and k >= 2 and self.ins[k - 1].mnemonic in ("cmp", "test") and \
                             self.ins[k - 2].mnemonic == "xor" and \
                             self.ins[k - 2].op_str == "%s, %s" % (rr, rr)
-                        self.emit(k, "OPSETCC", ["%s:2001" % self.var_written(k, rr)],
-                                  [a, b2], "cc=%s%s" % (CCOF["j" + m[3:]], " pre0=1" if pre0 else ""))
-                    elif m.startswith("set") and ("j" + m[3:]) in CCOF and ops and ops[0].type == X.X86_OP_MEM:
+                        a, b2, cc = self.cond(k, flags, m[3:])
+                        self.emit(k, "OPSETCC", [self.dst(k, ops[0], esp, ebp)],
+                                  [a, b2], "cc=%s%s" % (cc, " pre0=1" if pre0 else ""))
+                    elif m.startswith("set") and (("j" + m[3:]) in CCOF or m in ("setp", "setnp") and flags is not None and
+                                                  re.search(r":[45e]00[48]$", flags[0])) and ops and ops[0].type == X.X86_OP_MEM:
                         # setcc byte [m]: the comparison's value stored (a bool local: M&B Operation::execute)
                         if flags is None:
                             raise Unsupported("set%s without a compare" % m[3:])
-                        a, b2 = flags
+                        a, b2, cc = self.cond(k, flags, m[3:])
                         t = "%s:2001" % self.temp().rsplit(":", 1)[0]
-                        self.emit(k, "OPSETCC", [t], [a, b2], "cc=%s" % CCOF["j" + m[3:]])
+                        self.emit(k, "OPSETCC", [t], [a, b2], "cc=%s" % cc)
                         self.emit(k, "OPASSIGN", [self.dst(k, ops[0], esp, ebp)], [t])
                     elif m.startswith("cmov") and ("j" + m[4:]) in CCOF and len(ops) == 2 and \
                             ops[0].type == X.X86_OP_REG:
                         # cmovcc d, s after cmp / test: d = cc ? s : d (cl's branch-free select; flags unchanged)
                         if flags is None:
                             raise Unsupported("%s without a compare" % m)
-                        a, b2 = flags
+                        a, b2, cc = self.cond(k, flags, m[4:])
                         x, y = self.opnd(k, ops[1], esp, ebp), self.opnd(k, ops[0], esp, ebp)
-                        self.emit(k, "OPSELECT", [self.dst(k, ops[0], esp, ebp)], [a, b2, x, y],
-                                  "cc=%s" % CCOF["j" + m[4:]])
+                        self.emit(k, "OPSELECT", [self.dst(k, ops[0], esp, ebp)], [a, b2, x, y], "cc=%s" % cc)
                     elif m in ("cmp", "test"):
                         a, b2 = self.opnd(k, ops[0], esp, ebp), self.opnd(k, ops[1], esp, ebp)
                         if m == "test" and a == b2:
@@ -3524,8 +3903,9 @@ class Lifter:
                             a, b2 = t, "0:%s" % a.rsplit(":", 1)[-1]
                         if os.environ.get("L2C_CMPKEPT", "1") == "1":
                             a, b2 = self.kept_operands(k, a, b2)
-                        flags = (a, b2)
-                        self.carry = (a, b2, "b") if m == "cmp" else None
+                        flags = Flags(a, b2, "cmp" if m == "cmp" else "logic")
+                        self.carry = (a, b2, "b") if m == "cmp" else ("0:1004", "0:1004", "ne") \
+                            if "b" in self.flag_reads(k) else None
                     elif m == "mov" and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and \
                             ops[0].reg == ops[1].reg:
                         pass                                   # `mov edi, edi`: alignment filler (after a jmp)
@@ -3583,12 +3963,16 @@ class Lifter:
                         if x != d:
                             self.emit(k, "OPASSIGN", [d], [x])
                         flags, self.carry = (d, "0:1004"), None
+                    elif m in ("or", "and", "xor") and self.merge and self.part_logic(k, i):
+                        flags = self.carry = None
                     elif m in ARITH:
                         d = self.dst(k, ops[0], esp, ebp)
                         if m == "xor" and ops[0].type == X.X86_OP_REG and len(ops) == 2 and ops[1].type == X.X86_OP_REG \
                                 and ops[0].reg == ops[1].reg:
                             self.emit(k, "OPASSIGN", [d], ["0:1004"])
                             flags = (d, "0:1004")
+                            if self.flag_reads(k) & {"b", "ae", "be", "a"}:
+                                self.carry = ("0:1004", "0:1004", "ne")
                             continue
                         if m in ("or", "and") and ops[0].type == X.X86_OP_REG and ops[0].size == 4 and len(ops) == 2 \
                                 and ops[1].type == X.X86_OP_IMM and (ops[1].imm & 0xFFFFFFFF) == \
@@ -3625,12 +4009,43 @@ class Lifter:
                             a_old = t0
                         else:
                             a_old = a
+                        rd_ = self.flag_reads(k) if m not in ("and", "or", "xor") else ()
+                        x_ = y_ = bit_ = None
+                        if m == "sub" and rd_ & {"l", "ge", "g", "le", "b", "ae", "be", "a"}:
+                            x_, y_ = self.kept_operands(k, a, b2)    # what l / b .. compare: the operands
+                            if x_ == a and (a == d or a.startswith("[")):
+                                x_ = self.temp(a.rsplit(":", 1)[1])
+                                self.emit(k, "OPASSIGN", [x_], [a])
+                            if y_ == b2 and b2.rsplit(":", 1)[0] == d.rsplit(":", 1)[0]:
+                                y_ = self.temp(b2.rsplit(":", 1)[1])
+                                self.emit(k, "OPASSIGN", [y_], [b2])
+                        elif m == "add" and rd_ & {"b", "ae", "be", "a"} and a_old is a and not b2.startswith(("[", "?")) and \
+                                b2.rsplit(":", 1)[0] == d.rsplit(":", 1)[0]:
+                            a_old = self.temp(a.rsplit(":", 1)[1])
+                            self.emit(k, "OPASSIGN", [a_old], [a])
+                        elif m in ("shl", "sal", "shr", "sar") and rd_ & {"b", "ae", "be", "a"} and re.match(r"\d+:", b2):
+                            n_ = int(b2.split(":")[0]) & 31        # CF: the last bit shifted out
+                            if n_:
+                                w_ = {1: 8, 2: 16}.get(ops[0].size, 32)
+                                bit_, s_ = self.temp(), self.temp()
+                                self.emit(k, "shr", [s_], [a.rsplit(":", 1)[0] + ":" + {8: "2001", 16: "2002", 32: "2004"}[w_],
+                                                           "%d:1004" % (w_ - n_ if m in ("shl", "sal") else n_ - 1)])
+                                self.emit(k, "and", [bit_], [s_, "1:1004"])
+                        if m == "sar" and a[-5:] in (":2001", ":2002"):
+                            a = a[:-5] + (":1001" if a.endswith("1") else ":1002")      # the sign comes in from the left
                         self.emit(k, ARITH[m], [d], [a, b2])
-                        flags = (d, "0:1004")
+                        flags = Flags(d, "0:1004", {"sub": "sub", "add": "add"}.get(m, "logic" if m in (
+                            "and", "or", "xor") else "shift"), x_, y_)
                         # CF: sub a, b -> a <u b; add a, b -> the sum <u a (unsigned overflow), for an adc / sbb
-                        self.carry = (a, b2, "b") if m == "sub" else (d, a_old, "b") if m == "add" and \
+                        self.carry = (x_ or a, y_ or b2, "b") if m == "sub" else (d, a_old, "b") if m == "add" and \
                             not d.startswith("[") else (d, b2, "b") if m == "add" and not b2.startswith("[") and \
-                            self.adc_follows(k) else None      # (add [m], x: [m] now <u x)
+                            rd_ & {"b", "ae", "be", "a"} else (bit_, "0:1004", "ne") if bit_ else \
+                            ("0:1004", "0:1004", "ne") if m in ("and", "or", "xor") and "b" in self.flag_reads(k) \
+                            else None                          # (add [m], x: [m] now <u x)
+                    elif m in ("imul", "mul", "div", "idiv") and len(ops) == 1 and (ops[0].size == 2 or ops[0].size == 1 and (
+                            m in ("div", "idiv") or (k, "eax") in self.merge)):
+                        self.narrow_muldiv(k, i, esp, ebp)
+                        flags = self.carry = None
                     elif m in ("imul", "mul") and len(ops) == 1 and ops[0].size == 4 and \
                             os.environ.get("L2C_MULHI", "1") == "1":
                         # edx:eax = eax * x, not a division by a constant: an __int64 product, its halves split out
@@ -3674,7 +4089,7 @@ class Lifter:
                     elif m in ("inc", "dec"):
                         d = self.dst(k, ops[0], esp, ebp)
                         self.emit(k, "add" if m == "inc" else "sub", [d], [self.opnd(k, ops[0], esp, ebp), "1:1004"])
-                        flags = (d, "0:1004")
+                        flags = Flags(d, "0:1004", "incdec")
                     elif m in ("neg", "not"):
                         d = self.dst(k, ops[0], esp, ebp)
                         x = self.opnd(k, ops[0], esp, ebp)
@@ -3688,8 +4103,9 @@ class Lifter:
                             flags, self.carry = (d, "0:1004"), c
                             continue
                         self.emit(k, m, [d], [x])
-                        flags = (d, "0:1004")
-                        self.carry = (x, "0:1004", "ne") if m == "neg" else self.carry
+                        if m == "neg":                         # (not leaves the flags alone)
+                            flags = Flags(d, "0:1004", "neg")
+                            self.carry = (d if x.startswith("[") else x, "0:1004", "ne")
                     elif m == "cdq":
                         pass                                   # edx = sign of eax: implied by the idiv that follows
                     elif m in ("idiv", "div"):
@@ -3703,10 +4119,8 @@ class Lifter:
                         self.block_copy(k, i)
                     elif m in ("rep stosd", "rep stosb"):
                         self.block_fill(k, i)
-                    elif m in ("movsd", "movsb") and not ops:  # a single unrolled element of a copy
-                        raise Unsupported("string move without rep")
                     elif m in ("lock xadd", "xadd", "xchg", "lock xchg") and len(ops) == 2 and \
-                            X.X86_OP_MEM in (ops[0].type, ops[1].type):
+                            X.X86_OP_MEM in (ops[0].type, ops[1].type) and ops[0].size == 4:
                         flags = self.interlocked(k, i, esp, ebp)
                     elif m == "rdtsc":
                         if not self.readers((k, "edx")):  # the low half only: (unsigned)__rdtsc()
@@ -3733,7 +4147,7 @@ class Lifter:
                                                                                   "%d:1004" % ops[1].imm], "s0=" + f)
                         flags = None
                     elif m == "cbw":                           # ax = (short)(char)al
-                        self.emit(k, "OPASSIGN", ["%s:1002" % self.var_written(k, "eax")],
+                        self.emit(k, "OPASSIGN", [self.part_dst(k, "eax", "1002")],
                                   ["%s:1001" % self.var_read(k, "eax")])
                     elif m == "bswap" and ops[0].size == 4:
                         f = "?__lift_bswap@@YAXXZ"
@@ -3777,6 +4191,11 @@ class Lifter:
                         # eax = (int)(short)ax
                         self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "eax")],
                                   ["%s:1002" % self.var_read(k, "eax")])
+                    elif m in EXTRA or m == "movsd":
+                        flags = self.extra(k, i, esp, ebp, flags)
+                        if m == "jecxz":
+                            depth.setdefault(ops[0].imm, esp)
+                            self.fpu_at.setdefault(ops[0].imm, list(self.fpu))
                     else:
                         raise Unsupported("instruction %s" % m)
                 except Exception as ex:             # partial: any failure here (an x87 stack left short by an
@@ -3786,6 +4205,8 @@ class Lifter:
                     # partial mode: keep going; the construct becomes a marker the emitter writes as a comment
                     self.lines.append("I %x OPUNSUP 0 0 | <- ; why=%s" % (self.ins[k].address,
                                       re.sub(r"\s+", "_", str(ex))[:80]))
+            if self.part_pend:
+                self.merge_part()
             last = self.ins[b[-1]]
             if self.strict > 1 and self.out_args and not last.mnemonic.startswith("j") and last.mnemonic != "ret" and \
                     bn + 1 < len(self.bl):
@@ -3865,7 +4286,7 @@ class Lifter:
                 new = "%x" % (int(body[-1].split()[1], 16) + 1)
                 tail, after = ["I %s OPGOTO 0 0 |  <- s0:0 -> ; s0=L%s" % (body[-1].split()[1], new)], ["L " + new]
             for k in sorted(at, reverse=True):
-                ren = {t: self.temp().rsplit(":", 1)[0] for t in own - out}
+                ren = {t: self.temp().rsplit(":", 1)[0] for t in sorted(own - out)}
                 L[k:k + 1] = [re.sub(r"\bt\d+(?=:)", lambda m: ren.get(m.group(0), m.group(0)), l) for l in body] + tail
                 if k < r:
                     r += len(body) + len(tail) - 1
@@ -3969,6 +4390,11 @@ class Lifter:
         xorps (0.0 when both operands are one register, a negation by a sign-mask constant otherwise), comiss
         compares (their jcc reads CF/ZF: jbe is <=, ja is >), and the int <-> float conversions."""
         m, ops = i.mnemonic, i.operands
+        if m in ("movlps", "movhps") or m in XSSE and not (self.vecs and self.xmm_of(i, 0) and
+                                                             self.var_written(k, self.xmm_of(i, 0)) in self.vecs):
+            f_ = self.sse_extra(k, i, esp, ebp, flags or 0)
+            if f_ is not None:
+                return f_ or None
         if (self.vecs or m in PONLY or m in PBIT) and self.vec(k, i, esp, ebp, flags):
             return flags
         if m in SSE_MOVES:
@@ -4112,6 +4538,362 @@ class Lifter:
             call("SseClamp" if hi else "SseMax", d, [cur, x] + ([hi] if hi else []), "e004")
         return flags
 
+    def lib(self, k, fn, d, srcs):
+        """d = the helper fn (il2c_lift.py HELPERS) of srcs"""
+        f = "?__lift_%s@@YAXXZ" % fn
+        self.emit(k, "OPCALL", [d] if d else [], [f + ":1004"] + srcs, "s0=" + f)
+        return d
+
+    def low16(self, k, r, v):
+        """ax or dx (r: the whole register) written with v, the rest of the register kept where something reads it"""
+        if (k, r) in self.merge_lost:
+            raise Unsupported("the upper half of %s kept by a 16-bit multiply" % r)
+        self.emit(k, "OPASSIGN", [self.part_dst(k, r, "2002")], [v])
+
+    def narrow_muldiv(self, k, i, esp, ebp):
+        """mul / imul / div / idiv by an r8 or r16: ax, or dx:ax"""
+        m, w = i.mnemonic, i.operands[0].size
+        sg = m[0] == "i"
+        x = self.opnd(k, i.operands[0], esp, ebp).rsplit(":", 1)[0] + ":" + (("1001", "1002") if sg else ("2001", "2002"))[w - 1]
+        ty, sh = ("1004", "sar") if sg else ("2004", "shr")
+        eax, edx = "%s:" % self.var_read(k, "eax"), "%s:" % self.var_read(k, "edx")
+        if m in ("mul", "imul"):
+            t = self.temp(ty)
+            self.emit(k, "OPMUL", [t], [eax + x[-4:], x])
+            hi = w == 2 and self.readers((k, "edx"))
+            if hi:
+                h = self.temp(ty)
+                self.emit(k, sh, [h], [t, "16:1004"])
+            self.low16(k, "eax", t)
+            if hi:
+                self.low16(k, "edx", h)
+            return
+        if w == 1:
+            num = eax + ("1002" if sg else "2002")
+        else:
+            h, lo, num = self.temp(), self.temp(), self.temp(ty)
+            self.emit(k, "shl", [h], [edx + "2002", "16:1004"])
+            self.emit(k, "OPASSIGN", [lo], [eax + "2002"])
+            self.emit(k, "or", [num], [h, lo])
+        a, b, q, r = (self.temp(ty) for _ in range(4))
+        self.emit(k, "OPASSIGN", [a], [num])
+        self.emit(k, "OPASSIGN", [b], [x])
+        self.emit(k, "OPDIV", [q], [a, b])
+        self.emit(k, "OPMOD", [r], [a, b])
+        if w == 2:
+            self.low16(k, "eax", q)
+            self.low16(k, "edx", r)
+            return
+        u, v, z = self.temp(), self.temp(), self.temp()        # al = q, ah = r
+        self.emit(k, "and", [u], [q, "255:1004"])
+        self.emit(k, "shl", [v], [r, "8:1004"])
+        self.emit(k, "or", [z], [u, v])
+        self.low16(k, "eax", z)
+
+    def step(self, k, r, n):
+        """a string instruction's pointer (or count) after it: r + n, where something reads it"""
+        if self.used_after((k, r)):
+            self.emit(k, "add", ["%s:1004" % self.var_written(k, r)], ["%s:1004" % self.var_read(k, r), n])
+
+    def extra(self, k, i, esp, ebp, flags):
+        """Instructions c2 has in its table and seldom writes, as plain IL or a helper. -> the flags after it"""
+        m, ops = i.mnemonic, i.operands
+        eax = "%s:1004" % self.var_read(k, "eax")
+        szof = lambda x: {"b": 1, "w": 2, "d": 4}[x[-1]]
+        dead = lambda *rs: [r for r in rs if any(self.ins[q].mnemonic != "ret" for q in self.readers((k, r)))]
+        if m == "sahf":                                      # fnstsw ax; sahf: the flags as fcomi sets them
+            if self.fcmp is None:
+                raise Unsupported("sahf without a float compare")
+            self.last_comiss = self.fcmp
+            self.fcmp = self.fmask = None
+            return self.last_comiss
+        if m == "lahf":                                      # `fcomi; lahf; test ah, MASK`: as after fnstsw
+            if flags is not None and flags is self.last_comiss:
+                self.fcmp = flags
+            return flags
+        if m == "jecxz":
+            t = self.temp("9000")
+            self.emit(k, "OPCMP", [t], ["%s:1004" % self.var_read(k, "ecx"), "0:1004"])
+            self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=e s0=L%x" % ops[0].imm)
+            return flags
+        if m == "cwd":
+            t = self.temp()
+            self.emit(k, "sar", [t], ["%s:1002" % self.var_read(k, "eax"), "15:1004"])
+            self.low16(k, "edx", t)
+            return flags
+        if m in ("rol", "ror", "rcl", "rcr"):
+            w = 8 * ops[0].size
+            x, d = self.opnd(k, ops[0], esp, ebp), None
+            x = x.rsplit(":", 1)[0] + ":" + {8: "2001", 16: "2002", 32: "2004"}[w]
+            n = self.opnd(k, ops[1], esp, ebp) if len(ops) > 1 else "1:1004"
+            if m[1] == "o" and w == 32:
+                d = self.dst(k, ops[0], esp, ebp)
+                self.lib(k, "rot" + m[2], d, [x, n])
+                self.carry = None
+                return flags
+            if m[1] == "c":
+                if n != "1:1004" or self.carry is None:
+                    raise Unsupported("%s of an unknown carry" % m)
+                c, out, a, b = (self.temp() for _ in range(4))
+                self.emit(k, "OPSETCC", [c], list(self.carry[:2]), "cc=%s" % self.carry[2])
+                self.emit(k, "shr", [out], [x, "%d:1004" % (w - 1 if m == "rcl" else 0)])
+                self.emit(k, "and", [out], [out, "1:1004"])
+                self.emit(k, "shl" if m == "rcl" else "shr", [a], [x, "1:1004"])
+                if m == "rcr":
+                    self.emit(k, "shl", [c], [c, "%d:1004" % (w - 1)])
+                self.emit(k, "or", [self.dst(k, ops[0], esp, ebp)], [a, c])
+                self.carry = (out, "0:1004", "ne")
+                return flags
+            c, r, v, a, b = (self.temp() for _ in range(5))   # 8 and 16 bits: two shifts
+            self.emit(k, "OPASSIGN", [v], [x])
+            self.emit(k, "and", [c], [n, "%d:1004" % (w - 1)])
+            self.emit(k, "sub", [r], ["%d:1004" % w, c])
+            self.emit(k, "shl", [a], [v, c if m == "rol" else r])
+            self.emit(k, "shr", [b], [v, r if m == "rol" else c])
+            self.emit(k, "or", [self.dst(k, ops[0], esp, ebp)], [a, b])
+            self.carry = None
+            return flags
+        if m in ("shld", "shrd"):                            # a shift of the two registers as one __int64
+            if ops[0].size != 4:
+                raise Unsupported("%s of 16 bits" % m)
+            x, y = (self.opnd(k, o, esp, ebp).rsplit(":", 1)[0] + ":2004" for o in ops[:2])
+            n = self.opnd(k, ops[2], esp, ebp) if ops[2].type == X.X86_OP_IMM else "%s:2001" % self.var_read(k, "ecx")
+            hi, lo, h, t, c = (self.temp(z) for z in ("2008", "2008", "2008", "2008", "1004"))
+            if m == "shrd":
+                x, y = y, x
+            self.emit(k, "OPASSIGN", [hi], [x])
+            self.emit(k, "OPASSIGN", [lo], [y])
+            self.emit(k, "shl", [h], [hi, "32:1004"])
+            self.emit(k, "or", [t], [h, lo])
+            self.emit(k, "and", [c], [n, "31:1004"])
+            if m == "shld":
+                self.emit(k, "shl", [t], [t, c])
+                self.emit(k, "shr", [t], [t, "32:1004"])
+            else:
+                self.emit(k, "shr", [t], [t, c])
+            d = self.dst(k, ops[0], esp, ebp)
+            self.emit(k, "OPASSIGN", [d], [t])
+            self.carry = None
+            return Flags(d, "0:1004", "shift")
+        if m in ("bt", "bts", "btr", "btc"):
+            if ops[0].size != 4 or ops[0].type == X.X86_OP_MEM and ops[1].type != X.X86_OP_IMM:
+                raise Unsupported("%s of a bit string" % m)
+            x, n = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":2004", self.opnd(k, ops[1], esp, ebp)
+            if ops[1].type == X.X86_OP_IMM:
+                n = "%d:1004" % (ops[1].imm & 31)
+            else:
+                c = self.temp()
+                self.emit(k, "and", [c], [n, "31:1004"])
+                n = c
+            t, b, v = self.temp(), self.temp(), self.temp()
+            self.emit(k, "shr", [t], [x, n])
+            self.emit(k, "and", [b], [t, "1:1004"])
+            if m != "bt":
+                self.emit(k, "shl", [v], ["1:1004", n])
+                if m == "btr":
+                    self.emit(k, "not", [v], [v])
+                self.emit(k, {"bts": "or", "btr": "and", "btc": "xor"}[m], [self.dst(k, ops[0], esp, ebp)],
+                          [x[:-4] + "1004", v])
+            self.carry = (b, "0:1004", "ne")
+            return Flags(b, "0:1004", "carry")
+        if m in ("bsf", "bsr"):
+            if ops[0].size != 4:
+                raise Unsupported("%s of 16 bits" % m)
+            x = self.temp()
+            self.emit(k, "OPASSIGN", [x], [self.opnd(k, ops[1], esp, ebp)])
+            self.lib(k, m, self.dst(k, ops[0], esp, ebp), [x])
+            return Flags(x, "0:1004", "logic")
+        if m == "xchg":
+            a, b = (self.opnd(k, o, esp, ebp) for o in ops)
+            t, u = self.temp(a.rsplit(":", 1)[1]), self.temp(b.rsplit(":", 1)[1])
+            self.emit(k, "OPASSIGN", [t], [a])
+            self.emit(k, "OPASSIGN", [u], [b])
+            r0, r1 = (full(self.md.reg_name(o.reg)) if o.type == X.X86_OP_REG else None for o in ops)
+            if r0 is not None and r0 == r1:                  # `xchg al, ah`
+                sh, d = self.temp(), "%s:1004" % self.var_written(k, r0)
+                lo, hi = (u, t) if self.md.reg_name(ops[0].reg)[-1] == "l" else (t, u)
+                n_, w_ = self.temp(), self.temp()
+                self.emit(k, "shl", [sh], [hi, "8:1004"])
+                self.emit(k, "or", [n_], [lo, sh])
+                self.emit(k, "and", [w_], ["%s:1004" % self.var_read(k, r0), "-65536:1004"])
+                self.emit(k, "or", [d], [w_, n_])
+                return flags
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], esp, ebp)], [u])
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[1], esp, ebp)], [t])
+            return flags
+        if m.startswith("lock "):
+            mm = ops[0].mem
+            if ops[0].size != 4 or not mm.base or mm.index or self.md.reg_name(mm.base) == "esp":
+                raise Unsupported("interlocked address")
+            p = "%s:1004" % self.var_read(k, full(self.md.reg_name(mm.base)))
+            if mm.disp:
+                t = self.temp()
+                self.emit(k, "add", [t], [p, "%d:1004" % mm.disp])
+                p = t
+            r = self.temp()
+            if m in ("lock inc", "lock dec"):
+                self.lib(k, m[5:], r, [p])
+                return Flags(r, "0:1004", "incdec")
+            v = self.opnd(k, ops[1], esp, ebp)
+            if m == "lock sub":
+                n_ = self.temp()
+                self.emit(k, "neg", [n_], [v])
+                v = n_
+            self.lib(k, "xadd", r, [p, v])
+            self.carry = None
+            if self.flag_reads(k):
+                t = self.temp()
+                self.emit(k, "add", [t], [r, v])
+                r = t
+            return Flags(r, "0:1004", "add")
+        # the string instructions, forwards (cl never sets the direction flag)
+        si, di, cx = ("%s:1004" % self.var_read(k, r) for r in ("esi", "edi", "ecx"))
+        n = szof(m)
+        ty = MTY[n]
+        if m[:4] in ("movs", "stos", "lods", "cmps", "scas"):
+            step = "%d:1004" % n
+            if m[:4] == "movs":
+                self.emit(k, "OPASSIGN", ["[%s]:%s" % (di, ty)], ["[%s]:%s" % (si, ty)])
+            elif m[:4] == "stos":
+                self.emit(k, "OPASSIGN", ["[%s]:%s" % (di, ty)], [eax[:-4] + ty])
+            elif m[:4] == "lods":
+                d = self.part_dst(k, "eax", ty) if n < 4 else "%s:1004" % self.var_written(k, "eax")
+                self.emit(k, "OPASSIGN", [d], ["[%s]:%s" % (si, ty)])
+            else:
+                a, b = self.temp(ty), self.temp(ty)
+                self.emit(k, "OPASSIGN", [a], ["[%s]:%s" % (si, ty) if m[0] == "c" else eax[:-4] + ty])
+                self.emit(k, "OPASSIGN", [b], ["[%s]:%s" % (di, ty)])
+                flags = Flags(a, b, "cmp")
+                self.carry = (a, b, "b")
+            if m[:4] in ("movs", "lods", "cmps"):
+                self.step(k, "esi", step)
+            if m[:4] != "lods":
+                self.step(k, "edi", step)
+            return flags
+        if m == "repne scasb":                               # ecx = what is left of the count
+            old = self.temp()
+            self.emit(k, "OPASSIGN", [old], [cx])
+            left = self.temp()
+            self.lib(k, "scasb", left, [di, eax[:-4] + "2001", cx])
+            if dead("edi"):
+                t = self.temp()
+                self.emit(k, "sub", [t], [old, left])
+                self.step(k, "edi", t)
+            self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "ecx")], [left])
+            self.carry = None
+            return None
+        nb = cx
+        if n > 1:
+            nb = self.temp()
+            self.emit(k, "shl", [nb], [cx, "%d:1004" % (n // 2)])
+        if m.startswith("repe cmps"):
+            if dead("esi", "edi", "ecx"):
+                raise Unsupported("repe cmps whose pointers are read after it")
+            r = self.temp()
+            self.lib(k, "memcmp", r, [si, di, nb])
+            self.carry = (r, "0:1004", "l") if n == 1 else None
+            return Flags(r, "0:1004", "carry")
+        if m == "rep movsw":
+            self.lib(k, "memcpy", None, [di, si, nb])
+            self.string_end(k, nb)
+        else:
+            self.lib(k, "fill16", None, [di, eax[:-4] + "1002", cx])
+            self.string_end(k, nb)
+        return flags
+
+    def string_end(self, k, nb):
+        """edi, esi and ecx after a rep movs / stos of nb bytes, where something reads them"""
+        i = self.ins[k]
+        rs = ("edi", "esi") if "movs" in i.mnemonic + " " + i.op_str else ("edi",)
+        for r in rs:
+            if any(q not in self.skip and self.ins[q].mnemonic not in ("ret", "call", "pop") for q in self.readers((k, r))):
+                self.step(k, r, nb)
+        if any(q not in self.skip and self.ins[q].mnemonic not in ("ret", "call", "pop") for q in self.readers((k, "ecx"))):
+            self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "ecx")], ["0:1004"])
+
+    def mask_const(self, k, op, w):
+        """"neg" / "abs" when an operand of a scalar xorps / andps is the sign mask or its complement (a constant in
+        the image, or a register loaded from one); None: something else"""
+        for _ in range(3):
+            if op.type == X.X86_OP_MEM:
+                if op.mem.base or op.mem.index:
+                    return None
+                a = op.mem.disp & 0xFFFFFFFF
+                v = (self.dword(a + w - 4), self.dword(a) if w == 8 else None)
+                return {(0x80000000, None if w == 4 else 0): "neg",
+                        (0x7FFFFFFF, None if w == 4 else 0xFFFFFFFF): "abs"}.get(v)
+            d = self.one_def(k, self.md.reg_name(op.reg))
+            if d is None or self.ins[d].mnemonic not in SSE_MOVES or len(self.ins[d].operands) < 2:
+                return None
+            k, op = d, self.ins[d].operands[1]
+        return None
+
+    def sse_extra(self, k, i, esp, ebp, flags):
+        """Scalar SSE / SSE2 instructions outside the moves and arithmetic; None: not one of them"""
+        m, ops = i.mnemonic, i.operands
+        x0, x1 = self.xmm_of(i, 0), self.xmm_of(i, 1) if len(ops) > 1 else None
+        rd = lambda n, ty: self.opnd(k, ops[n], esp, ebp).rsplit(":", 1)[0] + ":" + ty
+        wr = lambda ty: "%s:%s" % (self.var_written(k, x0), ty) if x0 else self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" + ty
+        if m in ("andps", "andnps", "orps", "xorps", "andpd", "andnpd", "orpd", "xorpd"):
+            w, ty = (8, "e008") if m.endswith("d") else (4, "e004")
+            if m[0] == "x" and x0 == x1:
+                return None
+            c = self.mask_const(k, ops[1], w)
+            c0 = self.mask_const(k, ops[0], w) if c is None and m[:3] != "and" else None   # (the mask loaded first)
+            if m[:3] == "xor" and "neg" in (c, c0):
+                self.emit(k, "neg", [wr(ty)], [rd(0 if c else 1, ty)])
+            elif m[:4] in ("andp",) and (c == "abs" or self.mask_const(k, ops[0], w) == "abs"):
+                self.lib(k, "abs", wr(ty), [rd(0 if c == "abs" else 1, ty)])
+            elif m[:4] == "andn" and self.mask_const(k, ops[0], w) == "neg":
+                self.lib(k, "abs", wr(ty), [rd(1, ty)])
+            else:
+                self.lib(k, "f%s%d" % (m[:-2], w), wr(ty), [rd(0, ty), rd(1, ty)])
+            return flags
+        if m in ("minsd", "maxsd"):
+            a, b = rd(0, "e008"), rd(1, "e008")
+            self.emit(k, "OPSELECT", [wr("e008")], [a, b, a, b], "cc=%s" % ("l" if m == "minsd" else "g"))
+            return flags
+        if m in ("sqrtsd", "sqrtss"):
+            ty = "e008" if m == "sqrtsd" else "e004"
+            self.lib(k, "sqrt", wr(ty), [rd(1, ty)])
+            return flags
+        if m == "cvtsd2si":
+            self.lib(k, "cvtsd2si", self.dst(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":1004", [rd(1, "e008")])
+            return flags
+        if m in ("cvtps2pd", "cvtpd2ps"):                    # (of a scalar: cl uses them for the partial-register stall)
+            a, b = ("e004", "e008") if m == "cvtps2pd" else ("e008", "e004")
+            self.emit(k, "OPASSIGN", [wr(b)], [rd(1, a)])
+            return flags
+        if m in ("cvtdq2ps", "cvtdq2pd"):
+            self.emit(k, "OPASSIGN", [wr("e004" if m == "cvtdq2ps" else "e008")], [rd(1, "1004")])
+            return flags
+        if m == "movd":
+            if x0:
+                us = self.readers((k, x0))
+                if us and all(self.ins[q].mnemonic in ("cvtdq2ps", "cvtdq2pd") for q in us):
+                    self.emit(k, "OPASSIGN", [wr("1004")], [rd(1, "1004")])       # an int on its way to a float
+                elif ops[1].type == X.X86_OP_MEM:
+                    self.emit(k, "OPASSIGN", [wr("e004")], [rd(1, "e004")])
+                else:
+                    self.lib(k, "asfloat", wr("e004"), [rd(1, "1004")])
+            elif ops[0].type == X.X86_OP_MEM:
+                self.emit(k, "OPASSIGN", [wr("e004")], [rd(1, "e004")])
+            else:
+                self.lib(k, "asint", self.dst(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":1004", [rd(1, "e004")])
+            return flags
+        if m in ("movq", "movlpd") and not (x0 and x1):
+            self.emit(k, "OPASSIGN", [wr("e008")], [rd(1, "e008")])
+            return flags
+        if m in ("movlps", "movhps"):                        # half a vector
+            hl = "h" if m == "movhps" else "l"
+            if x0:
+                mem = rd(1, "e004")
+                self.vcall(k, "load%s_pi" % hl, wr("e016"), [self.vread(k, i, 0, esp, ebp), mem])
+            else:
+                self.vcall(k, "store%s_pi" % hl, None, [rd(0, "e004"), self.vread(k, i, 1, esp, ebp)])
+            return flags
+        return None
+
     def interlocked(self, k, i, esp, ebp):
         """`lock xadd [m], r` is r = _InterlockedExchangeAdd(&m, r), `xchg [m], r` r = _InterlockedExchange(&m, r)
         (the intrinsics compile to exactly these; a refcount's ++ / -- is xadd with 1 / -1)."""
@@ -4191,9 +4973,10 @@ class Lifter:
             if self.readers((ke, "ecx")):
                 self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(ke, "ecx")], ["0:1004"])
             return
-        if v is None:
+        if v is None and i.mnemonic != "rep stosb":
             raise Unsupported("rep stos of a non-constant")
-        v &= 0xFFFFFFFF
+        vt = None if v is not None else "%s:2001" % self.var_read(k, "eax")
+        v = 0 if v is None else v & 0xFFFFFFFF
         unit = 4 if i.mnemonic.endswith("d") else 1
         if unit == 4 and v not in (0, 0xFFFFFFFF) and len({(v >> s_) & 0xFF for s_ in (0, 8, 16, 24)}) != 1:
             raise Unsupported("rep stosd of 0x%x" % v)
@@ -4215,9 +4998,10 @@ class Lifter:
             n = t
         a = [self.temp(), self.temp(), self.temp()]
         self.emit(k, "OPARG", [a[0]], ["%s:1004" % self.var_read(k, "edi")])
-        self.emit(k, "OPARG", [a[1]], ["%d:1004" % (v & 0xFF)])
+        self.emit(k, "OPARG", [a[1]], [vt or "%d:1004" % (v & 0xFF)])
         self.emit(k, "OPARG", [a[2]], [n])
         self.emit(k, "OPCALL", [], ["?__lift_memset@@YAXXZ:1004"] + a, "s0=?__lift_memset@@YAXXZ")
+        self.string_end(k, n)
 
     def crt_math(self, va):
         """(name, argument count) when va is a CRT x87 math helper (`__CIsqrt` ..), by fingerprint."""
@@ -4273,6 +5057,7 @@ class Lifter:
         self.emit(k, "OPCALL", [], ["?__lift_memcpy@@YAXXZ:1004"] + a, "s0=?__lift_memcpy@@YAXXZ")
         if unit == 1 and len(self.lines) == n0 + 4:
             self.hoist_copy(n0)
+        self.string_end(k, n)
 
     def copy_root(self, k, r):
         """The value r holds at k, through register copies (`mov eax, ecx`): the first non-copy definition."""
@@ -4779,7 +5564,7 @@ class Lifter:
                 un = self.unsigned_fild.get(k)
                 t = self.temp(self.fild_type(k if un is None else un))
                 src = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" + (
-                    MTY.get(ops[0].size, "1004") if un is None else "2004")
+                    {2: "1002"}.get(ops[0].size, MTY.get(ops[0].size, "1004")) if un is None else "2004")
                 self.emit(k, "OPASSIGN", [t], [src])
                 self.fpu.append(t)
             else:
@@ -4807,7 +5592,7 @@ class Lifter:
                 raise Unsupported("x87 stack underflow")
             c = self.temp(F8)
             self.emit(k, "OPASSIGN", [c], [self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" +
-                                           MTY.get(ops[0].size, "1004")])
+                                           {2: "1002"}.get(ops[0].size, "1004")])
             op = FOPS[FIOPS[m]]
             a, b = self.fpu[-1], c
             if op in ("subr", "divr"):
@@ -4842,8 +5627,8 @@ class Lifter:
             if not self.fpu:
                 raise Unsupported("x87 stack underflow")
             other = self.fpu[self.st(ops[1] if len(ops) > 1 else ops[0])] if ops else self.fpu[-2]
-            self.fcmp = (self.fpu[-1], other)
-            self.fmask = "fcomi"                          # the flags themselves: the next jcc reads them
+            self.xflags = (self.fpu[-1], other)           # the flags themselves: the next jcc reads them
+            self.fcmp = self.fmask = None
             if m.endswith("p") or m in ("fcompi", "fucompi"):   # capstone's names for fcomip / fucomip
                 self.fpu.pop()
             return
@@ -4885,7 +5670,8 @@ class Lifter:
             self.fpu[-1] = t
             return
         if m == "fchs":
-            t = self.temp(F4)
+            # (a double stays one: C++ rounds `-(float)x`)
+            t = self.temp(F8 if self.fpu[-1].endswith((":" + F8, ":4008", ":5008", ":e008")) else F4)
             self.emit(k, "neg", [t], [self.fpu[-1]])
             self.fpu[-1] = t
             return
@@ -4906,6 +5692,40 @@ class Lifter:
             return
         if m in ("fnstsw", "fstsw", "wait", "fwait"):
             return
+        if m == "ftst":
+            if not self.fpu:
+                raise Unsupported("x87 stack underflow")
+            self.fcmp = (self.fpu[-1], "0:%s" % F4)
+            return
+        if m in ("ficom", "ficomp"):
+            if not self.fpu:
+                raise Unsupported("x87 stack underflow")
+            c = self.temp(F8)
+            self.emit(k, "OPASSIGN", [c], [self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" +
+                                           {2: "1002"}.get(ops[0].size, "1004")])
+            self.fcmp = (self.fpu[-1], c)
+            if m == "ficomp":
+                self.fpu.pop()
+            return
+        if m in X87FN:
+            take, give = X87FN[m]
+            if len(self.fpu) < take:
+                raise Unsupported("x87 stack underflow")
+            t = self.temp(F8)
+            self.lib(k, m, t, [self.fpu[-1 - n] for n in range(take)])
+            keep = [self.fpu[-2]] if give == 2 else []         # fprem, fscale: st1 stays
+            del self.fpu[len(self.fpu) - take:]
+            self.fpu += keep + [t]
+            return
+        if m in ("fist", "fistp") and ops and ops[0].type == X.X86_OP_MEM and (m == "fist" or ops[0].size == 2) and \
+                ops[0].size < 8 and self.fpu:
+            t = self.temp()                                    # rounded to nearest; the value stays for fist
+            self.lib(k, "x87round" + ("16" if ops[0].size == 2 else ""), t, [self.fpu[-1]])
+            self.emit(k, "OPASSIGN", [self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" +
+                                      {2: "1002"}.get(ops[0].size, "1004")], [t])
+            if m == "fistp":
+                self.fpu.pop()
+            return
         if m == "fistp" and ops and ops[0].type == X.X86_OP_MEM and ops[0].size == 8 and \
                 os.environ.get("C2_BUILD", "").startswith("15"):
             # `fld dword [f]; fistp qword [r]`: Spore's vetted X87RoundToInt64 (sse_helpers.h), round to nearest
@@ -4917,6 +5737,11 @@ class Lifter:
             self.emit(k, "OPARG", [a], [x])
             f = "?__lift_X87RoundToInt64@@YAXXZ"
             self.emit(k, "OPCALL", [self.dst(k, ops[0], esp, ebp)], [f + ":1004", a], "s0=" + f)
+            return
+        if m == "fistp" and ops and ops[0].type == X.X86_OP_MEM and ops[0].size == 8 and self.fpu:
+            t = self.temp("1008")
+            self.lib(k, "x87round64", t, [self.fpu.pop()])
+            self.emit(k, "OPASSIGN", [self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":1008"], [t])
             return
         if m == "fistp" and ops and ops[0].type == X.X86_OP_MEM and ops[0].size == 4 and self.fpu and \
                 os.environ.get("L2C_FISTP", "1") == "1":
@@ -5773,8 +6598,14 @@ class Lifter:
         `mov al, 1`) keeps the rest of the register but does not read the value."""
         r = d[1]
         out = []
-        for (kk, rr), ds in self.reach_defs.items():
-            if rr == r and d in ds:
+        if getattr(self, "_uses_of", None) is not self.reach_defs:
+            self._uses_of, self._uses = self.reach_defs, collections.defaultdict(list)
+            for (kk, rr), ds in self.reach_defs.items():
+                for q in ds:
+                    if q[1] == rr:
+                        self._uses[q].append(kk)
+        for kk in self._uses.get(d, ()):
+            if True:
                 rd = {full(self.md.reg_name(x)) for x in self.ins[kk].regs_access()[0]}
                 i_ = self.ins[kk]
                 if i_.mnemonic in ("xor", "sub") and len(i_.operands) == 2 and i_.operands[0].type == X.X86_OP_REG and \

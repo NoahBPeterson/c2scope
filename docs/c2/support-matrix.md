@@ -108,3 +108,5 @@ has no table: every tool was written for it first.
 - 2026-12-23: c2force on 13.10.3052: `dest` (which source a commutative two-address instruction overwrites; c2force.md
   "The two-address destination"; Mount & Blade 0x4b6070 and 0x524420). The default derive finds it.
   Not on 13.10.3077 or any other build yet.
+- 2026-12-23: c2force on 17.00 x86: `frame FUNC align pad+callee` / `pad-callee` and `conv CALLEE align` (what a whole-program
+  link does around a padded callee; pull request #32 by MatiasIsGood). Refused on every other build.

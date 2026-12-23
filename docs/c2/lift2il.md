@@ -634,6 +634,42 @@ lifter (lbench --task lift2il) and appends the counts, DIFF classes, UNSUPPORTED
 each emitted unit to work/staticbench/history.jsonl; `compare A B` lists MATCHes gained and lost and the rows whose
 C++ changed; `verify A B spore_od` checks B's new MATCHes with spore-decomp's chk.py.
 
+## Every instruction form (`tools/liftforms.py`)
+
+The lifter used to learn an instruction when a game's function needed it. `liftforms.py` asks about all of them: one tiny
+function per form (an instruction with the kinds of its operands: `add r8h, m8`, `shld r32, r32, cl`, `fcomip st0, st1`),
+built with c2's own inline assembler, and one more per condition cl can read after it (`/ jl`, `/ setbe`).
+
+```
+uv sync --extra liftcheck               # unicorn, the emulator (or LIFTCHECK_PYTHON=a Python that has it)
+liftforms.py run                        # lift each form, run the IL beside the instructions (10 s)
+liftforms.py run --cpp [--only REGEX]   # the whole way: IL -> C++ -> cl -> run beside the instructions (6 min for all)
+liftforms.py show 'shr m32,3'           # one form: its instructions, its IL, the verdict
+liftforms.py list                       # c2.dll's own instruction table: covered / left out, with the reason / MISSING
+```
+
+2026-12-23: 5,122 forms, all right as IL and as recompiled C++ (when it was written, 2,492 of 5,039 were right as IL).
+"Right" means for the values tried, NaN included for float compares; it is a test, not a proof.
+`list` prints what is not done: MMX, 3DNow!, packed double and integer SSE2, SSE3 and a few scalar SSE intrinsics. cl writes
+those only for intrinsics in the source.
+
+What it does not test: calling conventions, x87 values across jumps and calls, and the shapes cl makes of several
+instructions together.
+
+Rules that came out of it:
+
+- **Partial registers** (`find_merges`). A write of al, ah or ax keeps the rest of eax. The lifter follows which bits of
+  a register are read later and which are known to be zero, and writes the merge (`eax = eax & ~255 | b`) only where
+  something reads the kept bits.
+- **Flags** (`Flags`, `cond`). `sub` / `add` / `inc` / `shl` leave different flags for the same result: `js` after `cmp a, b`
+  is the sign of a - b, not a < b; `jb` after `add` is the carry.
+- **A NaN sets ZF, PF and CF** (`fcond`). `setb` after `comiss a, b` is `!(a >= b)`, `je` alone is "equal or unordered".
+- **Instructions with no C++ operator** (`bsf`, `fscale`, `frndint`, the bits of a float ..) are helpers of the unit
+  (`HELPERS` in il2c_lift.py); the x87 ones are inline assembly, so they do what the original does but such a unit is
+  not a candidate for a match under a rule that bars `__asm`.
+- **C++ side** (only `--cpp` finds these): `shr` of an int in memory needs an unsigned lvalue; a select or `setcc` on floats
+  compares floats; `-x` of a double is not `-(float)x`.
+
 ## What a match is, and what it is not
 
 A MATCH is byte-identical code, relocations aside, from source with placeholder names and types. Many more functions
