@@ -56,7 +56,7 @@ class Img:
             return v,True
         return None
 class Mem:
-    def __init__(s,img,seed): s.img,s.seed,s.g,s.w=img,seed,0,{}; s.wild=False; s.fr={}; s.flt=set(); s.log={}; s.c={}; s.dead=set()   # dead: frame bytes a call wrote over (the code's side)
+    def __init__(s,img,seed): s.img,s.seed,s.g,s.w=img,seed,0,{}; s.wild=False; s.fr={}; s.flt=set(); s.log={}; s.c={}; s.dead=set(); s.built={}   # dead: frame bytes a call wrote over (the code's side)
     def base(s,a,g):
         if a<0x1000: return 0x31000000+(mix(s.seed,a)%0x100000&~3)
         ro=s.img.dword(a)
@@ -119,7 +119,8 @@ class IL:
             if l.startswith('L '): s.lab[int(l.split()[1],16)]=len(s.L)
             elif l.startswith('I '): s.L.append(parse(l))
         s.calls=collections.defaultdict(list); s.br={}; s.sw={}
-        s.bc=any(k.startswith('bc') for x in s.L if x['op']=='OPCALL' for k in x['n'])
+        # the copy constructors by-value arguments imply (bc / bw notes): the IL has no line for those calls
+        s.bc={int(q.split('.')[1],16) for x in s.L if x['op']=='OPCALL' for k,q in x['n'].items() if re.match(r'b[cw]\d+$',k)}
         for x in s.L:
             if x['op']=='OPCALL' and '__lift_' not in x['s'][0]: s.calls[x['a']].append(x)
             elif x['op']=='OPCALL' : s.calls.setdefault(x['a'],[])
@@ -130,12 +131,13 @@ class IL:
     def words(s,x):
         """(has this, stack words or None) of a call line"""
         n=x['n']; a=x['s'][1:]; rg=s.regargs.get(x['a'],())
-        if any(k.startswith(('bc','sret')) for k in n): return 'thiscall' in n,None
+        if any(k.startswith('sret') for k in n): return 'thiscall' in n,None
         w=0
         ty=s.argty
         for k,t in enumerate(a):
             if k==0 and 'thiscall' in n or k<len(rg) and rg[k]: continue
             b=n.get('bv%d'%k)
+            if not b: b=(n.get('bc%d'%k) or n.get('bw%d'%k) or '').split('.')[0]
             if b: w+=(int(b)+3)//4; continue
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
         return 'thiscall' in n,w
@@ -241,6 +243,10 @@ class Run:
         a=[s.src(t,x) for t in x['s'][1:]]; m=s.m
         F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else math.nan,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
         if f in F: return F[f](*map(float,a))
+        if f in('pow','fmod'):
+            try: r=math.pow(float(a[0]),float(a[1])) if f=='pow' else math.fmod(float(a[0]),float(a[1]))
+            except (ValueError,OverflowError): raise Stop()      # out of the domain: the library's own answer
+            return r
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
         if f=='fill32': m.wr(a[0]&M32,struct.pack('<I',a[1]&M32)*s.lim(a[2])); return a[0]
@@ -466,13 +472,15 @@ class Run:
                     n0=t.rsplit(':',1)[0]; tg=s.src(t,x)&M32; args=[]
                     for k,q in enumerate(x['s'][1:]):
                         w=s.v[q.split(':')[0]] if q.split(':')[0] in s.il.argty and q.split(':')[0] in s.v else s.src(q,x); y=s.il.argty.get(q.split(':')[0],q.rsplit(':',1)[1])
+                        o=n.get('bc%d'%k) or n.get('bw%d'%k)
+                        if o: args.append(('obj',w&M32,(int(o.split('.')[0]),int(o.split('.')[1],16)))); continue
                         if 'bv%d'%k in n: z=int(n['bv%d'%k]); args.append(('mem',w&M32,(s.m.rd(w&M32,z),[((w+j)&M32) in s.m.w or not(FLO<=((w+j)&M32)<FHI) for j in range(z)]))); continue
                         args.append((y,w,s.nar.get(q.split(':')[0],4)))
                     ncall+=1
                     if ncall>MAXCALL: raise Stop()
                     s.ev.append(('call',x['a'],tg,args,s.m.segment(),s.m.g,dict(s.m.w) if 0 else None)); s.m.g+=1
                     for (y,w,_) in args:
-                        if y!='mem' and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
+                        if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
                     a,d,fl=result(s.seed,s.m.g)
                     if x['d']:
                         dt=x['d'][0].rsplit(':',1)[1]; k,sz,_=TY[dt]
@@ -596,7 +604,10 @@ class Asm:
                 lines=il.calls.get(key)
                 if not lines and not tail and tg is not None and s.img.base<=tg<s.img.base+s.img.size and s.img.mem[tg-s.img.base] not in (0xff,):
                     HELP[tg]+=1
-                    if lines is None and il.bc: raise NotJudged('by-value object')
+                    if lines is None and tg in il.bc and i[4][0]==4:      # copy-constructs an argument: judged at its call
+                        cx=uc.reg_read(UC_X86_REG_ECX); mem.built[cx]=(tg,struct.unpack('<I',mem.rd(esp,4))[0])
+                        for q,z in enumerate((UC_X86_REG_EAX,UC_X86_REG_ECX,UC_X86_REG_EDX)): uc.reg_write(z,cx if not q else mix(seed,mem.g,q,a)&M32)
+                        uc.reg_write(UC_X86_REG_ESP,esp+4); pc=a+i[1]; continue
                     if lines is None and key not in o.get('helpers',()) and tg<HELPLO: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
                     nx=a+i[1]; uc.reg_write(UC_X86_REG_ESP,esp-4); mem.wr(esp-4,struct.pack('<I',nx)); uc.mem_write(esp-4,struct.pack('<I',nx))
                     s.native=nx
@@ -610,7 +621,7 @@ class Asm:
                 x=lines[0]; this,w=il.words(x)
                 if w is None: raise NotJudged('by-value object')
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
-                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in il.regargs.get(key,())]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)]))
+                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in il.regargs.get(key,())]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)],{q-sp:z for q,z in mem.built.items() if sp<=q<sp+4*w})); mem.built={}
                 ncall+=1
                 if ncall>MAXCALL: raise Stop()
                 mem.g+=1
@@ -765,6 +776,10 @@ def compare(ea,ei,mem,done):
             for j,(y,w,by) in enumerate(b[3]):
                 if j==0 and this is not None:
                     if (w&M32)!=this: raise Wrong('argument','this of the call at %x'%a[1])
+                    continue
+                if y=='obj':
+                    q=4*(len(a[5])-len(st)); st=st[(by[0]+3)//4:]
+                    if a[7].get(q)!=(by[1],w): raise Wrong('argument','the by-value object copied for the call at %x'%a[1])
                     continue
                 if y=='mem':
                     by,kn=by; n=(len(by)+3)//4; ck=a[6][4*(len(a[5])-len(st)):]; x=b''.join(struct.pack('<I',q) for q in st[:n])[:len(by)]; st=st[n:]

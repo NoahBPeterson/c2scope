@@ -5,10 +5,13 @@ st0, e.g. `fld qword [x]; call __CIsqrt` for `sqrt(x)` at /O2 (F3 0xcf74a0).
 
 usage: crtfp.py build [--out tools/crtfp.json]     link one test exe per function (/MT, the toolchain's libcmt) and
                                                     record each helper's stub and the two routines it calls
+                                                    (C2_BUILD=13.10: VS2003's library, added beside VS2005's)
        crtfp.py match BINARY VA                     which helper VA is, if any
 
 A fingerprint is the stub's first 6 instructions and the first 14 of each routine it calls, with addresses
-(4+ hex digits) erased: the library code is the same in every binary linked against that CRT.
+(4+ hex digits) erased: the library code is the same in every binary linked against that CRT. Most VS2005 helpers share
+one stub (`cmp [__sse2_available], 0; je ..`), and asin / acos differ only by an fxch: `x87` is what tells them apart
+(the x87 routine behind the stub). A helper that two entries fit is named by neither.
 """
 import json, os, re, subprocess, sys, tempfile
 
@@ -27,8 +30,30 @@ def callees(img, va):
     return [int(i.op_str, 16) for i in img.insns(va, 40)[:6] if i.mnemonic == "call" and i.op_str.startswith("0x")]
 
 
+def body(img, va, n=48):
+    """The first n instructions of the straight listing at va, up to its first `ret`."""
+    out = canon(img, va, n)
+    k = next((k for k, x in enumerate(out) if x.startswith("ret")), len(out))
+    return out[:k + 1]
+
+
+def x87_body(img, va):
+    """What tells the helpers with one stub apart: the x87 routine behind the SSE2 dispatch (`cmp [sse2], 0; je X`) and
+    the whole of what it calls; the name in the table a `mov edx, TABLE; jmp dispatcher` stub hands on."""
+    i = img.insns(va, 32)[:2]
+    if len(i) == 2 and i[0].mnemonic == "mov" and i[0].op_str.startswith("edx, 0x") and i[1].mnemonic == "jmp":
+        o = img.off(int(i[0].op_str.split(", ")[1], 16))
+        t = bytes(img.data[o:o + 16]) if o is not None else b""
+        m = re.search(rb"[a-z][a-z0-9]{2,7}", t)
+        return ["table " + (m.group(0).decode() if m else "?")]
+    if len(i) == 2 and i[0].mnemonic == "cmp" and i[1].mnemonic == "je" and i[1].op_str.startswith("0x"):
+        va = int(i[1].op_str, 16)
+    return [canon(img, va, 6)] + [body(img, c) for c in callees(img, va)]
+
+
 def fingerprint(img, va):
-    return {"stub": canon(img, va, 6), "cores": [canon(img, c, 14) for c in callees(img, va)]}
+    return {"stub": canon(img, va, 6), "cores": [canon(img, c, 14) for c in callees(img, va)],
+            "x87": x87_body(img, va)}
 
 
 def build(out):
@@ -49,7 +74,10 @@ def build(out):
             continue
         db[f] = dict(fingerprint(Image(exe), int(m.group(2), 16)), args=n)
         print("%s: %s" % (f, m.group(1)))
-    json.dump({"vs2005-libcmt": db}, open(out, "w"), indent=1)
+    key = {"13": "vs2003-libcmt", "14": "vs2005-libcmt", "15": "vs2008-libcmt"}.get(
+        os.environ.get("C2_BUILD", "14").split(".")[0], "other-libcmt")
+    old = json.load(open(out)) if os.path.exists(out) else {}
+    json.dump(dict(old, **{key: db}), open(out, "w"), indent=1)
     print("wrote", out)
 
 
@@ -100,11 +128,12 @@ def match(img, va):
         fp = fingerprint(img, va)
     except Exception:
         return None
+    found = set()
     for crt in _DB.values():
         for name, e in crt.items():
-            if fp["stub"] == e["stub"] and fp["cores"] == e["cores"]:
-                return name, e["args"]
-    return None
+            if fp["stub"] == e["stub"] and fp["cores"] == e["cores"] and fp["x87"] == e["x87"]:
+                found.add((name, e["args"]))
+    return found.pop() if len(found) == 1 else None      # (two helpers that look alike: neither)
 
 
 if __name__ == "__main__":

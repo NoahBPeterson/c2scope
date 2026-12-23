@@ -3085,6 +3085,7 @@ class Lifter:
         region_at = self.find_regions() if self.strict > 2 else {}
         region_tok = {}
         self.alloca_tok = None                         # (esp, variable) of the last _alloca's block
+        self.od_region = getattr(self, "od_region", False)   # /Od: by-value objects as locals (run_checked)
         self.dead_top = None                           # strict: the top of an uncleaned cdecl call's argument slots
 
         def edge(tgt, e, k_):
@@ -3556,6 +3557,10 @@ class Lifter:
                                 self.out_top = top = esp
                         conv_ = self.callee_conv(k, top - esp) if top is not None and top > esp and sret_ is None and \
                             not self.strict else None
+                        if self.od_ret and sret_ is None and keep_ is None and top is not None and \
+                                0 < (self.pop_of(k) or 0) < top - esp:
+                            conv_ = ("pops", self.pop_of(k))   # (/Od too: `push ecx; fstp [esp]; push 1; push a; call F;
+                            #                                  push eax; call G`, F pops 8: G(F(a, 1), f), Spore 00483f10)
                         if conv_ is not None and keep_ is None and conv_[0] == "pops" and conv_[1] < top - esp and \
                                 esp + conv_[1] in self.out_args:
                             # the callee pops some of what is pushed: the rest are a later call's arguments
@@ -3570,6 +3575,9 @@ class Lifter:
                         if sret_ is not None:
                             args = args[1:]                    # the hidden result pointer: the call's own business
                         nxt = self.ins[k + 1] if k + 1 < len(self.ins) else None
+                        if self.od_ret and nxt is not None and (nxt.mnemonic, nxt.op_str) in (
+                                ("fstp", "st(0)"), ("fstp", "st")) and k + 2 < len(self.ins):
+                            nxt = self.ins[k + 2]              # (/Od drops the float it returns first)
                         caller_pops = nxt is not None and ((nxt.mnemonic == "add" and nxt.op_str.startswith("esp, ")) or
                                                            (nxt.mnemonic == "pop" and nxt.op_str in ("ecx", "edx")))
                         if not caller_pops and top is not None and not self.od_ret and self.cleans_before_next_call(k):
@@ -4074,6 +4082,17 @@ class Lifter:
                             self.ins[k - 1].mnemonic == "sub" and self.ins[k - 1].op_str.startswith("esp, "):
                         # /Od `sub esp, N; mov [ebp-x], esp`: an inline constructor's `this` (a compiler temporary)
                         # building a by-value argument in place; its reloads point at the outgoing area
+                        if self.od_region:
+                            # an object no rule below names: its room is a local's, built by the code as it stands
+                            # (stores, calls on its members through the saved address), then passed by value
+                            n_ = int(self.ins[k - 1].op_str.split(",")[1], 0)
+                            self.aggregates.add((esp, n_))
+                            t = self.temp()
+                            self.emit(k, "OPASSIGN", [t], [self.frame_name(esp, "1004")], "s0=&")
+                            self.emit(k, "OPASSIGN", [self.opnd(k, ops[0], esp, ebp)], [t])
+                            self.out_args[esp] = (t, n_)
+                            self.bv_block[esp] = n_
+                            continue
                         nest = self.nested_inplace(k, ebp) if os.environ.get("L2C_NESTED", "1") == "1" else None
                         if nest:
                             # a copy constructor with a member's own copy constructor: the object is the copy of
@@ -4401,6 +4420,14 @@ class Lifter:
         if self.arg_cells and not self.eh and os.environ.get("L2C_MERGEDCALL", "1") == "1":
             self.merged_calls()
         self.size_indexed()
+        if not self.partial:
+            # `jae X`, X past the last instruction: a piece of a function (a catch block's), not a whole one. (A `jmp`
+            # out is a tail call; a conditional jump out has no C++)
+            end_ = self.ins[-1].address + self.ins[-1].size
+            for i in self.ins:
+                if i.mnemonic[0] == "j" and i.mnemonic != "jmp" and i.operands[0].type == X.X86_OP_IMM and \
+                        not self.ins[0].address <= i.operands[0].imm < end_:
+                    raise Unsupported("a conditional jump out of the function")
         return self.lines
 
     def merged_calls(self):
@@ -5825,6 +5852,8 @@ class Lifter:
             if m.endswith("p") and base != m:
                 self.fpu.pop()
             return
+        if m in ("fsqrt", "fabs", "fchs", "fxch") and len(self.fpu) < 1 + (m == "fxch" and not ops):
+            raise Unsupported("x87 stack underflow")
         if m in ("fsqrt", "fabs"):
             fn = "?__lift_%s@@YAXXZ" % m[1:]
             # of a float: C++'s float overload (`sqrt(f)`, `fabs(f)`: cl's (float)sqrt((double)f)), so a float
@@ -7676,6 +7705,8 @@ class Lifter:
                     raise Unsupported("an object built in the argument area of another shape")
             else:
                 multi = False
+            if len(starts) == 1:
+                self.inplace_at = starts[0]           # (not a later object's that a copy constructor built)
             if not multi:
               q0 = offs.index(self.inplace_at) if self.inplace_at in offs else None
               run = []
@@ -8023,9 +8054,12 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
     """(a Lifter after run(), its IL). The plain walk, unless what it assumed of the stack contradicts itself
     (flow_bad: two depths at one join, a return with bytes left, a callee that pops another count, an argument slot
     nothing wrote): then the stricter walks, the first that agrees with itself."""
+    region = False
+
     def walk1(strict, rv, force):
         lf = Lifter(img, va, size, mask, partial=partial)
         lf.od_ret, lf.strict, lf.fpu_force = od, strict, force
+        lf.od_region = region
         if rv:
             lf.returns_value = True
         il = lf.run()
@@ -8050,6 +8084,9 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if not best[0].flow_bad:
             return best
     except Unsupported as ex:
+        if od and not partial and "of another shape" in str(ex) and os.environ.get("L2C_ODREGION", "1") == "1":
+            region = True
+            return walk(0)
         if "argument slot" not in str(ex):
             raise
         best, err = None, ex
