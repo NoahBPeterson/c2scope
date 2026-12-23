@@ -25,7 +25,9 @@ def callee(t,depth=0):
             seen.add(i.address); n+=1
             rs=[i.reg_name(x) for x in i.regs_access()[1]] if i.mnemonic!='nop' else []
             wc|=any(x in('ecx','cx','cl','ch') for x in rs); wd|=any(x in('edx','dx','dl','dh') for x in rs)
-            if i.mnemonic=='call': wc=wd=True
+            if i.mnemonic=='call':
+                wc=wd=True; r=rows.get('%08x'%t)
+                if r and i.address+i.size>=t+r['size']: break      # its last instruction: a call that does not return (a throw)
             if i.mnemonic.startswith('ret'): pop=i.operands[0].imm if i.operands else 0; break
             if i.mnemonic=='jmp':
                 if i.operands[0].type==X.X86_OP_IMM: todo.append(i.operands[0].imm)
@@ -57,7 +59,11 @@ def one(v):
         e=[i.address,i.size,i.mnemonic,t]
         if t is not None and (i.mnemonic=='call' or not(va<=t<va+r['size'])): e.append(callee(t))
         L.append(e)
-    o['ins']=L; return o
+    o['ins']=L; o['helpers']=helpers(lf); return o
+def helpers(lf):
+    """The calls the lifter leaves out of the IL on purpose: the stack probe, _ftol. ilcheck runs them as they are."""
+    h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []
+    return h+[i.address for i in lf.ins if i.mnemonic=='call' and i.operands[0].type==X.X86_OP_IMM and lf.is_ftol(i.operands[0].imm&0xffffffff)]
 if __name__=='__main__':
     V=open(sys.argv[1]).read().split(); J=int(sys.argv[3]) if len(sys.argv)>3 else 3
     init('15.00'); b={}

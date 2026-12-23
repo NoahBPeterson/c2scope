@@ -2177,8 +2177,9 @@ class Lifter:
                     self.vcall(k, "cvtss_f32", t, [v_ + ":e016"])
                     return t
                 return "%s:%s" % (v_, self.sse_ty(i))
-            if n in ("ah", "bh", "ch", "dh") and i.mnemonic in ("movzx", "movsx", "mov", "or", "xor", "and", "add", "cmp") and \
-                    len(i.operands) == 2 and op is i.operands[1] and os.environ.get("L2C_HIBYTE", "1") == "1":
+            if n in ("ah", "bh", "ch", "dh") and i.mnemonic in ("movzx", "movsx", "mov", "or", "xor", "and", "add", "cmp", "test") and \
+                    len(i.operands) == 2 and (op is i.operands[1] or i.mnemonic in ("test", "cmp")) and \
+                    os.environ.get("L2C_HIBYTE", "1") == "1":
                 t = self.temp("1004")                        # bits 8 to 15 of the register, not its low byte
                 self.emit(k, "shr", [t], ["%s:2004" % self.var_read(k, full(n)), "8:1004"])
                 return "%s:2001" % t.rsplit(":", 1)[0]
@@ -2941,8 +2942,11 @@ class Lifter:
                         self.emit(k, "OPCALL", [t], [f + ":1004"] + argv, "s0=" + f)
                         self.fpu.append(t)
                         flags = None
-                    elif m == "call" and self.fpu and not self.out_args and ops[0].type == X.X86_OP_IMM:
-                        # a call with x87 values live: the CRT's _ftol (a normal call needs an empty x87 stack).
+                    elif m == "call" and self.fpu and not self.out_args and ops[0].type == X.X86_OP_IMM and \
+                            (self.od_ret or k not in self.call64 and k not in self.edx_ret and
+                             self.is_ftol(ops[0].imm & 0xFFFFFFFF)):
+                        # a call with x87 values live: the CRT's _ftol. Any other callee keeps them (cl leaves a value on
+                        # the x87 stack over a call to a function that pushes none: M&B 004385e0, 0046a270).
                         # It converts st0 to an int in eax and pops it: `(int)x`
                         t = "%s:1004" % self.var_written(k, "eax")
                         self.emit(k, "OPASSIGN", [t], [self.fpu.pop()])

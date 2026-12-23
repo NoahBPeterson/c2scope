@@ -511,7 +511,7 @@ class Asm:
                 if not lines and not tail and tg is not None and s.img.base<=tg<s.img.base+s.img.size and s.img.mem[tg-s.img.base] not in (0xff,):
                     HELP[tg]+=1
                     if lines is None and il.bc: raise NotJudged('by-value object')
-                    if lines is None and tg<0x11e0000: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
+                    if lines is None and key not in o.get('helpers',()) and tg<HELPLO: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
                     nx=a+i[1]; uc.reg_write(UC_X86_REG_ESP,esp-4); mem.wr(esp-4,struct.pack('<I',nx)); uc.mem_write(esp-4,struct.pack('<I',nx))
                     s.native=nx
                     try: uc.emu_start(tg,nx,count=3000)
@@ -705,6 +705,7 @@ def compare(ea,ei,mem,done):
                     if (x&m)!=(w&m): raise Wrong('return','the returned value')
     if done and len(ea)!=len(ei): raise Wrong('flow','one side goes on')
 FP=[]; SWT={}; HELP=collections.Counter()
+HELPLO=0x11e0000 if 'SporeApp' in IMG else 1<<32       # Spore's runtime library lies above this; elsewhere only the export's `helpers`
 def check(o,asm,seeds=24):
     il=IL(o); il.argty={}
     for x in il.L:
