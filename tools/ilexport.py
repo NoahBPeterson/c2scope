@@ -59,9 +59,8 @@ def one(v):
         e=[i.address,i.size,i.mnemonic,t]
         if t is not None and (i.mnemonic=='call' or not(va<=t<va+r['size'])): e.append(callee(t))
         L.append(e)
-    o['ins']=L; o['helpers']=helpers(lf)
-    o['entry_regs']=getattr(lf,'entry_web_regs',{}); o['arg_regs']=getattr(lf,'arg_regs',{})      # (registers no standard convention passes)
-    return o
+    o['regargs']={str(a):x for a,x in lf.call_regs.items() if any(x)}
+    o['ins']=L; o['helpers']=helpers(lf); return o
 def helpers(lf):
     """The calls the lifter leaves out of the IL on purpose: the stack probe, _ftol. ilcheck runs them as they are."""
     h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []
