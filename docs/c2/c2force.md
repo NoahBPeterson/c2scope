@@ -3648,8 +3648,9 @@ frame lines, `cse .. off` at four sites of each of the 46 tests (184 lines) take
 source that gives this is an accessor with `__assume`: with it the function compiles to the same bytes as with the 184
 lines, and `x->sym` is not made common either, its reloads are deleted after allocation (loadcse.md 9).
 
-**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; on cl 14.00 and 15.00
-all three: see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
+**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; `pad+callee` and
+`pad-callee` 2026-12-23, 17.00 only; on cl 14.00 and 15.00 the first three: see "cl 14.00 and 15.00" below).
+`frame FUNC align on` gives the function
 the double-aligned frame: `push ebp / mov ebp, esp / and esp, -8`, locals addressed from esp, arguments from ebp.
 `off` takes it away. 475 functions of the x86-hosted c2.dll 17.00.61030 start that way, most of them with no `double`
 in sight. The decision is MdmDetermineDoubleAlignAndFpo (0x50e48f70 in the x86 compiler), which runs twice for a
@@ -3731,6 +3732,29 @@ nothing, `pad` gives the same bytes, and on the original repro c2 pads it by its
 `applied` with nothing added and no code changed; at `/O1 /Oy-` the saved ebp adds 4 to each, so `one` gets the slot
 and `two` does not, and `dbl` loses `and esp, -8` and gets a frame of
 the right size instead. The forced programs print what the unforced ones print.
+
+**The callee flag: `frame FUNC align pad+callee` and `pad-callee`** (17.00 x86 only, 2026-12-23). A padded node also has
+0x200000 or not ("a callee relies on my alignment": some function it calls is padded). Plain `pad` leaves that bit as it
+is, which in a plain compile is clear, and only treats it as set inside MdmFixFrameAlignment. The bit has effects of its
+own, so these two forms choose it. `+` sets it in the node and `-` clears it, both at the point in Lower, before the
+function's own compile first reads it. Each place that reads it there reads the node of the function being compiled, so
+no other function changes.
+
+- `pad+callee`: c2 keeps the stack 8-aligned at each call. The pass that merges the `add esp, N` after cdecl calls (the
+  test is at 0x50de07d3) no longer moves a clean-up whose bytes are not a multiple of 8 past the next call. Two calls
+  with three arguments each get `add esp, 12` twice, not `add esp, 24` once; calls with two arguments are still merged.
+- `pad-callee`: a function in which c2 counts no 8-byte data keeps its frame size, as MdmFixFrameAlignment then has no
+  reason to round it. Its 8-byte locals are still placed from an 8-aligned stack. With 8-byte data it is the same as
+  `pad`.
+
+Which one an original has: `add esp` after each of several calls in a row points to `pad+callee`; a frame 4 bytes
+smaller than `pad` gives points to `pad-callee`. The events are those of `pad`. For a function c2 pads itself the line is
+`applied` when it changed the bit and `same` when it did not.
+
+Checked: `pops` and `two` in tests/data/c2f17/al.cpp (the forced programs print what the unforced ones print), and four
+functions of MSVC-2012-Decomp that no line gave before. With `pad+callee`, LurUnroll (0x100866b0, with its block order),
+PogoPrepAddDataSet (0x10217580) and PogoPrepCopyDataSet (0x102187d0) are byte-exact; with `pad-callee` and one `prio`
+line, PogoFgPropagateCountsRegion (0x1020d7c0) is.
 
 **cl 14.00 and 15.00: `frame FUNC align pad`** (2026-12-19). Visual C++ 2005 (14.00.50727.762) and 2008 SP1
 (15.00.30729.1, Spore's compiler) have the same machinery with every bit one lower. The call-graph node is SYM+0x88
@@ -3930,7 +3954,7 @@ priorities of tests/data/ncol (2155 equal, as ncolsim) and the comparator. Recov
 Not reached: a register that no order gives (an argument or volatile register over a call, a window c2 steals), and
 candidates whose lifetimes differ from the original's.
 
-### Calling conventions: `conv CALLEE dead=K[,K] | sse`
+### Calling conventions: `conv CALLEE dead=K[,K] | sse | align`
 
 2012 has no register conventions of its own (`pK=REG`, `flex`: refused). What `/LTCG` still does to a call of a function
 in the same link: an argument the callee never reads is dropped (`dead=K`, K from 0), and on x86 floating arguments go
@@ -3940,6 +3964,42 @@ callee compiled on its own, so `--run` is only meaningful when the callee takes 
 
 MscRemoveDeadArgument's first argument is the function, not the call: it names the placeholder symbol it creates from
 it. Given the call it read garbage there and c2 crashed later, in unrelated code, in some files only (fixed 2026-12-17).
+
+**An aligned callee: `conv CALLEE align`** (x86, 2026-12-23). A padded function (`frame FUNC align pad`) needs its callers
+to call it with an 8-aligned stack. The whole-program link marks its call-graph node (0x400000) and each caller's
+(0x200000). Lower then runs MdmAlignCallTree on the caller: at a call that is an argument of another call, the bytes
+already pushed for the outer one may leave the stack at 4 mod 8, and MdmAlignCall (0x50dab4b0) puts `sub esp, 4` /
+`add esp, 4` around the inner call, in the end `push ecx` / `pop ecx` (or 4 more in the `add esp` of a cdecl call).
+
+```
+push 0
+push ecx                 the padding
+xor  edx, edx
+call OmpLibHelper
+mov  ecx, eax
+call MakeUserAddr        the padded callee
+pop  ecx
+push eax
+call ChangeToCall
+```
+
+A callee in another file has no node to mark. So the line sets the caller's bit at MscRemoveDeadArguments' entry, and at
+MdmAlignCall's entry it does for CALLEE what that function does for a marked one, with c2's own routine (0x50dab620). The
+caller must be aligned itself, or there is nothing to keep: give it `frame FUNC align pad` or `on` as well. With `on`
+Lower takes the stack as 8-aligned, as it does when the call graph gives the hint. The caller's bit also has the effect
+of `pad+callee`: clean-ups of successive cdecl calls stay apart.
+
+That routine also makes a temporary, set by the `sub esp` and read by the call, to keep the two in order. In an
+`/LTCG` link it gets no register. In a plain compile it did, and the caller saved a register it never used. The line
+takes the temporary out again. `sub esp` and the call are still ordered, since both name esp.
+
+Which callee: the one whose call the `pop ecx` (or the larger `add esp`) follows. An inner call among its own
+arguments, as OmpLibHelper above, is inside the pair and needs no line.
+
+Checked: `nest` in tests/data/c2f17/al.cpp, and OmpDoReduction (0x101d8b30) of MSVC-2012-Decomp built with `/LTCG` with a
+padded callee in the same file, which has the same code. Fourteen of its functions that no line gave before are
+byte-exact: 0x1006f750, 0x100e8a90, 0x100f34f0, 0x100f3530, 0x101167f0, 0x10195d00, 0x101d7c20, 0x101d8b30, 0x101d9890,
+0x101f2760, 0x101f27f0, 0x101f2930, 0x10233cc0 and 0x10238fd0.
 
 ### Shrink-wrapping: `shrinkwrap FUNC off|on`, `shrinkwrap FUNC REG entry` (x86, 2026-12-20)
 
@@ -4103,6 +4163,7 @@ unforced one prints.
 | slot | run (through sswap) | run (through sswap) |
 | cwidth | run | applies and changes the code (colours64.cpp), not run |
 | conv sse | applies; by hand against a callee written for xmm0: same output | no such convention |
+| conv align | runs | no such padding: refused |
 | fpreg | run, `/arch:IA32` | no x87 code |
 | recalc (steps 6 and 7), recalcload, k-names | run | not ported |
 | headmerge | run | run |

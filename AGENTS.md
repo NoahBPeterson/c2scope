@@ -211,6 +211,9 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # uses needs `pad`, not a source edit. Block order differs as well: MSVC-2012-
                                     # Decomp's `prove_layout.py VA --with frame:align=pad` searches the order with it
                                     # (docs/c2/c2force.md "Frame alignment")
+                                    # 17.00 x86 also: pad+callee (a callee relies on the alignment: `add esp, 12`
+                                    # stays after each call instead of one for several) and pad-callee (none does:
+                                    # the frame of a function without 8-byte data is not rounded up)
     shrinkwrap FUNC off|on          # cl 17.00 x86: where the prolog saves callee-saved registers. off: all at the
     shrinkwrap FUNC REG entry       # entry (no push delayed past an early return; always legal); REG entry: that
                                     # register at the entry, the others where c2 puts them; on: a check (`same` when

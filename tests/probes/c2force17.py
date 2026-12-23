@@ -26,6 +26,14 @@ _F17 = [
     ("al.cpp", "two", ["frame:align=pad"], "applied", "/O2 /Oy", 86),
     ("al.cpp", "one", ["frame:align=pad"], "applied", "/O1 /Oy-", 86),
     ("al.cpp", "one", ["frame:align=pad"], "applied", "/O2 /Oy", 86, False),
+    # the node's "a callee relies on my alignment": set, the clean-ups of successive calls stay apart; clear, the frame
+    # of a function without 8-byte data is not rounded (`two` gets a slot from plain `pad`)
+    ("al.cpp", "pops", ["frame:align=pad+callee"], "applied", "/O2 /Oy", 86),
+    ("al.cpp", "two", ["frame:align=pad+callee"], "applied", "/O2 /Oy", 86),
+    ("al.cpp", "two", ["frame:align=pad-callee"], "applied", "/O2 /Oy", 86, False),
+    # the callee is padded: the stack is 8-aligned at each call to it, also at one among another call's arguments
+    ("al.cpp", "nest", ["conv:?g@@YAHPAH0@Z=align", "frame:align=pad"], "applied applied", "/O2 /Oy", 86),
+    ("al.cpp", "nest", ["conv:?g@@YIHPAH0@Z=align", "frame:align=on"], "applied applied", "/O1 /Oy- /Gr", 86),
     ("f.cpp", "tm", ["layout:0,2,3,1"], "applied", "", 0),
     ("f.cpp", "tm", ["layout:*/1"], "applied", "", 0),
     ("f.cpp", "cm", ["layout:0,4,5,6,1,2,3,7,8,9"], "applied", "", 86),
@@ -174,6 +182,42 @@ def _ncolor_fold():
     return out + [r.returncode != 0 and "ncolor= is not ported to c2 17.00" in r.stdout + r.stderr]
 
 
+def _nest():
+    """al.cpp's `nest` calls `g` while the 4 bytes of its call to `pick` are on the stack (/Gr: all but the third argument
+    are in registers). -> its pushes, pops and calls, forced with `frame align pad` alone and with `conv g align` too"""
+    src = os.path.join(HERE, "tests", "data", "c2f17", "al.cpp")
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+    out = []
+    for more in ([], ["--force", "conv:?g@@YIHPAH0@Z=align"]):
+        k = _tf.mkdtemp(prefix="c2f17_")
+        _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00-x86", src, "--func", "nest",
+                 "--force", "frame:align=pad"] + more + ["--keep", k, "--", "/nologo", "/GS-", "/O1", "/Oy-", "/Gr"],
+                capture_output=True, text=True, cwd=HERE, env=env)
+        p = os.path.join(k, "forced", "al.asm")
+        t = open(p, errors="replace").read() if os.path.exists(p) else ""
+        m = _re.search(r"^\?nest@@\S+ PROC.*?ENDP", t, _re.M | _re.S)
+        out.append([" ".join(x) for x in _re.findall(r"\b(push|pop|call)\s+(\??\w+)", m[0])] if m else None)
+    return out
+
+
+def _pops():
+    """al.cpp's `pops` makes two calls with 12 bytes of arguments. -> the bytes each `add esp` takes off, forced with
+    `pad` and with `pad+callee`"""
+    src = os.path.join(HERE, "tests", "data", "c2f17", "al.cpp")
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+    out = []
+    for mode in ("pad", "pad+callee"):
+        k = _tf.mkdtemp(prefix="c2f17_")
+        _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00-x86", src, "--func", "pops",
+                 "--force", "frame:align=" + mode, "--keep", k, "--", "/nologo", "/GS-", "/O2", "/Oy"],
+                capture_output=True, text=True, cwd=HERE, env=env)
+        p = os.path.join(k, "forced", "al.asm")
+        t = open(p, errors="replace").read() if os.path.exists(p) else ""
+        m = _re.search(r"^\?pops@@\S+ PROC.*?ENDP", t, _re.M | _re.S)
+        out.append([int(x) for x in _re.findall(r"add\s+esp, (\d+)", m[0])] if m else None)
+    return out
+
+
 def _many_lines():
     """The directive lines past the first 512 of a flow kind count (the old limit), and lines past the limit stop the run
     instead of being left out. -> [statuses of the last line at 1 and at 601 lines, stopped at 8193 lines, note]"""
@@ -242,6 +286,12 @@ def c2force17_tests():
           ["0 3 2 0", "3 0 2 0", "0 3 2 0", "3 0 0 2", True])
     check("c2force17 17.00-x86: a cse line behind 600 others is applied, one line past 8,192 stops the run; flowlog says "
           "that `cse .. call 0` was combined", _many_lines(), ["applied", "applied", True])
+    check("c2force17 17.00-x86 frame align: with `pad` one `add esp` after two cdecl calls, with `pad+callee` one after "
+          "each", _pops(), [[24], [12, 12]])
+    entry, leave = ["push ecx", "push esi", "push edi", "push 5"], ["call ?pick", "pop edi", "pop esi", "pop ecx"]
+    check("c2force17 17.00-x86 conv align: a call among another call's arguments gets `push ecx` / `pop ecx` around it, and "
+          "no register more is saved", _nest(), [entry + ["call ?g"] + leave,
+                                                 entry + ["push ecx", "call ?g", "pop ecx"] + leave])
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):
