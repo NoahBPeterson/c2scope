@@ -30,8 +30,9 @@ constraints: of two interfering values with the same candidates, the one coloure
 register (regalloc.md section 5). The names are the IL's (`_this`, `s386` = regs' `local386`, `t591`), and the
 `regs` names are shown next to them for `rasim need`.
 """
-import argparse, collections, os, re, sys, seqmatch
+import argparse, collections, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 import c2trace, c2scratch, tsweep
 
 # Every register class the final IL names: int, XMM (15.00 also writes the scalar views xmm0s/xmm0d/xmm0l), MMX and

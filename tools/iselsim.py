@@ -1523,6 +1523,9 @@ def otext(o):
 
 def score_lower(path):
     """per-function counts: kept tuples with operands right, actual new tuples matched, exact function."""
+    _tools_dir = os.path.dirname(os.path.abspath(__file__))
+    if _tools_dir not in sys.path:
+        sys.path.insert(0, _tools_dir)
     import seqmatch
     S = sections(path)
     a = instrs(S[CODEGEN])

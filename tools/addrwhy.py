@@ -44,10 +44,11 @@ when an unscaled address is present; x86 one compile with RegAssign's and Color'
 hooks), the sites bundle, and `regs --export` when a Color web is involved; Xbox one opsites bundle (the sort
 pointers, the IL at dop2_Codegen, after lowering and at EncEmitFunc), plus `regs --export` with --regs.
 """
-import argparse, json, os, re, struct, subprocess, sys, tempfile, seqmatch
+import argparse, json, os, re, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import seqmatch  # noqa: E402
 import c2build   # noqa: E402  (--c2 is taken out of argv here)
 import c2trace   # noqa: E402
 

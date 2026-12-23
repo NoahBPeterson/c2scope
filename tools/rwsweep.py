@@ -94,10 +94,11 @@ FOUND (docs/c2/ncolor.md 10).
 Output: every variant that changed something, best first; then combinations of the code-neutral ones that
 helped (gaps add up, as in helpersweep), compiled and reported. Variants stay in work/rwsweep/<tu>-<dirhash>/.
 """
-import argparse, itertools, json, os, re, shutil, sys, time, seqmatch
+import argparse, itertools, json, os, re, shutil, sys, time
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 from image import ROOT
 import c2trace, c2regs, tsweep, helpersweep, ncolsim, cheapunit
 

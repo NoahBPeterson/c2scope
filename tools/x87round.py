@@ -29,8 +29,9 @@ For each of OUR points the report adds, from the traced compile:
              volatile / address-taken, float temporary); the evidence is printed after it.  14.00 / 15.00 also read the
              call's kill set from LoAddCallScratchRegs (c2x87's hook): a call to an x87-free callee does not kill.
 """
-import argparse, collections, os, re, sys, seqmatch
+import argparse, collections, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 import c2trace, c2scratch, tsweep
 
 MEMRX = re.compile(r"\b(byte|word|dword|qword|xword|tbyte|fword) ptr (?:(?:fs|gs|es|ds|cs|ss):)?\[(.*)\]$")

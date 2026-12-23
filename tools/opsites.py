@@ -57,8 +57,9 @@ our traces); where it differs is said below.
    one value however it is grouped, so the original's sum of the same terms is found by value and taken apart step by
    step (unfold): which term each step adds is its place in the original's order, and the first two are ordered as in 4.
 """
-import argparse, collections, json, os, re, sys, seqmatch
+import argparse, collections, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 import c2trace
 
 X64 = c2trace.c2build.get("arch") == "x64"

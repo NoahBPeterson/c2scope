@@ -115,8 +115,9 @@ missing return value or argument. An x64 run (cl 17.00) ends 0, or 7 for the sam
 Forced output is an oracle, never a match: it says whether the forced choices are the only difference, not that a
 source exists for them. Do not submit or land it as a match.
 """
-import argparse, bisect, collections, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, seqmatch
+import argparse, bisect, collections, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 import c2trace, c2regs, tsweep, msvc
 
 NOTE = ("NOTE: forced output is an oracle, not a match. The forced listing was made by a patched c2 and must never be "

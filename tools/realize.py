@@ -69,10 +69,11 @@ pairs    the same for a probe file: every function named X__base is compared wit
 
 Variants are kept in work/realize/<tu>-<dirhash>[@build]/ (or --keep DIR).
 """
-import argparse, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading, seqmatch
+import argparse, difflib, json, os, re, shutil, subprocess, sys, tempfile, threading
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 from image import ROOT
 import c2trace, c2regs, tsweep
 

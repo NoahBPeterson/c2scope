@@ -82,9 +82,10 @@ Outputs: work/effectmine/effects.jsonl (one record per measured variant; never p
 (each base source, gzipped, so a record's edits can be re-applied), work/effectmine/runs/<tu>-<hash>[@build]/<run>/
 (per run: the base and the --keep-variants best variants, sources and listings; traces are deleted once read).
 """
-import argparse, collections, gzip, hashlib, itertools, json, os, random, re, shutil, sys, threading, time, seqmatch
+import argparse, collections, gzip, hashlib, itertools, json, os, random, re, shutil, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 from image import ROOT
 import c2trace, c2regs, tsweep, rwsweep, helpersweep, realize
 

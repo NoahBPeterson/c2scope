@@ -10,10 +10,11 @@ symbol names and signedness erased; SequenceMatcher). `table` sums, per pass, th
 a pass that adds is one whose decision turns a small difference in the source into a larger one.
 A distance is of shapes: two temps swapped in one shape do not count (the register passes show only as added copies).
 """
-import argparse, collections, json, os, re, sys, time, seqmatch
+import argparse, collections, json, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
 os.environ.setdefault("C2_BUILD", "15.00.30729.1")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 PASSES = """Inline PtInlGetRemainder FgSimpleFoldCmps FgDFOReorderLoopRecog OptFuncExpr GlobalOptimize GoptCanonicalize
 GoptReverseCopyProp GoptSingleUseCopyProp LurUnroll HshBuildTable LoptInitFunc LoptTermFunc GoptLocalCopyPropagation
 GoptCleanUp GoptTermFunc ItfFuncInterf2 dop2_Codegen FgReturnValueMerge Lower dop2_PostLowerPreRegAllocGlobalOpts Peeps

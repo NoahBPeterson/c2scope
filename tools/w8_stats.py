@@ -12,12 +12,13 @@ function:
 
 usage: w8_stats.py [VA..] [--dir DIR] [--jobs N] [--json OUT] [--flags ...] [--quiet]
 """
-import argparse, collections, hashlib, json, os, sys, seqmatch
+import argparse, collections, hashlib, json, os, sys
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+import seqmatch
 
 import w8_score
 from w8_score import Orig, compile_one, undecorate
