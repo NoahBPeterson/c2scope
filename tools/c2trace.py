@@ -4942,6 +4942,12 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
  * 0x4000) and its node has 0x200000 (a callee relies on the alignment; set on every caller of a 0x400000 function):
  * eax, the node, becomes a node with that bit. So a forced `pad` rounds the frame of a function with 8-byte data or a
  * call; one with neither is refused, as c2 never pads it.
+ * `pad+callee` and `pad-callee` (17.00 only) also choose the node's 0x200000 itself, at point 3, before anything
+ * in the function's own compile reads it. Its readers there (Lower twice, the pass that merges the `add esp, N` after
+ * calls, MdmFixFrameAlignment, 0x1bfa00) all look at the node of the function being compiled. `+` sets it: c2 keeps
+ * the stack 8-aligned at each call, so the clean-ups of successive cdecl calls stay apart. `-` clears it, and point 6
+ * leaves the test alone: the locals are laid out from an 8-aligned stack, and c2's own test rounds the frame only for
+ * 8-byte data.
  * The cfg: fframe <hook id> <point> <hint bit> <tls: /Oy> <tls: optimising> <tls: speed> <tls: formals used> <global VA>
  * [<MdmFixFrameAlignment VA> <tls: 8-byte data>].
  * cl 14.00 and 15.00 (`pad` only; their MdmDetermineDoubleAlignAndFpo is another function): the same four points with
@@ -4970,8 +4976,9 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
  * fframeo <FUNC: second flags word> <its aligned bit> <first flags word: over-aligned locals bit> <global: /Oy>
  * <three globals: the speed gates, ! = must be 0> <the FUNC's register at point 9> <the SYM's and the node's register
  * at point 10>. */
-static struct { int n, mode, al; char func[FNMAX]; char own[64]; } daldir[256];   /* mode: 0 off, 1 on, 2 pad; al: on
-                                                      * was given at point 8's exit (checked at point 5) */
+static struct { int n, mode, al, rel, was; char func[FNMAX]; char own[64]; } daldir[256];   /* mode: 0 off, 1 on, 2 pad;
+                                                      * al: on was given at point 8's exit (checked at point 5); rel:
+                                                      * 1 pad+callee, 2 pad-callee, was: the node's own bit (point 3) */
 static int ndaldir, dalpoint[MAXHOOK], dalcur = -1, dalhint;
 static DWORD dalold, dalfunc;   /* point 3: the FUNC whose stack alignment it set, and the value it had */
 static DWORD dalv[8], dalnode[0x110 / 4];   /* dalnode: a call-graph node with only the relies bit set (point 6) */
@@ -5041,10 +5048,13 @@ static int dalown(Regs *r, DWORD node, DWORD *score) {
     return *score >= 0xf ? 2 : 0;
 }
 static void dalload(char *line, int n) {
-    char fn[FNMAX], what[16], oo[8]; int m = 3; oo[0] = 0;
-    if (ndaldir < 256 && sscanf(line, "frame %1023s %15s %7s", fn, what, oo) == 3 && !strcmp(what, "align"))
-        for (m = 0; m < 3 && strcmp(oo, DALMODE[m]); m++) ;
-    if (m == 3) { out("# c2force %d bad (frame FUNC align on|off|pad)\n", n); return; }
+    char fn[FNMAX], what[16], oo[24]; int m = 3, rel = 0; oo[0] = 0;
+    if (ndaldir < 256 && sscanf(line, "frame %1023s %15s %23s", fn, what, oo) == 3 && !strcmp(what, "align")) {
+        rel = dal.reg[7] >= 0 ? 0 : !strcmp(oo, "pad+callee") ? 1 : !strcmp(oo, "pad-callee") ? 2 : 0;
+        for (m = rel ? 2 : 0; m < 3 && !rel && strcmp(oo, DALMODE[m]); m++) ;
+    }
+    if (m == 3) { out("# c2force %d bad (frame FUNC align on|off|pad; 17.00: pad+callee, pad-callee)\n", n); return; }
+    daldir[ndaldir].rel = rel; daldir[ndaldir].was = 0;
     daldir[ndaldir].n = n; daldir[ndaldir].mode = m; daldir[ndaldir].al = 0; daldir[ndaldir].own[0] = 0;
     strcpy(daldir[ndaldir++].func, fn);
     out("# c2force %d directive frame %s align %s\n", n, fn, oo);
@@ -5137,7 +5147,7 @@ static void dalonoff(int pt, int q, char *fn, DWORD func, DWORD sym, Regs *r) {
     }
 }
 static void force_frame(int pt, Regs *r) {
-    char fn[1024]; int q, v17 = dal.reg[7] < 0; DWORD tls = tlsblock(), sym, *f2, node, data,
+    char fn[1024], md[24]; int q, rel, v17 = dal.reg[7] < 0; DWORD tls = tlsblock(), sym, *f2, node, data,
         func = pt == 1 ? r->ecx : pt == 2 ? r->esi : pt <= 10 && dal.reg[pt] >= 0 ? ((DWORD *)r)[dal.reg[pt]] : 0;
     if (!ndaldir || !func || (!tls && (pt < 3 || dal.datatls))) return;
     f2 = (DWORD *)(func + 0xc0);
@@ -5147,9 +5157,23 @@ static void force_frame(int pt, Regs *r) {
         if (daldir[q].mode != 2) { if (!v17) dalonoff(pt, q, fn, func, sym, r); return; }   /* 14.00 / 15.00 on, off */
         if (pt > 7) return;                           /* points 9, 10: on / off only */
         node = sym ? rd(sym + dal.node) : 0;
+        rel = daldir[q].rel;
+        sprintf(md, "pad%s", rel == 1 ? "+callee" : rel ? "-callee" : "");
+        if (rel && !node) {
+            if (pt == 5) out("# c2force %d refused %s frame align %s (the function has no call-graph node)\n", daldir[q].n,
+                             fn, md);
+            return;
+        }
+        if (rel && pt == 3) {     /* the node's relies bit: read from here on, only in this function's own compile */
+            DWORD *nf = (DWORD *)(node + dal.nflags);
+            daldir[q].was = (*nf & dal.relies) != 0;
+            *nf = rel == 1 ? *nf | dal.relies : *nf & ~dal.relies;
+        }
         data = dal.datatls ? (dal.data ? dal.data : dalv[7]) + tls : dal.data + delta;   /* the word "8-byte data" */
         if (node && (rd(node + dal.nflags) & dal.padded)) {   /* c2's own: its code does all of it */
-            if (pt == 5) out("# c2force %d same %s frame align pad (c2's own: pad, all callers aligned)\n", daldir[q].n, fn);
+            if (pt == 5) out("# c2force %d %s %s frame align %s (c2's own: pad, all callers aligned%s)\n", daldir[q].n,
+                             rel && daldir[q].was != (rel == 1) ? "applied" : "same", fn, md,
+                             !rel ? "" : daldir[q].was ? ", a callee relies on it" : ", no callee relies on it");
             return;
         }
         if (pt == 3) { dalold = rd(func + dal.align); dalfunc = func; *(DWORD *)(func + dal.align) = 8; }
@@ -5162,7 +5186,7 @@ static void force_frame(int pt, Regs *r) {
             dalfunc = 0;
         }
         else if (pt == 6) {     /* only in the call made at point 5: the node's relies bit (a callee relies on it) */
-            if (!(node && (rd(node + dal.nflags) & dal.relies))) {
+            if (rel != 2 && !(node && (rd(node + dal.nflags) & dal.relies))) {
                 *(DWORD *)((BYTE *)dalnode + dal.nflags) = dal.relies; r->eax = (DWORD)dalnode;
             }
         } else if (pt == 7) {   /* 14.00 / 15.00: the weighing reads a padded node and leaves the frame unaligned */
@@ -5179,18 +5203,19 @@ static void force_frame(int pt, Regs *r) {
             *(DWORD *)((BYTE *)dalsym + dal.node) = (DWORD)dalpnode;
             ((DWORD *)r)[dal.reg[7]] = (DWORD)dalsym;
         } else if (rd(func + dal.rt) & dal.rtbit)
-            out("# c2force %d refused %s frame align pad (the frame is aligned at run time: %s)\n", daldir[q].n, fn,
+            out("# c2force %d refused %s frame align %s (the frame is aligned at run time: %s)\n", daldir[q].n, fn, md,
                 !v17 ? "a local aligned beyond 8, or `and esp, -8`" : (*f2 & 8) ? "a local's own alignment" : "and esp, -8");
-        else if (!rd(data) && !(rd(func + dal.call) & dal.callbit))
-            out("# c2force %d refused %s frame align pad (no 8-byte data and no call: nothing for c2 to keep aligned)\n",
-                daldir[q].n, fn);
+        else if (rel != 2 && !rd(data) && !(rd(func + dal.call) & dal.callbit))
+            out("# c2force %d refused %s frame align %s (no 8-byte data and no call: nothing for c2 to keep aligned)\n",
+                daldir[q].n, fn, md);
         else {
             DWORD before = rd(func + dal.size);
             if (dal.stdcall) ((void (__stdcall *)(DWORD))(dalv[6] + delta))(func);
             else ((void (__fastcall *)(DWORD))(dalv[6] + delta))(func);
-            out("# c2force %d applied %s frame align pad (c2's own: %s; %lu bytes added%s)\n", daldir[q].n, fn,
+            out("# c2force %d applied %s frame align %s (c2's own: %s; %lu bytes added%s)\n", daldir[q].n, fn, md,
                 daldir[q].own[0] ? daldir[q].own : v17 ? "off" : "not padded", (unsigned long)(rd(func + dal.size) - before),
-                rd(func + dal.size) == before ? ": the frame was a multiple of 8 already" : "");
+                rd(func + dal.size) != before ? "" : rel == 2 && !rd(data) ? ": no 8-byte data and no callee relies on it" :
+                ": the frame was a multiple of 8 already");
         }
         return;
     }

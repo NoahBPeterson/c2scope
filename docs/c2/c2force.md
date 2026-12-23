@@ -3648,8 +3648,9 @@ frame lines, `cse .. off` at four sites of each of the 46 tests (184 lines) take
 source that gives this is an accessor with `__assume`: with it the function compiles to the same bytes as with the 184
 lines, and `x->sym` is not made common either, its reloads are deleted after allocation (loadcse.md 9).
 
-**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; on cl 14.00 and 15.00
-all three: see "cl 14.00 and 15.00" below). `frame FUNC align on` gives the function
+**Frame alignment** (x86 only; `--force frame:align=on|off|pad`, 2026-12-18; `pad` 2026-12-19; `pad+callee` and
+`pad-callee` 2026-12-23, 17.00 only; on cl 14.00 and 15.00 the first three: see "cl 14.00 and 15.00" below).
+`frame FUNC align on` gives the function
 the double-aligned frame: `push ebp / mov ebp, esp / and esp, -8`, locals addressed from esp, arguments from ebp.
 `off` takes it away. 475 functions of the x86-hosted c2.dll 17.00.61030 start that way, most of them with no `double`
 in sight. The decision is MdmDetermineDoubleAlignAndFpo (0x50e48f70 in the x86 compiler), which runs twice for a
@@ -3731,6 +3732,29 @@ nothing, `pad` gives the same bytes, and on the original repro c2 pads it by its
 `applied` with nothing added and no code changed; at `/O1 /Oy-` the saved ebp adds 4 to each, so `one` gets the slot
 and `two` does not, and `dbl` loses `and esp, -8` and gets a frame of
 the right size instead. The forced programs print what the unforced ones print.
+
+**The callee flag: `frame FUNC align pad+callee` and `pad-callee`** (17.00 x86 only, 2026-12-23). A padded node also has
+0x200000 or not ("a callee relies on my alignment": some function it calls is padded). Plain `pad` leaves that bit as it
+is, which in a plain compile is clear, and only treats it as set inside MdmFixFrameAlignment. The bit has effects of its
+own, so these two forms choose it. `+` sets it in the node and `-` clears it, both at the point in Lower, before the
+function's own compile first reads it. Each place that reads it there reads the node of the function being compiled, so
+no other function changes.
+
+- `pad+callee`: c2 keeps the stack 8-aligned at each call. The pass that merges the `add esp, N` after cdecl calls (the
+  test is at 0x50de07d3) no longer moves a clean-up whose bytes are not a multiple of 8 past the next call. Two calls
+  with three arguments each get `add esp, 12` twice, not `add esp, 24` once; calls with two arguments are still merged.
+- `pad-callee`: a function in which c2 counts no 8-byte data keeps its frame size, as MdmFixFrameAlignment then has no
+  reason to round it. Its 8-byte locals are still placed from an 8-aligned stack. With 8-byte data it is the same as
+  `pad`.
+
+Which one an original has: `add esp` after each of several calls in a row points to `pad+callee`; a frame 4 bytes
+smaller than `pad` gives points to `pad-callee`. The events are those of `pad`. For a function c2 pads itself the line is
+`applied` when it changed the bit and `same` when it did not.
+
+Checked: `pops` and `two` in tests/data/c2f17/al.cpp (the forced programs print what the unforced ones print), and four
+functions of MSVC-2012-Decomp that no line gave before. With `pad+callee`, LurUnroll (0x100866b0, with its block order),
+PogoPrepAddDataSet (0x10217580) and PogoPrepCopyDataSet (0x102187d0) are byte-exact; with `pad-callee` and one `prio`
+line, PogoFgPropagateCountsRegion (0x1020d7c0) is.
 
 **cl 14.00 and 15.00: `frame FUNC align pad`** (2026-12-19). Visual C++ 2005 (14.00.50727.762) and 2008 SP1
 (15.00.30729.1, Spore's compiler) have the same machinery with every bit one lower. The call-graph node is SYM+0x88

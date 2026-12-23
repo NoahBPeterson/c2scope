@@ -11,7 +11,8 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           recalc:VAR=on|off (a region rebuilt at its uses or kept in its register; VAR may be a constant, k0, k0x54d)
           recalcload:VAR[#k|@POS]=on|off (a spilled value's load rebuilt from its definition, or loaded; x86)
           what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]' (x86: speed:on,ncolor=off,
-          size or speed for the register allocator NColor alone, with or without the on|off); what the whole link decides (x86): frame:align=on|off|pad; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
+          size or speed for the register allocator NColor alone, with or without the on|off); what the whole link decides (x86):
+          frame:align=on|off|pad|pad+callee|pad-callee; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
           shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncollog: (NColor's regions: name,
           constant, register, benefit, cost)
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""

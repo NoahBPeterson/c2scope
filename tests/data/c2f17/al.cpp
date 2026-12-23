@@ -1,5 +1,6 @@
 // frame alignment (docs/c2/c2force.md "Frame alignment"): tiny has no 8-byte local, dbl is aligned by c2 itself;
-// `pad`: two's arguments, return address and saved registers come to 20 bytes (one slot more), one's to 16 (none)
+// `pad`: two's arguments, return address and saved registers come to 20 bytes (one slot more), one's to 16 (none);
+// `pad+callee`: pops keeps an `add esp, 12` after each call, where stock c2 clears the stack once for both
 #include <stdio.h>
 __declspec(noinline) int g(int *p, int *q) { return p[1] * 3 + q[2]; }
 __declspec(noinline) void h(double *a, double *b) { *a += *b / 8; }
@@ -27,10 +28,18 @@ __declspec(noinline) int one(int *p, int k)
     int r = g(p, p);
     return r + p[k];
 }
+__declspec(noinline) void add(int *p, int *q, int n) { while (n--) p[n] += q[n]; }
+__declspec(noinline) int pops(int *p, int *q)
+{
+    add(p, q, 3);
+    add(q, p, 2);
+    return p[0] ^ q[1];
+}
 int main(int c, char **v)
 {
     double d[5] = { 1.5, 2.25, 3, 0.5, 7 };
     int a[4] = { 3, c, 5, 7 }, b[4] = { 2, 9, c + 4, 1 };
     printf("%d %d %.6f %d %d\n", tiny(c, 7), tiny(-3, c + 40), dbl(d, 5), two(a, b), one(b, c));
+    printf("%d %d\n", pops(a, b), a[2]);
     return 0;
 }
