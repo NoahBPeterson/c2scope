@@ -905,6 +905,16 @@ class Lifter:
                 elif dj.mnemonic == "sub" and dj.operands[1].type == X.X86_OP_IMM:
                     off, j = dj.operands[1].imm, j - 1
             if j < 1 or self.ins[j].mnemonic != "ja":
+                n = None if off else self.guarded_index(k, full(idxreg)) if idxreg else None
+                tgts = [] if n is None else [self.dword(T + 4 * v) for v in range(n)] if btab is None else [
+                    self.dword(T + 4 * b) for b in self.img.data[self.img.off(btab):self.img.off(btab) + n]]
+                if tgts and all(t is not None and self.va <= t < self.va + self.size for t in tgts):
+                    self.switches[i.address] = dict(idx=full(idxreg), cases=list(enumerate(tgts)), default=None, off=0,
+                                                    cmp=None, ja=None, movzx=self.ins[k - 1 if mv_at is None else mv_at].address
+                                                    if btab is not None else None)
+                    lo = T if btab is None else min(T, btab)
+                    if self.va <= lo < self.va + self.size:
+                        cut = lo if cut is None else min(cut, lo)
                 continue
             c = j - 1                                  # the cmp, maybe with a flag-neutral mov / lea scheduled
             while c > 0 and j - c < 5 and (self.ins[c].mnemonic in ("mov", "lea", "push", "pop", "movzx") or
@@ -957,6 +967,55 @@ class Lifter:
         if cut is not None:
             self.ins = [i for i in self.ins if i.address < cut]
 
+    def guarded_index(self, k, reg):
+        """The number of cases of the table jump at index k when its block does no range check of its own but every way
+        into it does, with one bound: `cmp r, N; ja X` before it, `cmp r, N; jbe block` elsewhere (a switch that is a
+        loop's body, its test copied to the loop's end: Spore 009370d0). None otherwise."""
+        def dest(i):
+            return i.operands[0].imm if i.mnemonic[0] == "j" and i.operands and \
+                i.operands[0].type == X.X86_OP_IMM else None
+
+        def writes(i):
+            return i.mnemonic == "call" or any(full(self.md.reg_name(q)) == reg for q in i.regs_access()[1])
+
+        def bound(q, taken):
+            """N when the branch at index q leaves r <= N on its taken / not taken way."""
+            if q < 1 or self.ins[q].mnemonic != ("jbe" if taken else "ja"):
+                return None
+            for c in range(q - 1, max(-1, q - 6), -1):
+                i = self.ins[c]
+                if i.mnemonic == "cmp":
+                    a, b = i.operands
+                    return b.imm if a.type == X.X86_OP_REG and a.size == 4 and self.md.reg_name(a.reg) == reg and \
+                        b.type == X.X86_OP_IMM and 0 <= b.imm < 1024 else None
+                if i.mnemonic not in ("mov", "lea", "push", "pop", "movzx") or writes(i) or i.address in to:
+                    return None
+            return None
+        to = collections.defaultdict(list)
+        for q, i in enumerate(self.ins):
+            if dest(i) is not None:
+                to[dest(i)].append(q)
+        s = k
+        while s > 0 and self.ins[s].address not in to and self.ins[s - 1].mnemonic not in ("ret", "jmp") and \
+                self.ins[s - 1].mnemonic[0] != "j":
+            s -= 1
+        if any(writes(self.ins[q]) for q in range(s, k) if self.ins[q].mnemonic != "movzx"):
+            return None
+        ways = [(q, True) for q in to.get(self.ins[s].address, ())]
+        while s and (self.ins[s - 1].mnemonic == "nop" or self.ins[s - 1].op_str in (
+                "esp, [esp]", "edi, edi", "ebx, [ebx]")) and self.ins[s - 1].address not in to:
+            s -= 1                                   # (the alignment pad before a loop's head)
+        if s and self.ins[s - 1].mnemonic not in ("ret", "jmp"):
+            ways.append((s - 1, False))
+        got = set()
+        for q, taken in ways:
+            if self.ins[q].mnemonic == "jmp":        # a jump alone in its block: the branch it falls out of
+                if to.get(self.ins[q].address) or not q:
+                    return None
+                q, taken = q - 1, False
+            got.add(bound(q, taken))
+        return got.pop() + 1 if len(got) == 1 and None not in got else None
+
     def cut_tail(self):
         """The instruction list up to the last one the entry reaches: a row whose size runs on into the next function
         (`ret 4`, then another `sub esp, N; push ..`, with no padding between: Spore 005962e0). Not with an EH frame
@@ -977,7 +1036,7 @@ class Lifter:
                 continue
             if i.address in self.switches:
                 sw = self.switches[i.address]
-                todo += [idx[t] for t in [t for _v, t in sw["cases"]] + [sw["default"]] if t in idx]
+                todo += [idx[t] for t in [t for _v, t in sw["cases"]] + [sw["default"]] if t in idx]  # (None: no default)
                 continue
             if m.startswith("j"):
                 o = i.operands[0] if i.operands else None
@@ -1273,7 +1332,7 @@ class Lifter:
                 if m == "ret":
                     pop = t.imm if t is not None else 0
                     break
-                if m == "int3":
+                if m == "int3" or m == "call" and t.type == X.X86_OP_IMM and self.throws(t.imm & 0xFFFFFFFF):
                     break
                 if m == "jmp" and t.type == X.X86_OP_MEM and not t.mem.index and not t.mem.base:
                     # an import thunk (`jmp [IAT]`): what follows is another function. The C runtime's are cdecl
@@ -1304,6 +1363,25 @@ class Lifter:
                     break
         cache[va] = pop
         return pop
+
+    def throws(self, va):
+        """Is the function at va _CxxThrowException (the static CRT's: it copies the record that begins with the code
+        0xE06D7363; or a jump to the import)? Nothing after a call of it runs: cl 13.10 may end a function with it, the
+        next one right behind (M&B 0043e2a0)."""
+        cache = self.__dict__.setdefault("_throws", {})
+        if va not in cache:
+            ins = self.img.insns(va, 48) if hasattr(self.img, "insns") else []
+            cache[va] = False
+            if ins and ins[0].mnemonic == "jmp" and ins[0].operands[0].type == X.X86_OP_MEM:
+                try:
+                    import crtfp
+                    cache[va] = (crtfp.import_thunk(self.img, va) or "").lstrip("_").startswith("CxxThrowException")
+                except Exception:
+                    pass
+            else:
+                cache[va] = any(i.mnemonic == "mov" and i.operands[1].type == X.X86_OP_IMM and
+                                self.dword(i.operands[1].imm & 0xFFFFFFFF) == 0xE06D7363 for i in ins)
+        return cache[va]
 
     def import_slot(self, k):
         """The address of the global pointer the call at k goes through (`call [g]`, `mov esi, [g]; ..; call esi`)"""
@@ -1934,7 +2012,8 @@ class Lifter:
                     lead.add(op.imm)
         for sw in self.switches.values():
             lead.update(t for _v, t in sw["cases"])
-            lead.add(sw["default"])
+            if sw["default"] is not None:
+                lead.add(sw["default"])
         starts = sorted(a for a in lead if a in set(addrs))
         idx = {a: k for k, a in enumerate(addrs)}
         bl = []
@@ -1951,7 +2030,7 @@ class Lifter:
                 continue
             if last.address in self.switches:
                 sw = self.switches[last.address]
-                for t in sorted({t for _v, t in sw["cases"]} | {sw["default"]}):
+                for t in sorted({t for _v, t in sw["cases"]} | {sw["default"]} - {None}):
                     if t in bstart:
                         succ[n].append(bstart[t])
                 continue
@@ -3306,7 +3385,7 @@ class Lifter:
                         if i.address == sw["ja"]:
                             depth.setdefault(sw["default"], esp)
                             self.fpu_at.setdefault(sw["default"], list(self.fpu))
-                        if i.address == sw["cmp"]:
+                        if i.address == (sw["cmp"] or sw["movzx"]):
                             sw["idxtok"] = "%s:1004" % self.var_read(k, sw["idx"])
                         continue
                     if i.address in self.switches:
@@ -3314,7 +3393,7 @@ class Lifter:
                         cases = ",".join("%d:L%x" % (v, t) for v, t in sw["cases"])
                         idx = sw.get("idxtok") if not sw.get("off") else None   # an adjusted index: its value here
                         self.emit(k, "OPSWITCH", [], [idx or "%s:1004" % self.var_read(k, sw["idx"])],
-                                  "sw=%s def=L%x" % (cases, sw["default"]))
+                                  "sw=%s" % cases + (" def=L%x" % sw["default"] if sw["default"] is not None else ""))
                         for _v, t in sw["cases"]:
                             depth.setdefault(t, esp)
                             self.fpu_at.setdefault(t, list(self.fpu))
@@ -3624,6 +3703,8 @@ class Lifter:
                         if pop_ is not None:
                             if pop_ is not None and esp_after - esp != pop_:
                                 self.flow_bad.append("%x pops %d, not %d" % (i.address, pop_, esp_after - esp))
+                            elif self.strict and self.taken < pop_:  # (an object built in place, M&B 004e7e30)
+                                self.flow_bad.append("%x pops %d, %d written" % (i.address, pop_, self.taken))
                         toks = []
                         for x in args:
                             t = self.temp()
@@ -7541,6 +7622,7 @@ class Lifter:
         """The call's stack arguments: the slots from esp up to where argument setup began, in address order,
         each written by a push or by a store (`fstp [esp+4]`; an 8-byte store is one argument)."""
         args, offs = [], []
+        self.taken = 0                                        # (bytes of the argument area the arguments cover)
         if self.out_top is not None:
             o = esp
             while o < self.out_top:
@@ -7553,6 +7635,7 @@ class Lifter:
                 args.append(tok)
                 offs.append(o)
                 o += n
+                self.taken = o - esp
         # a struct passed by value (`sub esp, 12; mov eax, esp; mov [eax], ..; mov [eax+4], ..`): a run of dwords
         # stored through the esp copy, each loaded from consecutive offsets of one base, is `*(S12*)(base + off)`
         self.byval = []

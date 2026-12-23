@@ -545,7 +545,7 @@ class Asm:
         for k,v in R0.items(): uc.reg_write(REGS[k],v)
         uc.reg_write(UC_X86_REG_ESP,ESP0); uc.reg_write(UC_X86_REG_EFLAGS,0x202); uc.reg_write(UC_X86_REG_FPCW,0x27f); uc.reg_write(UC_X86_REG_FPTAG,0xffff); uc.reg_write(UC_X86_REG_FPSW,0); uc.reg_write(UC_X86_REG_MXCSR,0x1f80)
         mem.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))}); uc.mem_write(ESP0,struct.pack('<I',RET))
-        pc=s.lo; s.quiet=False; ncall=0; guard=0
+        pc=s.lo; s.quiet=False; ncall=0; guard=0; low={}
         try:
             while True:
                 s.why=None; s.pc=None
@@ -616,7 +616,7 @@ class Asm:
                 x=lines[0]; this,w=il.words(x)
                 if w is None: raise NotJudged('by-value object')
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
-                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,uc.reg_read(UC_X86_REG_EDX)),mem.segment(),stack))
+                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,uc.reg_read(UC_X86_REG_EDX)),mem.segment(),stack,s.live(mem,low,sp,4*w) if any(k[:2]=='bv' for k in x['n']) else None))
                 ncall+=1
                 if ncall>MAXCALL: raise Stop()
                 mem.g+=1
@@ -634,12 +634,18 @@ class Asm:
                 else: nxt=a+i[1]; uc.reg_write(UC_X86_REG_ESP,esp+pop)
                 if fl:
                     s.quiet=True; uc.mem_write(TR,b'\xdd\x05'+struct.pack('<I',TR+0x100)+b'\x90'); uc.mem_write(TR+0x100,struct.pack('<d',rf)); uc.emu_start(TR,TR+6); s.quiet=False
-                pc=nxt
+                pc=nxt; low[mem.g]=uc.reg_read(UC_X86_REG_ESP)
                 if pc==RET:
                     a=RET; esp=uc.reg_read(UC_X86_REG_ESP)
                     if esp!=ESP0+4+(pop if tail else s.retpop(o)): raise NotJudged('stack off at a tail call')
                     ev.append(('ret',mem.segment(),s.state())); return
         finally: s.quiet=True
+    def live(s,mem,low,a,n):
+        """which of the n stack bytes at a hold what this code wrote there: not one nothing wrote, nor one a call's
+        return left below esp since (a new object's room: bytes of older pushes that no program defines). low: {call
+        number: esp behind it}"""
+        W=[mem.w.get((a+k)&M32) for k in range(n)]
+        return [x is not None and all(low.get(g,0)<=a+k for g in range(x[1]+1,mem.g+1)) for k,x in enumerate(W)]
     def retpop(s,o):
         for i in o['ins']:
             if i[2]=='ret':
@@ -764,14 +770,14 @@ def compare(ea,ei,mem,done):
             if a[1]!=b[1]: raise Wrong('flow','calls at %x and %x'%(a[1],b[1]))
             if a[2]!=b[2]: raise Wrong('call','another target at %x'%a[1])
             seg(a[4],b[4],mem,a[1])
-            st=list(a[5]); this=a[3][0]
+            st=list(a[5]); this=a[3][0]; lv=a[6] or [True]*4*len(st)
             for j,(y,w,by) in enumerate(b[3]):
                 if j==0 and this is not None:
                     if (w&M32)!=this: raise Wrong('argument','this of the call at %x'%a[1])
                     continue
                 if y=='mem':
-                    by,kn=by; n=(len(by)+3)//4; x=b''.join(struct.pack('<I',q) for q in st[:n])[:len(by)]; st=st[n:]
-                    if any(p!=q and h for p,q,h in zip(x,by,kn)): raise Wrong('argument','by-value struct at %x'%a[1])
+                    by,kn=by; n=(len(by)+3)//4; x=b''.join(struct.pack('<I',q) for q in st[:n])[:len(by)]; c=lv[4*(len(a[5])-len(st)):]; st=st[n:]
+                    if any(p!=q and h and z for p,q,h,z in zip(x,by,kn,c)): raise Wrong('argument','by-value struct at %x'%a[1])
                     continue
                 kind,sz,_=TY.get(y,('i',4,0))
                 if kind=='f':
