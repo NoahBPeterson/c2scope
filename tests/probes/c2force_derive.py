@@ -26,7 +26,7 @@ def c2force_kind_names_tests():
     check("c2force --derive: an unknown kind is an error naming it and the kinds (offline)",
           (bool(got and "unknown kind scrach" in got and "reg,prio,slot" in got), C.derive_kinds(None),
            C.derive_kinds(" reg, scratch,order,reg")),
-          (True, list(C.DERIVE_DEFAULT), ["reg", "scratch", "order"]))
+          (True, [k for k in C.DERIVE_DEFAULT if k != "dest" or C.c2trace.force_point("dest")], ["reg", "scratch", "order"]))
     lk = C.kinds_lacking(list(C.DERIVE_KINDS))
     check("c2force --derive: the kinds this build lacks each say which decision point is missing (offline)",
           all("decision point" in w for w in lk.values()) and set(lk) <= set(C.DERIVE_KINDS), True)

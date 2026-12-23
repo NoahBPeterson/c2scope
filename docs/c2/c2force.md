@@ -36,7 +36,7 @@ Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Con
 destination" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
 `headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below), `inline:[CALLER,]PATH=yes|no` / `inlinelog:` ("Inline
 decisions" below),
-`--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,prio,slot,colour,unspill,scratch,order,fpreg,spill`; `prio` under its guard ("Pop order"), `riscify` opt-in ("Riscify"); given with `--directives` /
+`--derive KINDS` (with `--asm-vs`, default `inline,dest,swap,reg,prio,slot,colour,unspill,scratch,order,fpreg,spill`; `prio` under its guard ("Pop order"), `riscify` opt-in ("Riscify"); given with `--directives` /
 `--force` it
 derives a second round on the compile forced with them; cl 17.00 x64: the kinds `inline,reg,slot,colour` only, in that
 order, no second round; cl 17.00 x86 (c2force17.py): not taken, it compares with `--asm-vs` and derives nothing; tools/derive17.py derives there), `--write-directives FILE`, `--minimize`, `--directives FILE`
@@ -744,8 +744,18 @@ line. No other build has the point yet.
 **What it closes.** Two Mount & Blade rows, both from bdiff 4 to bdiff 0 against the original's listing: 0x4b6070
 (`xor esi, eax`) with one `dest` line, 0x524420 (`add ebp, eax`) with a `dest` and a `prio` line (the copy adds
 references to `base`, so its priority rises from 24 to 40 and it pops before the neighbour that should get ebx;
-`prio base 24` puts it back). Not derived: write the line by hand, then derive the rest on top of it (`--directives`).
-The register, prio and other lines must be named on the compile with the `dest` line (the temps are renumbered).
+`prio base 24` puts it back). Both files are what the derive writes from the original's listing alone.
+
+**Derive (kind `dest`, in the default set on 13.10.3052; not mentioned on the other builds).** It runs after `inline` and
+before every other kind. The candidates are the instructions `dest:list` prints whose opcode our listing has as `op reg,
+reg` where the code differs from the original's, those on the same source line first, at most 12. Each is tried with its
+other source overwritten and kept when (rdiff, bdiff) falls: register-blind first, because the registers are derived
+later (0x524420: the `dest` line alone moves bdiff 4 -> 12, rdiff 2 -> 0). For a kept line that made a copy of a variable
+with one web, `prio VAR N` with N its priority without the copy is tried too, and kept when bdiff falls. If that gives
+the original's code, no other kind is derived. Otherwise the `dest` lines, derived or given, go to every later compile, as the
+inline lines do, so the temps the other kinds name are those of the compile with them. `dest` is not derived on top of
+given lines of other kinds (they are named without it), and `--minimize` keeps the `dest` lines (each was kept for lowering
+the score).
 
 **The first version was wrong [C].** Until 2026-12-23 the kind (commit 201e2fd5) changed the leaf LoLinkTmpregs ties,
 at 107548a4. That is after the swap and the copy were decided: the instruction still overwrote its first source, while

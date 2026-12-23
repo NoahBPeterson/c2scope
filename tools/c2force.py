@@ -3708,14 +3708,16 @@ def flow_sites(log, fname=None):
     return out
 
 
+DEST_MORE = []          # the run's `dest` lines, after the inline ones: they too renumber the temps the other kinds name
 INLINE_MORE = []        # the run's inline lines: every compile after the inline phase (C2FORCE_MORE, before the flow lines)
 
 
 def set_flow(lines, keep):
     """The run's flow lines (docs/c2/c2force.md "Flow") go to every later compile: C2FORCE_MORE names a file of them,
     which c2trace.force_file joins to each compile's directive file (or uses alone). The inline lines (INLINE_MORE,
-    "Inline") come first: they decide the IL every other kind is named on."""
-    lines = list(INLINE_MORE) + [x for x in lines if x not in INLINE_MORE]
+    "Inline") come first, then the `dest` lines (DEST_MORE): they decide the IL every other kind is named on."""
+    up = INLINE_MORE + DEST_MORE
+    lines = up + [x for x in lines if x not in up]
     if lines:
         path = os.path.join(keep, "flow.c2force")
         os.makedirs(keep, exist_ok=True)
@@ -4454,6 +4456,10 @@ def parse_dest(text):
     return int(m.group(1)), "dest", m.group(2)
 
 
+def is_destline(x):
+    return x.startswith("dest ")
+
+
 def is_dest(d):
     return len(d) == 4 and d[2] == "dest"
 
@@ -4514,6 +4520,108 @@ def report_dest(k, d, base, dev, echo, dead, counts):
         dead.add(base + k)
     else:
         counts["applied" if any(e["what"] == "applied" for e in es) else "same"] += 1
+
+
+def report_dests(lines, log, dead, offset=0):
+    """report_dest for the run's `dest` lines (C2FORCE_MORE: found in the log by the DLL's echo of their text); `dead`
+    gets offset + the index of each that did nothing. -> Counter."""
+    counts, dev, echo = collections.Counter(), dest_log(log), force_log(log)[1]
+    num = {}
+    for m in re.finditer(r"^# c2force (\d+) directive (dest \S+ \d+ \d)\s*$", log, re.M):
+        num.setdefault(m.group(2), int(m.group(1)))
+    for k, x in enumerate(lines):
+        f, gone = x.split(), set()
+        n = num.get(x)
+        report_dest(-1 if n is None else n, (f[1], int(f[2]), "dest", f[3]), 0, dev,
+                    {-1: "bad"} if n is None else echo, gone, counts)
+        if gone:
+            dead.add(offset + k)
+    return counts
+
+
+def dest_cands(cand, asm, fname, orig, cap=12):
+    """The candidates (dest_log's, of fname) worth a trial: a `op reg, reg` of ours with the candidate's opcode sits
+    where our code differs from the original's (diff_keys); those on the candidate's own source line first. An inlined
+    helper's line numbers are another file's, so a candidate without such a line is kept, behind the others."""
+    L = tsweep.listing_instrs(asm, fname)
+    lines, base = listing_srclines(asm, fname)
+    kidx, bad = diff_keys(L, orig)
+    bad = set(bad)
+    seen = set()                                # {(mnemonic, source line past the function's base)} where code differs
+    for i, (mn, ops) in enumerate(L):
+        regs = [x.strip() for x in ops.split(",")]
+        if kidx[i] in bad and len(regs) == 2 and all(re.fullmatch(r"e?[abcd]x|e?[sd]i|ebp|[abcd][lh]", x) for x in regs):
+            seen.add((mn, lines[i] - base if i < len(lines) and lines[i] is not None else None))
+    ops_ = {m for m, _l in seen}
+    out = [c for c in cand if DESTOPS.get(c["op"]) in ops_]
+    return sorted(out, key=lambda c: (DESTOPS[c["op"]], c["line"]) not in seen)[:cap]
+
+
+def derive_dest(src, cl, keep, func, fname, asm_vs, given, fn0, prio=True, say=print, cap=12):
+    """The two-address destination derive (docs/c2/c2force.md "The two-address destination"): after the inline lines
+    and before every other kind, since a forced copy renumbers the temps they name. Each candidate where the code
+    differs (dest_cands) is tried with its other source overwritten; kept when (rdiff, bdiff) falls: register-blind
+    first, as derive_inline, because the registers are derived afterwards (M&B 0x524420: bdiff 4 -> 12, rdiff 2 -> 0).
+    A copy adds references to the variable, which raises its priority in Color: when that alone moved it,
+    `prio VAR <its unforced priority>` puts it back (tried with `prio`, kept when bdiff falls).
+    -> (dest lines, [prio tuple], True when they give the original's code: bdiff 0)."""
+    orig = tsweep.orig_instrs(asm_vs)
+
+    def trial(name, ls):
+        log, asm, _ = compile_one(src, cl, os.path.join(keep, name), func, [], ls)
+        L = tsweep.listing_instrs(asm, fname)
+        return (tsweep.rdiff(L, orig), tsweep.bdiff(L, orig)), log, asm
+
+    best, log, asm = trial("list", ["dest %s %d 1" % (fname, DESTLIST)])
+    if not best[1]:
+        return [], [], False
+    allc = dest_log(log)[1].get(fname) or []
+    have = {int(x.split()[2]) for x in given}
+    cs = [c for c in dest_cands(allc, asm, fname, orig, cap) if c["k"] not in have]
+    say("# dest derive against %s: %d two-address candidate(s), %d where the code differs; rdiff %d bdiff %d" % (
+        os.path.basename(asm_vs), len(allc), len(cs), best[0], best[1]))
+    kept, klog, stop = [], None, []
+
+    def ev(c):
+        if out_of_time():
+            stop.append(1)
+            return None
+        ln = "dest %s %d %d" % (fname, c["k"], 3 - c["dest"])
+        return (ln,) + trial("k%d" % c["k"], kept + [ln])
+
+    def take(c, r):
+        nonlocal best, klog
+        if r is None:
+            return False
+        ln, sc, lg, _asm = r
+        ok = sc < best and any(e["what"] == "applied" for e in
+                               dest_log(lg)[0].get(dll_order(kept + [ln]).index(ln), []))
+        say("#   %-8s %s line %d: rdiff %d bdiff %d%s" % ("%d %d" % (c["k"], 3 - c["dest"]), DESTOPS[c["op"]], c["line"],
+                                                         sc[0], sc[1], ", kept" if ok else ""))
+        if ok:
+            kept.append(ln)
+            best, klog = sc, lg
+        return ok
+    spec_scan(cs, ev, take)
+    if stop:
+        skip_for_budget("the rest of the dest derive")
+    pl = []
+    if kept and best[1] and prio and c2trace.force_point("spill") and not out_of_time():
+        fn1 = pick_func(rows_of(klog, func), func)
+        for c in [c for c in cs if "dest %s %d %d" % (fname, c["k"], 3 - c["dest"]) in kept]:
+            v = c["src"][2 - c["dest"]].lstrip("_")         # (the source now overwritten)
+            r0, r1 = prio_rows(fn0, v), prio_rows(fn1, v)
+            if len(r0) != 1 or len(r1) != 1 or r0[0]["prio"] == r1[0]["prio"]:
+                continue
+            d = (fname, v, "prio", str(r0[0]["prio"]))
+            sc, _lg, _a = trial("prio%d" % c["k"], kept + swap_lines(pl + [d]))
+            ok = (sc[1], sc[0]) < (best[1], best[0])
+            say("#   prio %s %s (its priority without the copy; %d with it): rdiff %d bdiff %d%s" % (
+                v, d[3], r1[0]["prio"], sc[0], sc[1], ", kept" if ok else ""))
+            if ok:
+                pl.append(d)
+                best = sc
+    return kept, pl, not best[1]
 
 
 def swap_log(log):
@@ -8088,20 +8196,20 @@ def note_lines(notes):
 
 # The kinds --derive takes (x86), and the default set; flow only when named.
 # inline first: it decides the IL every other kind is named on ("Inline")
-DERIVE_KINDS = ("inline", "swap", "reg", "prio", "slot", "colour", "unspill", "scratch", "riscify", "flow", "order",
+DERIVE_KINDS = ("inline", "dest", "swap", "reg", "prio", "slot", "colour", "unspill", "scratch", "riscify", "flow", "order",
                 "fpreg", "spill")
 # prio is in the default under its guard (run_prio_guard: a run whose prio lines end worse than the same run without
 # prio takes the other; Spore 0x00d9d420 ended 116 against 110 without the guard). riscify is opt-in (--derive
 # ...,riscify): no row closed by it yet (M&B F34, 2026-12-03; c2force.md "Riscify").
-DERIVE_DEFAULT = ("inline", "swap", "reg", "prio", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
+DERIVE_DEFAULT = ("inline", "dest", "swap", "reg", "prio", "slot", "colour", "unspill", "scratch", "order", "fpreg", "spill")
 
 
 def derive_kinds(text):
     """The kinds a --derive value names, checked. An unknown name (a typo) stops the run: a kind left out without a
     word ends in a false verdict (`--derive scrach` on 0x007e5830, which two scratch lines match, printed "nothing
     derived (regmap: every value agrees ...)": audit C3). None (no --derive) -> the default kinds."""
-    if text is None:
-        return list(DERIVE_DEFAULT)
+    if text is None:                    # (dest: one build has its point; the others' runs do not mention it)
+        return [k for k in DERIVE_DEFAULT if k != "dest" or c2trace.force_point("dest")]
     ks = [k.strip() for k in text.split(",") if k.strip()]
     bad = [k for k in ks if k not in DERIVE_KINDS]
     if bad or not ks:
@@ -8116,8 +8224,9 @@ def kinds_lacking(kinds):
     pt = c2trace.force_point
     need = {"swap": pt("swap"), "slot": pt("slot"), "colour": (pt("slot") or {}).get("colour"), "unspill": pt("spill"),
             "spill": pt("spill"), "prio": pt("spill"), "riscify": pt("riscify"), "scratch": pt("scratch"), "flow": pt("flow"), "order": pt("sched"),
-            "fpreg": pt("fpreg"), "inline": pt("inline")}
-    point = {"unspill": "spill", "prio": "pop-order (spill point)", "riscify": "Riscify (13.10 only)", "order": "schedule", "fpreg": "x87 stack-or-memory", "inline": "inline"}
+            "fpreg": pt("fpreg"), "inline": pt("inline"),
+            "dest": pt("dest")}
+    point = {"dest": "two-address destination (13.10.3052 only)", "unspill": "spill", "prio": "pop-order (spill point)", "riscify": "Riscify (13.10 only)", "order": "schedule", "fpreg": "x87 stack-or-memory", "inline": "inline"}
     return {k: "c2 %s has no %s decision point in its build table" % (c2trace.c2build.name(), point.get(k, k))
             for k in kinds if k in need and not need[k]}
 
@@ -8862,7 +8971,7 @@ def _main(argv):
         sys.exit("c2force: c2 %s has no inline decision points in its build table (\"force\": \"inline\"; x86 13.10, "
                  "14.00, 15.00)" % c2trace.c2build.name())
     inl_on = inl_given or inl_derive
-    INLINE_MORE[:] = []
+    INLINE_MORE[:], DEST_MORE[:] = [], []
     os.environ.pop("C2FORCE_MORE", None)
     progress("base compile (unforced, regs hooks%s)" % (", every inline site logged" if inl_on else ""))
     t_base, c_base = time.time(), c2trace.STATS["compiles"]
@@ -8930,6 +9039,21 @@ def _main(argv):
     # inline decisions first (docs/c2/c2force.md "Inline"): the given lines and the derived ones go to every later
     # compile (C2FORCE_MORE); the base is compiled again with them, and every other kind is named on that compile
     idirs, stock, inl_changed = [], None, False
+
+    def rebase(what):
+        """The base compile again, with the inline / dest lines so far forced: what the other kinds are named on."""
+        progress("base compile (the %s lines forced)" % what)
+        lg, asm_, obj_ = compile_one(src, cl, os.path.join(keep, "base-" + what), a.func)
+        fn = pick_func(rows_of(lg, a.func), a.func, asm_, a.asm_vs)
+        if fn is None:
+            sys.exit("c2force: no function matching %r was register-allocated with the %s lines forced" % (a.func, what))
+        FPK.clear()
+        FPK.update(fp_ordinals(fn))
+        FPK["_fn"] = fn
+        SPK.clear()
+        SPK.update(spill_ordinals(fn))
+        set_prio_base(fn)
+        return lg, asm_, obj_, fn
     if inl_on:
         idirs = [parse_inline(x, fname) for x in a.force if x.startswith(("inline:", "inlinelog:"))]
         idirs += ["inline %s" % " ".join(f) for f in given_more.get("inline", [])]
@@ -8953,17 +9077,7 @@ def _main(argv):
         INLINE_MORE[:] = [x for x in idirs if x.startswith("inline ")]
         set_flow([], keep)
         if INLINE_MORE:
-            progress("base compile (the inline lines forced)")
-            log0, asm0, obj0 = compile_one(src, cl, os.path.join(keep, "base-inline"), a.func)
-            fn0 = pick_func(rows_of(log0, a.func), a.func, asm0, a.asm_vs)
-            if fn0 is None:
-                sys.exit("c2force: no function matching %r was register-allocated with the inline lines forced" % a.func)
-            FPK.clear()
-            FPK.update(fp_ordinals(fn0))
-            FPK["_fn"] = fn0
-            SPK.clear()
-            SPK.update(spill_ordinals(fn0))
-            set_prio_base(fn0)
+            log0, asm0, obj0, fn0 = rebase("inline")
             print("# the inline lines (%d) reach every compile of this run; the other kinds are read on that compile "
                   "(listing against stock c2: bdiff %d, %d -> %d instructions)" % (
                       len(INLINE_MORE), tsweep.bdiff(tsweep.listing_instrs(asm0, fname),
@@ -9076,15 +9190,48 @@ def _main(argv):
         dirs, sdirs, odirs, cdirs, kdirs, xdirs, wdirs, pdirs, ldirs = [], [], [], [], [], [], [], [], []
         derive |= {k for k in asked if k != "inline" and k not in lacks and
                    (not a.target or k in TARGETS[a.target]["kinds"])}
+    # the two-address destinations ("The two-address destination"): given or derived, they go to every later compile
+    # like the inline lines, and the base is compiled again with them
+    asm_inl = asm0                                  # the compile with only the inline lines forced (the review's base)
+    if any(is_dest(d) for d in xdirs) and not c2trace.force_point("dest"):
+        sys.exit("c2force: c2 %s has no two-address destination point in its build table (\"force\": \"dest\": cl "
+                 "13.10.3052 only)" % c2trace.c2build.name())
+    DEST_MORE[:] = swap_lines([d for d in xdirs if is_dest(d)])
+    xdirs = [d for d in xdirs if not is_dest(d)]
     set_flow(ldirs, keep)
-    if cdirs and c2trace.force_point("scratch"):
+    dprio, dest_done = [], False
+    if "dest" in derive:
+        derive.discard("dest")
+        if dirs or sdirs or odirs or cdirs or kdirs or xdirs or wdirs or pdirs or ldirs:
+            print("# dest: not derived: the given lines are named on the compile without another dest line")
+        elif out_of_time():
+            skip_for_budget("the dest derive")
+        else:
+            ran.append("dest")
+            progress("derive dest")
+            dn, dprio, done = derive_dest(src, cl, os.path.join(keep, "dest"), a.func, fname, a.asm_vs, list(DEST_MORE), fn0,
+                                    prio="prio" in derive)
+            if [x for x in dn if avoided(x)]:        # the given file left one out: the others were tried on top of it
+                dn, dprio = [], []
+            for x in dn + swap_lines(dprio if dn else []):
+                print("#   %s" % x)
+            DEST_MORE.extend(dn)
+            xdirs += dprio if dn else []
+            dest_done = bool(dn) and done
+            set_flow(ldirs, keep)
+    if DEST_MORE:
+        stock = stock or (log0, asm0, obj0)
+        log0, asm0, obj0, fn0 = rebase("dest")
+        if derive and dest_done:
+            print("# dest: the forced code is the original's: no other kind is derived")
+            derive.clear()
         # a given line may name a pick by its IL name (`c2trace.py scratch` prints that first): mapped to the final
         # code's temp, which the DLL matches. One scratch trace, with the other given lines forced
         cdirs = scratch_resolve(cdirs, scratch_picks(
             src, cl, os.path.join(keep, "scratch-names"), fname, None,
             ["reg %s %s %s" % d for d in dirs] + ["slot %s %s %d" % d for d in sdirs] + order_lines(odirs) +
             colour_lines(kdirs) + swap_lines(xdirs)))
-    der = {"reg": [], "slot": [], "colour": [], "scratch": [], "order": [], "swap": []}   # derived this run (drop_worse)
+    der = {"reg": [], "slot": [], "colour": [], "scratch": [], "order": [], "swap": list(dprio)}   # derived this run (drop_worse)
     fixes = {}                                     # derived order chain -> the chain closed over our DAG (drop_worse)
 
     def gate(*kinds):
@@ -9448,7 +9595,7 @@ def _main(argv):
                                           if lacks else ""))
     JSON.update(kinds_ran=list(ran), skipped=list(SKIPPED))
     fl_real = [x for x in ldirs if not x.startswith("flowlog ")]
-    ireal = list(INLINE_MORE)                       # the inline lines (given and derived): C2FORCE_MORE, file first
+    ireal = INLINE_MORE + DEST_MORE                 # the inline and dest lines (given and derived): C2FORCE_MORE, file first
     if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not fl_real and \
             not ireal and \
             a.asm_vs:
@@ -9508,9 +9655,6 @@ def _main(argv):
     if any(len(d) == 2 for d in xdirs) and not c2trace.force_point("swap"):
         sys.exit("c2force: c2 %s has no operand-sort decision point in its build table (\"force\": \"swap\")" %
                  c2trace.c2build.name())
-    if any(is_dest(d) for d in xdirs) and not c2trace.force_point("dest"):
-        sys.exit("c2force: c2 %s has no two-address destination point in its build table (\"force\": \"dest\": cl "
-                 "13.10.3052 only)" % c2trace.c2build.name())
     if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not ldirs and \
             not ireal:
         sys.exit("c2force: nothing to force (give --force reg:VAR=REG / slot:VAR=OFF / order:R:A<B or --directives)")
@@ -9670,10 +9814,12 @@ def _main(argv):
                      % c2trace.c2build.name())
         counts.update(report_flow(ldirs, log1, fdead))
     idead = Dead(cap)
-    if ireal:                                       # inline decisions: upstream of everything, reported last
+    if DEST_MORE:
+        counts.update(report_dests(DEST_MORE, log1, idead, len(INLINE_MORE)))
+    if INLINE_MORE:                                 # inline decisions: upstream of everything, reported last
         if "# c2force inlinepoint 4" not in log1:
             sys.exit("c2force: the traced c2trace.dll did not set up the inline points (old DLL? `c2trace.py install`)")
-        counts.update(report_inline(ireal, log1, idead, asm1))
+        counts.update(report_inline(INLINE_MORE, log1, idead, asm1))
     sys.stdout = cap.out
     # a frame element name whose scope number an edit before the function shifted (`_pi2$135317` -> `_pi2$135287`):
     # the DLL took the one element with its stem; the file still names the old number
@@ -9748,8 +9894,7 @@ def _main(argv):
                 moved.append("%s %s->%s" % (nm, was, r.get("out")))
         print("# registers that moved (regs, unforced -> forced): %s" % (" ".join(moved) or "none"))
 
-    asm_inl = asm0                                  # the compile with only the inline lines forced (the review's base)
-    if ireal and stock:                             # "unforced" is stock c2: the inline lines are forced choices too
+    if ireal and stock:                             # "unforced" is stock c2: the inline (and dest) lines are forced choices too
         asm0, obj0 = stock[1], stock[2]
     L0, L1 = tsweep.listing_instrs(asm0, fname), tsweep.listing_instrs(asm1, fname)
     orig = tsweep.orig_instrs(a.asm_vs) if a.asm_vs else None
@@ -9762,7 +9907,9 @@ def _main(argv):
         b0_, b1_ = tsweep.bdiff(L0, orig), tsweep.bdiff(L1, orig)
         r0_, r1_ = tsweep.rdiff(L0, orig), tsweep.rdiff(L1, orig)
         print("# against %s: unforced bdiff %d rdiff %d; forced bdiff %d rdiff %d" % (a.asm_vs, b0_, r0_, b1_, r1_))
-        what = " and ".join(x for x, on in (("inline decisions", [x for k, x in enumerate(ireal) if k not in idead]),
+        what = " and ".join(x for x, on in (("inline decisions", [x for k, x in enumerate(INLINE_MORE) if k not in idead]),
+                                            ("two-address destinations", [x for k, x in enumerate(ireal) if
+                                                                          is_destline(x) and k not in idead]),
                                             ("cross-block placements", [x for x in fl_real if not x.startswith("frame ")]),
                                             ("frame alignments", [x for x in fl_real if x.startswith("frame ")]),
                                             ("operand sorts", [d for d in xdirs if len(d) == 2]),
@@ -9770,7 +9917,6 @@ def _main(argv):
                                             ("spills", [d for d in xdirs if is_spill(d)]),
                                             ("priorities", [d for d in xdirs if is_prio(d)]),
                                             ("Riscify registers", [d for d in xdirs if is_riscify(d)]),
-                                            ("two-address destinations", [d for d in xdirs if is_dest(d)]),
                                             ("registers", dirs), ("slots", sdirs),
                                             ("colours", kdirs), ("scratch picks", cdirs), ("orders", odirs)) if on)
         if padded:

@@ -154,7 +154,8 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # the split-off load REG, or no split; refused reserved / busy / byte / reset
     dest    FUNC K 1|2              # cl 13.10.3052 (experimental): which source a commutative two-address instruction
                                     # overwrites (`add ebp, eax` against `add eax, ebp`); `--force dest:list` lists the K.
-                                    # Not derived; write it by hand, then derive the rest on top of it
+                                    # Derived (kind `dest`, after inline), with the `prio` line that undoes the copy's
+                                    # extra priority; the other kinds are then named on the compile with these lines
     order   FUNC R L1 < L2 [< ..]   # x86 region R: these DAG nodes (lex numbers) issue in this order where the DAG allows
                                     # (x87 nodes too: c2's FP stack order and SchmdBadForFPSch are re-checked)
     hold    FUNC R L1 < L2 [< ..]   # x86: `order` that also holds back: while an earlier node is not ready, a later

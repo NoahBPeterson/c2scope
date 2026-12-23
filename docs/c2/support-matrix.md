@@ -106,4 +106,5 @@ has no table: every tool was written for it first.
   show are `either`, not `same`; `move:` in the Rust engine. After the Mount & Blade decomp's report on
   `rgl::world::light_mesh` (13.10.3052), whose hand findings are the check (symkeys.md 13).
 - 2026-12-23: c2force on 13.10.3052: `dest` (which source a commutative two-address instruction overwrites; c2force.md
-  "The two-address destination"; Mount & Blade 0x4b6070 and 0x524420). Not on 13.10.3077 or any other build yet.
+  "The two-address destination"; Mount & Blade 0x4b6070 and 0x524420). The default derive finds it.
+  Not on 13.10.3077 or any other build yet.
