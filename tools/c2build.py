@@ -385,7 +385,7 @@ def tool_names(build=None):
             files += [os.path.join(dp, f) for f in fn if f.endswith(ext)]
     for d in (ROOT, os.path.join(ROOT, "release")):          # README.md / AGENTS.md (release/ here, the root there)
         if os.path.isdir(d):
-            files += [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".md")]
+            files += [os.path.join(d, f) for f in os.listdir(d) if f in ("README.md", "AGENTS.md")]   # (not a user's notes)
     for p in files:
         rel = relpath(p, ROOT).replace(os.sep, "/")
         for m in NAME_RE.finditer(open(p, encoding="utf-8", errors="replace").read()):
