@@ -686,6 +686,36 @@ class Lifter:
                 return True
         return False
 
+    def is_fcom(self, q):
+        return self.ins[q].mnemonic.startswith(("fcom", "fucom", "ftst", "ficom")) and "i" not in self.ins[q].mnemonic[4:]
+
+    def fsw_joins(self):
+        """Blocks that read a status word (fnstsw) no compare of their own set, entered from several others: cl merged the
+        tails of `fcomp X; jmp L` and `fcomp Y; L: fnstsw ax; test ah, 5` (M&B 00473a60, 0043f970), so the compare is
+        another one on each path. -> {block: the two temporaries every path puts its operands in, or None where a path
+        does not end in a plain fcom of its own}"""
+        if getattr(self, "_fswj", None) is None:
+            self._fswj = {}
+            for n, b in enumerate(self.bl):
+                x = next((q for q in b if self.is_fcom(q) or self.ins[q].mnemonic in ("fnstsw", "fstsw")), None)
+                ps = [p for p, v in self.succ.items() if n in v]
+                if x is None or self.is_fcom(x) or len(ps) < 2:
+                    continue
+                ok = all(set(self.succ[p]) == {n} and any(self.is_fcom(q) for q in self.bl[p]) and self.ins[
+                    [q for q in self.bl[p] if self.is_fcom(q)][-1]].mnemonic.startswith(("fcom", "fucom")) for p in ps)
+                self._fswj[n] = [self.temp(F8), self.temp(F8)] if ok else None
+        return self._fswj
+
+    def fsw_join_edge(self, k):
+        """The compare at k is the last of a block that goes to such a join: its operands into the join's temporaries."""
+        if self.od_ret:
+            return
+        p = next((p for p, b in enumerate(self.bl) if k in b), None)
+        for n in self.succ.get(p, []):
+            if self.fsw_joins().get(n) and not any(self.is_fcom(q) for q in self.bl[p] if q > k):
+                for t, x in zip(self._fswj[n], self.fcmp):
+                    self.emit(k, "OPASSIGN", [t], [re.sub(r"^(-?\d+):%s$" % F4, r"\1:%s" % F8, x)])
+
     def status_mask(self, k):
         """The mask of `test ah, MASK`, also where cl has it in a register (`mov ebx, 1; ..; fnstsw ax; test bl, ah`)."""
         a, b = self.ins[k].operands
@@ -5927,16 +5957,15 @@ class Lifter:
             self.fcmp = (self.fpu[-1], other)
             for _ in range(2 if m.endswith("pp") else 1 if m.endswith("p") else 0):
                 self.fpu.pop()
+            self.fsw_join_edge(k)
             return
         if m in ("fnstsw", "fstsw", "wait", "fwait"):
             if m[-2:] == "sw" and not self.od_ret:
-                # the compare is in the blocks that jump here, another one in each (cl merged the tails `fcomp X; jmp
-                # L` and `fcomp Y; L: fnstsw ax`: M&B 0043f970): the last one walked is not every path's
                 n = next((n for n, b in enumerate(self.bl) if k in b), None)
-                if n is not None and sum(n in v for v in self.succ.values()) > 1 and not any(
-                        self.ins[q].mnemonic.startswith(("fcom", "fucom", "ftst", "ficom"))
-                        for q in self.bl[n] if q < k):
-                    raise Unsupported("a float compare's status word read where two compares join")
+                if n in self.fsw_joins():
+                    if self.fsw_joins()[n] is None:
+                        raise Unsupported("a float compare's status word read where two compares join")
+                    self.fcmp = tuple(self.fsw_joins()[n])
             if m[-2:] == "sw" and self.fcmp is not None and not self.od_ret and self.fsw_kept(k):
                 self.fsw[k] = tuple(x if x[0] in "-0123456789" else self.temp(F8) for x in self.fcmp)
                 for t_, x in zip(self.fsw[k], self.fcmp):
