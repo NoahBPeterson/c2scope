@@ -1388,7 +1388,7 @@ class Lifter:
                     b = self.md.reg_name(o.mem.base)
                     off = esp + o.mem.disp if b == "esp" else ebp + o.mem.disp if b == "ebp" and ebp is not None else 0
                     if 4 <= off < 0x100:
-                        hi = max(hi, off)
+                        hi = max(hi, off + max(0, (o.size + 3 & ~3) - 4 if o.size in (8, 10) and i.mnemonic != "lea" else 0))
             if m == "push":
                 esp -= 4
             elif m == "pop":
@@ -1508,6 +1508,49 @@ class Lifter:
         if N == 0 and calls and not self.caller_cleans(k):
             return min(P, reads)
         return P
+
+    def strict_reads(self, k, n, P):
+        """strict_args' answer n for the call k with P bytes pending, held to what the code shows. A cdecl callee takes at
+        least the slots its own body reads. And a slot a following call reads that nothing wrote since k was set before k
+        for that call: k does not take it (`std(mix(half(x), d), i)`: i pushed first; the calls inside leave their dead
+        slots, and `fstp [esp]` sets the next one's argument in them)."""
+        op = self.ins[k].operands[0]
+        if op.type != X.X86_OP_IMM or self.pop_of(k) != 0:
+            return n
+        reads, _whole = self.callee_reads(op.imm & 0xFFFFFFFF)
+        reads = min(reads, P)
+        n, at, new = max(n, reads), 0, set()
+        for q in range(k + 1, len(self.ins)):
+            i = self.ins[q]
+            m = i.mnemonic
+            o = i.operands[0] if i.operands else None
+            if m == "push":
+                at -= 4
+                new.add(at)
+            elif m == "pop":
+                at += 4
+            elif m in ("add", "sub") and i.op_str.startswith("esp, "):
+                if i.operands[1].type != X.X86_OP_IMM:
+                    break
+                at += i.operands[1].imm if m == "add" else -i.operands[1].imm
+            elif m == "call":
+                if o.type != X.X86_OP_IMM:
+                    break
+                Y = self.pop_of(q)
+                if Y is None:
+                    break
+                for x in range(at, at + (Y or self.callee_reads(o.imm & 0xFFFFFFFF)[0]), 4):
+                    if reads <= x < n and x not in new:
+                        return x
+                at += Y
+            elif m.startswith("j") or m == "ret":
+                break
+            elif o is not None and o.type == X.X86_OP_MEM and o.mem.base and not o.mem.index and \
+                    self.md.reg_name(o.mem.base) == "esp" and m not in ("cmp", "test", "fld", "fild"):
+                new.update(range(at + o.mem.disp, at + o.mem.disp + o.size, 4))
+            if at > P:
+                break
+        return n
 
     def find_regions(self):
         """{index of a `sub esp, N`: index of the `mov r, esp` after it}: room for an object passed by value, built
@@ -3386,7 +3429,7 @@ class Lifter:
                                 self.out_args = {o: v for o, v in self.out_args.items() if o < a_}
                                 self.out_top = top = a_
                         if self.strict and sret_ is None and top is not None:
-                            n_ = self.strict_args(k, esp, top)
+                            n_ = self.strict_reads(k, self.strict_args(k, esp, top), top - esp)
                             if n_ < top - esp:                 # the rest waits for a later call
                                 keep_ = ({o: v for o, v in self.out_args.items() if o >= esp + n_}, top)
                                 self.out_args = {o: v for o, v in self.out_args.items() if o < esp + n_}
@@ -5375,7 +5418,9 @@ class Lifter:
         changes (self.fpu_force), or that no edge known yet brings, is a variable each edge sets."""
         k = self.bl[bn][0]
         prev = self.ins[self.bl[bn - 1][-1]] if bn else None
-        fall = self.fpu_state(bn) if prev is not None and prev.mnemonic not in ("ret", "jmp") else None
+        fall = self.fpu_state(bn) if prev is not None and prev.mnemonic not in ("ret", "jmp") and not (
+            self.x87f.d[self.bl[bn - 1][0]] is None and self.x87f.d[k] is not None) else None
+        #                                                 (a pad no path reaches, `jmp L; lea ebx, [ebx]; L:`, is no edge)
         pend = self.fpu_pend.pop(a0, [])
         edges = [p[1] for p in pend] + ([fall] if fall is not None else [])
         deep = self.x87f.d[k] or 0
@@ -5440,9 +5485,9 @@ class Lifter:
             ins = self.img.insns(va, 0x40) if hasattr(self.img, "insns") else []
             cache[va] = False
             for i in ins[:14]:
-                if i.mnemonic == "jmp" and i.operands and i.operands[0].type == X.X86_OP_MEM:
-                    break                                 # an import: unknown
-                if i.mnemonic in ("fistp", "fst", "fstp", "fisttp") or (i.mnemonic == "fld" and i.op_str == "st(0)"):
+                if i.mnemonic == "jmp":
+                    break                                 # an import: unknown (or a loop: no helper has one)
+                if i.mnemonic in ("fistp", "fst", "fstp", "fisttp") and i.operands[0].type == X.X86_OP_MEM or (i.mnemonic == "fld" and i.op_str == "st(0)"):
                     cache[va] = True
                     break
                 if i.mnemonic.startswith("f") or i.mnemonic in ("call", "ret"):

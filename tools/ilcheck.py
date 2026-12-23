@@ -609,6 +609,7 @@ class Asm:
                         if lines==[]: raise Stop()                       # sqrt(-1), log(0): its error handler, which the IL has not
                         raise NotJudged('a runtime helper fails')
                     finally: s.native=None
+                    if s.why=='steps': raise Stop()                      # (the run's own limit, reached inside the helper)
                     if uc.reg_read(UC_X86_REG_EIP)!=nx: raise NotJudged('a runtime helper does not return')
                     if key in il.ftol and x0 is not None and (x0!=x0 or abs(x0)>=2**31):      # (its SSE2 way answers 0x80000000 there)
                         uc.reg_write(UC_X86_REG_EAX,int(x0)&M32 if abs(x0)<2**63 else 0)
@@ -800,7 +801,8 @@ def compare(ea,ei,mem,done):
     if done and len(ea)!=len(ei): raise Wrong('flow','one side goes on')
 FP=[]; SWT={}; HELP=collections.Counter()
 HELPLO=0x11e0000 if 'SporeApp' in IMG else 1<<32       # Spore's runtime library lies above this; elsewhere only the export's `helpers`
-def check(o,asm,seeds=24):
+SEEDS=int(os.environ.get('ILCHECK_SEEDS','24'))            # more: until all code ran, or so many runs
+def check(o,asm,seeds=SEEDS):
     il=IL(o); il.argty={}
     for x in il.L:
         if x['op']=='OPARG':
@@ -853,7 +855,7 @@ def check(o,asm,seeds=24):
             import traceback
             tb=traceback.extract_tb(e.__traceback__)[-1]; nj['checker: %s line %d %s'%(type(e).__name__,tb.lineno,str(e)[:40])]+=1
         n0=len(cov); cov.update({u:1 for u in used}); dry=dry+1 if len(cov)==n0 else 0
-        if dry>=7 and seed>=16: break
+        if dry>=7 and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])): break
     res.update(runs=ok,wild=wild,ins_run=len(seen),il_run=len(hit),hits=sorted(hit),fpbr=nfp)
     if nj: res['nj']=dict(nj)
     if wrong: res.update(verdict='wrong',kind=wrong[0],msg=wrong[1],seed=wrong[2])

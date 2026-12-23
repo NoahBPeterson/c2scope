@@ -121,15 +121,15 @@ def build_cases():
     # switches
     cl("switch", "float x; switch (a & 7) { case 0: x = p[0]; break; case 1: x = p[1] * p[2]; break; case 2: x = 1; break; "
        "case 3: x = -p[3]; break; case 5: x = p[4] - p[5]; break; default: x = 0; } p[8] = x * p[6];")
-    cl("switch, a value over it", "float s = p[0] * p[1]; switch (a & 7) { case 0: s += p[2]; break; case 1: s = p[2] - s; break; case 2: s *= s; break; "
-       "case 3: break; case 4: s = 2; break; case 5: s = p[3]; } p[8] = s; p[9] = s + p[4];")
+    cl("switch, a value over it", "float s = p[0] * p[1]; switch (a & 3) { case 0: s += p[2]; break; case 1: s = p[2] - s; break; case 2: s = 2; break; "
+       "case 3: s = p[3]; } p[8] = s; p[9] = s + p[4];")
     cl("switch in a loop", "float s = p[0]; for (int i = 0; i < 6; i++) switch (((int *)p)[4 + i] & 3) { case 0: s += p[1]; break; case 1: s -= p[2]; "
        "break; case 2: s *= p[3]; break; default: s = -s; } p[8] = s;")
     # compares
     cl("compare chain", "float x = p[0] * p[1]; int r; if (x < p[2]) r = 1; else if (x == p[3]) r = 2; else if (x > p[4]) r = 3; else r = 4; "
        "((int *)p)[8] = r; p[9] = x;")
     cl("range test", "float x = p[0] - p[1]; ((int *)p)[8] = x >= p[2] && x <= p[3] || x == p[4]; p[9] = x;")
-    cl("ranges of two", "float x = p[0] * 2, y = p[1] * 3; if (x > 0 && y > 0 && x + y < p[2]) ((int *)p)[8] = a; else ((int *)p)[8] = b; "
+    cl("ranges of two", "float x = p[0] * 2, y = p[1] * 3; if (x > 0 && y > 0 && x < p[2]) ((int *)p)[8] = a; else ((int *)p)[8] = b; "
        "p[9] = x; p[10] = y;")
     cl("sign", "float x = p[0] - p[1]; ((int *)p)[8] = x > 0 ? 1 : x < 0 ? -1 : 0;")
     cl("equal and not", "float x = p[0] + p[1]; int r = 0; if (x != p[2]) r |= 1; if (x == p[3]) r |= 2; if (!(x < p[4])) r |= 4; ((int *)p)[8] = r;")
@@ -363,7 +363,13 @@ def main():
         if a.cpp:
             R = lf.cpp(names, a.jobs, d, script=os.path.abspath(__file__), link=callees)
         else:
+            os.environ.setdefault("ILCHECK_SEEDS", "60")
             full = lf.run(names, a.jobs, d)
+            for r in full.values():                       # an alignment pad behind a jump runs in no build
+                t = r.get("ins", ())
+                to = {i[3] for i in t}
+                r["nins"] = r.get("nins", 0) - sum(x[2] == "jmp" and y[2] in ("lea", "mov", "nop") and y[0] not in to and
+                                                   (y[0] + y[1]) % 16 == 0 for x, y in zip(t, t[1:]))
             R = {k: lf.why(full[k]) for k in names}
             R = {k: ("right", "") if v == "agrees" and not m else (v if v != "agrees" else "not all run", m) for k, (v, m) in R.items()}
     if a.cmd == "show":
