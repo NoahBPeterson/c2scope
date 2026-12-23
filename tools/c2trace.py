@@ -2841,8 +2841,10 @@ static void force_dest(Regs *r, DWORD *stk) {
     tup = r->ecx;                                 /* LoSrcToLink preserved it: the tuple being tied */
     dcount = fd_count(fn);
     leaf = r->eax;                                /* the leaf LoSrcToLink chose (the prepared tie source) */
-    out("# c2force destcand %s %d op %x line %d leaf %x tag %x def %x\n", fn, dcount, rd(tup + 4),
-        (int)(rd(tup + LLINE) & 0xffff), leaf, rd(leaf + 0x1c), rd(rd(leaf + 0x18) + 0x14));
+    out("# c2force destcand %s %d op %x line %d leaf %x tag %x def %x src %x:%x %x:%x %x:%x\n", fn, dcount, rd(tup + 4),
+        (int)(rd(tup + LLINE) & 0xffff), leaf, rd(leaf + 0x1c), rd(rd(leaf + 0x18) + 0x14),
+        rd(tup + LSRC), rd(rd(tup + LSRC) + 0x1c), rd(rd(tup + LSRC)), rd(rd(rd(tup + LSRC)) + 0x1c),
+        rd(rd(rd(tup + LSRC))), rd(rd(rd(rd(tup + LSRC))) + 0x1c));
     for (i = 0; i < nfddest; i++) {
         FDDir *d = &fddir[i];
         if (d->k != dcount || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;

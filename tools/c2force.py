@@ -427,7 +427,7 @@ def read_directives(path):
             continue
         name_limits(path, ln)
         if f[0] in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap", "fpreg",
-                    "spill", "unspill", "pad", "prio", "riscify", "frame") + FLOW_KINDS + ("flowlog",):   # read_more
+                    "spill", "unspill", "pad", "prio", "riscify", "frame", "dest") + FLOW_KINDS + ("flowlog",):   # read_more
             continue
         if f[0] != "reg" or len(f) != 4:
             sys.exit("c2force: %s: %r: want `reg FUNC VAR REG`, `slot FUNC VAR OFF`, `corder FUNC A < B`, `cwidth FUNC "
@@ -1977,7 +1977,7 @@ def read_more(path):
         f = ln.split()
         if not f or f[0] not in ("slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin",
                                  "swap", "fpreg", "spill", "unspill", "pad", "inline", "inlinelog",
-                                 "prio", "riscify", "frame") + FLOW_KINDS + ("flowlog",):
+                                 "prio", "riscify", "frame", "dest") + FLOW_KINDS + ("flowlog",):
             continue
         out[f[0]].append(f[1:])
     for f in out["inline"]:
@@ -1993,6 +1993,10 @@ def read_more(path):
     for f in out["sswap"]:
         if len(f) != 3:
             sys.exit("c2force: %s: %r: want `sswap FUNC A B` (A and B trade slots)" % (path, " ".join(["sswap"] + f)))
+    for f in out["dest"]:
+        if len(f) != 3 or not re.fullmatch(r"\d+", f[1]) or f[2] not in ("1", "2"):
+            sys.exit("c2force: %s: %r: want `dest FUNC K N` (K: the function's K-th two-address candidate, N 1|2 the "
+                     "source to tie; `# c2force destcand` lines list them)" % (path, " ".join(["dest"] + f)))
     for f in out["pad"]:
         if len(f) != 3 or not re.fullmatch(r"-?(?:0x[0-9a-fA-F]+|\d+)", f[1]) or not re.fullmatch(r"\d+", f[2]):
             sys.exit("c2force: %s: %r: want `pad FUNC OFF N` (test only: a hole of N bytes below offset OFF)" % (
@@ -8956,6 +8960,7 @@ def _main(argv):
         xdirs += [(f[0], int(f[1]), "riscify", f[2]) for f in more.get("riscify", [])]
         pdirs += [(f[0], int(f[1], 0), int(f[2]), None) for f in more.get("pad", [])]
         wdirs += [tuple(f) for f in more.get("sswap", [])]
+        ddirs += [(f[0], int(f[1]), int(f[2])) for f in more.get("dest", [])]
         ldirs += ["%s %s" % (k, " ".join(f)) for k in FLOW_KINDS + ("flowlog", "frame") for f in more.get(k, [])]
         kdirs += [(f[0], "corder", " < ".join(re.split(r" *< *", " ".join(f[1:])))) for f in more.get("corder", [])]
         kdirs += [(f[0], "cwidth", "%s %s" % (f[1], f[2])) for f in more.get("cwidth", [])]
