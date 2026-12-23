@@ -19,6 +19,7 @@ M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7E000000,0x7E100000; RET=0x7D000000; 
 MAXEV=int(400); MAXCALL=40; MAXSTEP=6000
 REGS=dict(eax=UC_X86_REG_EAX,ecx=UC_X86_REG_ECX,edx=UC_X86_REG_EDX,ebx=UC_X86_REG_EBX,esi=UC_X86_REG_ESI,edi=UC_X86_REG_EDI,ebp=UC_X86_REG_EBP)
 import unicorn
+import sysins
 class NotJudged(Exception): pass
 class Stop(Exception): pass
 def mix(*a):
@@ -139,7 +140,7 @@ class IL:
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
         return 'thiscall' in n,w
 class Run:
-    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.ev=[]; s.hit=set(); s.nar={}; s.cw=False
+    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.cw=False
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
         m=re.match(r'^_a(e..)$',n)
@@ -236,6 +237,15 @@ class Run:
         s.m.wr(a,b,k=='f')
     def lift(s,f,x):
         a=[s.src(t,x) for t in x['s'][1:]]; m=s.m
+        if f=='cas64':            # lock cmpxchg8b's zero flag (p, lo, hi, new lo, new hi)
+            c=(a[2]&M32)<<32|a[1]&M32; return int(sysins.bits('casq',[a[0],(a[4]&M32)<<32|a[3]&M32,c],m.rd,m.wr)==c)
+        if f in BITS: return sysins.bits(f,a,m.rd,m.wr)
+        if f in sysins.CXX:       # hardware: both sides take the results of one made-up model
+            seg=m.segment(); out=None
+            if f[:5]=='cpuid':
+                r=s.dev.do(f,a[1:],m.rd,m.wr); m.wr(a[0]&M32,r.to_bytes(16,'little'))
+            else: out=s.dev.do(f,[int(z) for z in a],m.rd,m.wr)
+            s.ev.append(('sys',x['a'],s.dev.log[-1],seg)); return out
         F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else math.nan,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
         if f in F: return F[f](*map(float,a))
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
@@ -286,7 +296,9 @@ class Run:
         if f=='bswap': return int.from_bytes((a[0]&M32).to_bytes(4,'little'),'big')
         if f in('bsf','bsr'):
             z=a[0]&M32
-            if not z: raise Stop()
+            if not z:
+                if len(a)>1: return a[1]       # (the destination stays as it was)
+                raise Stop()
             return (z&-z).bit_length()-1 if f=='bsf' else z.bit_length()-1
         if f=='fill16': m.wr(a[0]&M32,struct.pack('<H',a[1]&0xffff)*s.lim(a[2])); return a[0]
         if f=='memcmp':
@@ -303,6 +315,12 @@ class Run:
             if s.cw: raise NotJudged('x87 rounding mode')
             return round(a[0]) if a[0]==a[0] and abs(a[0])<2**63 else -2**63
         if f=='x87round16': return round(a[0]) if a[0]==a[0] and -32768.5<=a[0]<32767.5 else -32768
+        if f=='cvtss2si': return round(f32(a[0])) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
+        if f in('min4','max4'): p,q=(f32(float(z)) for z in a); return (p if p<q else q) if f=='min4' else (p if p>q else q)
+        g=re.match(r'^fcmp(\w+)([48])$',f)
+        if g:
+            p,q=(f32(float(z)) if g.group(2)=='4' else float(z) for z in a)
+            return struct.unpack('<f' if g.group(2)=='4' else '<d',(b'\xff' if CMPSS[g.group(1)](p,q) else b'\0')*int(g.group(2)))[0]
         if f in('x87round','cvtsd2si'):
             if s.cw and f=='x87round': raise NotJudged('x87 rounding mode')
             return round(a[0]) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
@@ -330,7 +348,7 @@ class Run:
             if f=='mm_setzero_ps': return bytes(16)
             pt=lambda n: s.addr(x['s'][n]) if x['s'][n][0]=='[' else s.faddr(x['s'][n].rsplit(':',1)[0])
             if f in('mm_loadu_ps',): return m.rd(pt(1)&M32,16)
-            if f=='mm_storeu_ps': m.wr(pt(1)&M32,a[1]); return None
+            if f in('mm_storeu_ps','mm_stream_ps'): m.wr(pt(1)&M32,a[1]); return None
             if f in('mm_loadl_pi','mm_loadh_pi'): b=m.rd(pt(2)&M32,8); return b+a[0][8:] if f[7]=='l' else a[0][:8]+b
             if f in('mm_storel_pi','mm_storeh_pi'): m.wr(pt(1)&M32,a[1][:8] if f[8]=='l' else a[1][8:]); return None
             if f=='mm_set_ss' or f=='mm_load_ss': return P([a[0],0.0,0.0,0.0])
@@ -355,11 +373,14 @@ class Run:
             if f in B: return P([B[f](p,q) for p,q in zip(U(a[0]),U(a[1]))])
             if f in('mm_rcp_ps','mm_rsqrt_ps'): return P([dv(1.0,p if f[4]=='c' else f32(sq(p))) for p in U(a[0])])
             if f=='mm_sqrt_ps': return P([sq(p) for p in U(a[0])])
-            if f=='mm_sqrt_ss': return P([sq(U(a[0])[0])])[:4]+a[0][4:]
+            if f=='mm_sqrt_ss': return P([sq(U(a[0])[0]),0,0,0])[:4]+a[0][4:]
             g=re.match(r'^mm_(add|sub|mul|div|min|max)_ss$',f)
             if g:
                 p,q=U(a[0])[0],U(a[1])[0]; r={'add':lambda:p+q,'sub':lambda:p-q,'mul':lambda:p*q,'div':lambda:dv(p,q),'min':lambda:p if p<q else q,'max':lambda:p if p>q else q}[g.group(1)]()
                 return P([r,0,0,0])[:4]+a[0][4:]
+            if f in('mm_rcp_ss','mm_rsqrt_ss'): p=U(a[0])[0]; return P([dv(1.0,p if f[4]=='c' else f32(sq(p))),0,0,0])[:4]+a[0][4:]
+            g=re.match(r'^mm_cmp(\w+)_ss$',f)
+            if g: return (b'\xff'*4 if CMPSS[g.group(1)](U(a[0])[0],U(a[1])[0]) else bytes(4))+a[0][4:]
             g=re.match(r'^mm_cmp(\w+)_ps$',f)
             if g:
                 o={'eq':lambda p,q:p==q,'lt':lambda p,q:p<q,'le':lambda p,q:p<=q,'neq':lambda p,q:p!=q,'nlt':lambda p,q:not p<q,'nle':lambda p,q:not p<=q,'ord':lambda p,q:p==p and q==q,'unord':lambda p,q:p!=p or q!=q}[g.group(1)]
@@ -469,6 +490,8 @@ class Run:
                         s.put(x['d'][0],fl if k=='f' else a|(d<<32) if sz==8 else a)
             else: raise NotJudged('op '+op)
             pc=nx
+BITS={'bittest','bittestandset','bittestandreset','bittestandcomplement','ibittestandset','ibittestandreset','iand','ior','ixor','cas16','casq'}
+CMPSS={'eq':lambda p,q:p==q,'lt':lambda p,q:p<q,'le':lambda p,q:p<=q,'neq':lambda p,q:p!=q,'nlt':lambda p,q:not p<q,'nle':lambda p,q:not p<=q,'ord':lambda p,q:p==p and q==q,'unord':lambda p,q:p!=p or q!=q}
 class Wrong(Exception):
     def __init__(s,kind,msg): s.kind,s.msg=kind,msg
 # ------------------------------------------------------------------------------------------------ the code
@@ -515,9 +538,9 @@ class Asm:
         uc=s.uc; s.m=mem; s.seen=set(); s.steps=0; s.asmw=set(); ev=s.ev=[]
         s.lo=int(o['va'],16); s.hi=s.lo+o['size']; ins={i[0]:i for i in o['ins']}; s.regs0=R0=regs0(seed)
         s.locks={i[0] for i in o['ins'] if i[2].startswith('lock') or i[2] in('xadd','cmpxchg') or (i[2]=='xchg' and s.img.mem[i[0]-s.img.base]==0x87 and s.img.mem[i[0]+1-s.img.base]<0xc0)}; s.pend=None
-        s.stops=set(); 
+        s.stops=set(); SYS={q[0]:q for q in o.get('sys',())}; s.dev=sysins.Model(seed)
         for i in o['ins']:
-            if i[2]=='call' or i[0] in il.br or i[0] in il.sw or i[0] in s.locks: s.stops.add(i[0])
+            if i[0] in SYS or i[2]=='call' or i[0] in il.br or i[0] in il.sw or i[0] in s.locks: s.stops.add(i[0])
         uc.mem_write(s.lo,bytes(s.img.mem[s.lo-s.img.base:s.hi-s.img.base]))
         s.swja={}
         for k,i in enumerate(o['ins']):
@@ -546,6 +569,8 @@ class Asm:
                     if esp!=want: raise NotJudged('stack off by %d at the ret'%(esp-want))
                     ev.append(('ret',mem.segment(),s.state())); return
                 if s.pend: q,s.pend=s.pend,None; mem.wr(q,bytes(uc.mem_read(q,4)))
+                if a in SYS:
+                    s.seen.add(a); g=mem.segment(); s.system(SYS[a][2]); ev.append(('sys',a,s.dev.log[-1],g)); pc=a+SYS[a][1]; continue
                 if a in s.locks:
                     s.atomic(a); pc=a+ins[a][1]; continue
                 if a in s.swja:
@@ -637,13 +662,41 @@ class Asm:
         for i in o['ins']:
             if i[2]=='jmp' and i[0] in s.seen and i[3] is None: return i[0]
         return None
+    def system(s,d):
+        """a system instruction, by sysins.Model"""
+        R=dict(REGS,esp=UC_X86_REG_ESP); u=s.uc
+        def wr(a,b): s.m.wr(a&M32,b); u.mem_write(a&M32,b)
+        for r in d['args']+d['outs']:
+            if r[0] in('ea','m'):
+                for p in ((u.reg_read(R[r[1]]) if r[1] else 0)+(u.reg_read(R[r[2]])*r[3] if r[2] else 0)+r[4],): s.unmapped(u,0,p&M32,512,0,None)
+        if d.get('step'): s.unmapped(u,0,u.reg_read(R[d['step'][0]]),512,0,None)
+        sysins.execute(d,s.dev,lambda r:u.reg_read(R[r]),lambda r,v:u.reg_write(R[r],v),lambda a,n:s.m.rd(a&M32,n),wr)
+        if d['name']=='writeeflags': u.reg_write(UC_X86_REG_EFLAGS,s.dev.state['efl']&0x8d5|0x202)
     def atomic(s,a):
-        b=[s.img.mem[a-s.img.base+k] for k in range(14)]; k=0
-        while b[k]==0xf0: k+=1
+        b=[s.img.mem[a-s.img.base+k] for k in range(14)]; k=0; z=4
+        while b[k] in(0xf0,0x66): z=2 if b[k]==0x66 else z; k+=1
         two=b[k]==0x0f; op=b[k+1] if two else b[k]; k+=2 if two else 1
         R=[UC_X86_REG_EAX,UC_X86_REG_ECX,UC_X86_REG_EDX,UC_X86_REG_EBX,UC_X86_REG_ESP,UC_X86_REG_EBP,UC_X86_REG_ESI,UC_X86_REG_EDI]
         q=s.modrm(b,k); rg=R[b[k]>>3&7]; ext=b[k]>>3&7
         if q is None: raise NotJudged('atomic form')
+        if two and op==0xc7 and ext==1:                      # cmpxchg8b
+            v=lambda h,l:s.uc.reg_read(h)<<32|s.uc.reg_read(l); m=int.from_bytes(s.m.rd(q,8),'little'); s.seen.add(a)
+            ok=m==v(UC_X86_REG_EDX,UC_X86_REG_EAX); f=s.uc.reg_read(UC_X86_REG_EFLAGS)&~0x40
+            if ok: s.m.wr(q,v(UC_X86_REG_ECX,UC_X86_REG_EBX).to_bytes(8,'little'))
+            else: s.uc.reg_write(UC_X86_REG_EAX,m&M32); s.uc.reg_write(UC_X86_REG_EDX,m>>32)
+            s.uc.reg_write(UC_X86_REG_EFLAGS,f|(0x40 if ok else 0)); return
+        if two and op in(0xab,0xb3,0xbb,0xba) and z==4:      # bts, btr, btc: a register counts bits from the address on
+            n=b[k+(s.modlen(b,k))] if op==0xba else s.uc.reg_read(rg); way=ext if op==0xba else {0xab:5,0xb3:6,0xbb:7}[op]
+            if op!=0xba: q=(q+((sx(n,4)>>5)*4))&M32
+            m=struct.unpack('<I',s.m.rd(q,4))[0]; j=1<<(n&31); s.seen.add(a)
+            s.m.wr(q,struct.pack('<I',m|j if way==5 else m&~j if way==6 else m^j)); f=s.uc.reg_read(UC_X86_REG_EFLAGS)&~1
+            s.uc.reg_write(UC_X86_REG_EFLAGS,f|(1 if m&j else 0)); return
+        if z==2:
+            if not(two and op==0xb1): raise NotJudged('atomic form')
+            m=int.from_bytes(s.m.rd(q,2),'little'); e=s.uc.reg_read(UC_X86_REG_EAX); s.seen.add(a)
+            if e&0xffff==m: s.m.wr(q,struct.pack('<H',s.uc.reg_read(rg)&0xffff))
+            else: s.uc.reg_write(UC_X86_REG_EAX,e&0xffff0000|m)
+            f=s.uc.reg_read(UC_X86_REG_EFLAGS)&~0x8c1; s.uc.reg_write(UC_X86_REG_EFLAGS,f|(0x40 if e&0xffff==m else 0)); return
         old=struct.unpack('<I',s.m.rd(q,4))[0]; r=s.uc.reg_read(rg); w=lambda v:s.m.wr(q,struct.pack('<I',v&M32)); res=None
         if two and op==0xc1: w(old+r); s.uc.reg_write(rg,old); res=old+r
         elif two and op==0xb1:
@@ -652,11 +705,18 @@ class Asm:
             else: s.uc.reg_write(UC_X86_REG_EAX,old)
         elif op==0x87 and not two: w(r); s.uc.reg_write(rg,old)
         elif op==0xff and ext in(0,1): res=old+(1 if ext==0 else -1); w(res)
+        elif not two and (op in(0x21,0x09,0x31) or op in(0x81,0x83) and ext in(1,4,6)):
+            n=k+s.modlen(b,k); v=r if op<0x80 else sx(b[n],1)&M32 if op==0x83 else int.from_bytes(bytes(b[n:n+4]),'little')
+            res={0x21:old&v,0x09:old|v,0x31:old^v}[op if op<0x80 else {4:0x21,1:0x09,6:0x31}[ext]]; w(res)
         elif op in(0x01,0x29): res=old+r if op==1 else old-r; w(res)
         else: raise NotJudged('atomic form')
         s.seen.add(a)
         if res is not None:
             res&=M32; f=s.uc.reg_read(UC_X86_REG_EFLAGS)&~0x8c1; s.uc.reg_write(UC_X86_REG_EFLAGS,f|(0x40 if res==0 else 0)|(0x80 if res>>31 else 0))
+    def modlen(s,b,k):
+        """the bytes of the modrm, sib and displacement at b[k]"""
+        mod,rm=b[k]>>6,b[k]&7; sib=mod!=3 and rm==4
+        return 1+sib+(1 if mod==1 else 4 if mod==2 or mod==0 and (rm==5 or sib and b[k+1]&7==5) else 0)
     def ea(s,a):
         b=[s.img.mem[a-s.img.base+k] for k in range(14)]; k=0
         while b[k] in(0xf0,0x66): k+=1
@@ -744,6 +804,10 @@ def compare(ea,ei,mem,done):
         elif a[0]=='sw':
             if a[1]!=b[1]: raise Wrong('flow','switch')
             if a[2] is not None and b[2] is not None and a[2]!=b[2] and a[2] in SWT.get(a[1],()): raise Wrong('branch','the case taken at %x'%a[1])
+        elif a[0]=='sys':
+            if a[1]!=b[1]: raise Wrong('flow','system instructions at %x and %x'%(a[1],b[1]))
+            seg(a[3],b[3],mem,a[1])
+            if a[2]!=b[2]: raise Wrong('argument','the inputs of %s at %x'%(a[2][0],a[1]))
         elif a[0]=='call':
             if a[1]!=b[1]: raise Wrong('flow','calls at %x and %x'%(a[1],b[1]))
             if a[2]!=b[2]: raise Wrong('call','another target at %x'%a[1])

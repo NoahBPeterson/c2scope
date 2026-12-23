@@ -47,6 +47,7 @@ import floats
 import swaps
 import atomic
 import sassign
+import sysins
 from il2c import CTYPE, Unsupported, strip_reg
 
 
@@ -65,8 +66,12 @@ HELPERS.update({
     "x87round16": ("int", ["double"], "short r; __asm { fld qword ptr [a] } __asm { fistp word ptr [r] } return r;"),
     "x87round64": ("__int64", ["double"],
                    "__int64 r; __asm { fld qword ptr [a] } __asm { fistp qword ptr [r] } return r;"),
-    "bsf": ("int", ["int"], "int r; __asm { bsf eax, dword ptr [a] } __asm { mov dword ptr [r], eax } return r;"),
-    "bsr": ("int", ["int"], "int r; __asm { bsr eax, dword ptr [a] } __asm { mov dword ptr [r], eax } return r;"),
+    "bsf": ("int", ["int"], "unsigned long r; _BitScanForward(&r, a); return (int)r;"),
+    "bsr": ("int", ["int"], "unsigned long r; _BitScanReverse(&r, a); return (int)r;"),
+    # b: what the destination held, which a source of 0 leaves in it
+    "bsf2": ("int", ["int", "int"], "unsigned long r; return _BitScanForward(&r, a) ? (int)r : b;"),
+    "bsr2": ("int", ["int", "int"], "unsigned long r; return _BitScanReverse(&r, a) ? (int)r : b;"),
+    "cvtss2si": ("int", ["float"], "return _mm_cvtss_si32(_mm_set_ss(a));"),
     "asfloat": ("float", ["int"], "return *(float*)&a;"),
     "asint": ("int", ["float"], "return *(int*)&a;"),
     "cvtsd2si": ("int", ["double"], "return _mm_cvtsd_si32(_mm_set_sd(a));"),
@@ -81,6 +86,14 @@ for _op in ("and", "andn", "or", "xor"):          # the bits of floats
                              "_mm_set_ss(b))); return r;" % _i)
     HELPERS["f%s8" % _op] = ("double", ["double", "double"], "double r; _mm_store_sd(&r, _mm_%s_pd(_mm_set_sd(a), "
                              "_mm_set_sd(b))); return r;" % _i)
+
+
+for _op, _i in (("min4", "min"), ("max4", "max")) + tuple(("fcmp%s4" % c, "cmp" + c) for c in (
+        "eq", "lt", "le", "neq", "nlt", "nle", "ord", "unord")):      # scalar minss, maxss, cmp??ss, cmp??sd
+    HELPERS[_op] = ("float", ["float", "float"], "float r; _mm_store_ss(&r, _mm_%s_ss(_mm_set_ss(a), _mm_set_ss(b))); return r;" % _i)
+    if _i[0] == "c":
+        HELPERS[_op[:-1] + "8"] = ("double", ["double", "double"], "double r; _mm_store_sd(&r, _mm_%s_sd(_mm_set_sd(a), "
+                                   "_mm_set_sd(b))); return r;" % _i)
 
 
 class LiftEmitter(il2c.Emitter):
@@ -520,6 +533,39 @@ class LiftEmitter(il2c.Emitter):
                 tys[q:q + k_] = [st]
         return argv, tys
 
+    @staticmethod
+    def system_helper(name):
+        """the function around instruction name, for a compiler without its intrinsic"""
+        tys, rty, _call, _since, asm = sysins.CXX[name]
+        return "#pragma warning(disable : 4035)\n__forceinline %s il2c_%s(%s) %s" % (
+            rty or "void", name, ", ".join("%s %s" % (t, "abc"[n]) for n, t in enumerate(tys)) or "void", asm)
+
+    def system(self, name, srcs, d, L):
+        """A system instruction (sysins.py): the call of its intrinsic, or of a small function around the instruction
+        where this compiler has no intrinsic for it"""
+        if name == "cpuidex" and cl_major() >= 15 and srcs[2].startswith("0:"):
+            name, srcs = "cpuid", srcs[:2]       # (this __cpuid clears ecx itself, 14.00's does not)
+        tys, rty, call, since, asm = sysins.CXX[name]
+        argv = ["(%s)(%s)" % (t, self.rvalue(a, L)) for t, a in zip(tys, srcs)]
+        if call and cl_major() >= since:
+            if name in sysins.XMMINTRIN:
+                self.vectors = True
+                self.sse2 = getattr(self, "sse2", False) or name in ("movnti", "clflush", "pause", "lfence", "mfence")
+            else:
+                fn = call.split("(")[0]
+                self.intrin.add(fn)
+                INTRIN.setdefault(fn, 'extern "C" %s __cdecl %s(%s);\n#pragma intrinsic(%s)' % (
+                    rty or "void", fn, ", ".join((["int"] if "(%s" % name[-1] in call and name[1:3] == "dr" else []) + tys) or "void", fn))
+            e = call.format(*argv)
+        elif asm:
+            fn = "il2c_" + name
+            if not any((" %s(" % fn) in x for x in self.prelude_late):
+                self.prelude_late.append(self.system_helper(name))
+            e = "%s(%s)" % (fn, ", ".join(argv))
+        else:
+            raise Unsupported("this compiler has no intrinsic for %s" % name)
+        return ("%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)) if d else e + ";"
+
     def indirect_conv(self, L, d, srcs, tgt):
         """A call through a pointer that is no virtual call, with the callee's convention from the bytes: the callee
         pops its stack arguments (`stdcall=1`: `p->vt->f(p, x)` of a COM-style interface, Spore 011fd6f0) through a
@@ -675,7 +721,7 @@ class LiftEmitter(il2c.Emitter):
         if mv:                                   # a vector instruction: its intrinsic (lift2il vec)
             self.vectors = True
             fn, argv = "_" + mv.group(1), []
-            if fn in ("_mm_loadu_ps", "_mm_storeu_ps") :
+            if fn in ("_mm_loadu_ps", "_mm_storeu_ps", "_mm_stream_ps"):
                 a0 = self.lvalue(srcs[1])
                 srcs = srcs[:1] + srcs[2:]
                 argv.append("(float*)&%s" % a0 if not a0.startswith("*") else
@@ -718,9 +764,13 @@ class LiftEmitter(il2c.Emitter):
             self.intrin.add("_byteswap_ulong")
             return "%s = (int)_byteswap_ulong((unsigned long)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
         mh = re.match(r"^\?__lift_(\w+)@@YAXXZ$", tgt)
+        if mh and mh.group(1) in sysins.CXX and mh.group(1) != "rdtsc":     # a system instruction: its intrinsic
+            return self.system(mh.group(1), srcs[1:], d, L)
         if mh and mh.group(1) in HELPERS:        # an instruction C++ has no operator for: a helper of this unit
-            rty, ptys, body = HELPERS[mh.group(1)]
-            fn = "il2c_" + mh.group(1)
+            hn = mh.group(1) + ("2" if mh.group(1) in ("bsf", "bsr") and len(srcs) == 3 else "")
+            rty, ptys, body = HELPERS[hn]
+            fn = "il2c_" + hn
+            self.intrin.update(x for x in ("_BitScanForward", "_BitScanReverse") if x in body)
             if "_mm_" in body:
                 self.vectors = True
             if "_sd(" in body or "_pd(" in body or "_sd32" in body or "sd_si32" in body:
@@ -740,11 +790,17 @@ class LiftEmitter(il2c.Emitter):
             return "%s = (int)_InterlockedCompareExchange((long volatile*)(%s), (long)(%s), (long)(%s));" % ((
                 self.lvalue(d[0]),) + tuple(self.rvalue(a, L) for a in srcs[1:]))
         if tgt == "?__lift_cas64@@YAXXZ":        # lock cmpxchg8b, its zero flag the result
-            self.intrin.add("_InterlockedCompareExchange64")
+            cas = "_InterlockedCompareExchange64"
+            if cl_major() >= 14:
+                self.intrin.add(cas)
+            else:                                # 13.10 has no such intrinsic
+                cas = "il2c_casq"
+                if not any(" il2c_casq(" in x for x in self.prelude_late):
+                    self.prelude_late.append(self.system_helper("casq"))
             if not any("il2c_cas64(" in x for x in self.prelude_late):
                 self.prelude_late.append(
                     "__forceinline int il2c_cas64(int p, int lo, int hi, int nlo, int nhi) { __int64 c = ((__int64)hi << 32)"
-                    " | (unsigned int)lo; return _InterlockedCompareExchange64((__int64 volatile*)p, ((__int64)nhi << 32) | "
+                    " | (unsigned int)lo; return " + cas + "((__int64 volatile*)p, ((__int64)nhi << 32) | "
                     "(unsigned int)nlo, c) == c; }")
             return "%s = il2c_cas64(%s);" % (self.lvalue(d[0]), ", ".join("(int)(%s)" % self.rvalue(a, L) for a in srcs[1:]))
         mz = re.match(r"^\?__lift_newsz(\d+)@@YAXXZ$", tgt)
@@ -776,6 +832,8 @@ class LiftEmitter(il2c.Emitter):
             x, n = [self.rvalue(a, L) for a in srcs[1:3]]
             e = "%s((unsigned int)(%s), (int)(%s))" % (fn, x, n)
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)) if d else e + ";"
+        if tgt == "?__lift_rdtsc@@YAXXZ" and cl_major() < 14:
+            return self.system("rdtsc", [], d, L)
         mi = re.match(r"^\?__lift_(xadd|xchg|rdtsc|inc|dec)@@YAXXZ$", tgt)
         if mi:                                   # lift2il's lock xadd / xchg / rdtsc: the compiler intrinsics
             argv = [self.rvalue(a, L) for a in srcs[1:]]
@@ -4895,12 +4953,12 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
                 lf.alt_variants = (getattr(lf, "alt_variants", None) or [("lib", v)]) + [("nolib", text)]
             text = v
     def last_(t):
-        # an inline-asm operand that became an array element; C has no extern "C"; 13.10's headers no _mm_cvtss_f32
+        # an inline-asm operand that became an array element; C has no extern "C"; the headers before 15.00 no _mm_cvtss_f32
         t = re.sub(r"(__asm \{ \w+ \w+ ptr )\[\(\*\([\w ]+\*\)&(\w+)\[(\d+)\]\)\]",
                    lambda m_: "%s%s[%d]" % (m_.group(1), m_.group(2), 4 * int(m_.group(3))), t)
         if flags and "/TC" in flags.split():
             t = t.replace('extern "C" ', "")
-        if "_mm_cvtss_f32(" in t and os.environ.get("C2_BUILD", "").startswith("13"):
+        if "_mm_cvtss_f32(" in t and cl_major() < 15:
             t = "#define _mm_cvtss_f32(v) ((v).m128_f32[0])\n" + t
         return t
     if "__asm" in text or (flags and "/TC" in flags.split()) or "_mm_cvtss" in text:
@@ -6787,7 +6845,36 @@ def bool_vars(text):
     return head + body
 
 
+def cl_major():
+    """the major version of the compiler the unit is for (14 = Visual C++ 2005)"""
+    m = re.match(r"\d+", os.environ.get("C2_BUILD", "14"))
+    return int(m.group(0)) if m else 14
+
+
+# min(max(x, ..), ..) and the roundings of sse_helpers.h written with intrinsics, for a checkout without that header: the
+# same values, not the same code
+SSE_FALLBACK = """#include <xmmintrin.h>
+#define IL2C_SS(f, a, b) f##_ss(_mm_set_ss(a), _mm_set_ss(b))
+__forceinline float il2c_ssf(__m128 v) { float r; _mm_store_ss(&r, v); return r; }
+__forceinline float SseMax(float x, float lo) { return il2c_ssf(IL2C_SS(_mm_max, x, lo)); }
+__forceinline float SseMin(float x, float hi) { return il2c_ssf(IL2C_SS(_mm_min, x, hi)); }
+__forceinline float SseClamp(float x, float lo, float hi) { return SseMin(SseMax(x, lo), hi); }
+__forceinline float SseMaxZero(float x) { return SseMax(0.0f, x); }
+__forceinline float SseSaturate(float x, float hi) { return SseMin(SseMaxZero(x), hi); }
+__forceinline float SseClamp01(float x) { return SseMin(SseMaxZero(x), 1.0f); }
+__forceinline int SseRoundToInt(float f) { return _mm_cvtss_si32(_mm_set_ss(f)); }
+__forceinline int SseTruncToInt(float f) { return _mm_cvttss_si32(_mm_set_ss(f)); }
+__forceinline int SseFloorToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomilt_ss(_mm_set_ss(f), _mm_cvtsi32_ss(_mm_setzero_ps(), r)) || f != f ? r - 1 : r; }
+__forceinline int SseCeilToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomilt_ss(_mm_cvtsi32_ss(_mm_setzero_ps(), r), _mm_set_ss(f)) || f != f ? r + 1 : r; }
+__forceinline unsigned char SseSaturate255ToByte(float x) { return (unsigned char)SseRoundToInt(SseMin(SseMaxZero(x) * 255.0f, 255.0f)); }
+__forceinline __int64 X87RoundToInt64(float f) { __int64 r; __asm { fld dword ptr [f] } __asm { fistp qword ptr [r] } return r; }
+"""
+
 INTRIN = {
+    "_BitScanForward": 'extern "C" unsigned char __cdecl _BitScanForward(unsigned long*, unsigned long);\n'
+                       "#pragma intrinsic(_BitScanForward)",
+    "_BitScanReverse": 'extern "C" unsigned char __cdecl _BitScanReverse(unsigned long*, unsigned long);\n'
+                       "#pragma intrinsic(_BitScanReverse)",
     "_InterlockedExchangeAdd": 'extern "C" long __cdecl _InterlockedExchangeAdd(long volatile*, long);\n'
                                "#pragma intrinsic(_InterlockedExchangeAdd)",
     "_InterlockedExchange": 'extern "C" long __cdecl _InterlockedExchange(long volatile*, long);\n'
@@ -6818,7 +6905,7 @@ def sse_helpers_text():
             break
         p = os.path.join(d, "spore-decomp", "match", "include", "sse_helpers.h")
     if not os.path.isfile(p):
-        raise Unsupported("an SSE helper (sse_helpers.h not found: L2C_SSE_HELPERS)")
+        return SSE_FALLBACK
     return open(p).read()
 
 
