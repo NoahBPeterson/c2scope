@@ -648,6 +648,13 @@ class Lifter:
                 if w is None or wm == "call" or wm.startswith(("comis", "ucomis", "f", "rep")) or \
                         (wm == "test" and self.ins[w].op_str.startswith("ah,")) or e.address in self.switches:
                     ok = False
+            if not ok and not more and k == b[0] and m in ("ja", "jae", "jb", "jbe") and not self.od_ret and \
+                    all(self.ins[w].mnemonic in ("comiss", "ucomiss", "comisd", "ucomisd") for w in inn[n]) and \
+                    all(len(out[p_]) == 1 and self.ins[self.bl[p_][-1]].mnemonic[0] != "j" or
+                        self.ins[self.bl[p_][-1]].mnemonic == "jmp" for p_ in preds[n]):
+                # `comiss a, b; jmp L; ..; comiss c, d; L: jbe`: the jump gets its own copy of the branch
+                res[self.ins[b[0]].address] = ("jcc", k)
+                continue
             if not ok:
                 bad.append(self.ins[b[0]].address)
                 continue
@@ -689,6 +696,13 @@ class Lifter:
         if kind == "setcc":
             rr = full(self.md.reg_name(self.ins[r].operands[0].reg))
             self.emit(k, "OPSETCC", ["%s:2001" % self.var_written(r, rr)], [a, b], "cc=%s" % cc_)
+            self.emit(k, "OPGOTO", [], ["s0:0", "->"], "s0=L%x" % nxt)
+            return True
+        if kind == "jcc" and use is getattr(self, "last_comiss", None):
+            t, fc = self.temp("9000"), FCC[("fcomi", self.ins[r].mnemonic)]
+            self.emit(k, "OPCMP", [t], [a, b])
+            self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x%s" % (
+                fc.lstrip("!"), self.ins[r].operands[0].imm, " fneg=1" if fc.startswith("!") else ""))
             self.emit(k, "OPGOTO", [], ["s0:0", "->"], "s0=L%x" % nxt)
             return True
         if kind == "jcc":
