@@ -616,7 +616,7 @@ class Asm:
                 if info and info[0] and info[0]!=4*w: raise Wrong('argument count' if not tail else 'thunk argument','the callee at %x takes %d stack bytes, the IL passes %d (call at %x)'%(tg,info[0],4*w,a if not tail else key))
                 pop=info[0] if info and info[0] is not None else (4*w if this or 'stdcall' in x['n'] else 0)
                 old_c,old_d=uc.reg_read(UC_X86_REG_ECX),uc.reg_read(UC_X86_REG_EDX)
-                uc.reg_write(UC_X86_REG_EAX,ra)
+                if not info or len(info)<4 or info[3]: uc.reg_write(UC_X86_REG_EAX,ra)      # (a callee that never writes eax leaves it)
                 if not info or info[1]: uc.reg_write(UC_X86_REG_ECX,mix(seed,mem.g,5)&M32)
                 if not info or info[2]: uc.reg_write(UC_X86_REG_EDX,rd)
                 fl=any(TY.get(d.rsplit(':',1)[1],'i')[0]=='f' for d in x['d'])
