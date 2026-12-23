@@ -717,6 +717,9 @@ class LiftEmitter(il2c.Emitter):
         if tgt == "?__lift_bswap@@YAXXZ":
             self.intrin.add("_byteswap_ulong")
             return "%s = (int)_byteswap_ulong((unsigned long)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_alloca@@YAXXZ":       # the stack probe called with a size: _alloca
+            self.intrin.add("_alloca")
+            return "%s = (int)_alloca((unsigned int)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
         mh = re.match(r"^\?__lift_(\w+)@@YAXXZ$", tgt)
         if mh and mh.group(1) in HELPERS:        # an instruction C++ has no operator for: a helper of this unit
             rty, ptys, body = HELPERS[mh.group(1)]
@@ -6788,6 +6791,7 @@ def bool_vars(text):
 
 
 INTRIN = {
+    "_alloca": 'extern "C" void* __cdecl _alloca(unsigned int);',
     "_InterlockedExchangeAdd": 'extern "C" long __cdecl _InterlockedExchangeAdd(long volatile*, long);\n'
                                "#pragma intrinsic(_InterlockedExchangeAdd)",
     "_InterlockedExchange": 'extern "C" long __cdecl _InterlockedExchange(long volatile*, long);\n'
