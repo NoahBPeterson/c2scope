@@ -73,6 +73,18 @@ FIOPS = {"fiadd": "fadd", "fisub": "fsub", "fimul": "fmul", "fidiv": "fdiv", "fi
 FUNARY = {"fsin": "sin", "fcos": "cos"}
 for _j, _c in (("je", "e"), ("jne", "ne"), ("jp", "unord"), ("jnp", "ord")):
     FCC[("fcomi", _j)] = _c
+def status_cc(mask, j):
+    """The condition of `test ah, mask; j`: C0 (1), C2 (4) and C3 (0x40) of the status word are none for greater, C0 for
+    less, C3 for equal, all three for unordered; je / jne ask whether none of the masked bits is set, jp / jnp whether
+    their number is even. "lg": less or greater, "eu": equal or unordered. None: it always jumps, or never."""
+    if not isinstance(mask, int):
+        return None
+    n = {c: bin(b & mask).count("1") for c, b in (("g", 0), ("l", 1), ("e", 0x40), ("u", 0x45))}
+    to = "".join(c for c in "gleu" if {"je": n[c] == 0, "jne": n[c] > 0, "jp": n[c] % 2 == 0, "jnp": n[c] % 2 == 1}.get(j))
+    return {"g": "g", "l": "l", "e": "e", "u": "unord", "gl": "lg", "ge": "ge", "le": "le", "gle": "ord", "leu": "!g",
+            "geu": "!l", "glu": "ne", "eu": "eu", "lu": "!ge", "gu": "!le"}.get(to)
+
+
 FCC[(0x05, "jne")], FCC[(0x05, "je")] = "!ge", "ge"        # unordered sets C0 as well: the same as mask 1
 # x87 instructions with no IL operator, each a helper of its own: (operands taken off the stack, results)
 X87FN = {"frndint": (1, 1), "f2xm1": (1, 1), "fyl2x": (2, 1), "fyl2xp1": (2, 1), "fprem": (2, 2), "fprem1": (2, 2),
@@ -235,11 +247,13 @@ class Lifter:
         self.x87_f4 = set()                # addresses of floats x87 instructions read (`fmul dword [g]`)
         self.fcmp = None                   # (st0, operand) of the last fcom*
         self.fmask = None                  # the `test ah, MASK` after fnstsw
+        self.fax = None                    # fcmp as fnstsw put it in ax
+        self.ftest = None                  # fax as the `test ah` took it
         self.float_ret = False             # some ret returns st0
         self.len_skip = set()              # the loop of an inlined strlen (find_strlens)
         self.arg_cells = set()             # variables an argument pushed on more than one path is in (merged_calls)
         self.returns_value = False         # known to return a value (run_checked, returns_object)
-        self.fpu_force = {}                # block address -> x87 slots a jump back holds another value in (run_checked)
+        self.fpu_force = {}                # run_checked: {block address: {x87 slot held in a variable: type}}
         self.byte_rets = self.value_rets = 0     # rets whose eax came from byte writes (al): a bool function
         self.call_rets = []                      # self.lines indexes of OPRETs of a call's eax (`return f();`)
         self.pop0_calls = set()                  # callees whose call left the pending pushes to a later call
@@ -650,7 +664,7 @@ class Lifter:
             if not ok:
                 bad.append(self.ins[b[0]].address)
                 continue
-            kind = "setcc" if k == b[0] and m.startswith("set") and ("j" + m[3:]) in CCOF and \
+            kind = "any" if self.x87f.d[b[0]] else "setcc" if k == b[0] and m.startswith("set") and ("j" + m[3:]) in CCOF and \
                 self.ins[k].operands[0].type == X.X86_OP_REG else "jcc" if k == b[0] and m in CCOF else "any"
             res[self.ins[b[0]].address] = (kind, k)
         self.fjoin_bad = bad
@@ -2452,6 +2466,8 @@ class Lifter:
     def frame_name(self, off, ty):
         if off >= 4:
             self.args_read.add(off)
+            if off in getattr(self, "fpu_par", ()):         # its home is still the caller's value (fpu_enter)
+                self.fpu_back.setdefault(None, {})[off] = 1
             # the first use's type, except that a float read wins over an integer copy of the same size (pushed
             # on to a callee first, `fadd [esp+x]` after: the argument is a float, M&B 0048e5d0)
             if self.arg_types.get(off) == "1004" and ty == F4:
@@ -2616,14 +2632,15 @@ class Lifter:
         """An x87 load is read where its value is used; what the instruction about to be emitted changes of it (its
         pointer stepped, its memory stored to, a call made) pins it in a temporary first (Spore 00cd6760)."""
         how = os.environ.get("L2C_X87PIN", "2")
-        if how == "0" or not self.fpu or getattr(self, "pinning", False):
+        live = [x for bit, w in ((1, self.fcmp), (2, self.fax), (4, self.ftest)) if w and self.xlive[k] & bit for x in w]
+        if how == "0" or not (self.fpu or live) or getattr(self, "pinning", False):
             return
-        top = self.fpu[-1] if op == "OPASSIGN" and self.fpu[-1] in srcs else None
-        for j, x in enumerate(self.fpu):
-            if x is top or not re.match(r"^(\[|_[al]\d)", x):
+        top = self.fpu[-1] if self.fpu and op == "OPASSIGN" and self.fpu[-1] in srcs else None
+        for x in dict.fromkeys(self.fpu + live):
+            if x is top and x not in live or not re.match(r"^(\[|_[al]\d|\?g_)", x):
                 continue
             base, ty = x.rsplit(":", 1)
-            used = set(re.findall(r"\b(t\d+|_\w+):", base)) | ({base} if base.startswith("_") else set())
+            used = set(re.findall(r"\b(t\d+|_\w+):", base)) | ({base} if base[0] in "_?" else set())
             hit = False
             for d in dsts:
                 n = d.rsplit(":", 1)[0]
@@ -2636,8 +2653,9 @@ class Lifter:
                         hit |= o < q + int(ty[-1]) and q < o + int(d[-1])
                     else:
                         hit |= how == "3" or d.rsplit(":", 1)[1][:1] in "45"
-            if op == "OPCALL" and base.startswith("[") and not srcs[0].startswith("?__lift"):
-                hit = True
+            if op == "OPCALL" and not srcs[0].startswith("?__lift"):
+                # a callee may write what a pointer, a global or a frame slot whose address was taken holds
+                hit |= base[0] == "[" or base[0] == "_" and bool(self.frame_addr) or base[0] == "?" and self.writable(base)
             if hit:
                 t = self.temp(ty)
                 self.pinning = True
@@ -2647,6 +2665,18 @@ class Lifter:
                     self.pinning = False
                 self.fpu = [t if y == x and q != len(self.fpu) - 1 or y == x and top is None else y
                             for q, y in enumerate(self.fpu)]
+                self.fcmp, self.fax, self.ftest = (w and tuple(t if y == x else y for y in w)
+                                                   for w in (self.fcmp, self.fax, self.ftest))
+
+    def writable(self, name):
+        """Is the global ?g_ADDRESS@.. in a section code may write?"""
+        m = re.match(r"^\?g_([0-9a-f]{8})", name)
+        pe = getattr(self.img, "pe", None)
+        if not m or pe is None:
+            return True
+        rva = int(m[1], 16) - pe.OPTIONAL_HEADER.ImageBase
+        return any(x.VirtualAddress <= rva < x.VirtualAddress + max(x.Misc_VirtualSize, x.SizeOfRawData) and
+                   x.Characteristics & 0x80000000 for x in pe.sections)
 
     def emit(self, k, op, dsts, srcs, notes=""):
         self.x87_pin(k, op, dsts, srcs)
@@ -2896,14 +2926,13 @@ class Lifter:
                                  (self.ins[k].mnemonic == "call" or self.is_tailjmp(self.ins[k])) and
                                  self.callee_ecx(self.ins[k].operands[0].imm & 0xFFFFFFFF)
                                  for (k, r), ds in self.reach_defs.items())
-        self.fpu_at = {}
-        self.fpu_pend = {}                 # branch target -> [[IL position, x87 stack]] (fpu_merge)
-        self.fpu_entry = {}                # block address -> the x87 stack its IL reads at entry
-        self.fpu_jmp = {}                  # forward jmp target -> [x87 stacks the jumps carry]
-        self.fpu_bad = []                  # edges carrying another x87 stack than their target's code reads
-        self.fpu_back = {}                 # jump-back target -> the x87 slots it differs in (fpu_edge)
-        self.fpu_joins = {}                # (second walk) target -> (its x87 variables, the forced slots)
-        self.fpu_backat = []               # (second walk) (IL position after a jump back, the variables it set)
+        self.x87_flow()
+        self.fpu_pend = {}                 # branch target -> [[IL position, x87 state]]: the forward edges (fpu_enter)
+        self.fpu_entry = {}                # block address -> the x87 state its IL reads at entry
+        self.fpu_joins = {}                # block address -> {slot held in a variable there: its type, None when a guess}
+        self.fpu_back = {}                 # what this walk got wrong of them, for run_checked's next one (fpu_wrong)
+        self.fpu_far = []                  # copies on the taken edge of a branch, at the end of the IL (fpu_copies)
+        self.fpu_par = {}                  # argument offset -> its variable took a joined value
         self.fn_value = any(self.used_after(None, k=k, reg="eax") for k, i in enumerate(self.ins) if i.mnemonic == "ret")
         # a value is returned on every path: a ret that eax can reach unwritten (the caller's eax) means the
         # function is void, and the eax of a call before another ret is that call's leftover
@@ -3005,20 +3034,14 @@ class Lifter:
                 self.out_args, self.out_top = out_at_[a0]
             if a0 in depth:
                 esp = depth[a0]
-            if a0 in self.fpu_at or a0 in self.fpu_pend or a0 in self.fpu_force:
-                prev = self.ins[self.bl[bn - 1][-1]] if bn else None
-                falls = prev is not None and prev.mnemonic not in ("ret", "jmp")
-                self.fpu = self.fpu_merge(a0, list(self.fpu) if falls else None, b[0])
-            self.fpu_entry.setdefault(a0, list(self.fpu))
-            for st_ in self.fpu_jmp.pop(a0, []):
-                if st_ != self.fpu:
-                    self.fpu_bad.append("x87 stack of a jmp to %x: %s, here %s" % (a0, st_, self.fpu))
+            fx_ = self.fpu_enter(bn, a0)
             if a0 in labels:
                 self.lines.append("L %x" % a0)
             if bn and self.ins[self.bl[bn - 1][-1]].mnemonic in ("ret", "jmp") and \
                     os.environ.get("L2C_EDGEFLAGS", "1") == "1":
                 # nothing falls in here: the flags are the ones the jump to it carries
-                flags, self.carry, self.fcmp, self.fmask, self.last_comiss = flags_at.get(a0, (None,) * 5)
+                flags, self.carry, self.fmask, self.ftest, self.last_comiss = flags_at.get(a0, (None,) * 5)
+            self.fcmp, self.fax = fx_
             if a0 in self.fjoin and self.fjoin[a0][0] == "any":
                 if bn and self.ins[self.bl[bn - 1][-1]].mnemonic not in ("ret", "jmp"):      # what falls in, before
                     lab_ = self.lines.pop() if self.lines and self.lines[-1] == "L %x" % a0 else None   # the label
@@ -3037,6 +3060,8 @@ class Lifter:
                 try:
                     i = self.ins[k]
                     m, ops = i.mnemonic, i.operands
+                    if self.fmask is not None and (m == "call" or m[0] != "j" and self.sets_flags(k)):
+                        self.fmask = None
                     if k - 1 in b and any(v_ == ("setcc", k - 1) for v_ in self.fjoin.values()) and \
                             i.address not in self.bstart:
                         self.lines.append("L %x" % i.address)      # past the reader: where the other edges go
@@ -3096,9 +3121,7 @@ class Lifter:
                         self.emit(k, "OPCMP", [t], [self.pair_tok(ch["vals"][0]), self.pair_tok(ch["vals"][1])])
                         self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (ch["cc"], ch["T"]))
                         depth.setdefault(ch["T"], esp)
-                        self.fpu_at.setdefault(ch["T"], list(self.fpu))
                         self.fpu_branch(ch["T"], len(self.lines) - 2)
-                        self.fpu_edge(ch["T"], len(self.lines) - 2)
                         flags = self.carry = None
                         continue
                     if k in getattr(self, "dvrm", {}):     # _alldvrm: q = a / b; r = a % b (find_dvrm)
@@ -3168,7 +3191,7 @@ class Lifter:
                             self.emit(k, "OPCMP", [t], [v_, "0:1004"])
                             self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=ne s0=L%x" % outs_[4])
                             depth.setdefault(outs_[4], esp)
-                            self.fpu_at.setdefault(outs_[4], list(self.fpu))
+                            self.fpu_branch(outs_[4], len(self.lines) - 2)
                         flags = None
                         continue
                     if k in self.newsz:
@@ -3217,7 +3240,6 @@ class Lifter:
                     if sw is not None:                   # the switch's own range check / byte-table load
                         if i.address == sw["ja"]:
                             depth.setdefault(sw["default"], esp)
-                            self.fpu_at.setdefault(sw["default"], list(self.fpu))
                         if i.address == sw["cmp"]:
                             sw["idxtok"] = "%s:1004" % self.var_read(k, sw["idx"])
                         continue
@@ -3229,7 +3251,8 @@ class Lifter:
                                   "sw=%s def=L%x" % (cases, sw["default"]))
                         for _v, t in sw["cases"]:
                             depth.setdefault(t, esp)
-                            self.fpu_at.setdefault(t, list(self.fpu))
+                        for t in sorted({t for _v, t in sw["cases"]} | {sw["default"]}):
+                            self.fpu_branch(t, len(self.lines) - 1)
                         continue
                     if m == "push":
                         if self.out_top is None:
@@ -3266,9 +3289,10 @@ class Lifter:
                         if m == "add" and self.dead_top is not None and esp >= self.dead_top:
                             self.dead_top = None
                     elif m == "lahf" and self.fcmp is not None:
+                        self.fax = self.fcmp
                         pass                                   # after fcomi: ZF / PF / CF land where fnstsw puts
                         #                                        C3 / C2 / C0, so `test ah, MASK` reads the same
-                    elif m == "call" and self.fpu and not self.out_args and ops[0].type == X.X86_OP_IMM and \
+                    elif m == "call" and self.fpu and ops[0].type == X.X86_OP_IMM and \
                             self.crt_math(ops[0].imm & 0xFFFFFFFF):
                         # a statically linked CRT math helper (crtfp.py): st0 (st1, st0) in, st0 out: `sqrt(x)`
                         name, n = self.crt_math(ops[0].imm & 0xFFFFFFFF)
@@ -3305,6 +3329,8 @@ class Lifter:
                         else:
                             self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "eax")], [self.fpu.pop()])
                         flags = None
+                    elif m == "call" and k in self.x87_takes:
+                        raise Unsupported("a call that takes x87 values")
                     elif m == "call" and self.strict < 3 and self.bv_ctor(k, esp):
                         esp += 4                               # the copy constructor popped its source argument
                         continue
@@ -3577,7 +3603,7 @@ class Lifter:
                                 self.callee_pop(tgt.imm & 0xFFFFFFFF) == 4 * len(args)))):
                             note = (note + " stdcall=1").strip()   # no `add esp` / `pop` for its arguments before the
                             #                                     next call or branch: the callee popped them
-                        if self.st0_after(k):               # x87 code after it reads st0: a float result,
+                        if self.x87f.result.get(k):               # x87 code after it reads st0: a float result,
                             # at x87 precision (cl's code for a `double` return; a float one adds a rounding store),
                             # or the function's own float result when st0 goes straight to its ret
                             t = self.temp(F4 if self.x87_tail(k + 1) and self.float_fn() else self.call_ftype(k))
@@ -3659,17 +3685,10 @@ class Lifter:
                             self.value_ret = True               # epilogue
                             self.emit(k, "OPRET", [], [self.fpu.pop()])
                         elif tgt.type == X.X86_OP_IMM and self.va <= tgt.imm < self.va + self.size:
-                            if not (tgt.imm in self.fjoin and not self.fpu and self.join_edge(k, tgt.imm, flags, self.carry)):
+                            if not (tgt.imm in self.fjoin and self.join_edge(k, tgt.imm, flags, self.carry)):
                                 self.emit(k, "OPGOTO", [], ["s0:0", "->"], "s0=L%x" % tgt.imm)
                             depth.setdefault(tgt.imm, esp)
-                            if tgt.imm in self.fpu_entry:
-                                self.fpu_edge(tgt.imm, len(self.lines) - 1)
-                            elif self.fpu and self.lines[-1].startswith("I %x OPGOTO " % i.address) and \
-                                    os.environ.get("L2C_FPUJMP", "1") == "1":
-                                # `c ? f() : g()` on x87: the jump's st0 meets the fall-through's (fpu_merge)
-                                self.fpu_pend.setdefault(tgt.imm, []).append([len(self.lines) - 1, list(self.fpu)])
-                            else:
-                                self.fpu_jmp.setdefault(tgt.imm, []).append(list(self.fpu))
+                            self.fpu_branch(tgt.imm, len(self.lines) - 1)
                         elif tgt.type == X.X86_OP_IMM or self.is_tailjmp(i):
                             # a tail call: real IL has a plain OPCALL here (the jmp is chosen in codegen). Its stack
                             # arguments are the caller's own argument slots, as this function left them (f3 0056b620:
@@ -3748,27 +3767,28 @@ class Lifter:
                             flags = self.last_comiss = self.xflags
                     elif self.is_sse(i):
                         flags = self.sse(k, i, esp, ebp, flags)
-                    elif m == "test" and self.fcmp is not None and ops[0].type == X.X86_OP_REG and \
-                            self.md.reg_name(ops[0].reg) == "ah" and ops[1].type == X.X86_OP_IMM:
-                        self.fmask = ops[1].imm
+                    elif m == "test" and self.status_test(k):
+                        if self.fax is None:
+                            raise Unsupported("a float compare's status from nowhere known")
+                        self.fmask, self.ftest, flags = ops[1].imm, self.fax, None
                     elif m in CCOF or m in ("jp", "jnp", "jpe", "jpo"):
                         if self.fmask is None and flags is not None and flags is getattr(self, "last_comiss", None) \
                                 and ("fcomi", m) in FCC and os.environ.get("L2C_COMISS", "1") == "1":
                             # comiss / ucomiss set ZF, PF, CF as fcomi does (unordered sets all three): `jbe` jumps
                             # on !(a > b), NaN included, so the code it skips runs when a > b
-                            self.fmask, self.fcmp = "fcomi", flags
+                            self.fmask, self.ftest = "fcomi", flags
                         if self.fmask is not None:          # a float compare: fcom* / fnstsw / test ah, MASK / jcc
                             jm = {"jpe": "jp", "jpo": "jnp", "jz": "je", "jnz": "jne"}.get(m, m)
-                            cc = FCC.get((self.fmask, jm))
+                            cc = FCC.get((self.fmask, jm)) or status_cc(self.fmask, jm)
                             if cc is None:
                                 raise Unsupported("float compare %s with %s" % (
                                     self.fmask if isinstance(self.fmask, str) else "mask 0x%x" % self.fmask, m))
                             t = self.temp("9000")
-                            fa, fb = self.fcmp
+                            fa, fb = self.ftest
                             near = {self.ins[q].mnemonic for q in (k - 1, k + 1) if 0 <= q < len(self.ins)}
-                            if cc in ("ord", "unord") or self.fmask == "fcomi" and cc in ("e", "ne") and \
+                            if cc in ("ord", "unord", "lg", "eu") or self.fmask == "fcomi" and cc in ("e", "ne") and \
                                     not near & {"jp", "jnp"}:     # (`jp; je`: the NaN has gone by the jp)
-                                fa, fb, cc = self.fcond(k, fa, fb, {"ord": "np", "unord": "p"}.get(cc, cc))
+                                fa, fb, cc = self.fcond(k, fa, fb, {"ord": "np", "unord": "p", "lg": "ne", "eu": "e"}.get(cc, cc))
                             if fa.endswith(":" + F8) or fb.endswith(":" + F8):   # fldz / fld1 against a double:
                                 fa, fb = (re.sub(r"^(-?\d+):%s$" % F4, r"\1:%s" % F8, x) for x in (fa, fb))
                             self.emit(k, "OPCMP", [t], [fa, fb])
@@ -3776,10 +3796,9 @@ class Lifter:
                             self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x%s" % (
                                 cc.lstrip("!"), ops[0].imm, " fneg=1" if fneg else ""))
                             depth.setdefault(ops[0].imm, esp)
-                            self.fpu_at.setdefault(ops[0].imm, list(self.fpu))
                             self.fpu_branch(ops[0].imm, len(self.lines) - 2)
-                            self.fpu_edge(ops[0].imm, len(self.lines) - 2)
-                            self.fcmp = self.fmask = None
+                            if self.fmask == "fcomi":
+                                self.fmask = None
                             continue
                         if m not in CCOF:
                             raise Unsupported("parity branch")
@@ -3790,7 +3809,7 @@ class Lifter:
                             if os.environ.get("L2C_NOFLAGS", "1") == "1" and not self.od_ret:
                                 raise Unsupported("a branch on flags nothing known set")
                             self.flow_bad.append("flags at %x" % i.address)
-                        fj_ = tgt in self.fjoin and not self.fpu and k + 1 < len(self.ins)
+                        fj_ = tgt in self.fjoin and k + 1 < len(self.ins)
                         if tgt in self.fjoin and not fj_:
                             self.flow_bad.append("flags joined at %x" % tgt)
                         if fj_ and self.fjoin[tgt][0] == "any":
@@ -3804,7 +3823,7 @@ class Lifter:
                             self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (
                                 "ne" if m == "js" else "e", tgt))
                             depth.setdefault(tgt, esp)
-                            self.fpu_at.setdefault(tgt, list(self.fpu))
+                            self.fpu_branch(tgt, len(self.lines) - 2)
                             continue
                         a, b2, cj = self.cond(k, (a, b2) if flags is None else flags, m[1:])
                         self.emit(k, "OPCMP", [t], [a, b2])
@@ -3817,9 +3836,7 @@ class Lifter:
                             continue
                         self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=%s s0=L%x" % (cj, tgt))
                         depth.setdefault(tgt, esp)
-                        self.fpu_at.setdefault(tgt, list(self.fpu))
                         self.fpu_branch(tgt, len(self.lines) - 2)
-                        self.fpu_edge(tgt, len(self.lines) - 2)
                     elif m == "sbb" and len(ops) == 2 and ops[0].type == ops[1].type == X.X86_OP_REG and \
                             ops[0].reg == ops[1].reg:
                         # `sbb r, r` = -CF: 0 or -1 from the last compare (`cmp a, b`: a <u b; `neg x`: x != 0)
@@ -4195,7 +4212,7 @@ class Lifter:
                         flags = self.extra(k, i, esp, ebp, flags)
                         if m == "jecxz":
                             depth.setdefault(ops[0].imm, esp)
-                            self.fpu_at.setdefault(ops[0].imm, list(self.fpu))
+                            self.fpu_branch(ops[0].imm, len(self.lines) - 2)
                     else:
                         raise Unsupported("instruction %s" % m)
                 except Exception as ex:             # partial: any failure here (an x87 stack left short by an
@@ -4212,7 +4229,7 @@ class Lifter:
                     bn + 1 < len(self.bl):
                 self.flush_args(b[-1])
             for t_ in self.succ.get(bn, ()):
-                flags_at.setdefault(self.ins[self.bl[t_][0]].address, (flags, self.carry, self.fcmp, self.fmask,
+                flags_at.setdefault(self.ins[self.bl[t_][0]].address, (flags, self.carry, self.fmask, self.ftest,
                                                                        getattr(self, "last_comiss", None)))
                 a_ = self.ins[self.bl[t_][0]].address
                 if not (t_ == bn + 1 and last.mnemonic not in ("jmp", "ret") and not (
@@ -4227,6 +4244,7 @@ class Lifter:
                 self.flow_bad.append("arguments left at the ret %x" % last.address)
             if last.mnemonic not in ("jmp", "ret") and bn + 1 < len(self.bl):
                 depth.setdefault(self.ins[self.bl[bn + 1][0]].address, esp)
+        self.lines += self.fpu_far
         # a bool function (Spore 00936380): every value ret writes al except `return f();` ones, which pass a bool
         # callee's al through: those read al too, and the callee's result is a bool (L2C_CALLRETS=0: off)
         if self.call_rets and self.byte_rets and self.byte_rets + len(self.call_rets) == self.value_rets and \
@@ -4602,14 +4620,14 @@ class Lifter:
         szof = lambda x: {"b": 1, "w": 2, "d": 4}[x[-1]]
         dead = lambda *rs: [r for r in rs if any(self.ins[q].mnemonic != "ret" for q in self.readers((k, r)))]
         if m == "sahf":                                      # fnstsw ax; sahf: the flags as fcomi sets them
-            if self.fcmp is None:
+            if self.fax is None:
                 raise Unsupported("sahf without a float compare")
-            self.last_comiss = self.fcmp
+            self.last_comiss = self.fax
             self.fcmp = self.fmask = None
             return self.last_comiss
         if m == "lahf":                                      # `fcomi; lahf; test ah, MASK`: as after fnstsw
             if flags is not None and flags is self.last_comiss:
-                self.fcmp = flags
+                self.fcmp = self.fax = flags
             return flags
         if m == "jecxz":
             t = self.temp("9000")
@@ -5172,170 +5190,247 @@ class Lifter:
                    else 4)
         return 1 if ws == {1} else 4
 
-    X87_LOADS = ("fld", "fild", "fldz", "fld1", "fldpi", "fldl2e", "fldln2", "fldlg2", "fldl2t")
+    def x87_flow(self):
+        """The depth of the x87 stack everywhere and the calls that leave a value on it (x87flow.py): self.x87f. And the
+        status word of a compare, from its fcom to the `test ah` that reads it: self.xlive[k] says what of it code after
+        instruction k still reads: 1 the status word, 2 its copy in ax, 4 the flags of the test."""
+        import x87flow
+        n = len(self.ins)
+        eff, succ, self.x87_takes = [], [[] for _ in range(n)], set()
+        for q, b in enumerate(self.bl):
+            for x, y in zip(b, b[1:]):
+                succ[x].append(y)
+            succ[b[-1]] = [self.bl[t][0] for t in self.succ.get(q, ())]
+        for k, i in enumerate(self.ins):
+            m, op = i.mnemonic, i.operands[0] if i.operands else None
+            e = ("x", 0, 0)
+            if m == "ret":
+                e = ("r",)
+            elif m == "call" or self.is_tailjmp(i):
+                e = ("c", None)
+                t = op.imm & 0xFFFFFFFF if op.type == X.X86_OP_IMM else None
+                if t is not None and (self.crt_math(t) or self.is_ftol(t)):
+                    takes = (self.crt_math(t) or (0, 1))[1]
+                    e = ("x", takes, bool(self.crt_math(t)) - takes)
+            elif m[0] == "f" or m == "wait":
+                q = x87flow.effect(i)
+                if q is None and not self.partial:
+                    raise Unsupported("x87 %s" % m)
+                e = ("x",) + (q or (0, 0))
+            eff.append(e)
 
-    def fpu_branch(self, tgt, pos):
-        """A conditional branch to tgt with x87 values live: where its copies go if tgt turns out to be a join
-        (the IL position before its compare)."""
-        if self.fpu:
-            self.fpu_pend.setdefault(tgt, []).append([pos, list(self.fpu)])
+        def ask(k):
+            op = self.ins[k].operands[0]
+            if op.type != X.X86_OP_IMM:
+                return 0, x87flow.import_result(self.img, self.import_slot(k)) if self.import_slot(k) is not None else None
+            got = x87flow.signature(self.img, op.imm & 0xFFFFFFFF)
+            if got[0]:
+                self.x87_takes.add(k)
+            return got
+        self.x87f = x87flow.depths(eff, succ, ask, lambda k: x87flow.EPILOGUE.match(
+            "%s %s" % (self.ins[k].mnemonic, self.ins[k].op_str)) is not None)
+        if self.x87f is None or self.x87f.clash and not self.partial:
+            if not self.partial:
+                raise Unsupported("the x87 stack does not add up%s" % (
+                    " at %x" % self.ins[self.x87f.clash[0]].address if self.x87f else ""))
+            self.x87f = self.x87f or x87flow.Depths(n)
+        self.xlive, self.xlive_in = [0] * n, [0] * len(self.bl)
+        change = any(m.mnemonic in ("fnstsw", "fstsw") for m in self.ins)
+        while change:
+            change = False
+            for q in range(len(self.bl) - 1, -1, -1):
+                L = 0
+                for t in self.succ.get(q, ()):
+                    L |= self.xlive_in[t]
+                for k in reversed(self.bl[q]):
+                    self.xlive[k] = L
+                    m = self.ins[k].mnemonic
+                    if m in ("fnstsw", "fstsw"):
+                        L = L & ~3 | (1 if L & 2 else 0)
+                    elif m == "call" or m == "lahf":
+                        L &= ~3 if m == "call" else ~2
+                    elif m in ("ftst", "ficom", "ficomp", "fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp"):
+                        L &= ~1
+                    elif m == "sahf" or m == "test" and self.status_test(k):
+                        L = L & ~4 | (2 if self.status_test(k) else 0)
+                    elif m[0] == "j" and m != "jmp":
+                        L |= 4
+                    elif self.sets_flags(k):
+                        L &= ~4
+                L &= 3
+                if L != self.xlive_in[q]:
+                    self.xlive_in[q], change = L, True
 
-    def fpu_edge(self, tgt, pos):
-        """A branch to tgt: when tgt's code is already lifted (a jump back), the x87 stack it reads must be this one
-        (Spore 00624cb0: `ja` back into a shared `fstp st(1); ret` with another value in st(1)). Where it is not,
-        fpu_back keeps the slots that differ, for run_checked's second walk; there (fpu_joins: the variables
-        fpu_merge made of those slots at tgt) this edge assigns them, before its compare / jump at IL position pos."""
-        if tgt not in self.fpu_entry:
-            return
-        if tgt in self.fpu_joins:
-            vs, force = self.fpu_joins[tgt]
-            if len(vs) != len(self.fpu):
-                raise Unsupported("x87 depth of a jump back to %x" % tgt)
-            mine = [j for j in sorted(force) if vs[j] != self.fpu[j]]
-            reads = " ".join(self.lines[pos:]).split("<-", 1)[-1] if pos < len(self.lines) else ""
-            if any(self.fpu[j] in vs or vs[j].split(":")[0] in re.findall(r"\bt\d+", reads) for j in mine):
-                raise Unsupported("x87 values swapped on a jump back to %x" % tgt)
-            at = self.lines[pos].split()[1]
-            for j in reversed(mine):
-                self.lines.insert(pos, "I %s OPASSIGN 0 0 | %s <- %s" % (at, vs[j], self.fpu[j]))
-            self.fpu_backat.append((at, [vs[j].split(":")[0] for j in mine]))
-            return
-        if self.fpu_entry[tgt] != self.fpu:
-            d_ = {j for j in range(len(self.fpu)) if j >= len(self.fpu_entry[tgt]) or self.fpu_entry[tgt][j] != self.fpu[j]}
-            self.fpu_back.setdefault(tgt, set()).update(d_)
-            self.fpu_bad.append("x87 stack of a jump back to %x: %s, there %s" % (tgt, self.fpu, self.fpu_entry[tgt]))
+    def status_test(self, k):
+        """Is k a `test ah, MASK` (or a sahf) of what fnstsw (or lahf) put in ax?"""
+        i = self.ins[k]
+        if i.mnemonic != "sahf" and not (i.mnemonic == "test" and i.operands[0].type == X.X86_OP_REG and
+                                         self.md.reg_name(i.operands[0].reg) == "ah" and i.operands[1].type == X.X86_OP_IMM):
+            return False
+        ds = self.reach_defs.get((k, "eax"), ())
+        return bool(ds) and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic in ("fnstsw", "fstsw", "lahf") for d in ds)
 
-    def fpu_merge(self, a0, fall, k):
-        """The x87 stack at block a0: the branch's, or, where the fall-through path holds another value in a
-        slot (`if (x > max) x = max;`: st0 is x on one edge, max on the other), a variable assigned on both
-        edges, before the branch and here."""
-        pend = self.fpu_pend.pop(a0, [])
-        force = self.fpu_force.get(a0, ())          # slots a later jump back here holds another value in
-        if force and fall is None and not pend:
-            raise Unsupported("x87 stack at %x, a jump back's target, from no edge known" % a0)
-        st = list(self.fpu_at[a0] if a0 in self.fpu_at else fall if fall is not None else pend[0][1] if pend else
-                  self.fpu)
-        if force and any(len(x) != len(st) or j >= len(st) for x in [p[1] for p in pend] + [fall or st] for j in force):
-            raise Unsupported("x87 stack at %x, a jump back's target" % a0)
-        if not force and (fall is None or len(fall) != len(st) or not pend or any(len(p[1]) != len(st) for p in pend)):
-            if any(len(x) != len(st) for x in [p[1] for p in pend] + ([fall] if fall is not None else [])):
-                self.fpu_bad.append("x87 depth at %x" % a0)
-            return st
-        out = list(st)
-        for j in range(len(st)):
-            if j not in force and all(p[1][j] == fall[j] for p in pend):
-                continue
-            ty = F8 if any(x.endswith(F8) for x in ([fall[j]] if fall is not None else []) + [p[1][j] for p in pend] +
-                           [st[j]]) else F4
-            same = {p[1][j] for p in pend}
-            if j not in force and len(same) == 1 and re.match(r"^_a\d+:", next(iter(same))):
-                v = next(iter(same))                      # `if (x > max) { ..; x = max; }`: the parameter itself
-                self.lines.append("I %x OPASSIGN 0 0 | %s <- %s" % (self.ins[k].address, v, fall[j]))
-                out[j] = v
-                continue
-            v = self.temp(ty)
-            for p in sorted(pend, key=lambda p: -p[0]):
-                self.lines.insert(p[0], "I %x OPASSIGN 0 0 | %s <- %s" % (self.ins[k].address, v, p[1][j]))
-                c = self.lines[p[0] + 1] if p[0] + 1 < len(self.lines) else ""
-                if " OPCMP " in c and not p[1][j].startswith("["):   # the branch compares the variable itself:
-                    hd, _, tl = c.partition(" <- ")                 # `x = a; if (x > max) ..`
-                    self.lines[p[0] + 1] = hd + " <- " + " ".join(v if t == p[1][j] else t for t in tl.split(" "))
-                for q in [x for xs in self.fpu_pend.values() for x in xs] + [x for x in pend if x is not p]:
-                    if q[0] >= p[0]:
-                        q[0] += 1
-            if fall is not None:
-                self.lines.append("I %x OPASSIGN 0 0 | %s <- %s" % (self.ins[k].address, v, fall[j]))
-            out[j] = v
-        if force:
-            self.fpu_joins[a0] = (list(out), set(force))
+    def fpu_state(self, bn):
+        """The x87 state block bn starts from, as this place leaves it: the stack, then the operands of the compare whose
+        status word, or its copy in ax, bn still reads."""
+        out = list(self.fpu)
+        for bit, x in ((1, self.fcmp), (2, self.fax)):
+            if self.xlive_in[bn] & bit:
+                if x is None and not self.partial:
+                    raise Unsupported("a float compare's status from nowhere known")
+                out += x or ("0:" + F4, "0:" + F4)
         return out
 
-    def x87_need(self, i):
-        """(entries read, stack change) of an x87 instruction; None when not modelled."""
-        m, ops = i.mnemonic, i.operands
-        regs = [int(self.md.reg_name(o.reg)[3:-1]) if self.md.reg_name(o.reg).startswith("st(") else 0
-                for o in ops if o.type == X.X86_OP_REG]
-        deep = max(regs) + 1 if regs else 0
-        mem = any(o.type == X.X86_OP_MEM for o in ops)
-        if m in ("fnstsw", "fstsw", "fwait", "wait", "fnstcw", "fldcw", "fnclex"):
-            return 0, 0
-        if m in ("fldz", "fld1", "fldpi", "fldl2e", "fldln2", "fild") or (m == "fld" and mem):
-            return 0, 1
-        if m == "fld":
-            return deep, 1
-        if m in ("fstp", "fistp", "fisttp", "fbstp"):
-            return max(1, deep), -1
-        if m in ("fst", "fist"):
-            return max(1, deep), 0
-        if m in ("fchs", "fabs", "fsqrt", "fsin", "fcos", "frndint", "ftst", "fxam") or m in FIOPS:
-            return 1, 0
-        if m in ("fsincos", "fptan"):
-            return 1, 1
-        if m == "fpatan" or m == "fyl2x":
-            return 2, -1
-        if m == "fxch":
-            return max(2, deep), 0
-        if m in ("fcompp", "fucompp"):
-            return 2, -2
-        if m in ("fcom", "fucom", "fcomi", "fucomi"):
-            return max(1, deep) if (mem or regs) else 2, 0
-        if m in ("fcomp", "fucomp", "fcomip", "fucomip", "fcompi", "fucompi"):
-            return max(1, deep) if (mem or regs) else 2, -1
-        base = m[:-1] if m.endswith("p") and m[:-1] in FOPS else m
-        if base in FOPS:
-            if mem:
-                return 1, 0
-            if base != m:                                 # faddp [st(i)]: st(i) op= st0, pop
-                return max(2, deep), -1
-            return max(1, deep), 0
-        return None
+    def fpu_branch(self, tgt, pos):
+        """A jump to tgt whose IL (its compare, or the jump) is at position pos. To code still to come: fpu_enter puts there
+        what the join needs. Back to code already lifted: that code reads the state fpu_entry has, so what differs here
+        is copied into its variables. A slot that is no variable there yet makes run_checked walk again with one."""
+        if tgt not in self.bstart:
+            return
+        st = self.fpu_state(self.bstart[tgt])
+        if tgt not in self.fpu_entry:
+            self.fpu_pend.setdefault(tgt, []).append([pos, st])
+            return
+        there = self.fpu_entry[tgt]
+        if len(there) != len(st):
+            if not self.partial:
+                raise Unsupported("x87 depth of the jump back to %x" % tgt)
+            return
+        copies = []
+        for j, (v, x) in enumerate(zip(there, st)):
+            if v == x:
+                continue
+            ty = self.fpu_type([x])
+            if j not in self.fpu_joins.get(tgt, {}):
+                self.fpu_wrong(tgt, j, self.fpu_type([v, x]))
+            elif self.fpu_joins[tgt][j] is None or ty == F8 != self.fpu_joins[tgt][j]:
+                self.fpu_wrong(tgt, j, ty)
+            copies.append((v, x))
+        if copies and tgt not in self.fpu_back:
+            self.fpu_copies(pos, copies)
 
-    def st0_after(self, k):
-        """Does the call at k return a value in st0? Yes when x87 code after it (before the next call or branch)
-        reads deeper than what it pushed itself (`call get; fld [a]; fmul [b]; faddp st(1)` reads the result)."""
-        d = 0
-        if self.x87_tail(k + 1) and self.float_fn():
-            return True                                   # `return f();` of a float: st0 straight to the ret
-        more = os.environ.get("L2C_ST0MORE", "1") == "1"
-        q = k
-        seen = set()
-        while q + 1 < len(self.ins):
-            q += 1
-            if q in seen:
-                return False
-            seen.add(q)
-            i = self.ins[q]
-            if more and i.mnemonic == "call" and i.operands and i.operands[0].type == X.X86_OP_IMM:
-                t = self.crt_math(i.operands[0].imm & 0xFFFFFFFF)
-                if t is not None:                         # a CRT helper (pow, atan2): its arguments on the x87 stack
-                    if t[1] > d:
-                        return True
-                    d += 1 - t[1]
-                    continue
-                if d >= 1 and self.callee_pop(i.operands[0].imm & 0xFFFFFFFF) in (0, None) and \
-                        self.is_ftol(i.operands[0].imm & 0xFFFFFFFF):
-                    d -= 1                                # _ftol: st0 to eax
-                    continue
-            if more and i.mnemonic == "jmp" and i.operands and i.operands[0].type == X.X86_OP_IMM:
-                t = next((x for x in range(q + 1, len(self.ins)) if self.ins[x].address == i.operands[0].imm), None)
-                if t is not None:
-                    q = t - 1
-                    continue
-            if i.mnemonic in ("call", "ret", "jmp"):
-                return False
-            if i.mnemonic.startswith("j"):
-                continue                                  # a conditional branch: the fall-through path reads it too
-                #                                           (a call leaves only its result on the x87 stack)
-            if i.mnemonic.startswith("f"):
-                r = self.x87_need(i)
-                if r is None:                             # not modelled: the old test, the first x87 op only
-                    return d == 0 and i.mnemonic not in self.X87_LOADS and \
-                        not i.mnemonic.startswith(("fnst", "fstsw", "fwait"))
-                need, delta = r
-                if need > d:
-                    return True
-                d += delta
-        return False
+    def fpu_type(self, toks):
+        return F8 if any(re.search(r":.008$", x) for x in toks) else F4
+
+    def fpu_wrong(self, a0, j, ty):
+        old = self.fpu_back.setdefault(a0, {}).get(j)
+        self.fpu_back[a0][j] = F8 if F8 in (old, ty) else F4
+
+    def fpu_insert(self, pos, new):
+        """Lines into the IL already written, and every position noted behind them moved"""
+        self.lines[pos:pos] = new
+        for xs in self.fpu_pend.values():
+            for x in xs:
+                if x[0] >= pos:
+                    x[0] += len(new)
+        self.call_rets = [(j + len(new) if j >= pos else j, c) for j, c in self.call_rets]
+
+    def fpu_copies(self, pos, copies):
+        """The copies [(variable, token)] on the edge of the jump at pos, all at once. In front of a conditional jump they
+        run on both its ways: only where neither its compare nor the code it falls through to reads the variables
+        (`do x *= f; while (x > e);`: the compare is of x itself). Else they go to a place of their own, which the
+        branch jumps to and which jumps on."""
+        name = lambda t: t.rsplit(":", 1)[0]
+        reads = lambda x, v: re.search(r"(?<!\w)%s:" % re.escape(name(v)), x) is not None
+        at, hd = self.lines[pos].split()[1:3]
+        seq, left = [], list(copies)
+        while left:
+            c = next((c for c in left if not any(reads(x, c[0]) for v, x in left if v != c[0])), None)
+            if c is None:                                 # a cycle (fxch): one of them through a temporary
+                v, x = left.pop(0)
+                t = self.temp(x.rsplit(":", 1)[1])
+                seq.append((t, x))
+                left.append((v, t))
+                continue
+            left.remove(c)
+            seq.append(c)
+        new = ["I %s OPASSIGN 0 0 | %s <- %s" % (at, v, x) for v, x in seq]
+        if hd == "OPGOTO":
+            return self.fpu_insert(pos, new)
+        k = next(q for q, i in enumerate(self.ins) if i.address == int(at, 16))
+        vs = [v for v, _x in copies]
+        fall = self.fpu_state(self.bstart[self.ins[k + 1].address]) if hd == "OPCMP" and k + 1 < len(self.ins) else []
+        after = fall + [str(x) for x in self.out_args.values()]
+        cmp_ = self.lines[pos]
+        if hd == "OPCMP":                                 # the compare of the value itself: of the variable
+            h_, _, tl = cmp_.partition(" <- ")
+            for v, x in copies:
+                if not re.match(r"\[|_|\?|-?\d", x):
+                    tl = " ".join(v if t == x else t for t in tl.split(" "))
+            cmp_ = h_ + " <- " + tl
+            after = after + [t for t in tl.split(" ") if t not in vs or t in self.lines[pos].partition(" <- ")[2].split(" ")]
+        if not any(reads(x, v) for x in after + ([cmp_.partition(" <- ")[2]] if hd != "OPCMP" else []) for v in vs):
+            self.lines[pos] = cmp_
+            return self.fpu_insert(pos, new)
+        if hd != "OPCMP":
+            raise Unsupported("x87 values swapped by a switch's jump back")
+        lab = "%x" % (int(at, 16) + 1)
+        m = re.search(r"\bs0=L([0-9a-f]+)", self.lines[pos + 1])
+        self.lines[pos + 1] = self.lines[pos + 1].replace("s0=L" + m[1], "s0=L" + lab)
+        self.fpu_far += ["L " + lab] + new + ["I %s OPGOTO 0 0 |  <- s0:0 -> ; s0=L%s" % (at, m[1])]
+
+    def fpu_enter(self, bn, a0):
+        """The x87 state block bn starts with, from every edge into it: a value that is the same on all of them stays what it
+        is; one that is not (`if (x > max) x = max;`: st0 is x on one edge, max on the other), or that a jump back
+        changes (self.fpu_force), or that no edge known yet brings, is a variable each edge sets."""
+        k = self.bl[bn][0]
+        prev = self.ins[self.bl[bn - 1][-1]] if bn else None
+        fall = self.fpu_state(bn) if prev is not None and prev.mnemonic not in ("ret", "jmp") else None
+        pend = self.fpu_pend.pop(a0, [])
+        edges = [p[1] for p in pend] + ([fall] if fall is not None else [])
+        deep = self.x87f.d[k] or 0
+        n = deep + 2 * bin(self.xlive_in[bn]).count("1") if bn else 0
+        if self.partial:
+            for e in edges:
+                e[:] = (e + ["0:" + F4] * n)[:n]
+        elif any(len(e) != n for e in edges):
+            raise Unsupported("x87 depth at %x" % a0)
+        force = self.fpu_force.get(a0, {})
+        if not edges and (self.x87f.d[k] is None or self.od_ret and self.x87_tail(k)):
+            deep = n = 0                                  # (never reached; /Od: each `return f();` returned already)
+        out, joins, copies = [], {}, [[] for _ in edges]
+        for j in range(n):
+            xs = [e[j] for e in edges]
+            if xs and j not in force and all(x == xs[0] for x in xs):
+                out.append(xs[0])
+                continue
+            same = {p[1][j] for p in pend}
+            par = re.match(r"^_a(\d+):", next(iter(same))) if j not in force and fall is not None and len(same) == 1 else None
+            if par and int(par[1]) not in self.fpu_force.get(None, ()) and \
+                    not any(x.startswith("_a%s:" % par[1]) for e in edges for q, x in enumerate(e) if q != j):
+                v = next(iter(same))                      # `if (x > max) { ..; x = max; }`: the parameter itself
+                self.fpu_par[int(par[1])] = v
+                copies[-1].append((v, fall[j]))
+                out.append(v)
+                continue
+            ty = force.get(j) or (self.fpu_type(xs) if xs else None)
+            if xs and F8 != ty and self.fpu_type(xs) == F8:
+                ty = F8
+            v = self.temp(ty or F8)
+            joins[j] = ty
+            out.append(v)
+            for c, x in zip(copies, xs):
+                c.append((v, x))
+        for p, cs in sorted(zip(pend, copies), key=lambda x: -x[0][0]):
+            if not cs:
+                continue
+            c = self.lines[p[0]] if p[0] < len(self.lines) else ""
+            if " OPCMP " in c:                            # the branch compares the variable itself:
+                hd, _, tl = c.partition(" <- ")           # `x = a; if (x > max) ..`
+                for v, x in cs:
+                    if not x.startswith("["):
+                        tl = " ".join(v if t == x else t for t in tl.split(" "))
+                self.lines[p[0]] = hd + " <- " + tl
+            self.fpu_insert(p[0], ["I %x OPASSIGN 0 0 | %s <- %s" % (self.ins[k].address, v, x) for v, x in reversed(cs)])
+        if fall is not None:
+            self.lines += ["I %x OPASSIGN 0 0 | %s <- %s" % (self.ins[k].address, v, x) for v, x in copies[-1]]
+        self.fpu_joins[a0], self.fpu_entry[a0] = joins, out
+        self.fpu, more = out[:deep], out[deep:]
+        got = []
+        for bit in (1, 2):
+            got.append(tuple(more[:2]) if self.xlive_in[bn] & bit and more else None)
+            more = more[2:] if self.xlive_in[bn] & bit else more
+        return got
 
     def is_ftol(self, va):
         """Is the function at va the CRT's float to int helper (_ftol, _ftol2, _ftol2_sse)? It reads st0 (fistp / fstp
@@ -5689,6 +5784,9 @@ class Lifter:
             self.fcmp = (self.fpu[-1], other)
             for _ in range(2 if m.endswith("pp") else 1 if m.endswith("p") else 0):
                 self.fpu.pop()
+            return
+        if m in ("fnstsw", "fstsw") and ops and ops[0].type == X.X86_OP_REG:
+            self.fax = self.fcmp
             return
         if m in ("fnstsw", "fstsw", "wait", "fwait"):
             return
@@ -7670,6 +7768,8 @@ class Lifter:
                 while j >= 0 and (self.ins[j].mnemonic in ("pop", "add", "mov", "leave") or j in self.eh_ins):
                     if self.ins[j].mnemonic == "pop":
                         restored.add(self.ins[j].op_str)
+                    elif self.ins[j].mnemonic == "leave":       # mov esp, ebp; pop ebp
+                        restored.add("ebp")
                     j -= 1
         out |= self.eh_ins
         # `add esp, N` in an epilogue (before a ret, among the pops): a `sub esp, N` before the first call or branch
@@ -7704,7 +7804,7 @@ class Lifter:
                 # restored past a call in the epilogue (`pop esi; test ecx, ecx; je L; call edx; L: add esp, N;
                 # ret`: Spore 00f93790): the first pop of it, before any ret, that nothing between reads as an argument
                 later = [q for q in range(k + 1, len(self.ins))
-                         if self.ins[q].mnemonic == "pop" and self.ins[q].op_str == o]
+                         if self.ins[q].mnemonic == "pop" and self.ins[q].op_str == o and not self.pops_other(k, q)]
                 if later and not any(self.ins[q].mnemonic == "ret" for q in range(k + 1, later[0])) and \
                         not self.consumed(k, later[0]):
                     saved.add(o)
@@ -7776,7 +7876,7 @@ class Lifter:
                     out.add(k)
                     continue
                 later = [q for q in range(k + 1, len(self.ins))
-                         if self.ins[q].mnemonic == "pop" and self.ins[q].op_str == i.op_str]
+                         if self.ins[q].mnemonic == "pop" and self.ins[q].op_str == i.op_str and not self.pops_other(k, q)]
                 if later and not any(self.ins[q].mnemonic == "ret" for q in range(k + 1, later[0])) and \
                         not self.consumed(k, later[0]):
                     out.add(k)
@@ -7808,6 +7908,16 @@ class Lifter:
                 out.add(j)
                 j -= 1
         return out
+
+    def pops_other(self, k, q):
+        """Does the pop at q take a later push than the one at k (`push esi; push 6; ..; pop esi`: esi = 6)? Only told
+        where no call or branch stands between them."""
+        deep = 0
+        for i in self.ins[k + 1:q]:
+            if i.mnemonic == "call" or i.mnemonic[0] == "j":
+                return False
+            deep += (i.mnemonic == "push") - (i.mnemonic == "pop")
+        return deep > 0
 
     def consumed(self, k, q):
         """Does code between the push at k and the pop at q take the pushed dword off the stack: a cdecl call's
@@ -7852,14 +7962,12 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if rv:
             lf.returns_value = True
         il = lf.run()
-        if lf.fpu_back and not force and os.environ.get("L2C_FPUBACK", "1") == "1":
-            # a jump back into code that read another x87 stack (fpu_edge): again, those slots variables
-            return walk1(strict, rv, {a: sorted(s) for a, s in lf.fpu_back.items()})
-        for at, vs in lf.fpu_backat:            # the variables a jump back set are read only at its target
-            k = max(q for q, l in enumerate(il) if l.startswith("I %s OPBRANCH " % at) or
-                    l.startswith("I %s OPGOTO " % at))
-            if any(re.search(r"<-.*\b(?:%s):" % "|".join(vs), l) for l in il[k + 1:]):
-                raise Unsupported("an x87 variable of a jump back read after it")
+        if lf.fpu_back:                         # an x87 value a jump back changes (fpu_branch): again, a variable
+            more = {a: {**force.get(a, {}), **{j: F8 if F8 in (t, force.get(a, {}).get(j)) else t for j, t in s_.items()}}
+                    for a, s_ in lf.fpu_back.items()}
+            if all(force.get(a) == s_ for a, s_ in more.items()):
+                raise Unsupported("x87 values on a jump back")
+            return walk1(strict, rv, {**force, **more})
         return lf, il
 
     def walk(strict):

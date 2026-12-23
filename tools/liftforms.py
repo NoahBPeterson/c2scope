@@ -492,9 +492,10 @@ def _compile(job):
     return bad
 
 
-def cpp(names, jobs, d):
+def cpp(names, jobs, d, script=None, link=None):
     """The cases through the whole lifter: C++ of each, compiled, and run beside the original instructions. -> {case:
-    (verdict, why)}: right / wrong / refused (no C++) / cl error"""
+    (verdict, why)}: right / wrong / refused (no C++) / cl error. For a sibling with cases of its own (liftx87.py):
+    script runs side_by_side with them; link(d, objs, a function that links) gives more linker arguments."""
     import msvc
     from concurrent.futures import ProcessPoolExecutor
     py = check_python()
@@ -522,8 +523,10 @@ def cpp(names, jobs, d):
     lib = os.path.join(d, "back.lib")
     with open(rsp, "w") as f:
         f.write("\n".join('"Z:%s"' % o.replace("/", "\\") if os.name != "nt" else '"%s"' % o for o in objs))
-    rc, txt = msvc.run("link", ["/nologo", "/DLL", "/NOENTRY", "/FORCE:UNRESOLVED", "/OPT:NOREF", "/OPT:NOICF", "/SAFESEH:NO",
-                                "/IMPLIB:" + lib, "/MAP:" + mp, "/OUT:" + dll, "@" + rsp], capture=True)
+    def linked(more):
+        return msvc.run("link", ["/nologo", "/DLL", "/NOENTRY", "/FORCE:UNRESOLVED", "/OPT:NOREF", "/OPT:NOICF", "/SAFESEH:NO",
+                                 "/IMPLIB:" + lib, "/MAP:" + mp, "/OUT:" + dll, "@" + rsp] + list(more), capture=True)[1]
+    txt = linked(link(d, objs, linked) if link else [])
     if not os.path.exists(dll):
         sys.exit("liftforms: linking the recompiled cases fails:\n" + txt[-2000:])
     va = {}
@@ -537,7 +540,7 @@ def cpp(names, jobs, d):
     out.update({x: ("cl error", "no function of its name in the object") for x in lost})
     tf, rf = os.path.join(d, "runs.json"), os.path.join(d, "ran.json")
     json.dump(todo, open(tf, "w"))
-    subprocess.run([py, os.path.abspath(__file__), "_run", tf, "--keep", rf, "--image", img, "--back", dll], check=True)
+    subprocess.run([py, script or os.path.abspath(__file__), "_run", tf, "--keep", rf, "--image", img, "--back", dll], check=True)
     out.update({k: tuple(v) for k, v in json.load(open(rf)).items()})
     return out
 
