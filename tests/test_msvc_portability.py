@@ -49,6 +49,43 @@ class MsvcPortabilityTests(unittest.TestCase):
                 e = msvc.env()
                 self.assertTrue(e["PATH"].startswith(os.pathsep.join(expected) + os.pathsep))
 
+    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
+    def test_server_alive_finds_the_socket_of_each_wine_build(self):
+        import socket
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:      # (a socket's path is limited to about 100 characters)
+            prefix = Path(td) / "p"
+            prefix.mkdir()
+            st = prefix.stat()
+            name = "server-%x-%x/socket" % (st.st_dev, st.st_ino)
+            with mock.patch.object(msvc, "PREFIX", prefix), mock.patch.dict(os.environ, {"TMPDIR": td}):
+                self.assertEqual(msvc.server_sockets(), ["/tmp/.wine-%d/%s" % (os.getuid(), name),
+                                                         "/run/user/%d/wine/%s" % (os.getuid(), name)])
+                self.assertFalse(msvc.server_alive())
+                (prefix / "wineserver").write_text("wine-AbCdEf")
+                path = Path(td) / "wine-AbCdEf" / name
+                self.assertEqual(msvc.server_sockets()[2], str(path))
+                path.parent.mkdir(parents=True)
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.bind(str(path))
+                    s.listen(1)
+                    self.assertTrue(msvc.server_alive())
+                self.assertFalse(msvc.server_alive())            # the file is there, nobody listens
+
+    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
+    def test_ensure_wine_starts_no_second_keeper(self):
+        # (server_alive before the start, after it, keeper running) -> keepers started
+        for before, after, keeper, want in ((False, True, 0, 1), (False, True, 7, 1), (False, False, 0, 1),
+                                            (False, False, 7, 0), (True, True, 0, 1), (True, True, 7, 0)):
+            with self.subTest(before=before, after=after, keeper=keeper), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.object(msvc, "PREFIX", Path(td)), mock.patch.object(msvc, "NATIVE", False), \
+                    mock.patch.object(msvc, "KEEP", True), mock.patch.dict(os.environ, {"MSVC_ENSURE_WINE": "1"}), \
+                    mock.patch.object(msvc, "server_alive", side_effect=[before, after]), \
+                    mock.patch.object(msvc, "keeper_pid", return_value=keeper), \
+                    mock.patch.object(msvc.subprocess, "run"), mock.patch.object(msvc, "start_keeper") as start:
+                msvc.ensure_wine({})
+                self.assertEqual(start.call_count, want)
+                os.unlink(td + ".lock")
+
     def test_run_no_uac_virt_fallback_executes_command(self):
         with tempfile.TemporaryFile() as out, mock.patch.object(msvc, "_get_win_token_apis", return_value=False):
             rc = msvc.run_no_uac_virt([sys.executable, "-c", "print('ok')"], stdout=out)

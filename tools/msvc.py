@@ -185,18 +185,32 @@ def run_no_uac_virt(cmd, env=None, stdout=None, stderr=subprocess.STDOUT, timeou
             raise
 
 
-def server_alive():
-    """True if the prefix's wineserver accepts connections (its socket is /tmp/.wine-<uid>/server-<dev>-<ino>/socket)."""
-    import socket
-    st = PREFIX.stat()
-    s = socket.socket(socket.AF_UNIX)
+def server_sockets():
+    """Where the prefix's wineserver may have its socket, <dir>/server-<dev>-<ino>/socket, by build of Wine.
+
+    Upstream: <dir> is /tmp/.wine-<uid>. Debian and Ubuntu (their patch fixes/temporary-directory.patch):
+    /run/user/<uid>/wine when /run/user/<uid> can be opened, else a random name under $TMPDIR or /tmp, which Wine
+    keeps in the file <prefix>/wineserver."""
+    st, uid = PREFIX.stat(), os.getuid()
+    dirs = ["/tmp/.wine-%d" % uid, "/run/user/%d/wine" % uid]
     try:
-        s.connect("/tmp/.wine-%d/server-%x-%x/socket" % (os.getuid(), st.st_dev, st.st_ino))
-        return True
+        dirs.append(os.path.join(os.environ.get("TMPDIR") or "/tmp", (PREFIX / "wineserver").read_text().strip()))
     except OSError:
-        return False
-    finally:
-        s.close()
+        pass
+    return ["%s/server-%x-%x/socket" % (d, st.st_dev, st.st_ino) for d in dirs]
+
+
+def server_alive():
+    """True if the prefix's wineserver accepts connections on one of server_sockets()."""
+    import socket
+    for path in server_sockets():
+        with socket.socket(socket.AF_UNIX) as s:
+            try:
+                s.connect(path)
+                return True
+            except OSError:
+                pass
+    return False
 
 
 KEEPER = PREFIX.parent / (PREFIX.name + ".keeper")
@@ -240,7 +254,11 @@ def ensure_wine(e):
     Without this, parallel runs from a cold start each made wine start its own server, and one of them could exit
     rc 0 with no output at all (9 parallel compiles from cold: about one in three rounds; this was the "parallel
     traces come back empty" bug). A bare `wineserver` cannot start on this install ("failed to load l_intl.nls"),
-    so the server is started through wine itself. With the server up, `start_keeper` keeps it up. Windows: nothing."""
+    so the server is started through wine itself. With the server up, `start_keeper` keeps it up. Windows: nothing.
+
+    If the server still cannot be seen after the start, a keeper that is running is left as the only one: a socket in a
+    place server_sockets() does not know must not cost a new keeper per compile (2026-12-23, Ubuntu's Wine 9.0: over
+    1,500 of them, 29 GB, after 75 minutes)."""
     if NATIVE or os.environ.get("MSVC_ENSURE_WINE") == "0":
         # (0: a wine wrapper gives each call its own prefix from a pool; a start here would wait for a busy slot
         # while holding this lock)
@@ -260,7 +278,7 @@ def ensure_wine(e):
                 subprocess.run(["wine", "cmd", "/c", "exit"], start_new_session=True, timeout=120, **quiet)
             except subprocess.TimeoutExpired:
                 pass
-            if KEEP:
+            if KEEP and (server_alive() or not keeper_pid()):
                 start_keeper(e)
         elif KEEP and not keeper_pid():
             start_keeper(e)
