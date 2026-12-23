@@ -328,9 +328,11 @@ def callees(d, objs, link):
         if m:
             names.setdefault(m[2], m[1])
     txt = link([])
-    want = sorted(set(re.findall(r"unresolved external symbol .*?\(?(\?FUN_[0-9a-f]{8}@@[^\s)\"]+)", txt)))
+    want = {}
+    for m in re.finditer(r"unresolved external symbol (?:\"[^\"\n]*\" \()?((?:\?|_|@)FUN_([0-9a-f]{8})[^\s)]*)", txt):
+        want[m[1]] = names.get(m[2])
     return [os.path.join(d, "x87asm.obj")] + [os.path.join(d, "x87%s.obj" % t) for t, _ in SETS] + [
-        "/alternatename:%s=%s" % (w, names[w[5:13]]) for w in want if w[5:13] in names]
+        "/alternatename:%s=%s" % (w, n) for w, n in sorted(want.items()) if n]
 
 
 def main():
@@ -345,6 +347,8 @@ def main():
     ap.add_argument("--image")
     ap.add_argument("--back")
     a = ap.parse_args()
+    # C leaves open what an int of 1e30 is, and /fp:fast what a compare with a NaN gives: no such inputs there
+    lf.PLAIN = re.compile(r"\[fast\]|float to int")
     lf.CASES.clear()
     lf.CASES.update(texts())
     if a.cmd == "_run":

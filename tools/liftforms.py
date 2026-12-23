@@ -545,6 +545,7 @@ def cpp(names, jobs, d, script=None, link=None):
     return out
 
 
+PLAIN = None                                      # (liftx87.py) cases to run on ordinary floats alone
 FLOATS = re.compile(r"\bf[a-z]|xmm|[sp][sd]\b")
 
 
@@ -607,6 +608,8 @@ def side_by_side(img, back, todo):
             mem = bytearray(struct.pack("<192I", *(word() for _ in range(192))))
             # what a float instruction makes of an integer's bits (a value past 2^63 in fsin, a denormal) is not asked
             kind = ("int", "double", "float")[1 + seed % 2 if FLOATS.search(" ; ".join(CASES[name])) else seed % 3]
+            if PLAIN and PLAIN.search(name):
+                kind = "float"
             fl = lambda: math.nan if NAN.search(name) and rn.random() < 0.15 else rn.choice((0.0, 1.0, -1.0, 0.5, 2.5, -3.25, 0.75, rn.uniform(-9, 9), rn.uniform(0, 1)))
             if kind != "int":
                 for q in range(0, 64, 8 if kind == "double" else 4):

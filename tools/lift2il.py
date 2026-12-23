@@ -2798,6 +2798,11 @@ class Lifter:
                 # the slots an uncleaned cdecl call's arguments were in, written again: the next call's
                 # (`sub esp, 8; fstp [esp]; call f; fld x; fstp [esp]; call f; add esp, 8`)
                 self.out_top = max(self.out_top, self.dead_top) if self.out_top is not None else self.dead_top
+        elif op == "OPASSIGN" and self.dead0 is not None and dsts and "s0=&" not in notes:
+            m = re.match(r"^_l(\d+):", dsts[0])
+            if m and self.at.get(k, (0,))[0] <= -int(m.group(1)) < self.dead0:
+                self.flow_bad.append("an uncleaned call's argument slot written again at %x" % self.ins[k].address)
+                self.dead0 = None                         # (the plain walk makes it a local: the strict ones know)
         if op == "OPASSIGN" and self.out_top is not None and dsts and srcs:
             m = re.match(r"^_l(\d+):([0-9a-f]+)$", dsts[0])
             if m and any(lo_ <= -int(m.group(1)) < hi_ for lo_, hi_, _a in self.regions):
@@ -3042,6 +3047,7 @@ class Lifter:
         self.regions = []                              # strict 3: (bottom, top, alias) of each by-value object's room
         region_at = self.find_regions() if self.strict > 2 else {}
         region_tok = {}
+        self.dead0 = None                              # the same for the plain walk, inside one block
         self.dead_top = None                           # strict: the top of an uncleaned cdecl call's argument slots
 
         def edge(tgt, e, k_):
@@ -3109,6 +3115,8 @@ class Lifter:
                             i.address not in self.bstart:
                         self.lines.append("L %x" % i.address)      # past the reader: where the other edges go
                     self.at[k] = (esp, ebp)
+                    if k == b[0] or self.dead0 is not None and esp >= self.dead0:
+                        self.dead0 = None
                     if self.regions:
                         self.regions = [r_ for r_ in self.regions if r_[0] >= esp]
                     if self.strict > 1 and k == b[-1] and self.out_args and m.startswith("j") and \
@@ -3526,6 +3534,9 @@ class Lifter:
                         pops = self.pop_of(k) if self.strict else None
                         if pops is not None:
                             esp_after = esp + pops             # what its own `ret` says
+                        if not self.strict:
+                            self.dead0 = top if top is not None and esp_after == esp and top > esp and not self.od_ret else \
+                                self.dead0
                         if self.strict:
                             dead_ = top if top is not None and esp_after == esp and top > esp else None
                             if self.dead_top is not None and self.dead_top > esp_after and \
