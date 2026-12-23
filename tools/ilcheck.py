@@ -140,6 +140,7 @@ class IL:
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
         return 'thiscall' in n,w
 class Run:
+    link=None
     def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.ev=[]; s.hit=set(); s.nar={}; s.cw=False
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
@@ -455,6 +456,10 @@ class Run:
                     if x['d']: s.put(x['d'][0],r)
                 else:
                     n0=t.rsplit(':',1)[0]; tg=s.src(t,x)&M32; args=[]
+                    if s.link:                                          # (liftcalls.py: the callee's own IL)
+                        r=s.link(x,tg,x['d'][0] if x['d'] else None)
+                        if x['d']: s.put(x['d'][0],r)
+                        pc=nx; continue
                     for k,q in enumerate(x['s'][1:]):
                         w=s.v[q.split(':')[0]] if q.split(':')[0] in s.il.argty and q.split(':')[0] in s.v else s.src(q,x); y=s.il.argty.get(q.split(':')[0],q.rsplit(':',1)[1])
                         if 'bv%d'%k in n: z=int(n['bv%d'%k]); args.append(('mem',w&M32,(s.m.rd(w&M32,z),[((w+j)&M32) in s.m.w or not(FLO<=((w+j)&M32)<FHI) for j in range(z)]))); continue

@@ -687,7 +687,7 @@ def pair_runs(img, todo):
             if any(k.startswith("bc") for k in n):
                 raise K.NotJudged("a class with a copy constructor")
             regs = {r: 0xBAD00000 + 0x1111 * k for k, r in enumerate(R32 + ("ebp",))}
-            passed = {int(k): r for k, r in (s.prog["regs"].get("%x" % x["a"]) or {}).items()}
+            passed = {k: r for k, r in enumerate(s.prog["regs"].get(str(x["a"]), ())) if r}
             if "thiscall" in n:
                 passed[0] = "ecx"
             words, sp = b"", s.sp - 0x800
@@ -755,7 +755,7 @@ def pair_runs(img, todo):
                     y, z = x["s"][0].rsplit(":", 1)[1], x["d"][0].rsplit(":", 1)[1]
                     il.argty[x["d"][0].split(":")[0]] = y if K.TY.get(y, ("i", 4))[0] == "f" else z
             prog[int(o["va"], 16)] = (il, o)
-            prog["regs"].update(o.get("arg_regs") or {})
+            prog["regs"].update(o.get("regargs") or {})
         at = {r: int(o["va"], 16) for r, o in fs.items()}
         tab = (at["e"], at.get("f", at["e"]))
         for seed in range(SEEDS):

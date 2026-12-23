@@ -3,11 +3,12 @@
   entry_reads(img, va)   the registers among eax ecx edx ebx esi edi that some path reads before it writes them: the
                          registers it takes arguments in, whatever convention cl gave it. The calls and tail jumps it makes
                          count: a callee's own such registers are read there, where this function left them alone.
+  edx_wanted(img, va)    does a call of the function, anywhere in the image, read the edx it comes back with?
   sets_edx(img, va)      does every path to a `ret` that sets eax set edx after its last call too (`cdq; ret`,
                          `mov edx, [eax+4]; mov eax, [eax]; ret`)? Then a caller that reads edx reads the high half of an
                          8-byte result. True / False.
 
-What is no read: a save (`push esi` with a `pop esi` in the function), `push ecx` (a dword of room: lift2il's callee_ecx
+What is no read: a save (_saves), `push ecx` (a dword of room: lift2il's callee_ecx
 judges those), `xor r, r`, `or r, -1`, the fillers `mov edi, edi` and `lea ebx, [ebx]`, and the upper bytes a byte write
 leaves in place (`mov al, [p]; push eax` pushes a byte). An indirect call or jump reads nothing here: its target is
 not known."""
@@ -79,13 +80,37 @@ def _apart(img, i, t):
     return bool(b) and b[0].mnemonic == "int3"
 
 
+def _saves(img, code):
+    """The registers whose `push` keeps the caller's value: popped in front of a `ret`, or changed by the function (or kept
+    by a frame set up through fs:[0], whose pops are another function's). A `push esi` of a function that never changes
+    esi passes it on."""
+    out = {i.op_str for i, _n, _f in code.values() if i.mnemonic == "pop" and i.op_str in SAVED}
+    order = sorted(code)
+    for n, a in enumerate(order):
+        i = code[a][0]
+        if "fs:[0]" in i.op_str:
+            return set(REGS) | {"ebp"}
+        if i.mnemonic == "ret":
+            while n and (code[order[n - 1]][0].mnemonic == "pop" or code[order[n - 1]][0].op_str == "esp, ebp" or
+                         code[order[n - 1]][0].mnemonic == "leave"):
+                n -= 1
+                out.add(code[order[n]][0].op_str)
+        elif i.mnemonic not in ("push", "pop", "call"):
+            for r, _h in _effects(img, i, ())[1]:
+                if r in SAVED:
+                    out.add(r)
+    return out
+
+
 def _effects(img, i, popped):
     """(units read, units written) by one instruction, but for what a call's or jump's target does"""
     import capstone.x86 as X
     m, ops = i.mnemonic, i.operands
+    if m.startswith(("pusha", "popa")):
+        return set(), set()
     if m in ("push", "pop") and ops and ops[0].type == X.X86_OP_REG:
         r = i.op_str
-        if m == "push" and (r in SAVED and r in popped or r == "ecx"):
+        if m == "push" and (r in popped or r == "ecx"):
             return set(), set()
     if m in ("mov", "lea") and _FILL.match(i.op_str):
         return set(), set()
@@ -123,7 +148,7 @@ def entry_reads(img, va, deep=4):
         code, _whole = body(img, va)
     except Exception:
         return cache[va]
-    popped = {i.op_str for i, _n, _f in code.values() if i.mnemonic == "pop"}
+    popped = _saves(img, code)
     gen, kill = {}, {}
     cut = False
     for a, (i, _nx, far) in code.items():
@@ -195,3 +220,33 @@ def sets_edx(img, va):
                 todo.append(n)
     cache[va] = bool(rets) and all(rets)
     return cache[va]
+
+
+def sites(img, va):
+    """The addresses of the image's `call va`"""
+    got = img.__dict__.get("_call_sites")
+    if got is None:
+        import callees
+        secs = list(callees.code_sections(img))
+        spans = [(a, a + len(c)) for a, c in secs]
+        got = {}
+        for a, c in secs:
+            for x in re.finditer(rb"\xe8(?=(.{4}))", c, re.S):
+                t = (a + x.start() + 5 + int.from_bytes(x.group(1), "little")) & 0xFFFFFFFF
+                if any(lo <= t < hi for lo, hi in spans):
+                    got.setdefault(t, []).append(a + x.start())
+        img._call_sites = got
+    return got.get(va, ())
+
+
+def edx_wanted(img, va, most=40):
+    for a in sites(img, va)[:most]:
+        for i in (img.insns(a + 5, 0x60) or ())[:24]:
+            if i.mnemonic in ("call", "ret", "jmp", "int3"):
+                break
+            R, W = _effects(img, i, ())
+            if ("edx", "l") in R:
+                return True
+            if ("edx", "l") in W:
+                break
+    return False

@@ -891,7 +891,9 @@ class LiftEmitter(il2c.Emitter):
                 e = "((C_%08x*)(%s))->FUN_%08x(%s)" % (va, this, va, ", ".join(
                     "(%s)(%s)" % (t, a) for t, a in zip(tys[1:], rest)))
         else:
-            if L["notes"].get("stdcall") == "1":
+            if L["notes"].get("fastcall") == "1":    # ecx and edx, then the stack, which the callee pops
+                c["fcall"] = True
+            elif L["notes"].get("stdcall") == "1":
                 c["std"] = True
             c["sigs"].add(tuple(tys))
             e = "FUN_%08x(%s)" % (va, ", ".join("(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
@@ -6252,6 +6254,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         od = (bool(flags) and "/Od" in flags.split()) or os.environ.get("L2C_OD") == "1"
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
         st = os.environ["L2C_RAISE"]
@@ -6478,7 +6481,10 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                         lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
     if this:
         conv = "__fastcall"
-        plist = ["%s self" % ("int" if getattr(em, "self_assigned", False) else "char*"), "int edx_unused"] + typed
+        dx = "edx_unused"
+        if re.search(r"\bv_aedx\b", body):          # (its edx is read: a __fastcall's second argument)
+            dx, body = "v_aedx", re.sub(r"(?m)^    int v_aedx;\n", "", body)
+        plist = ["%s self" % ("int" if getattr(em, "self_assigned", False) else "char*"), "int " + dx] + typed
     elif lf.ret_pop:
         conv, plist = "__stdcall", typed
     else:
@@ -6868,6 +6874,8 @@ def heads(em, lang_c, cxx=False):
                 plist_c = "..." if not lang_c else ""
             if c.get("fast"):                        # a C callee with its one argument in ecx
                 cc, plist_c = "__fastcall", "unsigned int"
+            if c.get("fcall") and len(sigs) == 1:    # ecx, edx, the stack
+                cc, plist_c = "__fastcall", ", ".join(sigs[0])
             head.append('%s%s%s %s FUN_%08x(%s);' % (ext, "__declspec(noreturn) " if c.get("noreturn") else "",
                                                       r, cc, cva, plist_c))
     return [h.replace('extern "C" unsigned char', 'extern unsigned char') if lang_c else h for h in head]
