@@ -45,7 +45,8 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     `inline`, and every later compile of the run has these lines), and `frame FUNC align on|off|pad`
                     (cl 14.00 and 15.00: `on` / `off` the double-aligned frame, `and esp, -8`; `pad` the frame a
                     whole-program link gives a function whose callers keep the stack 8-aligned, rounded up to a
-                    multiple of 8; `--force frame:align=on|off|pad`; docs/c2/c2force.md "Frame alignment"; every
+                    multiple of 8; `--force frame:align=on|off|pad`; cl 17.00 x86 also `pad+callee` and `pad-callee`:
+                    whether a callee relies on the alignment; docs/c2/c2force.md "Frame alignment"; every
                     compile of the run has it, as the flow lines)
 
                     A `scratch` line names the final code's temp (`[temp tN in the final code]` in `c2trace.py
@@ -3663,21 +3664,25 @@ FRLINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) frame align 
 def frame_line(f, where):
     """Check the fields of a `frame FUNC align MODE` line against the build (sys.exit when it cannot be forced)."""
     fp = c2trace.force_point("frame")
-    if len(f) != 3 or f[1] != "align" or f[2] not in ("on", "off", "pad"):
-        sys.exit("c2force: %s: want `frame FUNC align on|off|pad`" % where)
+    callee = len(f) == 3 and f[2] in ("pad+callee", "pad-callee")
+    if len(f) != 3 or f[1] != "align" or not (callee or f[2] in ("on", "off", "pad")):
+        sys.exit("c2force: %s: want `frame FUNC align on|off|pad` (17.00 x86: also pad+callee, pad-callee)" % where)
     if not fp:
         sys.exit("c2force: %s: frame alignment is not ported to c2 %s (14.00, 15.00, 17.00 x86: on, off, pad; "
                  "docs/c2/c2force.md \"Frame alignment\")" % (where, c2trace.c2build.name()))
+    if isinstance(fp, dict) and callee:
+        sys.exit("c2force: %s: `frame FUNC align %s` is not ported to c2 %s, only to 17.00 x86 "
+                 "(docs/c2/c2force.md \"Frame alignment\")" % (where, f[2], c2trace.c2build.name()))
     if isinstance(fp, dict) and f[2] != "pad" and not fp.get("onoff"):
         sys.exit("c2force: %s: `frame FUNC align %s` is not ported to c2 %s, only `pad` (its table has no "
                  "force.frame.onoff; docs/c2/c2force.md \"Frame alignment\")" % (where, f[2], c2trace.c2build.name()))
 
 
 def parse_frame(text, fname):
-    """--force frame:align=on|off|pad -> `frame FUNC align MODE`."""
-    m = re.fullmatch(r"frame:align=(\w+)", text)
+    """--force frame:align=on|off|pad|pad+callee|pad-callee -> `frame FUNC align MODE`."""
+    m = re.fullmatch(r"frame:align=([\w+-]+)", text)
     if not m:
-        sys.exit("c2force: --force %r: want frame:align=on|off|pad" % text)
+        sys.exit("c2force: --force %r: want frame:align=on|off|pad (17.00 x86: also pad+callee, pad-callee)" % text)
     frame_line([fname, "align", m.group(1)], "--force %r" % text)
     return "frame %s align %s" % (fname, m.group(1))
 
