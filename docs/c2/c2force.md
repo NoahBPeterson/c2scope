@@ -32,7 +32,8 @@ Options: `--force reg:VAR=REG` (VAR `k0` / `k-1`: a constant's web, section "Con
 `sswap:A,B` / `spill:VAR` / `pad:OFF=N` (test only; these three: "Slot pairs, spill, pad" below),
 `unspill:VAR` (a web c2 spilled for a benefit <= 0 kept in a register; "Constants" below),
 `hold:R:L1<L2[<..]` ("Schedule" below), `prio:VAR=first|last|before:OTHER|after:OTHER|N` (Color's pop order,
-"Pop order" below), `riscify:K=REG|none` (13.10's Riscify, "Riscify" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
+"Pop order" below), `riscify:K=REG|none` (13.10's Riscify, "Riscify" below), `dest:K:1|2` / `dest:list` (13.10.3052, "The two-address
+destination" below), `tailmerge:L<a>,L<b>=on|off` / `codemotion:L<a>=on|off` / `blockmove:` /
 `headmerge:` / `ftail:` / `crossjump:SITE=off` / `flowlog:` ("Flow" below), `inline:[CALLER,]PATH=yes|no` / `inlinelog:` ("Inline
 decisions" below),
 `--derive KINDS` (with `--asm-vs`, default `inline,swap,reg,prio,slot,colour,unspill,scratch,order,fpreg,spill`; `prio` under its guard ("Pop order"), `riscify` opt-in ("Riscify"); given with `--directives` /
@@ -703,6 +704,57 @@ then the pair stage (a later call's answer depends on the cursor an earlier one 
 applied (both splits kept, the cursor moved with them), run equal; call 5 `none` applied (not split: 22 -> 20
 instructions), call 1 `esi` refused `reset`, call 7 `esi` refused `busy`, call 40 not reached, run equal; the derive
 finds both lines against the forced rsp as the original (bdiff 0); `--hookchk` ok on both builds.
+
+## The two-address destination: `dest FUNC K 1|2` (cl 13.10.3052 only, experimental, 2026-12-23)
+
+```sh
+# which source a commutative two-address instruction overwrites: list them, then force one and check the program
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/dest.c --func ds_dies --force dest:list
+uv run tools/c2force.py --c2 13.10.3052 tests/data/c2force/dest.c --func ds_dies --force dest:0:2 \
+    --run tests/data/c2force/destdrv.c
+```
+
+**The choice [C].** `base += f()` with `base` dead afterwards is `add eax, esi` (the call's result overwritten) or
+`add esi, eax` (the variable overwritten). LoOkInstr (src/c2/lower.c, read on 14.00; 13.10.3052 behaves the same)
+decides it for a commutative instruction whose result is a single-definition temp, as the action word LoLegalizeTuple
+acts on:
+
+| the sources | action word | what LoLegalizeTuple does |
+|---|---|---|
+| the first is a single-definition temp | 0x20 | ties the result to it (LoLinkRegs): it is overwritten |
+| only the second is one | 0xa0 | swaps the sources, then the same |
+| neither is | 4 | `mov tN, src1` in front, and ties the result to tN |
+
+So an expression temp is always overwritten before a variable is, whatever the IL's operand order: that is why `swap`
+(the operand sort) does not move this. If the original overwrites the variable, its compile had another form there:
+probably the assignment to the variable survived (`base = base + t`, then the use of `base`), where ours was
+copy-propagated into the use **[I]**.
+
+**The directive.** K numbers FUNC's candidates over the whole compile (a commutative two-address integer instruction of
+at most 4 bytes, two register sources, a single-definition temp as result; `dest:list` prints them, and so does a K
+that is not reached); 1 or 2 is the source, in the order printed, that becomes the destination. The DLL writes the
+action word LoOkInstr gives that source in that role: 0x20 for a single-definition temp, 4 (a copy) for a variable, with
+0x80 (swap) for the second. c2's own code then swaps, copies and ties, so the value computed cannot change, also when
+the variable is read later (tests/data/c2force/dest.c, `ds_live`: one `mov` more, the program prints the same). Where
+the variable dies, Color usually gives the copy the variable's register and the `mov` disappears. Refused: an action
+word with anything else in it. The hook is LoLegalizeTuple's read of the word, 10772816 (`force.dest`: tuple edi, word
+[esp+0x18], opcode flags 10868a80; `--hookchk` checks the instructions); it is installed only for a file with a `dest`
+line. No other build has the point yet.
+
+**What it closes.** Two Mount & Blade rows, both from bdiff 4 to bdiff 0 against the original's listing: 0x4b6070
+(`xor esi, eax`) with one `dest` line, 0x524420 (`add ebp, eax`) with a `dest` and a `prio` line (the copy adds
+references to `base`, so its priority rises from 24 to 40 and it pops before the neighbour that should get ebx;
+`prio base 24` puts it back). Not derived: write the line by hand, then derive the rest on top of it (`--directives`).
+The register, prio and other lines must be named on the compile with the `dest` line (the temps are renumbered).
+
+**The first version was wrong [C].** Until 2026-12-23 the kind (commit 201e2fd5) changed the leaf LoLinkTmpregs ties,
+at 107548a4. That is after the swap and the copy were decided: the instruction still overwrote its first source, while
+the result was tied to another one, so c2 stored the wrong register without a message (of the 8 forced compiles of
+dest.c, 4 printed other results and 2 stopped with C1001). It made 0x524420 12 and 0x4b6070 14 (its K 12) from the
+original, for the same reason. Its K also counted other instructions: a `dest` line written for it does not carry over.
+
+**Probes** (tests/data/c2force/dest.c, destdrv.c; tests/probes/c2force_dest.py, 5 checks, 13.10.3052): every forced
+program prints what the unforced one prints.
 
 ## Schedule (milestone 4): `order FUNC R L1 < L2 [< ...]`
 

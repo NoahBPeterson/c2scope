@@ -28,7 +28,9 @@ refused (why), or not reached (no colouring of VAR in F: the reason from `regs`)
                     `slot`, `corder FUNC A < B`, `cwidth FUNC VAR N`, `csplit FUNC VAR`, `cjoin FUNC A B`,
                     `scratch`, `order`, `prio FUNC VAR[#k] first|last|before:OTHER|after:OTHER|N` (Color's pop
                     order; docs/c2/c2force.md "Pop order"), `riscify FUNC K REG|none` (cl 13.10: Riscify's K-th
-                    GetReg call; "Riscify"), `hold` (an order chain that
+                    GetReg call; "Riscify"), `dest FUNC K 1|2` (cl 13.10.3052: which source a commutative
+                    two-address instruction overwrites; `--force dest:K:N`, `--force dest:list` lists them; "The
+                    two-address destination"), `hold` (an order chain that
                     holds a later node back while an earlier one is not ready), `spill` / `unspill` (a web kept in
                     memory / one c2 spilled for its benefit kept in a register), and the cross-block placements
                     `tailmerge FUNC L<a>,L<b>[#k] on|off`, `codemotion FUNC L<a>[#k] on|off`, `blockmove` / `headmerge`
@@ -352,7 +354,7 @@ def did_apply(log, i, same=True):
             return True
     if any(e["what"] in ("applied", "held") for e in order_log(log)[0].get(i, [])):
         return True
-    if any(e["what"] in ok for e in riscify_log(log).get(i, [])):
+    if any(e["what"] in ok for e in riscify_log(log).get(i, [])) or any(e["what"] in ok for e in dest_log(log)[0].get(i, [])):
         return True
     return bool(spill_log(log).get(i) or fpreg_log(log).get(i) or prio_log(log).get(i))
 
@@ -1996,7 +1998,7 @@ def read_more(path):
     for f in out["dest"]:
         if len(f) != 3 or not re.fullmatch(r"\d+", f[1]) or f[2] not in ("1", "2"):
             sys.exit("c2force: %s: %r: want `dest FUNC K N` (K: the function's K-th two-address candidate, N 1|2 the "
-                     "source to tie; `# c2force destcand` lines list them)" % (path, " ".join(["dest"] + f)))
+                     "source that becomes the destination; `--force dest:list` lists them)" % (path, " ".join(["dest"] + f)))
     for f in out["pad"]:
         if len(f) != 3 or not re.fullmatch(r"-?(?:0x[0-9a-fA-F]+|\d+)", f[1]) or not re.fullmatch(r"\d+", f[2]):
             sys.exit("c2force: %s: %r: want `pad FUNC OFF N` (test only: a hole of N bytes below offset OFF)" % (
@@ -2838,7 +2840,8 @@ def swap_lines(xdirs):
     (FUNC, VAR, "unspill")."""
     return ["swap %s %d" % d if len(d) == 2 else "%s %s %s" % (d[2], d[0], d[1]) if is_spill(d) else
             "prio %s %s %s" % (d[0], d[1], d[3]) if is_prio(d) else
-            "riscify %s %d %s" % (d[0], d[1], d[3]) if is_riscify(d) else "fpreg %s %s %s" % d for d in xdirs]
+            "riscify %s %d %s" % (d[0], d[1], d[3]) if is_riscify(d) else
+            "dest %s %d %s" % (d[0], d[1], d[3]) if is_dest(d) else "fpreg %s %s %s" % d for d in xdirs]
 
 
 def is_fpreg(d):
@@ -4432,14 +4435,85 @@ def parse_swap(text):
     return int(m.group(1))
 
 
+# docs/c2/c2force.md "The two-address destination". `dest FUNC K N`: at FUNC's K-th commutative two-address instruction
+# with two register sources and a temp result, source N of the tuple is the register it overwrites (cl 13.10.3052).
+DSLINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) dest (\d+) (\d)(?: act \S+ -> \S+( copy)?)?(?:: (.*))?$")
+DCLINE = re.compile(r"^# c2force destcand (\S+) (\d+) op ([0-9a-f]+) line (\d+) act [0-9a-f]+ src (.*) temp ([01])([01]) dest (\d)$")
+DESTOPS = {0x2d: "add", 0x2e: "and", 0x30: "or", 0x34: "xor", 0xc1: "imul"}     # 13.10's machine opcodes
+DESTLIST = 99999                                    # `dest:list`: a K no function has, so the report lists the candidates
+
+
 def parse_dest(text):
-    """dest:K:N -> (K, N): the K-th two-address candidate's source N is the tie's (docs/c2/c2force.md "The
-    two-address destination"); the candidates are counted in the trace log (`# c2force destcand`)."""
+    """dest:K:N -> (K, "dest", N); dest:list -> a K that matches nothing."""
+    if text == "dest:list":
+        return DESTLIST, "dest", "1"
     m = re.fullmatch(r"dest:(\d+):([12])", text)
     if not m:
-        sys.exit("c2force: --force %r: want dest:K:N (K: the function's K-th two-address candidate, N 1|2 the "
-                 "source to tie; `# c2force destcand` lines list them)" % text)
-    return int(m.group(1)), int(m.group(2))
+        sys.exit("c2force: --force %r: want dest:K:N (K: the function's K-th two-address candidate, N 1|2 the source "
+                 "that becomes the destination; `--force dest:list` lists them)" % text)
+    return int(m.group(1)), "dest", m.group(2)
+
+
+def is_dest(d):
+    return len(d) == 4 and d[2] == "dest"
+
+
+def dest_log(log):
+    """({directive index: [event]}, {function: [candidate]}) from the dest `# c2force` lines."""
+    ev, cand = collections.defaultdict(list), collections.defaultdict(list)
+    for ln in log.splitlines():
+        m = DSLINE.match(ln)
+        if m:
+            ev[int(m.group(1))].append(dict(what=m.group(2), func=m.group(3), copy=bool(m.group(6)), why=m.group(7)))
+            continue
+        m = DCLINE.match(ln)
+        if m:
+            fn, k, op, line, src, t1, t2, cur = m.groups()
+            cand[fn].append(dict(k=int(k), op=int(op, 16), line=int(line), dest=int(cur), temp=(t1 == "1", t2 == "1"),
+                                 src=[re.sub(r":[0-9a-f]+$", "", x) for x in src.split()]))
+    return ev, cand
+
+
+def report_dest(k, d, base, dev, echo, dead, counts):
+    ev, cand = dev
+    f, kk, _d, n = d
+    listing = kk == DESTLIST
+    head = "  dest %-14s" % ("list" if listing else "%d source %s" % (kk, n))
+    cs = cand.get(f) or cand.get("_" + f) or []
+    by = {c["k"]: c for c in cs}
+    name = lambda c, i: c["src"][i - 1] if i <= len(c["src"]) else "?"
+    text = lambda c: "%s line %d: %s, %s" % (DESTOPS.get(c["op"], "op%x" % c["op"]), c["line"], name(c, 1), name(c, 2))
+    if echo.get(base + k) in ("unsupported", "bad"):
+        print(head + " BAD directive (the DLL could not read it)")
+        counts["bad"] += 1
+        dead.add(base + k)
+        return
+    es = ev.get(base + k, [])
+    if not es:
+        if not listing:
+            counts["not reached"] += 1
+        dead.add(base + k)
+        print(head + (" %d candidate(s) in %s" % (len(cs), f) if listing else
+                      " not reached: %s has %d candidate(s)" % (f, len(cs))) + (":" if cs else ""))
+        for c in cs:
+            print("    K %-3d %s; source %d (%s) is overwritten" % (c["k"], text(c), c["dest"], name(c, c["dest"])))
+        return
+    for e in es:
+        c = by.get(kk)
+        t = text(c) if c else ""
+        if e["what"] == "applied":
+            print(head + " applied  %s: %s is overwritten instead of %s%s" % (
+                t, name(c, int(n)) if c else "?", name(c, 3 - int(n)) if c else "?",
+                " (through a copy, as c2 does for a variable)" if e["copy"] else ""))
+        elif e["what"] == "same":
+            print(head + " same     %s: c2 overwrites that source already" % t)
+        else:
+            print(head + " REFUSED  %s: %s" % (t, e["why"]))
+    if all(e["what"] == "refused" for e in es):
+        counts["refused"] += 1
+        dead.add(base + k)
+    else:
+        counts["applied" if any(e["what"] == "applied" for e in es) else "same"] += 1
 
 
 def swap_log(log):
@@ -5567,7 +5641,7 @@ def derive_riscify(src, cl, keep, func, fname, asm_vs, given, say=print, cap=6):
     return [(fname, int(x.split()[2]), "riscify", x.split()[3]) for x in kept + more]
 
 
-def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None, pev=None, gev=None):
+def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None, pev=None, gev=None, dev=None):
     """One line per swap / fpreg / spill / prio directive (index base + k); -> Counter of outcomes."""
     dead = set() if dead is None else dead
     counts = collections.Counter()
@@ -5577,6 +5651,9 @@ def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None,
             continue
         if is_riscify(d):
             report_riscify(k, d, base, gev or {}, echo, dead, counts)
+            continue
+        if is_dest(d):
+            report_dest(k, d, base, dev or ({}, {}), echo, dead, counts)
             continue
         if is_spill(d):
             report_spill(k, d, base, bev or {}, echo, dead, fn0, fn1, counts)
@@ -6030,6 +6107,14 @@ def hookchk_more(build):
                 probs.append("riscify: GetReg (%x) does not read the cursor %s" % (at, fp["cursor"]))
             if not any("*4 + 0x%x]" % int(fp["list"], 16) in o for _m, o in body):
                 probs.append("riscify: GetReg (%x) does not index the register list %s" % (at, fp["list"]))
+        if kind == "dest":                            # LoLegalizeTuple: LoLegalTuple's call, then the action word's read,
+            sl = int(fp["act"][1:]) * 4               # its test, and the swap / copy / tie it leads to
+            call = md.disasm(img[at - 5 - base:at - base], at - 5)
+            if not (any(i.mnemonic == "call" for i in call) and len(ins) > 1 and ins[0].mnemonic == "mov" and
+                    ins[0].op_str == "ebx, dword ptr [esp + 0x%x]" % sl and ins[1].mnemonic == "cmp" and
+                    ins[1].op_str == "ebx, ebp"):
+                probs.append("dest: %x is not LoLegalizeTuple's read of the action word (`call LoLegalTuple; mov ebx, "
+                             "[esp+0x%x]; cmp ebx, ebp`)" % (at, sl))
         if kind == "spill" and fp.get("pre_insert"):
             if not any(i.mnemonic == "test" and re.fullmatch(r"byte ptr \[e\w\w \+ 5\], 0x80", i.op_str) for i in ins[:4]):
                 probs.append("spill: %x is not the VC6 pre-InsertInList hook (`test byte ptr [gr+5], 0x80`)" % at)
@@ -8937,12 +9022,12 @@ def _main(argv):
     odirs = [(fname,) + parse_order(x) for x in a.force if x.startswith(("order:", "hold:"))]   # T32 M4
     cdirs = [(fname,) + parse_scratch(x) for x in a.force if x.startswith("scratch:")]   # scratch picks
     xdirs = [(fname, parse_swap(x)) for x in a.force if x.startswith("swap:")]           # operand swaps (T35 M3a)
-    ddirs = [(fname,) + parse_dest(x) for x in a.force if x.startswith("dest:")]         # the tie's source (M3c)
     xdirs += [(fname,) + parse_fpreg(x) for x in a.force if x.startswith("fpreg:")]      # x87 stack / memory (M3b)
     xdirs += [(fname, parse_spill(x), "spill") for x in a.force if x.startswith("spill:")]   # keep a value in memory
     xdirs += [(fname, parse_spill(x, "unspill"), "unspill") for x in a.force if x.startswith("unspill:")]   # register
     xdirs += [(fname,) + parse_prio(x) for x in a.force if x.startswith("prio:")]       # Color's pop order
     xdirs += [(fname,) + parse_riscify(x) for x in a.force if x.startswith("riscify:")]  # 13.10 GetReg
+    xdirs += [(fname,) + parse_dest(x) for x in a.force if x.startswith("dest:")]        # two-address destination (M3c)
     pdirs = [(fname,) + parse_pad(x) + (None,) for x in a.force if x.startswith("pad:")]    # test only: a hole
     wdirs = [(fname,) + tuple(x[6:].split(",")) for x in a.force if x.startswith("sswap:")]  # two elements trade slots
     if any(len(w) != 3 for w in wdirs):
@@ -8960,7 +9045,7 @@ def _main(argv):
         xdirs += [(f[0], int(f[1]), "riscify", f[2]) for f in more.get("riscify", [])]
         pdirs += [(f[0], int(f[1], 0), int(f[2]), None) for f in more.get("pad", [])]
         wdirs += [tuple(f) for f in more.get("sswap", [])]
-        ddirs += [(f[0], int(f[1]), int(f[2])) for f in more.get("dest", [])]
+        xdirs += [(f[0], int(f[1]), "dest", f[2]) for f in more.get("dest", [])]
         ldirs += ["%s %s" % (k, " ".join(f)) for k in FLOW_KINDS + ("flowlog", "frame") for f in more.get(k, [])]
         kdirs += [(f[0], "corder", " < ".join(re.split(r" *< *", " ".join(f[1:])))) for f in more.get("corder", [])]
         kdirs += [(f[0], "cwidth", "%s %s" % (f[1], f[2])) for f in more.get("cwidth", [])]
@@ -8980,7 +9065,7 @@ def _main(argv):
             if len(f) not in (3, 4) or (len(f) == 4 and f[3] != "keep") or not re.fullmatch(r"t\d+(#\d+)?", f[1]):
                 sys.exit("c2force: %s: %r: want `scratch FUNC tN[#k] REG [keep]`" % (a.directives, " ".join(["scratch"] + f)))
             cdirs.append((f[0], f[1], " ".join(f[2:])))
-    if inl_changed and (dirs or sdirs or odirs or cdirs or kdirs or xdirs or wdirs or pdirs or ldirs or ddirs):
+    if inl_changed and (dirs or sdirs or odirs or cdirs or kdirs or xdirs or wdirs or pdirs or ldirs):
         # the given lines were named on a compile without the new inline lines: their names (temps, webs, lex
         # numbers, sites) belong to other IL. Dropped, and their kinds derived again on the compile with them
         print("# the inline derive changed the inline lines (now %d): the %d given line(s) of other kinds were named on "
@@ -8988,7 +9073,7 @@ def _main(argv):
                   len(INLINE_MORE),
                   len(dirs) + len(sdirs) + len(odirs) + len(cdirs) + len(kdirs) + len(xdirs) + len(wdirs) + len(pdirs) +
                   len(ldirs), ", ".join(k for k in asked if k != "inline" and k not in lacks) or "no kind"))
-        dirs, sdirs, odirs, cdirs, kdirs, xdirs, wdirs, pdirs, ldirs, ddirs = [], [], [], [], [], [], [], [], [], []
+        dirs, sdirs, odirs, cdirs, kdirs, xdirs, wdirs, pdirs, ldirs = [], [], [], [], [], [], [], [], []
         derive |= {k for k in asked if k != "inline" and k not in lacks and
                    (not a.target or k in TARGETS[a.target]["kinds"])}
     set_flow(ldirs, keep)
@@ -9364,8 +9449,7 @@ def _main(argv):
     JSON.update(kinds_ran=list(ran), skipped=list(SKIPPED))
     fl_real = [x for x in ldirs if not x.startswith("flowlog ")]
     ireal = list(INLINE_MORE)                       # the inline lines (given and derived): C2FORCE_MORE, file first
-    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not ddirs and not pdirs and \
-            not fl_real and \
+    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not fl_real and \
             not ireal and \
             a.asm_vs:
         L0 = tsweep.listing_instrs(asm0, fname)
@@ -9424,11 +9508,11 @@ def _main(argv):
     if any(len(d) == 2 for d in xdirs) and not c2trace.force_point("swap"):
         sys.exit("c2force: c2 %s has no operand-sort decision point in its build table (\"force\": \"swap\")" %
                  c2trace.c2build.name())
-    if ddirs and not c2trace.force_point("dest"):
-        sys.exit("c2force: c2 %s has no dest decision point in its build table (\"force\": \"dest\": 13.10 "
-                 "LoLegalizeTuple's flags read; the kind is new)" % c2trace.c2build.name())
-    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not ddirs and not pdirs and \
-            not ldirs and not ireal:
+    if any(is_dest(d) for d in xdirs) and not c2trace.force_point("dest"):
+        sys.exit("c2force: c2 %s has no two-address destination point in its build table (\"force\": \"dest\": cl "
+                 "13.10.3052 only)" % c2trace.c2build.name())
+    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not ldirs and \
+            not ireal:
         sys.exit("c2force: nothing to force (give --force reg:VAR=REG / slot:VAR=OFF / order:R:A<B or --directives)")
     if odirs and not c2trace.force_point("sched"):
         sys.exit("c2force: c2 %s has no schedule decision point in its build table (\"force\": \"sched\")" % c2trace.c2build.name())
@@ -9461,7 +9545,6 @@ def _main(argv):
             f.writelines("reg %s %s %s\n" % d for d in dirs)
             f.writelines(x + "\n" for x in slines + ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) +
                          colour_lines(kdirs) + pad_lines(pdirs) + swap_lines(xdirs) +
-                         ["dest %s %d %d" % d for d in ddirs] +
                          [x for x in ldirs if not x.startswith("flowlog ")])
             f.writelines(note_lines(notes))
         print("# directives written to %s" % a.write_directives)
@@ -9469,7 +9552,7 @@ def _main(argv):
     # the pad lines after the colours (the DLL's form: the resolved element; a refused OFF has no line, so the DLL
     # gets `pad FUNC @-1 N`, which it reports missing), then the swap lines (their index follows)
     plines = ["pad %s %s %d" % (f, (r[0] or "@-1"), n) for f, o, n, r in pdirs]
-    klines = colour_lines(kdirs) + plines + swap_lines(xdirs) + ["dest %s %d %d" % d for d in ddirs]
+    klines = colour_lines(kdirs) + plines + swap_lines(xdirs)
     progress("forced compile")
     SEARCH[0] = False                               # the result's own compile: a crash here ends the run
     if CRASHES:
@@ -9579,7 +9662,7 @@ def _main(argv):
         _swap_opnames()
         counts.update(report_swaps(xdirs, len(dirs) + len(sdirs) + len(cdirs) + len(odirs) + len(kdirs) + len(pdirs), swap_log(log1),
                                    echo, dead, fpreg_log(log1), fn0, fn1, spill_log(log1), prio_log(log1),
-                                   riscify_log(log1)))
+                                   riscify_log(log1), dest_log(log1)))
     fdead = Dead(cap)
     if fl_real:                                     # cross-block placement: after every other kind
         if not c2trace.force_point("flow"):
@@ -9687,6 +9770,7 @@ def _main(argv):
                                             ("spills", [d for d in xdirs if is_spill(d)]),
                                             ("priorities", [d for d in xdirs if is_prio(d)]),
                                             ("Riscify registers", [d for d in xdirs if is_riscify(d)]),
+                                            ("two-address destinations", [d for d in xdirs if is_dest(d)]),
                                             ("registers", dirs), ("slots", sdirs),
                                             ("colours", kdirs), ("scratch picks", cdirs), ("orders", odirs)) if on)
         if padded:
@@ -9697,7 +9781,7 @@ def _main(argv):
         elif b1_ == 0:
             print("# oracle: with these %s forced the code is the original's (bdiff 0): %s choice is the only "
                   "difference. Next: find the source edit that makes stock c2 choose them (rasim need/want, slotwant)."
-                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("priorities", "pop-order").replace("Riscify registers", "Riscify-register").replace("cross-block placements", "cross-block placement").replace("frame alignments", "frame-alignment").replace("inline decisions", "inline-decision")))
+                  % (what, what.replace("registers", "register").replace("slots", "slot").replace("orders", "issue-order").replace("scratch picks", "scratch-pick").replace("colours", "colour").replace("operand sorts", "operand-sort").replace("x87 stack choices", "x87 stack").replace("spills", "spill").replace("priorities", "pop-order").replace("Riscify registers", "Riscify-register").replace("two-address destinations", "two-address destination").replace("cross-block placements", "cross-block placement").replace("frame alignments", "frame-alignment").replace("inline decisions", "inline-decision")))
             if [x for x in fl_real if not x.startswith("frame ")]:
                 print("# the cross-block placements: `c2trace.py merges` says why each tail / head pair merged or not "
                       "(a register, a call target, the size rule), docs/c2/il_fg.md sections 7-8 the rules")

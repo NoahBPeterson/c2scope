@@ -1339,7 +1339,7 @@ Still open: 62 insertions on `sym40`.
   register (a coloured variable, or a temporary loaded from memory) takes that register; PEEP_GF_TIE gives it
   the first source's. RegAssign's preference field (sym +0x30) is set only for copies, so the tie must come
   from LoLinkRegs' link (RegAssignDsts reuses the register of a linked symbol it finds in RegMap). Which source
-  LoLinkRegs links is not read yet.
+  LoLinkRegs links: LoOkInstr's action word (c2force.md "The two-address destination").
 
 **update, round 14: flex parameters, restores at a compare, chain groups, frame slots** [C: MdmFlexParams
 10c59460, MscSWRestoreAtEndOfBlock 10ba1ef0, MscSWPrepRestoreAirlocks 10ba10b0, LoLinkRegs / LoSrcToLink
