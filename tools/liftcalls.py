@@ -6,7 +6,8 @@
                                  function's IL beside its code (ilcheck.py), then the pair's IL as one program (the
                                  caller's IL calling the callee's) beside the real code; prints what is not right
   liftcalls.py run --cpp [..]    the C++ of each function from the lifter, compiled: the caller's calling the original
-                                 callee, and the callee's called by the original caller
+                                 callee, and the callee's called by the original caller. `no C++` counts the functions
+                                 of a register convention no C++ declaration has
   liftcalls.py show NAME         one case: its code, its IL and the verdicts
   liftcalls.py list              the groups of cases, with how many of each
 
@@ -36,7 +37,16 @@ DBL = lambda n: "[esi+%d]" % (96 + 8 * n)             # +96  4 doubles
 OBJ, PE, PF = "[esi+128]", "[esi+132]", "[esi+136]"    # an object (its first dword a table: e f e f ..), &e, &f
 RES = lambda n=0: "[esi+%d]" % (192 + 4 * n)          # results go here; an object's members are its dwords 1..15
 CASES, GROUP, RETS = collections.OrderedDict(), {}, {}
-KNOWN = {}                                            # (filled below) name -> why it does not pass yet
+KNOWN = {                                             # name -> why it does not pass yet
+    "result xmm0 (a private convention)": "a result in xmm0 is not modelled: the lift reads a register nothing sets",
+    "second result in ecx": "a result in ecx beside eax is not modelled: the lift reads a register nothing sets",
+    "tail call of the caller itself": "nothing calls the caller, so nothing says that what the jump comes back with is a result",
+}
+KNOWN.update({k: "a jump through a pointer: only the function's own callers show how many arguments go along" for k in (
+    "a function pointer tail called", "virtual tail call, 1", "virtual tail call, 2", "virtual tail call, 3")})
+KNOWN["call; ret with a float result"] = "`jmp f` of an f that returns a float: st0 is not seen to be the result"
+KNOWN_CPP = {k + " / " + r: KNOWN[k] for k in ("result xmm0 (a private convention)", "second result in ecx") for r in "ce"}
+OWN = "registers no convention of C++ passes (the unit has a stand-in for the call, or a local for the register)"
 _G = [""]
 IN, UP = "push esi|mov esi, [esp+8]", "pop esi|ret"
 R32 = ("eax", "ecx", "edx", "ebx", "esi", "edi")
@@ -831,6 +841,155 @@ def run(names, jobs, d):
     return out
 
 
+# ---- the way back: IL -> C++ -> cl -> run ------------------------------------------------------------------------------
+_IMG = [None]
+
+
+def _unit(job):
+    """(worker) one function's C++ from the lifter. -> (its name, the text or None, why not)"""
+    img, row = job
+    import corpus, il2c_lift, w8_emit
+    if _IMG[0] is None:
+        _IMG[0] = w8_emit.Image(img)
+        _own_sweep(_IMG[0])
+    try:
+        t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
+        return row["sym"], t, OWN if _own(_IMG[0], lf) else None
+    except Exception as e:
+        return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:100])
+
+
+def _own(img, lf):
+    """Does the function, or one it calls, take arguments no calling convention of C++ can say: another register than ecx
+    and edx, edx without ecx, or a register beside stack arguments the caller cleans?"""
+    import callregs
+    for va in {lf.va} | {i.operands[0].imm & 0xFFFFFFFF for i in lf.ins if i.mnemonic in ("call", "jmp") and i.operands[0].type == 2}:
+        r = callregs.entry_reads(img, va)
+        if r - {"ecx", "edx"} or r == {"edx"} or r and lf.callee_reads(va)[0] and not lf.callee_pop(va):
+            return True
+    return False
+
+
+class Obj:
+    """a compiled unit, put into an emulator's memory at `base`: its names FUN_<va> and g_<va> that it does not define are
+    the original image's own addresses"""
+    HELP = {"_memcpy": bytes.fromhex("56578b7c240c8b7424108b4c241489f8f3a45f5ec3"), "__fltused": b"\0" * 4, "__allshr": bytes.fromhex("80f92073060fadd0d3fac38bc2c1fa1f80e11fd3f8c3"),
+            "_memset": bytes.fromhex("578b7c24088a44240c8b4c2410f3aa8b4424085fc3")}
+
+    def __init__(self, path, base):
+        d = open(path, "rb").read()
+        _m, ns, _t, sy, n, opt, _f = struct.unpack_from("<HHIIIHH", d)
+        names = d[sy + 18 * n:]
+        self.code, self.defs, self.names, where, self.missing = bytearray(), {}, {}, {}, set()
+        secs = [struct.unpack_from("<8sIIIIIIHHI", d, 20 + opt + 40 * q) for q in range(ns)]
+        for q, x in enumerate(secs):
+            if x[9] & 0xA00 or x[0].startswith((b".debug", b".drectve")):      # (a comment, removed by the linker)
+                continue
+            self.code += b"\xcc" * (-len(self.code) % 16)
+            where[q + 1] = len(self.code)
+            self.code += (d[x[4]:x[4] + x[3]] if x[4] else b"").ljust(x[3], b"\0")
+        syms, k = {}, 0
+        while k < n:
+            nm, v, sec, _ty, _c, aux = struct.unpack_from("<8sIhHBB", d, sy + 18 * k)
+            nm = names[struct.unpack("<I", nm[4:])[0]:].split(b"\0")[0] if nm[:4] == b"\0" * 4 else nm.rstrip(b"\0")
+            nm = nm.decode("latin-1")
+            f = re.search(r"(?:FUN|g|ga)_([0-9a-f]{8})", nm)
+            if sec > 0 and sec in where:
+                syms[k] = self.names[nm] = base + where[sec] + v
+                if f and "FUN_" in nm:
+                    self.defs[int(f[1], 16)] = syms[k]
+            elif sec == 0 and f:
+                syms[k] = int(f[1], 16)
+            elif sec == 0 and (nm in self.HELP or v):
+                self.code += b"\xcc" * (-len(self.code) % 16)
+                syms[k] = base + len(self.code)
+                self.code += self.HELP.get(nm, b"\0" * v)
+            elif sec == 0 and not nm.startswith("??_7"):             # (type_info's vtable: nothing runs it)
+                self.missing.add(nm)
+            k += 1 + aux
+        for q, x in enumerate(secs):
+            for e in range(x[7] if q + 1 in where else 0):
+                a, si, ty = struct.unpack_from("<IIH", d, x[5] + 10 * e)
+                at = where[q + 1] + a
+                add = struct.unpack_from("<I", self.code, at)[0]
+                to = syms.get(si, 0) + add - (base + at + 4 if ty == 0x14 else 0)     # (REL32, else DIR32)
+                struct.pack_into("<I", self.code, at, to & 0xFFFFFFFF)
+
+
+def cpp_runs(img, todo):
+    """(needs unicorn) todo: [(case, role, object file, {role: va}, ret)]. The recompiled function in the original's place,
+    the others as they are, beside the original. -> {"case / role": (verdict, why)}"""
+    A, UNIT, out = Machine(img), 0x50000000, {}
+    for name, role, path, at, ret in todo:
+        key, v = "%s / %s" % (name, role), ("right", "")
+        o = Obj(path, UNIT)
+        th = re.search(r'"lbench-thunk (\S+)"', open(path[:-4] + ".cpp").read())      # (an adjustor thunk cl makes itself)
+        o.defs.update({at[role]: a for n, a in o.names.items() if th and n.startswith(th[1])})
+        if at[role] not in o.defs or o.missing:
+            out[key] = ("cl error", "the object needs %s" % ", ".join(sorted(o.missing)) if o.missing else "no function of its name")
+            continue
+        B = Machine(img)                                             # (a new one: an old one keeps the code it translated)
+        B.uc.mem_map(UNIT, 0x20000)
+        off = at[role] - B.base
+        B.mem[off:off + 5] = b"\xe9" + struct.pack("<i", o.defs[at[role]] - at[role] - 5)
+        for seed in range(SEEDS):
+            mem, args = world(seed, (at["e"], at.get("f", at["e"])))
+            want = A.run(at["c"], mem, args, ret)
+            try:
+                B.uc.mem_write(UNIT, bytes(o.code))
+                got = B.run(at["c"], mem, args, ret)
+            except Exception as ex:
+                v = ("wrong", "the recompiled code fails: %s (seed %d)" % (ex, seed))
+                break
+            image = got[1][:off] + want[1][off:off + 5] + got[1][off + 5:]
+            for a, b, w in ((want[0], got[0], "p"), (want[1], image, "the image")):
+                q = _same(a, b)
+                if q is not None and v[0] == "right":
+                    v = ("wrong", "at %s+%d: %s, the C++'s %s (seed %d)" % (w, q, a[q:q + 4][::-1].hex(), b[q:q + 4][::-1].hex(), seed))
+            if v[0] == "right" and want[2] != got[2]:
+                v = ("wrong", "returns %x, the C++ %x (seed %d)" % (want[2], got[2], seed))
+            if v[0] != "right":
+                break
+        out[key] = v
+    return out
+
+
+def cpp(names, jobs, d):
+    """The cases through the whole lifter. -> {"case / role": (verdict, why)}: right / wrong / refused (no C++) / cl error"""
+    from concurrent.futures import ProcessPoolExecutor
+    py = liftforms.check_python()
+    if not py:
+        sys.exit("liftcalls: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
+    img, corp, where = build(names, d)
+    rows = [json.loads(l) for l in open(corp)][1:]
+    os.environ.setdefault("C2_BUILD", "14.00")
+    out, files, at, own = {}, [], {}, set()
+    with ProcessPoolExecutor(jobs) as ex:
+        for n, (sym, text, err) in enumerate(ex.map(_unit, [(img, r) for r in rows], chunksize=16)):
+            if text is not None and err:
+                own.add(sym)
+            if text is None:
+                out[sym] = ("refused", err)
+                continue
+            at["u%04d" % n] = sym
+            files.append(os.path.join(d, "u%04d.cpp" % n))
+            open(files[-1], "w").write(text)
+        for bad in ex.map(liftforms._compile, [(d, files[q:q + 60]) for q in range(0, len(files), 60)]):
+            out.update({at[stem]: ("cl error", e) for stem, e in bad.items()})
+    todo = []
+    for f in files:
+        sym = at[os.path.basename(f)[:-4]]
+        if sym not in out:
+            k, r = sym.rsplit(" / ", 1)
+            todo.append((k, r, f[:-4] + ".obj", where[k], RETS[k]))
+    tf, rf = os.path.join(d, "cpp.json"), os.path.join(d, "cppran.json")
+    json.dump(todo, open(tf, "w"))
+    subprocess.run([py, os.path.abspath(__file__), "_cpp", tf, "--keep", rf, "--image", img], check=True)
+    out.update({k: tuple(v) for k, v in json.load(open(rf)).items()})
+    out.update({k: ("no C++", OWN) for k in own if out[k][0] != "right"})
+    return out
+
+
 def verdict(r):
     """one case's: right when the pair is and every function's own run agrees"""
     if r["pair"][0] != "right":
@@ -839,6 +998,21 @@ def verdict(r):
         if v != "agrees" or m:
             return ("wrong" if v == "wrong" else "alone: " + v if v != "agrees" else "not all run", "%s: %s" % (role, m))
     return "right", ""
+
+
+def report_cpp(C, every):
+    n, bad = collections.Counter(), 0
+    for k in sorted(C):
+        v, m = C[k]
+        if k in KNOWN_CPP:
+            bad += v == "right"
+            v, m = ("right", "is in KNOWN_CPP: take it out") if v == "right" else ("known", KNOWN_CPP[k])
+        bad += v in ("wrong", "cl error")
+        n[v] += 1
+        if every or v not in ("right", "no C++"):
+            print("%-11s %-62s %s" % (v, k, m[:150]))
+    print("%d functions through C++ and back: %s" % (len(C), ", ".join("%d %s" % (c, k) for k, c in n.most_common())))
+    return 1 if bad else 0
 
 
 def main():
@@ -857,8 +1031,8 @@ def main():
             print("%4d  %s" % (n, g))
         print("%4d  cases, %d known not to pass" % (len(CASES), len(KNOWN)))
         return 0
-    if a.cmd == "_pairs":
-        json.dump(pair_runs(a.image, json.load(open(a.name))), open(a.keep, "w"))
+    if a.cmd in ("_pairs", "_cpp"):
+        json.dump((pair_runs if a.cmd == "_pairs" else cpp_runs)(a.image, json.load(open(a.name))), open(a.keep, "w"))
         return 0
     names = [n for n in CASES if (n == a.name if a.cmd == "show" else not a.only or re.search(a.only, n) or re.search(a.only, GROUP[n]))]
     if not names:
@@ -866,6 +1040,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="liftcalls-") as t:
         d = a.keep or t
         os.makedirs(d, exist_ok=True)
+        if a.cpp:
+            return report_cpp(cpp(names, a.jobs, d), a.all)
         R = run(names, a.jobs, d)
     if a.cmd == "show":
         r = R[names[0]]
