@@ -15,7 +15,7 @@ from unicorn import *
 from unicorn.x86_const import *
 import os
 IMG=os.environ.get('ILCHECK_IMAGE') or os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','spore-decomp','work','SporeApp.analysis.bin')
-M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7E000000,0x7E100000; RET=0x7D000000; TR=0x7C000000
+M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7D100000,0x7E100000; RET=0x7D000000; TR=0x7C000000
 MAXEV=int(400); MAXCALL=40; MAXSTEP=6000
 REGS=dict(eax=UC_X86_REG_EAX,ecx=UC_X86_REG_ECX,edx=UC_X86_REG_EDX,ebx=UC_X86_REG_EBX,esi=UC_X86_REG_ESI,edi=UC_X86_REG_EDI,ebp=UC_X86_REG_EBP)
 import unicorn
@@ -248,6 +248,10 @@ class Run:
         a=[s.src(t,x) for t in x['s'][1:]]; m=s.m
         F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else p if p!=p else IND,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
         if f in F: return F[f](*map(float,a))
+        if f=='iabs': return abs(sx(a[0],4))
+        if f in('log','log10','atan','sinh','cosh','tanh','pow','fmod'):
+            try: return getattr(math,f)(*map(float,a))
+            except (ValueError,OverflowError): raise Stop()
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
         if f=='fill32': m.wr(a[0]&M32,struct.pack('<I',a[1]&M32)*s.lim(a[2])); return a[0]
@@ -602,7 +606,7 @@ class Asm:
                     if lines is None and key not in o.get('helpers',()) and tg<HELPLO: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
                     nx=a+i[1]; uc.reg_write(UC_X86_REG_ESP,esp-4); mem.wr(esp-4,struct.pack('<I',nx)); uc.mem_write(esp-4,struct.pack('<I',nx))
                     s.native=nx
-                    try: uc.emu_start(tg,nx,count=3000)
+                    try: uc.emu_start(tg,nx,count=20000)
                     except UcError as e: raise NotJudged('a runtime helper fails')
                     finally: s.native=None
                     if uc.reg_read(UC_X86_REG_EIP)!=nx: raise NotJudged('a runtime helper does not return')
