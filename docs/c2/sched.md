@@ -222,7 +222,8 @@ X is one the original does not have: those are exactly the edges that block its 
 edges first, both nodes' text), whatever else differs. Backward edges that are breakable (rule 8) are listed apart
 (`breaks`: they do not hold the consumer). The memory edges the original's order keeps are listed in one line. Then
 the replay with the blocking edges cut: "they are the whole difference", or the first position where priority (or
-the lexical order) still differs; with no blocking edge, the difference is priority alone. What a blocking edge
+the lexical order) still differs; with no blocking edge, the difference is priority alone, and it prints the wanted
+order as the directive that forces it (`order FUNC R:L1<L2<...`; `c2force --minimize` shortens it). What a blocking edge
 means: memory, an alias the original's source did not have (an address-taken local, a store through a pointer the
 disambiguation cannot place: rule 4, `unalias:X` / `cut:X>Y` in the search); anti / output, a register reuse
 (allocation); true, a different value. Mount & Blade (13.10.3052), each found before by trial spellings: 0x479e20

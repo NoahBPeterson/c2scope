@@ -3701,6 +3701,13 @@ def schedwant_break_tests():
     check("schedwant auto: the moved store is found through our listing; wanted: the store (7) before push eax (9)",
           ("matched through our listing" in r, bool(w) and w.index("7") < w.index("9"), "(= traced)" in r),
           (True, True, True))
+    # --dagdiff: no edge blocks the wanted order, so no DAG perturbation is needed: it says so and prints the order
+    # chain as the directive (`order FUNC R:...`) instead of leaving "0 of N perturbations" as the last word
+    r = subprocess.run(sw + ["--asm-vs", os.path.join(d, "moved.s"), "--from-keep", kd, "--dagdiff"],
+                       capture_output=True, text=True, cwd=HERE).stdout
+    check("schedwant --dagdiff: no edge blocks it (priority only), the order chain printed as a directive",
+          (bool(re.search(r"no edge of ours blocks", r)),
+           bool(re.search(r"^\s+order \?take2@Table@@QAEXHH@Z 0 (\d+ < )+\d+$", r, re.M))), (True, True))
 
 
 schedwant_break_tests()

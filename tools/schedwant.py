@@ -993,7 +993,7 @@ def analyse(reg, want, a):
                 print("     %s > %s: %s, %d" % (reg.name(e[0]), reg.name(e[1]) if e[1] in reg.N else "exit", etype(e[3]), e[2]))
 
 
-def dagdiff(reg, want, say=print):
+def dagdiff(reg, want, name=None, region=None, say=print):
     """Our DAG against the original's order (--dagdiff). The original issues `want`; every edge of ours from X to Y
     where the original issues Y before X is an edge the original's DAG does not have (its order is a topological order
     of its own DAG), so these are exactly the edges that block its order, whatever else differs: a memory edge is an
@@ -1030,6 +1030,11 @@ def dagdiff(reg, want, say=print):
         say("   no edge of ours blocks the original's order: the difference is priority or the lexical order%s" % (
             "" if p >= len(want) else " (replay first differs at position %d: %s, the original %s)" % (
                 p, reg.name(o[p]), reg.name(want[p])) if p < len(o) else ""))
+        if name is not None and region is not None and p < len(want):
+            # want is a topological order of our DAG (no edge points backwards), so an order chain holds every pair
+            say("   priority only: no DAG change is needed; force it with")
+            say("     order %s %d %s" % (name, region, " < ".join(str(L(t)) for t in want)))
+            say("     (c2force --minimize shortens it)")
         return block
     if reg.replay(reg.edges)[0] != reg.order:
         say("   (the replay of our DAG differs from the trace: the verdict below is the model's)")
@@ -1414,7 +1419,7 @@ def main_ppc(a, funcs, ours, ppcalign):
             print("   %3d ht %2d ns %d %-4s %6x  %s" % (n["lex"], n["ht"], n["ns"], c2sched.flags(n["fl"]), n["prio"],
                                                     c2sched.short(txt.get(t, "?"))))
         if a.dagdiff:
-            dagdiff(reg, want)
+            dagdiff(reg, want, name=name, region=k)
         else:
             analyse(reg, want, a)
     print("# %d regions with 2+ instructions: %d in the original's order, %d differ%s, %d abstained%s" % (
@@ -1562,7 +1567,7 @@ def main(argv):
                 print("   %3d ht %2d ns %d %-4s %6x  %s" % (n["lex"], n["ht"], n["ns"], c2sched.flags(n["fl"]), n["prio"],
                                                         c2sched.short(txt.get(t, "?"))))
             if a.dagdiff:
-                dagdiff(reg, want)
+                dagdiff(reg, want, name=name, region=k)
             else:
                 analyse(reg, want, a)
     if not a.want_lex:
