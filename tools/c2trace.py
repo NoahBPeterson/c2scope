@@ -1143,6 +1143,7 @@ static void foload(char *line, int n);        /* c2force schedule (T32 M4), belo
 static void fcload(char *line, int n);        /* c2force scratch picks, below */
 static void fkload(char *line, int n);        /* c2force colour order / width, below */
 static void fwload(char *line, int n);        /* c2force operand swaps (T35 M3a), below */
+static void fdload(char *line, int n);        /* c2force the two-address tie's source (T35 M3c), below */
 static void ffload(char *line, int n);        /* c2force x87 stack or memory (T35 M3b), below */
 static void fbload(char *line, int n);        /* c2force spill, below */
 static void prload(char *line, int n);        /* c2force prio, below */
@@ -1215,6 +1216,7 @@ static void fload(void) {
         if (!strcmp(kw, "order") || !strcmp(kw, "hold")) { foload(line, nfdir); nfdir++; continue; }  /* T32 M4 */
         if (!strcmp(kw, "scratch")) { fcload(line, nfdir); nfdir++; continue; }  /* scratch picks */
         if (!strcmp(kw, "swap")) { fwload(line, nfdir); nfdir++; continue; }  /* operand swaps (T35 M3a) */
+        if (!strcmp(kw, "dest")) { fdload(line, nfdir); nfdir++; continue; }  /* the two-address tie's source (T35 M3c) */
         if (!strcmp(kw, "fpreg")) { ffload(line, nfdir); nfdir++; continue; }  /* x87 stack / memory (T35 M3b) */
         if (!strcmp(kw, "spill") || !strcmp(kw, "unspill") || !strcmp(kw, "recalc") || !strcmp(kw, "recalcload") ||
             !strcmp(kw, "ncollog")) { fbload(line, nfdir); nfdir++; continue; }  /* memory / register / rebuilt (NColor) */
@@ -2723,12 +2725,27 @@ static void force_pick(Regs *r, DWORD *stk) {
 #define MAXFW 512
 typedef struct { int n; char func[FNMAX]; int k; int seen; } FWDir;
 static FWDir fwdir[MAXFW]; static int nfwdir;
-static int FWHOOKID = -1, FWHOOK = -1, fwcount = -1, FWPREID = -1, FWPRE = -1, fwmark; static DWORD FWFPCLS = 0x4000;
+static int FWHOOKID = -1, FWHOOK = -1, FWPREID = -1, FWPRE = -1, fwmark; static DWORD FWFPCLS = 0x4000;
 static FLoc fwtup;
 static int FWLIST = 0x28, FWNEXT = 0, FWW = 0x10;   /* the node's operand list, a leaf's next and its weight word; 17.00
                                                      * (`fwl17 1`): +0x30, +4, +0x18, the list in eax, not stored yet */
 static int FW17 = 0;
-static char fwfunc[1024];
+/* each sort-capable function's cumulative sort count: a function lowered more than once (inlined copies beside the
+ * out-of-line body) has its sorts numbered across all its occurrences, as symkeys.py's sort_ordinals numbers the
+ * log's events (the old single fwcount reset whenever another function's sort ran in between, so a derived K landed
+ * in the first occurrence and never reached the emitted one: M&B 0x524420's `add ebp, eax`) */
+typedef struct { char func[FNMAX]; int count; } FWCnt;
+static FWCnt fwcnt[2048]; static int nfwcnt;
+static int fw_count(const char *fn) {
+    int i;
+    for (i = 0; i < nfwcnt; i++)
+        if (!strcmp(fwcnt[i].func, fn)) return fwcnt[i].count++;
+    if (nfwcnt < (int)(sizeof fwcnt / sizeof fwcnt[0])) {
+        strcpy(fwcnt[nfwcnt].func, fn);
+        return fwcnt[nfwcnt++].count++;
+    }
+    return 0;                                     /* table full: such a function's sorts number from 0 again */
+}
 static void fwload(char *line, int n) {           /* swap FUNC K */
     char fn[FNMAX], *h; int k; FWDir *d;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
@@ -2740,14 +2757,13 @@ static void fwload(char *line, int n) {           /* swap FUNC K */
     out("# c2force %d directive swap %s %d\n", n, d->func, d->k);
 }
 static void force_swap(Regs *r, DWORD *stk) {
-    char fn[1024]; int i, nops = 0, fp; DWORD tup, a, b, c, x, op;
+    char fn[1024]; int i, nops = 0, fp, fwcount; DWORD tup, a, b, c, x, op;
     if (FWPRE >= 0) {                              /* the point is shared: only a node the sort path marked */
         if (!fwmark) return;
         fwmark = 0;
     }
     if (!nfwdir || !fcurname(fn, sizeof fn)) return;
-    if (strcmp(fn, fwfunc)) { strcpy(fwfunc, fn); fwcount = -1; }
-    fwcount++;
+    fwcount = fw_count(fn);
     out("# c2force sort %s %d op %x\n", fn, fwcount, rd(*flocp(&fwtup, r, stk) + LOP) & 0xffff);
     for (i = 0; i < nfwdir; i++) {
         FWDir *d = &fwdir[i];
@@ -2772,6 +2788,76 @@ static void force_swap(Regs *r, DWORD *stk) {
                                * later passes take it (without this M&B 0x5094a0's `[esi+eax+0xa4]` lost its +0xa4) */
                 DWORD w = rd(a + FWW); *(DWORD *)(a + FWW) = rd(b + FWW); *(DWORD *)(b + FWW) = w;
             }
+        }
+    }
+}
+
+/* c2force dest (T35 M3c, docs/c2/c2force.md "The two-address destination"): which source the tie merges into
+ * the destination. The choice is not the IL's operand order (a `swap` upstream is erased) and not the flags word
+ * of LoLegalTupleDstSrcs (rewriting it changes nothing: by LoLegalizeTuple the tie source is already the one
+ * Lower's preparation materialised - for M&B 0x524420's add, a copy `t728` of the conversion result). It is the
+ * tie itself: LoLinkRegs routes a REG-temp destination to LoLinkTmpregs, whose walk stamps `LoSrcToLink`'s
+ * returned leaf with the destination's +0x1c tag, and the allocator colours the merged web. The hook is right
+ * where LoLinkTmpregs' call to LoSrcToLink returns (`test eax, eax`), so the hook fires for the tie's call only
+ * (the walk's own calls return elsewhere); eax is the chosen leaf, ecx the tuple. Directive `dest FUNC K N`: at
+ * the K-th tie of FUNC (counted per function across the whole compile, as the sorts are), return source N of the
+ * tuple instead: the walk then stamps that source, and the destination takes its register. The original's
+ * choice when its source tied the variable (M&B 0x524420's `add ebp, eax`). Legality (to be built out): the
+ * chosen source's value must die at the tie - a live source's later references keep the old tag and the code
+ * comes out wrong. The cfg:
+ *     fdest <hook id> */
+#define MAXFD 64
+typedef struct { int n; char func[FNMAX]; int k; int nsrc; } FDDir;
+static FDDir fddir[MAXFD]; static int nfddest;
+static int FDHOOKID = -1, FDHOOK = -1;
+typedef struct { char func[FNMAX]; int count; } FDTab;
+static FDTab fdtab[2048]; static int nfdtab;
+static int fd_count(const char *fn) {
+    int i;
+    for (i = 0; i < nfdtab; i++)
+        if (!strcmp(fdtab[i].func, fn)) return fdtab[i].count++;
+    if (nfdtab < (int)(sizeof fdtab / sizeof fdtab[0])) {
+        strcpy(fdtab[nfdtab].func, fn);
+        return fdtab[nfdtab++].count++;
+    }
+    return 0;                                     /* table full: such a function's ties number from 0 again */
+}
+static void fdload(char *line, int n) {           /* dest FUNC K N */
+    char fn[FNMAX], *h; int k, ns; FDDir *d;
+    for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
+        if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
+    if (nfddest >= MAXFD || sscanf(line, "dest %1023s %d %d", fn, &k, &ns) != 3 || k < 0 || (ns != 1 && ns != 2)) {
+        out("# c2force %d bad\n", n); return;
+    }
+    d = &fddir[nfddest++];
+    memset(d, 0, sizeof *d);
+    d->n = n; strcpy(d->func, fn); d->k = k; d->nsrc = ns;
+    out("# c2force %d directive dest %s %d %d\n", n, d->func, d->k, d->nsrc);
+}
+static void force_dest(Regs *r, DWORD *stk) {
+    char fn[1024]; int i, dcount, n; DWORD tup, leaf, want;
+    (void)stk;
+    if (!nfddest || FDHOOK < 0 || !fcurname(fn, sizeof fn)) return;
+    tup = r->ecx;                                 /* LoSrcToLink preserved it: the tuple being tied */
+    dcount = fd_count(fn);
+    leaf = r->eax;                                /* the leaf LoSrcToLink chose (the prepared tie source) */
+    out("# c2force destcand %s %d op %x line %d leaf %x tag %x def %x\n", fn, dcount, rd(tup + 4),
+        (int)(rd(tup + LLINE) & 0xffff), leaf, rd(leaf + 0x1c), rd(rd(leaf + 0x18) + 0x14));
+    for (i = 0; i < nfddest; i++) {
+        FDDir *d = &fddir[i];
+        if (d->k != dcount || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
+        want = rd(tup + LSRC);
+        for (n = 1; want && n < d->nsrc; n++) want = rd(want);
+        if (!want) {
+            out("# c2force %d refused dest %s %d %d: the tuple has fewer sources\n", d->n, fn, d->k, d->nsrc);
+        } else if (want == leaf) {
+            out("# c2force %d same dest %s %d %d (that source is the tie's already)\n", d->n, fn, d->k, d->nsrc);
+        } else {
+            r->eax = want;                        /* the walk stamps this leaf; the displaced test and store
+                                                   * re-run with it, and LoSrcToLink returns it */
+            out("# c2force %d applied dest %s %d %d leaf %x tag %x -> leaf %x tag %x def %x\n",
+                d->n, fn, d->k, d->nsrc, leaf, rd(leaf + 0x1c), want, rd(want + 0x1c),
+                rd(rd(want + 0x18) + 0x14));
         }
     }
 }
@@ -6426,6 +6512,7 @@ static void __cdecl on_entry_(int i, Regs *r) {
         return;
     }
     if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
+    if (i == FDHOOK) { force_dest(r, stk); return; }   /* c2force the two-address tie's source (T35 M3c) */
     if (i == FWPRE) { fwmark = 1; return; }
     if (cvpoint[i]) { if (cvpoint[i] == 4) force_convend17(); else if (cvpoint[i] == 3) force_conv17(r); else if (cvpoint[i] == 2) force_convend(); else force_conv(r, stk); return; }   /* T41 */
     if (sppoint[i]) { if (sppoint[i] == 1) force_speed(r, stk); else force_speednc(sppoint[i] - 1); return; }   /* size or speed */
@@ -6726,6 +6813,11 @@ static void points(void) {
         for (i = 0; i < nhooks; i++) if (hooks[i].id == FBHOOKID) FBHOOK = i;
         out("# c2force spillpoint %d\n", FBHOOK);
     }
+    if (FDHOOKID >= 0) {                                /* c2force dest: LoLegalizeTuple's flags read */
+        for (i = 0; i < nhooks; i++) if (hooks[i].id == FDHOOKID) FDHOOK = i;
+        if (FDHOOK < 0) FDHOOKID = -1;
+        out("# c2force destpoint %d\n", FDHOOK);
+    }
     {                                                   /* c2force inline decisions: all four points or none */
         int pts = 0;
         for (i = 0; i < nhooks; i++) if (inpt[i]) pts |= 1 << inpt[i];
@@ -6964,6 +7056,8 @@ static void install(BYTE *base) {
         } else if (!strcmp(a, "fswap")) {          /* c2force operand swaps (T35 M3a): the sort's return point */
             char l1[32];
             if (!(sscanf(line, "fswap %d %31s %d %lx", &FWHOOKID, l1, &FWPREID, &FWFPCLS) == 4 && floc(l1, &fwtup))) FWHOOKID = -1;
+        } else if (!strcmp(a, "fdest")) {          /* c2force dest (T35 M3c): LoLinkTmpregs' call return */
+            if (!(sscanf(line, "fdest %d", &FDHOOKID) == 1)) FDHOOKID = -1;
         } else if (!strcmp(a, "ffp")) {            /* c2force x87 stack or memory (T35 M3b) */
             char l1[32];
             char l2[32]; unsigned long cb; int nf = sscanf(line, "ffp %d %31s %31s %lx", &FFHOOKID, l1, l2, &cb);
@@ -7991,6 +8085,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             if h.get("fswap"):                  # c2force operand swaps (T35 M3a): where the sorted node is
                 f.write("fswap %d %s %d %s\n" % (k, h["fswap"]["tup"], k + 1 if h["fswap"].get("pre") else -1,
                                                 h["fswap"].get("fpcls", "4000")))
+            if h.get("fdest"):                  # c2force dest (T35 M3c): the tie's return address
+                f.write("fdest %d\n" % k)
             if h.get("fscratch"):               # c2force scratch picks: force_scratch's locations and globals
                 f.write("fscratch %d %s\n" % (k, " ".join(h["fscratch"][x] for x in SCRATCH_KEYS)))
             if h.get("fsched"):                 # c2force schedule (T32 M4): the pick hook, the region hook (next)
@@ -8208,6 +8304,13 @@ def force_hooks(img, hooks, fhooks, ff):
             wh = parse_hook(img, wp["at"])
             wh["fswap"] = wp
             fhooks = fhooks + [wh] + ([parse_hook(img, wp["pre"])] if wp.get("pre") else [])
+    dp = force_point("dest")        # T35 M3c: LoSrcToLink's return at the tie's call; only with a dest line
+    if dp and re.search(r"(?m)^\s*dest\s", open(ff, errors="replace").read()):
+        if [h for h in hooks if h.get("va") is not None and abs(h["va"] - int(dp["at"], 16)) < 5]:
+            print("c2force: the dest point %s overlaps a traced hook; dest directives are off in this compile"
+                  % dp["at"], file=sys.stderr)
+        else:
+            fhooks = fhooks + [dict(parse_hook(img, dp["at"]), fdest=dp)]
     lp = force_point("flow")        # cross-block placement: the flow optimiser's points (docs/c2/c2force.md "Flow")
     if lp:
         for nm, pt in FLOW_POINTS:

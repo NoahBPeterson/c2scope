@@ -4428,6 +4428,16 @@ def parse_swap(text):
     return int(m.group(1))
 
 
+def parse_dest(text):
+    """dest:K:N -> (K, N): the K-th two-address candidate's source N is the tie's (docs/c2/c2force.md "The
+    two-address destination"); the candidates are counted in the trace log (`# c2force destcand`)."""
+    m = re.fullmatch(r"dest:(\d+):([12])", text)
+    if not m:
+        sys.exit("c2force: --force %r: want dest:K:N (K: the function's K-th two-address candidate, N 1|2 the "
+                 "source to tie; `# c2force destcand` lines list them)" % text)
+    return int(m.group(1)), int(m.group(2))
+
+
 def swap_log(log):
     """{directive index: [event]} from the swap `# c2force` lines."""
     ev = collections.defaultdict(list)
@@ -8910,7 +8920,7 @@ def _main(argv):
     wants = [parse_force(x) for x in a.force if not x.startswith(("slot:", "order:", "hold:", "scratch:", "corder:", "cwidth:",
                                                                   "swap:", "fpreg:", "spill:", "unspill:", "pad:", "sswap:", "prio:", "riscify:",
                                                                   "csplit:", "cjoin:", "flowlog:", "inline:", "inlinelog:",
-                                                                  "frame:") +
+                                                                  "dest:", "frame:") +
                                                                  tuple(k + ":" for k in FLOW_KINDS))]
     # cross-block placement (docs/c2/c2force.md "Flow"): whole lines, applied to every compile of the run (C2FORCE_MORE)
     ldirs = [parse_flow(x, fname) for x in a.force if x.split(":")[0] in FLOW_KINDS]
@@ -8923,6 +8933,7 @@ def _main(argv):
     odirs = [(fname,) + parse_order(x) for x in a.force if x.startswith(("order:", "hold:"))]   # T32 M4
     cdirs = [(fname,) + parse_scratch(x) for x in a.force if x.startswith("scratch:")]   # scratch picks
     xdirs = [(fname, parse_swap(x)) for x in a.force if x.startswith("swap:")]           # operand swaps (T35 M3a)
+    ddirs = [(fname,) + parse_dest(x) for x in a.force if x.startswith("dest:")]         # the tie's source (M3c)
     xdirs += [(fname,) + parse_fpreg(x) for x in a.force if x.startswith("fpreg:")]      # x87 stack / memory (M3b)
     xdirs += [(fname, parse_spill(x), "spill") for x in a.force if x.startswith("spill:")]   # keep a value in memory
     xdirs += [(fname, parse_spill(x, "unspill"), "unspill") for x in a.force if x.startswith("unspill:")]   # register
@@ -8964,7 +8975,7 @@ def _main(argv):
             if len(f) not in (3, 4) or (len(f) == 4 and f[3] != "keep") or not re.fullmatch(r"t\d+(#\d+)?", f[1]):
                 sys.exit("c2force: %s: %r: want `scratch FUNC tN[#k] REG [keep]`" % (a.directives, " ".join(["scratch"] + f)))
             cdirs.append((f[0], f[1], " ".join(f[2:])))
-    if inl_changed and (dirs or sdirs or odirs or cdirs or kdirs or xdirs or wdirs or pdirs or ldirs):
+    if inl_changed and (dirs or sdirs or odirs or cdirs or kdirs or xdirs or wdirs or pdirs or ldirs or ddirs):
         # the given lines were named on a compile without the new inline lines: their names (temps, webs, lex
         # numbers, sites) belong to other IL. Dropped, and their kinds derived again on the compile with them
         print("# the inline derive changed the inline lines (now %d): the %d given line(s) of other kinds were named on "
@@ -8972,7 +8983,7 @@ def _main(argv):
                   len(INLINE_MORE),
                   len(dirs) + len(sdirs) + len(odirs) + len(cdirs) + len(kdirs) + len(xdirs) + len(wdirs) + len(pdirs) +
                   len(ldirs), ", ".join(k for k in asked if k != "inline" and k not in lacks) or "no kind"))
-        dirs, sdirs, odirs, cdirs, kdirs, xdirs, wdirs, pdirs, ldirs = [], [], [], [], [], [], [], [], []
+        dirs, sdirs, odirs, cdirs, kdirs, xdirs, wdirs, pdirs, ldirs, ddirs = [], [], [], [], [], [], [], [], [], []
         derive |= {k for k in asked if k != "inline" and k not in lacks and
                    (not a.target or k in TARGETS[a.target]["kinds"])}
     set_flow(ldirs, keep)
@@ -9348,7 +9359,8 @@ def _main(argv):
     JSON.update(kinds_ran=list(ran), skipped=list(SKIPPED))
     fl_real = [x for x in ldirs if not x.startswith("flowlog ")]
     ireal = list(INLINE_MORE)                       # the inline lines (given and derived): C2FORCE_MORE, file first
-    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not fl_real and \
+    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not ddirs and not pdirs and \
+            not fl_real and \
             not ireal and \
             a.asm_vs:
         L0 = tsweep.listing_instrs(asm0, fname)
@@ -9407,8 +9419,11 @@ def _main(argv):
     if any(len(d) == 2 for d in xdirs) and not c2trace.force_point("swap"):
         sys.exit("c2force: c2 %s has no operand-sort decision point in its build table (\"force\": \"swap\")" %
                  c2trace.c2build.name())
-    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not pdirs and not ldirs and \
-            not ireal:
+    if ddirs and not c2trace.force_point("dest"):
+        sys.exit("c2force: c2 %s has no dest decision point in its build table (\"force\": \"dest\": 13.10 "
+                 "LoLegalizeTuple's flags read; the kind is new)" % c2trace.c2build.name())
+    if not dirs and not sdirs and not odirs and not cdirs and not kdirs and not xdirs and not ddirs and not pdirs and \
+            not ldirs and not ireal:
         sys.exit("c2force: nothing to force (give --force reg:VAR=REG / slot:VAR=OFF / order:R:A<B or --directives)")
     if odirs and not c2trace.force_point("sched"):
         sys.exit("c2force: c2 %s has no schedule decision point in its build table (\"force\": \"sched\")" % c2trace.c2build.name())
@@ -9441,6 +9456,7 @@ def _main(argv):
             f.writelines("reg %s %s %s\n" % d for d in dirs)
             f.writelines(x + "\n" for x in slines + ["scratch %s %s %s" % d for d in cdirs] + order_lines(odirs) +
                          colour_lines(kdirs) + pad_lines(pdirs) + swap_lines(xdirs) +
+                         ["dest %s %d %d" % d for d in ddirs] +
                          [x for x in ldirs if not x.startswith("flowlog ")])
             f.writelines(note_lines(notes))
         print("# directives written to %s" % a.write_directives)
@@ -9448,7 +9464,7 @@ def _main(argv):
     # the pad lines after the colours (the DLL's form: the resolved element; a refused OFF has no line, so the DLL
     # gets `pad FUNC @-1 N`, which it reports missing), then the swap lines (their index follows)
     plines = ["pad %s %s %d" % (f, (r[0] or "@-1"), n) for f, o, n, r in pdirs]
-    klines = colour_lines(kdirs) + plines + swap_lines(xdirs)
+    klines = colour_lines(kdirs) + plines + swap_lines(xdirs) + ["dest %s %d %d" % d for d in ddirs]
     progress("forced compile")
     SEARCH[0] = False                               # the result's own compile: a crash here ends the run
     if CRASHES:

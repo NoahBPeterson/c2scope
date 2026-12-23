@@ -1428,7 +1428,12 @@ operand of `fmul` / `fadd` (`fld [p+4]; fmul [q+8]` against `fld [q+8]; fmul [p+
 table 10770140 indexed by op - 0x278) sends exactly OPADD, OPMUL, OPAND, OPOR, OPXOR, OPEQ and OPNE to the sort; the
 weight is a heuristic over keys and shapes, so either order of two operands is one c2 makes for another source.
 `swap FUNC K` puts the first two operands of FUNC's K-th sort (0-based, all OptFuncExpr passes, the order of
-symkeys.py's `sort` events) the other way round. Pass 1's order is re-sorted in pass 2, so the swap that counts is
+symkeys.py's `sort` events) the other way round. K is the sort's ordinal among **all of the function's sorts of the
+whole compile** (every pass, and every time c2 sorts the function: a function c2 sorts several times has its sorts
+numbered across all of that, as `symkeys.sort_ordinals` numbers the log's events), so a K read off one listing stays
+valid when another function's sorts run in between (the counter used to reset whenever the sorted function's name
+changed, and a derived K then landed in an earlier occurrence and never reached the sort the listing showed:
+M&B 0x524420's `add ebp, eax`). Pass 1's order is re-sorted in pass 2, so the swap that counts is
 the pass-2 sort's. `symkeys.py sites`, `symkeys.py events` and opsites (`sites --asm-vs`) print every sort's K as
 `swap` takes it (`K  311 pass 2 line ...`; `symkeys.sort_ordinals`, the numbering the derive uses): read K off the
 row, never count rows (section "Mount & Blade F17" below).
