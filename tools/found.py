@@ -54,7 +54,7 @@ def found(t):
         return 'struct il2c_I { int m0; int m1; il2c_I(int a0, int a1) : m0(a0), m1(a1) {} };\n'+s
     return None
 IND=lambda l:len(l)-len(l.lstrip())
-DECL=re.compile(r'^    ((?:unsigned )?(?:int|float|char|short|double|__m128|__int64)) (x\d+|y\d+|v_l\w+)((?:\[\d+\])*);$')
+DECL=re.compile(r'^    ((?:unsigned )?(?:int|float|char|short|double|__m128[id]?|__m64|__int64)) (x\d+|y\d+|v_l\w+)((?:\[\d+\])*);$')
 
 
 def inner(t, pat='x|v_l|y'):

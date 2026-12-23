@@ -9,7 +9,7 @@
   liftforms.py show NAME         one case: its instructions, its IL and the verdict
   liftforms.py list [--c2dll F]  the instruction names in c2.dll's own table, each covered / left out (why) / MISSING
 
-A form is an instruction with the kinds of its operands (r8 r8h r16 r32 m8..m80 i, sti, xmm; r8h: ah bh ch dh). An
+A form is an instruction with the kinds of its operands (r8 r8h r16 r32 m8..m128 i, sti, xmm, mm; r8h: ah bh ch dh). An
 instruction that sets flags is also tried with every condition cl reads after it, as a jump and as a setcc.
 
 The cases are single instructions between plain loads and stores, so they test what the lifter knows about each
@@ -301,6 +301,162 @@ def build_cases():
     for op in "movlps movhps".split():
         case("%s xmm,m64" % op, "%s xmm0, qword ptr [edx+24]" % op, p1, pz)
         case("%s m64,xmm" % op, "%s qword ptr [edx+48], xmm0" % op, p1, "")
+    simd_cases()
+
+
+def simd_cases():
+    """MMX, packed double and packed integer SSE2. Every instruction with a register and a memory source."""
+    # 32 bytes at p, 16 more at p+48..63; the result at p+32
+    pi = "mov edx, [esp+4]|movdqu xmm0, [edx]|movdqu xmm1, [edx+16]"
+    zi = "movdqu [edx+32], xmm0"
+    mi = "mov edx, [esp+4]|movq mm0, qword ptr [edx]|movq mm1, qword ptr [edx+8]"
+    qi = "movq qword ptr [edx+32], mm0|emms"
+    pd = "mov edx, [esp+4]|movupd xmm0, [edx]|movupd xmm1, [edx+16]"
+    zd = "movupd [edx+32], xmm0"
+    ps = "mov edx, [esp+4]|movups xmm0, [edx]|movups xmm1, [edx+16]"
+    zs = "movups [edx+32], xmm0"
+
+    def aligned(name, body, setup, out):
+        """the case in a frame cl aligns for a vector, whose 16 bytes are at esp"""
+        case(name, body, "push ebp|mov ebp, esp|and esp, -16|sub esp, 16|" + setup.replace("[esp+4]", "[ebp+8]"),
+             out + "|mov esp, ebp|pop ebp")
+    both = "paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw paddusb paddusw psubsb psubsw psubusb psubusw pand " \
+        "pandn por pxor pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd pmaddwd pmulhw pmullw pmulhuw pmuludq pavgb pavgw " \
+        "psadbw pmaxsw pmaxub pminsw pminub packsswb packssdw packuswb punpckhbw punpckhwd punpckhdq punpcklbw punpcklwd " \
+        "punpckldq".split()
+    shifts = "psllw pslld psllq psraw psrad psrlw psrld psrlq".split()
+    for op in both + shifts + ["punpcklqdq", "punpckhqdq"]:
+        cnt = "|pand xmm1, xmm2" if op in shifts else ""               # (a count above the width as well: 0..31)
+        s_ = pi + ("|mov eax, 31|movd xmm2, eax" if cnt else "")
+        case("%s xmm,xmm" % op, (cnt[1:] + "|" if cnt else "") + "%s xmm0, xmm1" % op, s_, zi)
+        aligned("%s xmm,m128" % op, (cnt[1:] + "|" if cnt else "") + "movdqa [esp], xmm1|%s xmm0, [esp]" % op, s_, zi)
+    for op in both + shifts:
+        cnt = "pand mm1, mm2|" if op in shifts else ""
+        s_ = mi + ("|mov eax, 31|movd mm2, eax" if cnt else "")
+        case("%s mm,mm" % op, cnt + "%s mm0, mm1" % op, s_, qi)
+        case("%s mm,m64" % op, "%s mm0, %s ptr [edx+16]" % (op, "dword" if op.startswith("punpckl") else "qword"), mi, qi)
+    for op in shifts:
+        for n in ("1", "7", "15", "40"):
+            case("%s xmm,%s" % (op, n), "%s xmm0, %s" % (op, n), pi, zi)
+            case("%s mm,%s" % (op, n), "%s mm0, %s" % (op, n), mi, qi)
+    for op in ("pslldq", "psrldq"):
+        for n in ("1", "4", "8", "15", "16"):
+            case("%s xmm,%s" % (op, n), "%s xmm0, %s" % (op, n), pi, zi)
+    for op in "pxor pandn psubd pcmpeqb pcmpeqw pcmpeqd pcmpgtd por pand".split():      # a register with itself
+        case("%s xmm,same" % op, "%s xmm0, xmm0" % op, pi, zi)
+        case("%s mm,same" % op, "%s mm0, mm0" % op, mi, qi)
+    case("pcmpeqd xmm,same (unset)", "pcmpeqd xmm3, xmm3|psrld xmm3, 1|pand xmm0, xmm3", pi, zi)
+    case("pxor mm,same (unset)", "pxor mm3, mm3|punpcklbw mm0, mm3", mi, qi)
+    for i in ("0", "55h", "0e4h", "1bh", "4eh"):
+        for op in "pshufd pshuflw pshufhw".split():
+            case("%s xmm,xmm,%s" % (op, i), "%s xmm0, xmm1, %s" % (op, i), pi, zi)
+        aligned("pshufd xmm,m128,%s" % i, "movdqa [esp], xmm1|pshufd xmm0, [esp], %s" % i, pi, zi)
+        case("pshufw mm,mm,%s" % i, "pshufw mm0, mm1, %s" % i, mi, qi)
+        case("pshufw mm,m64,%s" % i, "pshufw mm0, qword ptr [edx+16], %s" % i, mi, qi)
+    for n in ("0", "1", "3"):
+        case("pextrw r32,xmm,%s" % n, "pextrw eax, xmm0, %s|mov [edx+32], eax" % n, pi, "")
+        case("pextrw r32,mm,%s" % n, "pextrw eax, mm0, %s|mov [edx+32], eax" % n, mi, "emms")
+        case("pinsrw xmm,r32,%s" % n, "mov eax, [esp+8]|pinsrw xmm0, eax, %s" % n, pi, zi)
+        case("pinsrw xmm,m16,%s" % n, "pinsrw xmm0, word ptr [edx+18], %s" % n, pi, zi)
+        case("pinsrw mm,r32,%s" % n, "mov eax, [esp+8]|pinsrw mm0, eax, %s" % n, mi, qi)
+        case("pinsrw mm,m16,%s" % n, "pinsrw mm0, word ptr [edx+18], %s" % n, mi, qi)
+    case("pextrw r32,xmm,7", "pextrw eax, xmm0, 7|mov [edx+32], eax", pi, "")
+    case("pinsrw xmm,r32,7", "mov eax, [esp+8]|pinsrw xmm0, eax, 7", pi, zi)
+    case("pmovmskb r32,xmm", "pmovmskb eax, xmm0|mov [edx+32], eax", pi, "")
+    case("pmovmskb r32,mm", "pmovmskb eax, mm0|mov [edx+32], eax", mi, "emms")
+    m2 = "push edi|mov edi, [esp+8]"
+    case("maskmovdqu xmm,xmm", "movdqu xmm0, [edi]|movdqu xmm1, [edi+16]|add edi, 32|maskmovdqu xmm0, xmm1", m2, "pop edi")
+    case("maskmovq mm,mm", "movq mm0, qword ptr [edi]|movq mm1, qword ptr [edi+8]|add edi, 32|maskmovq mm0, mm1", m2, "emms|pop edi")
+    # moves
+    case("movdqa xmm,xmm", "movdqa xmm2, xmm0|paddd xmm0, xmm1|pxor xmm0, xmm2", pi, zi)
+    aligned("movdqa xmm,m128 / m128,xmm", "movdqa [esp], xmm1|movdqa xmm0, [esp]", pi, zi)
+    case("movdqu xmm,m128 / m128,xmm", "", pi, zi)
+    case("movq xmm,xmm (packed)", "movq xmm0, xmm1", pi, zi)
+    case("movq xmm,m64 (packed)", "movq xmm0, qword ptr [edx+24]|paddd xmm0, xmm1", pi, zi)
+    case("movq m64,xmm (packed)", "paddd xmm0, xmm1|movq qword ptr [edx+48], xmm0", pi, "")
+    case("movd xmm,r32 (packed)", "mov eax, [esp+8]|movd xmm0, eax|paddd xmm0, xmm1", pi, zi)
+    case("movd xmm,m32 (packed)", "movd xmm0, dword ptr [edx+20]|paddd xmm0, xmm1", pi, zi)
+    case("movd r32,xmm (packed)", "paddd xmm0, xmm1|movd eax, xmm0|mov [edx+32], eax", pi, "")
+    case("movd m32,xmm (packed)", "paddd xmm0, xmm1|movd dword ptr [edx+32], xmm0", pi, "")
+    case("movd mm,r32", "mov eax, [esp+8]|movd mm0, eax", mi, qi)
+    case("movd mm,m32", "movd mm0, dword ptr [edx+20]", mi, qi)
+    case("movd r32,mm", "movd eax, mm0|mov [edx+32], eax", mi, "emms")
+    case("movd m32,mm", "movd dword ptr [edx+32], mm0", mi, "emms")
+    case("movq mm,mm", "movq mm2, mm0|paddd mm0, mm1|pxor mm0, mm2", mi, qi)
+    case("movq mm,m64 / m64,mm", "", mi, qi)
+    case("movq2dq xmm,mm", "movq mm0, qword ptr [edx+8]|movq2dq xmm0, mm0|emms", pi, zi)
+    case("movdq2q mm,xmm", "movdq2q mm0, xmm1", pi, qi)
+    # (not to a local: cl 14.00 keeps one in a register and writes `movntdq xmm0, xmm0`, which no processor has)
+    case("movntdq m128,xmm", "lea ecx, [edx+47]|and ecx, -16|movntdq [ecx], xmm1", pi, "")
+    case("movntpd m128,xmm", "lea ecx, [edx+47]|and ecx, -16|movntpd [ecx], xmm1", pd, "")
+    case("movntq m64,mm", "movntq qword ptr [edx+32], mm0", mi, "emms")
+    case("splat movd; pshufd 0", "mov eax, [esp+8]|movd xmm0, eax|pshufd xmm0, xmm0, 0", pi, zi)
+    case("mm stack slot", "sub esp, 8|movq qword ptr [esp], mm0|mov eax, [esp]|mov ecx, [esp+4]|add esp, 8|mov [edx+32], eax|"
+         "mov [edx+36], ecx", mi, "emms")
+    case("mm across a jump", "mov eax, [esp+8]|test eax, eax|je skip|paddw mm0, mm1|skip:", mi, qi)
+    case("xmm across a jump", "mov eax, [esp+8]|test eax, eax|je skip|paddw xmm0, xmm1|skip:", pi, zi)
+    # MMX, then x87 after emms
+    case("emms; x87", "paddw mm0, mm1|movq qword ptr [edx+40], mm0|emms|fld qword ptr [edx+16]|fadd qword ptr [edx+24]|"
+         "fstp qword ptr [edx+32]", mi, "")
+    # packed double
+    for op in "addpd subpd mulpd divpd minpd maxpd andpd andnpd orpd xorpd unpcklpd unpckhpd sqrtpd".split() + \
+            ["cmp%spd" % c for c in "eq lt le unord neq nlt nle ord".split()]:
+        case("%s xmm,xmm" % op + (" (packed)" if op in ("andpd", "andnpd", "orpd", "xorpd") else ""), "%s xmm0, xmm1" % op, pd, zd)
+        aligned("%s xmm,m128" % op, "movapd [esp], xmm1|%s xmm0, [esp]" % op, pd, zd)
+    case("xorpd xmm,same (packed)", "xorpd xmm0, xmm0|addpd xmm0, xmm1", pd, zd)
+    for i in "0123":
+        case("shufpd xmm,xmm,%s" % i, "shufpd xmm0, xmm1, %s" % i, pd, zd)
+        aligned("shufpd xmm,m128,%s" % i, "movapd [esp], xmm1|shufpd xmm0, [esp], %s" % i, pd, zd)
+    case("movmskpd r32,xmm", "movmskpd eax, xmm0|mov [edx+32], eax", pd, "")
+    case("movapd xmm,xmm (packed)", "movapd xmm2, xmm0|addpd xmm0, xmm1|mulpd xmm0, xmm2", pd, zd)
+    aligned("movapd xmm,m128 / m128,xmm", "movapd [esp], xmm1|movapd xmm0, [esp]", pd, zd)
+    case("movupd xmm,m128 / m128,xmm", "", pd, zd)
+    for op in ("movlpd", "movhpd"):
+        case("%s xmm,m64 (packed)" % op, "%s xmm0, qword ptr [edx+24]" % op, pd, zd)
+        case("%s m64,xmm" % op, "%s qword ptr [edx+48], xmm0" % op, pd, "")
+    for op in "addsd subsd mulsd divsd minsd maxsd sqrtsd".split():      # the low half of a vector
+        case("%s xmm,xmm (packed)" % op, "%s xmm0, xmm1" % op, pd, zd)
+        case("%s xmm,m64 (packed)" % op, "%s xmm0, qword ptr [edx+24]" % op, pd, zd)
+    case("movsd xmm,xmm (packed)", "movsd xmm0, xmm1", pd, zd)
+    case("movsd xmm,m64 (packed)", "movsd xmm0, qword ptr [edx+24]", pd, zd)
+    case("movsd m64,xmm (packed)", "addpd xmm0, xmm1|movsd qword ptr [edx+32], xmm0", pd, "")
+    case("movss xmm,xmm (packed)", "movss xmm0, xmm1", ps, zs)
+    case("cvtsi2sd xmm,r32 (packed)", "mov eax, [esp+8]|cvtsi2sd xmm0, eax", pd, zd)
+    case("cvtsi2ss xmm,r32 (packed)", "mov eax, [esp+8]|cvtsi2ss xmm0, eax", ps, zs)
+    case("cvtss2sd xmm,m32 (packed)", "cvtss2sd xmm0, dword ptr [edx+16]", pd, zd)
+    case("cvtsd2ss xmm,m64 (packed)", "cvtsd2ss xmm0, qword ptr [edx+16]", ps, zs)
+    case("cvtss2sd xmm,xmm (packed)", "movups xmm2, [edx+16]|cvtss2sd xmm0, xmm2", pd, zd)
+    case("cvtsd2ss xmm,xmm (packed)", "movupd xmm2, [edx+16]|cvtsd2ss xmm0, xmm2", ps, zs)
+    case("cvttsd2si r32,xmm (packed)", "addpd xmm0, xmm1|cvttsd2si eax, xmm0|mov [edx+32], eax", pd, "")
+    case("cvtsd2si r32,xmm (packed)", "addpd xmm0, xmm1|cvtsd2si eax, xmm0|mov [edx+32], eax", pd, "")
+    case("comisd xmm,xmm (packed)", "addpd xmm0, xmm1|comisd xmm0, xmm1|ja skip|mov dword ptr [edx+32], 1|skip:", pd, "")
+    case("return __m128i in xmm0", "paddd xmm0, xmm1", pi, "")
+    case("return __m128d in xmm0", "addpd xmm0, xmm1", pd, "")
+    case("return __m128 in xmm0", "addps xmm0, xmm1", ps, "")
+    case("return __m64 in mm0", "paddd mm0, mm1", mi, "")
+    case("splat movsd; unpcklpd", "movsd xmm0, qword ptr [edx+8]|unpcklpd xmm0, xmm0", pd, zd)
+    # conversions
+    for op, s_, z_ in (("cvtdq2ps", pi, zs), ("cvtps2dq", ps, zi), ("cvttps2dq", ps, zi), ("cvtdq2pd", pi, zd), ("cvtpd2dq", pd, zi),
+                       ("cvttpd2dq", pd, zi), ("cvtps2pd", ps, zd), ("cvtpd2ps", pd, zs)):
+        case("%s xmm,xmm (packed)" % op, "%s xmm0, xmm1" % op, s_, z_)
+        if op in ("cvtdq2pd", "cvtps2pd"):
+            case("%s xmm,m64" % op, "%s xmm0, qword ptr [edx+24]" % op, s_, z_)
+        else:
+            aligned("%s xmm,m128" % op, "movdqa [esp], xmm1|%s xmm0, [esp]" % op, s_, z_)
+    for op, s_ in (("cvtps2pi", ps), ("cvttps2pi", ps), ("cvtpd2pi", pd), ("cvttpd2pi", pd)):
+        case("%s mm,xmm" % op, "%s mm0, xmm1" % op, s_, qi)
+        if op.endswith("ps2pi"):
+            case("%s mm,m64" % op, "%s mm0, qword ptr [edx+24]" % op, s_, qi)
+        else:
+            aligned("%s mm,m128" % op, "movapd [esp], xmm1|%s mm0, [esp]" % op, s_, qi)
+    for op, s_, z_ in (("cvtpi2ps", ps, zs), ("cvtpi2pd", pd, zd)):
+        case("%s xmm,mm" % op, "movq mm0, qword ptr [edx+16]|%s xmm0, mm0|emms" % op, s_, z_)
+        case("%s xmm,m64" % op, "%s xmm0, qword ptr [edx+16]|emms" % op, s_, z_)
+    # one register as two kinds of vector
+    case("int bits as float", "paddd xmm0, xmm1|addps xmm0, xmm1", ps, zs)
+    case("float mask with pand", "cmpltps xmm0, xmm1|pand xmm0, xmm1", ps, zi)
+    case("double mask with andps", "cmpltpd xmm0, xmm1|andps xmm0, xmm1", pd, zs)
+    case("double through pshufd", "addpd xmm0, xmm1|pshufd xmm0, xmm0, 4eh|mulpd xmm0, xmm1", pd, zd)
 
 
 build_cases()
@@ -393,19 +549,9 @@ LEFT_OUT = [
      "ffreep fnop fsetpm fxam fxtract fbld fbstp fcmovu fcmovnu cmovo cmovno cmovp cmovnp seto setno"),
     ("the x87 control word: handled with the conversion around it (find_ftol), not alone",
      "fldcw fstcw fnstcw fstsw fwait"),
-    ("NOT DONE: MMX (__m64 intrinsics)",
-     "emms movq2dq movdq2q packsswb packssdw packuswb paddb paddw paddd paddsb paddsw paddusb paddusw pand pandn pcmpeqb pcmpeqw "
-     "pcmpeqd pcmpgtb pcmpgtw pcmpgtd pmaddwd pmulhw pmullw por psllw pslld psllq psraw psrad psrlw psrld psrlq psubb psubw "
-     "psubd psubsb psubsw psubusb psubusw punpckhbw punpckhwd punpckhdq punpcklbw punpcklwd punpckldq pxor maskmovq movntq "
-     "pextrw pinsrw pmaxsw pmaxub pminsw pminub pmovmskb pmulhuw pshufw pavgb pavgw psadbw cvtpi2ps cvtps2pi cvttps2pi "
-     "cvtpd2pi cvtpi2pd cvttpd2pi"),
     ("NOT DONE: 3DNow! (its intrinsics)",
      "femms prefetchw prefetch pavgusb pf2id pfacc pfadd pfcmpeq pfcmpge pfcmpgt pfmax pfmin pfmul pfrcp pfrcpit1 pfrcpit2 "
      "pfrsqit1 pfrsqrt pfsub pfsubr pi2fd pmulhrw pf2iw pi2fw pswapd pfpnacc pfnacc"),
-    ("NOT DONE: packed double and integer SSE2 (__m128d, __m128i intrinsics)",
-     "cvtpd2dq cvtps2dq cvttpd2dq cvttps2dq maskmovdqu movapd movdqa movdqu movhpd movmskpd movntdq movntpd movupd pmuludq "
-     "pshufd pshufhw pshuflw pslldq psrldq punpckhqdq punpcklqdq shufpd unpckhpd unpcklpd addpd cmpeqpd cmpltpd cmplepd "
-     "cmpunordpd cmpneqpd cmpnltpd cmpnlepd cmpordpd divpd maxpd minpd mulpd paddq psubq sqrtpd subpd"),
     ("NOT DONE: SSE3 and SSSE3 (their intrinsics)",
      "addsubps addsubpd haddps haddpd hsubps hsubpd fisttp lddqu movddup movshdup movsldup phaddw phaddd phaddsw phsubw "
      "phsubd phsubsw pmaddubsw pmulhrsw pshufb psignb psignw psignd palignr pabsb pabsw pabsd"),
@@ -555,7 +701,7 @@ def side_by_side(img, back, todo):
     import pefile
     from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UcError
     from unicorn.x86_const import (UC_X86_REG_ESP, UC_X86_REG_EFLAGS, UC_X86_REG_FPCW, UC_X86_REG_FPTAG, UC_X86_REG_FPSW,
-                                   UC_X86_REG_MXCSR, UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EIP)
+                                   UC_X86_REG_MXCSR, UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EIP, UC_X86_REG_XMM0, UC_X86_REG_FP0)
     def machine(path):
         pe = pefile.PE(path, fast_load=True)
         uc, base = Uc(UC_ARCH_X86, UC_MODE_32), pe.OPTIONAL_HEADER.ImageBase
@@ -568,7 +714,7 @@ def side_by_side(img, back, todo):
     A, B = machine(img), machine(back)
     DATA, STK, RET = 0x30000800, 0x20001800, 0x40000000
 
-    def go(uc, va, args, mem):
+    def go(uc, va, args, mem, ret):
         uc.mem_write(DATA - 0x100, mem)
         uc.mem_write(STK, struct.pack("<I3I", RET, *args))
         for r, v in ((UC_X86_REG_ESP, STK), (UC_X86_REG_EFLAGS, 0x202), (UC_X86_REG_FPCW, 0x27F), (UC_X86_REG_FPTAG, 0xFFFF),
@@ -578,7 +724,9 @@ def side_by_side(img, back, todo):
         uc.emu_start(va, RET, count=20000)
         if uc.reg_read(UC_X86_REG_EIP) != RET:                   # (a division by zero can end a run without an error)
             raise UcError(0)
-        return bytes(uc.mem_read(DATA - 0x100, 0x300))
+        out = bytes(uc.mem_read(DATA - 0x100, 0x300))            # and the vector it returns
+        return out + (uc.reg_read(UC_X86_REG_XMM0).to_bytes(16, "little") if ret == "xmm0" else
+                      uc.reg_read(UC_X86_REG_FP0)[0].to_bytes(8, "little") if ret == "mm0" else b"")
 
     def same(x, y):
         if x == y:
@@ -598,6 +746,7 @@ def side_by_side(img, back, todo):
     out = {}
     for name, va, vb, two in todo:
         v = ("right", "")
+        ret = name.split(" in ")[-1] if name.startswith("return ") else None
         for seed in range(24):
             rn = random.Random(seed)
             word = lambda: rn.choice(ints) if rn.random() < 0.6 else rn.getrandbits(32)
@@ -612,11 +761,11 @@ def side_by_side(img, back, todo):
                     struct.pack_into("<i", mem, 0x110, rn.randint(-50, 50))
             args = (DATA, DATA + 0x80 if two else word(), word())
             try:
-                want = go(A, va, args, bytes(mem))
+                want = go(A, va, args, bytes(mem), ret)
             except UcError:
                 continue                                         # (a division that overflows)
             try:
-                got = go(B, vb, args, bytes(mem))
+                got = go(B, vb, args, bytes(mem), ret)
             except UcError as e:
                 v = ("wrong", "the C++ fails: %s" % e)
                 break

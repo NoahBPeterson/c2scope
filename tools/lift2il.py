@@ -26,9 +26,11 @@ sys.path.insert(0, HERE)
 
 import capstone
 from capstone import x86 as X
+import simd
 
 GPR = ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi")
 XMM = tuple("xmm%d" % n for n in range(8))
+MMX = tuple("mm%d" % n for n in range(8))
 SSE_OPS = {"addss": ("add", "e004"), "subss": ("sub", "e004"), "mulss": ("OPMUL", "e004"), "divss": ("OPDIV", "e004"),
            "addsd": ("add", "e008"), "subsd": ("sub", "e008"), "mulsd": ("OPMUL", "e008"), "divsd": ("OPDIV", "e008")}
 SSE_MOVES = {"movss": "e004", "movsd": "e008", "movaps": "e004", "movapd": "e008", "movups": "e004"}
@@ -773,7 +775,9 @@ class Lifter:
         if m in ("test", "cmp"):                       # capstone drops the register of `test [m], r` (M&B 00403ab0)
             rn |= {full(self.md.reg_name(op.reg)) for op in i.operands if op.type == X.X86_OP_REG}
             wn &= {"eflags"}                           # (and calls `test eax, imm32` a write of eax: Spore 009282e0)
-        if m == "ret" and not getattr(self, "void_ret", False):
+        if m == "ret" and getattr(self, "vec_ret", None):
+            rn.add(self.vec_ret)                       # (a vector returned: simd.vec_ret)
+        elif m == "ret" and not getattr(self, "void_ret", False):
             rn.add("eax")                              # the return value: returned when defined in the function
         if m == "call" or self.is_tailjmp(i):
             if m == "call":
@@ -788,7 +792,12 @@ class Lifter:
         for op in i.operands:
             if op.type == X.X86_OP_REG and op.access & capstone.CS_AC_WRITE and op.size < 4:
                 rn.add(full(self.md.reg_name(op.reg)))
-        keep = (set(GPR) - {"esp"}) | set(XMM)
+        keep = (set(GPR) - {"esp"}) | set(XMM) | set(MMX)
+        if m in simd.SAME0 or m in simd.SAME1:
+            if simd.same_reg(i):
+                rn.discard(self.md.reg_name(i.operands[0].reg))      # pxor x, x reads nothing
+        elif i.address in getattr(self, "low_writes", ()):
+            rn.add(self.md.reg_name(i.operands[0].reg))              # cvtsi2sd x, r into a vector keeps x's high half
         if i.address in getattr(self, "byte_fresh", ()):
             rn = rn - {full(self.md.reg_name(i.operands[0].reg))}      # (a byte of its own: byte_webs)
         return rn & keep, wn & keep
@@ -2070,7 +2079,7 @@ class Lifter:
                     g[r] = {(k, r)}
             gen.append(g)
         IN = [dict() for _ in range(n)]
-        IN[0] = {r: {("entry", r)} for r in GPR + XMM if r != "esp"}
+        IN[0] = {r: {("entry", r)} for r in GPR + XMM + MMX if r != "esp"}
         OUT = [None] * n
         preds = collections.defaultdict(list)
         for a, ss in self.succ.items():
@@ -2151,7 +2160,8 @@ class Lifter:
         `_mm_set_ps` -> its (x, y, z, w) as (instruction, register); self.skip gains the two inner ones."""
         self.vecs, self.set4, self.set4_in = set(), {}, set()
         if os.environ.get("L2C_VEC", "1") != "1" or not any(
-                i.mnemonic in PONLY or i.mnemonic in PBIT or i.mnemonic in ("movlps", "movhps") or (i.mnemonic in ("movaps", "movups") and any(
+                i.mnemonic in PONLY or i.mnemonic in PBIT or i.mnemonic in simd.STRONG or i.mnemonic == "movapd" and
+                i.operands[0].type == X.X86_OP_MEM or i.mnemonic in ("movlps", "movhps") or (i.mnemonic in ("movaps", "movups") and any(
                     o.type == X.X86_OP_MEM for o in i.operands)) for i in self.ins):
             return
         rd = lambda k, n: self.var_read(k, self.xmm_of(self.ins[k], n)) if self.xmm_of(self.ins[k], n) else None
@@ -2190,6 +2200,8 @@ class Lifter:
                     links.append((wr(k, 0), rd(k, 0)))
             elif m in PSS and x0:
                 links.append((wr(k, 0), rd(k, 0)))
+            elif m in simd.ALL:
+                simd.mark(k, i, V, weak, links, rd, wr)
         V.discard(None)
 
         def close():
@@ -2230,6 +2242,12 @@ class Lifter:
             # a lone unpack's scalar inputs stay scalars (vread: _mm_set_ss)
         close()
         V.discard(None)
+        # a scalar conversion into a vector's register keeps the rest of it: a read of the register (regs), so once more
+        low = {i.address for k, i in enumerate(self.ins) if i.mnemonic in simd.LOWWRITE and wr(k, 0) in V}
+        if low - getattr(self, "low_writes", set()):
+            self.low_writes = low | getattr(self, "low_writes", set())
+            self.webs()
+            self.find_vecs()
 
     def vcall(self, k, fn, dst, srcs):
         f = "?__lift_mm_%s@@YAXXZ" % fn
@@ -2500,8 +2518,9 @@ class Lifter:
             if n.startswith("xmm"):
                 v_ = self.var_read(k, n)
                 if v_ in getattr(self, "vecs", ()):           # a vector's low float
-                    t = self.temp("e004")
-                    self.vcall(k, "cvtss_f32", t, [v_ + ":e016"])
+                    sd = simd.scalar_ty(i) == "e008"
+                    t = self.temp("e008" if sd else "e004")
+                    self.vcall(k, "cvtsd_f64" if sd else "cvtss_f32", t, [v_ + (":e010" if sd else ":e016")])
                     return t
                 return "%s:%s" % (v_, self.sse_ty(i))
             if n in ("ah", "bh", "ch", "dh") and os.environ.get("L2C_HIBYTE", "1") == "1":
@@ -2592,7 +2611,7 @@ class Lifter:
         return m in SSE_OPS or m in SSE_MOVES or m in ("comiss", "ucomiss", "comisd", "ucomisd", "xorps", "xorpd",
                                                        "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd",
                                                        "cvtsd2ss", "cvtss2si", "maxss", "minss") or \
-            m in PONLY or m in PBIT or m in PS1 or m in XSSE or (m in ("movmskps",))
+            m in PONLY or m in PBIT or m in PS1 or m in XSSE or (m in ("movmskps",)) or m in simd.ALL
 
     def sse_ty(self, i):
         m = i.mnemonic
@@ -2865,6 +2884,8 @@ class Lifter:
             self.void_ret = True
             self.webs()
         self.find_vecs()
+        simd.vec_ret(self)
+        simd.mmx_x87(self)
         self.part_pend = []
         self.find_merges()
         pro = self.prologue()
@@ -3629,6 +3650,10 @@ class Lifter:
                             self.value_ret = self.i64_ret = True
                             self.value_rets += 1
                             self.emit(k, "OPRET", [], [self.ret64[k]])
+                        elif getattr(self, "vec_ret", None):   # xmm0 / mm0: a vector
+                            v_ = self.var_read(k, self.vec_ret)
+                            self.vec_ret_ty = getattr(self, "vec_ret_ty", None) or simd.last_type(self, v_)
+                            self.emit(k, "OPRET", [], ["%s:%s" % (v_, self.vec_ret_ty)])
                         elif self.fpu:                      # st0 at ret: a float return
                             self.float_ret = True
                             self.value_ret = True
@@ -4390,6 +4415,8 @@ class Lifter:
         xorps (0.0 when both operands are one register, a negation by a sign-mask constant otherwise), comiss
         compares (their jcc reads CF/ZF: jbe is <=, ja is >), and the int <-> float conversions."""
         m, ops = i.mnemonic, i.operands
+        if m in simd.ALL and simd.Simd(self, k, i, esp, ebp).lift():
+            return flags
         if m in ("movlps", "movhps") or m in XSSE and not (self.vecs and self.xmm_of(i, 0) and
                                                              self.var_written(k, self.xmm_of(i, 0)) in self.vecs):
             f_ = self.sse_extra(k, i, esp, ebp, flags or 0)

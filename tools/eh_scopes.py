@@ -15,9 +15,9 @@ import os
 import re
 
 TOK = re.compile(r"\bt\d+\b")
-DECL = re.compile(r"^    ((?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128)\*?) "
+DECL = re.compile(r"^    ((?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128[id]?|__m64)\*?) "
                   r"(t\d+|v_l\d+)((?:\[\d+\])?);$")
-WIDTH = {"char": 1, "bool": 1, "short": 2, "int": 4, "float": 4, "double": 8, "__int64": 8, "__m128": 16}
+WIDTH = {"char": 1, "bool": 1, "short": 2, "int": 4, "float": 4, "double": 8, "__int64": 8, "__m128": 16, "__m128i": 16, "__m128d": 16, "__m64": 8}
 MARK = re.compile(r"^\s*__EH\((-?\d+)\);$")
 PRIM = re.compile(r"^\s*__(EN|LV)\((-?\d+)\);$")
 MAX_BACK = 24                    # how many statements before a state's store may belong to the object's constructor
