@@ -70,9 +70,16 @@ def c2force_dll_names_tests():
         py = None
     except SystemExit as e:
         py = "VAR of 256 characters" in str(e.code)
-    check("c2force DLL VAR: one over 255 characters is `bad`, the next line still applies; c2force.py refuses it too",
+    try:                                 # layout's ORDER is not a VAR (lyload reads it whole): accepted by the same check
+        _cf.name_limits("x", "layout _twowebs " + ",".join(str(i) for i in range(100)))
+        ly = True
+    except SystemExit:
+        ly = False
+    check("c2force DLL VAR: one over 255 characters is `bad`, the next line still applies; c2force.py refuses it too, "
+          "and takes a long layout ORDER",
           (bool(_re.search(r"^# c2force 0 bad \(a VAR longer than 255 characters\)$", log, _re.M)),
-           [k for _w, k in _verdicts(log).get(1, [])], py, _cf.FUNC_MAX, _cf.VAR_MAX), (True, [1], True, 1023, 255))
+           [k for _w, k in _verdicts(log).get(1, [])], py, _cf.FUNC_MAX, _cf.VAR_MAX, ly),
+          (True, [1], True, 1023, 255, True))
     # B4: a 279-character FUNC applies; one over 1023 is one bad line (not a FUNC cut short whose rest is read as VAR)
     longsrc = os.path.join(HERE, "tests", "data", "c2force", "longname.cpp")
     _log, lst = _forced(longsrc, ["reg _nothing x eax"], flags=("/O2", "/TP"))

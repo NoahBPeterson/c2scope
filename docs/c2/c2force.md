@@ -3396,7 +3396,8 @@ profile acts on c2 in a few places; each is set directly, in an ordinary compile
 | registers, spills, pop order | the ordinary kinds |
 
 **Layout.** ORDER names the blocks in their new order, separated by commas; `*` is every block not named, in its own
-order; what follows a `/` goes to the cold section. Block 0 stays first. The point is dop2_FinalFlowOpts after
+order; what follows a `/` goes to the cold section. Block 0 stays first. ORDER is read whole (up to 8191
+characters: the 255-character limit of a VAR does not apply), so functions with hundreds of blocks fit. The point is dop2_FinalFlowOpts after
 FgDoLateFlowOpts, where c2's own PogoOptCodeMotion runs in a profiled build. Moving a block never changes what the code
 does: one that fell through gets a jump to its old successor, or its conditional jump is inverted. FgCodeMotion's own
 block moves are off in a laid-out function (they undid an order once, tests: `cm`). Checked against a real

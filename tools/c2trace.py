@@ -1199,7 +1199,8 @@ static void fload(void) {
             w += strcspn(w, " \t\r\n");               /* and every later word (a VAR, corder's chain) up to VNMAX - 1;
                                                          * not counts' keys: cnload reads them in place (a switch@L key
                                                          * of a 271-case switch is 1,862 characters) */
-            if (!strcmp(kw, "counts") || !strcmp(kw, "countslog") || !strcmp(kw, "countsmap")) w += strlen(w);
+            if (!strcmp(kw, "counts") || !strcmp(kw, "countslog") || !strcmp(kw, "countsmap")
+                || !strcmp(kw, "layout")) w += strlen(w);   /* layout's ORDER: lyload reads it whole (8191) */
             while (*(w += strspn(w, " \t\r\n")) && *w != '#') {
                 if (strcspn(w, " \t\r\n") > VNMAX - 1) break;
                 w += strcspn(w, " \t\r\n");

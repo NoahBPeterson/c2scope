@@ -8,6 +8,9 @@ import concurrent.futures as _cf, json as _json, re as _re, subprocess as _sp, s
 # code must not change])
 _F17 = [
     ("p.c", "classify", ["layout:0,2,4,6,7,3/1,5"], "applied", "", 0),
+    # a layout ORDER over 255 characters is not a VAR: lyload reads it whole (8191; prove_layout's 127-block
+    # functions). Here it names blocks the function has not, so it is refused at application, not `bad` at parse.
+    ("p.c", "classify", ["layout:" + ",".join(str(i) for i in range(100))], "refused", "", 86, False),
     ("p.c", "classify", ["speed:off"], "applied", "", 0),
     ("p.c", "classify", ["speed:on"], "applied", "/O1", 0),
     # size or speed for NColor alone (x86): a load compared three times folded into its compares; four times, not (its

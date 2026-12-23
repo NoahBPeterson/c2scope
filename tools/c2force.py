@@ -387,6 +387,8 @@ def name_limits(where, line):
     if len(w) > 1 and len(w[1]) > FUNC_MAX:
         sys.exit("c2force: %s: FUNC of %d characters (c2trace.dll reads at most %d): %s..." % (
             where, len(w[1]), FUNC_MAX, line[:120]))
+    if w[:1] and w[0] in ("counts", "countslog", "countsmap", "layout"):
+        return                       # their later words are read whole by cnload / lyload (8191), not as VARs
     long_ = [x for x in w[2:] if len(x) > VAR_MAX]
     if long_:
         sys.exit("c2force: %s: a VAR of %d characters (c2trace.dll reads at most %d): %s..." % (
