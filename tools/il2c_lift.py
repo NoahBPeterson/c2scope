@@ -377,10 +377,11 @@ class LiftEmitter(il2c.Emitter):
             lines = ["switch (%s) {" % idx]
             for lab, vs in byt.items():
                 lines.append("".join("case %d: " % v for v in sorted(vs)) + "goto %s;" % lab)
-            d_ = L["notes"].get("def")             # (none: every way to the switch has checked the range)
-            lines.append("default: goto %s;" % d_ if d_ else "default: __assume(0);")
+            # (no default: every way to the switch has checked the range, so the commonest case may stand for it)
+            d_ = L["notes"].get("def") or max(byt, key=lambda q: len(byt[q]))
+            lines.append("default: goto %s;" % d_)
             lines.append("}")
-            return ("switch", " ".join(lines), sorted(set(byt) | ({d_} if d_ else set())))
+            return ("switch", " ".join(lines), sorted(set(byt) | {d_}))
         return super().stmt(L)
 
     def body(self):
