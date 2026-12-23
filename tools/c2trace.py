@@ -2730,21 +2730,20 @@ static FLoc fwtup;
 static int FWLIST = 0x28, FWNEXT = 0, FWW = 0x10;   /* the node's operand list, a leaf's next and its weight word; 17.00
                                                      * (`fwl17 1`): +0x30, +4, +0x18, the list in eax, not stored yet */
 static int FW17 = 0;
-/* each sort-capable function's cumulative sort count: a function lowered more than once (inlined copies beside the
- * out-of-line body) has its sorts numbered across all its occurrences, as symkeys.py's sort_ordinals numbers the
- * log's events (the old single fwcount reset whenever another function's sort ran in between, so a derived K landed
- * in the first occurrence and never reached the emitted one: M&B 0x524420's `add ebp, eax`) */
+/* a per-function count over the whole compile, as symkeys.py's sort_ordinals numbers the log's events. (A counter that
+ * starts again when the function's name changes gave the same numbers in every compile looked at: c2 finishes one
+ * function's sorts before the next one's, 8,900 sorts on 13.10, 14.00, 15.00 and 17.00. This one does not rely on it.)
+ * Full, the table drops the function it has had longest. */
 typedef struct { char func[FNMAX]; int count; } FWCnt;
 static FWCnt fwcnt[2048]; static int nfwcnt;
-static int fw_countin(FWCnt *c, int *nc, int max, const char *fn) {
+static int fw_countin(FWCnt *c, int *nc, int max, const char *fn) {   /* *nc: the functions entered so far */
     int i;
-    for (i = 0; i < *nc; i++)
+    for (i = 0; i < *nc && i < max; i++)
         if (!strcmp(c[i].func, fn)) return c[i].count++;
-    if (*nc < max) {
-        strcpy(c[*nc].func, fn);
-        return c[(*nc)++].count++;
-    }
-    return -1;                                    /* table full: no directive names this one's (never a wrong K) */
+    i = (*nc)++ % max;
+    strcpy(c[i].func, fn);
+    c[i].count = 1;
+    return 0;
 }
 static int fw_count(const char *fn) { return fw_countin(fwcnt, &nfwcnt, sizeof fwcnt / sizeof fwcnt[0], fn); }
 static void fwload(char *line, int n) {           /* swap FUNC K */
