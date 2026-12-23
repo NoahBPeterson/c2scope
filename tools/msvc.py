@@ -324,6 +324,22 @@ def ensure_wine(e, reset=False):
             start_keeper(e)
 
 
+def server_answers(e):
+    """Does a wine client run in the prefix now? (A wedged server can still accept a connect: server_alive is not enough.)"""
+    try:
+        return subprocess.run(["wine", "cmd", "/c", "exit"], env=e, start_new_session=True, timeout=120,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def silent_failure(tool, rc, text):
+    """cl failed without a word: every failure of its own (a D/C error, a usage error, an internal error) prints
+    something, so cl did not get to run. rc < 0 is a signal or our timeout (somebody ended it): not this."""
+    return tool == "cl" and rc > 0 and not text.strip()
+
+
 def run_remote(args):
     """A plain (untraced) cl compile on the c2s server, with this build's -trace compiler directory there and no
     trace config, so its c2trace.dll stays idle (docs/c2/remote.md: the patched c2.dll's code is the stock one's).
@@ -396,6 +412,14 @@ def run(tool, args, capture=False, timeout=None):
         # fails with `cannot find the server port`. Reset the prefix (server and keeper) once and retry.
         if attempt == 0 and not NATIVE and rc != 0 and "cannot find the server port" in text:
             ensure_wine(e, reset=True)
+            continue
+        # cl failed and printed nothing: once more. The server is reset only when a trivial client fails on it too
+        # (recover_wine then tries another start, under the lock, before `wineserver -k`: a reset kills every compile
+        # running in the prefix). A second silent failure is returned as it is. A C1083 is never retried: nothing
+        # seen so far was anything but a header that is really missing from the search path.
+        if attempt == 0 and not NATIVE and silent_failure(tool, rc, text):
+            if not server_answers(e):
+                ensure_wine(e, reset=True)
             continue
         break
     if capture:

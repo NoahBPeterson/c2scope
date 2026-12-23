@@ -217,6 +217,56 @@ class MsvcPortabilityTests(unittest.TestCase):
         self.assertEqual(resets, [False, True])
         self.assertEqual(len(runs), 2)
 
+    def _run_with(self, results, answers=True, tool="cl"):
+        """msvc.run with subprocess.run giving `results` ((rc, output) per compile) in turn, and the health check
+        `answers`. -> (msvc.run's answer, the compiles run, ensure_wine's reset arguments)."""
+        resets, runs = [], []
+
+        def fake_run(cmd, **kw):
+            rc, text = results[len(runs)]
+            runs.append(cmd)
+            kw["stdout"].write(text)
+            return mock.Mock(returncode=rc)
+
+        with mock.patch.object(msvc, "NATIVE", False), \
+             mock.patch.object(msvc, "run_remote", return_value=None), \
+             mock.patch.object(msvc, "env", return_value={}), \
+             mock.patch.object(msvc, "ensure_wine", side_effect=lambda e, reset=False: resets.append(reset)), \
+             mock.patch.object(msvc, "server_answers", return_value=answers) as health, \
+             mock.patch.object(msvc, "tc", return_value=Path("cl.exe")), \
+             mock.patch.object(msvc, "convert", side_effect=lambda a: a), \
+             mock.patch.object(subprocess, "run", side_effect=fake_run):
+            r = msvc.run(tool, ["/c", "x.c"], capture=True)
+        self.health = health.call_count
+        return r, len(runs), resets
+
+    def test_run_retries_a_silent_failure_without_a_reset_when_the_server_answers(self):
+        self.assertEqual(self._run_with([(2, b""), (0, b"x.c\n")]), ((0, "x.c\n"), 2, [False]))
+
+    def test_run_resets_the_server_only_when_it_does_not_answer(self):
+        self.assertEqual(self._run_with([(2, b"\r\n"), (0, b"x.c\n")], answers=False), ((0, "x.c\n"), 2, [False, True]))
+
+    def test_run_retries_a_silent_failure_once_only(self):
+        self.assertEqual(self._run_with([(2, b""), (2, b"")]), ((2, ""), 2, [False]))
+
+    def test_run_shows_the_error_the_retry_prints(self):
+        err = b"x.c(1) : error C2059: syntax error\n"
+        self.assertEqual(self._run_with([(2, b""), (2, err)]), ((2, err.decode()), 2, [False]))
+
+    def test_run_never_retries_a_real_error_a_signal_or_another_tool(self):
+        for rc, text, tool in ((2, b"x.c(1) : error C2059: syntax error\n", "cl"),
+                               (2, b"x.c(1) : fatal error C1083: Cannot open include file: 'a.h': No such file or "
+                                   b"directory\n", "cl"),
+                               (-9, b"", "cl"), (0, b"", "cl"), (1, b"", "undname")):
+            self.assertEqual(self._run_with([(rc, text)], tool=tool), ((rc, text.decode()), 1, [False]))
+            self.assertEqual(self.health, 0)
+
+    def test_server_answers(self):
+        with mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)):
+            self.assertTrue(msvc.server_answers({}))
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("wine", 120)):
+            self.assertFalse(msvc.server_answers({}))
+
     def test_c2trace_uses_dynamic_add_vectored_exception_handler(self):
         src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "c2trace.py")
         with open(src_path, "r", encoding="utf-8") as f:
