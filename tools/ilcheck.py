@@ -114,7 +114,7 @@ def parse(l):
     return dict(a=int(f[1],16),op=f[2],d=split_ops(d.strip()),s=split_ops(s.strip()),n=dict(x.split('=',1) for x in nt.split() if '=' in x),t=l)
 class IL:
     def __init__(s,o):
-        s.L=[]; s.lab={}
+        s.L=[]; s.lab={}; s.areg={int(a,16):{int(k):r for k,r in x.items()} for a,x in o.get('arg_regs',{}).items()}
         for l in o['il']:
             if l.startswith('L '): s.lab[int(l.split()[1],16)]=len(s.L)
             elif l.startswith('I '): s.L.append(parse(l))
@@ -133,7 +133,7 @@ class IL:
         w=0
         ty=s.argty
         for k,t in enumerate(a):
-            if k==0 and 'thiscall' in n: continue
+            if k==0 and 'thiscall' in n or k in s.areg.get(x['a'],()): continue      # (in a register: compared with it)
             b=n.get('bv%d'%k)
             if b: w+=(int(b)+3)//4; continue
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
@@ -555,13 +555,17 @@ class Asm:
                     else: s.swf[w]=(f,d if nat else None); pc=a+ins[a][1]
                     continue
                 if a in il.br and a in ins:
-                    c=s.cond(ins[a][2]); tg=ins[a][3]
+                    r=a
+                    if ins[a][2]=='jmp':                    # the IL has the branch it jumps to here (two compares, one jcc)
+                        r=ins[a][3]
+                        if r not in ins or ins[r][2][0]!='j' or ins[r][2]=='jmp': raise NotJudged('a branch at a jump')
+                    c=s.cond(ins[r][2]); tg=ins[r][3]
                     f=plan(a,(True,False)); nt=int(il.br[a]['n']['s0'][1:],16)
-                    if tg!=nt and a+ins[a][1]!=nt: raise NotJudged('a branch to another place')
+                    if tg!=nt and r+ins[r][1]!=nt: raise NotJudged('a branch to another place')
                     inv=tg!=nt
                     ev.append(('br',a,c!=inv)); 
                     if f is not None: c=f!=inv
-                    pc=tg if c else a+ins[a][1]; continue_at=pc
+                    pc=tg if c else r+ins[r][1]; continue_at=pc
                     if not(s.lo<=pc<s.hi) : pass
                     else: continue
                     s.last=a; a=pc; tail=True
@@ -600,7 +604,7 @@ class Asm:
                 x=lines[0]; this,w=il.words(x)
                 if w is None: raise NotJudged('by-value object')
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
-                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,uc.reg_read(UC_X86_REG_EDX)),mem.segment(),stack))
+                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,{k:uc.reg_read(REGS[r]) for k,r in il.areg.get(key,{}).items()}),mem.segment(),stack))
                 ncall+=1
                 if ncall>MAXCALL: raise Stop()
                 mem.g+=1
@@ -752,6 +756,9 @@ def compare(ea,ei,mem,done):
             for j,(y,w,by) in enumerate(b[3]):
                 if j==0 and this is not None:
                     if (w&M32)!=this: raise Wrong('argument','this of the call at %x'%a[1])
+                    continue
+                if j in a[3][1]:
+                    if isinstance(w,(int,float)) and ((w if isinstance(w,int) else struct.unpack('<I',struct.pack('<f',f32(w)))[0])^a[3][1][j])&M32&((1<<8*(by or 4))-1): raise Wrong('argument','the register argument %d of the call at %x'%(j,a[1]))
                     continue
                 if y=='mem':
                     by,kn=by; n=(len(by)+3)//4; x=b''.join(struct.pack('<I',q) for q in st[:n])[:len(by)]; st=st[n:]

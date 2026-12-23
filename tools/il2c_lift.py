@@ -6252,6 +6252,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         od = (bool(flags) and "/Od" in flags.split()) or os.environ.get("L2C_OD") == "1"
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
         st = os.environ["L2C_RAISE"]
