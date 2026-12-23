@@ -29,6 +29,13 @@ def mix(*a):
 def f32(x):
     try: return struct.unpack('<f',struct.pack('<f',x))[0]
     except OverflowError: return math.inf if x>0 else -math.inf
+IND=struct.unpack('<d',struct.pack('<Q',0xfff8<<48))[0]      # the NaN an invalid operation gives
+def nan2(a,b):
+    """the NaN an operation on a and b gives (one is a NaN): of two, x87 keeps the larger significand (Unicorn's SSE too,
+    where the processor keeps the first: C says neither, and the emulator is what the IL is compared with)"""
+    if a==a or b==b: return a if a!=a else b
+    u,v=(struct.unpack('<Q',struct.pack('<d',z))[0] for z in(a,b)); m=(1<<52)-1
+    return a if (u&m,-(u>>63))>=(v&m,-(v>>63)) else b
 def val(seed,*a):
     """a plausible dword: zero, small, a pointer, a float, noise"""
     h=mix(seed,*a); k=h%100; r=h>>8; p=seed%4
@@ -139,7 +146,7 @@ class IL:
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
         return 'thiscall' in n,w
 class Run:
-    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.ev=[]; s.hit=set(); s.nar={}; s.cw=False
+    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.ev=[]; s.hit=set(); s.nar={}; s.cw=False; s.at=None
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
         m=re.match(r'^_a(e..)$',n)
@@ -170,6 +177,9 @@ class Run:
             w=s.name(n); return sx(w,sz) if sg else w&((1<<8*sz)-1)
         raise Wrong('unset','%s is read and nothing sets it'%n)
     def toint(s,x):
+        if s.at in s.il.ftol:                       # a call of _ftol: the low half of a 64-bit conversion
+            if s.il.ftol[s.at]: raise Stop()        # (_ftol2_sse: either, as the processor has SSE2 or not)
+            return sx(int(x),4) if x==x and abs(x)<2**63 else 0
         if x!=x or abs(x)>=2**31: return -2**31
         return int(x)
     def load(s,a,ty):
@@ -236,7 +246,7 @@ class Run:
         s.m.wr(a,b,k=='f')
     def lift(s,f,x):
         a=[s.src(t,x) for t in x['s'][1:]]; m=s.m
-        F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else math.nan,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
+        F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else p if p!=p else IND,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
         if f in F: return F[f](*map(float,a))
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
@@ -398,9 +408,11 @@ class Run:
                 a,b=s.src(x['s'][0],x),s.src(x['s'][1],x); ty=x['d'][0].rsplit(':',1)[1]; k,sz,sg=TY[ty]
                 if isinstance(a,float) or isinstance(b,float):
                     a,b=float(a),float(b)
+                    if a!=a or b!=b: s.put(x['d'][0],nan2(a,b)); pc=nx; continue
                     try: r={'add':lambda:a+b,'sub':lambda:a-b,'OPMUL':lambda:a*b,'OPDIV':lambda:a/b}[op]()
                     except (ZeroDivisionError,OverflowError): raise Stop()
                     except KeyError: raise NotJudged('float '+op)
+                    if r!=r: r=IND
                 else:
                     t0=x['s'][0].rsplit(':',1)[1]; n0=max(TY.get(t0,('i',4))[1],4 if sz<8 else 8); u=a&((1<<8*n0)-1)
                     if op=='OPDIV' or op=='OPMOD':
@@ -783,7 +795,10 @@ def compare(ea,ei,mem,done):
 FP=[]; SWT={}; HELP=collections.Counter()
 HELPLO=0x11e0000 if 'SporeApp' in IMG else 1<<32       # Spore's runtime library lies above this; elsewhere only the export's `helpers`
 def check(o,asm,seeds=24):
-    il=IL(o); il.argty={}
+    il=IL(o); il.argty={}; il.ftol={}
+    for i in o['ins']:
+        if i[0] in o.get('helpers',()) and i[3] is not None and asm.img.base<=i[3]<asm.img.base+asm.img.size:
+            q=i[3]-asm.img.base; il.ftol[i[0]]=b'\x0f\x2c' in asm.img.mem[q:q+64]
     for x in il.L:
         if x['op']=='OPARG':
             y=x['s'][0].rsplit(':',1)[1]; z=x['d'][0].rsplit(':',1)[1]
