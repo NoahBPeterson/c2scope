@@ -1602,8 +1602,16 @@ class Lifter:
     def find_regions(self):
         """{index of a `sub esp, N`: index of the `mov r, esp` after it}: room for an object passed by value, built
         through a copy of esp (its stores, its copy constructor)."""
-        out = {}
+        out, self.push_region = {}, {}
         for k, i in enumerate(self.ins):
+            if i.mnemonic == "push" and k not in self.pro and self.pushes_room(k):      # (pushed_object: `push ecx`)
+                c = next((q for q in range(k + 1, min(k + 8, len(self.ins))) if self.ins[q].mnemonic == "call"), None)
+                a = next((q for q in range(k + 1, c or k) if self.ins[q].op_str == "ecx, esp"), None)
+                n = self.pushed_object(c, k) if a is not None and self.ins[c].operands[0].type == X.X86_OP_IMM else None
+                if n and not any(self.ins[q].mnemonic[0] == "j" or self.ins[q].mnemonic == "push" and q < a
+                                 for q in range(k + 1, c)):
+                    out[k], self.push_region[k] = a, n
+                continue
             if k in self.pro or i.mnemonic != "sub" or not i.op_str.startswith("esp, ") or \
                     i.operands[1].type != X.X86_OP_IMM:
                 continue
@@ -2967,8 +2975,29 @@ class Lifter:
         import callers
         return callers.returns(self.img, self.va) in ("value", "byte")
 
+    def cut_data(self):
+        """Bytes between a jump and the code after it that nothing jumps to, read as instructions that run on into that
+        code, are data (cl removes code nothing reaches): their `push edi; dec esp` moved the stack depth the next block
+        was read with (M&B 00500ad0, 16 bytes of text in front of an aligned loop)."""
+        if self.eh or self.od_ret or os.environ.get("L2C_CUTDATA", "1") != "1":
+            return
+        seen, todo = set(), [0]
+        while todo:
+            n = todo.pop()
+            if n not in seen:
+                seen.add(n)
+                todo += self.succ.get(n, [])
+        dead = [n for n in range(1, len(self.bl)) if n not in seen and set(self.succ.get(n, [])) & seen and
+                n + 1 in seen and self.ins[self.bl[n][-1]].mnemonic not in ("jmp", "ret") and
+                self.ins[self.bl[n - 1][-1]].mnemonic in ("jmp", "ret")]
+        if dead:
+            gone = {k for n in dead for k in self.bl[n]}
+            self.ins = [i for k, i in enumerate(self.ins) if k not in gone]
+            self.blocks()
+
     def run(self):
         self.blocks()
+        self.cut_data()
         self.chkstk = self.find_chkstk()
         self.webs()
         if not self.od_ret and os.environ.get("L2C_BYTEWEBS", "1") == "1":
@@ -3357,7 +3386,20 @@ class Lifter:
                             depth.setdefault(t, esp)
                             self.fpu_at.setdefault(t, list(self.fpu))
                         continue
-                    if m == "push":
+                    if m == "push" and k in region_at:         # room for an object, as `sub esp, N` below
+                        esp -= 4
+                        n_ = self.push_region[k]
+                        self.regions.append((esp, esp + n_, region_at[k]))
+                        self.aggregates.add((esp, n_))
+                        t = region_tok.setdefault(esp, self.temp())
+                        self.emit(k, "OPASSIGN", [t], [self.frame_name(esp, "1004")], "s0=&")
+                        self.out_args = {o: v for o, v in self.out_args.items() if o >= esp + n_}
+                        self.out_args[esp] = (t, n_)
+                        self.bv_block[esp] = n_
+                        self.out_top = max(self.out_top or 0, esp + n_) if self.out_args.keys() - {esp} else esp + n_
+                        if self.dead_top is not None and esp + n_ >= self.dead_top:
+                            self.dead_top = None
+                    elif m == "push":
                         if self.out_top is None:
                             self.out_top = esp
                         self.out_args[esp - 4] = (self.opnd(k, ops[0], esp, ebp), 4)
@@ -5887,6 +5929,14 @@ class Lifter:
                 self.fpu.pop()
             return
         if m in ("fnstsw", "fstsw", "wait", "fwait"):
+            if m[-2:] == "sw" and not self.od_ret:
+                # the compare is in the blocks that jump here, another one in each (cl merged the tails `fcomp X; jmp
+                # L` and `fcomp Y; L: fnstsw ax`: M&B 0043f970): the last one walked is not every path's
+                n = next((n for n, b in enumerate(self.bl) if k in b), None)
+                if n is not None and sum(n in v for v in self.succ.values()) > 1 and not any(
+                        self.ins[q].mnemonic.startswith(("fcom", "fucom", "ftst", "ficom"))
+                        for q in self.bl[n] if q < k):
+                    raise Unsupported("a float compare's status word read where two compares join")
             if m[-2:] == "sw" and self.fcmp is not None and not self.od_ret and self.fsw_kept(k):
                 self.fsw[k] = tuple(x if x[0] in "-0123456789" else self.temp(F8) for x in self.fcmp)
                 for t_, x in zip(self.fsw[k], self.fcmp):
