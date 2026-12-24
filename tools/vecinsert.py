@@ -71,6 +71,13 @@ def mul(x, k):
     return (x[0] * k, tuple((a, c * k) for a, c in x[1] if k))
 
 
+IMPORT = re.compile(r"\(\((?:\w+ )+\(__\w+\*\)\([^()]*\)\)(?:\(?\*\(int\*\)(g_\w+)\)?|\(?(t\d+)\)?)\)\(")
+
+
+def same_type(a, b):
+    return a.replace("unsigned ", "") == b.replace("unsigned ", "")
+
+
 class Eval:
     """Values of expressions, as the statements before them left the variables."""
 
@@ -85,7 +92,7 @@ class Eval:
 
     # -- reading
     def value(self, s):
-        self.t, self.i = tokens(s), 0
+        self.t, self.i = tokens(IMPORT.sub(lambda m: "import_%s(" % (m.group(1) or m.group(2)), s)), 0
         v = self.tern()
         if self.i != len(self.t):
             raise No("rest of " + s[:60])
@@ -165,7 +172,10 @@ class Eval:
             if c[1]:
                 self.last = c
                 return v
-            return atom(("cast", " ".join(c[0]), v))
+            a, ty = one(v), " ".join(c[0])
+            if a and a[0] == "l" and same_type(a[1], ty) or a and a[0] == "cast" and same_type(a[1], ty):
+                return v
+            return atom(("cast", ty, v))
         t = self.peek()
         if t == "*":
             self.take()
@@ -255,6 +265,12 @@ class Eval:
         self.take(")")
         if f in ("__min", "__max"):
             raise No(f)
+        if f.startswith("import_t"):
+            a = one(self.env.get(f[7:], con(0)))
+            a = a and a[0] in "lm" and len(a) > 2 and a[0] == "l" and one(a[2])
+            if not a or a[0] != "g":
+                raise No("a call of a value")
+            f = "import_" + a[1]
         self.n += 1
         r = atom(("r", self.n))
         self.calls.append((f, this, args, r, self.at))
@@ -282,7 +298,8 @@ class Eval:
         q = self.place(p)
         if q[0] == "s":
             k = (q[1], q[2])
-            if ty != "float" and k in self.ver and self.ver[k] is not None:
+            if k in self.ver and self.ver[k] is not None and (
+                    ty in ("int", "unsigned int") or one(self.ver[k]) and one(self.ver[k])[0] == "l" and same_type(one(self.ver[k])[1], ty)):
                 return self.ver[k]
             if q[1] in self.env and q[2] == 0 and k not in self.ver and q[1] not in self.dirty:
                 return self.env[q[1]]
@@ -323,6 +340,22 @@ def test(v):
 
 ASG = re.compile(r"^([A-Za-z_][\w.]*) ([-+|&]?)= (.*);$")
 STO = re.compile(r"^(\(?\*\((?:volatile )?((?:unsigned )?\w+)\*\).*?) ([-+]?)= (.*);$")
+FILL = re.compile(r"^\{ (\w+)\* il2c_p = \(\w+\*\)(.*?); for \(unsigned int il2c_n = (.*?); il2c_n; --il2c_n, \+\+il2c_p\) \*il2c_p = (.*); \}$")
+
+
+def twice(v, ty):
+    """The value of which v is two side by side: (x | x << 16)"""
+    a = one(v)
+    if a and a[0] == "cast" and same_type(a[1], ty):
+        v = a[2]
+        a = one(v)
+    if ty == "short" and a and a[0] == "o" and a[1] == "|":
+        for x, y in ((a[2], a[3]), (a[3], a[2])):
+            if mul(x, 1 << 16) == y:
+                return x
+    return v
+
+
 LOCD = re.compile(r"^(?:unsigned )?(?:int|float|char|short|double) \*?\w+(?:\[\d+\])?;$")
 
 
@@ -350,14 +383,106 @@ class Walk:
         if n.kind == "ret":
             self.out.append(("ret", n.text))
             return
-        self.out.append(("node", n, dict(ev.env)))
+        if n.kind in ("do", "for", "while"):
+            return self.loop(n)
         raise No("a " + n.kind)
+
+    def loop(self, n):
+        """A loop that fills or copies elements, as one effect; its pointers have gone all the way after it."""
+        ev = self.ev
+        head = []
+        if n.kind == "for":
+            parts = n.text.split(";")
+            if len(parts) != 3:
+                raise No("a for")
+            if parts[0].strip():
+                self.stmt(parts[0].strip() + ";")
+            cond = parts[1]
+            head = [degoto.N("stmt", text=x.strip() + ";") for x in split_top(parts[2])]
+        else:
+            cond = n.cond
+        env, ver, dirty, out, at = dict(ev.env), dict(ev.ver), dict(ev.dirty), self.out, ev.at
+        body = [x for x in n.body] + head
+        names = [m.group(1) for x in body if x.kind == "stmt" for m in [ASG.match(x.text)] if m and not m.group(3).startswith("*(") or m and m.group(1) in cond]
+        step = [v for v in dict.fromkeys(names) if v in env]
+        for v in step:
+            ev.env[v] = atom(("v", v))
+        self.out = []
+        if n.kind != "do":
+            c = test(ev.value(cond))
+        self.run(body)
+        if n.kind == "do":
+            by = {v: add(ev.env[v], atom(("v", v)), -1) for v in step}
+            c = test(ev.value(cond))
+            # the test sees the pointers after their step
+            c = (c[0],) + tuple(shift(x, by) for x in c[1:])
+        did, self.out = self.out, out
+        by = {v: add(ev.env[v], atom(("v", v)), -1) for v in step}
+        by = {v: k[0] for v, k in by.items() if not k[1] and k[0]}
+        ev.env, ev.ver, ev.dirty = env, ver, dirty
+        null = None
+        if len(did) == 1 and did[0][0] == "if":
+            op, x, y = test(did[0][1])
+            if op != "!=" or y != con(0) or did[0][3]:
+                raise No("a loop with a branch")
+            null, did = x, did[0][2]
+        if not did or any(x[0] != "store" or x[1][0] != "l" or x[4] for x in did):
+            raise No("a loop that does more")
+        stores, to = [], None
+        for x in did:
+            vs = [a for a, f in x[1][1][1] if a[0] == "v" and f == 1]
+            if len(x[1][1][1]) != 1 or not vs or to not in (None, vs[0]):
+                raise No("a loop's store")
+            to = vs[0]
+            stores.append((x[1][1][0], x[2], x[3]))
+        stores = tuple(sorted(stores))
+        if to[1] not in by or null is not None and null != atom(to):
+            raise No("a loop's pointer")
+        inside = {a for x in stores for a in atoms(x[2]) if a[0] == "v"}
+        op, x, y = c
+        k = by[to[1]]
+        ev.at = at + 1
+        if inside and len(inside) == 1 and inside != {to}:          # b[..] = a[..] while a != end
+            fr = next(iter(inside))
+            if op != "!=" or {x, y} != {atom(fr), y if x == atom(fr) else x} or by.get(fr[1]) != k:
+                raise No("a loop's copy")
+            end = y if x == atom(fr) else x
+            for o, ty, v in stores:
+                a = one(v)
+                if not a or a[0] != "l" or a[2] != add(atom(fr), con(o)):
+                    raise No("a loop's copy")
+            first, dest = env[fr[1]], env[to[1]]
+            self.out.append(("ucopy", first, end, dest, tuple((o, ty) for o, ty, _v in stores), null is not None, at))
+            ev.env[fr[1]], ev.env[to[1]] = end, add(dest, add(end, first, -1))
+        elif not inside and atom(to) in (x, y) and op == "!=":
+            end = y if x == atom(to) else x
+            self.out.append(("fill", env[to[1]], end, stores, null is not None, at))
+            ev.env[to[1]] = end
+        elif not inside:
+            m = [v for v in by if by[v] == -1 and ((op, x, y) in (("<", con(0), atom(("v", v))), ("!=", atom(("v", v)), con(0)), ("!=", con(0), atom(("v", v)))))]
+            if len(m) != 1:
+                raise No("a loop's count")
+            self.out.append(("filln", env[to[1]], env[m[0]], stores, null is not None, at))
+            ev.env[to[1]] = add(env[to[1]], mul(env[m[0]], k))
+            ev.env[m[0]] = con(0)
+        else:
+            raise No("a loop")
+        for v in step:
+            if v not in by and v in ev.env:
+                del ev.env[v]
 
     def stmt(self, s):
         ev = self.ev
         if LOCD.match(s):
             return
         k = len(ev.calls)
+        m = FILL.match(s)
+        if m:
+            ty = m.group(1)
+            q, n, v = ev.value(m.group(2)), ev.value(m.group(3)), ev.value(m.group(4))
+            self.out.append(("filln", q, n, ((0, ty, twice(v, ty)),), False, ev.at))
+            ev.at += 1
+            return
         m = STO.match(s)
         if m:
             lhs, ty, op, rhs = m.groups()
@@ -430,6 +555,9 @@ class Walk:
         (o1, e1, v1, d1), (o2, e2, v2, d2) = outs
         self.out.append(("if", c, o1, o2))
         done1, done2 = ends(o1), ends(o2)
+        if not o2 and guards(test(c), o1) or not o1 and test(c)[0] == "==" and guards(("!=",) + test(c)[1:], o2):
+            ev.env, ev.ver, ev.dirty = (e1, v1, d1) if o1 else (e2, v2, d2)       # (the loop's own test ahead of it)
+            return
         if done1 and not done2:
             ev.env, ev.ver, ev.dirty = e2, v2, d2
         elif done2 and not done1:
@@ -443,6 +571,25 @@ class Walk:
 def ends(out):
     """Does every way through the effects return?"""
     return bool(out) and (out[-1][0] == "ret" or out[-1][0] == "if" and ends(out[-1][2]) and ends(out[-1][3]))
+
+
+def split_top(s):
+    out, d, at = [], 0, 0
+    for i, c in enumerate(s):
+        d += (c == "(") - (c == ")")
+        if c == "," and not d:
+            out.append(s[at:i])
+            at = i + 1
+    return [x for x in out + [s[at:]] if x.strip()]
+
+
+def shift(v, by):
+    """v with the loop's variables as they are before their step"""
+    out = v
+    for a, f in v[1]:
+        if a[0] == "v" and a[1] in by:
+            out = add(out, by[a[1]], -f)
+    return out
 
 
 def nest(out):
@@ -700,9 +847,45 @@ def flat(out):
             yield from flat(x[3])
 
 
+LOOPS = ("fill", "filln", "ucopy")
+
+
 def strip(out):
-    """The effects without the returns at their ends (nest() has put what a return skips in the other arm)."""
-    return [("if", x[1], strip(x[2]), strip(x[3])) if x[0] == "if" else x for x in out if x[0] != "ret"]
+    """The effects without the returns at their ends (nest() has put what a return skips in the other arm), and without
+    a test ahead of a loop that the loop makes itself."""
+    res = []
+    for x in out:
+        if x[0] == "if":
+            a, b = strip(x[2]), strip(x[3])
+            op, p, q = test(x[1])
+            if op in ("==", "<=") and not a:
+                a, b, op = b, a, {"==": "!=", "<=": "<"}[op]
+                p, q = (q, p) if op == "<" else (p, q)
+            if not b and guards((op, p, q), a):
+                res += a
+            else:
+                res.append(("if", x[1], strip(x[2]), strip(x[3])))
+        elif x[0] != "ret":
+            res.append(x)
+    return res
+
+
+def guards(c, out):
+    """Is out one loop that does nothing where the condition c does not hold?"""
+    if len(out) != 1:
+        return False
+    x, (op, p, q) = out[0], c
+    if x[0] in ("fill", "ucopy"):
+        return op == "!=" and {p, q} == {x[1], x[2]}
+    n = x[2] if x[0] == "filln" else x[3][2] if x[0] == "call" and x[1] == "memset" and len(x[3]) == 3 else None
+    return n is not None and (op == "!=" and {p, q} == {n, con(0)} or op == "<" and p == con(0) and q == n)
+
+
+def when(x):
+    """The time of an effect that changes memory, or None."""
+    if x[0] in ("call",) or x[0] == "store" and x[1][0] != "s":
+        return x[5]
+    return x[-1] if x[0] in LOOPS else None
 
 
 class Write:
@@ -744,6 +927,8 @@ class Write:
             if x[0] != "call" or x[2] or len(x[3]) < 4 or x is self.p.alloc:
                 continue
             w = one(x[3][-1])
+            if x[1] in ("memcpy", "memmove", "memset"):
+                continue
             if w and (w[0] == "s" or w[0] == "p" and self.tag_place(x, len(x[3]) - 1, w)):
                 self.tags[x[1]] = max(len(x[3]), self.tags.get(x[1], 0))
 
@@ -777,14 +962,13 @@ class Write:
     def early(self, out):
         """{place in out: [atoms]}: loads of the frame or of memory whose value is used behind a call or store that comes
         after the load are kept in a local, made where the load stood."""
-        mark = lambda x: x[0] == "call" or x[0] == "store" and x[1][0] != "s"
-        at = [x[5] for x in flat(out) if mark(x)]
+        at = [when(x) for x in flat(out) if when(x) is not None]
         uses, res = {}, {}
         for i, top in enumerate(out):
             for x in flat([top]):
                 for a in atoms([y for y in x if not isinstance(y, list) or x[0] == "call"]):
                     if a[0] in "sl" and len(a) > 3 and atom(a) not in self.t.names:
-                        uses.setdefault(a, []).append((i, x is top, x[5] if mark(x) else None))
+                        uses.setdefault(a, []).append((i, x is top, when(x)))
         for a in sorted(uses, key=repr):
             t, u = a[-1], uses[a]
             last = max((h for _i, _t, h in u if h is not None), default=None)
@@ -792,7 +976,7 @@ class Write:
                 continue
             if len({i for i, _t, _h in u}) == 1 and not u[0][1]:
                 continue                                     # (used inside one branch only: made there)
-            i = next(i for i, x in enumerate(out) if any(mark(y) and y[5] >= t for y in flat([x])) or i == u[0][0])
+            i = next(i for i, x in enumerate(out) if any(when(y) is not None and when(y) >= t for y in flat([x])) or i == u[0][0])
             if a[0] == "l" and not any(top and (h is None or h >= t) for _i, top, h in u):
                 raise No("a load under a condition")
             res.setdefault(i, []).append(a)
@@ -805,7 +989,13 @@ class Write:
                 self.nk += 1
                 self.add(d, "%s k%d = %s;" % ("float" if "float" in a[1:] else "int", self.nk, self.t.of(atom(a))))
                 self.t.names[atom(a)] = "k%d" % self.nk
-            if x[0] == "call":
+            if x[0] in LOOPS:
+                self.loop(x, d)
+            elif x[0] == "call" and x[1] in ("memcpy", "memmove") and x[3][2][1] and not (one(x[3][0]) or "a")[0] == "a" and not self.moved(x, d, True):
+                self.move(x, d)
+            elif x[0] == "call" and self.moved(x, d):
+                pass
+            elif x[0] == "call":
                 self.call(x, d)
             elif x[0] == "store" and x[1][0] == "s" and x[1][1] not in self.t.own:
                 continue                                 # (a value kept in the frame: read by what it is)
@@ -862,7 +1052,10 @@ class Write:
             self.effects([x for x in p.before if x is not whole], d)
             return
         st = [x for x in p.before if x[0] == "store" and x[1][0] == "s"]
-        rest = [x for x in p.before if not (x[0] == "store" and x[1][0] == "s")]
+        used = {a[1] for x in flat(p.arms[0] + p.arms[1] + p.after) for a in atoms(x) if a[0] == "a"}
+        if any(x[1][1] in used for x in st) or len({x[1][1] for x in st}) > 1:
+            st = [x for x in st if x[1][1] in used]              # (the others: values kept in the frame)
+        rest = [x for x in p.before if x[0] != "store" or x[1][0] != "s"]
         obj = [x for x in rest if x[0] == "object"]
         ctor = [x for x in rest if x[0] == "call" and x[2] and one(x[2][1]) and one(x[2][1])[0] == "a"]
         if st and ctor and one(ctor[0][2][1])[1] == st[0][1][1]:
@@ -884,13 +1077,13 @@ class Write:
                 wide.update(split_copy(x, p.u.head))
             for x in [("store", ("s", name, o), None, v) for o, v in sorted(wide.items())]:
                 a = one(x[3])
-                if not a or a[0] != "l" or a[1] not in ("int", "float") or a[2] != add(atom(("p", p.val)), con(x[1][2] - st0(st))):
+                if not a or a[0] != "l" or a[1] not in ("int", "float") + (("unsigned short", "unsigned char", "short", "char") if p.k < 4 else ()) or a[2] != add(atom(("p", p.val)), con(x[1][2] - st0(st))):
                     raise No("the copy of a field")
                 fields[x[1][2] - st0(st)] = a[1]
-            if sorted(fields) != list(range(0, p.k, 4)):
+            if sorted(fields) != list(range(0, p.k, 4)) or p.k < 4 and self.elem(fields) == "il2c_el":
                 raise No("a copy of a part")
             self.tmp = self.slot = name
-            if p.k == 4:
+            if p.k <= 4:
                 self.add(d, "%s tmp = *(%s*)%s;" % (fields[0], fields[0], p.val))
                 self.t.whole = "tmp"
             elif any(y in p.before[:p.before.index(st[-1])] for y in rest):
@@ -926,6 +1119,18 @@ class Write:
                 raise No("the copy's declaration")
             self.add(d, m.strip())
             self.effects(rest, d)
+            return
+        fields = {}
+        for a in {a for x in flat(p.arms[0] + p.arms[1] + p.after) for a in atoms(x)}:
+            if a[0] == "l":
+                o = add(a[2], atom(("p", p.val)), -1)
+                if not o[1]:
+                    fields[o[0]] = a
+        if not rest and fields:
+            ty = self.elem({o: a[1] for o, a in fields.items()})
+            self.add(d, "const %s tmp = *(%s*)%s;" % (ty, ty, p.val))
+            for o, a in fields.items():
+                self.t.names[atom(a)] = "tmp" if ty != "il2c_el" else "tmp.f%d" % o
             return
         raise No("no copy of the value")
 
@@ -976,6 +1181,10 @@ class Write:
             if x[0] == "if" and not stores:
                 self.freed(x, d)
                 continue
+            if x[0] in LOOPS and not stores:
+                self.step(x, d)
+                self.loop(x, d)
+                continue
             if stores or x[0] != "call":
                 raise No("order of the growth")
             if x[1] in ("memcpy", "memmove"):
@@ -1020,12 +1229,90 @@ class Write:
         self.helpers.append("static __forceinline void il2c_free(int p) { %s }" % body)
         self.add(d, "il2c_free(M(0));")
 
+    def elem(self, fields=None):
+        """The element's type: a number of its size, or a structure of its fields {offset: type}."""
+        k = self.p.k
+        if fields is None or len(fields) == 1:
+            ty = (fields or {}).get(0, {1: "char", 2: "short", 4: "int"}.get(k))
+            if ty and {"char": 1, "short": 2, "int": 4, "float": 4}.get(ty.replace("unsigned ", "")) == k:
+                return ty
+        if fields is None:
+            if any(s.startswith("struct il2c_el ") for s in self.structs):
+                return "il2c_el"
+            s, ty = "struct il2c_mv { char c[%d]; };" % k, "il2c_mv"
+        else:
+            if sorted(fields) != list(range(0, k, 4)):
+                raise No("an element's fields")
+            s, ty = "struct il2c_el { %s };" % " ".join("%s f%d;" % (t, o) for o, t in sorted(fields.items())), "il2c_el"
+            if any(x.startswith("struct il2c_el ") for x in self.structs):
+                return ty
+        if s not in self.structs:
+            self.structs.append(s)
+        return ty
+
+    def loop(self, x, d):
+        kind, null = x[0], x[-2]
+        ty = self.elem({s[0]: s[1] for s in x[4 if kind == "ucopy" else 3]})
+        put = "*p = %s;" if not null else "if (p) *p = %s;"
+        if kind == "ucopy":
+            f = "il2c_ucopy"
+            s = "static __forceinline int %s(int a, int b, int c) { %s* f = (%s*)a; %s* p = (%s*)c; for (; f != (%s*)b; ++f, ++p) %s return (int)p; }" % (
+                f, ty, ty, ty, ty, ty, put % "*f")
+            args = [self.t.of(v) for v in x[1:4]]
+            if s not in self.helpers:
+                self.helpers.append(s)
+            r = "u%d" % x[-1]
+            self.add(d, "int %s = %s(%s);" % (r, f, ", ".join(args)))
+            self.t.names[add(x[3], add(x[2], x[1], -1))] = r
+            return
+        val = self.val(x[3], ty)
+        if kind == "fill":
+            s = "static __forceinline void il2c_fill(%s* p, %s* e, const %s& v) { for (; p != e; ++p) %s }" % (ty, ty, ty, put % "v")
+            self.add(d, "il2c_fill((%s*)(%s), (%s*)(%s), %s);" % (ty, self.t.of(x[1]), ty, self.t.of(x[2]), val))
+        else:
+            s = "static __forceinline void il2c_filln(%s* p, unsigned int n, const %s& v) { %sfor (; n > 0; --n, ++p) %s }" % (
+                ty, ty, "" if null else "const %s t = v; " % ty, put % ("v" if null else "t"))
+            self.add(d, "il2c_filln((%s*)(%s), %s, %s);" % (ty, self.t.of(x[1]), self.t.of(x[2]), val))
+        if s not in self.helpers:
+            self.helpers.append(s)
+
+    def val(self, stores, ty):
+        """What is stored in every element: the copy, or the value the function was given."""
+        vs = [self.t.names.get(v) for _o, _t, v in stores]
+        if vs == ["tmp"] or all(vs) and vs == ["tmp.f%d" % o for o, _t, _v in stores]:
+            return "tmp"
+        for o, _t, v in stores:
+            a = one(v)
+            if not a or a[0] != "l" or a[2] != add(atom(("p", self.p.val)), con(o)):
+                raise No("the value of a loop")
+        return "*(%s*)%s" % (ty, self.p.val)
+
+    def moved(self, x, d, ask=False):
+        """`copy_backward(first, last, end)` of plain elements: memmove(end - (last - first), first, bytes)."""
+        if x[2] or len(x[3]) != 3 or not (x[1].startswith("import_") or x[1] == "memmove"):
+            return False
+        to, fr, size = x[3]
+        k = self.p.k
+        n = mul(atom(("d", size) + self.p.div), k) if k > 1 else size
+        end = add(to, n)
+        if end != atom(self.p.end) or to == end:
+            return False
+        if ask:
+            return True
+        ty = self.elem()
+        f = "((void (__cdecl*)(...))(*(int*)%s))" % x[1][7:] if x[1].startswith("import_") else x[1]
+        s = "static __forceinline void il2c_back(int a, int b, int c) { %s((%s*)c - ((%s*)b - (%s*)a), a, (char*)b - (char*)a); }" % (f, ty, ty, ty)
+        if s not in self.helpers:
+            self.helpers.append(s)
+        self.add(d, "il2c_back(%s, %s, %s);" % (self.t.of(fr), self.t.of(add(fr, size)), self.t.of(end)))
+        return True
+
     def step(self, x, d):
         """`end += n;` in front of the call that takes the first copy's end and n elements on."""
         gap = mul(atom(("p", self.p.n)), self.p.k)
-        for v in x[3]:
+        for v in x[3] if x[0] == "call" else x[1:4] if x[0] == "ucopy" else ():
             was = add(v, gap, -1)
-            if v not in self.t.names and self.t.names.get(was, "").startswith("r"):
+            if v not in self.t.names and self.t.names.get(was, "")[:1] in ("r", "u") and self.t.names[was] != "ns":
                 name = self.t.names.pop(was)
                 self.add(d, "%s += %s * %d;" % (name, self.p.n, self.p.k))
                 self.t.names[v] = name
@@ -1034,11 +1321,7 @@ class Write:
         """A copy of whole elements by memcpy: its result and as many elements on."""
         t, (to, fr, size) = self.t, x[3]
         r = "r%d" % one(x[4])[1]
-        ty = "int" if self.p.k == 4 else "il2c_mv"
-        if ty != "int":
-            s = "struct il2c_mv { char c[%d]; };" % self.p.k
-            if s not in self.structs:
-                self.structs.append(s)
+        ty = "int" if self.p.k == 4 else self.elem()
         self.step(x, d)
         f = self.helper("mv", x[1], 3, "return (int)((%s*)%s((void*)p2, (const void*)p0, (unsigned int)p1 - (unsigned int)p0) + ((%s*)p1 - (%s*)p0));" % (ty, x[1], ty, ty), "int")
         self.add(d, "int %s = %s(%s, %s, %s);" % (r, f, t.of(fr), t.of(add(size, fr)), t.of(to)))
@@ -1113,10 +1396,23 @@ def why(text):
     return None
 
 
-def rewrite(text):
+def quiet(text, ctx):
+    """The unit with the copy's destructor declared throw() where the function never writes its exception state back to
+    `no object`: what cl leaves out when the destructor cannot throw."""
+    m = re.search(r"~G0_\w+\(\) \{\n[^\n]*->(FUN_\w+)\(\);\n    \}", text)
+    if ctx is None or not m:
+        return text
+    import callregs
+    code, _whole = callregs.body(ctx.img, ctx.va)
+    if any(re.match(r"^dword ptr \[e[bs]p[^\]]*\], 0xffffffff$", i.op_str) for i, _n, _f in code.values() if i.mnemonic == "mov"):
+        return text
+    return re.sub(r"(\b%s\(\))(; \};)" % m.group(1), r"\1 throw()\2", text, count=1)
+
+
+def rewrite(text, ctx=None):
     if "+ 8) = " not in text or " self" not in text or not SHAPE.search(text) or len(text) > 60000:
         return None
     try:
-        return Write(Insert(text)).unit()
+        return quiet(Write(Insert(text)).unit(), ctx)
     except (No, degoto.Fail):
         return None
