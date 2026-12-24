@@ -2189,6 +2189,17 @@ class Lifter:
                     break
         return out
 
+    def lost_alias(self, il):
+        """Does the IL read a copy of esp (`mov edi, esp; movsd; movsd`, a struct copied to the arguments) that it never
+        sets, because no rule for objects passed by value took the instructions behind it?"""
+        for k in self.esp_alias:
+            i = self.ins[k]
+            if i.mnemonic == "mov" and i.op_str.endswith(", esp") and i.operands[0].type == X.X86_OP_REG:
+                n = self.var_written(k, full(self.md.reg_name(i.operands[0].reg)))
+                if not any(" | %s:" % n in l for l in il) and any(re.search(r"\b%s:" % n, l) for l in il):
+                    return True
+        return False
+
     def slot_rewritten(self, q, over, P):
         """After the cleanup at q (which pops `over` of P argument bytes), is the next argument slot stored to again
         through esp before a call?"""
@@ -9654,6 +9665,8 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
             if all(force.get(a) == s_ for a, s_ in more.items()):
                 raise Unsupported("x87 values on a jump back")
             return walk1(strict, rv, {**force, **more})
+        if not od and not partial and lf.lost_alias(il):
+            raise Unsupported("an argument slot filled through a copy of esp")
         return lf, il
 
     def walk(strict):

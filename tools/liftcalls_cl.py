@@ -469,33 +469,9 @@ extern "C" void __cdecl C(float*p,int a,int b){ if(E(p+16)>0) ((int*)p)[48]=a; e
 """),
 ]
 
-_K = lambda why, m, *names: {n: (why, m) for n in names}
-AT = r"wrong: store: at p\+(?:148|156|192|196): "
-UNSET = "wrong: unset: .* is read and nothing sets it"
-KNOWN = {              # lifter faults: name -> (why, what it fails with: as liftcalls.KNOWN). Some fail at some flags only.
-    **_K("a register argument the callee reads in a switch's cases alone is not seen", AT + "|wrong: memory: ",
-         "static callee with a switch", "static callee with a switch, 3 args", "fastcall callee, edx read in switch cases only"),
-    **_K("the high half of an 8-byte result is lost: a switch, a pointer or a wrapper stands between the two sides", AT,
-         "__int64 result of a switch", "__int64 result, called through a pointer only", "__int64 result of a static, wrapped",
-         "__int64 passed on"),
-    **_K("edx is not passed by a call through a pointer, nor by a function that calls itself", AT,
-         "fastcall through a pointer", "fastcall through a pointer, 3 args", "fastcall recursion"),
-    **_K("a float result left in st0 over later work is not followed through every caller",
-         AT + "|wrong: result: the caller reads a result of type 1004", "x returned, another float call's result stored",
-         "float result kept over an int store", "float result kept over an int store, not read", "float result through 5 wrappers",
-         "float result, then int work"),
-    **_K("a float stored over the dword `push ecx` made is not an argument of the call behind it", AT,
-         "g(q, x)", "g(q, x) void", "g(q, x) then an int store", "stdcall g(q, x)", "g(q, x) twice", "g(q, sum)", "g(q, x) after a call",
-         "tail g(q, x), result", "float of float of float", "method static with floats", "a float beside ints, by a stdcall function"),
-    **_K("a float in xmm0, cl's own convention for a static function, is not modelled", UNSET,
-         "static with a float and ints", "float static of two floats", "float static in a sum"),
-    **_K("variable arguments passed on by their address: a call without any has none to point at", AT, "varargs, address passed on"),
-    **_K("a tail call of a function without a result is given one", "wrong: c: the returned value", "void static, float kept over it"),
-    **_K("/O1: `push esi; movsd` fills an argument with a string move", UNSET, "static struct by value", "struct of 12 returned",
-         "struct by value and this", "a struct of 16 returned and passed on"),
-    **_K("a register both arms push and one then changes: the call gets the changed value", AT, "static returning in arms, tail"),
+KNOWN = {              # name -> (why, what it fails with: as liftcalls.KNOWN). Some fail at some flags only.
+    "a struct of 16 returned and passed on": (
+        "/O1: refused: the struct is copied (`mov edi, esp; movsd ..`) over the three arguments of the call before and one more dword",
+        "refused: .*an argument slot filled through a copy of esp"),
 }
-ELSEWHERE = {          # .. these: not with the default (/O2 /arch:SSE2, cl 14.00)
-    "fastcall callee, edx read in switch cases only", "float result kept over an int store", "float result kept over an int store, not read",
-    "float result through 5 wrappers", "float result, then int work", "a float beside ints, by a stdcall function", "static struct by value",
-    "struct of 12 returned", "struct by value and this", "a struct of 16 returned and passed on", "static returning in arms, tail"}
+ELSEWHERE = {"a struct of 16 returned and passed on"}         # .. these: not with the default (/O2 /arch:SSE2, cl 14.00)

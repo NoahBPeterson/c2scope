@@ -53,7 +53,9 @@ KNOWN_CPP = {
     "a conditional jump out of the function / e": KNOWN["a conditional jump out of the function"],
     "an int of two paths shifted left as 64 bits / c": ("a count of 64 or more: C++ does not say what such a shift gives", r"wrong: at p\+192: \w+, the C\+\+'s 0{8}"),
 }
-KNOWN_CPP.update({"second result in ecx / " + r: KNOWN["second result in ecx"] for r in "ce"})
+KNOWN_CPP["a vector passed in xmm0 / e"] = KNOWN["a vector passed in xmm0"]
+KNOWN_CPP["second result in ecx / c"] = KNOWN["second result in ecx"]
+KNOWN_CPP["second result in ecx / e"] = ("the callee's own code does not show that ecx is a result; its C++ returns eax alone", r"wrong: at p\+196")
 OWN = "the caller goes on with a value in a register that it knows this callee leaves alone"
 
 
