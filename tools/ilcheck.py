@@ -38,9 +38,13 @@ def nan2(a,b):
     u,v=(struct.unpack('<Q',struct.pack('<d',z))[0] for z in(a,b)); m=(1<<52)-1
     return a if (u&m,-(u>>63))>=(v&m,-(v>>63)) else b
 TAME=1000      # states from this seed on: nearly every value a pointer, so that few accesses are wild
+EVEN=2000      # and from this one on: floats that are often equal, for a function that compares floats (a < b against a <= b)
 def val(seed,*a):
     """a plausible dword: zero, small, a pointer, a float, noise"""
     h=mix(seed,*a); k=h%100; r=h>>8; p=seed%4 if seed<TAME else 4
+    if seed>=EVEN:
+        k=(k+37*seed)%100       # (so that each place is a float in some of these states)
+        if k<95: return 0x30000000+((r%0x4000000)&~3) if k<40 else 0x3fc00000 if k<90 else 0
     t=((25,45,77,97),(8,20,87,98),(45,60,82,97),(15,30,52,96),(3,8,97,99))[p]
     if k<t[0]: return 0
     if k<t[1]: return (1+(r%6)) if r%3 else (-1-(r//3%200))&M32
@@ -553,10 +557,11 @@ INEXACT={'sin','cos','tan','exp','atan2','asin','acos','log','log10','atan','sin
 BITS={'bittest','bittestandset','bittestandreset','bittestandcomplement','ibittestandset','ibittestandreset','iand','ior','ixor','cas16','casq'}
 CMPSS={'eq':lambda p,q:p==q,'lt':lambda p,q:p<q,'le':lambda p,q:p<=q,'neq':lambda p,q:p!=q,'nlt':lambda p,q:not p<q,'nle':lambda p,q:not p<=q,'ord':lambda p,q:p==p and q==q,'unord':lambda p,q:p!=p or q!=q}
 FPST=re.compile(r'^(f|movs[sd]$|mov[ahlu]+p[sd]|movq|movdq|movnt|cvt|movd$)')
+PUSH={0x68,0x6a,0x50,0x52,0x53,0x55,0x56,0x57}      # (not `push ecx`: cl makes room with it)
 def cleanups(o,img):
     """{address: bytes} of each `add esp, N` (`pop ecx` behind a call) that takes arguments off in the middle of a function:
-    not where the way to a ret is all pops, whose `add esp` frees the frame too"""
-    out={}; I=o['ins']
+    and apart, those with nothing but pops up to the ret, which free the frame too"""
+    out,end={},{}; I=o['ins']; fs=any(img.mem[i[0]-img.base]==0x64 for i in I)      # (a frame list entry is pushed and freed as locals are)
     for k,i in enumerate(I):
         b=img.mem[i[0]-img.base:i[0]-img.base+6]
         n=b[2] if b[:2]==b'\x83\xc4' and b[2]<0x80 else int.from_bytes(b[2:6],'little') if b[:2]==b'\x81\xc4' else \
@@ -564,8 +569,10 @@ def cleanups(o,img):
         if not n or any(j[2]=='and' and img.mem[j[0]-img.base:j[0]-img.base+2]==b'\x83\xe4' for j in I[max(0,k-3):k]): continue      # (`and esp, -16; add esp, 4`: a prolog)
         for j in I[k+1:k+12]:
             if j[2] in('call','push') or j[2][0]=='j' and j[2]!='jmp': out[i[0]]=n; break
-            if j[2] in('ret','jmp'): break
-    return out
+            if j[2] in('ret','jmp'):
+                if j[2]=='ret' and not fs: end[i[0]]=n
+                break
+    return out,end
 class Wrong(Exception):
     def __init__(s,kind,msg): s.kind,s.msg=kind,msg
 # ------------------------------------------------------------------------------------------------ the code
@@ -612,6 +619,10 @@ class Asm:
             if s.native is None and s.img.mem[(s.last or s.lo)-s.img.base]==0x64: return      # (fs:[0], the frame list: the IL has states instead)
             s.m.wr(a,b,f); s.asmw.add(a)
             if s.claimed: s.claimed.difference_update(range(a,a+n))
+            if s.native is None and s.last is not None:
+                q=s.last-s.img.base; q=s.img.mem[q],s.img.mem[q+1]
+                if q[0] in PUSH or q[0]==0xff and q[1]>>3&7==6: s.pushed.add(a)
+                else: s.pushed.discard(a)
     def on_code(s,uc,a,n,u):
         if s.quiet: return
         s.steps+=1
@@ -622,6 +633,9 @@ class Asm:
             if a in s.clean and s.native is None and s.lost is None:       # the caller takes its arguments off: each was some call's
                 sp=uc.reg_read(UC_X86_REG_ESP); no=[k for k in range(0,s.clean[a],4) if sp+k not in s.claimed]
                 if no: s.lost=(a,s.clean[a],len(no))
+            if a in s.ends and s.native is None and s.lost is None:        # before the ret it frees the locals too: what was pushed
+                sp=uc.reg_read(UC_X86_REG_ESP); no=[k for k in range(0,s.ends[a],4) if sp+k in s.pushed and sp+k not in s.claimed]
+                if no: s.lost=(a,s.ends[a],len(no))
         if s.steps>MAXSTEP: s.why='steps'; uc.emu_stop(); return
         if s.native is not None:
             if a==s.native: uc.emu_stop()       # (code translated by an earlier run does not stop at emu_start's end)
@@ -631,7 +645,7 @@ class Asm:
     def run(s,o,il,seed,plan,mem):
         uc=s.uc; s.lost=None; s.m=mem; s.seen=set(); s.steps=0; s.asmw=set(); ev=s.ev=[]
         s.lo=int(o['va'],16); s.hi=s.lo+o['size']; ins={i[0]:i for i in o['ins']}; s.regs0=R0=regs0(seed)
-        s.fpv=set(); s.claimed=set(); s.clean=cleanups(o,s.img)
+        s.fpv=set(); s.claimed=set(); s.clean,s.ends=cleanups(o,s.img); s.pushed=set()
         s.trig={i[0] for i in o['ins'] if i[2] in('fsin','fcos','fptan','fsincos')}
         s.fpst={i[0] for i in o['ins'] if FPST.match(i[2]) and s.img.mem[i[0]-s.img.base]!=0xa5}      # (a5: the string movsd)
         s.locks={i[0] for i in o['ins'] if i[2].startswith('lock') or i[2] in('xadd','cmpxchg') or (i[2]=='xchg' and s.img.mem[i[0]-s.img.base]==0x87 and s.img.mem[i[0]+1-s.img.base]<0xc0)}; s.pend=None
@@ -1044,8 +1058,9 @@ def check(o,asm,seeds=SEEDS):
     o['pop']=0; res=dict(va=o['va'],size=o['size'],nins=len(o['ins']),nil=len(il.L)); seen=set(); hit=set(); nj=collections.Counter(); ok=0; cov={}
     SWT.clear(); SWT.update(il.swc)
     o['pop']=o.get('retpop',0); wrong=None; nfp=0; dry=0; wild=0
-    for seed in itertools.chain(range(1,seeds+1),range(TAME,TAME+8)):
-        if seed>=TAME and (wild<ok or not ok): break
+    fcmp=any(x['op']=='OPCMP' and any(TY.get(y.rsplit(':',1)[1],'i')[0]=='f' for y in x['s'] if ':' in y) for x in il.L); done=False
+    for seed in itertools.chain(range(1,seeds+1),range(TAME,TAME+8),range(EVEN,EVEN+8)):
+        if done and seed<TAME or TAME<=seed<EVEN and (wild<ok or not ok) or seed>=EVEN and not fcmp: continue
         rng=random.Random(seed*7919); tab={}
         natural=seed<=3 and not il.sw; 
         def mk():
@@ -1092,7 +1107,7 @@ def check(o,asm,seeds=SEEDS):
             import traceback
             tb=traceback.extract_tb(e.__traceback__)[-1]; nj['checker: %s line %d %s'%(type(e).__name__,tb.lineno,str(e)[:40])]+=1
         n0=len(cov); cov.update({u:1 for u in used}); dry=dry+1 if len(cov)==n0 else 0
-        if dry>=7 and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])) and wild<ok: break
+        if dry>=7 and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])) and wild<ok: done=True
     res.update(runs=ok,wild=wild,ins_run=len(seen),il_run=len(hit),hits=sorted(hit),fpbr=nfp)
     if nj: res['nj']=dict(nj)
     if NEAR: res['near']=dict(NEAR); NEAR.clear()
@@ -1122,7 +1137,9 @@ def work(l):
     except Exception as e:
         import traceback
         r=dict(va=o['va'],size=o['size'],nins=o['nins'],verdict='not judged',nj={'crash '+traceback.format_exc()[-260:]:1})
-    r['status']=o['status']; r.pop('hits',None); r['c2']=o['c2']; r['od']=o['od']; return r
+    r['status']=o['status']
+    if not os.environ.get('ILCHECK_HITS'): r.pop('hits',None)      # (the IL lines the judged runs executed: liftmut.py)
+    r['c2']=o['c2']; r['od']=o['od']; return r
 if __name__=='__main__':
     from concurrent.futures import ProcessPoolExecutor
     ls=open(sys.argv[1]).read().splitlines(); J=int(sys.argv[3]) if len(sys.argv)>3 else 3
