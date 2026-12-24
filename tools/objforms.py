@@ -879,7 +879,21 @@ def in_condition(text):
                               r"\1if \(\(unsigned char\)\(\2\) != \(unsigned char\)0\) \{\n", text)):
         if _count(m.group(2), text) == 3:
             text = text.replace(m.group(0), "%sif ((unsigned char)(%s) != (unsigned char)0) {\n" % m.group(1, 3), 1)
+    # (the same inside a condition: `a && (x = p->F(), (unsigned char)(x) != 0)`)
+    for m in list(re.finditer(r"[(,] ?((t\d+) = (\(int\)[^;{}\n]*?->\w+\([^;{}\n]*\)), \(unsigned char\)\(\2\) != )", text)):
+        if _count(m.group(2), text) == 3 and _closed(m.group(3)):
+            text = text.replace(m.group(1), "(unsigned char)(%s) != " % m.group(3), 1)
     return text
+
+
+def _closed(e):
+    """Does e close every parenthesis it opens, and no other?"""
+    d = 0
+    for ch in e:
+        d += (ch == "(") - (ch == ")")
+        if d < 0:
+            return False
+    return d == 0
 
 
 def member_object(text):
@@ -968,7 +982,7 @@ def appended(text):
 
 _BITTEST = re.compile(
     r"(?m)^( *)(t\d+) = \(int\)\(\(int\)1\);\n(?:\1(t\d+) = \(int\)\((t\d+)\);\n)?"
-    r"\1(t\d+) = \(int\)\(\2 << \(unsigned char\)\((\w+)\)\);\n"
+    r"\1(t\d+) = \(int\)\(\2 << (?:\(unsigned char\))?\((\w+)\)\);\n"
     r"\1(t\d+) = \(unsigned char\)\(\(unsigned char\)\(\5\) & \(unsigned char\)(\d+)\);\n\1if \(\7 (!=|==) \(unsigned char\)0\)")
 
 

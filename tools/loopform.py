@@ -894,10 +894,26 @@ def undo(text, steps=STEPS):
     return x if x != text else None
 
 
+def level(u):
+    """A loop body that ends in `if (c) { A } else { leave }` where A steps variables: `if (!c) { leave } A`, the steps on
+    the loop's own level, where the other steps look for them."""
+    for _l, _i, n, _p in list(walk_nodes(u.body)):
+        z = n.body[-1] if n.kind == "do" and n.cond not in ("0", "1") and n.body else None
+        if z is None or z.kind != "if" or not z.els:
+            continue
+        go, out = degoto.falls(z.then), degoto.falls(z.els)
+        if go == out or (z.els if go else z.then)[-1].kind not in ("ret", "break"):
+            continue
+        on, off = (z.then, z.els) if go else (z.els, z.then)
+        if any(x.kind == "stmt" and SET.match(x.text) and lin(SET.match(x.text).group(2))[0] == {SET.match(x.text).group(1): 1} for x in on):
+            n.body[-1:] = [N("if", cond=degoto.negate(z.cond) if go else z.cond, then=off)] + on
+
+
 def body(text, steps):
     """undo for the last function of text."""
     u = branchform.Unit(text)
     changed = False
+    level(u)
     for step in steps:
         if step == "range":
             continue

@@ -314,7 +314,8 @@ def again(u, least=2):
     for t, e, n in defs:
         by.setdefault(t, []).append((_DEF.match(n.text).group(2), n))
     allt = "\n".join(degoto.emit(u.body))
-    fixed = lambda x: x in by and len(by[x]) == 1 or x not in by and re.match(r"a\d+$", x)
+    # (a parameter that is set anywhere has two values: the one it came with too)
+    fixed = lambda x: x[0] == "t" and len(by.get(x, ())) == 1 or x not in by and re.match(r"a\d+$", x)
 
     def expand(e, depth=0):
         if not _pure(e) or depth > 4:
