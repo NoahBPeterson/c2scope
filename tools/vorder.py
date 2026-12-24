@@ -13,12 +13,14 @@ worth trying is judged by the parts of its name (the rewrites):
     one whose versions came closer to the original than the others goes first.
 
 Order.items() yields the versions in that order and takes the results so far into account every time it is asked for more
-(clbatch.Texts.ahead asks in groups); tell() hands it a result. It ends when nothing left is worth STOP. L2C_ORDER=0 turns it off
+(clbatch.Texts.ahead asks in groups); tell() hands it a result. It ends when nothing left is worth STOP;
+the rest down to LAST comes after the rewrites of the closest versions (lbench._second). L2C_ORDER=0 turns it off
 (the lifter's own order, all of them); L2C_ORDER_STOP=0 keeps the order and tries all.
 """
 import collections, glob, gzip, json, os, re, sys
 
-STOP = 0.01
+STOP = 0.03
+LAST = 0.002                                # .. and where the search goes back to the rest, once its other means are used up
 STEPS = (8, 12, 16, 24, 32)                 # versions between two looks at the results
 _TABLE = [None]
 
@@ -55,7 +57,7 @@ class Order:
         self.prior = [(3.0 * win[n] / (had[n] + 3) + sum((win[k] + .02) / (had[k] + 2) for k in t) / len(t)) ** .7
                       for n, t in zip(self.names, self.tags)]
         self.tried, self.new = collections.Counter(), collections.Counter()
-        self.codes, self.close, self.best = set(), {}, None
+        self.codes, self.close, self.best, self.out = set(), {}, None, set()
 
     def tell(self, name, code, cost):
         """The version `name` gave this code (anything hashable; None: it did not compile), so far off (None: unknown)."""
@@ -82,19 +84,23 @@ class Order:
                 q *= (self.best + 4.0) / (min(near) + 4)
         return self.prior[i] * q
 
-    def items(self):
-        left, step, first = list(range(len(self.items_))), 0, True
-        while left:
+    def items(self, stop=None):
+        """The versions not handed out yet, best first, until none is worth `stop` (default: the order's own)."""
+        stop, step, first = self.stop if stop is None else stop, 0, not self.out
+        while True:
+            left = [i for i in range(len(self.items_)) if i not in self.out]
+            if not left:
+                return
             rank = sorted((-self.worth(i), i) for i in left)
             n = self.steps[min(step, len(self.steps) - 1)]
             step += 1
-            take = [i for w, i in rank[:n] if -w >= self.stop or first]
+            take = [i for w, i in rank[:n] if -w >= stop or first]
             first = False
             if not take:
                 return
             for i in take:
+                self.out.add(i)
                 yield self.items_[i]
-            left = [i for _w, i in rank[len(take):]]
 
 
 def learn(runs):
@@ -118,7 +124,7 @@ def learn(runs):
             for l in open(r):
                 add([(v[0], bool(v[-1])) for v in json.loads(l)["v"]])
                 n += 1
-    return {k: [win[k], had[k]] for k in sorted(had) if win[k] or had[k] >= 3 and k in {t for t in tags(k)}}, n
+    return {k: [win[k], had[k]] for k in sorted(had) if win[k] > 1 or had[k] >= 3 and tags(k) == [k]}, n
 
 
 def main(argv):

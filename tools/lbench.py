@@ -492,7 +492,7 @@ class _Versions:
         self.texts = clbatch.Texts(p[:-4], fl, lambda t: "lb%d_%s" % (os.getpid(), hashlib.md5(
             (name + r["va"] + fl + r["c2"] + t).encode()).hexdigest()[:12]))
         self.has, self.ahead, self.close = self.texts.has, self.texts.ahead, self.texts.close
-        self.codes, self.listing = {}, None        # (each version's code: regionjoin)
+        self.codes, self.scores, self.listing = {}, {}, None        # (each version's code: regionjoin)
 
     def _keep(self, text, obj):
         import w8_diff
@@ -515,6 +515,8 @@ class _Versions:
     def build(self, text):
         """(score or None, cl's output)"""
         import clbatch
+        if text in self.scores:
+            return self.scores[text], ""
         obj, log = self.texts.build(text)
         if not obj:
             _vlog(self.row, text, None, None)
@@ -523,6 +525,7 @@ class _Versions:
             sc = score(obj, self.row, self.img)
             self._keep(text, obj)
             _vlog(self.row, text, sc, obj)
+            self.scores[text] = sc
             return sc, log
         finally:
             clbatch.drop(obj)
@@ -556,6 +559,7 @@ def _build_row2(w, vers):
         _vlog(r, gv[1][0][1] if gv else "", first, obj)
         if gv:
             vers._keep(gv[1][0][1], obj)
+            vers.scores[gv[1][0][1]] = first
         os.remove(obj)
     if gv is None:
         if os.environ.get("L2C_MATRIX") == "1":
@@ -566,20 +570,21 @@ def _build_row2(w, vers):
     if os.environ.get("L2C_MATRIX") == "1":
         _matrix(w, first, vs)
     tried = [(first, vs[0][0], vs[0][1])] if first.get("status") == "DIFF" else []
-    ntried, t0, c0, clerr = 1, time.time(), clbatch.now(), []
+    ntried, t0, c0, clerr, phases = 1, time.time(), clbatch.now(), [], {}
     if obj is None:
         clerr.append([vs[0][0], first["err"][-140:]])
     early = float(os.environ.get("L2C_EARLY_INS", "0"))   # first form this far off (% of instructions aligned): stop
-    if os.environ.get("L2C_MATRIX") != "1" and first.get("status") != "MATCH" and not _first_only() and \
-            not (first.get("status") == "DIFF" and (first.get("ins") or 0) < early):
-        import vorder                             # the versions in the order of what they are worth on this function
-        order = vorder.Order(vs[1:]) if vorder.on() and not os.environ.get("L2C_VARIANT_RANK") else None
-        if order and tried:
-            w_ = vers.look(vs[0][1])
-            order.tell(vs[0][0], w_ and w_[0], w_ and regionjoin.cost(w_))
-        for vname, text in vers.ahead(order.items() if order else _ranked(vs[1:]), c0 + VARIANT_BUDGET,
-                                      **({"steps": vorder.STEPS} if order else {})):
-            if clbatch.now() - c0 > VARIANT_BUDGET and not vers.has(text):
+    import vorder
+    order = None                                  # the versions in the order of what they are worth on this function
+    if vorder.on() and not _first_only() and not os.environ.get("L2C_VARIANT_RANK"):
+        order = vorder.Order(vs[1:])
+
+    def versions(todo):
+        """Compile and score these versions until one matches (True) or the time is up."""
+        nonlocal ntried, best
+        until = clbatch.now() + VARIANT_BUDGET
+        for vname, text in vers.ahead(todo, until, **({"steps": vorder.STEPS} if order else {})):
+            if clbatch.now() > until and not vers.has(text):
                 break                             # (0070aed0: 30 s a variant, each an internal error of cl's)
             sc, _log = vers.build(text)
             ntried += 1
@@ -596,17 +601,28 @@ def _build_row2(w, vers):
                     sc.get("bdiff", 1 << 30) < best[0].get("bdiff", 1 << 30):
                 best = (sc, vname, text)
             if sc["status"] == "MATCH":
-                break
-    if best[0].get("status") != "MATCH" and tried and not _first_only() and float(os.environ.get("L2C_SECOND", "40")) > 0 and \
-            "/Od" not in fl.split() and r["size"] <= 4000:
-        got, n2 = _second(r, img, fl, tried, vers)
-        ntried += n2
-        if got:
-            best = got
-    x = dict(best[0], goto=shapes, variant=best[1], nvariants=len(vs), ntried=ntried, vsecs=round(time.time() - t0, 1), vcpu=round(clbatch.now() - c0, 1),
-             first_ins=first.get("ins"), first_bdiff=first.get("bdiff"))     # what early stopping / ordering is chosen from
+                return True
+        return False
+    if os.environ.get("L2C_MATRIX") != "1" and first.get("status") != "MATCH" and not _first_only() and \
+            not (first.get("status") == "DIFF" and (first.get("ins") or 0) < early):
+        if order and tried:
+            w_ = vers.look(vs[0][1])
+            order.tell(vs[0][0], w_ and w_[0], w_ and regionjoin.cost(w_))
+        second = float(os.environ.get("L2C_SECOND", "40")) > 0 and "/Od" not in fl.split() and r["size"] <= 4000
+        if not versions(order.items(None if second else 0) if order else _ranked(vs[1:])) and second and tried:
+            def rest():
+                """The versions left out so far: the best of them when one matches"""
+                return best if order and versions(order.items(vorder.LAST)) else None
+            got, n2 = _second(r, img, fl, tried, vers, rest, phases)
+            ntried += n2
+            if got and (got[0].get("status") == "MATCH" or best[0].get("status") == "DIFF"):
+                best = got
+    x = dict(best[0], goto=shapes, variant=best[1], nvariants=len(vs), ntried=ntried, vsecs=round(time.time() - t0, 1),
+             vcpu=round(clbatch.now() - c0, 1), first_ins=first.get("ins"), first_bdiff=first.get("bdiff"))     # what early stopping / ordering is chosen from
     if clerr:
         x["clerr"] = clerr
+    if phases:
+        x["phases"] = phases
     if best[0].get("status") != "MATCH" and shapes and os.environ.get("L2C_ALLOWGOTO") != "1":
         x["result"] = x.get("status")
         x["status"] = "UNSUPPORTED"
@@ -614,62 +630,115 @@ def _build_row2(w, vers):
     return r["va"], x, best[2]
 
 
-def _second(r, img, fl, tried, vers):
+def _second(r, img, fl, tried, vers, rest, phases):
     """The search after a function's versions, none of which matches: rewrites of the closest one at the instructions that
     differ (nearmiss.py), what several versions have right joined in one text (regionjoin.py), the forms for a register or a
-    slot that is another one (regfix2.py) and the lifter's readings (second.py) on the closest versions, and the first two again
-    on what these gave. -> ((score, name, text) of a match or None, how many were compiled)"""
+    slot that is another one (regfix2.py) and the lifter's readings (second.py) on the closest versions; and again as long as
+    that brings the code closer. rest(): the versions not tried yet, a match or None (they are added to tried).
+    -> ((score, name, text) of a match, or of the closest version, or None; how many were compiled).
+    phases: the seconds each part took are added to it."""
     import regfix2, regionjoin, schedfix2, second
-    va, ntried = int(r["va"], 16), 0
+    from clbatch import now
+    va, ntried, t0 = int(r["va"], 16), 0, now()
     data = bytes(img.bytes_at(va, r["size"]))
     more = regionjoin.on()
     budget = float(os.environ.get("L2C_SECOND", "40"))
+    names, pool, near_at = {}, [], collections.Counter()
 
-    def near(pool, n):
-        """nearmiss.improve from the closest versions of pool (regionjoin's), when they are near"""
+    def near():
+        """nearmiss.improve from the closest versions of the pool, when they are near: a little from each, more from the first,
+        and further on from one that has been here before"""
+        nonlocal ntried
         import nearmiss
-        starts = regionjoin.closest(pool, 4, 8)
-        if not starts or regionjoin.cost(starts[0][0]) > regionjoin.NEAR:
-            return None, 0
-        t, sc, steps, k = nearmiss.improve(starts[0][1], va, r["size"], data, corpusmod.unpack(r["mask"]), vers.texts,
-                                           lambda o: score(o, r, img), n, starts=[x[1] for x in starts[1:]],
-                                           fast="/fp:fast" in fl)
-        if sc and sc["status"] == "MATCH":
-            return (sc, ">".join(["near"] + [x.split("@")[0] for x in steps]), t), k
-        if steps:                                  # closer: it takes part in what follows
-            vers(t)
-            w = vers.look(t)
+        for at, (w, text) in enumerate(regionjoin.closest(pool, 8, 12)):
+            if regionjoin.cost(w) > regionjoin.NEAR:
+                break
+            n = (60, 150, 0)[min(near_at[w[0]], 2)] if not at else 0 if near_at[w[0]] else \
+                40 if regionjoin.cost(w) <= 12 and at < 5 else 12
+            if not n:
+                continue
+            near_at[w[0]] += 1
+            t, sc, steps, k = nearmiss.improve(text, va, r["size"], data, corpusmod.unpack(r["mask"]), vers.texts,
+                                               lambda o: score(o, r, img), n, fast="/fp:fast" in fl)
+            ntried += k
+            name = ">".join([names.get(text, "")] + ["near"] + [x.split("@")[0] for x in steps])
+            if sc and sc["status"] == "MATCH":
+                return sc, name, t
+            if steps:                              # closer: it takes part in what follows
+                sc = vers(t)
+                w = vers.look(t)
+                if sc and w:
+                    names.setdefault(t, name)
+                    pool.append((w, t))
+                    tried.append((sc, name, t))
+        return None
+
+    def timed(what, fn, *args):
+        """fn(*args), its seconds under `what` in the row's `phases`"""
+        t = now()
+        try:
+            return fn(*args)
+        finally:
+            phases[what] = round(phases.get(what, 0) + now() - t, 2)
+
+    def both():
+        nonlocal ntried
+        got = timed("near", near)
+        if not got:
+            got, k, _p = timed("join", joined)
+            ntried += k
+        return got
+
+    def joined():
+        return regionjoin.join(tried, vers, vers.look, float(os.environ.get("L2C_JOIN_S", "15")), pool=pool, names=names)
+
+    def readings():
+        nonlocal tried, ntried, pool
+        got = None
+        if os.environ.get("L2C_REGFIX2", "1") == "1":
+            got, k = regfix2.closest(tried, va, vers, data)
+            ntried += k
+        if not got:
+            extra = None
+            if os.environ.get("L2C_SCHED2", "1") == "1":
+                ins = schedfix2.disasm(data, va)
+                extra = lambda t: schedfix2.forms(t, ins)
+            got, k, tried = second.climb(tried, va, vers, budget, extra=extra)
+            ntried += k
+        return got
+    if not more:
+        return rest() or readings(), ntried
+
+    def add(more_):
+        have = {t for _w, t in pool}
+        for _s, n_, t in more_:
+            names.setdefault(t, n_)
+            w = None if t in have else vers.look(t)
             if w:
                 pool.append((w, t))
-        return None, k
-
-    def both(tried, n, width=3):
-        nonlocal ntried
-        pool = [(w, t) for w, t in ((vers.look(t), t) for _s, _n, t in tried) if w]
-        got, k = near(pool, n)
-        ntried += k
-        if not got:
-            got, k, pool = regionjoin.join(tried, vers, vers.look, float(os.environ.get("L2C_JOIN_S", "15")), width=width,
-                                           pool=pool)
-            ntried += k
-        return got, pool
-    got = None
-    if more:
-        got, pool = both(tried, 60)
-        have = {t for _s, _n, t in tried}
-        tried = tried + [(vers(t), "join", t) for _w, t in regionjoin.closest(pool, 3, 0) if t not in have]
-    if not got and os.environ.get("L2C_REGFIX2", "1") == "1":
-        got, k = regfix2.closest(tried, va, vers, data)
-        ntried += k
+    far = lambda: min((regionjoin.cost(w) for w, _t in pool), default=0)
+    add(tried)
+    got, was = both(), None
     if not got:
-        extra = None
-        if os.environ.get("L2C_SCHED2", "1") == "1":
-            ins = schedfix2.disasm(data, va)
-            extra = lambda t: schedfix2.forms(t, ins)
-        got, k, tried = second.climb(tried, va, vers, budget, extra=extra)
-        ntried += k
-    if not got and more:
-        got, _pool = both(tried, 150)
+        n_ = len(tried)
+        got = timed("rest", rest)
+        if not got and len(tried) > n_:
+            add(tried[n_:])
+            got = both()
+    while not got and pool and (was is None or far() < was) and now() - t0 < 2 * budget:
+        was = far()
+        have = {t for _s, _n, t in tried}
+        tried = tried + [x for x in ((vers(t), names.get(t, "join"), t) for _w, t in regionjoin.closest(pool, 5, 1 << 30)
+                                      if t not in have) if x[0]]
+        got = timed("readings", readings)
+        if not got:
+            add(tried)
+            got = both()
+    if not got and pool:                           # the closest is what the row keeps
+        w, t = regionjoin.closest(pool, 1, 0)[0]
+        sc = vers(t)
+        if sc:
+            got = (dict(sc, cost=regionjoin.cost(w)), names.get(t, "join"), t)
     return got, ntried
 
 

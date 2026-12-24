@@ -227,16 +227,20 @@ def closest(pool, n, slack):
     return out
 
 
-def join(tried, comp, look, budget=20.0, width=3, most=12, each=40, rounds=8, log=None, pool=None):
+def join(tried, comp, look, budget=20.0, width=3, most=12, each=40, rounds=8, log=None, pool=None,
+         names=None):
     """tried: [(score, name, text)]; comp(text) -> score or None (with ahead() / has(): clbatch.Texts); look(text) -> what
     Listing.wrong says of that text's code, or None. -> ((score, name, text) of a match or None, how many were compiled,
     every version as (Listing.wrong, text))."""
     from clbatch import now
     ahead, has = getattr(comp, "ahead", lambda items, *_a: items), getattr(comp, "has", lambda _t: False)
     until, n = now() + budget, 0
-    seen, names, codes = {t.strip() for _s, _n, t in tried}, {t: name for _s, name, t in reversed(tried)}, set()
+    seen, codes = {t.strip() for _s, _n, t in tried}, set()
+    if names is None:
+        names = {t: name for _s, name, t in reversed(tried)}
     if pool is None:
         pool = [(w, t) for w, t in ((look(t), t) for _s, _n, t in tried) if w is not None]
+    seen |= {t.strip() for _w, t in pool}
     done = set()
     for r in range(rounds):
         pool.sort(key=lambda x: cost(x[0]))
