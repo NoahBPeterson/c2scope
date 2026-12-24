@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fuzz tools/degoto.py: random switch / goto functions, every rewrite degoto.variants gives compiled natively (clang,
+"""Fuzz tools/degoto.py: random switch / goto functions and goto functions with tests of variables, every rewrite degoto.variants gives compiled natively (clang,
 no cl) and its execution trace compared with the goto version's. A byte comparison cannot see a rewrite that changes
 behaviour. usage: degoto_fuzz.py [PROGRAMS [SEED]]; exit 1 on a difference or a rewrite that does not compile."""
 import os,sys,random,subprocess,collections,tempfile
@@ -35,6 +35,33 @@ def gen():
         elif c<.68: out.append(sw("    "))
     out+=["    return t1;","}"]
     return "\n".join(out)
+def gen_tests():
+    """Forward gotos around tests of two variables with small constants: jumps past tests whose answer is known (srcflow)."""
+    nb=rnd.randint(3,7); L=["Lb%d"%k for k in range(nb)]; V=["v1","v2"]
+    test=lambda: "%s %s (int)%d"%(rnd.choice(V),rnd.choice(["==","!=","==","!=","<=",">"]),rnd.choice([0,0,0,1]))
+    def val():
+        v=rnd.choice(V)
+        return "%s = (int)((int)%d);"%(v,rnd.randint(0,1)) if rnd.random()<.5 else "%s = (int)(R(2));"%v
+    out=["int f(int a)","{","    int v1;","    int v2;","    v1 = (int)(R(2));","    v2 = (int)(R(2));"]
+    for k,l in enumerate(L):
+        out+=["    %s:;"%l]+["    T(%d);"%k]*(rnd.random()<.5)
+        for q in range(rnd.randint(1,3)):
+            c=rnd.random()
+            to=rnd.choice(L[k+1:]+["Lend"])
+            if c<.3: out.append("    if (%s) goto %s;"%(test(),to))
+            elif c<.55:
+                out+=["    if (%s) {"%test(),"        T(%d);"%(200+10*k+q)]
+                if rnd.random()<.4: out.append("        "+val())
+                e=rnd.random()
+                if e<.4: out.append("        goto %s;"%to)
+                elif e<.55: out.append("        return (int)(%s);"%rnd.choice(V+["7"]))
+                out.append("    }")
+            elif c<.75: out.append("    "+val())
+            else: out.append("    T(%d);"%(300+10*k+q))
+        c=rnd.random()
+        if c<.2: out.append("    return (int)(v1);")
+        elif c<.4 and k+1<nb: out.append("    goto %s;"%rnd.choice(L[k+1:]))
+    return "\n".join(out+["    Lend:;","    return (int)(v2);","}"])
 PRE='''#include <stdio.h>
 #include <stdlib.h>
 #include <setjmp.h>
@@ -47,7 +74,7 @@ MAIN='''int main(){ static char bd[99]; int nb=0; for(int q=0;q<400;q++){ unsign
 '''
 st=collections.Counter(); bad=[]
 for it in range(N):
-    src=gen()
+    src=gen() if it%2 else gen_tests()
     try: vs=D.variants(src)
     except D.Fail: st["refused"]+=1; continue
     st["ok"]+=1
