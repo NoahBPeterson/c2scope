@@ -3078,6 +3078,24 @@ def eh_unit(lf, em, va, params, typed, head):
     return "\n".join(hd_ + sub + [cdecl]) + "\n\n" + fn + "\n"
 
 
+def _placement_copies(stmts, off, state):
+    """The statements without cl's stores of a placement address in the home of the parameter at off: the last one in
+    front of a mark that enters the state, no call between. Any other store there is the source's: a variable that
+    shares the home (`end = move(..)` in a vector's insertion; it was dropped with them, and the parameter's old value read)."""
+    store, last = re.compile(r"^\s+\*\(int\*\)&\(a%d\) = \(int\)\(t\d+\);$" % off), None
+    gone = set()
+    for k, l in enumerate(stmts):
+        if store.match(l):
+            last = k
+        elif re.match(r"^\s*__EH\(%d\);$" % state, l):
+            if last is not None:
+                gone.add(last)
+            last = None
+        elif re.search(r"\bFUN_|->|\)\(|__EH\(", l):
+            last = None
+    return [l for k, l in enumerate(stmts) if k not in gone]
+
+
 def eh_scoped(lf, il, this_alias, img, va, params, ret, typed):
     """The general writer of EH states as scopes (eh_scopes.py), for what eh_unit refuses: the C++, or None with the
     reason in lf.eh_scope_why. L2C_EHSCOPES=0: off."""
@@ -3098,9 +3116,9 @@ def eh_scoped(lf, il, this_alias, img, va, params, ret, typed):
     stmts = eh_tidy([l for l in lines[1:-1] if not DECL.match(l)])
     decls = [l for l in lines[1:-1] if DECL.match(l)]
     if any(x["kind"] == "pdelete" for x in lf.eh["states"]):
-        for x in lf.eh["states"]:                        # cl's own copy of the placement address
+        for n_, x in enumerate(lf.eh["states"]):         # cl's own copy of the placement address
             if x.get("off2"):
-                stmts = [l for l in stmts if not re.match(r"^\s+\*\(int\*\)&\(a%d\) = \(int\)\(t\d+\);$" % x["off2"], l)]
+                stmts = _placement_copies(stmts, x["off2"], n_)
         stmts, decls = _params_for_copies(stmts, decls, True)
     body = "\n".join(["{"] + decls + stmts + ["}"])
     if os.environ.get("L2C_EHDEGOTO", "0") != "0" and degoto.HAS_GOTO.search(body):
