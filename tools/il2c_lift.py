@@ -4134,7 +4134,7 @@ def first_form(text, lf, va, flags=None):
     steps = [grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
              lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or joinret.join, lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
              step_first, lambda t: rot_order(t, lf)]
-    objs = objforms.ON and not (flags and "/Od" in flags.split())
+    objs = objforms.ON and not (flags and {"/Od", "/TC"} & set(flags.split()))
     if objs:
         steps.append(lambda t: objforms.struct_copies(t, early=True))     # (before methods: a copy it takes into a member function is one there too)
     if not (flags and "/TC" in flags.split()):

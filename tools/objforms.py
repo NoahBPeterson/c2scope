@@ -247,13 +247,13 @@ def struct_copies(text, least=3, most=16, at="store", early=False):
 
 
 def _constant_store(l, L):
-    """A plain store of a constant (or of a float temporary that holds one) through a pointer."""
+    """A plain store of a constant (or of a float temporary that holds one) or of a parameter through a pointer."""
     s = _split(l)
-    if not s or not re.match(r"^\*\([\w ]+\*\)\(\(char\*\)\(\w+\)", s[1]):
+    if not s or not re.match(r"^\*\([\w ]+\*\)\(\(char\*\)\((?:\(int\)\()?\w+\)", s[1]):
         return False
-    v = re.sub(r"\((?:unsigned )?\w+\)|[() ]", "", s[2])
+    v = re.sub(r"\((?:unsigned )?(?:int|char|short|float|double|bool)\)|[() ]", "", s[2])
     d = [m for m in map(_DEF.match, L) if m and m.group(2) == v]
-    return bool(re.match(r"^-?[\d.]+f?$", v) or len(d) == 1 and _FCONST.match(d[0].group(3)))
+    return bool(re.match(r"^(?:-?[\d.]+f?|p?a\d+)$", v) or len(d) == 1 and _FCONST.match(d[0].group(3)))
 
 
 def _ok(L, run, writes, count, al):
@@ -954,7 +954,7 @@ def appended(text):
 
 _BITTEST = re.compile(
     r"(?m)^( *)(t\d+) = \(int\)\(\(int\)1\);\n(?:\1(t\d+) = \(int\)\((t\d+)\);\n)?"
-    r"\1(t\d+) = \(int\)\(\2 << \(unsigned char\)\((t\d+)\)\);\n"
+    r"\1(t\d+) = \(int\)\(\2 << \(unsigned char\)\((\w+)\)\);\n"
     r"\1(t\d+) = \(unsigned char\)\(\(unsigned char\)\(\5\) & \(unsigned char\)(\d+)\);\n\1if \(\7 (!=|==) \(unsigned char\)0\)")
 
 
