@@ -686,9 +686,9 @@ liftcalls.py list                       # the groups
 In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
 So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
 
-553 pairs: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+554 pairs: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
 of cl's own choice; argument areas; function pointers and tables; thunks, adjustors and tail calls; calls after a branch;
-registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. 543 are right and 10
+registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. 544 are right and 10
 are known not to pass; the list `KNOWN` in the tool gives the reason for each:
 
 - a jump through a pointer (4 cases): only the function's own callers show how many arguments go along;
@@ -697,7 +697,7 @@ are known not to pass; the list `KNOWN` in the tool gives the reason for each:
 - `o->get()->m(x)` with x pushed before the virtual `get()`: the same code as `o->get(x)->m()`;
 - a conditional jump out of the function: refused, the function list has cut one function in two.
 
-Through C++, 1,037 of the 1,202 functions are right and 158 have no C++: the registers are ones that no C++ declaration
+Through C++, 1,040 of the 1,205 functions are right and 158 have no C++: the registers are ones that no C++ declaration
 can name. The other 7 belong to the known cases above.
 
 What the lifter reads from the code:
