@@ -737,7 +737,7 @@ choice, switches that read an argument in some cases only, results through wrapp
 the default flags, with `/fp:fast`, and on 13.10 and 15.00; at `/O1` one is refused (known, in `liftcalls_cl.py`). `--flags` compiles
 them otherwise.
 
-Through C++, 1,963 of the 2,048 functions are right, 77 have no C++ and 8 are known (`KNOWN_CPP`: the refused cases above,
+Through C++, 1,965 of the 2,050 functions are right, 77 have no C++ and 8 are known (`KNOWN_CPP`: the refused cases above,
 and an `__int64` shifted by 64 or more, for which C++ has no answer). "No C++" is the writer's answer when
 
 - the function takes values in registers no declaration can name. Where it is static in the original, cl chooses the same
