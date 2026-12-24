@@ -629,7 +629,8 @@ class Asm:
         if s.native is not None:
             if a==s.native: uc.emu_stop()       # (code translated by an earlier run does not stop at emu_start's end)
             return
-        if a in s.stops or not(s.lo<=a<s.hi): s.why='stop'; s.pc=a; uc.emu_stop()
+        if s.free and a in s.free: return
+        if a in s.stops or s.free or not(s.lo<=a<s.hi): s.why='stop'; s.pc=a; uc.emu_stop()
     def run(s,o,il,seed,plan,mem):
         uc=s.uc; s.lost=None; s.m=mem; s.seen=set(); s.steps=0; s.asmw=set(); ev=s.ev=[]
         s.lo=int(o['va'],16); s.hi=s.lo+o['size']; ins={i[0]:i for i in o['ins']}; s.regs0=R0=regs0(seed)
@@ -647,7 +648,7 @@ class Asm:
                 d=int(il.sw[i[0]]['n']['def'][1:],16)
                 for j in o['ins'][max(0,k-5):k]:
                     if j[2] in('ja','jae') and j[3]==d: s.swja[j[0]]=i[0]; s.stops.add(j[0])
-        s.swf={}; s.last=s.last2=None
+        s.swf={}; s.last=s.last2=None; s.free=None
         for k,v in R0.items(): uc.reg_write(REGS[k],v)
         uc.reg_write(UC_X86_REG_ESP,ESP0); uc.reg_write(UC_X86_REG_EFLAGS,0x202); uc.reg_write(UC_X86_REG_FPCW,0x27f); uc.reg_write(UC_X86_REG_FPTAG,0xffff); uc.reg_write(UC_X86_REG_FPSW,0); uc.reg_write(UC_X86_REG_MXCSR,0x1f80)
         mem.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))}); uc.mem_write(ESP0,struct.pack('<I',RET))
@@ -678,6 +679,20 @@ class Asm:
                     if f==d: ev.append(('sw',w,d if nat else None)); pc=d
                     else: s.swf[w]=(f,d if nat else None); pc=a+ins[a][1]
                     continue
+                if a in il.br and a in ins and ins[a][2] in('cmp','test'):       # one branch of the IL, several of the code: a 64-bit compare
+                    g,todo,out=set(),[a],set(); nt=il.br[a]['to']
+                    while todo:
+                        q=todo.pop(); j=ins.get(q)
+                        if q in g or q in out: continue
+                        if j is None or j[2] not in('cmp','test') and (j[2][0]!='j' or j[2]=='jmp' or j[3] is None) or q!=a and (q in il.br or q==nt): out.add(q); continue
+                        g.add(q); todo+=[q+j[1]]+([j[3]] if j[2][0]=='j' else [])
+                    if nt not in out or len(out)!=2: raise NotJudged('a branch of several jumps')
+                    s.free=g; s.pc=None
+                    try: uc.emu_start(a,0xFFFFFFF0)
+                    finally: s.free=None
+                    if s.pc not in out: raise NotJudged('a branch of several jumps')
+                    f=plan(a,(True,False)); c=s.pc==nt; ev.append(('br',a,c))
+                    pc=nt if (c if f is None else f) else next(q for q in out if q!=nt); continue
                 if a in il.br and a in ins:
                     r=a
                     if ins[a][2]=='jmp':                    # the IL has the branch it jumps to here (two compares, one jcc)
