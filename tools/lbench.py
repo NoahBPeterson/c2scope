@@ -424,6 +424,7 @@ def _lift_row(r):
 
 
 _BUILD = {}
+SECOND_FAR = float(os.environ.get("L2C_FAR", "60"))   # _second's early stop: regionjoin.cost of the closest text
 VARIANT_BUDGET = float(os.environ.get("L2C_VARIANT_BUDGET", "60"))   # seconds (clbatch.now) of variants per row
 
 
@@ -721,15 +722,20 @@ def _second(r, img, fl, tried, vers, rest, phases):
                 pool.append((w, t))
     far = lambda: min((regionjoin.cost(w) for w, _t in pool), default=0)
     add(tried)
+    phases["cost"] = [far()]                       # (how far off the closest was before each part)
     got, was = both(), None
+    late = got or far() <= SECOND_FAR              # further off than that with the right parts joined: not found by what follows
     if not got:
+        phases["cost"].append(far())
+    if not got and late:
         n_ = len(tried)
         got = timed("rest", rest)
         if not got and len(tried) > n_:
             add(tried[n_:])
             got = both()
-    while not got and pool and (was is None or far() < was) and now() - t0 < 2 * budget:
+    while not got and late and pool and (was is None or far() < was) and now() - t0 < 2 * budget:
         was = far()
+        phases["cost"].append(was)
         have = {t for _s, _n, t in tried}
         tried = tried + [x for x in ((vers(t), names.get(t, ">joined"), t) for _w, t in regionjoin.closest(pool, 5, 1 << 30)
                                       if t not in have) if x[0]]
