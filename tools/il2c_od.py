@@ -11,7 +11,7 @@ import textre as re
 
 TMP = re.compile(r"\bt\d+\b")
 DEFL = re.compile(r"^(\s+)(t\d+) = (.*);$")
-DECL = re.compile(r"^\s+(?!return\b|goto\b)[\w ]+\*? t\d+(?:\[\d+\])?;$")
+DECL = re.compile(r"^(?!\s+(?:return|goto)\b)\s+[\w ]+\*? t\d+(?:\[\d+\])?;$")
 SLOT = re.compile(r"\b(?:v_l\d+|a\d+|self)\b")
 CTRL = re.compile(r"^\s*(?:\}|.*\{\s*$|L\w+:;|goto\b|if\b|else\b|do\b|while\b|switch\b|case\b|default\b|break\b|continue\b|"
                   r"return\b|__EH|__SWITCH|/\*)")

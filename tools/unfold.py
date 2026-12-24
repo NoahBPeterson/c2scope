@@ -145,6 +145,7 @@ def early_object(t, lf, arg=True):
                 if q and ls[j].startswith(ind) and ls[j][len(ind)]!=' ':
                     n+=1; new='%s%s* __restrict er%d = (%s*)(%s + (int)%s);'%(ind,q.group(1),n,q.group(1),b,c)
                     ls[j]=ls[j].replace(q.group(0),'er%d->'%n)
+                    ls[j]=p.sub('(%s + (int)%s)'%(b,c),ls[j])           # (the argument may be a member of the same object)
                     if arg:
                         a=re.search(r'->FUN_[0-9a-f]{8}\(\(unsigned int\)\(((?:\(int\)|\()*\*\(int\*\)\(\(char\*\)\(t\d+\)(?: \+ \d+)?\)\)*)\)(?=[,)])',ls[j])
                         if a and a.group(1).count('(')==a.group(1).count(')'):
