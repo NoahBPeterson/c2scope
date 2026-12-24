@@ -1820,6 +1820,9 @@ def _drop_tail_continue(b):
             break
 
 
+RESTORED = set()        # the strategies of the last variants() that wrote a return again c2 had merged (srcflow.py)
+
+
 def run_strategy(body_lines, void, rules, opts, limit=400):
     t = Tree(parse(body_lines), void)
     t.cases = opts.get("cases")
@@ -1841,8 +1844,8 @@ def run_strategy(body_lines, void, rules, opts, limit=400):
         pass
     if opts.get("swap"):
         swap_moved(t.body, t.void)
-    if opts.get("cases"):
-        _srcflow().own_ends(t.body)
+    if opts.get("cases") and _srcflow().own_ends(t.body) or getattr(t, "restored", False):
+        RESTORED.add(opts.get("name"))
     if opts.get("tidy"):
         tidy(t.body)
     if opts.get("search"):
@@ -1974,6 +1977,7 @@ def variants(text, strategies=None):
     if given is None and ADDR[0]:                  # the code's own order of the arms, and its last return last
         strategies = [(n + "+addr", r, dict(o, addr=True)) for n, r, o in strategies if o.get("tidy")] + [
             ("ends-" + n, r, dict(o, addr=True, ends=True, tidy=True)) for n, r, o in STRATEGIES if n in ("natural", "tails")]
+    RESTORED.clear()
     t0, cap = time.process_time(), float(os.environ.get("L2C_DEGOTO_SECS", "15"))
     for name, rules, opts in strategies:
         if time.process_time() - t0 > (cap if out else 2 * cap):    # thousands of bytes: the forms found so far
@@ -1982,7 +1986,7 @@ def variants(text, strategies=None):
         if opts.get("join") and time.process_time() - t0 > cap / 3:     # (the joined forms only where the others were quick:
             why.append("%s: no time" % name)                          # they doubled the lifts lbench cut off at 60 seconds)
             continue
-        opts = dict(opts, until=t0 + 2 * cap)
+        opts = dict(opts, until=t0 + 2 * cap, name=name)
         new = list(lines)
         try:
             for s, a, e in reversed(bodies):

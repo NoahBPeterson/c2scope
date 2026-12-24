@@ -476,9 +476,10 @@ def own_ends(lst):
     """`case A: X; case B: return k;` is `case A: X; return k; case B: return k;`: c2 merges the cases' equal returns, so
     a case that runs into one had its own (Spore 005dbf80: 245 bytes off without it)."""
     from degoto import children, node_falls, _copies
+    done = False
     for n in lst:
         for _r, sub in children(n):
-            own_ends(sub)
+            done |= own_ends(sub)
         if n.kind != "switch":
             continue
         b, k = n.body, len(n.body) - 1
@@ -492,7 +493,9 @@ def own_ends(lst):
                     e += 1
                 if e < len(b) and b[e].kind in ("ret", "break") and e - q <= 3:
                     b[k:k] = _copies(b[q:e + 1])
+                    done = True
             k -= 1
+    return done
 
 
 def back_return(t, opts):
@@ -506,6 +509,7 @@ def back_return(t, opts):
         run = _tail(t, ll, j, opts.get("tail", 4) or 4)
         if run is not None:
             lst[i:i + 1] = _copies(run)
+            t.restored = True
             t.reindex()
             return True
     return False
