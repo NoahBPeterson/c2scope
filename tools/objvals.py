@@ -1107,3 +1107,44 @@ def pointers(text, every=False):
                 L[k - 1] = ""
             done = True
     return "\n".join(l for l in L if l) if done else text
+
+
+_SPAN = re.compile(r"^( +)(?:(t\d+) = \(int\))?(mem(?:cpy|move))\(")
+
+
+@textmemo.memo
+def spans(text):
+    """`memcpy(d, f, l - f)`: a copy of the range f..l, by a small inline function of the three pointers."""
+    if "memcpy(" not in text and "memmove(" not in text:
+        return text
+    L, used = text.split("\n"), set()
+    for a, b in _heads(L):
+        defs = _defs(L, a, b)
+        for k in range(a, b):
+            m = _SPAN.match(L[k])
+            e = _close(L[k], m.end() - 1) if m else -1
+            if e < 0 or L[k][e:] != ");" or m.group(2):
+                continue
+            args = [bare(z) for z in _split(L[k][m.end():e])]
+            args = [bare(re.sub(r"^\((?:const )?void\*\)|^\(unsigned int\)", "", z)) for z in args]
+            args = [bare(re.sub(r"^\(unsigned int\)", "", z)) for z in args]
+            if len(args) != 3 or args[2] not in defs or defs[args[2]][0] >= k or \
+                    any(calls(L[q]) or "->" in L[q] or _SPAN.match(L[q]) or re.match(r"^ +\*", L[q]) for q in range(defs[args[2]][0], k)) or \
+                    len(re.findall(r"\b%s\b" % args[2], "\n".join(L[a:b]))) != 3:
+                continue
+            s_ = re.match(r"^(.*) - (.*)$", defs[args[2]][1][5:] if defs[args[2]][1].startswith("(int)") else "")
+            if not s_ or s_.group(1).count("(") != s_.group(1).count(")") + 1:
+                continue
+            last, f = bare(s_.group(1)[1:]), bare(s_.group(2)[:-1])
+            if bare(re.sub(r"^\(int\)", "", f)) != bare(re.sub(r"^\(int\)", "", args[1])):
+                continue
+            L[k] = "%sil2c_span_%s((char*)(%s), (char*)(%s), (char*)(%s));" % (m.group(1), m.group(3), args[1], last, args[0])
+            L[defs[args[2]][0]] = ""
+            used.add(m.group(3))
+    if not used:
+        return text
+    text = "\n".join(l for l in L if l)
+    at = text.index("\n", text.rindex("#include")) + 1 if "#include" in text else 0
+    i = next((m.start() for m in re.finditer(r"(?m)^(?:struct|extern|static|class)\b", text) if m.start() >= at), at)
+    return text[:i] + "".join("static __forceinline char* il2c_span_%s(const char* f, const char* l, char* d)\n{\n    %s(d, f, (unsigned int)(l - f));\n"
+                              "    return d;\n}\n" % (n, n) for n in sorted(used)) + text[i:]
