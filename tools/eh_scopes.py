@@ -390,7 +390,7 @@ class Scopes:
         for t in sorted(set(TOK.findall(e))):
             if t in own:
                 continue
-            if self.zero(t):                                   # (0 in a register shared with the slots' own zeros)
+            if self.zero(t) or t in self.zeros:                # (0 in a register shared with the slots' own zeros)
                 e = re.sub(r"\b%s\b" % t, "(int)(0)", e)
                 continue
             r = self.resolve(t, sl, depth, seen)
@@ -414,7 +414,7 @@ class Scopes:
     def take_dtor(self, us, sl):
         """(how many leading statements of us are the object's destructor, their lines as a member's body)."""
         own, out, n, last_ok, res = set(), [], 0, 0, []
-        self.dlocal = self.own_slots(us, sl)
+        self.dlocal, self.zeros = self.own_slots(us, sl), self.zeros_at(us)
         al = [t for t in sorted(set(TOK.findall("\n".join(flat(us[:12]))))) if
               (self.resolve(t, sl) or "") and re.search(r"\bv_l\d+", self.resolve(t, sl) or "")]
         for u in us:
@@ -445,6 +445,41 @@ class Scopes:
             if hit:
                 last_ok, res = n, list(out)
         return last_ok, res
+
+    def zeros_at(self, us):
+        """The temporaries with other values elsewhere that are 0 where us starts: `t = 0;` is the last statement before it
+        that sets them, in the same block or one around it (a zero register cl made again for the destructor's tests)."""
+        first = "\n".join(flat(us[:1]))
+        tx = self.text()
+        if not first or tx.count(first) != 1:
+            return set()
+        before = tx[:tx.index(first)].split("\n")[:-1]
+
+        def last(ls, t):
+            """t after these lines: True it is 0, False something else (or not known), None they do not set it"""
+            k = len(ls) - 1
+            while k >= 0:
+                l = ls[k]
+                m = re.match(r"^\s+%s = (.*);$" % t, l)
+                if m:
+                    return self.zero(re.sub(r"^\(int\)\((.*)\)$", r"\1", m.group(1)))
+                if re.search(r"(?<!\w)%s = |&%s\b" % (t, t), l) or re.match(r"^\s*\w+:;?$", l):
+                    return False
+                if l.strip().startswith("}"):                  # a block: what it leaves, and what comes before it
+                    q = next((q for q in range(k - 1, -1, -1) if ls[q].strip() and ind(ls[q]) == ind(l)), None)
+                    if q is None:
+                        return False
+                    body = [x for x in ls[q + 1:k] if x.strip()]
+                    if not body or not re.match(r"^\s*(?:return\b|goto |break;|continue;)", body[-1]):
+                        if last(body, t) is False:
+                            return False
+                    k = q if ls[q].strip().startswith("}") else q - 1
+                    continue
+                if re.match(r"^\s*(?:do|for|while)\b.*\{$", l):
+                    return False
+                k -= 1
+            return None
+        return {t for t in set(TOK.findall("\n".join(flat(us[:12])))) if last(before, t)}
 
     def grow(self, sl, s):
         """The object's slots with those its destructor read beyond them (self.foreign), the gap between filled in."""
@@ -958,7 +993,7 @@ class Scopes:
             self.decls.append("    int %s;" % n)
 
     def run(self):
-        self.pending = []
+        self.pending, self.zeros = [], set()
         self.arg_slots()
         self.const_temps()
         self.lines, _end = self.prims(self.lines, -1)

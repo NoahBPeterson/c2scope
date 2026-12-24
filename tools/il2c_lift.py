@@ -2060,7 +2060,7 @@ def drop_dead(text):
     TOK = re.compile(r"\bt\d+\b")
     DEF = re.compile(r"^\s+(t\d+) = ([^;]*);$")
     CALLDEF = re.compile(r"^(\s+)(t\d+) = \([\w ]+\*?\)(.*\(.*\));$")
-    DCL = re.compile(r"^\s+[\w ]+\*? (t\d+);$")
+    DCL = re.compile(r"^(?!\s+return\b)\s+[\w ]+\*? (t\d+);$")
     toks = [TOK.findall(l) for l in lines]
     occ, defs, decl = collections.Counter(), collections.Counter(), collections.defaultdict(list)
     for k, l in enumerate(lines):
@@ -4884,7 +4884,7 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
     if not partial:
         occ_ = collections.Counter(re.findall(r"\bt\d+\b", text))
         set_ = set(re.findall(r"(?m)(?:^\s*|; )(t\d+) = ", text)) | set(re.findall(r"&\(?(t\d+)\b", text))
-        dec_ = re.findall(r"(?m)^    [\w ]+\*? (t\d+);$", text)
+        dec_ = re.findall(r"(?m)^    (?!\s*return\b)[\w ]+\*? (t\d+);$", text)
         ndec_ = collections.Counter(dec_)
         undef = [t for t in dec_ if occ_[t] > ndec_[t] and t not in set_ and t in getattr(lf, "entry_webs", ())]
         regs_ = getattr(lf, "entry_web_regs", {})
@@ -5580,7 +5580,7 @@ def unset_temps(text):
     """The temporaries a unit reads and never sets: a register the lift took for a fresh value (what a call left in
     edx, a sign `cdq` made)."""
     und = sorted(set(re.findall(r"\bv_(?:u_\w+|a(?:e[abcd]x|e[sd]i|ebp)\b)", text)))      # a register read before anything defines it
-    dec = re.findall(r"(?m)^    [\w ]+?\*? (t\d+);$", text)
+    dec = re.findall(r"(?m)^    (?!\s*return\b)[\w ]+?\*? (t\d+);$", text)
     if not dec:
         return und
     uses = collections.Counter(re.findall(r"\bt\d+\b", text))
