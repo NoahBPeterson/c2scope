@@ -99,11 +99,11 @@ def solve(eff, succ, back=0):
     return R
 
 
-def depths(eff, succ, ask, quiet=lambda k: False):
-    """solve with what the callees say. ask(k) -> (values the callee of the call k takes, does it return one), asked only
-    of the calls where it matters: values on the stack, code after it that takes one, or nothing but quiet code between
-    the call and a return. A function whose returns leave a value returns one: solved again so. Where an answer does not
-    fit the code, the answers are left out."""
+def depths(eff, succ, ask):
+    """solve with what the callees say. ask(k) -> (values the callee of the call k takes, does it return one), asked of
+    every call from which a return is reached: one that leaves a value the code after it does not take left it for this
+    function's own caller, whatever comes between (`float r = f(p); q[40] = 7; return r;`). A function whose returns leave
+    a value returns one: solved again so. Where an answer does not fit the code, the answers are left out."""
     def run(e_):
         R = solve(e_, succ)
         if R and any(e[0] == "r" and R.d[k] for k, e in enumerate(e_)):
@@ -112,11 +112,11 @@ def depths(eff, succ, ask, quiet=lambda k: False):
             R1 = solve(e_, succ, 1)                      # the other: the function returns it, if that adds up
             R = R1 if R1 and not R1.clash else R
         return R
-    eff, asked = list(eff), set()
+    eff, asked, ends = list(eff), set(), returning(eff, succ)
     first = R = run(eff)
     while R:
         new = [k for k, e in enumerate(eff) if e == ("c", None) and k not in asked and R.d[k] is not None and (
-            R.d[k] or any(R.need[s] for s in succ[k]) or _returns(eff, succ, k, quiet))]
+            R.d[k] or k in ends or any(R.need[s] for s in succ[k]))]
         if not new:
             break
         asked.update(new)
@@ -134,35 +134,66 @@ def depths(eff, succ, ask, quiet=lambda k: False):
     return first if first and not first.clash else R or first
 
 
-def _returns(eff, succ, k, quiet):
-    """can the call k reach a return through quiet code only?"""
-    seen, todo = set(), list(succ[k])
+def returning(eff, succ, last=False):
+    """the places a return can be reached from; last: without another call on the way"""
+    pre = [[] for _ in eff]
+    for k, ss in enumerate(succ):
+        for s in ss:
+            pre[s].append(k)
+    seen, todo = set(), [k for k, e in enumerate(eff) if e[0] == "r"]
     while todo:
-        q = todo.pop()
-        if q not in seen:
-            seen.add(q)
-            if eff[q][0] == "r":
-                return True
-            if quiet(q):
-                todo += succ[q]
-    return False
+        k = todo.pop()
+        if k not in seen:
+            seen.add(k)
+            if not (last and eff[k][0] == "c"):
+                todo += pre[k]
+    return seen
 
 
-EPILOGUE = re.compile(r"^(pop e\w\w|leave|mov esp, ebp|add esp, .*|nop|jmp 0x.*)$")
+MOST = 400                                               # functions read for one answer
 
 
-def signature(img, va, depth=2):
+def signature(img, va):
     """(values the function at va takes off its caller's x87 stack, does it return one: True / False / None when its
-    code does not tell)"""
-    cache = img.__dict__.setdefault("_x87sig", {})
-    if (va, depth) in cache:
-        return cache[va, depth]
-    cache[va, depth] = (0, None)                         # (recursion)
-    cache[va, depth] = got = _signature(img, va, depth) if hasattr(img, "insns") else (0, None)
-    return got
+    code does not tell). The calls it makes are asked in turn. Of those, further down, only the last before a return: a
+    result can be handed on any number of times, but cl keeps one over another call only when it knows that function."""
+    if not hasattr(img, "insns"):
+        return 0, None
+    d = img.__dict__.setdefault("_x87sig", {"done": {}, "busy": {}})
+    if not d["busy"]:
+        d["left"] = MOST
+    return _signature_of(img, va, d, False)[0]
 
 
-def _signature(img, va, depth):
+def _signature_of(img, va, d, last):
+    """-> (the answer, the depth of the outermost function of a cycle of calls it rests on, whether nothing was cut off)"""
+    done, busy = d["done"], d["busy"]
+    for key in ((va, False), (va, last)):
+        if key in done:
+            return done[key], len(busy), True
+    if va in busy:                                       # (recursion: what its other ways say)
+        return (0, None), busy[va], True
+    if d["left"] <= 0 or len(busy) > 60:
+        return (0, None), len(busy), False
+    d["left"] -= 1
+    busy[va] = at = len(busy)
+    low = [at, True]
+
+    def callee(t):
+        got, n, whole = _signature_of(img, t, d, True)
+        low[0], low[1] = min(low[0], n), low[1] and whole
+        return got
+    try:
+        got = _signature(img, va, callee, last)
+    finally:
+        del busy[va]
+    if low[0] >= at and low[1]:
+        done[va, last] = got
+    return got, low[0], low[1]
+
+
+def _signature(img, va, callee, last):
+    import callers, callregs
     at, todo, order = {}, [va], []
     while todo and len(order) < 1500:                    # its code, a tail jump's target as part of it
         a = todo.pop()
@@ -176,6 +207,8 @@ def _signature(img, va, depth):
                 t = i.operands[0].imm & 0xFFFFFFFF if i.operands and i.operands[0].type == X.X86_OP_IMM else None
                 if m[0] == "j" and t is not None:
                     todo.append(t)
+                elif m == "jmp" and i.operands[0].type == X.X86_OP_MEM and i.operands[0].mem.index:
+                    todo += callregs.table(img, i, va)
                 if m in ("ret", "jmp", "int3"):
                     break
             else:
@@ -185,6 +218,7 @@ def _signature(img, va, depth):
     eff, succ, n = [], [], len(order)                    # (n: the return after a jump out of the function)
     if not n:
         return 0, None
+    lost = bool(todo)                                    # code that was not read
     for k, i in enumerate(order):
         m = i.mnemonic
         op = i.operands[0] if i.operands else None
@@ -196,8 +230,12 @@ def _signature(img, va, depth):
             e = ("r",)
         elif m == "call":
             e = ("c", None)
-        elif m == "jmp" and t is None and not (op.type == X.X86_OP_MEM and op.mem.index):
-            e, nx = ("c", None), [n]
+        elif m == "jmp" and t is None:
+            if op.type == X.X86_OP_MEM and op.mem.index:
+                nx = [at[x] for x in callregs.table(img, i, va) if x in at]
+                lost = lost or not nx
+            else:
+                e, nx = ("c", None), [n]
         elif m[0] == "f" or m == "wait":
             q = effect(i)
             if q is None:
@@ -207,38 +245,42 @@ def _signature(img, va, depth):
         succ.append(nx)
     eff.append(("r",))
     succ.append([])
+    said, only = {}, returning(eff, succ, True) if last else None
+    if callers.returns(img, va) == "value" and any(i.mnemonic == "call" or i.op_str.startswith("eax, ") for i in order):
+        only = ()                                        # its callers read eax: no float, and no callee's either
 
     def ask(k):
-        op = order[k].operands[0]
+        if k in said:
+            return said[k]
+        if only is not None and k not in only:
+            return 0, None
+        op, got = order[k].operands[0], (0, None)
         if op.type == X.X86_OP_IMM:
-            return signature(img, op.imm & 0xFFFFFFFF, depth - 1) if depth else (0, None)
-        if op.type == X.X86_OP_MEM and not op.mem.base and not op.mem.index:
+            got = callee(op.imm & 0xFFFFFFFF)
+        elif op.type == X.X86_OP_MEM and not op.mem.base and not op.mem.index:
             import crtfp
             f = (crtfp.imports(img).get(op.mem.disp & 0xFFFFFFFF) or "")[3:]      # `jmp [__imp___CIsin]`
-            if f in crtfp.FUNCS:
-                return crtfp.FUNCS[f], True
-            return 0, import_result(img, op.mem.disp & 0xFFFFFFFF)
-        return 0, None
-
-    def quiet(k):
-        return k < n and EPILOGUE.match("%s %s" % (order[k].mnemonic, order[k].op_str)) is not None
-    R = depths(eff, succ, ask, quiet)
+            got = (crtfp.FUNCS[f], True) if f in crtfp.FUNCS else (0, import_result(img, op.mem.disp & 0xFFFFFFFF))
+        said[k] = got
+        return got
+    R = depths(eff, succ, ask)
     if R is None:
         return 0, None
     if R.clash:
         # a helper that reads its caller's stack (_ftol, __CIpow): as deep as its entry needs
         takes = R.need[0]
-        R = depths([("x", 0, takes)] + eff, [[1]] + [[q + 1 for q in s] for s in succ], lambda k: ask(k - 1),
-                   lambda k: quiet(k - 1)) if takes else None
+        R = depths([("x", 0, takes)] + eff, [[1]] + [[q + 1 for q in s] for s in succ], lambda k: ask(k - 1)) if takes else None
         if not R or R.clash:
             return 0, None
         del R.d[0]
         ends = {R.d[k] for k, e in enumerate(eff) if e[0] == "r" and R.d[k] is not None}
         return takes, ends == {1} if len(ends) == 1 else None
     ends = {R.d[k] for k, e in enumerate(eff) if e[0] == "r" and R.d[k] is not None}
-    if ends == {0} and any(e == ("c", None) and R.d[k] is not None and _returns(eff, succ, k, quiet) and
-                           ask(k)[1] is None for k, e in enumerate(eff)):
-        return 0, None                                   # `call g; ret`, and g does not tell
+    if lost and True not in {x > 0 for x in ends}:
+        return 0, None
+    if ends == {0} and only != () and any(eff[k] == ("c", None) and R.d[k] is not None and ask(k)[1] is None
+                                          for k in returning(eff, succ)):
+        return 0, None                                   # `call g; ..; ret`, and g does not tell
     return 0, ends == {1} if len(ends) == 1 and max(ends) < 2 else None
 
 
