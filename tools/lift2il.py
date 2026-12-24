@@ -2265,8 +2265,8 @@ class Lifter:
                     a = t.imm & 0xFFFFFFFF
                     if va <= a < va + limit:
                         todo.append((a, esp, ebp))
-                    elif m != "jmp" or i.address - va > 0x100 and 0 < a - i.address < limit:
-                        whole = False                        # (its own code, past what is read here)
+                    elif m != "jmp" or esp or i.address - va > 0x100 and 0 < a - i.address < limit:
+                        whole = False                        # (its own code, past what is read here: the frame still stands)
                     else:                                    # a tail call reads the arguments it forwards
                         p = self.callee_reads(a, limit, deep - 1) if deep else (0, False)
                         hi, whole = max(hi, p[0]), whole and p[1]
@@ -2430,7 +2430,7 @@ class Lifter:
             elif o is not None and o.type == X.X86_OP_MEM and o.mem.base and not o.mem.index and \
                     self.md.reg_name(o.mem.base) == "esp" and m not in ("cmp", "test", "fld", "fild"):
                 new.update(range(at + o.mem.disp, at + o.mem.disp + o.size, 4))
-            if at > P:
+            if at >= P > 0:                              # (all taken off: what is pushed from here on is new)
                 break
         return n
 
@@ -10506,6 +10506,10 @@ def checked(make, od=False, partial=False, values=True):
         lf, il = walk1(strict, False, {})
         if not od and values and lf.returns_object():
             lf, il = walk1(strict, True, {})
+        for l in [l for l in il if l.endswith(" <- _u_esp:1004")] if isinstance(il, list) else ():
+            n = re.search(r"\| (_l\d+):1004 <-", l)      # (`mov [esp+0x14], esp`: where the object pushed is; nobody reads it)
+            if n and not any(re.search(r"(<-.*[\s\[]|\[)%s:" % n.group(1), x) for x in il):
+                il.remove(l)
         for l in il if isinstance(il, list) else il.split("\n"):
             if "_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l):    # (esp's own value, or a read the webs do not know)
                 lf.flow_bad.append("%s's value at %s" % (l.split("_u_")[1][:3], l.split()[1]))

@@ -31,6 +31,13 @@ def written(case):
     # a function longer than callregs first reads: its `push esi` is a save, though the pop is far away
     case("a long callee that saves esi", P(0) + "call @e|add esp, 4|" + R, "push ebp|mov ebp, esp|push esi|mov eax, [ebp+8]|test eax, 1|je L1|" +
          "L2:|inc eax|test eax, 2|je L3|jmp L3|L1:|" + "imul eax, eax, 1000003|" * 1100 + "jmp L2|L3:|pop esi|pop ebp|ret", passed=1)
+    # .. and its locals behind the jump out of what is read are no arguments
+    case("a long callee with a frame", "mov ecx, %s|call @e|" % INT(0) + R, "sub esp, 96|mov eax, ecx|test al, 1|je L1|L2:|jmp L3|L1:|" +
+         "imul eax, eax, 1000003|" * 1100 + "jmp L2|L3:|mov [esp+40], eax|inc eax|add eax, [esp+40]|add esp, 96|ret", passed=1)
+    # esp kept in a local nobody reads: where the object is that was just pushed
+    case("the address of a pushed object, kept for nothing", "sub esp, 24|mov edx, %s|push ecx|test edx, 1|mov eax, esp|mov [esp+20], esp|mov ecx, %s|"
+         "mov [eax], edx|jne L1|call @e|mov %s, eax|jmp L2|L1:|call @f|mov %s, eax|L2:|add esp, 24" % (INT(1), OBJ, RES(), RES(1)),
+         "mov eax, [esp+4]|xor eax, [ecx]|ret 4", "mov eax, [esp+4]|sub eax, [ecx+4]|ret 4")
     # a jump back to the first instruction
     case("a loop to the function's own entry", "mov ecx, %s|and ecx, 7|mov edx, %s|call @e|" % (INT(0), INT(1)) + R,
          "lea edx, [edx+edx*2+1]|add edx, ecx|dec ecx|jns @e|mov eax, edx|ret")
