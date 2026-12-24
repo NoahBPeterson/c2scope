@@ -4331,6 +4331,10 @@ def _settled(vs, text, lf, va, size, flags):
         k_ = 0
         if x and _compiles(x):
             vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
+        import flowform                          # branches and loops with two ways out (flowform.py)
+        x = flowform.first(vs[0][1])
+        if x and _compiles(x):
+            vs, k_ = [(vs[0][0] + "+flow", x)] + [v for v in vs if v[1] != x], k_ + 1
         if not FIRST[0]:
             vs = vs + loopform.variants(vs[k_:])
     if not asc_ and not (flags and "/Od" in flags.split()):
