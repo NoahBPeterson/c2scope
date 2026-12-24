@@ -11,9 +11,15 @@ registers. undo(text) takes the steps back where every use of the variable is ex
   rebase   `p = b + 28; do { .. p[-20] .. p[8] .. }`           `p = b; .. p[8] .. p[36]`
   diff     `d = q - p; do { c = *p; p[d] = c; ++p; }`           `*q = c; ++p; ++q`
   index    `o = 0; do { .. b[o] ..; o += 48; ++i; }`            `b[i * 48]` (o and i start together)
+  scaled   `for (o = 0; o < 80; o += 4)`, `p < table_end`      a counter up to 20, `o` and `p` from it
   up       `if (n > 0) { do { ..; --n; } while (n != 0); }`     `for (i = 0; i < n; ++i)`
   fors     `if (0 < n) { do { ..; ++i; } while (i < n); }`      `for (; i < n; ++i)`
+  sink     a value set between the guard and the loop            where the loop reads it (c2 took it out)
+  predec   `.. p[-1] ..; --p;`                                  `--p; .. *p ..`
   bound    `n = p->n; for (; i < n; ++i)`                       `for (; i < p->n; ++i)` (the loop stores and calls nothing)
+
+Only in versions tried later (MORE): merge / member (one pointer for a struct's and its member's), fields (`b[i].k` in
+place of a pointer to the element), rebase without the pointer's own uses as evidence.
 
 usage: loopform.py FILE.cpp [STEP,STEP..]                       the text after the steps (else STEPS)
 """
@@ -24,7 +30,7 @@ import branchform, degoto
 from degoto import N, children, walk_nodes, negate
 from ilshape import _top_ops
 
-STEPS = ("merge", "diff", "scaled", "up", "index", "sink", "predec", "rebase", "fors", "bound")
+STEPS = ("diff", "scaled", "up", "index", "rebased", "sink", "predec", "whiles", "bound")
 NAME = re.compile(r"\b(?:t\d+|a\d+|pa\d+|v_\w+)\b")
 SET = re.compile(r"^(t\d+|a\d+|pa\d+|v_l\d+) = (.*);$")
 WORD = re.compile(r"^\((?:int|char ?\*|unsigned int|unsigned|long)\)(?=[\w(*&-])")
@@ -200,10 +206,10 @@ class Loop:
                     return None
                 f = t[v]
                 r = addr(t, c + f * k)
-                return write(*r) if r else None
+                return re.sub(r"\b%s\b" % v, "\2", write(*r)) if r else None     # (v itself there is the new v)
             x = addresses(x, one)
             o = other if not k else "(%s + %d)" % (other, k) if k > 0 else "(%s - %d)" % (other, -k)
-            return re.sub(r"\b%s\b" % v, "\0", x).replace("(\0)", o if o.startswith("(") else "(%s)" % o).replace("\0", o)
+            return re.sub(r"\b%s\b" % v, "\0", x).replace("(\0)", o if o.startswith("(") else "(%s)" % o).replace("\0", o).replace("\2", v)
 
         def go(lst, top):
             for x in lst:
@@ -312,6 +318,54 @@ def member(u, L):
         k = next(j for j, y in enumerate(body) if any(
             count(x.text, v) + count(x.cond, v) for _l, _i, x, _p in walk_nodes([y])))
         body.insert(k, N("stmt", text="%s = (int)(%s + (int)%d);" % (v, w, C)))
+        return True
+    return False
+
+
+def fields(u, L):
+    """`e = b + i * 48;` read only as `e[k]`: each access its own `b[i].k` (c2 joins the sums itself)."""
+    st = L.steps()
+    for lst, k, x, _p in list(walk_nodes(L.n.body)):
+        m = x.kind == "stmt" and SET.match(x.text)
+        if not m or not re.match(r"^t\d+$", m.group(1)) or CALL.search(x.text) or len(L.sets(m.group(1))) != 1:
+            continue
+        v, e = m.groups()
+        T, C = lin(e, u.consts)
+        if not any(a in st and abs(f) > 1 for a, f in T.items()) or L.live(v) or v in T:
+            continue
+        rest = [y for w in lst[k + 1:] for _l, _i, y, _q in walk_nodes([w])]
+        seen = [0]
+
+        def look(inner):
+            seen[0] += lin(inner)[0].get(v, 0) == 1
+        n, last, bad = 0, None, False
+        for y in rest:
+            c = count(y.text, v) + count(y.cond, v)
+            if c:
+                bad = bad or last == "effect"
+                n += c
+                for z in (y.text, y.cond):
+                    if z:
+                        addresses(z, look)
+            if y.kind == "stmt" and "*(" in e and effects([y]) or y.kind == "stmt" and SET.match(y.text) and \
+                    SET.match(y.text).group(1) in NAME.findall(e):
+                last = "effect"
+        if not n or bad or seen[0] != n or n != count(L.text, v) - 1:
+            continue
+
+        def addr(inner):
+            t, c = lin(inner)
+            if t.get(v) != 1:
+                return None
+            del t[v]
+            out = dict(T)
+            for a, f in t.items():
+                out[a] = out.get(a, 0) + f
+            return write(out, c + C, next((a for a, f in T.items() if f == 1), None))
+        for y in rest:
+            y.text = y.text and addresses(y.text, addr)
+            y.cond = y.cond and addresses(y.cond, addr)
+        lst.remove(x)
         return True
     return False
 
@@ -559,7 +613,12 @@ def diff(u, L):
             past = L.n.body.index(s)
             L.replace(d, addr, "0", (0, None))
             base = next(iter(start))
-            e[0][e[1]].text = "%s = (int)(%s%s);" % (q, base, " + (int)%d" % c if c else "")
+            at, node = L.entry(base), e[0][e[1]]
+            node.text = "%s = (int)(%s%s);" % (q, base, " + (int)%d" % c if c else "")
+            if at and re.match(r"^t\d+$", base) and "*(" not in at[2] and not CALL.search(at[2]) and \
+                    count(u.text(), base) == 3:   # (its start, computed for the difference alone: after p's own)
+                node.text = "%s = (int)(%s%s);" % (q, at[2], " + (int)%d" % c if c else "")
+                L.drop(at[0][at[1]])
             L.n.body.insert(past + 1, N("stmt", text="%s = (int)(%s + (int)%d);" % (q, q, K) if K > 0 else
                                         "%s = (int)(%s - (int)%d);" % (q, q, -K)))
             return True
@@ -836,6 +895,28 @@ def body(text, steps):
     if x and text.endswith("\n") and x.endswith("\n\n"):
         x = x[:-1]
     return x if x != text else None
+
+
+MORE = (("+loop", STEPS), ("+loopfield", STEPS[:4] + ("fields",) + STEPS[4:]),
+        ("+loopat", STEPS[:-2] + ("rebase",) + STEPS[-2:]), ("+loopfor", ("sink", "whiles")),
+        ("+loopone", ("merge",) + STEPS[:-2] + ("rebase",) + STEPS[-2:]), ("+loopptr", ("diff", "up", "predec", "whiles")),
+        ("+loopkeep", ("diff", "scaled", "up", "index", "rebased", "predec")))
+
+
+def variants(vs, limit=8):
+    """[(name, text)]: the first readings of vs with their loops undone, then further undone (rebase: every pointer at
+    its element's start; merge: one pointer for the two of a struct's member) or less, a pointer a pointer still."""
+    out, have = [], {t for _n, t in vs}
+    for tag, steps in MORE:
+        for n, t in vs[:limit if tag == "+loop" else 3]:
+            try:
+                x = undo(t, steps)
+            except Exception:
+                x = None
+            if x and x not in have:
+                have.add(x)
+                out.append((n + tag, x))
+    return out
 
 
 if __name__ == "__main__":

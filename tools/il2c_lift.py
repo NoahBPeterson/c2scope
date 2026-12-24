@@ -4060,6 +4060,16 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if os.environ.get("L2C_FIRSTPICK", "1") == "1":
         import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
         vs = firstpick.order(vs, lf, va, flags)
+    if os.environ.get("L2C_LOOPFORM", "1") == "1" and size <= 4500:
+        import loopform                          # the loops as the source has them (loopform.py), the reading as it was next
+        try:
+            x = loopform.undo(vs[0][1])
+        except Exception:
+            x = None
+        k_ = 0
+        if x and _compiles(x):
+            vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
+        vs = vs + loopform.variants(vs[k_:])
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf
