@@ -462,7 +462,7 @@ def _build_row(w):
         return w[0]["va"], dict(status="EMIT-ERROR", err="scoring: %s: %s" % (type(e).__name__, str(e)[:100])), None
 
 
-def _vlog(r, text, sc, obj):
+def _vlog(r, text, sc, obj, name=None):
     """L2C_VLOG=DIR: every version compiled, with its code and score, a line each in DIR/VA.jsonl (what the search saw,
     and when: for measuring the search)."""
     d = os.environ.get("L2C_VLOG")
@@ -470,6 +470,8 @@ def _vlog(r, text, sc, obj):
         return
     import w8_diff
     x = dict(t=round(time.time(), 2), cpu=round(sum(os.times()[:4]), 2), text=text)
+    if name:
+        x["name"] = name
     if obj:
         x.update(status=sc["status"], ins=sc.get("ins"), bdiff=sc.get("bdiff"))
         try:
@@ -534,6 +536,23 @@ class _Versions:
 
     def __call__(self, text):
         return self.build(text)[0]
+
+
+class _Last:
+    """The version group nearmiss compiles through, which also writes what it compiled to the version log (_vlog)."""
+
+    def __init__(self, texts, row, start):
+        self.texts, self.row, self.start, self.text, self.ahead = texts, row, start, None, texts.ahead
+
+    def build(self, text):
+        self.text = text
+        return self.texts.build(text)
+
+    def score(self, obj, img):
+        sc = score(obj, self.row, img)
+        if os.environ.get("L2C_VLOG"):
+            _vlog(self.row, self.text, sc, obj, "near:" + hashlib.md5(self.start.encode()).hexdigest()[:8])
+        return sc
 
 
 def _build_row1(w):
@@ -662,8 +681,9 @@ def _second(r, img, fl, tried, vers, rest, phases):
             if not n:
                 continue
             near_at[w[0]] += 1
-            t, sc, steps, k = nearmiss.improve(text, va, r["size"], data, corpusmod.unpack(r["mask"]), vers.texts,
-                                               lambda o: score(o, r, img), n, fast="/fp:fast" in fl)
+            last = _Last(vers.texts, r, text)
+            t, sc, steps, k = nearmiss.improve(text, va, r["size"], data, corpusmod.unpack(r["mask"]), last,
+                                               lambda o: last.score(o, img), n, fast="/fp:fast" in fl)
             ntried += k
             name = ">".join([names.get(text, "")] + ["near"] + [x.split("@")[0] for x in steps])
             if sc and sc["status"] == "MATCH":
@@ -1027,7 +1047,7 @@ def emitter_state():
              "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py",
              "tools/textmemo.py", "tools/textre.py", "tools/callregs.py", "tools/calleefacts.py", "tools/callees.py",
              "tools/crtfp.py", "tools/class_forms.py", "tools/xmmregs.py", "tools/x87flow.py", "tools/simd.py",
-             "tools/sysins.py", "tools/flowform.py", "tools/iterform.py", "tools/lastform.py", "tools/stepbase.py", "tools/tailscope.py", "tools/valform.py", "tools/ilcopy.py", "tools/callfold.py", "tools/objvals.py", "tools/calleebody.py", "tools/condtemp.py", "tools/insertform.py", "tools/libforms.py", "tools/vecinsert.py", "tools/vecone.py", "tools/vecrange.py", "tools/hashins.py", "tools/leafbody.py", "tools/regionjoin.py", "tools/vorder.py", "tools/vorder.json", "tools/clbatch.py"]
+             "tools/sysins.py", "tools/flowform.py", "tools/iterform.py", "tools/lastform.py", "tools/stepbase.py", "tools/tailscope.py", "tools/valform.py", "tools/fpool.py", "tools/fltform.py", "tools/valplace.py", "tools/basearg.py", "tools/ilcopy.py", "tools/callfold.py", "tools/objvals.py", "tools/calleebody.py", "tools/condtemp.py", "tools/insertform.py", "tools/libforms.py", "tools/vecinsert.py", "tools/vecone.py", "tools/vecrange.py", "tools/hashins.py", "tools/leafbody.py", "tools/regionjoin.py", "tools/vorder.py", "tools/vorder.json", "tools/clbatch.py"]
     head = subprocess.run(["git", "log", "-1", "--format=%h", "--"] + files, cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--"] + files, cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip())
@@ -1040,7 +1060,7 @@ LIFTER_FILES = ["nearmiss.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c
                 "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py", "c89.py", "grown.py", "eh_scopes.py",
                 "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py", "callregs.py",
                 "calleefacts.py", "callees.py", "crtfp.py", "class_forms.py", "xmmregs.py", "x87flow.py", "simd.py",
-                "sysins.py", "flowform.py", "iterform.py", "lastform.py", "stepbase.py", "tailscope.py", "valform.py", "ilcopy.py", "callfold.py", "objvals.py", "calleebody.py", "condtemp.py", "insertform.py", "libforms.py", "vecinsert.py", "vecone.py", "vecrange.py", "hashins.py", "leafbody.py", "regionjoin.py", "vorder.py", "vorder.json", "clbatch.py"]
+                "sysins.py", "flowform.py", "iterform.py", "lastform.py", "stepbase.py", "tailscope.py", "valform.py", "fpool.py", "fltform.py", "valplace.py", "basearg.py", "ilcopy.py", "callfold.py", "objvals.py", "calleebody.py", "condtemp.py", "insertform.py", "libforms.py", "vecinsert.py", "vecone.py", "vecrange.py", "hashins.py", "leafbody.py", "regionjoin.py", "vorder.py", "vorder.json", "clbatch.py"]
 
 
 def lifter_hash():

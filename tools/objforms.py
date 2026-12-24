@@ -232,11 +232,20 @@ def struct_copies(text, least=3, most=16, at="store", early=False):
                         dst = _addr_text(v, 0)
                     elif (b, o) == c0[:2]:
                         src = _addr_text(v, 0)
-            for b in {d0[0], c0[0]}:               # both pointers must be there already
-                for q in range(place, max(own) + 1):
+            most_ = max(own) + 1                    # both pointers must be there already, and not yet stepped to the next
+            for b, i in ((d0[0], 3), (c0[0], 2)):
+                for q in range(min(own), max(own) + 1):
                     m = _DEF.match(L[q])
                     if m and m.group(2) == b and q not in own:
-                        place = q + 1
+                        if all(x[i] > q for x in got):
+                            place = max(place, q + 1)
+                        elif all(x[i] < q for x in got):
+                            most_ = min(most_, q)
+                        else:
+                            most_ = -1
+            if place > most_:
+                k += 1
+                continue
             new = "%s*(il2c_so%d*)%s = *(il2c_so%d*)%s;" % (ind, n, dst, n, src)
             sizes.add(n)
             new = [new] + ["%s%s = (int)(*(int*)%s);" % (ind, x[4], _addr_text(d0[0], d0[1] + 4 * q))
