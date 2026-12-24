@@ -19,7 +19,7 @@ M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7D100000,0x7E100000; RET=0x7D000000; 
 MAXEV=int(400); MAXCALL=40; MAXSTEP=6000
 REGS=dict(eax=UC_X86_REG_EAX,ecx=UC_X86_REG_ECX,edx=UC_X86_REG_EDX,ebx=UC_X86_REG_EBX,esi=UC_X86_REG_ESI,edi=UC_X86_REG_EDI,ebp=UC_X86_REG_EBP)
 import unicorn
-import sysins
+import ilsimd, sysins
 class NotJudged(Exception): pass
 class Stop(Exception): pass
 def mix(*a):
@@ -104,7 +104,8 @@ IMGO=None
 def result(seed,g): return val(seed,g,1),val(seed,g,2),((mix(seed,g,3)%4001)-2000)/16.0
 # ------------------------------------------------------------------------------------------------ the IL
 TY={'1001':('i',1,1),'2001':('i',1,0),'b001':('i',1,0),'1002':('i',2,1),'2002':('i',2,0),'1004':('i',4,1),'2004':('i',4,0),'1008':('i',8,1),'2008':('i',8,0),
-    '5004':('f',4,0),'4004':('f',4,0),'e004':('f',4,0),'5008':('f',8,0),'4008':('f',8,0),'e008':('f',8,0),'e016':('v',16,0)}
+    '5004':('f',4,0),'4004':('f',4,0),'e004':('f',4,0),'5008':('f',8,0),'4008':('f',8,0),'e008':('f',8,0),'e016':('v',16,0),
+    'f010':('v',16,0),'e010':('v',16,0),'c008':('v',8,0)}     # __m128i, __m128d, __m64
 def sx(v,n): v&=(1<<8*n)-1; return v-(1<<8*n) if v>>(8*n-1) else v
 def split_ops(side):
     out,d,cur=[],0,''
@@ -203,6 +204,12 @@ class Run:
             elif re.match(r'^-?\d+$',x): r+=int(x)
             else: raise NotJudged('address '+t)
         return r&M32
+    def place(s,t):
+        """the address of a memory operand"""
+        if t[0]=='[': return s.addr(t)
+        n=t.rsplit(':',1)[0]; g=re.match(r'^\?g_([0-9a-f]{8})@',n); a=int(g.group(1),16) if g else s.faddr(n)
+        if a is None: raise NotJudged('place '+t)
+        return a
     def src(s,t,x):
         if t.startswith('['): return s.load(s.addr(t),t.rsplit(':',1)[1])
         n,ty=t.rsplit(':',1)
@@ -365,12 +372,11 @@ class Run:
             return r
         if f.startswith('mm_'):
             U=lambda b:struct.unpack('<4f',b); P=lambda z:struct.pack('<4f',*[f32(q) for q in z])
-            o={'mm_add_ps':lambda p,q:p+q,'mm_sub_ps':lambda p,q:p-q,'mm_mul_ps':lambda p,q:p*q}
-            if f in o: return P([o[f](p,q) for p,q in zip(U(a[0]),U(a[1]))])
+            if f in('mm_add_ps','mm_sub_ps','mm_mul_ps'): return ilsimd.ps(f[3:6],a[0],a[1])
             if f=='mm_shuffle_ps':
                 p,q,k=U(a[0]),U(a[1]),a[2]; return P([p[k&3],p[k>>2&3],q[k>>4&3],q[k>>6&3]])
             if f=='mm_setzero_ps': return bytes(16)
-            pt=lambda n: s.addr(x['s'][n]) if x['s'][n][0]=='[' else s.faddr(x['s'][n].rsplit(':',1)[0])
+            pt=lambda n: s.place(x['s'][n])
             if f in('mm_loadu_ps',): return m.rd(pt(1)&M32,16)
             if f in('mm_storeu_ps','mm_stream_ps'): m.wr(pt(1)&M32,a[1]); return None
             if f in('mm_loadl_pi','mm_loadh_pi'): b=m.rd(pt(2)&M32,8); return b+a[0][8:] if f[7]=='l' else a[0][:8]+b
@@ -410,6 +416,8 @@ class Run:
                 o={'eq':lambda p,q:p==q,'lt':lambda p,q:p<q,'le':lambda p,q:p<=q,'neq':lambda p,q:p!=q,'nlt':lambda p,q:not p<q,'nle':lambda p,q:not p<=q,'ord':lambda p,q:p==p and q==q,'unord':lambda p,q:p!=p or q!=q}[g.group(1)]
                 return b''.join(b'\xff'*4 if o(p,q) else bytes(4) for p,q in zip(U(a[0]),U(a[1])))
             if f=='mm_set_ps': return P(a[::-1])
+            try: return ilsimd.model(f,a,lambda n: pt(n+1)&M32,m)
+            except KeyError: pass
         raise NotJudged('intrinsic '+f)
     def lim(s,n):
         if n&M32>4096: raise Stop()
@@ -823,7 +831,7 @@ class Asm:
         try:
             s.quiet=True; u.mem_write(TR,b'\xdd\x15'+struct.pack('<I',TR+0x100)+b'\x90'); u.emu_start(TR,TR+6); st=struct.unpack('<d',bytes(u.mem_read(TR+0x100,8)))[0]
         except UcError: pass
-        return u.reg_read(UC_X86_REG_EAX),u.reg_read(UC_X86_REG_EDX),st
+        return u.reg_read(UC_X86_REG_EAX),u.reg_read(UC_X86_REG_EDX),st,u.reg_read(UC_X86_REG_XMM0),u.reg_read(UC_X86_REG_FP0)[0]      # (mm0: the mantissa of the x87 register it shares)
 def regs0(seed): 
     d={k:mix(seed,n,77)&M32 for n,k in enumerate(REGS)}
     d['ecx']=0x38000000+(mix(seed,78)%0x100000&~3); return d
@@ -898,6 +906,9 @@ def compare(ea,ei,mem,done):
             seg(a[1],b[1],mem,0)
             if b[2]:
                 w,ty=b[2]; kind,sz,_=TY[ty]
+                if kind=='v':
+                    if a[2][3 if sz==16 else 4].to_bytes(16,'little')[:sz]!=w: raise Wrong('return','the returned vector')
+                    continue
                 if kind=='f':
                     if a[2][2] is None or not near(a[2][2],float(w)): raise Wrong('return','the returned float')
                 else:
@@ -907,7 +918,22 @@ def compare(ea,ei,mem,done):
 FP=[]; SWT={}; HELP=collections.Counter()
 HELPLO=0x11e0000 if 'SporeApp' in IMG else 1<<32       # Spore's runtime library lies above this; elsewhere only the export's `helpers`
 SEEDS=int(os.environ.get('ILCHECK_SEEDS','24'))            # more: until all code ran, or so many runs
+def entry_esp(o,img):
+    """The esp to enter with. An `and esp, -16` takes 0 to 12 bytes, by where the caller's stack is; the IL's frame has it
+    taking none. Entering where that is so puts both frames at the same addresses (what a local holds before it is set
+    depends on them)."""
+    d=0
+    for i in o['ins'][:12]:
+        b=img.mem[i[0]-img.base:i[0]-img.base+6]
+        if 0x50<=b[0]<=0x57: d+=4
+        elif b[:2]==b'\x83\xec': d+=b[2]-(b[2]>>7<<8)
+        elif b[:2]==b'\x81\xec': d+=int.from_bytes(b[2:6],'little')
+        elif b[:2]==b'\x83\xe4': return 0x7E080000+d%16
+        elif i[2]=='call' or i[2][0]=='j': break
+    return 0x7E080004
 def check(o,asm,seeds=SEEDS):
+    global ESP0
+    ESP0=entry_esp(o,asm.img)
     il=IL(o); il.argty={}
     for x in il.L:
         if x['op']=='OPARG':

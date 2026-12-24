@@ -49,6 +49,10 @@ import atomic
 import sassign
 import sysins
 from il2c import CTYPE, Unsupported, strip_reg
+import simd
+
+CTYPE.update(simd.VEC)                         # __m128i, __m128d, __m64 (__m128 is there)
+VTYPES = set(simd.VEC.values())
 
 
 
@@ -147,7 +151,30 @@ class LiftEmitter(il2c.Emitter):
         m = re.match(r"^\?g_([0-9a-f]{8})@@3HA$", n)
         return int(m.group(1), 16) if m else None
 
+    def vec_as(self, e, have, want):
+        """a vector expression of C type `have` as `want`: the same bits (_mm_cast*; heads() has them for the headers
+        that lack them)"""
+        t = {v: k for k, v in simd.VEC.items()}
+        if have == want:
+            return e
+        if (t.get(have), t.get(want)) not in simd.CASTS:
+            raise Unsupported("a %s as a %s" % (have, want))
+        self.simd_compat = self.sse2 = True
+        return "_mm_%s(%s)" % (simd.CASTS[t[have], t[want]], e)
+
+    def vec_types(self):
+        """The C type of each variable that holds a vector: the one most of its reads and writes have. (A register is
+        one variable whatever kinds of vector the instructions take it for.) A frame slot: the first."""
+        votes = collections.defaultdict(collections.Counter)
+        for l_ in self.raw if hasattr(self, "raw") else ():
+            for n_, t_ in re.findall(r"(?<![\w])(_l\d+|t\d+):(f010|e010|e016|c008)\b", l_):
+                votes[n_][simd.VEC[t_]] += 1
+        for n_, c_ in votes.items():
+            self.decl.setdefault(self.name_of(n_), c_.most_common(1)[0][0])
+
     def var(self, n, ty):
+        if ty in simd.VEC and re.match(r"^t\d+$", n):
+            return self.vec_as(n, self.decl.setdefault(n, CTYPE[ty]), CTYPE[ty])
         mt = re.match(r"^\?gt_([0-9a-f]+)@@3HA$", n)
         if mt:                                   # a __declspec(thread) variable at that TLS offset
             o = int(mt.group(1), 16)
@@ -175,16 +202,16 @@ class LiftEmitter(il2c.Emitter):
             return "(" + self.slot_at(n, ty) + ")"
         nm = self.name_of(n)
         if n.startswith("_l") and ty in CTYPE:
-            if ty == "e016":
-                self.decl.setdefault(nm, "__m128")
-            if nm in self.decl and (self.decl[nm] == "__m128") != (ty == "e016"):
+            if ty in simd.VEC:
+                self.decl.setdefault(nm, CTYPE[ty])
+            if nm in self.decl and (self.decl[nm] in VTYPES or ty in simd.VEC) and self.decl[nm] != CTYPE[ty]:
                 return "(*(%s*)&%s)" % (CTYPE[ty], nm)    # a vector's slot read by its floats, or the reverse
-            if ty == "e016":
+            if ty in simd.VEC:
                 return nm
         if nm == "self":
             return "(%s)(self)" % CTYPE.get(ty, "int")
-        if n.startswith("_a") and ty == "e016" and nm in self.params:
-            return "(*(__m128*)&%s)" % nm
+        if n.startswith("_a") and ty in simd.VEC and nm in self.params:
+            return "(*(%s*)&%s)" % (CTYPE[ty], nm)
         if n.startswith("_a") and ty in ("1004", "2004") and self.ptypes.get(nm) in ("float",):
             return "(%s)(*(%s*)&%s)" % (CTYPE[ty], CTYPE[ty], nm)     # a float argument's bits, copied as a dword
         if n.startswith("_a") and CTYPE.get(ty) in ("float", "double") and nm in self.ptypes and \
@@ -224,10 +251,9 @@ class LiftEmitter(il2c.Emitter):
             if m.group(1) == "_this":                   # `ecx = ecx->next`: this is a cursor (a plain int parameter)
                 self.self_assigned = True
                 return "self"
-            if m.group(1).startswith("_l") and "e016" in (m.group(2),) + (("e016",) if self.decl.get(
-                    self.name_of(m.group(1))) == "__m128" else ()):
+            if m.group(1).startswith("_l") and (m.group(2) in simd.VEC or self.decl.get(self.name_of(m.group(1))) in VTYPES):
                 nm = self.name_of(m.group(1))
-                self.decl.setdefault(nm, "__m128")
+                self.decl.setdefault(nm, CTYPE.get(m.group(2), "int"))
                 if self.decl[nm] != CTYPE.get(m.group(2), "int"):
                     return "*(%s*)&(%s)" % (CTYPE.get(m.group(2), "int"), nm)
                 return nm
@@ -272,6 +298,14 @@ class LiftEmitter(il2c.Emitter):
         return r
 
     def stmt1(self, L):
+        if L["op"] == "OPASSIGN" and L["dsts"] and self.ty(L["dsts"][0]) in simd.VEC:        # a vector moved
+            d, ty = strip_reg(L["dsts"][0]), CTYPE[self.ty(L["dsts"][0])]
+            self.vectors = True
+            e = self.rvalue(L["srcs"][0], L)
+            if re.match(r"^t\d+:", d):
+                n = d.split(":")[0]
+                return "%s = %s;" % (n, self.vec_as(e, ty, self.decl.setdefault(n, ty)))
+            return "%s = %s;" % (self.lvalue(d), e)
         if L["op"] == "OPBRANCH" and L["notes"].get("fneg") == "1":   # jump when !(x cc y) (a float, NaN included)
             r = super().stmt(L)
             if isinstance(r, tuple) and r[0] == "br":
@@ -402,9 +436,7 @@ class LiftEmitter(il2c.Emitter):
         structuring counts those labels as referenced (it reads references only from branches and gotos)."""
         orig = self.stmt
         pending = []
-        for l_ in self.raw if hasattr(self, "raw") else ():        # a vector's frame slot is one whatever reads it first
-            for n_ in re.findall(r"(?<![\w])(_l\d+):e016", l_):
-                self.decl.setdefault(self.name_of(n_), "__m128")
+        self.vec_types()                                           # a vector's frame slot is one whatever reads it first
         self.slot_groups()
 
         def stmt2(L):
@@ -632,6 +664,44 @@ class LiftEmitter(il2c.Emitter):
                            count=1)
         return r
 
+    def simd_call(self, name, d, srcs, L):
+        """An intrinsic of mmintrin.h / xmmintrin.h / emmintrin.h (simd.py): each operand at the type its token has, a
+        place in memory as a pointer to it, an immediate as itself."""
+        fn = "_" + name
+        self.sse2 = True
+        if fn == "_mm_cvtsd_f64":
+            self.simd_compat = True
+        if fn in ("_mm_cvtss_sd", "_mm_cvtsd_ss"):
+            self.simd_low = True
+        ms = re.match(r"^_mm_s(ll|rl|ra)i_(?:epi|pi|si)(16|32|64)$", fn)
+        if ms and int(srcs[1].split(":")[0]) >= int(ms.group(2)):       # (cl takes such a count modulo 32)
+            v = self.ctype_of(srcs[0]) == "__m64"
+            fn = fn.replace("i_", "_", 1)
+            srcs = [srcs[0], "_mm_cvtsi32_%s(%s)" % ("si64" if v else "si128", srcs[1].split(":")[0])]
+        place, pt = simd.PLACE.get(name[3:], (None, None))
+        argv = []
+        for n, a in enumerate(srcs):
+            t = strip_reg(a)
+            if a.startswith("_mm_"):
+                argv.append(a)
+            elif n == place:
+                e = self.lvalue(t)
+                m = re.match(r"^\*\([\w ]+\*\)(.*)$", e, re.S)
+                argv.append("(%s*)%s" % (pt, m.group(1) if m else "&" + e))
+            elif re.match(r"^-?\d+:1004$", t):
+                argv.append(t.split(":")[0])
+            elif self.ty(t) in simd.VEC:
+                argv.append(self.rvalue(t, L))
+            else:
+                argv.append("(%s)(%s)" % (self.ctype_of(t), self.rvalue(t, L)))
+        e = "%s(%s)" % (fn, ", ".join(argv))
+        if not d:
+            return e + ";"
+        dt, n = self.ty(d[0]), strip_reg(d[0]).rsplit(":", 1)[0]
+        if dt not in simd.VEC:
+            return "%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)
+        return "%s = %s;" % (n, self.vec_as(e, CTYPE[dt], self.decl.setdefault(n, CTYPE[dt])))
+
     def call(self, L):
         d = [t for t in L["dsts"] if not re.match(r"^pas\d+", t)]
         srcs = [t for t in L["srcs"] if not re.match(r"^pas\d+", t)]
@@ -722,6 +792,9 @@ class LiftEmitter(il2c.Emitter):
         mv = re.match(r"^\?__lift_(mm_\w+)@@YAXXZ$", tgt)
         if mv:                                   # a vector instruction: its intrinsic (lift2il vec)
             self.vectors = True
+            if any(self.ty(x) in (simd.I, simd.D, simd.M) or self.ty(x) == "e008" for x in d + srcs[1:]) or \
+                    mv.group(1)[3:] in simd.PLACE and simd.PLACE[mv.group(1)[3:]][1] != "float" or mv.group(1) == "mm_empty":
+                return self.simd_call(mv.group(1), d, srcs[1:], L)
             fn, argv = "_" + mv.group(1), []
             if fn in ("_mm_loadu_ps", "_mm_storeu_ps", "_mm_stream_ps"):
                 a0 = self.lvalue(srcs[1])
@@ -740,13 +813,15 @@ class LiftEmitter(il2c.Emitter):
                 fn = "_mm_set_ss"
             for a in srcs[1:]:
                 e = self.rvalue(a, L)
-                argv.append(e if self.ctype_of(a) == "__m128" else re.sub(r"^\(int\)(\d+)$", r"\1", e) if
+                argv.append(e if self.ctype_of(a) in VTYPES else re.sub(r"^\(int\)(\d+)$", r"\1", e) if
                             fn == "_mm_shuffle_ps" else "(float)(%s)" % e)
             e = "%s(%s)" % (fn, ", ".join(argv))
             if not d:
                 return e + ";"
-            return "%s = %s;" % (self.lvalue(d[0]), e if self.ctype_of(d[0]) == "__m128" else "(%s)%s" % (
-                self.ctype_of(d[0]), e))
+            if self.ctype_of(d[0]) in VTYPES:
+                n = strip_reg(d[0]).rsplit(":", 1)[0]
+                return "%s = %s;" % (n, self.vec_as(e, self.ctype_of(d[0]), self.decl.setdefault(n, self.ctype_of(d[0]))))
+            return "%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)
         ms = re.match(r"^\?__lift_(Sse\w+|X87RoundToInt64)@@YAXXZ$", tgt)
         if ms:                                   # Spore's vetted inline-asm helpers (sse_helpers.h)
             self.sse_helpers = True
@@ -1735,10 +1810,10 @@ def fold_aggregates(body, lf):
         if base not in decl:
             continue
         inner = [M for M in range(N, N - n, -1) if "v_l%d" % M in decl]
-        if any(decl["v_l%d" % M] == "__m128" for M in inner[1:]):
+        if any(decl["v_l%d" % M] in VTYPES for M in inner[1:]):
             inner = [M for M in range(N, N - n, -4) if "v_l%d" % M in decl]
-        if decl[base] == "__m128":               # a vector in the frame: its floats by offset
-            if n != 16 or any(decl["v_l%d" % M] == "__m128" for M in inner[1:]):
+        if decl[base] in VTYPES:                 # a vector in the frame: its floats by offset
+            if n != (8 if decl[base] == "__m64" else 16) or any(decl["v_l%d" % M] in VTYPES for M in inner[1:]):
                 continue
             out = []
             for l in body.split("\n"):
@@ -1924,7 +1999,7 @@ def eh_tidy(stmts):
     return out
 
 
-DECL = re.compile(r"^    (?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128)\*? (t\d+|v_l\d+)(?:\[\d+\])?;$")
+DECL = re.compile(r"^    (?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128[id]?|__m64)\*? (t\d+|v_l\d+)(?:\[\d+\])?;$")
 
 
 def body_lead(seg, add, em, state):
@@ -3314,7 +3389,7 @@ def param_homes(text, va):
 
 def _eh_sig(lf, va, typed):
     """A plain function's signature in an EH unit: C++ linkage (an extern "C" function is nothrow under /EHsc)."""
-    ret = "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
+    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
         "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
     if any(re.search(r"\b_this:", l) for l in lf.lines):
         return "%s __fastcall FUN_%08x(%s)\n" % (ret, va, ", ".join(["char* self", "int edx_unused"] + typed))
@@ -4485,6 +4560,13 @@ def byte_locals(text):
     return text
 
 
+def asm_frame(ins, flags):
+    """MMX or packed SSE2 in an ebp frame that aligns nothing: /Od code, or an __asm block at /O2 (cl keeps the frame
+    pointer for a function with __asm; the same work in intrinsics has no frame, or one realigned for its vectors)"""
+    return "/Oy-" not in flags.split() and [i.op_str for i in ins[:2]] == ["ebp", "ebp, esp"] and \
+        not any(i.mnemonic == "and" and i.op_str.startswith("esp,") for i in ins) and any(i.mnemonic in simd.STRONG for i in ins)
+
+
 def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): _unit, then function addresses used as values resolved (`&FUN_<va>`, declared when no call
     declares it; a callee known only as a stand-in member keeps the data form g_<va>)."""
@@ -4495,8 +4577,9 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         left.clear()
     _LAST_EM = None
     try:
-        if not partial and flags and "/Od" in flags.split() and os.environ.get("L2C_ASMBLOCK", "1") == "1" and any(
-                i.mnemonic in lift2il.PONLY for i in img.insns(va, size)):
+        if not partial and flags and os.environ.get("L2C_ASMBLOCK", "1") == "1" and (
+                "/Od" in flags.split() and any(i.mnemonic in lift2il.PONLY for i in img.insns(va, size)) or
+                asm_frame(img.insns(va, size), flags)):
             # packed SSE at /Od: hand-written assembly first (asmlift refuses what cl's own /Od code does: intrinsics
             # through memory), then the intrinsics
             import asmlift
@@ -6394,7 +6477,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             if isinstance(o_, int) and CTYPE.get(lf.arg_types[o_]) == "double" and "a%d" % (o_ + 4) in params and not any(
                     re.search(r"\b_a%d:" % (o_ + 4), l) for l in il):
                 params.remove("a%d" % (o_ + 4))
-    ret = "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
+    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
         "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
     lang_c = bool(flags) and "/TC" in flags.split()
     this_alias = set()
@@ -6929,7 +7012,8 @@ def heads(em, lang_c, cxx=False):
     """The declarations a unit needs: headers, il2c's prelude, the globals, the callees. cxx: callees get C++
     linkage (in an EH unit an extern "C" callee is assumed not to throw, and cl would drop the state stores)."""
     head = (["#include <emmintrin.h>"] if getattr(em, "sse2", False) else ["#include <xmmintrin.h>"] if getattr(em, "vectors", False) or any(
-        v == "__m128" for v in em.decl.values()) else []) + (["#include <string.h>"] if em.needs_string else []) + \
+        v in VTYPES for v in em.decl.values()) else []) + [simd.COMPAT] * bool(getattr(em, "simd_compat", False)) + \
+        [simd.COMPAT_LOW] * bool(getattr(em, "simd_low", False)) + (["#include <string.h>"] if em.needs_string else []) + \
         ["#pragma intrinsic(%s)" % f for f in sorted(getattr(em, "intrin_pragma", ()))] + (["#include <math.h>"] if em.needs_math else []) + \
         ["".join(em.prelude)] * bool(em.prelude) + \
         [INTRIN[f] for f in sorted(em.intrin)] + list(getattr(em, "prelude_late", ())) + \
