@@ -74,6 +74,31 @@ def _clone(n, memo):
     return c
 
 
+def fresh(lst):
+    """clone_list for a tree straight from parse: no node stands in it twice."""
+    out, new = [], N.__new__
+    for n in lst:
+        c = new(N)
+        c.kind = n.kind
+        c.text = n.text
+        c.cond = n.cond
+        c.dflt = n.dflt
+        c.lab = n.lab
+        c.moved = c.seq = None
+        x = n.then
+        c.then = x if x is None else fresh(x)
+        x = n.els
+        c.els = x if x is None else fresh(x)
+        x = n.body
+        c.body = x if x is None else fresh(x)
+        x = n.parts
+        c.parts = x if x is None else [(h, fresh(b)) for h, b in x]
+        x = n.cases
+        c.cases = x if x is None else [(list(vs), L) for vs, L in x]
+        out.append(c)
+    return out
+
+
 def clone_list(lst, memo=None):
     """A statement list copied with everything in it."""
     memo = {} if memo is None else memo
@@ -1871,7 +1896,7 @@ def _goto_free(body_lines, void, rules, opts, limit):
 
 
 def _goto_free1(body_lines, void, rules, opts, limit):
-    t = Tree(clone_list(_parsed("\n".join(body_lines))), void)
+    t = Tree(fresh(_parsed("\n".join(body_lines))), void)
     number(t.body)                                # (read by the +addr forms only)
     steps = 0
     while has_goto(t.body):
