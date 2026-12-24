@@ -926,6 +926,14 @@ def od_shared_copies(body):
         return (ptr, int(off or 0)) if ptr else ("&", 4 * int(idx or 0) - int(num))
     while k < len(L):
         ds, j, ind = {}, k, None
+        # one pointer, two constants side by side: a 64-bit constant stored (Spore 00546c20)
+        m = _ASG.match(L[k])
+        c = [re.match(r"^ +\*\(int\*\)\(\(char\*\)\(%s\)(?: \+ (\d+))?\) = \(int\)\(\(int\)\(?(-?\d+)\)?\);$" % m.group(2), x) for x in L[k + 1:k + 3]] if m else []
+        if len(c) == 2 and all(c) and int(c[1].group(1) or 0) == int(c[0].group(1) or 0) + 4 and len(re.findall(r"\b%s\b" % m.group(2), body)) == 4:
+            v = (int(c[1].group(2)) & 0xffffffff) << 32 | int(c[0].group(2)) & 0xffffffff
+            out += [L[k], "%s*(__int64*)((char*)(%s)%s) = 0x%xi64;" % (m.group(1), m.group(2), " + " + c[0].group(1) if c[0].group(1) else "", v)]
+            k += 3
+            continue
         while j < len(L) and _ASG.match(L[j]) and len(ds) < 3 and not _OUT.match(L[j]):
             m = _ASG.match(L[j])
             if ind is not None and m.group(1) != ind:
@@ -1739,6 +1747,31 @@ def od_deletes(text):
     return _DEL.sub(f, text)
 
 
+_FLAG = re.compile(r"(?m)^( +)if \((.*)\) \{\n\1    (t\d+) = (-?\d+);\n\1\} else \{\n\1    \3 = (-?\d+);\n\1\}\n(\1\S[^\n]*)$")
+
+
+def od_flags(text):
+    """`if (c) t = 0; else t = 1;` with t read once, by the next statement, is `(c ? 0 : 1)` there: a compiler's
+    temporary below `this`, where a variable of its own takes a named slot (an inlined isfinite, Spore 004fbcc0)."""
+    def f(m):
+        ind, c, t, x, y, use = m.groups()
+        if len(re.findall(r"\b%s\b" % t, text)) != 4 or len(re.findall(r"\b%s\b" % t, use)) != 1 or re.match(r"\s*(?:for|while)\b", use):
+            return m.group(0)
+        # (evaluated first there: nothing with an effect in front of it)
+        if re.search(r"->|\bFUN_|(?<![=!<>])=(?!=)|&&|\|\||\?", re.sub(r"^\s*(?:\w+\.)?v_l\w+ = ", "", use[:use.index(t)])):
+            return m.group(0)
+        return re.sub(r"\b%s\b" % t, lambda _m: "(%s ? %s : %s)" % (c, x, y), use)
+    return _FLAG.sub(f, text)
+
+
+def od_unused(text):
+    """A declaration of a temporary nobody mentions still takes a slot at /Od."""
+    for t in set(re.findall(r"(?m)^    [\w ]+? (t\d+);$", text)):
+        if len(re.findall(r"\b%s\b" % t, text)) == 1:
+            text = re.sub(r"(?m)^    [\w ]+? %s;\n" % t, "", text)
+    return text
+
+
 def od_forms(text, ins=()):
     """The unit's last rewrites at /Od (L2C_OD_FORMS=0: none)."""
     if os.environ.get("L2C_OD_FORMS", "1") != "1":
@@ -1747,7 +1780,7 @@ def od_forms(text, ins=()):
         text = od_bool_loads(text)
     if ins and "il2c_dv" not in text:
         text = od_dots(text, ins)
-    return od_deletes(od_ctors(od_virtual(od_for_steps(od_steps(od_commas(text))))))
+    return od_unused(od_flags(od_deletes(od_ctors(od_virtual(od_for_steps(od_steps(od_commas(text))))))))
 
 
 def od_short_circuit(body):
