@@ -2037,6 +2037,8 @@ class Lifter:
                 if va <= a < va + limit:
                     at.setdefault(a, esp)
                     end = max(end, a)
+                elif m != "jmp" or i.address - va > 0x100 and 0 < a - i.address < limit:
+                    whole = False                        # (its own code, past what is read here)
                 else:                                    # a tail call reads the arguments it forwards
                     p = self.callee_reads(a, limit, deep - 1) if deep else (0, False)
                     hi, whole = max(hi, p[0]), whole and p[1]
@@ -2894,6 +2896,10 @@ class Lifter:
         for a, ss in self.succ.items():
             for s in ss:
                 preds[s].append(a)
+        # (a call that throws never comes back: what stands behind it is reached from elsewhere, with the registers of there)
+        ends = {bn for bn, b in enumerate(self.bl) if self.ins[b[-1]].mnemonic == "call" and not self.od_ret and
+                self.ins[b[-1]].operands[0].type == X.X86_OP_IMM and
+                self.throws(self.ins[b[-1]].operands[0].imm & 0xFFFFFFFF)}
         changed = True
         while changed:
             changed = False
@@ -2905,6 +2911,8 @@ class Lifter:
                             inn.setdefault(r, set()).update(ds)
                 out = {r: set(ds) for r, ds in inn.items()}
                 out.update({r: set(ds) for r, ds in gen[bn].items()})
+                if bn in ends:
+                    out = {}
                 if inn != IN[bn] or out != OUT[bn]:
                     IN[bn], OUT[bn], changed = inn, out, True
         self.block_in = IN

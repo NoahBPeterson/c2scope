@@ -3899,6 +3899,8 @@ def check_regs(img, va, lf, text):
                 re.search(r"(?m)^(?:__declspec\(noinline\) )?static [^\n;]*\bFUN(?:r[0-9a-f]{6})?_%08x\([^\n;]*\)(?: \{.*)?$" % t, text):
             continue
         r = own_regs(img, lf, t)
+        if r and not re.search(r"\bFUN_%08x\(" % t, text):
+            continue                                     # (called in a static callee's stand-in alone: see regcallee)
         if r:
             raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(r)))
 

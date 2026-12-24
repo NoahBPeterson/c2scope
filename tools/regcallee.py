@@ -4,7 +4,8 @@ esi, edi; a static function's own convention, which cl 15.00 makes without /GL w
 lift2il asks takes() at each direct call and passes those registers' values as the first arguments; attach() then puts
 the callee itself, lifted, into the unit as a static function, so cl makes the same convention and the caller loads the
 same registers (Spore 00805290: `mov edi, [esp+8]; push K; call 8051b0`, 8051b0(p, K) with p in edi). Without this the
-argument was dropped. L2C_REGCALLEE=0 turns it off."""
+argument was dropped. The attached body is a stand-in for cl's choice of registers and not a lift to keep: a call inside
+it (`FUNr<callee>_..`) may lack an argument that its own callee takes in ecx. L2C_REGCALLEE=0 turns it off."""
 import os
 import textmemo
 import textre as re

@@ -144,3 +144,14 @@ finally:
     _cl.import_pop = _was
 check("lift: a slot written again after an import's call is the next call's argument, one written before it too",
       bool(re.search(r"->FUN_00401100\(\(float\)\(\(.*\)\(\(float\)0\)\), \(float\)\(\(.*\)\(\(float\)1\)\)\);", _t)), True)
+# a call that throws never comes back: `this` is still in ecx behind it (Spore 00838020). mov eax, [ecx+4]; test eax, eax;
+# jne L; push 0; push 0; call throw; L: mov eax, [ecx+8]; ret     (throw: mov ecx, 5; ret 8)
+_was, _l2.Lifter.throws = _l2.Lifter.throws, lambda self, va: va == 0x401100
+try:
+    _t, _lf = _lift("8b410485c075096a006a00e8f00000008b4108c3", callee=bytes.fromhex("b905000000c20800"))
+except _l2.Unsupported as _ex:
+    _t = str(_ex)
+finally:
+    _l2.Lifter.throws = _was
+check("lift: behind a call that throws a register holds what it held where the code came from",
+      bool(re.search(r"\(self\)\) \+ 8\)", _t)), True)
