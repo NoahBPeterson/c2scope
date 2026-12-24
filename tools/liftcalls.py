@@ -38,16 +38,15 @@ OBJ, PE, PF = "[esi+128]", "[esi+132]", "[esi+136]"    # an object (its first dw
 RES = lambda n=0: "[esi+%d]" % (192 + 4 * n)          # results go here; an object's members are its dwords 1..15
 CASES, GROUP, RETS = collections.OrderedDict(), {}, {}
 KNOWN = {                                             # name -> why it does not pass yet
-    "result xmm0 (a private convention)": "a result in xmm0 is not modelled: the lift reads a register nothing sets",
-    "second result in ecx": "a result in ecx beside eax is not modelled: the lift reads a register nothing sets",
+    "second result in ecx": "refused: a result in ecx beside eax (cl makes none; assembly does)",
     "tail call of the caller itself": "nothing calls the caller, so nothing says that what the jump comes back with is a result",
 }
 KNOWN["o->get()->m(x): x pushed before the virtual get()"] = "`o->get(x)->m()` is the same code: only the methods themselves tell"
 KNOWN["a vector passed in xmm0"] = "refused: vector arguments are not supported"
 KNOWN["a conditional jump out of the function"] = "refused on purpose: the function list has cut one function in two"
-KNOWN_CPP = {k + " / " + r: KNOWN[k] for k in ("result xmm0 (a private convention)", "second result in ecx") for r in "ce"}
+KNOWN_CPP = {"second result in ecx / " + r: KNOWN["second result in ecx"] for r in "ce"}
 KNOWN_CPP["a vector passed in xmm0 / c"] = KNOWN["a vector passed in xmm0"]
-OWN = "registers no convention of C++ passes (the unit has a stand-in for the call, or a local for the register)"
+OWN = "registers no convention of C++ passes or keeps (the unit has a stand-in for the call, or a local for the register)"
 _G = [""]
 IN, UP = "push esi|mov esi, [esp+8]", "pop esi|ret"
 R32 = ("eax", "ecx", "edx", "ebx", "esi", "edi")
@@ -384,6 +383,9 @@ def thunks():
         case("adjustor: add ecx, 4; jmp, %d" % n, ar + "mov ecx, %s|call @e|" % OBJ + R, "add ecx, 4|jmp @f", mix(["[ecx+4]"] + sts) + rt)
         case("a member's method: mov ecx, [ecx+N]; jmp, %d" % n, ar + "mov ecx, %s|sub ecx, 12|mov eax, %s|mov %s, eax|mov ecx, esi|call @e|" % (OBJ, OBJ, RES(4)) + R,
              "mov ecx, [ecx+208]|jmp @f", mix(["[ecx+4]"] + sts) + rt)
+        if n:
+            case("virtual tail call from a cdecl function, %d" % n, ar + "mov eax, %s|push eax|call @e|add esp, %d|" % (OBJ, 4 * n + 4) + R,
+                 "mov ecx, [esp+4]|mov eax, [ecx]|jmp dword ptr [eax+4]", mix(["[ecx+4]"]) + "|ret")
         case("virtual tail call, %d" % n, ar + "mov ecx, %s|call @e|" % OBJ + R, "mov eax, [ecx]|jmp dword ptr [eax+4]", mix(["[ecx+4]"] + sts) + rt)
     case("tail call, the slot rewritten", P(0) + "call @e|add esp, 4|" + R, "mov eax, [esp+4]|lea eax, [eax+eax*2]|mov [esp+4], eax|jmp @f", "mov eax, [esp+4]|xor eax, 5|ret")
     case("tail call, the slot increased in place", P(0) + "call @e|add esp, 4|" + R, "add dword ptr [esp+4], 7|jmp @f", "mov eax, [esp+4]|xor eax, 5|ret")
@@ -994,9 +996,9 @@ def _unit(job):
         ilexport.own_sweep(_IMG[0])
     try:
         t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
-        return row["sym"], t, OWN if _own(_IMG[0], lf) else None
+        return row["sym"], t, OWN if _own(_IMG[0], lf) else None, [lf.ins[k].operands[0].imm & 0xFFFFFFFF for k in getattr(lf, "kept_calls", ())]
     except Exception as e:
-        return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:100])
+        return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:100]), []
 
 
 def _own(img, lf):
@@ -1105,9 +1107,11 @@ def cpp(names, jobs, d):
     os.environ.setdefault("C2_BUILD", "14.00")
     out, files, at, own = {}, [], {}, set()
     with ProcessPoolExecutor(jobs) as ex:
-        for n, (sym, text, err) in enumerate(ex.map(_unit, [(img, r) for r in rows], chunksize=16)):
+        for n, (sym, text, err, keeps) in enumerate(ex.map(_unit, [(img, r) for r in rows], chunksize=16)):
             if text is not None and err:
                 own.add(sym)
+            # (its caller goes on with a value in eax, ecx or edx, knowing that the callee leaves it there)
+            own |= {"%s / %s" % (sym.rsplit(" / ", 1)[0], r) for r, a in where[sym.rsplit(" / ", 1)[0]].items() if a in keeps}
             if text is None:
                 out[sym] = ("refused", err)
                 continue
@@ -1126,7 +1130,7 @@ def cpp(names, jobs, d):
     json.dump(todo, open(tf, "w"))
     subprocess.run([py, os.path.abspath(__file__), "_cpp", tf, "--keep", rf, "--image", img], check=True)
     out.update({k: tuple(v) for k, v in json.load(open(rf)).items()})
-    out.update({k: ("no C++", OWN) for k in own if out[k][0] != "right"})
+    out.update({k: ("no C++", OWN) for k in own if out[k][0] in ("wrong", "cl error")})
     return out
 
 

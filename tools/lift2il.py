@@ -2601,6 +2601,13 @@ class Lifter:
             if not found:
                 break
             self._webs()
+        self.kept_calls = [k for k in self.kept]          # (the caller goes on with a register the callee leaves alone)
+        self.ecx_ret = next((self.ins[k].address for k, i in enumerate(self.ins) if i.mnemonic == "call" and
+                             i.operands[0].type == X.X86_OP_IMM and "ecx" not in self.kept.get(k, ()) and
+                             not self.dvrm_kind(i.operands[0].imm & 0xFFFFFFFF) and any(
+                                 self.ins[x].mnemonic not in ("call", "ret", "push") and not self.is_tailjmp(self.ins[x])
+                                 for x in self.readers((k, "ecx"))) and
+                             self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, "ecx")), None)
 
     def fast_pointers(self):
         """The calls and jumps through a pointer that pass edx, so __fastcall: the function sets edx, and nothing on any path
@@ -3700,6 +3707,8 @@ class Lifter:
             self.byte_fresh = self.byte_webs()
             if self.byte_fresh:
                 self.webs()
+        if getattr(self, "ecx_ret", None) and not self.partial:
+            raise Unsupported("a second result in ecx (the call at %x)" % self.ecx_ret)
         if self.leftover_eax():                        # a void function: the ret reads nothing, so it joins no webs
             self.void_ret = True
             self.webs()
@@ -4714,7 +4723,8 @@ class Lifter:
                                 import callers
                                 n_, pops_ = callers.given(self.img, self.va) or (0, None)
                                 rets_ = any(q.mnemonic == "ret" for q in self.ins)
-                                if n_ > arity and pops_ is not None and not (pops_ and rets_):
+                                # (a method pops its own: one that a cdecl function jumps to has none on the stack)
+                                if n_ > arity and pops_ is not None and not (pops_ and rets_) and (pops_ or not thiscall):
                                     args = ["_a%d:1004" % (4 + 4 * j) for j in range(n_)]
                                     self.args_read.update(4 + 4 * j for j in range(n_))
                                 if pops_ and not rets_:
