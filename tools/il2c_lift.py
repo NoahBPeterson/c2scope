@@ -1,6 +1,8 @@
 """il2c_lift: C++ from LIFTED IL (lift2il.py), with no source to read a signature or names from (T31, milestone 2).
 
 usage: il2c_lift.py unit CORPUS.jsonl VA       print the C++ unit for one function (lift2il -> il2c's emitter)
+       il2c_lift.py run CORPUS.jsonl VA        C++ that behaves as the function does, whatever its shape (runnable()): the
+                                               first line says which form it is; `lift BINARY VA --size N --runs` the same
 
 il2c.Emitter writes the body; this module supplies what il2c otherwise reads from the original source:
   - names: incoming arguments `_aN` -> parameters aN, `_this` -> self, register webs `_vN` -> locals;
@@ -4686,6 +4688,12 @@ def runnable(img, va, size, mask=None, flags=None, od=None, form=None):
         return text, lf
 
 
+def with_form(text, lf):
+    """the text with a first line that says which form it is"""
+    why = " (no source form: %s)" % str(lf.form_why).replace("\n", " ")[:200] if lf.form_why else ""
+    return "// %s form%s\n%s\n" % (lf.form, why, text.rstrip("\n"))
+
+
 def eh_function(img, va, size):
     import ehtables
     return bool(ehtables.tables(img, img.insns(va, min(size, 200))))
@@ -8161,6 +8169,9 @@ def lift_main(argv):
     ap.add_argument("--partial", action="store_true", help="emit what lifts, with a comment at each unsupported "
                     "construct (a structural draft of a big function)")
     ap.add_argument("--outline", action="store_true", help="one line per basic block instead of C++")
+    ap.add_argument("--runs", action="store_true", help="C++ that behaves as the function does, for any function that "
+                    "lifts: the source's shape, or else the general form (gotos, the frame as one array)")
+    ap.add_argument("--form", choices=("source", "general"), help="with --runs: that form alone")
     a = ap.parse_args(argv)
     if a.c2:
         os.environ["C2_BUILD"] = a.c2
@@ -8171,6 +8182,9 @@ def lift_main(argv):
         print(outline(img, va, a.size))
         return 0
     try:
+        if a.runs or a.form:
+            sys.stdout.write(with_form(*runnable(img, va, a.size, form=a.form)))
+            return 0
         text, _ = unit(img, va, a.size, None, partial=a.partial)
     except (lift2il.Unsupported, Unsupported) as ex:
         sys.exit("not lifted: %s (--partial drafts around it)" % ex)
@@ -8183,7 +8197,7 @@ def main(argv):
         return lift_main(argv[1:])
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("unit", "check", "outline"))
+    ap.add_argument("cmd", choices=("unit", "run", "check", "outline"))
     ap.add_argument("corpus")
     ap.add_argument("va", nargs="?")
     ap.add_argument("--sample", type=int, default=100)
@@ -8192,6 +8206,7 @@ def main(argv):
     ap.add_argument("--json")
     ap.add_argument("--partial", action="store_true", help="unit: emit what lifts, with a comment at each "
                     "unsupported construct (a structural draft of a big function); never scored as a match")
+    ap.add_argument("--form", choices=("source", "general"), help="run: that form alone")
     ap.add_argument("--od", action="store_true", help="unit: the /Od shape (il2c_od.py: temporaries folded into "
                     "expressions, one frame struct); the default when the corpus row's flags contain /Od")
     a = ap.parse_args(argv)
@@ -8205,6 +8220,21 @@ def main(argv):
         head = json.loads(f.readline())
         r = next(json.loads(l) for l in f if json.loads(l)["va"] == a.va)
         print(outline(Image(head["image"]), int(a.va, 16), r["size"], corpusmod.unpack(r["mask"])))
+        return 0
+    if a.cmd == "run":
+        import importlib
+        va = a.va.lower().replace("0x", "").zfill(8)
+        r = next(x for x in rows if x["va"] == va)
+        os.environ["C2_BUILD"] = r.get("c2") or head["c2"]
+        importlib.reload(lift2il)
+        try:
+            text = with_form(*runnable(Image(head["image"]), int(va, 16), r["size"], corpusmod.unpack(r["mask"]),
+                                       r.get("flags") or head.get("flags"), form=a.form))
+        except Exception as ex:                            # (Unsupported, or a piece of another function: ehlift.PartOf)
+            if not isinstance(ex, (lift2il.Unsupported, Unsupported)) and not hasattr(ex, "parent"):
+                raise
+            sys.exit("no C++: %s" % ex)
+        sys.stdout.write(text)
         return 0
     if a.cmd == "unit":
         va = a.va.lower().replace("0x", "").zfill(8)
