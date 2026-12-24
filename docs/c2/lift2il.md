@@ -375,6 +375,27 @@ with a goto are UNSUPPORTED. staticbench (`ngb`, L2C_GOTO=1 -> `nga`): Spore /Od
 not), M&B 0 -> 0, no MATCH lost; DIFF rows with a goto become UNSUPPORTED (/Od 206, /O2 671, M&B 158 rows; 4 M&B rows
 have no structured form at all: backward / forward / forward-into-code mixes no rule reaches).
 
+### Loops with two ways out, picks and early returns (`tools/flowform.py`, 2026-12-24)
+
+The first C++ is goto-free, but a loop that c2 rotated keeps its guard and its bottom test apart when it has a second way
+out. `flowform.py` runs last on the version that goes first (`L2C_FLOWFORM=0` turns it off):
+
+- `if (c) { for (;;) { A; if (b) break; S; if (!c) return; } R }` is `while (c) { A; if (b) { R; break; } S }`. The guard
+  and the bottom test are compared with the values the loop starts from; what stands between the guard and the loop goes
+  into the loop when it is arithmetic or a read that the loop does not change (c2 moved it out). With nothing between the
+  two tests it is `while (c && b) S`. 4 of 1,000 hard functions match by it alone.
+- `t = &a; if (c) t = &b;` on two locals is `if (!c) t = &a; else t = &b;`: the address c2 sets ahead of the jump is the
+  arm written first (std::max, std::min).
+
+`joinret.py` joins equal returns into one; it no longer joins `if (c) return e;` (`L2C_GUARDRET=0`: as before). A return
+that the test jumps over stands there in the source: c2 copies returns to jumps that go to them.
+
+What did not help, measured on 601 misses of the hard list (32,000 texts, up to four rewrites on top of each other, the
+best two kept each time): swapped arms, guards for nested ifs, returns joined or doubled, `&&` split or joined, `?:`,
+loops turned over, one-case switches, tails copied. 9 functions matched, 7 of them by the rules above or by one shape
+each. Jumps in place of the flags `degoto.py` writes (131 of 2,051 functions) changed nothing: c2 threads them. A first
+text whose blocks are the original's misses for its values, not for its ifs.
+
 ## Readings lbench tries (2026-12-10)
 
 The same instructions come from several sources that c2 does not compile alike, so `il2c_lift.unit` gives the plain
