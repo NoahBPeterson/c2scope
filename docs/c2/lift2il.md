@@ -855,6 +855,34 @@ Left: the structure rows are a long tail (each rule above is worth one to four r
 single cause and the place for a rule from loadcse.md's table; inline-asm x87 control-word code (`fnstcw`) has no
 C form; the /O2 EH rows needed multi-object inline constructors ("EH scopes").
 
+## The search when the first answer misses (`lbench.py`, 2026-12-24)
+
+The lifter writes some 430 versions of an /O2 function (a reading of its control flow, one or more rewrites on top). They
+compile to about 43 different codes. What `lbench.py run .. --task lift2il` does with them, all limits in seconds of CPU
+(`clbatch.now`; the time of day outside Linux), so that a busy machine finds the same matches as an idle one:
+
+1. **The versions in the order of what they are worth** (`tools/vorder.py`): how often a version with that rewrite matched
+   elsewhere (`tools/vorder.json`), and what the rewrite did on this function so far (nothing new: last; closer: first). It
+   stops at a worth of 0.03.
+2. **`nearmiss`** on up to eight versions with different code, those within a cost of 30 (one per instruction that differs, two
+   more per instruction that is another one with the registers left out).
+3. **The right parts of several versions in one text** (`tools/regionjoin.py`). Each version's code is compared with the
+   original instruction by instruction. Where the closest version is wrong and another one is right, the other's text is split
+   into the parts that differ (changed lines, together when they set or declare the same variable); each part is compiled on
+   its own in the closest text, the ones that help are put together, and it goes on from there.
+4. The versions left out in step 1, down to a worth of 0.002, then 2 and 3 again.
+5. The readings on the closest versions (`regfix2.py`, `second.py`), then 2 and 3 again, as long as the code comes closer.
+
+A match is the original's bytes, whatever made it. A joined text that does not match may compute something else (a part can miss
+a line it needs), so a row without a match keeps the closest text that is not a joined one.
+
+NUMBERS
+
+`L2C_ORDER=0` / `L2C_REGIONJOIN=0`: as before (every version in the lifter's order; steps 2 to 4 left out). `L2C_VARIANT_BUDGET`
+(60): the seconds a row gets. A result's `phases` say where they went. `L2C_VLOG=DIR` writes every version compiled, with its
+code, to DIR/VA.jsonl. After new rewrites were added, `vorder.py learn` makes the table again from a run with `L2C_MATRIX=1`;
+a rewrite the table does not know is tried late.
+
 ## Near misses (`tools/nearmiss.py`, `lbench.py run .. --search N`, 2026-12-10)
 
 Half of the lifts within 40 instructions of the original are one source-level habit away from it. The search compiles the
