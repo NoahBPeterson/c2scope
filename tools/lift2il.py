@@ -10405,6 +10405,80 @@ class Lifter:
         return esp, ebp                             # `and esp, -8`: no change to the offsets
 
 
+def unset_esp(il):
+    """Does the IL read esp itself, or a register the webs do not know?"""
+    return any("_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l) for l in (il if isinstance(il, list) else il.split("\n")))
+
+
+def argument_area(lf, il):
+    """The general form knows the frame alone, not esp: what the code does through esp is said with the frame's slots.
+      `mov esi, esp` (an object built where a later call's argument lies)    -> the slot's address
+      a call's stack argument at a place whose address was taken so          -> what is in that slot at the call
+      a word the callee pops and the IL gives no argument for: stored through such an address -> that slot"""
+    at = {i.address: (lf.at[k][0], i) for k, i in enumerate(lf.ins) if k in lf.at and isinstance(lf.at[k][0], int)}
+    made, taken_, out = {l.split("|", 1)[1].split("<-")[0].strip().split(":")[0] for l in il if "|" in l and "<-" in l}, {}, []
+    by_name = {}
+    for k, i in enumerate(lf.ins):
+        if i.mnemonic == "mov" and i.op_str.endswith(", esp") and k in lf.at and i.op_str[:3] != "ebp":
+            n = lf.names.get(lf.find((k, i.op_str[:3])))
+            if n:
+                by_name.setdefault(n, []).append(k)
+    late = []
+    for n, ks in by_name.items():
+        if n not in made and len(ks) == 1 and isinstance(lf.at[ks[0]][0], int) and any(re.search(r"\b%s:" % n, l) for l in il):
+            late.append((lf.ins[ks[0]].address, "I %x OPASSIGN 0 0 | %s:1004 <- _l%d:1004 ; s0=&" % (
+                lf.ins[ks[0]].address, n, -lf.at[ks[0]][0])))
+    for q, l in enumerate(il):
+        a = int(l.split()[1], 16)
+        for x in [x for x in late if l[:2] == "I " and x[0] <= a and not any(
+                p[:2] == "I " and x[0] <= int(p.split()[1], 16) for p in il[max(0, q - 1):q])]:
+            out.append(x[1])
+            late.remove(x)
+            taken_[-int(re.search(r"_l(\d+)", x[1])[1])] = a
+        m = re.match(r"^(I (\S+) OPASSIGN 0 0 \| (?:t\d+):1004 <- )_u_esp:1004$", l)
+        if m and a in at and at[a][0] < 0:
+            l = "%s_l%d:1004 ; s0=&" % (m[1], -at[a][0])
+            taken_[at[a][0]] = a
+        out.append(l)
+    il, out = out, []
+    for l in il:
+        m = re.match(r"^(I (\S+) OPCALL .*?<- \?FUN_([0-9a-f]{8})@@YAXXZ:1004)(.*?)((?: ;.*)?)$", l)
+        a = int(m[2], 16) if m else None
+        if m and a in at and at[a][1].mnemonic == "call" and "sret" not in m[5]:
+            esp, args = at[a][0], m[4].split()
+            regs = list(lf.call_regs.get(a, ())) + [""] * len(args)
+            size = lambda k: next((int(x) for x in re.findall(r"\bb[a-z]%d=(\d+)" % k, m[5])), 8 if args[k][-3:] in ("008",) else 4)
+            off, n = 0, 0
+            for k, x in enumerate(args):
+                if regs[k]:
+                    continue
+                if size(k) == 4 and not re.search(r"\bb[a-z]%d=" % k, m[5]) and taken_.get(esp + off, 1 << 40) < a:
+                    q = next((q for q in range(len(out) - 1, max(-1, len(out) - 1 - 2 * len(args)), -1) if
+                              re.search(r" OPARG .*\| %s <- " % re.escape(x), out[q])), None)
+                    if q is not None:
+                        src = out[q].split(" <- ")[1].split()[0]
+                        out[q] = out[q].split(" <- ")[0] + " <- _l%d:1004" % -(esp + off)
+                        if not src.startswith("_u_") and (src.split(":")[0] in made or not re.match(r"t\d+:", src)):     # (a value pushed there first: it is stored)
+                            w = next((j for j in range(q, -1, -1) if out[j].startswith("I ") and " OPARG " not in out[j] and
+                                      int(out[j].split()[1], 16) <= taken_[esp + off]), None)
+                            if w is not None:
+                                out.insert(w, "I %x OPASSIGN 0 0 | _l%d:1004 <- %s" % (taken_[esp + off], -(esp + off), src))
+                off += size(k)
+            pop = lf.callee_pop(int(m[3], 16)) or 0
+            more = []
+            while off < pop and esp + off < 0 and any(re.search(r"\b_l%d:" % -(esp + off), z) for z in il):
+                t = "t%d:1004" % (900000 + a % 0x10000 * 8 + len(more))
+                out.append("I %s OPARG 0 0 | %s <- _l%d:1004" % (m[2], t, -(esp + off)))
+                more.append(t)
+                off += 4
+            if more:
+                l = "%s%s %s%s" % (m[1], m[4], " ".join(more), m[5])
+                if "stdcall=1" not in l and "thiscall=1" not in l and "fastcall=1" not in l:
+                    l += " stdcall=1" if ";" in l else " ; stdcall=1"
+        out.append(l)
+    return out
+
+
 # instructions cl writes neither by itself nor for an intrinsic
 ASM = {"pushal", "popal", "pushaw", "popaw", "cld", "std", "lcall", "ljmp", "fnclex", "fnsave", "frstor", "fnstenv", "fldenv",
        "popfd", "enter", "iretd", "retf", "fxsave", "fxrstor"}
@@ -10500,7 +10574,10 @@ def checked(make, od=False, partial=False, values=True):
                 raise Unsupported("x87 values on a jump back")
             return walk1(strict, rv, {**force, **more}, late)
         if not od and not partial and lf.lost_alias(il):
-            raise Unsupported("an argument slot filled through a copy of esp")
+            whole = argument_area(lf, il.split("\n") if isinstance(il, str) else il)
+            if lf.lost_alias(whole) or unset_esp(whole):
+                raise Unsupported("an argument slot filled through a copy of esp")
+            il = "\n".join(whole) if isinstance(il, str) else whole
         return lf, il
 
     def walk(strict):
@@ -10511,6 +10588,10 @@ def checked(make, od=False, partial=False, values=True):
             n = re.search(r"\| (_l\d+):1004 <-", l)      # (`mov [esp+0x14], esp`: where the object pushed is; nobody reads it)
             if n and not any(re.search(r"(<-.*[\s\[]|\[)%s:" % n.group(1), x) for x in il):
                 il.remove(l)
+        if not partial and unset_esp(il):
+            whole = argument_area(lf, il.split("\n") if isinstance(il, str) else il)
+            if not unset_esp(whole):
+                il = "\n".join(whole) if isinstance(il, str) else whole
         for l in il if isinstance(il, list) else il.split("\n"):
             if "_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l):    # (esp's own value, or a read the webs do not know)
                 lf.flow_bad.append("%s's value at %s" % (l.split("_u_")[1][:3], l.split()[1]))

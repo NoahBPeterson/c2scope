@@ -436,12 +436,12 @@ _IFSET = re.compile(r"(?m)^( +)(t\d+) = ([^;\n]+);\n\1if \(([^\n]*)\) \{\n\1    
 def ifelse(text, flip=True):
     """`t = a; if (c) { t = b; }` as the source's two arms, `if (!c) { t = a; } else { t = b; }` (flip; else
     `if (c) { t = b; } else { t = a; }`): the first value is a block of its own in the IL, not a copy ahead of the
-    test (Spore 0101bad0: `p = n < 100 ? &n : &k`). Only when c does not read t and neither value calls."""
+    test (Spore 0101bad0: `p = n < 100 ? &n : &k`). Only when neither c nor b reads t and neither value calls."""
     import foldtmp
 
     def rep(m):
         ind, t, a, c, b = m.groups()
-        if re.search(r"\b%s\b" % t, c) or foldtmp.calls(a) or foldtmp.calls(b) or foldtmp.calls(c):
+        if re.search(r"\b%s\b" % t, c + ";" + b) or foldtmp.calls(a) or foldtmp.calls(b) or foldtmp.calls(c):
             return m.group(0)
         if flip:
             return "%sif (%s) {\n%s    %s = %s;\n%s} else {\n%s    %s = %s;\n%s}\n" % (
