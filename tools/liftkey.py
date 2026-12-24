@@ -8,6 +8,11 @@ usage: liftkey.py sample --n N [--seed S] --out VAS.txt   N matched /O2 rows wit
        liftkey.py il RUNDIR [--jobs 2] [--limit N]        dump both ILs at Lower's entry for the rows that differ
        liftkey.py classify RUNDIR.. [--matched]           the mistake classes, counted (--matched: in the rows that match)
        liftkey.py show RUNDIR VA [--level raw|full]       one function: source IL | lift IL
+       liftkey.py read RUNDIR VA.. [--out DIR]            one file per function to read a miss: the source, our C++, both
+                                                          ILs, the original's code | ours
+       liftkey.py try RUNDIR VA[.NAME].cpp.. [--code]     hand edits of our C++ compiled with the run's flags and scored:
+                                                          a cause is proven when undoing it alone gives a MATCH
+                  [--corpus NAME] [--ildir DIR]           the corpus (else the run's own, else spore) and the ILs' cache
 
 How a difference gets its name. Both ILs are brought to one canonical form by a list of normalisations (NORMS), each
 of which erases one kind of difference (an operand's signedness, a copy kept in a variable, the operands' order, the
@@ -1104,6 +1109,110 @@ def cmd_show(a, corp):
                                          rb[j0 + k][:80] if j0 + k < j1 else ""))
 
 
+def compiled(x, r, path, img):
+    """(lbench's score of the C++ at path under the run's flags for the row, our code) or (the error, None)."""
+    import w8_score
+    fl = x["flags"] + " /Z7"
+    text = open(path).read()
+    obj, log = w8_score.compile_one((path, fl, "lk_" + hashlib.md5((r["va"] + fl + text).encode()).hexdigest()[:12]))
+    if obj is None:
+        ls = (log or "").splitlines()
+        return dict(status="CL-ERROR", err=next((l.strip()[-160:] for l in ls if " error " in l), "cl failed")), None
+    return lbench.score(obj, r, img), bytes(lbench.obj_function(obj, "FUN_" + r["va"])[0])
+
+
+def side(theirs, mine, va, width=52):
+    """The original's code | ours, aligned by instruction with registers erased; ! = differs, ~ = a register or number."""
+    import w8_diff
+    A, B = w8_diff.dis(theirs, va), w8_diff.dis(mine, va)
+    t = lambda i: "%x %s %s" % (i.address, i.mnemonic, i.op_str)
+    out = []
+    for op, i0, i1, j0, j1 in seqmatch.SequenceMatcher(None, [w8_diff.canon_ins(i) for i in A],
+                                                       [w8_diff.canon_ins(i) for i in B], autojunk=False).get_opcodes():
+        for k in range(max(i1 - i0, j1 - j0)):
+            p, q = A[i0 + k] if i0 + k < i1 else None, B[j0 + k] if j0 + k < j1 else None
+            m = "!" if op != "equal" else " " if p.op_str == q.op_str else "~"
+            out.append("%s %-*s | %s" % (m, width, t(p) if p else "", t(q) if q else ""))
+    return out
+
+
+def source_text(r):
+    """The function's own source: its definition, found by the symbol's name (else its `// @ 0x<va>` marker's region)."""
+    if not os.path.exists(r["src"]):
+        return "(no such file: %s)" % r["src"]
+    text = open(r["src"], errors="replace").read()
+    nm = re.match(r"[?_@]+([A-Za-z_]\w*)", r.get("sym") or "")
+    ms = list(re.finditer(r"//\s*@\w*\s+0x0*([0-9a-f]+)", text, re.I))
+    k = next((k for k, m in enumerate(ms) if int(m.group(1), 16) == int(r["va"], 16)), None)
+    lo, hi = (ms[k].start(), ms[k + 1].start() if k + 1 < len(ms) else len(text)) if k is not None else (0, len(text))
+    for m in re.finditer(r"\b%s\s*\(" % re.escape(nm.group(1)), text[lo:hi]) if nm else ():
+        d = re.match(r"[^;{}]*\{", text[lo + m.start():hi])
+        if d:                                     # a definition: to its closing brace
+            i, n = lo + m.start() + d.end(), 1
+            while i < hi and n:
+                n += {"{": 1, "}": -1}.get(text[i], 0)
+                i += 1
+            if text.count("\n", lo + m.start(), i) < 2 and k is not None:
+                break
+            return text[text.rfind("\n", 0, lo + m.start()) + 1:i]
+    return text[lo:hi]
+
+
+def cmd_read(a, corp):
+    res, rows, img = results(a.arg[:1]), {r["va"]: r for r in corp.rows}, corp.image()
+
+    def go(va):
+        x, r = res[va], rows[va]
+        p = os.path.join(x["dir"], "src", va + ".cpp")
+        out = ["== %s %s" % (va, {k: x.get(k) for k in ("status", "cls", "bdiff", "osz", "size", "ins", "variant", "flags")}),
+               "---- source", source_text(r).strip(), "---- lifted C++", open(p).read().strip()]
+        sc, mine = compiled(x, r, p, img)
+        if mine is not None:
+            out += ["---- original | ours"] + side(bytes(img.bytes_at(int(va, 16), r["size"])), mine, int(va, 16))
+        try:
+            A, B = load(va, x)
+            for n, f, g in (("raw", A, B), ("normalised", norm(A), norm(B))):
+                ra, rb = render(f), render(g)
+                out.append("---- IL (%s) source | lifted" % n)
+                for op, i0, i1, j0, j1 in seqmatch.SequenceMatcher(None, ra, rb, autojunk=False).get_opcodes():
+                    out += ["%s %-78s | %s" % (" " if op == "equal" else "!", ra[i0 + k][:78] if i0 + k < i1 else "",
+                                               rb[j0 + k][:110] if j0 + k < j1 else "") for k in range(max(i1 - i0, j1 - j0))]
+        except Exception as e:
+            out.append("---- no ILs: %s %s" % (type(e).__name__, str(e)[:100]))
+        d = a.out or os.path.join(x["dir"], "read")
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, va + ".txt"), "w").write("\n".join(out) + "\n")
+    with ThreadPoolExecutor(a.jobs) as ex:
+        list(ex.map(go, a.arg[1:]))
+
+
+def cmd_try(a, corp):
+    res, rows, img = results(a.arg[:1]), {r["va"]: r for r in corp.rows}, corp.image()
+
+    def go(p):
+        va = os.path.basename(p).split(".")[0]
+        sc, mine = compiled(res[va], rows[va], os.path.abspath(p), img)
+        return p, va, sc, mine
+    with ThreadPoolExecutor(a.jobs) as ex:
+        for p, va, sc, mine in ex.map(go, a.arg[1:]):
+            print("%-10s %-40s bdiff %s (was %s) size %s/%s %s %s" % (sc["status"], os.path.basename(p), sc.get("bdiff"), res[va].get("bdiff"),
+                  sc.get("osz"), rows[va]["size"], sc.get("cls", ""), sc.get("err", "")))
+            if a.code and mine is not None and sc["status"] != "MATCH":
+                print("\n".join("    " + l for l in side(bytes(img.bytes_at(int(va, 16), rows[va]["size"])), mine, int(va, 16))))
+
+
+def run_corpus(a):
+    """The corpus file: --corpus (a name or a path), else the one the run's summary names, else spore."""
+    if a.corpus:
+        return a.corpus if os.path.exists(a.corpus) else os.path.join(ROOT, "work", "corpus", a.corpus + ".jsonl")
+    for d in a.arg[:1]:
+        p = os.path.join(d, "summary.json")
+        f = json.load(open(p)).get("corpus_file") if os.path.exists(p) else None
+        if f and os.path.exists(f):
+            return f
+    return CORPUS
+
+
 def main(argv):
     ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1])
     ap.add_argument("cmd")
@@ -1115,18 +1224,28 @@ def main(argv):
     ap.add_argument("--level", default="full")
     ap.add_argument("--skip", default="")
     ap.add_argument("--out")
+    ap.add_argument("--code", action="store_true", help="try: print the original's code | ours")
+    ap.add_argument("--corpus")
+    ap.add_argument("--ildir")
     ap.add_argument("--matched", action="store_true", help="the rows that match instead: the differences that do no harm")
     a = ap.parse_args(argv)
     if a.cmd == "rate":
         print("\n".join(rate(results(a.arg))))
         return
-    corp = corpusmod.Corpus(CORPUS) if a.cmd in ("sample", "il") else None
+    if a.ildir:
+        global ILDIR
+        ILDIR = os.path.abspath(a.ildir)
+    corp = corpusmod.Corpus(run_corpus(a)) if a.cmd in ("sample", "il", "read", "try") else None
     if a.cmd == "sample":
         rs, pop = sample(corp, a.n, a.seed)
         open(a.out, "w").write("\n".join(r["va"] for r in rs) + "\n")
         print(len(rs), "rows; population by band", pop)
     elif a.cmd == "il":
         cmd_il(a, corp)
+    elif a.cmd == "read":
+        cmd_read(a, corp)
+    elif a.cmd == "try":
+        cmd_try(a, corp)
     elif a.cmd == "show":
         cmd_show(a, corp)
     elif a.cmd == "classify":
