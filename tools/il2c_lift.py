@@ -4057,6 +4057,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if getattr(lf, "custom_calls", None):
         import copyfix2                         # callees with registers of their own: static stand-ins
         vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
+    vs = [(n_, squares_in_place(t_)) for n_, t_ in vs]     # (a square whose copies a later step removed: 00c88870)
     if os.environ.get("L2C_FIRSTPICK", "1") == "1":
         import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
         vs = firstpick.order(vs, lf, va, flags)
@@ -4177,6 +4178,15 @@ def first_form(text, lf, va, flags=None):
             new = None
         if new and new != text and _compiles(new):
             text = new
+    if not (flags and "/Od" in flags.split()):
+        import stmtorder                         # statements where the scheduler and the scratch picks put them
+        for fn in stmtorder.rules():
+            try:
+                new = fn(text, lf)
+            except Exception:
+                continue
+            if new and new != text and _compiles(new):
+                text = new
     return text
 
 
@@ -4269,6 +4279,10 @@ def rot_order(text, lf):
         for r in lf.acc[k][1]:
             if r in no:
                 got[lf.var_written(k, r)].add(r)
+    def busy(x, y, r):
+        kx = next((k for k in range(len(lf.ins)) if any(lf.var_written(k, q) == x for q in lf.acc[k][1] if q in no)), None)
+        ky = next((k for k in range(len(lf.ins)) if r in lf.acc[k][1] and lf.var_written(k, r) == y), None)
+        return kx is not None and ky is not None and any(r in lf.acc[k][0] for k in range(kx + 1, ky + 1))
     ls, pat = text.split("\n"), re.compile(r"^( +)(t\d+) = (.*);$")
     for k in range(len(ls) - 2):
         a, b = pat.match(ls[k]), pat.match(ls[k + 1])
@@ -4277,6 +4291,8 @@ def rot_order(text, lf):
         x, y = a.group(2), b.group(2)
         if len(got[x]) != 1 or len(got[y]) != 1 or no[min(got[x])] <= no[min(got[y])]:
             continue
+        if os.environ.get("L2C_ROTBUSY", "1") == "1" and busy(x, y, min(got[y])):
+            continue                                     # (y's register held another value: x had to skip it, 0067aee0)
         if l2c_nest.has_call(a.group(3)) or l2c_nest.has_call(b.group(3)) or re.search(r"\b%s\b" % x, b.group(3)) or \
                 re.search(r"\b%s\b" % y, a.group(3)):
             continue
