@@ -6,9 +6,22 @@ Stores, calls (target, arguments), branch outcomes and the returned value must a
 (seed, address, calls so far): every address is readable, and what nothing wrote may change at a call, so a load moved
 across a call shows. Run it with a Python that has unicorn and pefile (spore-decomp's .venv); ILCHECK_IMAGE = the image.
 
-Verdicts: agrees, agrees in part (some runs could not be judged), wrong (kind, msg: the first difference), not judged,
-refused (no IL). `ins_run` of `nins` instructions ran. What it cannot see: an argument missing from a call whose caller
-cleans the stack; code no run reached; anything the made-up states do not bring out. It is a test, not a proof.
+Verdicts: agrees; agrees, wild only (every judged run read or wrote the null page or the last one: weaker, counted
+apart); agrees in part (more than half of the runs could not be judged); wrong (kind, msg: the first difference; ` (wild)`: in a run
+with such an access); not judged; refused (no IL). `ins_run` of `nins` instructions ran; `fpbr`: float branches that went the
+other way and were not judged (see below). It is a test, not a proof: what no run reached or no made-up state brings out stays unseen.
+
+Integers and pointers, in arguments, stores and results, are compared exactly. What is let through, and why:
+  a float the code computed, 1e-5 of it (TOL)       x87 rounds later than C says; only for what an x87 or SSE instruction
+                                                    computed or stored. After fprem or fmod the error is absolute (SLACK)
+  a float compare of two values so close,           the same rounding turns the branch: counted in `fpbr`. Exactly equal
+  or equal ones after pow, sin and the like         operands, or really different ones, are judged
+  frame bytes a call may have written over, bytes   nobody can know them (Mem.dead; Run.nar)
+  above a narrow value
+  the arguments a callee takes that are not         only what its own code surely reads is asked for (calleefacts.py); a callee
+  certain                                           reached through a pointer is known by the stack's height at the end alone
+A run says nothing (it is not judged, `nj` says why) where C has no answer or the state cannot be real: a local array read
+outside its bounds on a forced branch, a copy onto itself, a return address overwritten, a domain error.
 """
 import sys, json, re, struct, math, random, collections, itertools
 from unicorn import *
@@ -812,6 +825,12 @@ class Asm:
         d=s.uc.reg_read(UC_X86_REG_ESP)-want
         if d==0: raise NotJudged('the return address is overwritten')      # (a buffer made up too small)
         if s.word and not s.unk and abs(d)<0x1000: raise Wrong('argument','the stack is off by %d at the ret: the IL passes too few or too many dwords, or the wrong way, at one of the calls through a pointer at '%d+', '.join('%x'%q for q in sorted(s.word)))
+    def unbuilt(s,o,il):
+        """a run that stopped early: an object is still waiting for its call, and more calls of its constructor are missing
+        from the IL than it has arguments made by it"""
+        for tg in {z[0] for z in s.m.built.values()}:
+            no=[i[0] for i in o['ins'] if i[2]=='call' and i[3]==tg and i[0] not in il.calls]
+            if len(no)>sum(len(re.findall(r' b[cw]\d+=\d+\.0*%x\b'%tg,x['t'])) for x in il.L): s.built()
     def built(s):
         for tg,_v,a in s.m.built.values(): raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
     def retpop(s,o):
@@ -1085,7 +1104,7 @@ def check(o,asm,seeds=SEEDS):
         m1=Mem(asm.img,seed); m2=Mem(asm.img,seed); ea=ei=r=None; da=di=False; SLACK[0]=0.0; FP.clear()
         try:
             try: asm.run(o,il,seed,wrap(mk(),True),m1); da=True
-            except Stop: pass
+            except Stop: asm.unbuilt(o,il)
             ea=asm.ev
             r=Run(il,seed,mk(),m2); r.throws=o.get('throws',()); r.regs0=regs0(seed); m2.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))})
             err=None
@@ -1147,3 +1166,5 @@ if __name__=='__main__':
     with open(sys.argv[2],'w') as f, ProcessPoolExecutor(J) as ex:
         for r in ex.map(work,ls,chunksize=4): f.write(json.dumps(r)+'\n'); f.flush(); c[r['verdict']]+=1
     print(c)
+    n=sum(r.get('fpbr') or 0 for r in map(json.loads,open(sys.argv[2])))
+    if n: print('%d float branches went the other way on operands a rounding apart: not judged'%n)
