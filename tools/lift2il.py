@@ -2132,6 +2132,8 @@ class Lifter:
                 t = i.operands[0]
                 Y = self.pop_of(q)
                 if Y:
+                    if Y > B and N == 0 and self.all_written_again(k, q, Y - B):
+                        return P                         # q's arguments are in k's slots, all stored anew
                     if Y > B:
                         # (`push b; push a; call Get; mov ecx, eax; call m`, m pops 8 of more pending: Get reads no
                         # argument and pops none, so none of them is its own)
@@ -2162,10 +2164,9 @@ class Lifter:
         for that call: k does not take it (`std(mix(half(x), d), i)`: i pushed first; the calls inside leave their dead
         slots, and `fstp [esp]` sets the next one's argument in them)."""
         op = self.ins[k].operands[0]
-        if op.type != X.X86_OP_IMM or self.pop_of(k) != 0:
+        if self.pop_of(k) != 0:
             return n
-        reads, _whole = self.callee_reads(op.imm & 0xFFFFFFFF)
-        reads = min(reads, P)
+        reads = min(self.callee_reads(op.imm & 0xFFFFFFFF)[0], P) if op.type == X.X86_OP_IMM else 0
         n, at, new = max(n, reads), 0, set()
         for q in range(k + 1, len(self.ins)):
             i = self.ins[q]
@@ -2235,6 +2236,30 @@ class Lifter:
                 if not any(" | %s:" % n in l for l in il) and any(re.search(r"\b%s:" % n, l) for l in il):
                     return True
         return False
+
+    def all_written_again(self, k, q, n):
+        """Is every one of the n bytes from esp on at the call k written again before the call q (on the straight line, as
+        dwords and doubles through esp, or pushed)? (`sub esp, 8; fstp qword [esp]; call ceil; push ecx; fstp [esp+8]; ..;
+        add esp, 4; fstp [esp]; call m`: Spore 008efe5f)"""
+        at, got = 0, set()
+        for j in range(k + 1, q):
+            i = self.ins[j]
+            m, o = i.mnemonic, i.operands[0] if i.operands else None
+            if m == "push":
+                at -= 4
+                got.update(range(at, at + 4))
+            elif m == "pop":
+                at += 4
+            elif m in ("add", "sub") and i.op_str.startswith("esp, "):
+                if i.operands[1].type != X.X86_OP_IMM:
+                    return False
+                at += i.operands[1].imm if m == "add" else -i.operands[1].imm
+            elif m == "call":
+                at += self.pop_of(j) or 0
+            elif m in ("mov", "fstp", "fst", "movss", "movsd") and o.type == X.X86_OP_MEM and o.mem.base and \
+                    not o.mem.index and self.md.reg_name(o.mem.base) == "esp":
+                got.update(range(at + o.mem.disp, at + o.mem.disp + o.size))
+        return got.issuperset(range(n))
 
     def slot_rewritten(self, q, over, P):
         """After the cleanup at q (which pops `over` of P argument bytes), is the next argument slot stored to again

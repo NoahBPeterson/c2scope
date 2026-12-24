@@ -640,6 +640,9 @@ def programs():
          "mov eax, [esp+4]|imul eax, [esp+8]|ret",
          "push ebp|mov ebp, esp|sub esp, 8|lea eax, [ebp-4]|push eax|call dword ptr @ph|add esp, 4|fild dword ptr [ebp+8]|fadd dword ptr [ebp+12]|mov esp, ebp|pop ebp|ret",
          "mov eax, [esp+4]|mov dword ptr [eax], 3|ret")
+    case("a method's two floats stored in the slots of two calls before it",
+         "fld dword ptr [esi+64]|sub esp, 8|fstp qword ptr [esp]|call @e|fld dword ptr [esi+68]|push ecx|fxch st(1)|fstp dword ptr [esp+8]|fstp qword ptr [esp]|call @e|add esp, 4|lea ecx, [esi+192]|fstp dword ptr [esp]|call @f",
+         "fld qword ptr [esp+4]|fadd st(0), st(0)|ret", "fld dword ptr [esp+4]|fsub dword ptr [esp+8]|fstp dword ptr [ecx]|ret 8")
     case("ecx and edx pushed on by the callee, a float over a pushed ecx first",
          "fld dword ptr [esi+64]|push 9|push ecx|mov edx, [esi+4]|mov ecx, [esi]|fstp dword ptr [esp]|call @e|add esp, 8|mov [esi+192], eax",
          "fld dword ptr [esp+4]|sub esp, 32|push ebx|mov ebx, [esp+44]|push esi|push edi|push 0|push 512|lea eax, [esp+20]|push eax|push ecx|fstp dword ptr [esp]|push ecx|push edx|call @f|add esp, 24|add eax, ebx|pop edi|pop esi|pop ebx|add esp, 32|ret",
