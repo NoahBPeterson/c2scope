@@ -374,6 +374,172 @@ with a goto are UNSUPPORTED. staticbench (`ngb`, L2C_GOTO=1 -> `nga`): Spore /Od
 not), M&B 0 -> 0, no MATCH lost; DIFF rows with a goto become UNSUPPORTED (/Od 206, /O2 671, M&B 158 rows; 4 M&B rows
 have no structured form at all: backward / forward / forward-into-code mixes no rule reaches).
 
+## Source control flow (`tools/srcflow.py`, 2026-12-24)
+
+c2 writes other jumps than the source's: it lowers a switch to a tree of compares with a jump table in it, sends a
+jump past a test whose answer it knows, merges equal returns and copies short ends. Written back as they are, those
+jumps need flag variables and `do { } while (0)`, and go through c2's steps again from another start. srcflow.py
+undoes the steps. The `src-` strategies in degoto.py use it and are tried before the older ones, so they decide the
+lift's first answer; the older ones are still tried after them. Among the `src-` forms the one with the fewest
+invented constructs (flags, `while (0)`, `for (;;)`) comes first. `L2C_SRCFLOW=0` turns the srcflow.py rules off.
+
+| rule | what the code shows | what is written |
+|---|---|---|
+| `trees` (on the IL) | a jump table together with compares of the same value, or three or more groups of values reached through range tests | one `switch`; a test that something else still reaches stays |
+| `unthread`, `retest` | a jump to just behind a test whose answer is known on that way | the jump goes in front of the test: `if (x \|\| a) ..; if (x \|\| b) ..`, `n = s > 0 ? 2 * s : 1; p = n ? alloc(n) : 0;` |
+| `split_exit` | the end of one if's body jumps into the body of the next if | `if (c) { A } if (c \|\| d) { B }` |
+| `and_else` | only the way on which every test held skips the else code | `if (a && (s, b)) X; else Y;` |
+| `same_test` | the same `if (d) goto M;` in front of a jump and in front of its target | one test (the heap functions of `<algorithm>`: a loop, then `if (n == k)`) |
+| `back_return` | a jump back to a short run that returns | that return written again: the source had it in both places and c2 merged them |
+| `own_ends` | a case that runs into another case which only returns or breaks | the case gets its own `return` / `break` |
+| `one_store` | arms that store v to M and return v, and a tail that stores to M and returns M | one variable, one store, one return |
+
+`src-joined` (each case gets its own copy of a tail that cases share) is used only when no other `src-` form exists
+and it needs no invented construct.
+
+Three rules elsewhere changed with it:
+- `layout.arrange`: a jump back to a merged return says nothing about its if's sense, and for a `src-` form a new arm
+  order is taken only when it explains every jump.
+- `joinret.join` leaves equal short returns apart only where srcflow wrote a merged one back.
+- `reread.plain` treats `if (p == 0) break; p->f();` like `if (p) p->f();` (no volatile second read).
+
+Checks: `tests/probes/lift_srcflow.py` (small sources compiled, lifted, only the first text scored, plus one check per
+main rule) and `tests/degoto_fuzz.py [PROGRAMS [SEED]]`, which now also generates goto functions with tests of
+variables and compares each rewrite's run with the goto version's.
+
+## Loops (`tools/loopform.py`, 2026-12-24)
+
+c2 turns a counted loop around: the test goes to the bottom with a copy ahead of the loop as a guard, `a[i].f` becomes
+a pointer stepped by the element size and moved near the most used fields, a second pointer with the same step becomes
+the first plus a difference, a counter nothing else reads counts down to zero, and a bound the loop does not change is
+read ahead of it. The lift reads that result. Written as C++ it goes through the same passes again and gives another
+preheader and other registers. `loopform.undo` takes the steps back, in this order:
+
+| step | from | to | needs |
+|---|---|---|---|
+| range | `n = (d + c) >> 2` beside a stepped `c` | `for (; 1 < q - p; --q)` | branchform.unreduce's conditions |
+| params | `t = a8; .. ++t ..` | the parameter steps | `a8` read nowhere else; a copy the machine code shows (`pa8`) stays |
+| diff | `d = q - p; c = *p; p[d] = c; ++p` | `*q = c; ++p; ++q` | every use of `d` is `p + d`; p's start stays ahead of q's |
+| scaled | `for (o = 0; o < 80; o += 4)`, `p < table_end` | a counter up to 20, `o` / `p` from it | a constant trip count |
+| up | `if (n > 0) do { ..; --n; } while (n != 0)` | `for (i = 0; i < n; ++i)` | an offset or pointer to index beside it, or a constant count: `while (n--)` gives the same code and is left alone |
+| index | `o = 0; do { .. b[o] ..; o += 48; ++i; }` | `b[i * 48]` | o and i start together and step together |
+| rebased | `p = b + 28; .. p[-20] ..` | `p = b; .. p[8] ..` | a use of `p - 28` in the text |
+| sink | a value set between guard and loop | set where the loop reads it | |
+| predec | `.. p[-1] ..; --p` | `--p; .. *p ..` | |
+| whiles | `if (c) do { .. } while (c)` | `while (c)` / `for (; c; step)` | the guard is the loop's own test on the start values; the step moves to the header only if nothing reads the variable after it |
+| bound | `n = p->n; for (; i < n; ..)` | `for (; i < p->n; ..)` | the loop stores nothing and calls nothing |
+
+The result is the lifter's first version (`NAME+loop`), the reading as it was the second. Other forms come last:
+`+loop`, `+loopfield`, `+loopat`, `+loopfor`, `+loopone`, `+loopptr`, `+loopkeep`. They include one pointer for a
+struct's and its member's fields, and a pointer moved to field 0 without a use that shows it. As a first answer those
+two lose matches.
+
+Index and pointer spellings of the same loop gave identical code in the jpeg functions tried, so the index form is
+used.
+
+`uv run tools/loopform.py FILE.cpp [STEP,STEP..]` prints a lifted text after the steps. `L2C_LOOPFORM=0` turns the
+pass off in the lifter; functions over 4,500 bytes skip it. Test: `tests/probes/lift_loops.py`.
+
+A loop whose body ends in an if with one arm that leaves is turned over first, so that its last test is the loop's.
+Three things a rule must check, each a wrong result once: the counter is not read between its start and the loop; a
+parameter does not step inside another loop, which would start again from its first value; the variable is not set in
+the loop's own test.
+
+## Objects and inline helpers (`tools/objforms.py`, 2026-12-24)
+
+An /O2 build breaks small objects into dwords and frame slots, and inlined helpers into joined values. These rules
+write them as objects again. They run in `first_form` and once more on the version that goes first; `L2C_OBJFORMS=0`
+turns them off. They are not applied to /Od or /TC units.
+
+| rule | the code shows | the C++ becomes |
+|---|---|---|
+| `struct_copies` | 3 to 16 int dwords read from consecutive places and stored to consecutive places, in ascending order (any order into the frame from elsewhere) | `*(il2c_soN*)d = *(il2c_soN*)s;`. Not for floats (each moved by itself), not where both offsets are the same and not 0 (a copy constructor's members), not for a member later called through as an object. A dword used again is read back from the copy. Constants and parameters stored among the copy's moves are written before it |
+| `constants_before` | a constant stored before the copy's last dword | the store before the assignment |
+| `built_values` | 2 to 4 floats put in frame slots, then copied as dwords to consecutive members | `*(il2c_fvN*)d = il2c_fvN(x, y, z);` |
+| `frame_joins`, `frame_order` | slots copied together, slots that match one pointer's fields, a memcpy target nothing reads; frames up to 128 bytes without a cookie keep their objects in order of size (slots.md rules 2, 3, 7), so a small slot above a larger object is a part of a neighbour | one object of the frame; used only when one smallest set of joins puts the sizes in order |
+| `constant_members`, `params_stored` | constants or parameters stored in another order than the members | stores in member order |
+| `wrapped` | a stack parameter and a value from memory loaded into registers before the first push, no load between the pushes | the call through an inline function with the same parameters |
+| `first_of` | `x = a->F(k); if (x == 0) x = b->F(k);` | an inline function with an early return |
+| `read_again` | `movaps xmm0, xmm1` before the store of a tested float | the pair filled through a `const float*` |
+| `appended` | a node linked in at the end of a list | each link written from the list itself |
+| `released` | a smart pointer's slot cleared, then the old object called | the old pointer taken before the slot is cleared |
+| `member_address`, `member_object`, `in_condition` | a temporary for a member's address or a bool result | the expression at its use |
+| `bit_test` | `shl eax, cl; test al, MASK` | `((1 << n) & MASK) != 0` in int |
+| `own_methods` | a lifted member function with a loop that is also handed the object its own object lies in | no member functions in that unit |
+
+A related change in `restrict_calls`: no `__restrict` pointer for a virtual call right after a store through a
+pointer, because the vtable's load would then pass that store too (Spore 00f2c950).
+
+Test: tests/probes/lift_objects.py, source in tests/data/lift/lift_objects.cpp.
+
+A structure copy names only pointers of its own function whose assignment is always run before it.
+
+## Source expressions (`tools/exprform.py`, 2026-12-24)
+
+The lift has one temporary per machine instruction. cl gives every named variable a register candidate of its own, but
+numbers and places a common subexpression that it finds itself in another way, so the two spellings compile
+differently. tools/exprform.py undoes steps that only the compiler makes. Each rule takes a unit's text and returns
+the new text, or None.
+
+In the first answer (`SURE`: no match lost on 1,198 solved and 1,658 other functions):
+- shifts: `b = a + a; c = b + b; d = c + c` becomes `d = a * 8`.
+- maxs: `t = *p; u = *q; if (t <= u) t = u; *p = t` becomes `*p = *p > *q ? *p : *q`.
+- tests: a load compared with constants twice or more in one call-free condition, and read nowhere else, is read in
+  each test.
+- again: a value whose definitions are all the same pure expression is written at each use. A parameter that is
+  assigned anywhere has two values and does not count.
+
+Only in the extra version `regs-expr` (`RULES`, all rules together; tried second), because each is a guess that is
+right in some functions and wrong in others:
+- cursor: `n2 = n - 1; v = b << 8; w = v + c` becomes one variable stepped in place.
+- predicate: a last parameter only passed on as the last argument becomes an object of one word by value (std::sort's
+  helpers).
+- bound: `n = e - b; if (n > 0) do {..} while (i < n)` has the bound written in the test. Not done when the bound
+  comes from a call, or from memory with a store or call on a way round the loop: cl would have to read it again, so
+  the source had a variable.
+- loaded: a pointer loaded once is written where it is read or called through.
+
+When the first answer changed, its text before exprform is also tried, as version `regs-named`. `L2C_EXPRFORM=0` turns
+everything off; /Od code is never touched. Test: tests/probes/lift_exprs.py with tests/data/lift/lift_exprs.cpp.
+
+## Statement order in the first version (`tools/stmtorder.py`, 2026-12-24)
+
+The lifter writes statements in machine-code order. That is the order after c2's scheduler, not the source's.
+`stmtorder` undoes a move, or writes a value where the original computed it, when the code shows it. `L2C_STMTORDER=0`
+turns it all off, `L2C_SO_<NAME>=0` one rule. Not used for /Od.
+
+| rule | the original shows | written as | example (Spore) |
+|---|---|---|---|
+| zero | `xor eax, eax` is the first write of eax, earlier loads went through ecx / edx | `z = 0;` before the loads | 00c364e0 |
+| step | a pointer step between two halves of an expression | the step after the expression | 00932e50 |
+| rmw | `m -= 1`, then m read back | `v = --m` | 00922270 |
+| argcall | a call made while a later call's arguments wait on the stack | the call nested as the argument | 01378e80 |
+| barrier | the second constant store to one place issued after an fstp | `_ReadWriteBarrier()` before it | 00799c70 |
+| vtend | two or more vtable stores end a destructor | a barrier before them | 00fc57b0 |
+| atomic | an interlocked call's pointer, or a count read used once in a test | in place | 0094ea80, 01006880 |
+| counter | a do loop that compares its counter with a value, several steps before the test | the counter's step first (a count down to 0 stays last: `sub r, 1` sets the flags) | 00acd790 |
+| innerarg | a load that is an argument of a nested call | read there | 00a4f0b0 |
+| lastarg | a load that is the last argument, the others being loads in place | read there | 00e82770 |
+| bvcopy | a by-value class copied load, store, load, store to the end | a class with a copy constructor (a plain struct loads its last dword before storing the one before) | 0060f1f0 |
+| globinc | a global read, stepped and written back while the old value is used | the global read at each use | 00c44940 |
+| retest | a load tested in a scratch register, then copied to a callee-saved one | two reads, not one variable | 00cf9520, 007f3b70 |
+| object | a method call's object loaded before an argument's load | the object named before the call | 00e1e500, 00f264b0 |
+| tableix | a compare with an element of a global table, the index global too | the index named first | 00bd3c30 |
+| armcall | a branch, no setcc, chooses the constant passed to an interlocked call | the call in each arm | 00fb9fc0 |
+| storeback | a parameter's own value stored back to its home | a barrier before the store | 00bf5b90 |
+
+In il2c_lift.py: the scratch-rotation swap is not made when the other value's register was still in use
+(`L2C_ROTBUSY`, 0067aee0), and squares are put in place after the last copy removal (00c88870).
+
+Smaller rules with a switch of their own: `L2C_KEPTFOLD=0`, `L2C_REREAD1=0`, `L2C_SIGNBIT8=0`, `L2C_AND1RET=0`;
+`L2C_SHIFTCAST=1` puts the `unsigned char` cast of a shift count back.
+
+Tried on every solved first version and rejected (gained / lost): every load of a value used several times read in
+place (4 / 66), every such address in place (1 / 15), every such global in place (2 / 6), the object of every method
+call named (2 / 1), every constant start value moved above the loads (1 / 3), the counter first in every do loop (1 /
+4), inlined members' fields addressed off the outer object by displacement (0 / 4). Naming a constant or moving its
+definition never changed the bytes.
+
 ## Readings lbench tries (2026-12-10)
 
 The same instructions come from several sources that c2 does not compile alike, so `il2c_lift.unit` gives the plain
@@ -622,6 +788,63 @@ search has not been made.
 
 `products`, `kept_stores` and the parameter homes of this search are off in the emitter (`L2C_PRODUCTS`,
 `L2C_KEPTSTORES`, `L2C_PARAMLOCAL`): as the base text the first two lost 10 rows that another variant matches.
+
+**Versions are compiled in groups.** `lbench.py run`, `nearmiss.py` and `l2c_search.py` hand the next 8, 20, 40, then
+60 versions of a function to one cl process before the search looks at them; the order and the results are those of
+single compiles. `CLBATCH=N` in the environment sets the most files in a run (default 60), `CLBATCH=1` compiles one by
+one. Files whose flags name an output or shared state (/Yu, /Yc, /Zi, /Fd, /Fa, /GL, /MP ..) are always compiled
+alone. `uv run tools/clbatch.py check A.cpp B.cpp .. -- FLAGS` compiles files both ways, says which objects differ
+(none should) and how long both took. In your own tool: `clbatch.compile_many([(src, flags, tag), ..])` instead of
+`w8_score.compile_one`, or `clbatch.Texts` for a search that asks for one text after another. For different flags in
+one list nothing special is needed: each flag set gets its own runs.
+
+cl 13.10 under wine does not end after a fatal error (a missing #include, more than 100 errors); a compile over its
+time limit is now killed with everything below it.
+
+## Does the C++ do the same? (`tools/liftrun.py`, 2026-12-24)
+
+ilcheck.py asks whether the lifted IL behaves like the original. tools/liftrun.py asks it of the recompiled C++: each
+function is lifted (il2c_lift.unit), compiled with its row's compiler and flags, and the new machine code runs beside
+the original in two Unicorn machines from the same made-up states.
+
+    uv run tools/liftrun.py CORPUS.jsonl --va VA,VA --out DIR [--jobs N] [--runs N] [--versions N]
+    uv run tools/liftrun.py CORPUS.jsonl --vas FILE --out DIR
+    uv run tools/liftrun.py ... --texts T.json      # {"VA": "C++"}: judge these texts instead of the lifter's
+
+It needs a Python with unicorn, capstone and pefile (`uv sync --extra liftcheck`, or LIFTCHECK_PYTHON).
+DIR/units.jsonl holds the sources and objects, DIR/out.jsonl one verdict a line. Use a new DIR for each run.
+
+Compared at each call and at the return: the callee, `this`, the stack arguments, how much is popped; every store
+outside the frame by its final value (their order is free); the returned value in the width of its type; the
+callee-saved registers; and words put into a frame object whose address a callee gets and that the original never
+reads itself. Calls do not run: both sides get the same made-up result.
+
+Verdicts:
+- agrees; agrees in part (more runs could not be judged than could).
+- wrong: `seed` and `ov` are the state that shows it.
+- wrong after null: every difference comes after the original read through a null pointer, where it would have
+  crashed. cl leaves out `if (p)` after `*p`, so look at one before calling it a bug.
+- not judged, cl error, refused, error.
+`wild`, `rounding`, `soft` and `null` count runs left out or excused, with the reason in the docstring.
+
+It cannot see: code no run reached; stores to and from the frame that no callee gets; the order of independent stores;
+the unwind side of an EH frame; what only a callee's real effect on a frame object would show. It is a test, not a
+proof.
+
+Results 2026-12-24, on functions whose lifted IL agrees, first C++ only, `--runs 400`:
+
+| set | functions | agrees | wrong | wrong after null | refused | not judged, in part or cl error |
+|---|---|---|---|---|---|---|
+| Mount & Blade | 573 | 513 | 26 | 12 | 21 | 1 |
+| Spore | 836 | 778 | 18 | 20 | 15 | 5 |
+
+The verdict depends a little on `--runs`: a wrong state that 200 runs miss can turn up in 400. Two kinds of `wrong` were
+no error of the C++ in the rows read: a local whose low byte alone is set and that is then passed as a dword (the upper
+bytes are left over from other code), and a comparison with a NaN that cl 13.10 compiles in its own way.
+
+Run it after every new rule that rewrites the text. A benchmark of matches does not show a rule that makes wrong C++ out
+of a function that did not match before: seven such errors of the rules above were found only here.
+
 
 ## Measuring (`tools/staticbench.py`)
 

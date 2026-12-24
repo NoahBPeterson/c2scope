@@ -81,3 +81,25 @@ The emitter starts from IL that is exact (our own compile). For an unmatched fun
 whose tokens do not yet carry operands, constants or types: emitting from the original's lifted code needs those
 first. At /Od nothing removes the emitted temporaries; an /Od emitter has to fold single-use temporaries back into
 nested expressions (the same folding would also give `?:` for a value merged from two arms).
+
+## 6. What C++ written from lifted IL must keep
+
+`il2c_lift.py` writes C++ from IL that was read out of a binary, not traced. Running that C++ beside the original
+(`tools/liftrun.py`, lift2il.md) showed these rules; each was a wrong result once. The name of the function that keeps the
+rule is in brackets.
+
+- c2 drops a store to a plain local that nobody reads. A slot stored and never read, read before it is set, filled
+  with consecutive words of one other place, or passed by value without being set belongs to an object whose address
+  escaped: declare one object (frame_objects).
+- A slot used at two widths or as int and float is one int, read by its bits. A register set as a byte on one way and
+  a dword on another is an int (slot_groups).
+- `*(int*)&v` is a read of v and may not move below the next store to it (l2c_nest).
+- A block-scoped local lives only to the end of its block: declare it where the last use of its address is still
+  inside (block_locals).
+- `p->f(q->g())`: cl loads p's vtable before it calls g. Written as two statements the table is read after g. Only
+  calls on a way from the load to the call count (vtable_first, calls_since).
+- c2 merges the tails of two virtual calls that differ only in the slot: write two calls (split_calls;
+  L2C_SPLITCALLS=0 turns it off).
+- A load the original makes after a nested call must stay after it (nest_getters; L2C_NESTLOADS=0).
+- `!(a > b)` is not `a <= b` for floats: a NaN makes both false. A float local's comparison keeps its operator
+  (degoto.negate).
