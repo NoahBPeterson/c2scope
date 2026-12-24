@@ -230,7 +230,7 @@ def solve(lf):
         if k is None:
             return rows, got
         n = _near(lf, k)
-        for x in [*range(n, -1, -4), *range(n + 4, n + 36, 4)]:
+        for x in dict.fromkeys([_near(lf, k, True), *range(n, -1, -4), *range(n + 4, n + 36, 4)]):
             left[0] -= 1
             if left[0] < 0:
                 return None

@@ -39,6 +39,7 @@ _code[0x40:0x43] = b"\xff\xd0\xc3"
 _code[0x50:0x57] = b"\x85\xd2\x74\x02\x8b\x01\xc3"
 _self = _l2.Lifter.__new__(_l2.Lifter)
 _self.img = _Img(bytes(_code), 0x1000)
+_self._ecx_deep = {}
 _self.md = _self.img.md
 check("lift2il callee_ecx: reads ecx; writes it first; `push ecx` a frame slot; a tail jump; a call through eax "
       "(cannot tell); on one path only",

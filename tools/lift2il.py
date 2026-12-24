@@ -2100,7 +2100,8 @@ class Lifter:
         if cache[va] is None and depth == 3 and r == "ecx" and hasattr(self.img, "insns"):
             import callregs, calleefacts                 # (its callees and theirs, however deep, __SEH_prolog among them)
             f = calleefacts.facts(self.img, va) if calleefacts.starts(self.img, va) else {"lost": True}
-            if not f.get("lost") and "ecx" not in callregs.entry_reads(self.img, va) | f["regs"]:
+            if not f.get("lost") and "ecx" not in callregs.entry_reads(self.img, va) | f["regs"] and \
+                    not callregs.entry_to_pointer(self.img, va, "ecx"):
                 cache[va], self._ecx_deep[va] = False, True
         return cache[va]
 

@@ -305,6 +305,35 @@ def _entry_read(img, va, r):
     return False
 
 
+def entry_to_pointer(img, va, r):
+    """Does r as the caller left it reach a call or a tail jump through a register or a field, in the function at va or in one
+    it calls: a function that may read it (`mov eax, [esp+4]; call eax`)? A switch's jump is none, nor `call [import]`."""
+    seen, level = {va}, [va]
+    for _n in range(16):
+        below = []
+        for a in level:
+            code, own = _entry_own(img, a)
+            done, todo = set(), [a]
+            while todo:
+                x = todo.pop()
+                if x in done or x not in own:
+                    continue
+                done.add(x)
+                i, nx = code[x][0], code[x][1]
+                if (i.mnemonic == "call" or i.mnemonic == "jmp" and not nx) and i.operands and (
+                        i.operands[0].type == 1 or i.operands[0].type == 3 and i.operands[0].mem.base):
+                    return True
+                if own[x][2] is not None:
+                    below.append(own[x][2])
+                if (r, "l") not in own[x][1]:
+                    todo += nx
+        level = [t for t in dict.fromkeys(below) if t not in seen]
+        seen.update(level)
+        if not level or len(seen) > 400:
+            break
+    return bool(level)
+
+
 def _entry_walk(img, va, r):
     """(is r read in the function's own code before it is written, the functions called with it still there)"""
     cache = img.__dict__.setdefault("_entry_walk", {})
