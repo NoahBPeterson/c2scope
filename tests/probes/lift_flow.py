@@ -40,3 +40,20 @@ for _what, _f, _in, _want in (
          ["} else {"])):
     _x = _f(_T % _in)
     check("flowform: %s" % _what, _x if _want is None else [w for w in _want if w not in (_x or "")], None if _want is None else [])
+# loops loopform.py leaves as they are (L2C_LOOPHALF)
+import loopform as _lf
+_DOWN = ("    if (a4 != (int)0) {\n%s        do {\n            f(a8);\n            t1 = (int)(t1 - (int)1);\n"
+         "        } while (t1 != (int)0);\n    }\n    return (int)(0);\n") % "        t1 = (int)(a4);\n"
+_BOTH = ("    t1 = (int)((int)0);\n    if ((int)(t1) < (int)(a8)) {\n        t2 = (int)(%s);\n        do {\n"
+         "            f((int)(*(int*)((char*)(t2))));\n            t1 = (int)(t1 + (int)1);\n            t2 = (int)(t2 + (int)12);\n"
+         "        } while ((int)(t1) < (int)(a8));\n    }\n    return (int)(0);\n")
+for _what, _in, _want in (("a count copied behind the test keeps its loop", _DOWN, False),
+                          ("a pointer read from memory, stepped beside the counter, keeps its loop",
+                           _BOTH % "*(int*)((char*)(a4) + 8)", False),
+                          ("a pointer at a field of a parameter is the counter's index", _BOTH % "a4 + (int)8", True)):
+    _lf.KEEPHALF[0] = True
+    _on = _lf.undo(_T % _in)
+    _lf.KEEPHALF[0] = False
+    _off = _lf.undo(_T % _in)
+    _lf.KEEPHALF[0] = True
+    check("loopform: %s" % _what, ["for (" in (_on or ""), "for (" in (_off or "")], [_want, True])

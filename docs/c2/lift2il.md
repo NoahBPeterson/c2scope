@@ -390,6 +390,12 @@ out. `flowform.py` runs last on the version that goes first (`L2C_FLOWFORM=0` tu
 `joinret.py` joins equal returns into one; it no longer joins `if (c) return e;` (`L2C_GUARDRET=0`: as before). A return
 that the test jumps over stands there in the source: c2 copies returns to jumps that go to them.
 
+`loopform.py` keeps three loops as they stand (`L2C_LOOPHALF=0`: as before), because half of its rewrite is worse than
+none: a counter and a pointer still stepped side by side after all its steps (the pointer's start is a read, so it cannot
+be written as `start + i * K`); a count-down whose variable is copied behind the test of the guard; and a bound that is a
+volatile read is not moved into the test. Without any of `loopform.py` the 1,000 hard functions gained 6 and lost 2, the
+1,198 solved ones lost 11 and gained none: the three conditions keep the 13 and win 4 of the 6 back.
+
 What did not help, measured on 601 misses of the hard list (32,000 texts, up to four rewrites on top of each other, the
 best two kept each time): swapped arms, guards for nested ifs, returns joined or doubled, `&&` split or joined, `?:`,
 loops turned over, one-case switches, tails copied. 9 functions matched, 7 of them by the rules above or by one shape
