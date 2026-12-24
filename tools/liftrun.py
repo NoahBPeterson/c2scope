@@ -278,7 +278,7 @@ def _side(image):
             """the stores since the last call: (those that change something, all, address -> the store it belongs to, the
             addresses that got a word nothing set)"""
             x, o, by, u = s.log, s.old, s.by, s.loose
-            s.log, s.old, s.by, s.loose = {}, {}, {}, set()
+            s.log, s.old, s.by, s.loose = K.Seg(), {}, {}, set()
             return {a: v for a, v in x.items() if o.get(a) != v}, x, by, u
 
         def result(s, g):

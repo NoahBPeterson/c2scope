@@ -427,6 +427,47 @@ Tried without effect: `__restrict` on every other base pointer (3 of 160), typed
 `__declspec(noalias)` on callees (drops stores), one barrier between every two stores (0 of 1,813).
 Open: the fixed hash_map constructor (32 identical copies): three empty temporaries share one stack slot in the original.
 
+## Small objects as values (`tools/objvals.py`, `calleebody.py`, `condtemp.py`, `insertform.py`, 2026-12-24)
+
+Containers pass, return and copy objects of one to four words. In lifted text each word is an `int` of its own, and cl
+allocates and schedules that otherwise. These rules write the type, its constructor and the copy, in the first answer
+(`+val`; the reading before them is next). Each cause was found by one edit that made a function match; the numbers are
+functions of a 7,239-function learning set that the rule changed / made match / lost. Tests:
+tests/probes/lift_objvals.py. Off: `L2C_OBJVALS=0` (all), or the switch named.
+
+| the machine code | what the source had | rule | measured |
+|---|---|---|---|
+| a byte 0 stored in a frame slot whose dword is pushed | an empty class by value: `false_type()` | `tags`, with a body for the callee (`calleebody`: which parameters it reads, writes, keeps; `L2C_CALLEEBODY`) | with the next: 121 / 26 / 0 |
+| key words copied and zeros stored into an object right before the call that gets its address | `f(value_type(key, mapped_type()))`. One register for all zeros: the value type has no constructor; one each: it has | `pairs` | see above |
+| three or more addresses handed to parameters the callee never looks at | `Hash(), Equal(), Alloc()` by const reference | `empties`; `copied`: an object made by its constructor and copied whole | 32 / 29 / 0 |
+| bytes of the frame nothing names, above an object whose address is taken | the object is that much larger | `widths` (`L2C_OBJWIDTHS`) | 320 / 9 / 0 |
+| `jmp eax` as the last call, with a frame object's address out before | the object it calls is `restrict`, frame objects out of scope | `tail_calls` | 32 / 3 / 0 |
+| the last argument is the home the result goes to, never set, and the callee never reads it | `it = uninitialized_copy(first, last, dest, tag())`: iterators by value, an iterator returned, an empty tag | `spent` | the next two together: 82 / 69 / 0 (`L2C_CONTAINERS`) |
+| three arms that end in the same `end = begin + n` | a vector's `operator=`: the statement stands once, behind the arms | `one_end`, `reread`, `pointers`, `spans`, `scaled` | |
+| a frame word set to 0 at the start and never read; a register tested for bits 2 and 1, a destructor behind each | `String s = n ? widen(n) : String();` | `condtemp` (`L2C_CONDTEMP`) | 45 / 33 / 0 |
+| `add esi, eax` before the address of the returned object is loaded | `return pair<iterator, bool>(iterator(node, bucket), true)` (after it: a plain structure of three words) | `insertform.inserted` (`L2C_INSERTFORM`) | with the next: 28 / 15 / 0 |
+| a search loop left with `jmp` to a second test of its pointer | `for (; p; p = p->next) if (eq) break; if (!p) { .. return made; } return found;` | `insertform.found`, `read_ahead` | |
+
+What cl keeps apart, measured on these:
+
+- **A pointer read and an integer read of one address are two values.** `x.mpEnd - x.mpBegin` and `copy(x.mpBegin,
+  x.mpEnd)` load `mpEnd` twice when the arguments are typed as pointers; with `int` arguments one register or a spill
+  serves both (`pointers`). Everywhere else than in the vector's shape the rule changes 481 functions, makes none
+  match and loses 12, so it stays there.
+- **A copy constructor whose effects c2 cannot see** makes every word of the object memory. The original's stood in the
+  unit; `__declspec(noalias)` on it gives the same code.
+- **The flag word of a conditional temporary** is made only for a class with a destructor: no text with a variable of
+  its own keeps the first store of 0.
+- **An iterator inside a pair** is made before the pair's address is loaded, three words of one structure after it.
+- **A by-value argument** through an inline function is evaluated before the call's other arguments are pushed.
+
+Tried and left out: two-word copies as a structure or an `__int64` (89 changed, 1 match), a scalar copied from a
+parameter as a structure (9, 0), one or two empties by reference (loses), a body for every callee (loses), members
+stored in their order outside a container's copy constructor (136 changed, 3 matched, 18 lost).
+
+Open: a hash table's walk with the conditional title (8 functions), the conditional temporary of an empty string kept in
+registers (3), `insert` with a key of three words (6).
+
 ## EH scopes (`tools/eh_scopes.py`, 2026-12-09)
 
 What eh_unit's fixed shapes refuse (several objects, inlined constructors and destructors, objects in nested blocks) is
