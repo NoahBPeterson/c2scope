@@ -117,6 +117,8 @@ class Unit:
             if re.search(r"(?m)^\s*(?:break|continue);$", "\n".join(u)) and not re.match(r"^\s*(?:do|while|for)\b", u[0]):
                 return False
         allt = "\n".join(self.body)
+        if "il2c_r" in allt and re.search(r"\br[po]\d+\b", rt):
+            return False                           # (an object of refptr.py's: known by name only here)
         inner = {m.group(1) for m in re.finditer(r"(?m)^\s+(t\d+) = ", rt)} | \
             {m for m in re.findall(r"\((t\d+) = ", rt)}
         names = [n for n in sorted(set(NAME.findall(rt))) if n not in ptrs]
