@@ -4090,8 +4090,8 @@ def _settled(vs, text, lf, va, size, flags):
             t_ = objforms.forms(vs[0][1], lf)
         except Exception:
             t_ = vs[0][1]
-        if t_ not in {x[1] for x in vs}:
-            vs = [(vs[0][0] + "+obj", t_)] + vs
+        if t_ != vs[0][1]:
+            vs = [(vs[0][0] + "+obj", t_)] + [x for x in vs if x[1] != t_]
     if os.environ.get("L2C_LOOPFORM", "1") == "1" and size <= 4500:
         import loopform                          # the loops as the source has them (loopform.py), the reading as it was next
         try:
