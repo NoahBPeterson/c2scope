@@ -104,6 +104,105 @@ _s.lines = _s.lines[:2]
 _same.append(_eh.Scopes.same_var(_s, "t1", "a8"))
 check("eh_scopes: a variable that is the parameter all the time", _same, [True, False])
 
+# the passes that made wrong C++ from right IL, each on the smallest text that showed it
+import il2c_lift as _l2
+_t = _l2.drop_dead("{\n    bool t1;\n    bool t2;\n    t1 = FUN_00402000();\n    t2 = t1;\n    return t2;\n}")
+check("il2c_lift: `return t2;` is no declaration of t2", "return t2;" in _t and "t2 = t1;" in _t, True)
+
+_t = _l2.block_locals("""void __cdecl FUN_00401000(int a4)
+{
+    int t1;
+    int t2;
+    int v_l8;
+    if (a4 != 0) {
+        t1 = (int)((int)&v_l8);
+        v_l8 = (int)((int)0);
+        t2 = (int)(t1);
+    } else {
+        t2 = (int)((int)g_00500000);
+    }
+    FUN_00402000((unsigned int)(t2));
+}
+""")
+check("il2c_lift: a local lives as long as its address is used", bool(_re.search(r"(?m)^    int v_l8;$", _t)), True)
+
+_t = """void __cdecl FUN_00401000(int a4)
+{
+    int t1;
+    int t2;
+    t1 = (int)((C_00402000*)(a4))->FUN_00402000();
+    t2 = (int)(*(int*)((char*)(a4) + 8));
+    FUN_00403000((unsigned int)(t2), (unsigned int)(t1));
+}
+"""
+_t = _l2.nest_getters(_t, {0x402000})
+_c = _t[_t.index("FUN_00403000("):]
+check("il2c_lift: a load after a nested call stays after it", (
+    "t2 = " in _t, 0 <= _c.find("+ 8") < _c.find("FUN_00402000()")), (False, True))
+
+_il = """L 401000
+I 401000 OPASSIGN 0 0 | t1:1004 <- _a4:1004
+I 401004 OPCMP 0 0 | t9:9000 <- t1:1004 0:1004
+I 401004 OPBRANCH 0 0 |  <- s0:0 t9:9000 -> ; cc=e s0=L401020
+L 401008
+I 401008 OPASSIGN 0 0 | t2:1004 <- [t1:1004]:1004
+I 40100a OPASSIGN 0 0 | t3:1004 <- [t2:1004+52]:1004
+I 40100e OPGOTO 0 0 |  <- s0:0 -> ; s0=L401030
+L 401020
+I 401020 OPASSIGN 0 0 | t4:1004 <- [t1:1004]:1004
+I 401022 OPASSIGN 0 0 | t3:1004 <- [t4:1004+4]:1004
+L 401030
+I 401030 OPARG 0 0 | t5:1004 <- t1:1004
+I 401030 OPCALL 0 0 |  <- t3:1004 t5:1004 ; thiscall=1
+I 401032 OPRET 0 0 |  <- """.split("\n")
+_o = _l2.split_calls(_il)
+check("il2c_lift: two virtual calls with one end are two calls", (
+    sum(" OPCALL " in l for l in _o), _l2._targets(_il) != {}, _l2._targets(_o)), (2, True, {}))
+_o = _l2.split_calls([l.replace("+52]", "+4]") for l in _il])
+check("il2c_lift: one slot, one call", sum(" OPCALL " in l for l in _o), 1)
+
+_il = """L 401000
+I 401000 OPASSIGN 0 0 | _l8:2001 <- _a4:2001
+I 401004 OPASSIGN 0 0 | t1:1004 <- _l8:1004
+I 401008 OPASSIGN 0 0 | _l8:5004 <- 1065353216:5004
+I 40100c OPMUL 0 0 | t2:5004 <- _l8:5004 _l8:5004
+I 401010 OPRET 0 0 |  <- """.split("\n")
+_em = _l2.LiftEmitter(_il, ["a4"], "void", set(), {})
+_em.od, _em.partial, _em.raw = False, False, _il
+_em.slot_groups()
+check("il2c_lift: a slot stored as a byte and read as a float is one int, read by its bits", (
+    _em.decl.get("v_l8"), _em.var("_l8", "5004"), _em.var("_l8", "1004")), ("int", "(*(float*)&v_l8)", "v_l8"))
+
+
+class _FL:                                                    # (what frame_objects asks of a lift)
+    eh, pro, ins, dead_slots, unset_slots = None, (), (), {}, set()
+
+    def __init__(s, *agg): s.aggregates = set(agg)
+    def frame_offsets(s): return [-40, -36, -32, -28, -24, -20, -16, -12, -8]
+
+
+def _objects(slots, code, *agg):
+    f = _FL(*agg)
+    _l2.frame_objects("{\n" + "".join("    int v_l%d;\n" % n for n in slots) + code + "}", f)
+    return sorted(f.aggregates)
+
+
+check("il2c_lift: a structure copied word by word is one object", _objects((40, 36, 32, 28, 20), """    t1 = (int)(*(int*)((char*)(t9)));
+    t2 = (int)(*(int*)((char*)(t9) + 4));
+    t3 = (int)(*(int*)((char*)(t9) + 8));
+    v_l40 = (int)(t1);
+    v_l36 = (int)(t2);
+    v_l32 = (int)(t3);
+    v_l20 = (int)(t8);
+    FUN_00402000((unsigned int)((int)&v_l40));
+    FUN_00403000((unsigned int)(v_l36), (unsigned int)(v_l32), (unsigned int)(v_l20));
+""")[:1], [(-40, 12)])
+check("il2c_lift: a block passed by value that nothing here sets is part of the object below", _objects((40, 24, 20, 16, 12), """    t1 = (int)((int)&v_l40);
+    FUN_00402000((unsigned int)(t1));
+    t2 = (int)((int)&v_l24);
+    FUN_00403000((*(il2c_bv16*)(t2)));
+""", (-24, 16)), [(-40, 32)])
+
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
