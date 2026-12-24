@@ -99,11 +99,12 @@ def solve(eff, succ, back=0):
     return R
 
 
-def depths(eff, succ, ask):
+def depths(eff, succ, ask, ends=None):
     """solve with what the callees say. ask(k) -> (values the callee of the call k takes, does it return one), asked of
     every call from which a return is reached: one that leaves a value the code after it does not take left it for this
     function's own caller, whatever comes between (`float r = f(p); q[40] = 7; return r;`). A function whose returns leave
-    a value returns one: solved again so. Where an answer does not fit the code, the answers are left out."""
+    a value returns one: solved again so. Where an answer does not fit the code, the answers are left out. ends: these calls
+    instead of all from which a return is reached (one made with values on the stack is always asked: a helper takes them)."""
     def run(e_):
         R = solve(e_, succ)
         if R and any(e[0] == "r" and R.d[k] for k, e in enumerate(e_)):
@@ -112,7 +113,7 @@ def depths(eff, succ, ask):
             R1 = solve(e_, succ, 1)                      # the other: the function returns it, if that adds up
             R = R1 if R1 and not R1.clash else R
         return R
-    eff, asked, ends = list(eff), set(), returning(eff, succ)
+    eff, asked, ends = list(eff), set(), returning(eff, succ) if ends is None else ends
     first = R = run(eff)
     while R:
         new = [k for k, e in enumerate(eff) if e == ("c", None) and k not in asked and R.d[k] is not None and (
@@ -171,6 +172,11 @@ def _signature_of(img, va, d, last):
     for key in ((va, False), (va, last)):
         if key in done:
             return done[key], len(busy), True
+    import crtfp
+    helper = crtfp.match(img, va)
+    if helper:
+        done[va, last] = helper[1], True
+        return done[va, last], len(busy), True
     if va in busy:                                       # (recursion: what its other ways say)
         return (0, None), busy[va], True
     if d["left"] <= 0 or len(busy) > 60:
@@ -245,15 +251,13 @@ def _signature(img, va, callee, last):
         succ.append(nx)
     eff.append(("r",))
     succ.append([])
-    said, only = {}, returning(eff, succ, True) if last else None
-    if callers.returns(img, va) == "value" and any(i.mnemonic == "call" or i.op_str.startswith("eax, ") for i in order):
-        only = ()                                        # its callers read eax: no float, and no callee's either
+    # callers that read eax: no float, and no callee's result handed on either
+    said, whole = {}, callers.returns(img, va) in ("value", "byte")
+    only = () if whole else returning(eff, succ, last)
 
     def ask(k):
         if k in said:
             return said[k]
-        if only is not None and k not in only:
-            return 0, None
         op, got = order[k].operands[0], (0, None)
         if op.type == X.X86_OP_IMM:
             got = callee(op.imm & 0xFFFFFFFF)
@@ -263,23 +267,24 @@ def _signature(img, va, callee, last):
             got = (crtfp.FUNCS[f], True) if f in crtfp.FUNCS else (0, import_result(img, op.mem.disp & 0xFFFFFFFF))
         said[k] = got
         return got
-    R = depths(eff, succ, ask)
+    R = depths(eff, succ, ask, only)
     if R is None:
         return 0, None
     if R.clash:
         # a helper that reads its caller's stack (_ftol, __CIpow): as deep as its entry needs
         takes = R.need[0]
-        R = depths([("x", 0, takes)] + eff, [[1]] + [[q + 1 for q in s] for s in succ], lambda k: ask(k - 1)) if takes else None
+        R = depths([("x", 0, takes)] + eff, [[1]] + [[q + 1 for q in s] for s in succ], lambda k: ask(k - 1), {k + 1 for k in only}) if takes else None
         if not R or R.clash:
             return 0, None
         del R.d[0]
         ends = {R.d[k] for k, e in enumerate(eff) if e[0] == "r" and R.d[k] is not None}
-        return takes, ends == {1} if len(ends) == 1 else None
+        return takes, False if whole else ends == {1} if len(ends) == 1 else None
     ends = {R.d[k] for k, e in enumerate(eff) if e[0] == "r" and R.d[k] is not None}
+    if whole:
+        return 0, False
     if lost and True not in {x > 0 for x in ends}:
         return 0, None
-    if ends == {0} and only != () and any(eff[k] == ("c", None) and R.d[k] is not None and ask(k)[1] is None
-                                          for k in returning(eff, succ)):
+    if ends == {0} and any(eff[k] == ("c", None) and R.d[k] is not None and ask(k)[1] is None for k in only):
         return 0, None                                   # `call g; ..; ret`, and g does not tell
     return 0, ends == {1} if len(ends) == 1 and max(ends) < 2 else None
 

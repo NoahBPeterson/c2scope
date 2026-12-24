@@ -56,3 +56,10 @@ def fill(unit_):
     # a struct of 12 bytes copied by movsd three times (/O1)
     unit("a struct of 12 bytes by value", "struct V_ { int x, y, z; }; N int E(V_ v, int k) { return v.x * 3 + v.y * k - v.z; }" + I + "{ V_ v; v.x = p[0]; v.y = p[1]; v.z = p[2]; p[48] = E(v, a); }")
     unit("a struct of 12 bytes returned", "struct V_ { int x, y, z; }; N V_ E(int x, int y) { V_ v; v.x = x + y; v.y = x - y; v.z = x; return v; }" + I + "{ V_ v = E(p[0], p[1]); p[48] = v.x; p[49] = v.y + v.z; }")
+    # not 8 bytes, not a float: what is left in edx or on the x87 stack by the way
+    unit("an unsigned from a call, widened, through a pointer only", "N unsigned F(unsigned x) { return x * 7; } N __int64 E(unsigned x) { return (__int64)F(x + 1); } __int64 (*volatile t_)(unsigned) = E;" + I +
+         "{ *(__int64*)(p + 48) = t_(p[0]); }", "cef")
+    unit("a 64-bit call before `return 5`", "N __int64 F(int x, int y) { return (__int64)x * y; } N int E(int* q) { *(__int64*)(q + 50) = F(q[1], q[2]); return 5; }" + I + "{ p[48] = E(p); }", "cef")
+    unit("a bool after a sum of 64 bits", "N bool E(__int64* q, int n) { __int64 s = q[0] + n; if (n & 1) return false; q[25] = s; return true; }" + I + "{ p[48] = E((__int64*)p, a) ? 3 : 4; }")
+    unit("an int member read by one way of a method", "struct T_ { int a, *b; N int G(int o) { if (!(o & 1)) return a; return b[1] + a; } }; N int F(int x, int y) { return x * 3 + y; } N int E(int* q, int o) { T_ t; t.a = q[1]; t.b = q + 2; return F(t.G(o), 5); }" + I +
+         "{ p[48] = E(p, a); }", "cefg")

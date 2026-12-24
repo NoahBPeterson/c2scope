@@ -312,7 +312,17 @@ def edx_for_return(img, va):
         i = code[a][0]
         return a not in read and (i.mnemonic in ("rdtsc", "rdmsr", "rdpmc") or i.mnemonic in ("call", "jmp") and
                                   _target(i) not in (None, va) and returns64(img, _target(i)))
-    if any(own(a) for _x, d in ends.values() for a in d if a != "entry"):
+    def byte(a):
+        """`mov al, 1`, `xor al, al`, `sete al`: a bool"""
+        i = code[a][0]
+        ops = i.operands
+        return (i.mnemonic in ("mov", "xor", "sub") or i.mnemonic.startswith("set")) and bool(ops) and ops[0].type == 1 and \
+            img.md.reg_name(ops[0].reg) == "al" and (i.mnemonic not in ("xor", "sub") or ops[0].reg == ops[1].reg)
+    # (an instruction may be left without a reader, `add edx, 14h`, the high half of a test of flags: what the other ends have
+    # there tells. A callee's leftovers are nobody's result, nor is an edx beside a bool)
+    if any(own(a) for _x, d in ends.values() for a in d if a != "entry") and not any(
+            code[a][0].mnemonic in ("call", "jmp") and not passed(a) for _x, d in ends.values() for a in d if a != "entry") and not any(
+            byte(a) for x, _d in ends.values() for a in x if a != "entry"):
         return "own"
     return "passed" if ends and all(x == d and all(a != "entry" and passed(a) for a in d) for x, d in ends.values()) else None
 
