@@ -972,6 +972,8 @@ def _side(image):
             t = K.TY.get(x["s"][0].rsplit(":", 1)[1], ("i", 4, 0))
             m = re.search(r"@@(?:Y[AGI]|[A-Z][AB][EAGI])(_N|[DECFG])", s.name)
             z = PARAM[m.group(1)] if m else 4
+            # (a byte returned elsewhere: a bool or char function, whose `mov al, 1` leaves the rest of eax as it was)
+            z = min([z] + [K.TY.get(y["s"][0].rsplit(":", 1)[1], ("i", 4, 0))[1] for y in s.rets.values() if y["s"]] or [4])
             return "f" if t[0] == "f" else None if t[0] == "v" else min(t[1], z) if t[1] <= 4 else 8
 
     class Duo:

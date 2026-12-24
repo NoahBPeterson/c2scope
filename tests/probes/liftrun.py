@@ -174,6 +174,32 @@ check("il2c_lift: a slot stored as a byte and read as a float is one int, read b
     _em.decl.get("v_l8"), _em.var("_l8", "5004"), _em.var("_l8", "1004")), ("int", "(*(float*)&v_l8)", "v_l8"))
 
 
+_il = """L 401000
+I 401000 OPASSIGN 0 0 | t1:2001 <- _a4:2001
+I 401004 OPASSIGN 0 0 | t1:1004 <- _a8:1004
+I 401008 OPASSIGN 0 0 | [t1:1004+36]:1004 <- 1:1004
+I 401010 OPRET 0 0 |  <- """.split("\n")
+_em = _l2.LiftEmitter(_il, ["a4", "a8"], "void", set(), {})
+_em.od, _em.partial, _em.raw = False, False, _il
+_em.slot_groups()
+check("il2c_lift: a register set as a byte and as a dword is an int", (_em.decl.get("t1"), _em.var("t1", "2001")), ("int", "(unsigned char)(t1)"))
+
+import l2c_nest as _ln
+_t = """void __cdecl FUN_00401000(int a4)
+{
+    int t1;
+    int v_l8;
+    float v_l4;
+    *(int*)&v_l8 = (int)((int)1065353216);
+    t1 = (int)((*(int*)&v_l8));
+    (*(float*)&v_l8) = (float)(v_l4);
+    *(int*)(a4) = (int)(t1);
+}
+"""
+check("l2c_nest: a slot read in place stays above the next store to it", (
+    _ln.nest(_t) is None, "= (int)(((int)((*(int*)&v_l8))));" in (_ln.nest(_t.replace("(*(float*)&v_l8) =", "v_l4 =")) or "")), (True, True))
+
+
 class _FL:                                                    # (what frame_objects asks of a lift)
     eh, pro, ins, dead_slots, unset_slots = None, (), (), {}, set()
 
