@@ -1,0 +1,388 @@
+"""objvals.py: small objects written as values: tags, pairs made by a constructor, the element a container returns."""
+import os
+import textmemo
+import textre as re
+from calleebody import _split
+
+ON = os.environ.get("L2C_OBJVALS", "1") == "1"
+
+_ZERO = r"\(int\)\(\(?int\)?\)?0\)"
+
+
+def _close(s, i):
+    d = 0
+    for j in range(i, len(s)):
+        d += (s[j] == "(") - (s[j] == ")")
+        if d == 0:
+            return j
+    return -1
+
+
+def bare(e):
+    """e without the casts to int / unsigned int / char and the parentheses around the whole of it."""
+    e = e.strip()
+    while True:
+        m = re.match(r"^\((?:int|unsigned int|unsigned char|void\*)\)", e)
+        if m and (re.match(r"^[\w&*]+$", e[m.end():]) or e[m.end():].startswith("(") and
+                  _close(e, m.end()) == len(e) - 1 or re.match(r"^\((?:int|unsigned int)\)", e[m.end():])):
+            e = e[m.end():].strip()
+        elif e.startswith("(") and _close(e, 0) == len(e) - 1 and not re.match(r"^\((?:int|unsigned int)\)$", e):
+            e = e[1:-1].strip()
+        else:
+            return e
+
+
+def count(name, s):
+    return len(re.findall(r"\b%s\b" % name, s))
+
+
+_CALL = re.compile(r"(?:->|[ (])(FUN_[0-9a-f]{8})\(")
+_JUMP = re.compile(r"^\s*(?:if|while|for|do|switch|case|default|goto|break|continue|return|else|\w+:|\})")
+
+
+def calls(line):
+    """[(name, start of the arguments, end, arguments)] of the direct calls in a line."""
+    out = []
+    if not line.startswith(" "):                       # (a declaration)
+        return out
+    for m in _CALL.finditer(line):
+        e = _close(line, m.end() - 1)
+        if e > 0:
+            out.append((m.group(1), m.end(), e, _split(line[m.end():e])))
+    return out
+
+
+def retype(text, name, k, n, ty):
+    """The declaration of the function name with n parameters: the k-th has the type ty. None where that cannot be said."""
+    m = re.search(r"(?m)^(struct C_[0-9a-f]{8} \{ [\w ]+? %s\()([^()]*)(\); \};)$" % name, text) or \
+        re.search(r"(?m)^((?:extern \"C\" )?[\w ]+? __\w+ %s\()([^()]*)(\);)$" % name, text)
+    if not m:
+        return None
+    p = m.group(2).strip()
+    ts = ["unsigned int"] * n if p == "..." else _split(p)
+    if len(ts) != n or ts[k] not in ("unsigned int", "int"):
+        return None if len(ts) != n or ts[k] != ty else text
+    ts[k] = ty
+    return text.replace(m.group(0), m.group(1) + ", ".join(ts) + m.group(3), 1)
+
+
+_TAGST = re.compile(r"^( *)(?:\*\(unsigned char\*\)&\((\w+)\)|\(\*\(unsigned char\*\)&(\w+)\)) = (.*);$")
+
+
+def _is_zero(e, L, k):
+    e = bare(e)
+    if e == "0":
+        return True
+    d = [l for l in L if re.match(r"^\s*%s = " % e, l)] if re.match(r"^t\d+$", e) else []
+    return len(d) == 1 and bare(d[0].split(" = ", 1)[1][:-1]) == "0"
+
+
+@textmemo.memo
+def tags(text):
+    """`f(first, last, false_type())`: a byte of 0 stored in a slot of its own whose whole dword is then pushed is an
+    empty class passed by value, made on the spot."""
+    if "*(unsigned char*)&" not in text:
+        return text
+    done = True
+    while done:
+        done = False
+        L = text.split("\n")
+        for k, l in enumerate(L):
+            m = _TAGST.match(l)
+            if not m or not _is_zero(m.group(4), L, k):
+                continue
+            x = m.group(2) or m.group(3)
+            q, copy = k + 1, None
+            while q < len(L) and not calls(L[q]) and not _JUMP.match(L[q]):
+                c = re.match(r"^\s*(t\d+) = (.*);$", L[q])
+                if c and bare(c.group(2)) == x and copy is None:
+                    copy = (q, c.group(1))
+                elif count(x, L[q]):
+                    break
+                q += 1
+            cs = calls(L[q]) if q < len(L) else []
+            if len(cs) != 1:
+                continue
+            name, a, b, args = cs[0]
+            want = copy[1] if copy else x
+            at = [i for i, e in enumerate(args) if bare(e) == want]
+            if len(at) != 1 or copy and (count(copy[1], text) != (3 if re.search(r"\bint %s;" % copy[1], text) else 2)):
+                continue
+            rest = "\n".join(L[q + 1:])
+            end = rest.find("\n}")
+            rest = rest[:end] if end >= 0 else rest
+            if count(x, rest) and not any(bare(e) == "&" + x for e in args):
+                continue
+            if sum(c[0] == name for z in L for c in calls(z)) != 1:
+                continue
+            top = "\n".join(L[:k])                     # (the home of a parameter that held an object of the whole
+            if re.search(r"\(int\)&(?:hs_|p)?%s\b" % re.sub(r"^\D+", "a", x), top):
+                continue                               #  function before: a temporary does not go there)
+            args[at[0]] = "il2c_tag()"
+            L[q] = L[q][:a] + ", ".join(args) + L[q][b:]
+            drop = {k} | ({copy[0]} if copy else set())
+            new = retype("\n".join(z for i, z in enumerate(L) if i not in drop), name, at[0], len(args), "il2c_tag")
+            if new is None:
+                continue
+            text, done = new, True
+            break
+    if "il2c_tag" in text and "struct il2c_tag" not in text:
+        text = "struct il2c_tag {};\n" + text
+    return text
+
+
+def tag_calls(text):
+    """The functions that are handed a tag."""
+    return {int(m.group(1), 16) for m in re.finditer(r"\bFUN_([0-9a-f]{8})\([^;{}\n]*il2c_tag[(),]", text)}
+
+
+_FOUND = re.compile(
+    r"(?m)^( +)(t\d+) = \(int\)\((\(\*\(int\*\)&(v_l\d+)(?:\[0\])?\)|\(int\)\(?\(?(?:v_l\d+|x\d+)\)*)\);\n"
+    r"\1if \(\2 (==|!=) ([^\n]*)\) \{\n((?:\1 [^\n]*\n)*?)"
+    r"\1 {4}\2 = \(int\)\(([^\n]*)\);\n\1\}\n"
+    r"((?:\1t\d+ = [^\n;{}]*;\n)?)\1return ([^\n;]*);\n")
+
+
+@textmemo.memo
+def found(text):
+    """`it = find(k); if (it.node != end) return it.node->value; .. return insert(..).node->value;`: the element that was
+    found is returned from where it is tested. Lifted, both ways meet in one variable, which cl loads before the
+    operands it is compared with."""
+    def new(m):
+        ind, t, v, _a, op, end, body, w, tail, ret = m.groups()
+        if op != "==" or count(t, end) or count(t, body) or count(t, w):
+            return m.group(0)
+        d = re.match(r"^ +(t\d+) = \((?:int|unsigned int)\)\((.*)\);\n$", tail) if tail else None
+        if tail and (not d or bare(ret) != d.group(1)):
+            return m.group(0)
+        e = d.group(2) if d else ret
+        if count(t, e) != 1 or count(t, m.group(0)) != (4 if d else 4) or count(t, text) - count(t, m.group(0)) != (
+                1 if re.search(r"\bint %s;" % t, text) else 0):
+            return m.group(0)
+        put = lambda x: ind + "%sreturn (int)(" + re.sub(r"\b%s\b" % t, lambda _: "(int)(%s)" % x, e) + ");\n"
+        if ret.startswith("(void") or not ret.startswith("(int)"):
+            return m.group(0)
+        return "%sif (%s != %s) {\n%s%s}\n%s%s" % (ind, "(int)" + v if v[0] != "(" else v, end, put(v) % "    ", ind, re.sub(
+            r"(?m)^    ", "", body), put(w) % "")
+    if "if (" not in text:
+        return text
+    return _FOUND.sub(new, text)
+
+
+_FIELD = re.compile(r"^ *(?:\(\*\((int|float|unsigned char)\*\)&(v_l\d+)(?:\[(\d+)\])?\)|\*\((int|float|unsigned char)\*\)&(v_l\d+)"
+                    r"(?:\[(\d+)\])?) = (.*);$")
+_SET = re.compile(r"^ *(t\d+) = (.*);$")
+_LOAD = re.compile(r"^\*\((int)\*\)(?:\(char\*\))?\(?(?:\(char\*\)\()?\(?(?:\(int\)\()?(\w+)\)*(?: \+ (\d+)\)*)?$")
+
+
+def _load(e):
+    """(the pointer, the offset) of a dword loaded through a variable, or None."""
+    e = bare(e)
+    m = _LOAD.match(e)
+    return (m.group(2), int(m.group(3) or 0)) if m else None
+
+
+@textmemo.memo
+def pairs(text):
+    """`f(value_type(key, mapped_type()))`: an object of the frame that is filled right before the call that is given its
+    address and used nowhere after, its first words copied from the key and the others 0: a pair made by its
+    constructor from the key and a value made on the spot. The value is an object of its own that is copied whole, so
+    each of its words is a register of its own (`xor ecx, ecx; xor eax, eax`)."""
+    if "&v_l" not in text:
+        return text
+    L, types, again = text.split("\n"), {}, []
+    q = 0
+    while q < len(L):
+        q += 1
+        cs = calls(L[q - 1])
+        if len(cs) != 1:
+            continue
+        at = q - 1
+        name, a, b, args = cs[0]
+        for i, e in enumerate(args):
+            m = re.match(r"^&(v_l\d+)$", bare(e))
+            if not m or count(m.group(1), L[at]) != 1:
+                continue
+            v = m.group(1)
+            rest = "\n".join(L[at + 1:])
+            rest = rest[:rest.index("\n}")] if "\n}" in rest else rest
+            if count(v, rest):
+                continue
+            put, sets, k = {}, {}, at - 1
+            while k >= 0 and not _JUMP.match(L[k]) and not calls(L[k]) and not L[k].startswith("{") and "->" not in L[k]:
+                f, s = _FIELD.match(L[k]), _SET.match(L[k])
+                if f and (f.group(2) or f.group(5)) == v:
+                    j = int(f.group(3) or f.group(6) or 0)
+                    if j in put:
+                        put = None
+                        break
+                    put[j] = (k, f.group(1) or f.group(4), f.group(7))
+                elif count(v, L[k]) and not re.match(r"^ *int v_l\d+\[\d+\];$", L[k]):
+                    put = None
+                    break
+                elif s:
+                    sets.setdefault(s.group(1), (k, s.group(2)))
+                k -= 1
+            if not put or sorted(put) != list(range(len(put))) or len(put) < 2 or len(put) > 8:
+                continue
+            drop, val = set(), {}
+            for j, (k, ty, e) in put.items():
+                drop.add(k)
+                x = bare(e)
+                if x in sets:
+                    val[j] = (ty, bare(sets[x][1]), x)
+                else:
+                    val[j] = (ty, x, None)
+            n = len(put)
+            ld = {j: _load(val[j][1]) for j in range(n)}
+            key = 0
+            while key < n and ld[key] and ld[key][0] == ld[0][0] and ld[key][1] == ld[0][1] + 4 * key and val[key][0] == "int":
+                key += 1
+            if not key or key == n or any(val[j][1] != "0" for j in range(key, n)):
+                continue
+            tys = [val[j][0] for j in range(key, n)]
+            if len({val[j][2] or -j for j in range(key, n)}) < n - key:
+                continue                               # (one register for all: no object was copied)
+            if "unsigned char" in tys and len(tys) > 1:
+                continue
+            for x in {val[j][2] for j in range(n)} - {None}:           # (their temporaries, where nothing else reads them)
+                uses = sum(count(x, z) for z in L if not re.match(r"^ *(?:int|unsigned char|float|bool) %s;$" % x, z))
+                mine = sum(count(x, L[put[j][0]]) for j in range(n))
+                if uses == mine + 1:
+                    drop.add(sets[x][0])
+            nk, nv = key, n - key
+            code = "".join("ib"[t == "unsigned char"] if t != "float" else "f" for t in tys)
+            pt = "il2c_pr%d%s" % (nk, code)
+            K = "int" if nk == 1 else "il2c_k%d" % nk
+            if nk > 1:
+                types[K] = "struct %s { int %s; };" % (K, ", ".join("m%d" % j for j in range(nk)))
+            cty = {"int": "int", "float": "float", "unsigned char": "bool"}
+            if nv == 1:
+                V, made = cty[tys[0]], {"int": "0", "float": "0.0f", "unsigned char": "false"}[tys[0]]
+            else:
+                V = "il2c_mv" + code
+                made = V + "()"
+                types[V] = "struct %s { %s %s() : %s {} };" % (V, " ".join("%s m%d;" % (cty[t], j) for j, t in enumerate(tys)), V, ", ".join(
+                    "m%d(0)" % j for j in range(nv)))
+            types[pt] = "struct %s { %s first; %s second; %s(const %s& k, const %s& v) : first(k), second(v) {} };" % (pt, K, V, pt, K, V)
+            p, off = ld[0]
+            src = "*(%s*)((char*)(%s)%s)" % (K, p, " + %d" % off if off else "")
+            args[i] = "(unsigned int)&(const %s&)%s(%s, %s)" % (pt, pt, src, made)
+            L[at] = L[at][:a] + ", ".join(args) + L[at][b:]
+            L = [z for k, z in enumerate(L) if k not in drop]
+            again.append(v)                            # (what the same place held before: its scope ended there)
+            q = at - len([k for k in drop if k < at]) + 1
+            break
+    if not types:
+        return text
+    return "".join(d + "\n" for t, d in types.items()) + scopes("\n".join(L), tuple(again))
+
+
+_DECL = re.compile(r"^( +)(int|float|double|unsigned char|unsigned short|short|char|bool) (\w+)(\[\d+\])?;$")
+
+
+def _blocks(L, a, b):
+    """The lines a..b-1 of a function's body as blocks: {line: (its first line, the line that closes it)} of the
+    innermost block each line stands in. None where braces are not one to a line's end."""
+    st, at, end = [a], {}, {a: b}
+    for k in range(a, b):
+        l = L[k]
+        o, c = l.count("{"), l.count("}")
+        if c and l.lstrip().startswith("}"):
+            end[st.pop()] = k
+            c -= 1
+            if not st:
+                return None
+        at[k] = st[-1]
+        if o == c:
+            continue
+        if o != c + 1 or not l.endswith("{"):
+            return None
+        st.append(k + 1)
+    return ({k: (s, end[s]) for k, s in at.items() if s in end}, end) if len(st) == 1 else None
+
+
+def _heads(L):
+    """[(first line, last line + 1)] of the bodies of the functions at the outer level."""
+    out = []
+    for k, l in enumerate(L):
+        if l == "{":
+            e = next((j for j in range(k, len(L)) if L[j] == "}"), None)
+            if e:
+                out.append((k + 1, e))
+    return out
+
+
+@textmemo.memo
+def scopes(text, wrap=()):
+    """An object of the frame whose address is taken lives in the innermost block that names it; those named in wrap get
+    a block of their own, from their first use to the last. cl gives two objects one place in the frame only when their
+    scopes do not overlap, and makes the last call a jump only when no such object is left."""
+    if "&v_l" not in text and "&x" not in text:
+        return text
+    done = set()
+    while True:
+        L, hit = text.split("\n"), False
+        for a, b in _heads(L):
+            bl = _blocks(L, a, b)
+            if not bl:
+                continue
+            at, _end = bl
+            for k in range(a, b):
+                d = _DECL.match(L[k])
+                if not d or (a, d.group(3)) in done or not re.match(r"^(?:v_l|x)\d+$", d.group(3)):
+                    continue
+                v = d.group(3)
+                done.add((a, v))
+                names, more = {v}, True               # (and the variables its address is kept in)
+                while more:
+                    use = [q for q in range(a, b) if q != k and any(count(n, L[q]) for n in names) and not _DECL.match(L[q])]
+                    more = {m.group(1) for m in (_SET.match(L[q]) for q in use) if m and any(
+                        re.search(r"\(int\)&%s\b" % n if n == v else r"\b%s\b" % n, m.group(2)) for n in names) and
+                            "->" not in m.group(2) and "FUN_" not in m.group(2) and not re.search(r"\*\(", m.group(2))} - names
+                    names |= more
+                if any(re.match(r"^(?!t\d+ = )[^=]*[^=!<>]= .*\(int\)&%s\b" % v, L[q].lstrip()) and "FUN_" not in L[q] and "->" not in L[q] for q in use):
+                    continue                           # (kept in memory: how long is not known)
+                body = "\n".join(L[q] for q in use)
+                if not use or min(use) < k or sum(bool(_DECL.match(L[q])) and _DECL.match(L[q]).group(3) == v for q in range(a, b)) != 1 \
+                        or not re.search(r"\(int\)&%s\b" % v, body):
+                    continue
+                s = at[use[0]]
+                while not (s[0] <= use[0] and use[-1] < s[1]):
+                    s = at.get(s[0] - 1)
+                    if s is None:
+                        break
+                if s is None:
+                    continue
+                here = at[k]
+                lo, hi = use[0], use[-1]
+                # the statement of that block each end stands in
+                while at[lo] != s:
+                    lo = at[lo][0] - 1
+                while at[hi] != s:
+                    hi = at[hi][1]
+                    while hi < b and L[hi].endswith("{") and at.get(hi) == s and at.get(hi + 1) != s:
+                        hi = at[hi + 1][1]
+                first = L[use[0]]
+                sure = re.search(r"&%s\b" % v, first) or re.match(r"^ *\(?\*\([\w ]+\*\)&\(?%s\b[^=]* = " % v, first)
+                part = L[lo:hi + 1]
+                own = v in wrap and not any(re.match(r"^ *\w+:$", L[q]) or _DECL.match(L[q]) for q in range(lo, hi + 1) if q != k) and \
+                    sum(z.count("{") - z.count("}") for z in part) == 0 and not part[0].lstrip().startswith("}")
+                if s == here and not own or s != here and not sure:
+                    continue
+                ind = re.match(r"^ *", L[lo]).group(0)
+                dec = "%s%s %s%s;" % (ind, d.group(2), v, d.group(4) or "")
+                if own:
+                    L[lo:hi + 1] = [ind + "{", "    " + dec] + ["    " + z if q + lo != k else None for q, z in enumerate(L[lo:hi + 1])] + [ind + "}"]
+                else:
+                    L.insert(s[0], dec)
+                j = next(q for q, z in enumerate(L) if z is not None and q >= a and z == "%s%s %s%s;" % (
+                    d.group(1), d.group(2), v, d.group(4) or "") and (q == k or q == k + 1 and s[0] <= k)) if not lo <= k <= hi else None
+                if j is not None:
+                    del L[j]
+                text, hit = "\n".join(z for z in L if z is not None), True
+                break
+            if hit:
+                break
+        if not hit:
+            return text
