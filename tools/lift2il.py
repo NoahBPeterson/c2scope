@@ -9171,7 +9171,7 @@ class Lifter:
             def converted(j):                # `call _ftol` whose result no instruction reads: made to be returned
                 i = self.ins[j]
                 return i.mnemonic == "call" and i.operands[0].type == X.X86_OP_IMM and self.is_ftol(i.operands[0].imm & 0xFFFFFFFF) and \
-                    not any(r == "eax" and self.ins[q].mnemonic != "ret" and any(x[0] == j for x in ds)
+                    not self.crt_math(i.operands[0].imm & 0xFFFFFFFF) and not any(r == "eax" and self.ins[q].mnemonic != "ret" and any(x[0] == j for x in ds)
                             for (q, r), ds in self.reach_defs.items())
             if reg == "eax" and any(x[0] not in ("entry", "undef") and converted(x[0]) for x in defs):
                 return True

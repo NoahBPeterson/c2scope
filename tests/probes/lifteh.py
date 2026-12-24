@@ -16,8 +16,8 @@ def _lerun(*a):
 _d = {}
 check("ehwrite: the caught type of a type descriptor's name",
       [_ew.type_name(x, _d) for x in (".H", ".PAD", ".PAUB0@@", ".?AVexception@std@@", ".PBX")] + _ew.declare(_d, {".?AVexception@std@@": 12}),
-      ["int", "char*", "::B0*", "::std::exception", "const void*", "struct B0 { char m[1]; };",
-       "namespace std { class exception { public: char m[12]; }; }"])
+      ["int", "char*", "::B0*", "::std::exception", "const void*",
+       "namespace std { class exception { public: char m[12]; }; }", "struct B0 { char m[1]; };"])
 if _os.environ.get("C2_BUILD", "14.00")[:5] in ("13.10", "14.00", "15.00"):
     if _lf.check_python():
         # (part: right, and an instruction in ten or more was in no run)
