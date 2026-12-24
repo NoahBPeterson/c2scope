@@ -403,6 +403,10 @@ def build_cases():
             case("cvtss2si r32,m32 (a parameter)", "cvtss2si eax, dword ptr [esp+8]|mov [edx+32], eax", s, "")
     # packed
     p1 = "mov edx, [esp+4]|movups xmm0, [edx]|movups xmm1, [edx+16]"
+    case("movss into an unset xmm register, the low lane carried on", "movss xmm5, xmm0|subps xmm5, xmm1|movss xmm1, xmm5|addps xmm1, xmm0|"
+         "movups [edx+32], xmm1", p1, "")
+    case("movss into an unset xmm register in a loop", "mov ecx, 3|again:|movss xmm5, xmm0|subps xmm5, xmm1|movss xmm1, xmm5|movss dword ptr [edx+ecx*4+32], xmm1|"
+         "shufps xmm0, xmm0, 39h|dec ecx|jns again", p1, "")
     pz = "movups [edx+32], xmm0"
     case("movups xmm,m128", "", p1, pz)
     for op in "addps subps mulps divps minps maxps xorps andps andnps orps unpcklps unpckhps movhlps movlhps movaps".split():
@@ -613,6 +617,10 @@ def shape_cases():
     case("rep movsd onto itself, 8 bytes up", "push esi|push edi|lea esi, [edx+32]|lea edi, [edx+40]|mov ecx, 6|rep movsd|"
          "pop edi|pop esi", GPR + "|" + OUT, "")
     p1 = "mov edx, [esp+4]|movups xmm0, [edx]|movups xmm1, [edx+16]"
+    case("movss into an unset xmm register, the low lane carried on", "movss xmm5, xmm0|subps xmm5, xmm1|movss xmm1, xmm5|addps xmm1, xmm0|"
+         "movups [edx+32], xmm1", p1, "")
+    case("movss into an unset xmm register in a loop", "mov ecx, 3|again:|movss xmm5, xmm0|subps xmm5, xmm1|movss xmm1, xmm5|movss dword ptr [edx+ecx*4+32], xmm1|"
+         "shufps xmm0, xmm0, 39h|dec ecx|jns again", p1, "")
     case("the upper half of an unset xmm register", "movhlps xmm2, xmm0|maxps xmm2, xmm1|sqrtps xmm2, xmm2|addss xmm2, xmm1|"
          "movss dword ptr [edx+32], xmm2", p1, "")
 

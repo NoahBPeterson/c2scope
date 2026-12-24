@@ -36,6 +36,13 @@ def written(case):
          "mov [esp+8], ecx|lea edx, [ecx+1]|mov [esp], edx|call @f|add esp, 4|add eax, [esp]|add esp, 8|ret", one)
     case("ecx pushed for a callee, then for room", TH + "call @e|" + R, "push ecx|push ecx|mov eax, [ecx+4]|mov [esp+4], eax|call @f|add esp, 4|"
          "add eax, [esp]|pop ecx|ret", "mov eax, [esp+4]|mov eax, [eax+8]|ret")
+    case("an object built on the pushed word through a copy of esp", call2, "push ebp|mov ebp, esp|sub esp, 8|push ecx|mov [ebp-8], esp|"
+         "mov eax, [ebp-8]|mov ecx, [ebp+8]|mov [eax], ecx|mov eax, [ebp-8]|cmp dword ptr [eax], 3|jl L1|mov eax, [ebp-8]|mov edx, [ebp+12]|"
+         "add [eax], edx|L1:|call @f|add esp, 4|mov esp, ebp|pop ebp|ret", one)
+    vt = TH + "mov eax, [ecx]|call dword ptr [eax]|"
+    case("virtual calls that pop in both arms, one more push before", P(2) + T + "je L1|" + P(0) + vt + "jmp L2|L1:|" + P(1) + vt + "L2:|push eax|call @f|add esp, 8|" + R,
+         "mov eax, [esp+4]|xor eax, [ecx+4]|ret 4", two)
+    case("a virtual call that pops in one arm", P(2) + T + "je L1|" + P(0) + vt + "L1:|push eax|call @f|add esp, 8|" + R, "mov eax, [esp+4]|xor eax, [ecx+4]|ret 4", two)
     case("a switch by a chain, its arms push", T + "sub eax, 1|je L1|dec eax|je L2|push 5|jmp L3|L1:|push 6|jmp L3|L2:|" + P(1) + "L3:|call @e|" + R, one + " 4")
     case("stdcall arguments of an outer call pushed first", P(0) + P(1) + P(2) + "call @f|push eax|call @e|" + R, two4, "mov eax, [esp+8]|sub eax, [esp+4]|ret 8")
 
