@@ -602,7 +602,21 @@ compile to about 43 different codes. What `lbench.py run .. --task lift2il` does
 A match is the original's bytes, whatever made it. A joined text that does not match may compute something else (a part can miss
 a line it needs), so a row without a match keeps the closest text that is not a joined one.
 
-NUMBERS
+After step 3 it ends for a function whose closest text is still further off than 60 (`L2C_FAR`): of 122 functions that
+started that far off, 1 matched later, and that one was closer than 60 after the first join.
+
+400 Spore functions (246 of them without a match at the first answer and compiled with cl 15.00), 60 + 40 s each, nothing
+cached:
+
+| | before | now |
+|---|---|---|
+| matches among the 246 | 81 | 101 |
+| found within 5 / 10 / 20 / 40 s | 68 / 77 / 81 / 81 | 81 / 90 / 98 / 101 |
+| CPU s of search a match | 28.5 | 25.1 |
+
+(The numbers leave out the lifting of the versions, about 4 CPU s a function, the same on both sides.) On 1,500 functions
+nothing was fitted to: 432 match with the first answer, 880 (58.7%) with the search (measured before the early stop, which
+lost none of 358 matches on 813 other functions). Three of the 81 are no longer found.
 
 `L2C_ORDER=0` / `L2C_REGIONJOIN=0`: as before (every version in the lifter's order; steps 2 to 4 left out). `L2C_VARIANT_BUDGET`
 (60): the seconds a row gets. A result's `phases` say where they went. `L2C_VLOG=DIR` writes every version compiled, with its
