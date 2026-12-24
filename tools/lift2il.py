@@ -2222,6 +2222,11 @@ class Lifter:
                     return False             # `call [import]` with the caller's this left in ecx (InterlockedDecrement)
             elif d[0] == "undef" or self.ins[d[0]].mnemonic == "call" or self.ins[d[0]].mnemonic.startswith("rep"):
                 return False                 # (`rep movsd` leaves 0)
+            elif self.ins[d[0]].mnemonic == "cpuid" or self.pop_cleans(d[0]):
+                return False
+            elif not self.od_ret and self.ins[d[0]].operands and self.ins[d[0]].operands[0].type == X.X86_OP_REG and \
+                    self.ins[d[0]].operands[0].size == 1:
+                return False                 # (a write of cl alone makes no address)
             elif self.ecx_is_data(d[0], k, esp, top):
                 return False
             elif self.od_ret and any(self.ins[q].mnemonic.startswith("j") for q in range(d[0] + 1, k)):
@@ -2231,6 +2236,18 @@ class Lifter:
                     d[0] + 2 < k and self.ins[d[0] + 1].mnemonic.startswith("j"):
                 return False                 # `and ecx, 1; je L` (a bit test at /Od): ecx is the test's value, no `this`
         return True
+
+    def pop_cleans(self, q):
+        """Does the `pop ecx` at q only take an argument of the call before it off the stack (`call f; test eax, eax; pop
+        ecx`)? No push stands between."""
+        if self.ins[q].mnemonic != "pop":
+            return False
+        for i in reversed(self.ins[max(0, q - 8):q]):
+            if i.mnemonic == "call":
+                return True
+            if i.mnemonic == "push" or i.mnemonic[0] == "j":
+                break
+        return False
 
     def room_ecx(self, k):
         """`push esi; mov esi, [esp+8]; push ecx; lea eax, [esp]; ..; ret`: a slot, though a load comes before it. Nothing else

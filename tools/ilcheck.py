@@ -156,6 +156,7 @@ class IL:
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
         return 'thiscall' in n,w
 class Run:
+    throws=()
     link=None
     def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.cw=False; s.taken=0; s.at=0
     def name(s,n):
@@ -527,6 +528,7 @@ class Run:
                     ncall+=1
                     if ncall>MAXCALL: raise Stop()
                     s.ev.append(('call',x['a'],tg,args,s.m.segment(),s.m.g,dict(s.m.w) if 0 else None)); s.m.g+=1
+                    if x['a'] in s.throws: raise Stop()                # (_CxxThrowException does not come back)
                     for (y,w,_) in args:
                         if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
                     a,d,fl=result(s.seed,s.m.g)
@@ -687,7 +689,7 @@ class Asm:
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
                 ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in il.regargs.get(key,())]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)],{q-sp:z for q,z in mem.built.items() if sp<=q<sp+4*w})); mem.built={}
                 ncall+=1
-                if ncall>MAXCALL: raise Stop()
+                if ncall>MAXCALL or key in o.get('throws',()): raise Stop()
                 mem.g+=1
                 for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if z is not None]+stack:
                     if FLO<=q<FHI: mem.poke(q)
@@ -970,7 +972,7 @@ def check(o,asm,seeds=SEEDS):
             try: asm.run(o,il,seed,wrap(mk(),True),m1); da=True
             except Stop: pass
             ea=asm.ev
-            r=Run(il,seed,mk(),m2); r.regs0=regs0(seed); m2.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))})
+            r=Run(il,seed,mk(),m2); r.throws=o.get('throws',()); r.regs0=regs0(seed); m2.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))})
             err=None
             try: r.go(); di=True
             except Stop: pass

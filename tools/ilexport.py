@@ -61,6 +61,7 @@ def one(v):
         L.append(e)
     o['regargs']={str(a):x for a,x in lf.call_regs.items() if any(x)}
     o['ins']=L; o['helpers']=helpers(lf,il)
+    o['throws']=[i.address for i in lf.ins if i.mnemonic=='call' and i.operands[0].type==2 and lf.throws(i.operands[0].imm&0xffffffff)]
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
     o['sys']=system(lf,il)
     return o
