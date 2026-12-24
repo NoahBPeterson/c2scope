@@ -88,6 +88,7 @@ class Eval:
         self.n = 0
         self.at = 0
         self.calls = []
+        self.quiet = set()              # the times of copies into the frame: no member changed then
         self.dirty = {}                 # a local whose address a call was given: when
 
     # -- reading
@@ -274,6 +275,8 @@ class Eval:
         self.n += 1
         r = atom(("r", self.n))
         self.calls.append((f, this, args, r, self.at))
+        if into_frame(f, args):
+            self.quiet.add(self.at)
         self.at += 1
         for v in args + ([this[1]] if this else []):
             a = one(v) if not v[0] else v[1][0][0] if len(v[1]) == 1 else None
@@ -305,7 +308,10 @@ class Eval:
                 return self.env[q[1]]
             return atom(("s", q[1], q[2], ty, self.at))
         if q[0] == "m":
-            return atom(("m", q[1], self.at)) if ty in ("int", "unsigned int") else atom(("l", ty, p, self.at))
+            t = self.at
+            while t - 1 in self.quiet:
+                t -= 1
+            return atom(("m", q[1], t)) if ty in ("int", "unsigned int") else atom(("l", ty, p, self.at))
         return atom(("l", ty, p, self.at))
 
     def store(self, p, ty, v):
@@ -315,6 +321,12 @@ class Eval:
         else:
             self.at += 1
         return q
+
+
+def into_frame(f, args):
+    """memcpy(&local, ..)"""
+    a = args and len(args[0][1]) == 1 and args[0][1][0][0]
+    return f in ("memcpy", "memmove", "memset") and bool(a) and a[0] == "a"
 
 
 def phi(c, a, b):
@@ -700,6 +712,7 @@ class Text:
         self.own = ()                   # the locals that are in the text
         self.slot = self.whole = None   # the frame's place of the copy; its fields
         self.fields = {}
+        self.seen = []                  # the times of the calls and stores the text already has
 
     def slots(self, name, off, ty):
         """The copy's field that stands at name + off, or None."""
@@ -742,6 +755,8 @@ class Text:
         if a[0] == "g":
             return "(int)" + a[1]
         if a[0] == "m":
+            if any(a[2] <= t for t in self.seen):
+                raise No("a member as it was before a call or store")
             return "M(%d)" % a[1]
         if a[0] == "a" and a[1] in self.own:
             return "(int)&" + a[1]
@@ -1064,6 +1079,8 @@ class Write:
     def effects(self, out, d):
         keep = self.early(out)
         for i, x in enumerate(out):
+            if i:
+                self.passed(out[i - 1])
             for a in keep.get(i, ()):
                 self.nk += 1
                 self.add(d, "%s k%d = %s;" % (a[1] if a[0] == "l" and (a[1] in NUMBER or a[1].startswith("il2c_so")) else "float" if "float" in a[1:] else "int", self.nk, self.t.of(atom(a))))
@@ -1113,13 +1130,20 @@ class Write:
                 if not yes:
                     c, yes, no = degoto.negate(c), no, yes
                 self.add(d, "if (%s) {" % c)
+                seen = list(self.t.seen)
                 self.effects(yes, d + 1)
                 if no:
+                    self.t.seen = seen
                     self.add(d, "} else {")
                     self.effects(no, d + 1)
+                self.t.seen = seen
                 self.add(d, "}")
             else:
                 raise No("effect " + str(x[0]))
+
+    def passed(self, x):
+        """The text has the effect x: members read before it are not to be written as reads behind it."""
+        self.t.seen += [when(y) for y in flat([x]) if when(y) is not None and not (y[0] == "call" and into_frame(y[1], y[3]))]
 
     # -- the value's copy
     def copy(self, d):
@@ -1236,10 +1260,15 @@ class Write:
         self.add(d, "int e = M(4);")
         t.names[p.extra], t.names[atom(p.end)] = "ex", "e"
         self.add(d, "if ((unsigned int)%s < ex) {" % p.n)
+        seen = list(t.seen)
         self.effects(p.arms[0], d + 1)
+        t.seen = seen
         self.add(d, "} else {")
         self.effects(p.arms[1], d + 1)
         self.add(d, "}")
+        t.seen = seen
+        for x in p.arms[0] + p.arms[1]:
+            self.passed(x)
         self.effects(p.after, d)
 
     def grow(self, d):
@@ -1252,8 +1281,11 @@ class Write:
         for v in p.nd:
             t.names[v] = "nd"
         self.tmp = self.slot = None
-        stores, rest = [], list(p.rest)
+        stores, rest, x = [], list(p.rest), None
+        t.seen = []
         while rest:
+            if x:
+                self.passed(x)
             x = rest.pop(0)
             if x[0] == "store":
                 if x[1][0] != "m" or x[4]:

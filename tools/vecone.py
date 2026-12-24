@@ -192,8 +192,8 @@ class Write(vecinsert.Write):
 
     def element(self, out, near, d, null):
         """What the code does with an element at one address from one at another, as an inline function of the two."""
-        body = self.inline(about(out, near, self.p.k))
         args = [self.t.of(v) for v, _a in near]
+        body = self.inline(about(out, near, self.p.k))
         name = "il2c_el%d" % (sum(" il2c_el" in h for h in self.helpers) + 1)
         self.helpers.append("static __forceinline void %s(int p, int o) { %s }" % (name, "if (p) { %s }" % body if null else body))
         self.add(d, "%s(%s);" % (name, ", ".join(args)))
@@ -201,6 +201,7 @@ class Write(vecinsert.Write):
     def inline(self, out):
         """The text of what is done with the element at p and the one at o."""
         names, lines = self.t.names, self.lines
+        seen, self.t.seen = self.t.seen, []
         self.t.names, self.lines = {atom(P): "p", atom(O): "o"}, []
         runs = []
         for x in self.members(out):                      # (what stands between two members stays together: its loads are shared)
@@ -219,7 +220,7 @@ class Write(vecinsert.Write):
             else:
                 self.effects(x, 0)
         body = " ".join(l.strip() for l in self.lines)
-        self.t.names, self.lines = names, lines
+        self.t.names, self.lines, self.t.seen = names, lines, seen
         return body
 
     def construct(self, out, to, fr, d):
@@ -305,11 +306,14 @@ class Write(vecinsert.Write):
         end = next((a for a in sorted(atoms(p.first), key=repr) if a[:2] == ("m", 4)), None)
         if not end or not self.construct(p.first, atom(end), add(atom(end), con(-p.k)), 2):
             raise No("the last element's copy")
+        for x in p.first:
+            self.passed(x)
         p.end = next(a for a in sorted(atoms([p.back]), key=repr) if a[:2] == ("m", 4))
         if not self.moved(p.back, 2):
             if p.back[3][0] != atom(("p", p.pos)):
                 raise No("the move up")
             self.call(p.back, 2)
+        self.passed(p.back)
         if len(p.put) == 1 and p.put[0][0] == "call":
             t.names[p.at] = "v"
             self.call(p.put[0], 2)
