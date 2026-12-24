@@ -158,7 +158,7 @@ def join(text, void=False, trivial=True):
         if not t or any(n.kind in ("goto", "label", "swgoto") for n in _walk(lst)):
             continue
         n, e = t
-        if isvoid and not void or not isvoid and not trivial and len(e.split()) < 3:
+        if isvoid and not void or not isvoid and not trivial and len([w for w in e.split() if w not in ("float", "double")]) < 3:
             continue
         if sum((_tail(l) or (0, None))[1] == e for l in _lists(lst)) < 2:
             continue

@@ -202,8 +202,8 @@ def arrange(text, lf):
                 break
     except degoto.Fail:
         return None
-    if not done:
-        return None
+    if not done or w and getattr(lf, "src_form", False):
+        return None                               # (the source's flow, some jumps still not explained: no better reading)
     lines[a:b] = decl + degoto.emit(lst)
     return "\n".join(lines)
 
