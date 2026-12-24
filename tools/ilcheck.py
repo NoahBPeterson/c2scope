@@ -940,7 +940,7 @@ class Asm:
         for i in o['ins']:
             if i[0] in SYS or i[2]=='call' and i[0] not in inner or i[0] in il.br or i[0] in il.sw or i[0] in s.locks: s.stops.add(i[0])
         uc.mem_write(s.lo,bytes(s.img.mem[s.lo-s.img.base:s.hi-s.img.base]))
-        s.swja={}
+        s.swja={}; s.unchk=set()
         for k,i in enumerate(o['ins']):
             if i[0] in il.sw and 'def' in il.sw[i[0]]['n']:
                 d=int(il.sw[i[0]]['n']['def'][1:],16)
@@ -995,11 +995,14 @@ class Asm:
                     continue
                 if a in il.br and a in ins and ins[a][2] in('cmp','test'):       # one branch of the IL, several of the code: a 64-bit compare
                     g,todo,out,movs=set(),[a],set(),[]; nt=il.br[a]['to']
+                    def ahead(t):              # (the next branch's own compare: `cmp [m], 0; lea esi, [m]; jne`)
+                        while t in ins and t not in il.br and ins[t][2] in('mov','lea'): t+=ins[t][1]
+                        return t
                     while todo:
                         q=todo.pop(); j=ins.get(q)
                         if q in g or q in out: continue
                         if j and j[2]=='mov' and q!=nt and q not in il.br and s.between(ins,q,j): g.add(q); movs.append(q); todo.append(q+j[1]); continue
-                        if j is None or j[2] not in('cmp','test') and (j[2][0]!='j' or j[2]=='jmp' or j[3] is None) or q!=a and (q in il.br or q==nt or j[2] in('cmp','test') and q+j[1] in il.br): out.add(q); continue
+                        if j is None or j[2] not in('cmp','test') and (j[2][0]!='j' or j[2]=='jmp' or j[3] is None) or q!=a and (q in il.br or q==nt or j[2] in('cmp','test') and ahead(q+j[1]) in il.br): out.add(q); continue
                         g.add(q); todo+=[q+j[1]]+([j[3]] if j[2][0]=='j' else [])
                     if nt not in out or len(out)!=2: raise NotJudged('a branch of several jumps')
                     s.free=g; s.pc=None
@@ -1030,7 +1033,7 @@ class Asm:
                     s.last=a; a=pc; tail=True
                 elif a in il.sw and a in ins:
                     if a in s.swf: f,nat=s.swf.pop(a)
-                    else: f,nat=plan(a,il.swc[a]),None
+                    else: f,nat=plan(a,il.swc[a]),None; s.unchk.add(a)      # (in a loop turned round, the range check is a branch of its own)
                     if nat is None:
                         try: nat=s.target(ins[a],o)
                         except NotJudged: nat=None
@@ -1327,6 +1330,10 @@ def nans(m,n):
         x,y=(int.from_bytes(bytes(z.w[p+q][0] for q in range(4)),'little') for z in(m,n))
         if x!=y and all(v&0x7f800000==0x7f800000 and v&0x7fffff for v in(x,y)): return True
     return False
+def quiet(a,b):
+    """are these 4 bytes one NaN, on one side quieted (a float copied through the x87 stack: bit 22 set)?"""
+    v,w=(int.from_bytes(bytes(z),'little') for z in(a,b))
+    return v|1<<22==w|1<<22 and v&0x7f800000==0x7f800000 and v&0x7fffff!=0
 def close(a,b,inexact):
     """may two floats compare the other way for a rounding? Not when they are equal, or apart"""
     return a!=b and near(a,b) or a==b and inexact
@@ -1373,7 +1380,9 @@ def compare(ea,ei,mem,done):
                     continue
                 if y=='mem':
                     by,kn=by; n=(len(by)+3)//4; ck=a[6][4*(len(a[5])-len(st)):]; x=b''.join(struct.pack('<I',q) for q in st[:n])[:len(by)]; st=st[n:]
-                    if any(p!=q and h and c for p,q,h,c in zip(x,by,kn,ck)): raise Wrong('argument','by-value struct at %x'%a[1])
+                    of=[q for q in range(min(len(x),len(by),len(kn),len(ck))) if x[q]!=by[q] and kn[q] and ck[q]]
+                    if of and all(quiet(x[q&~3:(q&~3)+4],by[q&~3:(q&~3)+4]) for q in of): raise NotJudged('the bits of a NaN read as a number')
+                    if of: raise Wrong('argument','by-value struct at %x'%a[1])
                     continue
                 kind,sz,_=TY.get(y,('i',4,0))
                 if j<len(rg) and rg[j]=='-': continue                       # (a __fastcall's register that the callee does not read)
@@ -1491,6 +1500,8 @@ def check(o,asm,seeds=SEEDS):
                 # a branch the plan forced took a loop off the end of a local array, into a variable the IL has in a temporary
                 nj['a local array read outside its bounds']+=1; continue
             if (m1.wild or m2.wild) and nans(m1,m2): nj['the bits of a NaN read as a number']+=1; continue
+            if not natural and e.msg.startswith('the case taken at ') and int(e.msg[18:],16) in asm.unchk:      # (a forced range check)
+                nj['a switch past its table']+=1; continue
             wrong=(e.kind,e.msg+(' (wild)' if m1.wild or m2.wild else ''),seed); break
         except NotJudged as e: nj[re.sub(r'[0-9a-f]{6,8}','X',str(e))]+=1
         except (RecursionError,struct.error,OverflowError,KeyError,TypeError,ValueError,ZeroDivisionError,UcError) as e:
