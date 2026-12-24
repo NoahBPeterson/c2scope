@@ -4433,6 +4433,7 @@ class Lifter:
                             if os.environ.get("L2C_ECXFIRST", "1") == "1" and self.ecx_first(k):
                                 note = (note + " ecxfirst=1").strip()
                         elif args and ((ops[0].type != X.X86_OP_IMM and self.pop_of(k)) or (
+                                pops is None and conv_ is None and ops[0].type != X.X86_OP_IMM and top is not None and esp_after == top > esp) or (
                                 conv_[0] == "pops" if conv_ is not None else ((not self.caller_cleans(k) and not (
                                 tgt.type == X.X86_OP_IMM and self.callee_pop(tgt.imm & 0xFFFFFFFF) == 0) and not (   # (its own `ret` pops nothing)
                                 esp_after == esp and not self.od_ret and self.all_caller_popped(k, 4 * len(args))))

@@ -435,32 +435,75 @@ def leaves(img, il):
     return [l for l in il if l != "I 0 OPNONE"]
 
 
-def read_after(lf, il, a, n, body):
-    """Is the frame slot n read after the instruction at a: on a way through the body's code, or in a handler (the lines
-    from `body` on)?"""
-    if any(re.search(r"(?<![\w])%s:" % n, l.split(" <- ", 1)[-1]) for l in il[body:]):
-        return True
-    off = int(n[2:]) if n[1] == "a" else -int(n[2:])
-    k = next(k for k, i in enumerate(lf.ins) if i.address == a)
-    b = next(b for b, ks in enumerate(lf.bl) if k in ks)
-    seen, todo = set(), [(b, k + 1)]
+def runs(eh, tab, state):
+    """the handlers and funclets that can run when an exception passes in `state` (None: any state): {address}"""
+    states, tries = eh["states"], tab["tries"] if tab else ()
+    out, seen, todo = set(), set(), [state] if state is not None else list(range(len(states)))
     while todo:
-        b, k = todo.pop()
+        q = todo.pop()
+        if q in seen or not 0 <= q < len(states):
+            continue
+        seen.add(q)
+        if states[q].get("at"):
+            out.add(states[q]["at"])
+        todo.append(states[q]["to"])
+        for t in tries:
+            if t["low"] <= q <= t["high"]:
+                out |= {c["handler"] for c in t["catches"]}
+                todo += range(t["high"] + 1, t["catch_high"] + 1)
+    return out
+
+
+def read_after(lf, il, x, a, n, body):
+    """Is the frame slot n read after the instruction at a: on a way through the body's code, or in a handler or funclet
+    (the lines from `body` on) that can run before the slot is written again?"""
+    rd = re.compile(r"(?<![\w])%s:" % n)
+    part, reads = None, set()
+    for l in il[body:]:
+        if re.search(r" OPEH(CATCH|UNWIND) ", l):
+            part = int(l.split()[1], 16)
+        elif rd.search(l.split(" <- ", 1)[-1]):
+            reads.add(part)
+    sets = {}                                             # state stores in the body: address -> state (None: not known)
+    for l in il[:body]:
+        m = re.match(r"I (\w+) OPEHSTATE 0 0 \| <- (\S+):", l)
+        if m:
+            sets[int(m[1], 16)] = int(m[2]) if re.match(r"-?\d+$", m[2]) else None
+    back = x.resumes
+    off = int(n[2:]) if n[1] == "a" else -int(n[2:])
+    first = next(k for k, i in enumerate(lf.ins) if i.address == a)
+    # (block, state, does the slot hold esp) from the entry on
+    seen, todo = set(), [(0, -1, False)] + [(lf.bstart[r], None, False) for r in lf.resumes if r in lf.bstart]
+    while todo:
+        b, st, held = todo.pop()
         for q in lf.bl[b]:
-            if q < k or q not in lf.at:
-                continue
-            i, (esp, ebp) = lf.ins[q], lf.at[q]
-            hit = [o for o in i.operands if o.type == 3 and o.mem.base and not o.mem.index and {"esp": esp, "ebp": ebp}.get(
-                lf.md.reg_name(o.mem.base), 1 << 30) + o.mem.disp == off] if ebp is not None or i.op_str.count("[esp") else []
-            if hit and (i.mnemonic != "mov" or i.operands[1].type == 3):
-                return True
-            if hit:
-                break
-        else:
-            for t in lf.succ[b]:
-                if t not in seen:
-                    seen.add(t)
-                    todo.append((t, -1))
+            i = lf.ins[q]
+            if held:
+                if i.mnemonic == "call":
+                    can = runs(lf.eh, x.tab, st)
+                    if can & reads:
+                        return True
+                    for r in {lf.bstart[r] for h in can for r in back.get(h, ()) if r in lf.bstart}:
+                        if (r, None, True) not in seen:
+                            seen.add((r, None, True))
+                            todo.append((r, None, True))
+                if q in lf.at:
+                    esp, ebp = lf.at[q]
+                    base = {"esp": esp, "ebp": ebp if ebp is not None else 1 << 30}
+                    hit = any(o.type == 3 and o.mem.base and not o.mem.index and
+                              base.get(lf.md.reg_name(o.mem.base), 1 << 30) + o.mem.disp == off for o in i.operands)
+                    if hit and (i.mnemonic != "mov" or i.operands[1].type == 3):
+                        return True
+                    if hit and q != first:
+                        held = False
+            if q == first:
+                held = True
+            if i.address in sets:
+                st = sets[i.address]
+        for t in lf.succ[b]:
+            if (t, st, held) not in seen:
+                seen.add((t, st, held))
+                todo.append((t, st, held))
     return False
 
 
@@ -514,7 +557,7 @@ def finish(lf, il, x, reg, od):
         # `mov [slot], esp`: cl notes where it builds an object passed by value. No code reads it unless the constructor
         # is one whose cleanup it writes out
         n = re.search(r"\| (_[al]\d+):", il[k])[1]
-        if read_after(lf, il, int(il[k].split()[1], 16), n, len(il) - len(out)):
+        if read_after(lf, il, x, int(il[k].split()[1], 16), n, len(il) - len(out)):
             raise Unsupported("EH: the stack pointer kept in the frame is read")
         il[k] = "I 0 OPNONE"
     return [l for l in il if l != "I 0 OPNONE"]
