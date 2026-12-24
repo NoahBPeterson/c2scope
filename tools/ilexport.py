@@ -70,7 +70,7 @@ def one(v):
     o['throws']=[i.address for i in lf.code if i.mnemonic=='call' and i.operands[0].type==2 and lf.throws(i.operands[0].imm&0xffffffff)]
     import ehtables
     end_={q.ins[k].address for q in [lf]+parts for k in q.flow_end if q.ins[k].mnemonic=='call'} if getattr(lf,'eh',None) else set()
-    o['noret']=sorted({i.address for i in code if (i.address in end_ or i.mnemonic=='call' and i.operands[0].type==2 and ehtables.no_return(img,i.operands[0].imm&0xffffffff))}-set(o['throws']))
+    o['noret']=sorted({i.address for i in code if (i.address in end_ or i.mnemonic=='call' and i.operands[0].type==2 and ehtables.no_return(img,i.operands[0].imm&0xffffffff))}|{int(l.split()[1],16) for l in il if ' OPCALL ' in l and ' noreturn=1' in l}-set(o['throws']))
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
     if getattr(lf,'xmm_ret',False): o['xret']=1
     x=xmmregs.takes(img,va) if lf.xmm_on() and not o['od'] else {}
@@ -103,7 +103,7 @@ def helpers(lf,il):
     ops=[l.split(None,3) for l in il if l[:2]=='I ']; calls={x[1] for x in ops if x[2]=='OPCALL'}
     wide={x[1] for x in ops if x[2] not in('OPCALL','OPARG','OPASSIGN') and re.search(r'\| \S+:[12]008 <-',x[3])}-calls
     h+=[i.address for i in lf.code if i.mnemonic=='call' and '%x'%i.address in wide]
-    return h+[i.address for i in lf.code if i.mnemonic=='call' and i.operands[0].type==X.X86_OP_IMM and lf.is_ftol(i.operands[0].imm&0xffffffff)]
+    return h+[i.address for i in lf.code if i.mnemonic in('call','jmp') and i.operands[0].type==X.X86_OP_IMM and lf.is_ftol(i.operands[0].imm&0xffffffff)]
 if __name__=='__main__':
     V=open(sys.argv[1]).read().split(); J=int(sys.argv[3]) if len(sys.argv)>3 else 3
     init('15.00'); b={}

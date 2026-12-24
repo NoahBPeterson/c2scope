@@ -200,7 +200,7 @@ class Facts:
             if m == "mov" and reg(ops[1]) == reg(ops[0]) or m == "lea" and name(ops[1].mem.base or 0) == reg(ops[0]) and \
                     not ops[1].mem.index and not ops[1].mem.disp:
                 rd, wt = set(), set()
-        if m == "push" and reg(ops[0]):
+        if m == "push" and reg(ops[0]) or m in ("pushal", "popal"):
             rd = set()
         if m == "mov" and reg(ops[1]) and slot(ops[0]) is not None:
             k = next(iter(self.img.insns(i.address + i.size, 16)), None)
@@ -262,6 +262,10 @@ class Facts:
         elif m == "ret":
             return [], (esp, ebp, frozenset(mod), frozenset(wr), frozenset(), fp), ops[0].imm if ops else 0, words, regs, low
         elif m in ("pushal", "pushfd", "popfd", "popal", "enter"):
+            if m == "pushal":
+                sav[1 << 30] = tuple(sorted(mod))
+            elif m == "popal" and (1 << 30) in sav:              # (as they were at the pushal)
+                mod = set(sav.pop(1 << 30))
             esp = plus(esp, {"pushfd": -4, "popfd": 4, "pushal": -32, "popal": 32}.get(m, 0)) if m != "enter" else LOST
         elif m in ("call", "jmp") and ops[0].type != X.X86_OP_IMM:
             if m == "jmp":

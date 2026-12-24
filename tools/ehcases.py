@@ -93,6 +93,7 @@ def fill():
     c("double", "int T(int a, int b) { int r = b; try { r = may(a); } catch (double d) { r = (int)(d + 0.5); } return r; }")
     c("short", "int T(int a, int b) { int r = b; try { r = may(a); } catch (short d) { r = d; } return r; }")
     c("volatile", "int T(int a, int b) { int r = b; try { r = may(a); } catch (volatile int& d) { r = d; } return r; }")
+    c("a frame of more than a page", "int T(int a, int b) { O o(a); int big[2000]; big[b & 7] = may(a); ev(3); big[(b & 7) + 8] = may(b); return big[b & 7] + big[(b & 7) + 8] + o.get(1); }")
     c = lambda n, t: case("several handlers", n, t)
     c("int, class, all", "int T(int a, int b) { int r = b; try { r = may(a); r += may(b); } catch (int e) { r = e; } catch (B0& e) { r = e.code + 1; } "
       "catch (...) { r = -1; ev(8); } return r; }")
@@ -161,6 +162,7 @@ def fill():
     c("__except, in a loop", "int T(int a, int b) { int r = 0; for (int i = 0; i < 3; i++) { __try { r += may(a + i); } __except (1) { r += b; if (b > 3) break; } } return r; }")
     c("__finally", "int T(int a, int b) { int r = b; __try { r = may(a); g0 = r; } __finally { ev(b); g1 = a; } return r; }")
     c("__finally, that calls", "int T(int a, int b) { int r = 1; ev(a); __try { r += may(a); if (r > 4) r += may(b); } __finally { ev(r); cnt(b); g1 += 2; } return r + a; }")
+    c("__finally, that branches", "int T(int a, int b) { int r = b; __try { r = may(a); } __finally { if (g0 > a) cnt(b); } return r; }")
     c("__finally in __except", "int T(int a, int b) { int r = 0; __try { __try { r = may(a); } __finally { ev(8); } r += may(b); } __except (1) { r = 7; } return r; }")
     c("__except in __finally", "int T(int a, int b) { int r = 0; __try { __try { r = may(a); } __except (a < 4) { r = 3; } r += may(b); } __finally { g0 = r; ev(r); } return r; }")
     c("__except twice", "int T(int a, int b) { int r = 0; __try { r = may(a); } __except (1) { r = 3; } ev(r); __try { r += may(b); } __except (b > 2) { r += 4; } return r; }")

@@ -89,7 +89,9 @@ def _code(img, va):
             rd, wr = access(i)
             rows[a] = (i.mnemonic, rd, wr, nx, t)
         plain = whole and not calls and not any(r[1] or r[2] or r[4] for r in rows.values())
-        memo[va] = ({} if plain else rows, whole)             # (most functions touch none)
+        got = {} if plain else rows, whole                    # (most functions touch none)
+        callregs.bounded(img, "_xmm_code", 1500)[va] = got
+        return got
     return memo[va]
 
 

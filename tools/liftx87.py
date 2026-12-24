@@ -256,6 +256,17 @@ def build_cases():
         "mov [esi+40], eax|mov [esi], eax|L:|fstp dword ptr [esi+32]|pop esi")
     asm("results of calls in two arms", "push esi|mov esi, edx|push esi|test eax, eax|jl L|call h_dbl|jmp M|L:|mov eax, [esi+8]|mov [esp], eax|"
         "call h_half|M:|add esp, 4|fstp dword ptr [esi+32]|pop esi")
+    # (of functions of the two games: 011155b0, 011211a0, 00457b40, 00ea3b50)
+    asm("a value over a store through another pointer to it", "push esi|lea esi, [edx+4]|fld dword ptr [edx+4]|mov dword ptr [esi], eax|fstp dword ptr [edx+32]|"
+        "fild dword ptr [edx+4]|fstp dword ptr [edx+36]|pop esi")
+    asm("a value over an integer store through a computed address", "lea eax, [edx+ecx*0+8]|fld dword ptr [edx+8]|fld dword ptr [edx]|mov dword ptr [eax], 40400000h|faddp st(1), st(0)|"
+        "fstp dword ptr [edx+32]")
+    asm("a compare's lahf left in eax on one way out", "movss xmm0, dword ptr [edx]|test ecx, 1|je L|mov eax, [edx+8]|mov [edx+32], eax|ucomiss xmm0, dword ptr [edx+4]|lahf|"
+        "test ah, 44h|jnp L|mov eax, [edx+12]|mov [edx+36], eax|L:")
+    asm("a compare's operand, another test after the join", "push esi|test eax, eax|fld1|jl L|fstp st(0)|mov ecx, edx|fld dword ptr [ecx+4]|fcom dword ptr [edx]|fnstsw ax|test ah, 5|"
+        "jp L|fstp st(0)|fldz|L:|fstp dword ptr [edx+32]|test byte ptr [edx+8], 16|mov esi, 3|mov [edx+36], esi|je M|mov dword ptr [edx+40], 7|M:|pop esi")
+    asm("a store on one way out, the compare's word in eax on the other", "fld dword ptr [edx]|fcomp dword ptr [edx+4]|fnstsw ax|test ah, 41h|je L|mov eax, [edx+8]|mov [edx+32], eax|L:|"
+        "mov dword ptr [edx+36], 1")
 
 
 build_cases()
