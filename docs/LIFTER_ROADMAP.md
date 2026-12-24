@@ -50,7 +50,7 @@ answer). First answer only, before -> after:
 | Functions | Before | After |
 |---|---|---|
 | 1,198 with known source | 878 | **894** |
-| 1,000 hard ones (no match in an earlier round) | 288 | **389** |
+| 1,000 hard ones (drawn from those the lifter had been missing) | 288 | **389** |
 | 1,500 more hard ones | 432 | **524** |
 
 | Rules (docs/c2/lift2il.md) | What they write as the source had it | Alone, of the 1,000 |
@@ -65,6 +65,37 @@ answer). First answer only, before -> after:
 With the search the 1,500 gave 880 (58.7%) before these rules were merged. 1,090 functions the rules changed were run beside
 the original: every exact match among them agrees. The rules' own errors found that way are fixed, except where only the
 bytes of an empty object differ.
+
+**Fifth round, 2026-12-24** (short; stopped before its agents were done). First answer only:
+
+| Functions | Before | After |
+|---|---|---|
+| 1,198 with known source | 894 | **896** |
+| 1,000 hard ones | 389 | **394** |
+| 1,500 more hard ones | 524 | **538** |
+
+24 gained, 3 lost (00577b20, 00badf20, 00fef140, all by `rejoin.py`). New: `rejoin.py` (jumps sent past a test whose answer was known),
+`loopturn.py` and `loopcall.py` (loops with several ways out), `basearg.py` (an object passed as its second base class),
+`fpool.py` / `fltform.py` (float constants and grouping), `valplace.py` (vector components, stepped pointers).
+
+**Where the three steps stand** (one game's functions, stock compiler, no inline assembly in the counts):
+
+| Step | Share of real functions |
+|---|---|
+| machine code -> IL that behaves the same, all functions of two games | 99.9% of 88,870 and 98.2% of 3,951 |
+| -> C++ that behaves the same, a sample of 8,000 and the 272 biggest | about 99.8% |
+| -> C++ with the same bytes, by size, first answer / full search | up to 64 bytes 96 / 98%, 128: 68 / 82%, 256: 41 / 67%, 512: 22 / 36%, 1,024: 9 / 18%, 2,048: 3 / 7% |
+
+The last row counts functions already solved by hand and unsolved ones alike: of the unsolved ones between 8 and 455 bytes the full
+search matched 11 to 15% without inline assembly (2,700 functions, in three groups by size).
+
+**What the next round should start with**
+- The control flow is not the cause of about half of the misses that end in a `goto`: 353 of 887 loop misses already have the original's
+  control flow. Values and registers have to be right in the same version.
+- Rank versions by `regionjoin.cost` (differing instructions, those that differ without registers three times): the version nearest
+  to the later match stood at place 0.12 of the list, against 0.17 by `ins` and 0.21 by bdiff. `second.rank` and `best` in
+  lbench still use the weaker ones.
+- Families: sorts, list and hash-table walks, erase; a constructor that takes a source object and not its loaded values.
 
 The second line of the 2026-12-17 table is what decompiling a binary gets, since the original bytes are there to check against (3 of the 298 hold
 inline assembly, 4 a `goto`). 649 of its misses ran out of time. Measure with `work/passwalk/measure.sh TAG small first all`.
