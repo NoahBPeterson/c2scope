@@ -2062,6 +2062,9 @@ class Lifter:
                 return False
             if "esp" not in o:
                 continue
+            q = re.match(r"\w+, (?:byte|word|dword|qword) ptr \[esp \+ (\w+)\]$", o)
+            if q and m != "lea" and int(q[1], 0) >= at + 4:  # (another word read meanwhile: `mov ecx, [esp+0x82c]`, Spore 00e69000)
+                continue
             q = re.match(r"(dword|qword) ptr \[esp(?: \+ (\w+))?\](?:, ([^\[]*))?$", o)
             if not q or "esp" in (q.group(3) or "") or x.operands[0].mem.index:
                 return False

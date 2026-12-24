@@ -285,7 +285,7 @@ def _side(image):
             if K.FLO <= a < K.ESP0:
                 s.uninit.append(a)
                 return UNSET
-            if s.orig and frame(a) and a >= K.ESP0 + 0x104:       # (a made-up count led far past the frame and the arguments: its
+            if s.orig and frame(a) and a >= s.side.above:       # (a made-up count led far past the frame and the arguments: its
                 s.wild = True                                     # callers' words, which lie elsewhere under the C++'s frame)
             if not frame(a):
                 for k in range(g, 0, -1):
@@ -593,6 +593,8 @@ def _side(image):
             if a == 0 and s.what(s.cur) == "fs":
                 s.fs0 = v & M32
                 return
+            if a < 0x1000 and s.m.orig and s.m.null_at is None and s.what(s.cur) != "fs":
+                s.m.null_at = len(s.ev)
             b = (v & ((1 << 8 * n) - 1)).to_bytes(n, "little")
             if s.orig.base <= a < s.orig.base + s.orig.size and not s.writable(a):      # a stray pointer into the code
                 s.m.wild = True
@@ -631,6 +633,7 @@ def _side(image):
             s.pairs, s.ticks, s.seed, s.plain, s.fs0, s.wpc, s.inf, s.gone = [], 0, seed, set(), M32, {}, False, set()
             for a, n in s.dirty:
                 uc.mem_write(a, bytes(s.orig.mem[a - s.orig.base:a - s.orig.base + n]))
+                uc.ctl_remove_cache(a & ~15, (a & ~15) + 32)   # (or the changed code goes on being run)
             s.dirty = []
             if s.edges is not None:
                 s.edges = set()
@@ -726,11 +729,15 @@ def _side(image):
                     mem.g += 1
                     for j, q, _w in ptr:                      # what the callee stores through a frame address
                         s.esc.append((q, (c["key"], j), len(ev)))
-                        # (where the object lies in the original's frame: the C++ may have it at a better address)
-                        odd = s.odd_of.get((len(ev), j), q & 3) if s.blob else s.odd.setdefault((len(ev), j), q & 3)
+                        # (where the object lies in the original's frame: the C++ may have it at a better address,
+                        # and what is behind it: the same words are filled)
+                        odd, mine = s.odd_of.get((len(ev), j)) or (q & 3, None) if s.blob else (q & 3, set())
+                        s.odd[len(ev), j] = odd, mine
                         for o in FILL.get((c["key"], j), {0}):
-                            if o and (odd or any(q < p <= q + o for p, _k, _n in s.esc)):
+                            if o and (odd or any(q < p <= q + o for p, _k, _n in s.esc)) if mine is None or not s.blob else o not in mine:
                                 continue                      # (another object begins before it: not this one's any more)
+                            if not s.blob:
+                                mine.add(o)
                             # (up to the next dword: at an odd address stands a char or a short, and its neighbour is another's)
                             for z, x in enumerate(struct.pack("<I", mem.left(mem.g, j, o))[:4 - (odd + o & 3)]):
                                 mem.w[q + o + z] = (x, mem.g)
@@ -1106,6 +1113,9 @@ def _side(image):
             s.rets = {x["a"]: x for x in s.il.L if x["op"] == "OPRET"}
             s.void = bool(re.search(r"@@(?:Y[AGI]|[A-Z][AB][EAGI])X", name))
             s.name = name
+            # where the words of the function's callers begin: past the arguments it names (further, when it takes their address)
+            args = [(int(m[1]), "s0=&" in l) for l in o["il"] for m in re.finditer(r"\b_a(\d+):", l)]
+            s.above = K.ESP0 + (0x104 if any(z for _a, z in args) else 12 + max([z for z, _a in args] or [0]))
 
         def call(s, key):
             c = s.cache.get(key)
@@ -1296,6 +1306,7 @@ def _side(image):
                     calls.clear()
                     mA, mB = Mem(s.img, seed, ov, A), Mem(s.img, seed, ov, B)
                     mA.orig = True
+                    A.above = O.above
                     doneA[0] = False
                     A.told = set()
                     doneA[0] = run(A, O.lo, O.hi, seed, mA, ownA, siteA)

@@ -329,6 +329,9 @@ check("il2c_lift: a register that is an int here and half of 64 bits there is tw
     "I 1 OPCALL 0 0 | t5:1004 <- f:1004", "I 1 OPASSIGN 0 0 | t58888:1008 <- t5:1004", "I 2 OPCALL 0 0 | t58888:1008 <- g:1004",
     "I 2 OPASSIGN 0 0 | t5:1004 <- t58888:1008", "I 3 OPCMP 0 0 | t6:9000 <- t58888:1008 t7:1008"])
 
+check("il2c_lift: a byte tested of a callee declared int is a byte", _l2.byte_calls(
+    "int __cdecl FUN_00401000(...);\nbool __cdecl FUN_00402000(...);\nt = (bool)FUN_00401000(1) || (bool)FUN_00402000(2);\n"),
+    "int __cdecl FUN_00401000(...);\nbool __cdecl FUN_00402000(...);\nt = (unsigned char)FUN_00401000(1) || (bool)FUN_00402000(2);\n")
 check("il2c_lift: a C unit has no declaration in a for", _l2.c_loops("{ for (unsigned int il2c_n = (a); il2c_n; --il2c_n) x; }", "/O2 /TC"),
       "{ unsigned int il2c_n = (a); for (; il2c_n; --il2c_n) x; }")
 check("il2c_lift: no initialised declaration stands between cases", _l2.case_decls(

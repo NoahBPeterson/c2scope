@@ -4632,8 +4632,8 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         text, lf = unit_fit(img, va, size, mask, flags, partial, od)
         for at in ("goto_variants", "alt_variants"):
             if getattr(lf, at, None):
-                setattr(lf, at, [(n, c_loops(case_decls(v), flags)) for n, v in getattr(lf, at)])
-        return c_loops(case_decls(text), flags), lf
+                setattr(lf, at, [(n, c_loops(case_decls(byte_calls(v)), flags)) for n, v in getattr(lf, at)])
+        return c_loops(case_decls(byte_calls(text)), flags), lf
     except Exception as ex:
         if type(ex).__name__ != "Unsupported" or partial or _GENERAL[0] or _SECOND[0] or hasattr(ex, "parent") or \
                 os.environ.get("L2C_EHWRITE", "1") != "1" or not eh_function(img, va, size):
@@ -4695,7 +4695,7 @@ def runnable(img, va, size, mask=None, flags=None, od=None, form=None):
             why = "%s: %s" % (type(ex).__name__, ex)
             continue
         lf.form, lf.form_why = f, why
-        return c_loops(one_object(text), flags), lf
+        return c_loops(byte_calls(one_object(text)), flags), lf
 
 
 _BLOCK = re.compile(r"\bmem(?:cpy|set|move)\(\((?:const )?void\*\)\((\w+|\(int\)g_\w+)\), "
@@ -7964,6 +7964,14 @@ def bool_vars(text):
         else:
             head = re.sub(r"(?m)^((?:extern \"C\" )?)int( __\w+ %s\()" % fn, r"\1bool\2", head)
     return head + body
+
+
+def byte_calls(t):
+    """`(bool)f(x)` of a callee declared int (another call of it wants the int) tests all of eax, where the code tests al"""
+    for f in set(re.findall(r"\(bool\)(FUN_[0-9a-f]{8})\(", t)):
+        if re.search(r"(?m)^(?:extern \"C\" )?int (?:__\w+ )?%s\(" % f, t):
+            t = t.replace("(bool)%s(" % f, "(unsigned char)%s(" % f)
+    return t
 
 
 def c_loops(t, flags):
