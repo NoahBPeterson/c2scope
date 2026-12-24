@@ -12,8 +12,8 @@
   writes(img, va, r)     does a call of the function change register r? True / False / None when that cannot be seen. A call
                          through a pointer or an import changes eax, ecx and edx: cl knows no better.
 
-What is no read: a save (_saves), `push ecx` (a dword of room: lift2il's callee_ecx
-judges those), `xor r, r`, `or r, -1`, the fillers `mov edi, edi` and `lea ebx, [ebx]`, and the upper bytes a byte write
+What is no read: a save (_saves), a `push ecx` that makes room (_ecx_passed; one in front of the first branch counts as
+that: lift2il's callee_ecx judges those), `xor r, r`, `or r, -1`, the fillers `mov edi, edi` and `lea ebx, [ebx]`, and the upper bytes a byte write
 leaves in place (`mov al, [p]; push eax` pushes a byte). An indirect call or jump reads nothing here: its target is
 not known."""
 import re
@@ -129,16 +129,45 @@ def _saves(img, code):
     return out
 
 
+def _ecx_passed(code, va):
+    """The places of `push ecx` that push ecx's value: behind the function's first branch or call (in front of it one makes
+    room for a local), with nothing stored to that dword before the next call (`push ecx; fstp dword ptr [esp]`)."""
+    first, a = set(), va
+    while a in code and a not in first:
+        first.add(a)
+        i, nx, _far = code[a]
+        a = nx[0] if len(nx) == 1 and i.mnemonic != "call" else None
+    out = set()
+    for a, (i, nx, _far) in code.items():
+        if i.mnemonic == "push" and i.op_str == "ecx" and a not in first:
+            n, room = nx[0] if nx else None, False
+            for _ in range(8):
+                j = code.get(n)
+                if j is None or j[0].mnemonic in ("push", "pop", "call", "ret") or j[0].mnemonic[0] == "j":
+                    break
+                room = room or bool(re.match(r"\w+ ptr \[esp\]", j[0].op_str)) and j[0].mnemonic not in ("cmp", "test", "fld")
+                n = j[1][0] if j[1] else None
+            if not room:
+                out.add(a)
+    return out
+
+
 def _effects(img, i, popped):
-    """(units read, units written) by one instruction, but for what a call's or jump's target does"""
+    """(units read, units written) by one instruction, but for what a call's or jump's target does. (Kept with the
+    instruction: not to be changed.)"""
+    if i.mnemonic == "push" and (i.op_str in popped or i.op_str == "ecx"):
+        return frozenset(), frozenset()
+    got = i.__dict__.get("_callregs_effects")
+    if got is None:
+        got = i.__dict__["_callregs_effects"] = tuple(map(frozenset, _effects_of(img, i)))
+    return got
+
+
+def _effects_of(img, i):
     import capstone.x86 as X
     m, ops = i.mnemonic, i.operands
     if m.startswith(("pusha", "popa")):
         return set(), set()
-    if m in ("push", "pop") and ops and ops[0].type == X.X86_OP_REG:
-        r = i.op_str
-        if m == "push" and (r in popped or r == "ecx"):
-            return set(), set()
     if m in ("mov", "lea") and _FILL.match(i.op_str):
         return set(), set()
     rd, wr = i.regs_access()
@@ -170,16 +199,21 @@ def entry_reads(img, va, deep=4):
     cache = img.__dict__.setdefault("_entry_reads", {})
     if va in cache:
         return cache[va]
+    if (va, deep) in cache:
+        return cache[va, deep]
     cache[va] = frozenset()                                   # (a recursive call adds nothing)
     try:
         code, _whole = body(img, va)
     except Exception:
         return cache[va]
     popped = _saves(img, code)
+    pushed = _ecx_passed(code, va)
     gen, kill = {}, {}
     cut = False
     for a, (i, _nx, far) in code.items():
         R, W = _effects(img, i, popped)
+        if a in pushed:
+            R = R | {("ecx", "l")}
         t = far
         if i.mnemonic == "call":
             W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
@@ -203,6 +237,7 @@ def entry_reads(img, va, deep=4):
     got = frozenset(r for r, _h in live.get(va, ()))
     if cut and not got:
         del cache[va]                                         # (asked from nearer it may say more)
+        cache[va, deep] = got
         return got
     cache[va] = got
     return got

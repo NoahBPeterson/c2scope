@@ -1,8 +1,9 @@
 """regcallee.py: direct calls of functions that take arguments in registers no standard convention passes (eax, ebx,
 esi, edi; a static function's own convention, which cl 15.00 makes without /GL when it sees every caller).
 
-lift2il asks takes() at each direct call and passes those registers' values as the first arguments; attach() then puts
-the callee itself, lifted, into the unit as a static function, so cl makes the same convention and the caller loads the
+lift2il asks takes() at each direct call and passes those registers' values as the first arguments: what the callee's own
+code reads (callregs.entry_reads), no C++ needed. attach() then puts the callee itself, lifted to C++ (source(), only
+there: it can take a minute), into the unit as a static function, so cl makes the same convention and the caller loads the
 same registers (Spore 00805290: `mov edi, [esp+8]; push K; call 8051b0`, 8051b0(p, K) with p in edi). Without this the
 argument was dropped. L2C_REGCALLEE=0 turns it off."""
 import os
@@ -10,6 +11,7 @@ import re
 
 REGS = ("eax", "ebx", "esi", "edi")
 _TAKES, _SRC = {}, {}
+_AT = {}                                                  # callee -> (image, size), for source()
 _DEPTH = [0]
 
 
@@ -71,10 +73,24 @@ def takes(img, va):
         return ()
     if not got or len(got) > 3:
         return ()
-    s = source(img, va, size)
-    if s:
-        _TAKES[key] = tuple(s[1])
+    import callregs
+    true = callregs.entry_reads(img, va)
+    _TAKES[key] = tuple(r for r in REGS if r in true)
+    _AT[va] = (img, size)
     return _TAKES[key]
+
+
+def takes_this(img, va):
+    """Does a callee takes() knows read ecx at its entry too?"""
+    import callregs
+    return "ecx" in callregs.entry_reads(img, va)
+
+
+def cpp_of(va):
+    """source() of a callee some lift passed register arguments to; None where it has no such C++."""
+    if va not in _SRC and va in _AT and not _DEPTH[0]:
+        source(_AT[va][0], va, _AT[va][1])
+    return _SRC.get(va)
 
 
 def source(img, va, size):
@@ -151,7 +167,7 @@ def attach(text, last=False, c=False):
     if not on():
         return text
     for va in sorted({int(x, 16) for x in re.findall(r"\bFUN_([0-9a-f]{8})\(", text)}):
-        s = _SRC.get(va)
+        s = cpp_of(va)
         if not s or re.search(r"noinline\) [^\n]*FUN_%08x\(" % va, text):
             continue
         d = re.search(r"(?m)^(?:extern \"C\" )?[\w ]+?(?:__cdecl |__stdcall )?FUN_%08x\(([^;\n]*)\);\n" % va, text)

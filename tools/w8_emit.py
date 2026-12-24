@@ -102,8 +102,29 @@ class Image:
         return None
 
     def insns(self, va, n):
+        """The instructions of the n bytes at va, up to one that does not decode or does not fit. Each is decoded once (a
+        lift reads the same callees again and again)."""
         o = self.off(va)
-        return list(self.md.disasm(self.data[o:o + n], va)) if o is not None else []
+        if o is None:
+            return []
+        known = self.__dict__.setdefault("_decoded", {})
+        if len(known) > 40000:
+            known.clear()
+        out, a, end = [], va, min(va + n, va + len(self.data) - o)
+        while a < end:
+            i = known.get(a)
+            if i is None:
+                got = list(self.md.disasm(self.data[o + a - va:o + min(a + 0x60, end) - va], a))
+                if not got:
+                    break
+                for i in got:
+                    known[i.address] = i
+                i = got[0]
+            elif a + i.size > end:
+                break
+            out.append(i)
+            a += i.size
+        return out
 
 
 def g(va):

@@ -597,7 +597,28 @@ def simd_cases():
     case("double through pshufd", "addpd xmm0, xmm1|pshufd xmm0, xmm0, 4eh|mulpd xmm0, xmm1", pd, zd)
 
 
+def shape_cases():
+    """a few instructions together whose reading went wrong or was refused once"""
+    case("bsf r16,r16", "or cx, 100h|bsf ax, cx")
+    case("bsr r16,r16", "or cx, 100h|bsr ax, cx")
+    case("jcxz", "and ecx, 10003h|mov dword ptr [edx+40], 0|jcxz skip|mov dword ptr [edx+40], 1|skip:")
+    case("al written between fnstsw and test ah", "fld dword ptr [edx]|fcomp dword ptr [edx+4]|fnstsw ax|mov al, byte ptr [edx+8]|"
+         "test ah, 1|mov dword ptr [edx+40], 0|jne skip|mov dword ptr [edx+40], 1|skip:|and eax, 0ffh")
+    case("flags kept across a 64-bit copy", "mov eax, [edx+8]|mov ecx, [edx+12]|cmp dword ptr [edx], 3|mov [edx+40], eax|"
+         "mov [edx+44], ecx|jl skip|mov dword ptr [edx+48], 1|skip:")
+    case("a block only a later jump reaches", "push ebx|mov ebx, eax|jmp L1|L2:|add ebx, ecx|mov [edx+40], ebx|pop ebx|ret|L1:|"
+         "test ecx, ecx|jne L2|mov ebx, 5|jmp L2", out="")
+    case("ebp below the saved one", "push ebx|mov ebx, [ebp+70h]|mov eax, [ebp+74h]|mov [ebp-8], eax|lea ecx, [ebp-8]|"
+         "mov eax, [ecx]|mov [ebx+32], eax|pop ebx|add ebp, 68h|mov esp, ebp|pop ebp", "push ebp|lea ebp, [esp-68h]|sub esp, 80h", "")
+    case("rep movsd onto itself, 8 bytes up", "push esi|push edi|lea esi, [edx+32]|lea edi, [edx+40]|mov ecx, 6|rep movsd|"
+         "pop edi|pop esi", GPR + "|" + OUT, "")
+    p1 = "mov edx, [esp+4]|movups xmm0, [edx]|movups xmm1, [edx+16]"
+    case("the upper half of an unset xmm register", "movhlps xmm2, xmm0|maxps xmm2, xmm1|sqrtps xmm2, xmm2|addss xmm2, xmm1|"
+         "movss dword ptr [edx+32], xmm2", p1, "")
+
+
 build_cases()
+shape_cases()
 
 
 # ---- building, lifting, checking ------------------------------------------------------------------------------------
@@ -678,7 +699,7 @@ LEFT_OUT = [
      "int ret call jmp push pop leave nop npad retf enter"),
     ("inline assembly only: no intrinsic in any cl from 13.00 to 17.00",
      "arpl bound esc les lar lgdt sgdt lldt lmsw ltr sldt smsw str verr verw aaa aad aam aas clc cld cmc daa das lds iret into "
-     "popa pusha stc std wait lss lfs lgs invd clts xlat jcxz loop loopnz loopz rep repnz repz"),
+     "popa pusha stc std wait lss lfs lgs invd clts xlat loop loopnz loopz rep repnz repz"),
     ("__writeeflags / __readeflags are the 32-bit forms, covered as pushfd and popfd", "popf pushf"),
     ("inline assembly only: rep lods", "rep_lods"),
     ("inline assembly only: x87 instructions no C++ makes",

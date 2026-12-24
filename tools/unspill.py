@@ -289,7 +289,7 @@ def run(il, lf):
     ren = {}                                           # web -> its new name
     for x in names:
         ren[find(("entry", x))] = x if x[1] == "a" else None
-    for w in set(at.values()):
+    for w in sorted(set(at.values()), key=lambda w: (w[0] != "entry", w)):     # (in the order of the code)
         if ren.get(w) is None:
             ren[w] = lf.temp().rsplit(":", 1)[0]
     news = {v for v in ren.values() if v and v[0] == "t"}
@@ -332,7 +332,7 @@ def run(il, lf):
             cur -= set(d)
             cur |= set(u)
         if b == 0:                                     # live in from the entry: the parameters
-            for x in ent & cur:
+            for x in sorted(ent & cur):
                 for y in cur:
                     if y != x:
                         inter[x].add(y)

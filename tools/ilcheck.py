@@ -275,9 +275,14 @@ class Run:
         if f in F: return F[f](*map(float,a))
         if f=='iabs': return abs(sx(a[0],4))
         if f in('log','log10','atan','sinh','cosh','tanh','pow','fmod'):
+            if f=='fmod' and a[1] and abs(a[0]/a[1])>2.0**40: raise Stop()      # (the emulator's fprem is off for large quotients)
             try: r=getattr(math,f)(*map(float,a)); return r if f!='fmod' else r or 0.0      # (the emulator's fprem leaves +0 also of a negative value; a processor -0)
             except (ValueError,OverflowError): raise Stop()
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
+        if f in('movsd','movsb'):
+            w=4 if f=='movsd' else 1
+            for q in range(0,s.lim(a[2]*w),w): m.wr((a[0]+q)&M32,m.rd((a[1]+q)&M32,w))
+            return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
         if f=='fill32': m.wr(a[0]&M32,struct.pack('<I',a[1]&M32)*s.lim(a[2])); return a[0]
         if f in('xadd','xchg','dec','inc','cas'):
@@ -369,7 +374,7 @@ class Run:
         if f in X:
             try: r=X[f](*map(float,a))
             except (ValueError,OverflowError): raise Stop()
-            if r!=r or f in('fprem','fprem1') and (a[1]==0 or abs(a[0]/a[1])>2.0**60): raise Stop()
+            if r!=r or f in('fprem','fprem1') and (a[1]==0 or abs(a[0]/a[1])>2.0**40): raise Stop()
             return r
         if f.startswith('mm_'):
             U=lambda b:struct.unpack('<4f',b); P=lambda z:struct.pack('<4f',*[f32(q) for q in z])
@@ -826,7 +831,7 @@ class Asm:
         f=s.uc.reg_read(UC_X86_REG_EFLAGS); C,P,Z,S,O=f&1,f>>2&1,f>>6&1,f>>7&1,f>>11&1
         c=mn[1:]; neg=False
         t={'o':O,'no':not O,'b':C,'ae':not C,'e':Z,'ne':not Z,'be':C or Z,'a':not(C or Z),'s':S,'ns':not S,'p':P,'np':not P,'l':S!=O,'ge':S==O,'le':Z or S!=O,'g':not Z and S==O}
-        if c in('ecxz','cxz'): return s.uc.reg_read(UC_X86_REG_ECX)==0
+        if c in('ecxz','cxz'): return s.uc.reg_read(UC_X86_REG_ECX)&(M32 if c=='ecxz' else 0xffff)==0
         return bool(t[c])
     def state(s):
         u=s.uc; t=u.reg_read(UC_X86_REG_FPSW)>>11&7

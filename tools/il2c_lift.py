@@ -905,6 +905,15 @@ class LiftEmitter(il2c.Emitter):
             argv = [self.rvalue(a, L) for a in srcs[1:]]
             self.needs_string = True
             return "memcpy((void*)(%s), (const void*)(%s), (unsigned int)(%s));" % tuple(argv)
+        mr = re.match(r"^\?__lift_movs([bd])@@YAXXZ$", tgt)
+        if mr:                                   # a copy onto itself, further up: the string instruction repeats a pattern
+            ty = "unsigned char" if mr.group(1) == "b" else "unsigned long"
+            e = [self.rvalue(a, L) for a in srcs[1:]]
+            if cl_major() < 14:
+                return "{ %s* il2c_p = (%s*)(%s); %s* il2c_q = (%s*)(%s); for (unsigned int il2c_n = (unsigned int)(%s); " \
+                       "il2c_n; --il2c_n) *il2c_p++ = *il2c_q++; }" % (ty, ty, e[0], ty, ty, e[1], e[2])
+            self.intrin.add("__movs" + mr.group(1))
+            return "__movs%s((%s*)(%s), (%s const*)(%s), (unsigned int)(%s));" % (mr.group(1), ty, e[0], ty, e[1], e[2])
         mr = re.match(r"^\?__lift_rot([lr])@@YAXXZ$", tgt)
         if mr:                                   # lift2il's rol / ror by a constant: the rotate intrinsics
             fn = "_rot" + mr.group(1)
@@ -4199,6 +4208,9 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if any(a_ != b_ for (_n, a_), (_m, b_) in zip(at_, vs)):
         vs = [x for (n_, t_), (_n, a_) in zip(vs, at_) for x in (
             [(n_, a_)] + ([(n_ + "+reglast", regcallee.attach(t_, True, asc_))] if a_ != t_ and regcallee.attach(t_, True, asc_) != a_ else []))]
+    for f_, rs_ in getattr(lf, "reg_callees", {}).items():
+        if regcallee.on() and not regcallee.cpp_of(f_):
+            lf.custom_calls.setdefault(f_, rs_)     # (no C++ for it: a stand-in, as for any other)
     if getattr(lf, "custom_calls", None):
         import copyfix2                         # callees with registers of their own: static stand-ins
         vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
@@ -6981,6 +6993,10 @@ INTRIN = {
                        "#pragma intrinsic(_BitScanForward)",
     "_BitScanReverse": 'extern "C" unsigned char __cdecl _BitScanReverse(unsigned long*, unsigned long);\n'
                        "#pragma intrinsic(_BitScanReverse)",
+    "__movsd": 'extern "C" void __cdecl __movsd(unsigned long*, unsigned long const*, unsigned int);\n'
+               "#pragma intrinsic(__movsd)",
+    "__movsb": 'extern "C" void __cdecl __movsb(unsigned char*, unsigned char const*, unsigned int);\n'
+               "#pragma intrinsic(__movsb)",
     "_InterlockedExchangeAdd": 'extern "C" long __cdecl _InterlockedExchangeAdd(long volatile*, long);\n'
                                "#pragma intrinsic(_InterlockedExchangeAdd)",
     "_InterlockedExchange": 'extern "C" long __cdecl _InterlockedExchange(long volatile*, long);\n'
