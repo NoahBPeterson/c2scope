@@ -9,6 +9,7 @@ everything else must be the algorithm's. Values are vecinsert.Eval's. rewrite(te
 import os
 import textre as re
 
+import argref
 import branchform
 import degoto
 import vecinsert
@@ -559,6 +560,11 @@ class Write:
             get = "const int p = (int)%s;" % al
             if p.free is not None:                                       # (an allocator that keeps the nodes it got back)
                 m = "*(int*)((char*)self + %d)" % p.free
+                rest = al[al.index("(") + 1:]
+                first = rest[slice(*argref._split(rest)[0])]             # (the size is the parameter of `operator new`)
+                if "self" in first:
+                    out.append("static __forceinline int il2c_alloc(int z) { return (int)%s; }" % al.replace(first, "z", 1))
+                    al = "il2c_alloc(%s)" % first
                 out.append("static __forceinline int il2c_get(D_%s* self) { int p = %s; if (p) %s = *(int*)p; else p = (int)%s; return p; }" % (va, m, m, al))
                 get = "const int p = il2c_get(self);"
             out.append("static __forceinline int il2c_node(%sint o) { %s il2c_new(p, o); *(int*)(p + %d) = 0; return p; }" %
