@@ -49,7 +49,6 @@ KNOWN["a vector passed in xmm0"] = "refused: vector arguments are not supported"
 KNOWN["a conditional jump out of the function"] = "refused on purpose: the function list has cut one function in two"
 KNOWN_CPP = {k + " / " + r: KNOWN[k] for k in ("result xmm0 (a private convention)", "second result in ecx") for r in "ce"}
 KNOWN_CPP["a vector passed in xmm0 / c"] = KNOWN["a vector passed in xmm0"]
-KNOWN_CPP["/O1: a float result minus the double of it / e"] = "its caller keeps ecx over the call: cl saw that the function does not write it"
 OWN = "registers no convention of C++ passes (the unit has a stand-in for the call, or a local for the register)"
 _G = [""]
 IN, UP = "push esi|mov esi, [esp+8]", "pop esi|ret"
@@ -970,6 +969,20 @@ def _unit(job):
         return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:100])
 
 
+KEPT = "a caller keeps ecx or edx over the call: cl saw that the function leaves it alone, and its C++ need not"
+
+
+def _kept(img, at, role):
+    """Does one of the case's functions read ecx or edx after a call of this one, which does not write it?"""
+    import callregs
+    for r, va in at.items():
+        for a, (i, _nx, _far) in callregs.body(img, va)[0].items():
+            if i.mnemonic == "call" and i.operands[0].type == 2 and i.operands[0].imm & 0xFFFFFFFF == at[role] and any(
+                    callregs.writes(img, at[role], x) is False and x in callregs.entry_reads(img, a + i.size) for x in ("ecx", "edx")):
+                return True
+    return False
+
+
 def _own(img, lf):
     """Does the function, or one it calls, take arguments no calling convention of C++ can say: another register than ecx
     and edx, edx without ecx, or a register beside stack arguments the caller cleans?"""
@@ -1099,6 +1112,12 @@ def cpp(names, jobs, d):
     subprocess.run([py, os.path.abspath(__file__), "_cpp", tf, "--keep", rf, "--image", img], check=True)
     out.update({k: tuple(v) for k, v in json.load(open(rf)).items()})
     out.update({k: ("no C++", OWN) for k in own if out[k][0] != "right"})
+    import w8_emit
+    im = w8_emit.Image(img)
+    for k, (v, _m) in list(out.items()):
+        name, role = k.rsplit(" / ", 1)
+        if v == "wrong" and _kept(im, where[name], role):
+            out[k] = "no C++", KEPT
     return out
 
 
