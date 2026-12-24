@@ -504,6 +504,8 @@ def seen():
     case("an int result under a live float", "fld dword ptr %s|" % FLT(0) + P(0) + "call @e|add esp, 4|mov %s, eax|fstp dword ptr %s" % (RES(1), RES()), one)
     case("an int result divided, then loaded as a float", P(0) + "call @e|add esp, 4|cdq|mov ecx, 7|idiv ecx|push edx|fild dword ptr [esp]|add esp, 4|fstp dword ptr %s" % RES(), one)
     case("a float result through two jumps", P(0) + "call @e|add esp, 4|fstp dword ptr %s" % RES(), "mov eax, [esp+4]|test eax, eax|jne L1|jmp @f|L1:|jmp @f", "fild dword ptr [esp+4]|ret")
+    case("a float result from a call on one way, a constant on the other", P(0) + "call @e|add esp, 4|fstp dword ptr %s" % RES(), "mov eax, [esp+4]|test eax, 1|je L1|push eax|"
+         "mov ecx, offset @f|call ecx|add esp, 4|jmp L2|L1:|fld1|L2:|ret", "fild dword ptr [esp+4]|ret")
     # flags
     case("two float compares share a jump", T + "movss xmm0, dword ptr %s|je L1|comiss xmm0, dword ptr %s|jmp L2|L1:|comiss xmm0, dword ptr %s|L2:|jbe L3|" % (FLT(0), FLT(1), FLT(2)) +
          P(0) + "call @e|add esp, 4|" + R + "|L3:", one)

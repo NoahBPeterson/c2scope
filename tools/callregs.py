@@ -227,7 +227,7 @@ def sites(img, va):
     got = img.__dict__.get("_call_sites")
     if got is None:
         import callees
-        secs = list(callees.code_sections(img))
+        secs = list(callees.code_sections(img)) if getattr(img, "pe", None) is not None else []      # (a function's bytes alone)
         spans = [(a, a + len(c)) for a, c in secs]
         got = {}
         for a, c in secs:

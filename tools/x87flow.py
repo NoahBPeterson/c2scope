@@ -108,6 +108,9 @@ def depths(eff, succ, ask, quiet=lambda k: False):
         R = solve(e_, succ)
         if R and any(e[0] == "r" and R.d[k] for k, e in enumerate(e_)):
             R = solve(e_, succ, 1)
+        elif R and R.clash:                              # a value on one way to the return, a call that may have left one on
+            R1 = solve(e_, succ, 1)                      # the other: the function returns it, if that adds up
+            R = R1 if R1 and not R1.clash else R
         return R
     eff, asked = list(eff), set()
     first = R = run(eff)

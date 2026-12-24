@@ -1451,11 +1451,18 @@ class Lifter:
             yield from part
             va = part[-1].address + part[-1].size
 
+    def inside(self, va):
+        """Is va inside this function, not its start? No callee is: a call there is one the linker has not filled in yet
+        (an object file's `e8 00000000` calls the next instruction), so what lies there says nothing of the callee."""
+        return hasattr(self, "va") and self.va < va < self.va + self.size
+
     def callee_pop(self, va, limit=0x8000):
         """The bytes a function at va pops on return (`ret N` -> N, `ret` -> 0), from the first `ret` its code reaches:
         straight on, through each `jmp X` (a function that is `jmp X` pops what X pops, whatever lies after it: M&B
         00535482, `operator new[]`), then from the branches left behind. None when there is none before padding,
         undecodable bytes or the limit."""
+        if self.inside(va):
+            return None
         cache = self.__dict__.setdefault("_callee_pop", {})
         if va in cache:
             return cache[va]
@@ -1588,6 +1595,8 @@ class Lifter:
         callee cannot be told, code that does not decode). A `push ecx` ahead of any other use of ecx reserves a frame
         slot (a cdecl function's too) and says nothing. r="edx": the same of edx (a __fastcall's second argument, or a
         register of cl's own choice)."""
+        if self.inside(va):
+            return None
         cache = self.__dict__.setdefault("_callee_" + r, {})
         own, subs = "%s, %s" % (r, r), {r, r[1:], r[1] + "l", r[1] + "h"}
         if va in cache:
@@ -1678,7 +1687,7 @@ class Lifter:
     def callee_edx(self, va):
         """Does the function at va (another than this one) read edx before it writes it?"""
         import callregs                                  # (over every path, saves and the calls it makes taken into account)
-        return hasattr(self, "va") and va != self.va and "edx" in callregs.entry_reads(self.img, va)
+        return hasattr(self, "va") and va != self.va and not self.inside(va) and "edx" in callregs.entry_reads(self.img, va)
 
     def reg_operands(self, k, args, regs, thiscall):
         """The arguments of the direct call at k with those in ecx and edx that the callee's own code reads and the call
@@ -1759,6 +1768,8 @@ class Lifter:
 
     def callee_reads(self, va, limit=0x800, deep=3):
         """(bytes of stack arguments the function at va is seen to read, whether the whole body was followed)."""
+        if self.inside(va):
+            return (0, False)
         cache = self.__dict__.setdefault("_callee_reads", {})
         if va in cache:
             return cache[va]
@@ -2514,6 +2525,8 @@ class Lifter:
 
     def callee_writes(self, va, r, limit=0x2000, deep=8):
         """Does the function at va change register r? None when that is not seen (a call through a pointer)."""
+        if self.inside(va):
+            return None
         cache = self.__dict__.setdefault("_callee_writes", {})
         if (va, r) in cache:
             return cache[(va, r)]
@@ -6322,6 +6335,8 @@ class Lifter:
             op = self.ins[k].operands[0]
             if op.type != X.X86_OP_IMM:
                 return 0, x87flow.import_result(self.img, self.import_slot(k)) if self.import_slot(k) is not None else None
+            if self.inside(op.imm & 0xFFFFFFFF):
+                return 0, None
             got = x87flow.signature(self.img, op.imm & 0xFFFFFFFF)
             if got[0]:
                 self.x87_takes.add(k)
