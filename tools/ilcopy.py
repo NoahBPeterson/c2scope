@@ -259,7 +259,7 @@ def nestcall(text):
             args = callfold._args(s, o, c)
             sp, lo = None, a
             if args and callfold._bare(s[args[-1][0]:args[-1][1]], t):
-                sp = args[-1]
+                sp = args[-1] if s[a:a + 3] != "->s" else None  # (a virtual call: its table is read before t's call)
             elif s[a:a + 2] == "->":
                 mm = re.search(r"\(\((?:C_[0-9a-f]{8}|il2c_vc\d+)\*\)(\(.*\))\)->(?:FUN_[0-9a-f]{8}|s\d+)\($", s[:o + 1])
                 if mm and callfold._bare(mm.group(1), t):

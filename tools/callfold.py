@@ -98,7 +98,8 @@ def _site(stmt, t):
     a, o, c = oc
     args = _args(stmt, o, c)
     if args and _bare(stmt[args[-1][0]:args[-1][1]], t):
-        return args[-1]
+        # (a virtual call's table would then be read before t's call: il2c_lift.vtable_first writes the ones that do)
+        return None if stmt[a:a + 3] == "->s" else args[-1]
     if not args or stmt[a:a + 2] == "->":
         # the object: `((C_x*)(...t...))->FUN_x()` / `((il2c_vcN*)(...t...))->sN(..)` (a virtual call's object
         # comes first, its table read before the pushes: `x->n()->m(a)` calls n, then pushes a)

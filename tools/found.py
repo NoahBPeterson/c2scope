@@ -164,6 +164,7 @@ def one_ret(t):
     return head+s
 
 
+import sinkstep
 ST=re.compile(r'^( +)\*\((int|float|unsigned char|unsigned short|char|short)\*\)(\(.*?\)) = (.*);$')
 
 
@@ -235,8 +236,8 @@ def slot_first(t, mode='nest'):
             if len(re.findall(r'\b%s\b'%x,rest))!=2 and not(x==src==loc): ok=False
         for x in mid:
             c=len(re.findall(r'\b%s\b'%x,rest))
-            if c!=2 or len(re.findall(r'\b%s\b'%x,args))!=1:
-                ok=False; break
+            if c!=2 or len(re.findall(r'\b%s\b'%x,args))!=1 or sinkstep.CALL.search(D[x][1]) and sinkstep.table_first(args,x):
+                ok=False; break                 # (a call inside another virtual call: that one's table was read after it)
             args=re.sub(r'\b%s\b'%x,lambda h:'(%s)'%D[x][1],args)
         if not ok: 
             continue
