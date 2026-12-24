@@ -400,10 +400,13 @@ class Emitter:
                 return e + ";"
         argv = [self.rvalue(a, L) for a in args]
         ps = [self.ctype_of(a) for a in args]
+        if hasattr(self, "bi_collapse"):            # il2c_lift: a float's type, a block passed by value
+            ps = [t if t in ("float", "double", "__int64") else p for t, p in zip([self.arg_ctype(a) for a in args], ps)]
+            argv, ps = self.bi_collapse(L, argv, ps)
         fp = "((%s (__%s*)(%s))(%s))" % (rty, "fastcall" if L["notes"].get("fastcall") == "1" else
                                            "stdcall" if L["notes"].get("stdcall") == "1" else "cdecl", ", ".join(ps) or "void",
                                            self.mem(tok) if tok.startswith("[") else self.rvalue(srcs[0], L))
-        e = "%s(%s)" % (fp, ", ".join("(%s)(%s)" % (p, a) for p, a in zip(ps, argv)))
+        e = "%s(%s)" % (fp, ", ".join(a if p.startswith("il2c_b") else "(%s)(%s)" % (p, a) for p, a in zip(ps, argv)))
         if d:
             return "%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)
         return e + ";"
