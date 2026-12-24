@@ -673,8 +673,10 @@ Rules that came out of it:
 
 ## Every way of passing values (`tools/liftcalls.py`)
 
-A caller and its callee, both small, for each way cl passes values between functions. Both are written with cl's inline
-assembler as naked functions, so the convention is the one in the code and not one cl chose.
+A caller and its callee, both small, for each way cl passes values between functions. Most are written with cl's inline
+assembler as naked functions, so the convention is the one in the code and not one cl chose. 95 more ("/O2: ..", "/O1: ..",
+"/O2 /arch:SSE2: ..") are C++ that cl compiles (`tools/callcases.py`): there the pushes, the cleanup and the registers of
+static functions are cl's own.
 
 ```
 liftcalls.py run [--only REGEX]         # lift both sides, run each beside its code, then the two ILs as one program
@@ -686,19 +688,23 @@ liftcalls.py list                       # the groups
 In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
 So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
 
-554 pairs: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
-of cl's own choice; argument areas; function pointers and tables; thunks, adjustors and tail calls; calls after a branch;
-registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. 544 are right and 10
-are known not to pass; the list `KNOWN` in the tool gives the reason for each:
+665 pairs: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+of cl's own choice, xmm registers too; argument areas; function pointers and tables; thunks, adjustors and tail calls;
+calls after a branch; registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. All
+the pairs are right but 5, which are known not to pass; the list `KNOWN` in the tool gives the reason for each:
 
-- a jump through a pointer (4 cases): only the function's own callers show how many arguments go along;
 - a tail call in a function that nothing calls: nothing says that there is a result;
-- a result in xmm0, a second result in ecx beside eax, a vector argument in xmm0: not supported;
+- a second result in ecx beside eax: refused (cl makes none);
+- a vector argument in xmm0: refused;
 - `o->get()->m(x)` with x pushed before the virtual `get()`: the same code as `o->get(x)->m()`;
 - a conditional jump out of the function: refused, the function list has cut one function in two.
 
-Through C++, 1,040 of the 1,205 functions are right and 158 have no C++: the registers are ones that no C++ declaration
-can name. The other 7 belong to the known cases above.
+A callee called in two places must be called with the same registers and the same number of stack arguments; a pair whose
+IL disagrees on that is wrong even when the values come out right.
+
+Through C++, 1,270 of the 1,460 functions are right and 166 have no C++: the registers are ones that no C++ declaration
+can name, or the caller goes on with a value in eax, ecx or edx that it knows a static callee leaves alone. 21 are
+refused, nearly all for a float in an xmm register. The other 3 belong to the known cases above.
 
 What the lifter reads from the code:
 
@@ -710,6 +716,22 @@ What the lifter reads from the code:
   register arguments stand before its stack arguments; the export for ilcheck says which register each one is in.
   `L2C_ENTRYREGS=0` turns the names off. In C++ no declaration can name such a register: the writer tries a static
   function (cl may choose the same registers for it), and otherwise declares a local.
+- **One signature per callee.** How many stack arguments, which registers and which convention a function has is decided
+  once, from its own code and what it pops, and every call and tail jump to it uses that answer, as does the function's own
+  lift. A function that calls itself is asked like any other.
+- **An entry `push ecx`** is room for a local, a saved value or an argument that is written later (`push ecx` then
+  `fstp [esp]`). The cleanup after the call, the callee's `ret N` and the slots the callee reads decide. One `push ecx` can
+  serve several nested calls with one `add esp` at the end.
+- **The value a push had.** An argument is the register's value at the push, also when the register changes before the call
+  or when each of two arms pushes its own.
+- **`__fastcall` through a pointer.** When a function loads edx just for a call through a pointer, ecx and edx are its
+  arguments (`fastcall=1` on the call; `L2C_FASTPTR=0`: off). A virtual call that has the vtable in edx is not one.
+- **Floats in xmm registers** (`tools/xmmregs.py`). With `/arch:SSE` or `/arch:SSE2` cl passes a static function's floats
+  and doubles in xmm0, xmm1 .. and returns one in xmm0. The arguments are `_axmm0` .. in the IL, and a call whose result
+  comes back in xmm0 has the note `xret=1`. No declaration asks for that, so the C++ writer refuses such functions.
+  `L2C_XMMREGS=0`: off.
+- **A jump through a pointer** passes on what the function's own callers push. A cdecl function that jumps to a method
+  passes no stack arguments.
 - **Results.** edx:eax is one `__int64` when every return sets both and a caller reads edx. A byte or word result whose
   whole eax a caller reads is an int. eax stays live over a call to a function that never writes it. A function that saves
   and restores eax returns nothing. A tail jump passes on the target's arguments and returns its result, st0 included.
