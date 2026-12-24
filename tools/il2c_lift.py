@@ -7849,7 +7849,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                         body = re.sub(r"\b%s\b" % mv.group(1), deep[-1], body)
             il2c_od.SWONE.clear()
             il2c_od.SWONE.update(kept)
-            b = drop_unused_decls(il2c_od.od_loops(il2c_od.od_goto_else(il2c_od.od_short_circuit(il2c_od.od_return_merge(il2c_od.od_switch(il2c_od.od_unnest_switch((il2c_od.od_inline_calls if inl else (lambda b: b))(il2c_od.od_clean(il2c_od.od_struct_copies(il2c_od.od_fold(body, deep)))), kept)))))))
+            b = drop_unused_decls(il2c_od.od_loops(il2c_od.od_goto_else(il2c_od.od_short_circuit(il2c_od.od_return_merge(il2c_od.od_switch(il2c_od.od_unnest_switch((il2c_od.od_inline_calls if inl else (lambda b: b))(il2c_od.od_clean(il2c_od.od_struct_copies(il2c_od.od_fold(il2c_od.od_shared_copies(body) if os.environ.get("L2C_OD_FORMS", "1") == "1" else body, deep)))), kept)))))))
             il2c_od.SWONE.clear()
             return b, any(re.search(r"\b%s\b" % k, b) for k in kept), bool(kept)
         b1, left, kept = od_pass(body, os.environ.get("L2C_ODSWTEMP", "1") == "1")

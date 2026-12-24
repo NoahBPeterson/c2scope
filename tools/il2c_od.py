@@ -911,6 +911,60 @@ def _addr(e, i):
     return P, k, j, ty
 
 
+_ASG = re.compile(r"^( +)(t\d+) = \(int\)\((.*)\);$")
+_OUT = re.compile(r"^( +)(?:\*\(int\*\)\(\(char\*\)\((t\d+)\)(?: \+ (\d+))?\)|\(?(?:\*\(int\*\)&)?(v_l(\d+))(?:\[(\d+)\])?\)?) = \(int\)\((t\d+)\);$")
+_IN = re.compile(r"^(?:\*\(int\*\)\(\(char\*\)\((t\d+)\)(?: \+ (\d+))?\)|\(?(?:\*\(int\*\)&)?(v_l(\d+))(?:\[(\d+)\])?\)?)$")
+
+
+def od_shared_copies(body):
+    """Before the temporaries are folded: `t = p; *(t + 76) = a[0]; *(t + 80) = a[1];`, one pointer read for several
+    dwords in a row, is a structure assignment at any offset (separate statements read p again each time: Spore
+    004fde90). The same with the source's pointer shared (`t = p; x = *t; y = *(t + 4)`: 0055cff0)."""
+    L, out, k = body.split("\n"), [], 0
+
+    def place(ptr, off, var, num, idx):
+        return (ptr, int(off or 0)) if ptr else ("&", 4 * int(idx or 0) - int(num))
+    while k < len(L):
+        ds, j, ind = {}, k, None
+        while j < len(L) and _ASG.match(L[j]) and len(ds) < 3 and not _OUT.match(L[j]):
+            m = _ASG.match(L[j])
+            if ind is not None and m.group(1) != ind:
+                break
+            ind = m.group(1)
+            ds[m.group(2)] = (m.group(3), L[j])
+            j += 1
+            q = _OUT.match(L[j]) if j < len(L) else None
+            if q and q.group(7) == m.group(2):
+                break
+        run, first, i = [], None, j - 1
+        while i >= k and i + 1 < len(L):
+            m, q = _ASG.match(L[i]), _OUT.match(L[i + 1])
+            r = _IN.match(m.group(3)) if m else None
+            if not r or not q or q.group(7) != m.group(2) or q.group(1) != m.group(1) or len(re.findall(r"\b%s\b" % m.group(2), body)) != 3:
+                break
+            d, c = place(q.group(2), q.group(3), *q.group(4, 5, 6)), place(r.group(1), r.group(2), *r.group(3, 4, 5))
+            if first is None:
+                first = (d, c, m.group(2), q, r)
+            elif d != (first[0][0], first[0][1] + 4 * len(run)) or c != (first[1][0], first[1][1] + 4 * len(run)):
+                break
+            run.append(i)
+            i += 2
+        shared = first and [t for t in (first[0][0], first[1][0]) if t != "&"]
+        if len(run) < 2 or not shared or first[0][0] == first[1][0] or any(t not in ds for t in shared) or \
+                any(len(re.findall(r"\b%s\b" % t, body)) != 2 + len(run) for t in shared):
+            out.append(L[k])
+            k += 1
+            continue
+        n = len(run)
+        SDECLS.add("i" * n)
+        w = lambda p, v, x: "((char*)(%s)%s)" % (p[0], " + %d" % p[1] if p[1] else "") if p[0] != "&" else "&%s%s" % (v, "[%s]" % x if x else "")
+        out += [ds[t][1] for t in ds if t != first[2]]
+        out.append("%s*(%s*)%s = *(%s*)%s;" % (first[3].group(1), _sname("i" * n), w(first[0], first[3].group(4), first[3].group(6)),
+                                               _sname("i" * n), w(first[1], first[4].group(3), first[4].group(5))))
+        k = run[-1] + 2
+    return "\n".join(out)
+
+
 def od_struct_copies(body):
     """Consecutive dword copies `*(P + 0) = *(Q + 0); *(P + 4) = *(Q + 4); ..` are one structure assignment in the
     source (cl keeps P and Q in registers across it; separate statements would reload them)."""
@@ -1575,13 +1629,58 @@ def od_bool_loads(text):
                   lambda m: "%sreturn *(bool*)&%s;" % (m.group(1), m.group(2)), text)
 
 
+def od_for_steps(text):
+    """`do { break; S; } while (0); while (C) { .. S }` is `for (; C; S) { .. }`: the jump round the step into the test, as
+    cl lays a for out at /Od (Spore 004fbcc0). A test with a statement of its own ahead of it (an inlined size())
+    keeps it in the condition: `for (; (v = x, C); S)`."""
+    L, k = text.split("\n"), 0
+    while k + 5 < len(L):
+        m = re.match(r"^( *)do \{$", L[k])
+        ind = m.group(1) if m else ""
+        step = re.match(r"^%s    (\S[^{}]*);$" % ind, L[k + 2]) if m else None
+        if not step or L[k + 1] != ind + "    break;" or L[k + 3] != ind + "} while (0);":
+            k += 1
+            continue
+        h, pre = k + 4, []
+        w = re.match(r"^%swhile \((.*)\) \{$" % ind, L[h])
+        end = next((q for q in range(h + 1, len(L)) if L[q].startswith(ind + "}")), None)
+        if end is None or L[end] != ind + "}" or L[end - 1] != ind + "    " + step.group(1) + ";":
+            k += 1
+            continue
+        if w:
+            cond, first = w.group(1), h + 1
+        elif L[h] == ind + "for (;;) {":
+            q = h + 1
+            while q < end and re.match(r"^%s    (?:\w+\.)?v_l\w+ = [^;{}]*;$" % ind, L[q]) and len(pre) < 4:
+                pre.append(L[q].strip()[:-1])
+                q += 1
+            c = re.match(r"^%s    if \((.*)\) \{$" % ind, L[q])
+            if not c or L[q + 1:q + 3] != [ind + "        break;", ind + "    }"]:
+                k += 1
+                continue
+            cond, first = negate(c.group(1)), q + 3
+        else:
+            k += 1
+            continue
+        body = L[first:end - 1]
+        out, q = [], 0
+        while q < len(body):                                     # (S; continue; goes to the step too)
+            if q + 1 < len(body) and body[q].strip() == step.group(1) + ";" and body[q + 1].strip() == "continue;":
+                q += 1
+            out.append(body[q])
+            q += 1
+        L[k:end + 1] = ["%sfor (; %s; %s) {" % (ind, "(%s, %s)" % (", ".join(pre), cond) if pre else cond, step.group(1))] + out + [ind + "}"]
+        k += 1
+    return "\n".join(L)
+
+
 def od_forms(text):
     """The unit's last rewrites at /Od (L2C_OD_FORMS=0: none)."""
     if os.environ.get("L2C_OD_FORMS", "1") != "1":
         return text
     if re.search(r"(?m)^bool \w+::FUN_|^extern \"C\" bool \w+ FUN_", text):
         text = od_bool_loads(text)
-    return od_ctors(od_virtual(od_steps(od_commas(text))))
+    return od_ctors(od_virtual(od_for_steps(od_steps(od_commas(text)))))
 
 
 def od_short_circuit(body):
