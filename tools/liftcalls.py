@@ -606,6 +606,21 @@ def crossings():
          "mov eax, [esp+4]|fld dword ptr [eax+64]|fst dword ptr [eax+200]|ret")
 
 
+def programs():
+    """shapes the strict checker found read wrong in Mount & Blade and Spore"""
+    _G[0] = "read wrong in programs, found by the strict checker"
+    case("ecx left alone by one call, taken by the next",
+         "mov ecx, [esi]|push [esi+4]|call @e|add esp, 4|mov [esi+192], eax|call @f|mov [esi+196], eax",
+         "mov eax, [esp+4]|lea eax, [eax+eax*2+7]|ret", "lea eax, [ecx+ecx*4]|ret")
+    case("ecx and edx left alone by one call, taken by the next",
+         "mov ecx, [esi]|mov edx, [esi+4]|call @e|mov [esi+192], eax|push [esi+8]|call @f|add esp, 4|mov [esi+196], eax",
+         "lea eax, [ecx+edx*2]|ret", "lea eax, [ecx+edx*4]|sub eax, [esp+4]|ret")
+    case("args in eax edi, `test edi, edi` first, eax set again by a call",
+         "push edi|mov eax, esi|mov edi, [esi+4]|call @e|pop edi",
+         "test edi, edi|push esi|mov esi, eax|je L1|mov [esi+192], edi|push esi|call @f|add esp, 4|L1:|pop esi|ret",
+         "mov ecx, [esp+4]|mov eax, [ecx+8]|mov [ecx+196], eax|ret")
+
+
 UNITS = {}                                             # name -> (C++ text, flags): the cases cl compiles (callcases.py)
 
 
@@ -615,7 +630,7 @@ def unit(group, name, text, roles="ce", flags="/O2", ret=None):
     GROUP[name], RETS[name] = group, ret
 
 
-for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs, seen, crossings):
+for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs, seen, crossings, programs):
     _f()
 callcases.fill(unit)
 callcases_callee.fill(unit)

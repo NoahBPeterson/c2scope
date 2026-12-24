@@ -2640,10 +2640,17 @@ class Lifter:
                 if i.mnemonic != "call":
                     continue
                 for r in ("ecx", "edx", "eax"):
-                    if r in self.kept.get(k, ()) or not any(
-                            self.ins[x].mnemonic not in (("call", "ret", "push") if r == "ecx" else ("call", "ret"))
-                            and not self.is_tailjmp(self.ins[x])      # (`push ecx`: room for an argument)
-                            for x in self.readers((k, r))) and not (r == "edx" and self.ret_joins(k)):
+                    if r in self.kept.get(k, ()):
+                        continue
+                    at = self.readers((k, r))
+                    takes = any(self.takes_reg(x, r) for x in self._uses.get((k, r), ()))    # (readers leaves a call's ecx out)
+                    if not any(self.ins[x].mnemonic not in (("call", "ret", "push") if r == "ecx" else ("call", "ret"))
+                               and not self.is_tailjmp(self.ins[x])      # (`push ecx`: room for an argument)
+                               for x in at) and not (r == "edx" and self.ret_joins(k)):
+                        if takes and i.operands[0].type == X.X86_OP_IMM and \
+                                self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, r) is False:
+                            self.kept.setdefault(k, set()).add(r)      # (`call a; call b`: b's ecx, which a leaves alone)
+                            found = True
                         continue
                     wr = True
                     if i.operands[0].type == X.X86_OP_IMM and hasattr(self.img, "insns") and \
@@ -2667,6 +2674,15 @@ class Lifter:
                                  self.ins[x].mnemonic not in ("call", "ret", "push") and not self.is_tailjmp(self.ins[x])
                                  for x in self.readers((k, "ecx"))) and
                              self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, "ecx")), None)
+
+    def takes_reg(self, k, r):
+        """Is instruction k a call of (or jump to) a function whose own code reads register r before it sets it?"""
+        i = self.ins[k]
+        if not (i.mnemonic == "call" or self.is_tailjmp(i)) or i.operands[0].type != X.X86_OP_IMM or \
+                not hasattr(self.img, "insns") or self.inside(i.operands[0].imm & 0xFFFFFFFF):
+            return False
+        import callregs
+        return r in callregs.entry_reads(self.img, i.operands[0].imm & 0xFFFFFFFF)
 
     def fast_pointers(self):
         """The calls and jumps through a pointer that pass edx, so __fastcall: the function sets edx, and nothing on any path
@@ -2739,7 +2755,7 @@ class Lifter:
             m, ops = i.mnemonic, i.operands
             if m in ("ret", "jmp", "int3", "xchg"):
                 break
-            if n == 0 and i.op_str == "edi, edi":
+            if n == 0 and m == "mov" and i.op_str == "edi, edi":
                 return ()                               # a library built to be patched: standard conventions
             if m == "mov" and i.op_str == "ebp, esp":
                 continue

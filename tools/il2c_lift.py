@@ -4877,8 +4877,13 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         set_ = set(re.findall(r"(?m)(?:^\s*|; )(t\d+) = ", text)) | set(re.findall(r"&\(?(t\d+)\b", text))
         dec_ = re.findall(r"(?m)^    [\w ]+\*? (t\d+);$", text)
         ndec_ = collections.Counter(dec_)
-        undef = [t for t in dec_ if occ_[t] > ndec_[t] and t not in set_ and t in getattr(lf, "entry_webs", ())]
         regs_ = getattr(lf, "entry_web_regs", {})
+        given = frozenset()
+        if any(t in set_ for t in regs_) and hasattr(img, "insns"):
+            import callregs                           # (`mov esi, eax; ..; call f; ret`: eax is an argument and set later)
+            given = callregs.entry_reads(img, va) - {"ecx", "edx"}
+        undef = [t for t in dec_ if occ_[t] > ndec_[t] and t in getattr(lf, "entry_webs", ()) and (
+            t not in set_ or set(regs_.get(t, ())) & given)]
         if undef and os.environ.get("L2C_STATICCONV", "1") == "1" and \
                 not any("ebp" in regs_.get(t, ()) for t in undef) and len(undef) <= 3:
             # an LTCG-style register convention: the static form, every parameter order tried by the caller

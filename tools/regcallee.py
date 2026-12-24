@@ -73,7 +73,8 @@ def takes(img, va):
     if not got or len(got) > 3:
         return ()
     s = source(img, va, size)
-    if s:
+    import callregs                                  # (all of them, or the call's own rules pass what the code reads)
+    if s and set(s[1]) == callregs.entry_reads(img, va) & set(REGS):
         _TAKES[key] = tuple(s[1])
     return _TAKES[key]
 
