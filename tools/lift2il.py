@@ -190,7 +190,7 @@ VOID_RET = os.environ.get("L2C_VOIDRET", "")         # Lifter.leftover_eax ("0":
 
 class Lifter:
     # what is known of the functions this one calls, by address
-    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_reads_guess", "_callee_named", "_callee_sure", "_no_stack_args", "_callee_this",
+    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_reads_guess", "_callee_named", "_callee_sure", "_ecx_deep", "_no_stack_args", "_callee_this",
                   "_callee_reads_arg", "_custom_regs", "_is_ftol", "_dvrm_kind")
 
     @staticmethod
@@ -225,6 +225,7 @@ class Lifter:
             self.ins = self._cut_padding(self.ins)
         self.md = img.md
         self.chkstk = None                 # (index of the __chkstk call, frame size): run() fills it
+        self._ecx_deep = {}                # the same -> True: that it reads no ecx is known from all it calls, not from it alone
         self._callee_sure = {}             # the same -> the bytes it is seen to read itself
         self._callee_named = {}            # callee with `...` -> the bytes of its named arguments (callee_reads)
         self.memargs, self.mem_base = False, 0    # outgoing arguments as the frame's memory (mem_push, mem_args)
@@ -2076,7 +2077,7 @@ class Lifter:
             import callregs, calleefacts                 # (its callees and theirs, however deep, __SEH_prolog among them)
             f = calleefacts.facts(self.img, va) if calleefacts.starts(self.img, va) else {"lost": True}
             if not f.get("lost") and "ecx" not in callregs.entry_reads(self.img, va) | f["regs"]:
-                cache[va] = False
+                cache[va], self._ecx_deep[va] = False, True
         return cache[va]
 
     @staticmethod
@@ -3034,7 +3035,7 @@ class Lifter:
             # `mov ecx, 400h; cmp eax, ecx; ..; call _errno`: read for something else, and nothing the callee calls reads it
             t = op.imm & 0xFFFFFFFF
             import callregs
-            if self.callee_ecx(t) is None and not callregs._entry_read(self.img, t, "ecx"):
+            if (self.callee_ecx(t) is None or t in self._ecx_deep) and not callregs._entry_read(self.img, t, "ecx"):
                 return False
         return True
 
