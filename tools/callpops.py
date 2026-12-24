@@ -116,13 +116,19 @@ def equations(lf):
     return eqs, IN, under
 
 
-def _near(lf, k):
-    """the bytes pushed for the call at k: since the call, the jump or the block's start before it"""
-    n, q = 0, k - 1
+def _near(lf, k, far=False):
+    """the bytes pushed for the call at k: since the call, the jump or the block's start before it. far: also what is pushed
+    ahead of a call that takes none of it (`push a; push b; call getter; push eax; mov ecx, esi; call edx`: three)"""
+    n, q, owed = 0, k - 1, 0
     while q >= 0 and q not in lf.pro:
         i = lf.ins[q]
-        if i.mnemonic == "push":
+        if i.mnemonic == "push" and owed:
+            owed -= 4
+        elif i.mnemonic == "push":
             n += 4
+        elif i.mnemonic == "call" and far and lf.pop_of(q) is not None and not owed and (
+                lf.pop_of(q) or i.operands[0].type == 2 and lf.reads_at(q) == (0, True)):
+            owed = lf.pop_of(q)
         elif i.mnemonic == "sub" and i.op_str.startswith("esp, ") and i.operands[1].type == 2:
             n += i.operands[1].imm
         elif i.mnemonic in ("call", "ret", "pop") or i.mnemonic[0] == "j" or i.op_str.startswith("esp, "):
@@ -202,7 +208,7 @@ def solve(lf):
     for k in calls:                                                  # sums of several calls: each what is pushed for it,
         if k not in got:                                             # as long as the sums allow it
             n = _near(lf, k)
-            for x in [*range(n, -1, -4), *range(n + 4, n + 36, 4)]:
+            for x in dict.fromkeys([_near(lf, k, True), *range(n, -1, -4), *range(n + 4, n + 36, 4)]):
                 more, over = _reduce(rows, {k: 1, None: -x})
                 now = _known(more) if not over else None
                 if now is not None and holds(now):

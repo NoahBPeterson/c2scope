@@ -995,11 +995,14 @@ class Asm:
                     continue
                 if a in il.br and a in ins and ins[a][2] in('cmp','test'):       # one branch of the IL, several of the code: a 64-bit compare
                     g,todo,out,movs=set(),[a],set(),[]; nt=il.br[a]['to']
+                    def ahead(t):              # (the next branch's own compare: `cmp [m], 0; lea esi, [m]; jne`)
+                        while t in ins and t not in il.br and ins[t][2] in('mov','lea'): t+=ins[t][1]
+                        return t
                     while todo:
                         q=todo.pop(); j=ins.get(q)
                         if q in g or q in out: continue
                         if j and j[2]=='mov' and q!=nt and q not in il.br and s.between(ins,q,j): g.add(q); movs.append(q); todo.append(q+j[1]); continue
-                        if j is None or j[2] not in('cmp','test') and (j[2][0]!='j' or j[2]=='jmp' or j[3] is None) or q!=a and (q in il.br or q==nt or j[2] in('cmp','test') and q+j[1] in il.br): out.add(q); continue
+                        if j is None or j[2] not in('cmp','test') and (j[2][0]!='j' or j[2]=='jmp' or j[3] is None) or q!=a and (q in il.br or q==nt or j[2] in('cmp','test') and ahead(q+j[1]) in il.br): out.add(q); continue
                         g.add(q); todo+=[q+j[1]]+([j[3]] if j[2][0]=='j' else [])
                     if nt not in out or len(out)!=2: raise NotJudged('a branch of several jumps')
                     s.free=g; s.pc=None

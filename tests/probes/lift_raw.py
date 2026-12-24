@@ -76,3 +76,9 @@ import ehtables as _et
 _im = _Raw(**{"_%x" % (0x1100 + 0x20 * n): "e81b000000 cc" for n in range(7)}, _11e0="be00190000 cc", _1900="63736de0")
 check("ehtables: whether a function comes back does not depend on what was asked before",
       [_et.no_return(_im, 0x1100), _et.no_return(_im, 0x11c0), _et.no_return(_im, 0x1140)], [False, True, True])
+# push esi; push 1; push 2; call 1100; push eax; call [1800]; push 1; push 2; push 3; call [1804]; pop esi; ret: 24 bytes in two calls
+# 1100: mov eax, 9; ret: what is pushed ahead of it is the next call's
+_lf = _l2.Lifter(_Raw(_1000="56 6a01 6a02 e8f6000000 50 ff1500180000 6a01 6a02 6a03 ff1504180000 5e c3", _1100="b809000000 c3"), 0x1000, 0x1f)
+_lf.od_ret, _lf.strict, _lf.balanced = False, 1, True
+_lf.run()
+check("callpops: arguments pushed ahead of a call that takes none are the next call's", [_lf.balance[k] for k in sorted(_lf.balance)], [12, 12])
