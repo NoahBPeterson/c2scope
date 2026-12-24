@@ -1,6 +1,8 @@
 """il2c_lift: C++ from LIFTED IL (lift2il.py), with no source to read a signature or names from (T31, milestone 2).
 
 usage: il2c_lift.py unit CORPUS.jsonl VA       print the C++ unit for one function (lift2il -> il2c's emitter)
+       il2c_lift.py run CORPUS.jsonl VA        C++ that behaves as the function does, whatever its shape (runnable()): the
+                                               first line says which form it is; `lift BINARY VA --size N --runs` the same
 
 il2c.Emitter writes the body; this module supplies what il2c otherwise reads from the original source:
   - names: incoming arguments `_aN` -> parameters aN, `_this` -> self, register webs `_vN` -> locals;
@@ -51,6 +53,7 @@ import swaps
 import atomic
 import sassign
 import sysins
+import c2build
 import objforms
 from il2c import CTYPE, Unsupported, strip_reg
 import simd
@@ -74,6 +77,9 @@ HELPERS.update({
     "x87round16": ("int", ["double"], "short r; __asm { fld qword ptr [a] } __asm { fistp word ptr [r] } return r;"),
     "x87round64": ("__int64", ["double"],
                    "__int64 r; __asm { fld qword ptr [a] } __asm { fistp qword ptr [r] } return r;"),
+    "x87load80": ("double", ["unsigned int", "unsigned int", "unsigned short"],
+                  "double r; struct { unsigned int lo, hi; unsigned short se; } t; t.lo = a; t.hi = b; t.se = c; "
+                  "__asm { fld tbyte ptr [t] } __asm { fstp qword ptr [r] } return r;"),
     "bsf": ("int", ["int"], "unsigned long r; _BitScanForward(&r, a); return (int)r;"),
     "bsr": ("int", ["int"], "unsigned long r; _BitScanReverse(&r, a); return (int)r;"),
     # b: what the destination held, which a source of 0 leaves in it
@@ -107,6 +113,9 @@ SLOT_BITS = {(a, b) for a in ("__int64", "unsigned __int64", "double", "float") 
              a.endswith("64") and b in ("float", "double")}
 
 
+_INT_BYTES = {CTYPE[t]: int(t[-1]) for t in ("1001", "1002", "1004", "1008", "2001", "2002", "2004", "2008", "b001")}
+
+
 class LiftEmitter(il2c.Emitter):
     many = None
     signed_cc = os.environ.get("L2C_SIGNEDCC", "1") == "1"
@@ -131,6 +140,7 @@ class LiftEmitter(il2c.Emitter):
         self.defsrc = {}                     # temporary -> the frame slot / argument it copies
         self.addk = {}                       # temporary -> (base, N) of `t = base + N` (a member's address)
         self.vc_this = {}                    # OPARG temporary -> (t, `base + N`): a virtual call's object (vcall_member)
+        self.whole = False                   # (the general form) a temporary written narrower than it is read changes whole
 
     def canon(self, t, depth=0):
         """The expression a temporary stands for, through register copies and loads (two temporaries loaded the
@@ -179,6 +189,18 @@ class LiftEmitter(il2c.Emitter):
                 votes[n_][simd.VEC[t_]] += 1
         for n_, c_ in votes.items():
             self.decl.setdefault(self.name_of(n_), c_.most_common(1)[0][0])
+
+    def int_types(self):
+        """self.whole: a temporary some instructions read as a byte and others as a dword is declared as wide as its widest
+        mention (`mov ebx, [..]; test bl, 16; test ebx, 0x80000`), whichever comes first"""
+        wide = {}
+        for l_ in self.raw if hasattr(self, "raw") else ():
+            for n_, t_ in re.findall(r"(?<![\w])(t\d+):([0-9a-f]{4})\b", l_):
+                wide.setdefault(n_, set()).add(t_)
+        for n_, ts in wide.items():
+            if len({t_[-1] for t_ in ts}) > 1 and all(t_ in CTYPE and t_[0] in "12b" for t_ in ts):
+                w = max(ts, key=lambda t_: (int(t_[-1]), t_[0] == "1"))
+                self.decl.setdefault(n_, CTYPE[w])
 
     def var(self, n, ty):
         if ty in simd.VEC and re.match(r"^t\d+$", n):
@@ -254,6 +276,9 @@ class LiftEmitter(il2c.Emitter):
             self.tls.add(int(mt.group(1), 16))
             return "*(%s*)&tls_%x" % (CTYPE.get(mt.group(2), "int"), int(mt.group(1), 16))
         if m:
+            if self.whole and re.match(r"^t\d+$", m.group(1)) and m.group(2)[0] in "12b" and m.group(2) in CTYPE and \
+                    _INT_BYTES.get(self.decl.get(m.group(1)), 0) > int(m.group(2)[-1]):
+                return m.group(1)                       # (the IL's narrow value fills it: the bits above are 0)
             va = self._gva(m.group(1))
             if va is not None:
                 self.gl.add(va)
@@ -386,8 +411,10 @@ class LiftEmitter(il2c.Emitter):
             x = L["dsts"][0] if L["dsts"] else L["srcs"][0]
             nm = self.lvalue(x)
             nm = re.sub(r"^\*\(\w[\w ]*\*\)&\(?([A-Za-z_]\w*)\)?$", r"\1", nm)   # (a slot declared as another type)
-            if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$", nm):
-                raise Unsupported("inline asm on %s" % nm)
+            if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$", nm):    # (no variable: a word of the general form's frame)
+                w, asm = "*(unsigned short*)&(%s)" % nm, "__asm { %s word ptr [il2c_cw] }" % L["notes"]["asm"]
+                return ("stmt", "{ unsigned short il2c_cw%s; %s%s }" % (
+                    ("", asm, " %s = il2c_cw;" % w) if L["dsts"] else (" = " + w, asm, "")))
             return ("stmt", "__asm { %s word ptr [%s] }" % (L["notes"]["asm"], nm))
         if L["op"] == "OPEHSTATE":
             return ("stmt", "__EH(%s);" % L["srcs"][0].split(":")[0])
@@ -474,6 +501,8 @@ class LiftEmitter(il2c.Emitter):
         orig = self.stmt
         pending = []
         self.vec_types()                                           # a vector's frame slot is one whatever reads it first
+        if self.whole:
+            self.int_types()
         self.slot_groups()
 
         def stmt2(L):
@@ -524,6 +553,14 @@ class LiftEmitter(il2c.Emitter):
                     narrow.add(n)
                 else:
                     other.add(n)
+        # a slot whose address a call gets and that is read as a double: a double, not an int converted
+        read = collections.defaultdict(set)
+        for l in self.raw:
+            for n, t in re.findall(r"(?<!\w)_l(\d+):([0-9a-f]{4})\b", l):
+                read[int(n)].add("&" if re.search(r"<- _l%s:" % n, l) and re.search(r"\bs0=&", l) else t)
+        for n, ts in read.items():
+            if "&" in ts and ts & {"4008", "5008"} and not self.od:
+                self.decl["v_l%d" % n] = "double"
         # a register set as a byte on one way and as a dword on another (`mov al, 1`, `call f`): an int. As a byte the
         # dword's store runs over its neighbours, and a pointer read back is its low byte (M&B 00429890)
         sets = collections.defaultdict(set)
@@ -761,6 +798,17 @@ class LiftEmitter(il2c.Emitter):
         d = [t for t in L["dsts"] if not re.match(r"^pas\d+", t)]
         srcs = [t for t in L["srcs"] if not re.match(r"^pas\d+", t)]
         tgt = strip_reg(srcs[0]).rsplit(":", 1)[0]
+        if _GENERAL[0] and not self.lang_c and self._gva(tgt) is None and L["notes"].get("thiscall") == "1" and len(srcs) > 1 and (
+                re.match(r"^t\d+$", tgt) or tgt.startswith("[")):
+            # (the address the original calls, read when it reads it; `p->f()` would read the vtable at the call)
+            argv, tys = self.by_value(L, srcs)
+            n, rty, sig = len(self.prelude), self.ctype_of(d[0]) if d else "void", ", ".join(tys[1:])
+            if not self.prelude_late or not any("il2c_pm(" in x for x in self.prelude_late):
+                self.prelude_late.insert(0, "template<class T> __forceinline T il2c_pm(int p) { return *(T*)&p; }")
+            self.prelude.append("struct il2c_gm%d { %s m(%s); };\ntypedef %s (il2c_gm%d::*il2c_gp%d)(%s);\n" % (n, rty, sig, rty, n, n, sig))
+            e = "(((il2c_gm%d*)(%s))->*il2c_pm<il2c_gp%d>(%s))(%s)" % (n, argv[0], n, self.rvalue(srcs[0], L, "1004"), ", ".join(
+                self.passed(t, a) for t, a in zip(tys[1:], argv[1:])))
+            return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         mmem = re.match(r"^\[(t\d+|_this):1004(?:\+(\d+))?\]$", tgt)
         if self.many is None:
             self.many = _targets(getattr(self, "raw", None) or ())
@@ -845,11 +893,13 @@ class LiftEmitter(il2c.Emitter):
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         if g is not None:                    # `call [g]`: through a global function pointer (an import, a hook)
             self.gl.add(g)
-            argv, _tys = self.by_value(L, srcs)
+            argv, tys = self.by_value(L, srcs)
             rty = self.ctype_of(d[0]) if d else "void"
             fast = L["notes"].get("fastcall") == "1"
-            e = "((%s (__%s*)(%s))(*(int*)g_%08x))(%s)" % (rty, "fastcall" if fast else "cdecl", ", ".join(
-                self.arg_ctype(a) for a in srcs[1:]) if fast else "...", g, ", ".join(argv))
+            typed = fast or "float" in tys               # (`...` would pass a float as a double)
+            e = "((%s (__%s*)(%s))(*(int*)g_%08x))(%s)" % (rty, "fastcall" if fast else "cdecl", ", ".join(tys) if typed
+                                                           else "...", g, ", ".join(self.passed(t, a) if typed and not fast else a
+                                                                                    for t, a in zip(tys, argv)))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         mv = re.match(r"^\?__lift_(mm_\w+)@@YAXXZ$", tgt)
         if mv:                                   # a vector instruction: its intrinsic (lift2il vec)
@@ -1650,7 +1700,7 @@ def cdq_args(il, lf):
             hi[h] = None if hi.get(h, lo) != lo else lo
     if not hi:
         return il
-    out, k = list(il), 0
+    out = list(il)
     while k + 1 < len(out):
         a = re.match(r"^(I \S+ OPARG \S+ \S+ \| (t\d+):1004 <- (\w+):1004)\s*$", out[k])
         b = a and re.match(r"^I \S+ OPARG \S+ \S+ \| (t\d+):1004 <- (\w+):1004\s*$", out[k + 1])
@@ -3887,16 +3937,139 @@ def _x87_ret(lf):
     return "double" if lift2il.PRECISE[0] and lift2il.x87flow.wide_result(lf.img, lf.va) else "float"
 
 
+REG_ORDER = ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp")
+
+
+def reg_words(img, lf, va):
+    """The registers a function takes arguments in where C++ has no such convention (own_regs), in REG_ORDER, or (). The
+    general form writes such a function as FUNr_<va>, those registers its first parameters and the stack's words after them,
+    and every call of it the same way: caller and callee agree, whoever writes them. A float in xmm0 is "xmm0", a double there
+    "xmm0d" (xmmregs.py); a result in xmm0 is the C++ function's own, in st0."""
+    if not hasattr(img, "insns"):
+        return ()
+    import xmmregs
+    r = own_regs(img, lf, va, False)
+    got = {} if getattr(lf, "od_ret", False) or not lf.xmm_on() else xmmregs.takes(img, va)
+    if 16 in got.values():
+        raise Unsupported(OWN_REGS + "a vector in an xmm register")
+    return tuple(x for x in REG_ORDER if x in r) + tuple(x + "d" * (z == 8) for x, z in got.items())
+
+
+def still_there(lf, at, r):
+    """What register r holds at the call at `at` when the IL does not say: the value the function was entered with, where
+    nothing before changes it (the callee takes over an argument of its caller's), else nobody knows"""
+    for i in lf.ins:
+        if i.address < at and (i.mnemonic == "call" and r in ("eax", "ecx", "edx") or i.mnemonic not in ("push", "pop", "call") and
+                               any(lift2il.full(i.reg_name(x)) == r for x in i.regs_access()[1])):
+            return "0:1004"
+    return "_this:1004" if r == "ecx" else "_a%s:1004" % r
+
+
+def own_calls(lf, img, il):
+    """(the IL with each call of such a function in that order, {callee: its registers})"""
+    out, own = [], {}
+    for l in il:
+        m = re.match(r"^I (\S+) OPCALL (.*?<- )\?FUN_([0-9a-f]{8})@@YAXXZ:1004(.*?)((?: ;.*)?)$", l)
+        t = int(m[3], 16) if m else None
+        regs = reg_words(img, lf, t) if m and not lf.inside(t) or m and t == lf.va else ()
+        if regs:
+            args, at = m[4].split(), list(lf.call_regs.get(int(m[1], 16), ()))
+            at += [""] * (len(args) - len(at))
+            if any(x and x not in REG_ORDER and x[:3] != "xmm" for x in at):
+                raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(x for x in at if x)))
+            has = {x: a for x, a in zip(at, args) if x}
+            if any(x[:3] == "xmm" and x[:4] not in has for x in regs):
+                raise Unsupported(OWN_REGS + "FUN_%08x is given a float in an xmm register that nothing here says" % t)
+            new = [has.get(x[:4]) or still_there(lf, int(m[1], 16), x) for x in regs] + [a for x, a in zip(at, args) if not x]
+            by, notes = len(regs) - len(has), []
+            for n in m[5].replace(";", " ").split():
+                b = re.match(r"^(b[a-z])(\d+)=(.*)$", n)
+                if b:
+                    n = "%s%d=%s" % (b[1], int(b[2]) + by, b[3])
+                if n not in ("thiscall=1", "fastcall=1", "ecxfirst=1", "stdcall=1"):
+                    notes.append(n)
+            if len(new) > len(regs) and lf.callee_pop(t):
+                notes.append("stdcall=1")
+            own[t] = regs
+            l = "I %s OPCALL %s?FUN_%s@@YAXXZ:1004 %s ; %s" % (m[1], m[2], m[3], " ".join(new), " ".join(notes))
+        out.append(l)
+    return out, own
+
+
+def frame_reads(il):
+    """the ends of the stack arguments read or written through the address of a local: [t:1004+K] where t is &_lN"""
+    at, n = {}, collections.Counter(d.split(":")[0] for l in il if "|" in l for d in l.split("|", 1)[1].split("<-")[0].split())
+    for l in il:
+        m = re.match(r"^I \S+ OPASSIGN \S+ \S+ \| (t\d+):1004 <- _([al])(\d+):1004 ;.*\bs0=&", l)
+        if m and n[m[1]] == 1:
+            at[m[1]] = int(m[3]) * (1 if m[2] == "a" else -1)
+    ends = {at[t] + int(k) + 4 for l in il for t, k in re.findall(r"\[(t\d+):1004\+(-?\d+)\]", l) if t in at}
+    return {e for e in ends if 8 <= e < 0x400}
+
+
+def wide_temps(il):
+    """A register that holds an int here and half of edx:eax there is one temporary with two sizes; in C++ two variables."""
+    small = {t for l in il for t in re.findall(r"\b(t\d+):(?:[12]00[124])\b", l)}
+    both = {t for l in il for t in re.findall(r"\b(t\d+):[12]008\b", l)} & small
+    out = []
+    for l in il:
+        m = re.match(r"^(I \S+) \S+ \S+ \S+ \| (t\d+):([12])00([1248])\b", l) if both else None
+        l = re.sub(r"\b(t\d+)(:[12]008)\b", lambda x: "%s%s" % (x[1] + "8" * 4 if x[1] in both else x[1], x[2]), l)
+        out.append(l)
+        if m and m[2] in both:
+            w = m[2] + "8888"
+            out.append("%s OPASSIGN 0 0 | %s:1004 <- %s:1008" % (m[1], m[2], w) if m[4] == "8" else "%s OPASSIGN 0 0 | %s:1008 <- %s:1004" % (m[1], w, m[2]))
+    return out
+
+
+def late_loads(il):
+    """(bcN: an object passed by value, its copy constructor called while the arguments are pushed.) An argument the code
+    reads after that call is read there in the C++ too: its load goes into the argument, not into a statement before the call."""
+    n = collections.Counter(re.findall(r"\bt\d+(?=:)", "\n".join(il)))
+    out, k = list(il), 0
+    for q, l in enumerate(il):
+        m = re.match(r"^I (\S+) OPCALL .*?<- \S+ (.*?) ;.*\bb[cw]\d+=", l)
+        if not m:
+            continue
+        args, k = {a.split(":")[0] for a in m[2].split()}, q - 1
+        given = {}                                            # OPARG's temporary: (its line, what it is)
+        while k >= 0 and il[k].startswith("I "):
+            a = re.match(r"^I \S+ OPARG \S+ \S+ \| (t\d+):\S+ <- (\S+)$", il[k])
+            if a and a[1] in args:
+                given[a[2].split(":")[0]] = k
+            elif " OPCALL " in il[k]:
+                break
+            k -= 1
+        k += 1
+        late = [x for x in range(k, q) if il[x].split()[2] != "OPARG"]
+        for x in reversed(late):
+            a = re.match(r"^I \S+ OPASSIGN \S+ \S+ \| (t\d+):1004 <- (\[\S+\]:1004|\?g_\S+)$", il[x])
+            if not a or n[a[1]] != 2 or a[1] not in given:
+                break
+            out[given[a[1]]] = out[given[a[1]]].replace("<- %s:1004" % a[1], "<- " + a[2])
+            out[x] = None
+    return [l for l in out if l is not None]
+
+
 def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
     """What the writers above refuse: ehwrite.py, which keeps the behaviour and not the source's shape."""
     global _LAST_EM
     import ehwrite
-    types = {p: t.rsplit(" ", 1)[0] for p, t in zip(params, typed)}
+    # every word of the stack arguments a dword, stored into the frame as it came: which of them are one double, and which are
+    # only read through an address the IL works out itself (`lea ebp, [esp-0x70]; mov esi, [ebp+0x7c]`), does not matter then
+    top = max([int(p[1:]) + (8 if t.startswith(("double ", "__int64 ")) else 4) for p, t in zip(params, typed)] + [4 + lf.ret_pop] + [
+        8 + 4 * w for w in (taken(img, va)[1] if hasattr(img, "insns") else ())] + [o + 4 & ~3 for o in frame_reads(lf.eh_il)])
+    params = ["a%d" % o for o in range(4, top, 4)]
+    typed = ["int " + p for p in params]
+    types = dict.fromkeys(params, "int")
+    if ret == "float":
+        ret = "double"                               # (st0 as it is)
     first = []
 
     def emitter(il, params_, ret_):
         em = LiftEmitter(lift2il.temp_names(il, lf), params_, ret_, set(), {})
         em.img, em.lang_c, em.od, em.inl, em.self_va, em.ptypes, em.this_alias = img, lang_c, od, inl, va, types, set()
+        em.whole = True
         if first:                                # one unit: what the parts need is declared once
             for k, v in first[0].__dict__.items():
                 if k in ("gl", "fnaddr", "calls", "prelude", "prelude_late", "intrin", "tls", "cc_helpers", "intrin_pragma"):
@@ -3904,9 +4077,31 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
         first.append(em)
         return em
     ret = "unsigned char" if ret == "bool" else ret
+    lf.eh_il, own = own_calls(lf, img, late_loads(wide_temps(lift2il.argument_area(lf, lf.eh_il))))
+    mine = reg_words(img, lf, va)
+    used = {rs[0] for t, rs in lf.entry_web_regs.items() if len(rs) == 1 and rs[0] in REG_ORDER and any(
+        re.search(r"\b(%s|_a%s):" % (t, rs[0]), l) for l in lf.eh_il)}
+    used |= {x for x in REG_ORDER if x not in ("ecx", "edx") and any(re.search(r"\b_a%s:" % x, l) for l in lf.eh_il)}
+    if used - set(mine) or mine and "ecx" not in mine and any(re.search(r"\b_this:", l) for l in lf.eh_il):
+        # (`push ebx; call f`: an argument callregs takes for a saved register)
+        mine = tuple(x for x in REG_ORDER if x in used or x in mine or x in ("ecx", "edx") and any(
+            ("_this:" if x == "ecx" else "_aedx:") in l for l in lf.eh_il)) + tuple(x for x in mine if x[:3] == "xmm")
     w = ehwrite.Writer(lf, img, va, params, emitter)
     lf.lines = lf.eh_il                              # (`this` may be there for a funclet alone)
-    head, text = w.write(_eh_sig(lf, va, typed).replace("bool ", "unsigned char ", 1), ret, types)
+    sig = re.sub(r"^\w+ ", ret + " ", _eh_sig(lf, va, typed))              # (ret knows a tail call's result too)
+    if mine:
+        own[va] = mine
+        webs = {rs[0]: t for t, rs in lf.entry_web_regs.items() if len(rs) == 1 and rs[0] in mine and re.match(r"^t\d+$", t)}
+        lf.eh_il = [re.sub(r"\b_a(e\w\w)(?=:)", lambda m: webs.get(m[1], m[0]), l) for l in lf.eh_il]
+        w = ehwrite.Writer(lf, img, va, params, emitter)
+        w.entry = ["    %s = v_a%s;" % (t, x) for x, t in webs.items() if any(re.search(r"\b%s:" % t, l) for l in lf.eh_il)]
+        this = any(re.search(r"\b_this:", l) for l in lf.lines)
+        sig = "%s %s FUN_%08x(%s)\n" % (sig.split(" __")[0], "__stdcall" if lf.ret_pop else "__cdecl", va, ", ".join(
+            ["int self" if x == "ecx" and this else ("int" if x[:3] != "xmm" else "float" if x[4:] == "" else "double") + " v_a" + x[:4]
+             for x in mine] + typed))
+    head, text = w.write(sig.replace("bool ", "unsigned char ", 1), ret, types)
+    for x in mine:
+        text = re.sub(r"(?m)^    [\w* ]+ v_a%s;\n" % x[:4], "", text)
     em = _LAST_EM = first[0]
     for q in first[1:]:
         for k, v in q.__dict__.items():
@@ -3918,7 +4113,7 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
         text = re.sub(r"\breturn;", "return 0;", text)
     if getattr(em, "self_assigned", False):
         text = re.sub(r"(?m)^(\w[\w ]* __fastcall FUN_%08x\()char\* self" % va, r"\1int self", text)
-    if re.search(r"\bv_aedx\b", text):           # (its edx is read: a __fastcall's second argument)
+    if not mine and "int edx_unused" in text and re.search(r"\bv_aedx\b", text):           # (its edx is read: a __fastcall's second argument)
         text = re.sub(r"(?m)^    int v_aedx;\n", "", text).replace("int edx_unused", "int v_aedx", 1)
     ccs = {"e": "==", "ne": "!=", "l": "<", "le": "<=", "g": ">", "ge": ">=", "b": "<", "be": "<=", "a": ">", "ae": ">="}
     helpers = ["__forceinline bool il2c_cc_%s%s(%s a, %s b) { return a %s b; }" % (c, "u" if u else "", t, t, ccs[c])
@@ -3939,7 +4134,11 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
             text, head = text.replace("@@FA%08x@@" % f, e), [h.replace("@@FA%08x@@" % f, e) for h in head]
             continue
         text, head = text.replace("@@FA%08x@@" % f, "&FUN_%08x" % f), [h.replace("@@FA%08x@@" % f, "&FUN_%08x" % f) for h in head]
-    return "\n".join(head) + "\n\n" + text
+    text = "\n".join(head) + "\n\n" + text
+    for t in own:
+        text = re.sub(r"\bFUN_%08x\b" % t, "FUNr_%08x" % t, text)
+    lf.own_words = own
+    return text
 
 
 def _eh_sig(lf, va, typed):
@@ -4480,24 +4679,43 @@ def _first_form_first(vs, lf, va, flags):
 OWN_REGS = "a register convention the C++ writer has no declaration for: "
 
 
-def own_regs(img, lf, va):
+def own_regs(img, lf, va, sure=True):
     """The registers the function at va takes arguments in that no declaration of the writer's passes (sorted), or ():
     eax, ebx, esi, edi, ebp; edx without ecx; ecx or edx beside stack arguments the caller cleans."""
-    r, words, pop = taken(img, va)
+    r, words, pop = taken(img, va, sure)
     if r - {"ecx", "edx"} or r == {"edx"} or r and words and pop == 0:
         return tuple(sorted(r))
     return ()
 
 
-def taken(img, va):
+def taken(img, va, sure=True):
     """(registers, stack argument words, bytes popped) of the function at va, as two readings of its code agree on them
-    (callregs, calleefacts); nothing for an address no function starts at (a call the linker's image leaves open)."""
+    (callregs, calleefacts); nothing for an address no function starts at (a call the linker's image leaves open). sure=False: what the lifter's
+    IL gives a call: callregs alone for eax, ebx, esi, edi (and for all of them where calleefacts lost count of the stack)."""
     import callregs, calleefacts
     try:
         f = calleefacts.facts(img, va)
     except Exception:
         return frozenset(), frozenset(), None
-    return callregs.entry_reads(img, va) & f["regs"], f["words"], f["pop"]
+    r = callregs.entry_reads(img, va)
+    if not sure:
+        if f.get("lost") or "ebp" in f["mod"]:           # (then calleefacts names no register at all)
+            return r, f["words"], f["pop"]
+        have = f["regs"] | {"eax", "ebx", "esi", "edi"}
+        cache = img.__dict__.setdefault("_taken_on", {})
+        if r - have and va not in cache:                 # (ecx, edx: handed on to a callee that takes them)
+            cache[va], was = set(), None
+            for i in img.insns(va, 0x400):
+                t = callregs._target(i) if i.mnemonic in ("call", "jmp") else None
+                if t is not None and i.mnemonic == "call" and was and was.mnemonic == "mov" and was.op_str.startswith("eax, 0x"):
+                    break                                # (`mov eax, N; call __chkstk`, which keeps ecx)
+                was = i
+                if t is not None and t != va:
+                    cache[va] |= taken(img, t, False)[0]
+                if i.mnemonic in ("call", "ret", "int3") or i.mnemonic == "jmp":
+                    break                                # (the first call: a later one's ecx is not this function's)
+        return r & (have | cache.get(va, set())), f["words"], f["pop"]
+    return r & f["regs"], f["words"], f["pop"]
 
 
 def check_regs(img, va, lf, text):
@@ -4507,7 +4725,7 @@ def check_regs(img, va, lf, text):
     if not hasattr(img, "insns") or not getattr(lf, "ins", None):
         return
     # (a static function and a caller for it: cl's choice again)
-    own = not re.search(r"(?m)^static [^\n;]*\bFUN_%08x\(" % va, text)
+    own = not re.search(r"(?m)^static [^\n;]*\bFUN_%08x\(|\bFUNr_%08x\(" % (va, va), text)
     m = own and re.search(r"(?m)^\s+[\w ]+[ *]v_a(e[abcd]x|esi|edi|ebp);$", text)
     if m:
         raise Unsupported(OWN_REGS + "it is given a value in %s" % m[1])
@@ -4528,13 +4746,18 @@ def check_regs(img, va, lf, text):
             raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(r)))
 
 
+_ALWAYS = [False]         # unit_runs: also for a function whose frame needs no array
 _GENERAL = [False]        # an EH function by ehwrite.py: the behaviour, not the source's shape
 
 
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit_fit; a function with exception handling whose shape the writers there refuse: unit_runs"""
     try:
-        return unit_fit(img, va, size, mask, flags, partial, od)
+        text, lf = unit_fit(img, va, size, mask, flags, partial, od)
+        for at in ("goto_variants", "alt_variants"):
+            if getattr(lf, at, None):
+                setattr(lf, at, [(n, c_loops(case_decls(byte_calls(v)), flags)) for n, v in getattr(lf, at)])
+        return c_loops(case_decls(byte_calls(text)), flags), lf
     except Exception as ex:
         if type(ex).__name__ != "Unsupported" or partial or _GENERAL[0] or _SECOND[0] or hasattr(ex, "parent") or \
                 os.environ.get("L2C_EHWRITE", "1") != "1" or not eh_function(img, va, size):
@@ -4546,19 +4769,106 @@ class PlainFrame(Exception):
     """nothing in the function needs ehwrite.py"""
 
 
-def unit_runs(img, va, size, mask=None, flags=None, od=None):
+def unit_runs(img, va, size, mask=None, flags=None, od=None, always=False):
     """(C++ text, lifter) to run and not to match: a function with exception handling keeps all that it does (ehwrite.py).
     unit() looks for the source's own shape there; it has stand-ins (an undefined destructor, `__lift_catch_use`) that give
     the original's bytes and cannot run. A function that hands out the address of a local gets the same frame, one array:
-    unit() declares each local by itself, and how large the one behind an address is, is a guess."""
-    keep, _FOLDING[0], _GENERAL[0] = _FOLDING[0], False, True
+    unit() declares each local by itself, and how large the one behind an address is, is a guess. Any other function goes to
+    unit(); always: it is written this way too, the frame an array and a jump that has no structured form a goto."""
+    keep, _FOLDING[0], _GENERAL[0], _ALWAYS[0] = _FOLDING[0], False, True, always
     try:
-        return _unit(img, va, size, mask, flags, None, od)
+        text, lf = _unit(img, va, size, mask, flags, None, od)
+        check_regs(img, va, lf, text)
+        return text, lf
     except PlainFrame:
         _GENERAL[0], _FOLDING[0] = False, keep
         return unit(img, va, size, mask, flags, None, od)
     finally:
-        _GENERAL[0], _FOLDING[0] = False, keep
+        _GENERAL[0], _FOLDING[0], _ALWAYS[0] = False, keep, False
+
+
+def forms(img, va, size):
+    """the forms runnable() tries, in order. The general one first where unit()'s has stand-ins that cannot run: exception
+    handlers, and registers no C++ convention passes values in (a static function there, whose convention cl chooses)"""
+    import callregs
+    lf = lift2il.Lifter.__new__(lift2il.Lifter)
+    lf.va, lf.img = va, img
+    if eh_function(img, va, size) or own_regs(img, lf, va, False):
+        return ["general", "source"]
+    calls = {t for t in (callregs._target(i) for i in img.insns(va, size) if i.mnemonic in ("call", "jmp")) if t is not None and not va <= t < va + size}
+    return ["general", "source"] if any(own_regs(img, lf, t, False) for t in calls) else ["source", "general"]
+
+
+def runnable(img, va, size, mask=None, flags=None, od=None, form=None):
+    """(C++ text, lifter) for any function whose code lifts to IL. lf.form says which C++ it is:
+      source    unit()'s, which looks for the source's own shape;
+      general   unit_runs(always=True): the IL written down as it is, with gotos, the frame one array of bytes: where forms()
+                has it first, and for every function unit() refuses (lf.form_why: why).
+    form: only that one. What neither can write raises Unsupported."""
+    why = None
+    order = [form] if form else forms(img, va, size)
+    for k, f in enumerate(order):
+        try:
+            if f == "general":
+                text, lf = unit_runs(img, va, size, mask, flags, od, always=True)
+            else:
+                text, lf = unit(img, va, size, mask, flags, None, od)
+        except Exception as ex:
+            if hasattr(ex, "parent") or k == len(order) - 1:
+                raise
+            why = "%s: %s" % (type(ex).__name__, ex)
+            continue
+        lf.form, lf.form_why = f, why
+        return c_loops(byte_calls(one_object(text)), flags), lf
+
+
+_BLOCK = re.compile(r"\bmem(?:cpy|set|move)\(\((?:const )?void\*\)\((\w+|\(int\)g_\w+)\), "
+                    r"(?:\((?:const )?void\*\)\((\w+|\(int\)g_\w+)\)|[^;]*?), \(unsigned int\)\(\(int\)(\d+)\)\)")
+_GDECL = 'extern "C" unsigned char %s[];\n'
+
+
+def overlaid(text):
+    """A global read or written whole (*(int*)g_005e2470) and one of its bytes by a name of its own (*(unsigned char*)
+    g_005e2473): one object, (g_005e2470 + 3). As two, cl moves a load of the one over a store to the other."""
+    size = {"char": 1, "bool": 1, "short": 2, "int": 4, "float": 4, "double": 8, "__int64": 8}
+    wide = {}
+    for ty, x in re.findall(r"\*\((?:unsigned )?(\w+)\*\)(g_[0-9a-f]{8})\b", text):
+        wide[x] = max(wide.get(x, 0), size.get(ty, 0))
+    for x, n in sorted(wide.items()):
+        for d in range(1, n):
+            y = "g_%08x" % (int(x[2:], 16) + d)
+            if _GDECL % y in text and _GDECL % x in text:
+                text = re.sub(r"\b%s\b" % y, "(%s + %d)" % (x, d), text.replace(_GDECL % y, ""))
+    return text
+
+
+def one_object(text):
+    """Globals inside a block the function copies or clears whole (memcpy(g_005aa138, p, 64); .. g_005aa148 ..) are parts of
+    that one object: written so, (g_005aa138 + 16). As objects of their own cl takes them for untouched by the copy, and
+    reads them before it."""
+    text = overlaid(text)
+    if "mem" not in text:
+        return text
+    at = {}
+    for m in re.finditer(r"^\s*(\w+) = \(int\)\(\(int\)(g_[0-9a-f]{8})\);", text, re.M):
+        at.setdefault(m.group(1), set()).add(m.group(2))
+    spans = []
+    for m in _BLOCK.finditer(text):
+        for p in m.group(1, 2):
+            g = {p[5:]} if p and p.startswith("(int)g_") else at.get(p, ())
+            spans += [(int(x[2:], 16), int(m.group(3)), x) for x in g if re.fullmatch(r"g_[0-9a-f]{8}", x) and _GDECL % x in text]
+    for lo, n, x in sorted(spans, key=lambda z: (z[0], -z[1])):
+        for y in sorted(set(re.findall(r"\bg_[0-9a-f]{8}\b", text))):
+            d = int(y[2:], 16) - lo
+            if 0 < d < n and _GDECL % y in text and _GDECL % x in text:
+                text = re.sub(r"\b%s\b" % y, "(%s + %d)" % (x, d), text.replace(_GDECL % y, ""))
+    return text
+
+
+def with_form(text, lf):
+    """the text with a first line that says which form it is"""
+    why = " (no source form: %s)" % str(lf.form_why).replace("\n", " ")[:200] if lf.form_why else ""
+    return "// %s form%s\n%s\n" % (lf.form, why, text.rstrip("\n"))
 
 
 def eh_function(img, va, size):
@@ -5417,6 +5727,14 @@ def squares_in_place(text):
         if j >= len(lines) or len(re.findall(r"\b%s \* %s\b" % (t, t), lines[j])) != 1 or \
                 len(re.findall(r"\b%s\b" % t, lines[j])) != 2:
             continue
+        depth, end = 0, None                                 # (a difference of two loads is a factor in parentheses)
+        for q, c in enumerate(load[9:]):
+            depth += (c == "(") - (c == ")")
+            if not depth:
+                end = q
+                break
+        if end != len(load) - 10:
+            load = "(%s)" % load
         lines[j] = re.sub(r"\b%s \* %s\b" % (t, t), lambda _m: "%s * %s" % (load, load), lines[j])
         drop.add(i)
         drop.update(k for k, x in enumerate(lines) if re.match(r"^ +float %s;$" % t, x))
@@ -7311,7 +7629,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
-    if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)):
+    if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)) and (
+            not (_GENERAL[0] and _ALWAYS[0]) or any(re.search(r"\b_axmm\d:(?!e00[48]\b)", l_) for l_ in il)):
         raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")
     if getattr(lf, "eh", None) and not partial:       # (the handlers and funclets: ehwrite.py; here the body alone)
         import ehlift
@@ -7319,7 +7638,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         lf.lines = ehlift.plain(lf.lines)
     elif _GENERAL[0]:
         lf.eh_il = list(il)
-    il = lift2il.temp_names(il, lf)
+    il = wide_temps(lift2il.temp_names(il, lf))
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
         st = os.environ["L2C_RAISE"]
@@ -7428,7 +7747,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                          CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
                          lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
     if _GENERAL[0] and not partial:
-        if not lf.eh and not any(re.search(r"<- _l\d+:\S+ ; .*\bs0=&", l) for l in lf.eh_il):
+        if not lf.eh and not _ALWAYS[0] and not any(re.search(r"<- _l\d+:\S+ ; .*\bs0=&", l) for l in lf.eh_il):
             raise PlainFrame()
         return eh_general(lf, img, va, params, ret, typed0, lang_c, bool(od), inl), lf
     if lf.eh:
@@ -7873,9 +8192,44 @@ def bool_vars(text):
     return head + body
 
 
+def byte_calls(t):
+    """`(bool)f(x)` of a callee declared int (another call of it wants the int) tests all of eax, where the code tests al"""
+    for f in set(re.findall(r"\(bool\)(FUN_[0-9a-f]{8})\(", t)):
+        if re.search(r"(?m)^(?:extern \"C\" )?int (?:__\w+ )?%s\(" % f, t):
+            t = t.replace("(bool)%s(" % f, "(unsigned char)%s(" % f)
+    return t
+
+
+def c_loops(t, flags):
+    """A /TC unit: C has no declaration in a for"""
+    if not flags or "/TC" not in flags.split():
+        return t
+    return re.sub(r"for \((unsigned int il2c_n = [^;]*;)", r"\1 for (;", t)
+
+
+def case_decls(t):
+    """`T* op1 = x;` that stands in a switch itself, with a case behind it: no jump may pass an initialiser (C2360), so the
+    declaration and the value apart"""
+    if "switch (" not in t:
+        return t
+    out, stack = [], []
+    for l in t.split("\n"):
+        m = re.match(r"^( +)((?:const |struct )?\w+(?: \w+)*(?: ?\*+)? ?)((?:op|mp|il2c_mp)\d+) = (.*;)$", l)
+        if m and stack and stack[-1]:
+            l = "%s%s%s;\n%s%s = %s" % (m[1], m[2], m[3], m[1], m[3], m[4])
+        s = l.strip()
+        if s.startswith("}") and stack:
+            stack.pop()
+        if s.endswith("{"):
+            stack.append(s.startswith("switch (") or " switch (" in s)
+        out.append(l)
+    return "\n".join(out)
+
+
 def cl_major():
     """the major version of the compiler the unit is for (14 = Visual C++ 2005)"""
-    m = re.match(r"\d+", os.environ.get("C2_BUILD", "14"))
+    b = os.environ.get("C2_BUILD", "14")
+    m = re.match(r"\d+", c2build.ALIASES.get(b, b))
     return int(m.group(0)) if m else 14
 
 
@@ -7932,6 +8286,8 @@ INTRIN = {
 def sse_helpers_text():
     """spore-decomp's reviewed sse_helpers.h (SseRoundToInt, SseClamp, ...), included as text so a lifted unit compiles
     alone; a port into the project replaces it with `#include "sse_helpers.h"`. L2C_SSE_HELPERS names the file."""
+    if _GENERAL[0]:
+        return SSE_FALLBACK
     p, d = os.environ.get("L2C_SSE_HELPERS") or "", os.path.abspath(__file__)
     while not p or not os.path.isfile(p) and "L2C_SSE_HELPERS" not in os.environ:
         d, last = os.path.dirname(d), d                     # beside this checkout, or beside the one a worktree is in
@@ -8115,6 +8471,9 @@ def lift_main(argv):
     ap.add_argument("--partial", action="store_true", help="emit what lifts, with a comment at each unsupported "
                     "construct (a structural draft of a big function)")
     ap.add_argument("--outline", action="store_true", help="one line per basic block instead of C++")
+    ap.add_argument("--runs", action="store_true", help="C++ that behaves as the function does, for any function that "
+                    "lifts: the source's shape, or else the general form (gotos, the frame as one array)")
+    ap.add_argument("--form", choices=("source", "general"), help="with --runs: that form alone")
     a = ap.parse_args(argv)
     if a.c2:
         os.environ["C2_BUILD"] = a.c2
@@ -8125,6 +8484,9 @@ def lift_main(argv):
         print(outline(img, va, a.size))
         return 0
     try:
+        if a.runs or a.form:
+            sys.stdout.write(with_form(*runnable(img, va, a.size, form=a.form)))
+            return 0
         text, _ = unit(img, va, a.size, None, partial=a.partial)
     except (lift2il.Unsupported, Unsupported) as ex:
         sys.exit("not lifted: %s (--partial drafts around it)" % ex)
@@ -8137,7 +8499,7 @@ def main(argv):
         return lift_main(argv[1:])
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("unit", "check", "outline"))
+    ap.add_argument("cmd", choices=("unit", "run", "check", "outline"))
     ap.add_argument("corpus")
     ap.add_argument("va", nargs="?")
     ap.add_argument("--sample", type=int, default=100)
@@ -8146,6 +8508,7 @@ def main(argv):
     ap.add_argument("--json")
     ap.add_argument("--partial", action="store_true", help="unit: emit what lifts, with a comment at each "
                     "unsupported construct (a structural draft of a big function); never scored as a match")
+    ap.add_argument("--form", choices=("source", "general"), help="run: that form alone")
     ap.add_argument("--od", action="store_true", help="unit: the /Od shape (il2c_od.py: temporaries folded into "
                     "expressions, one frame struct); the default when the corpus row's flags contain /Od")
     a = ap.parse_args(argv)
@@ -8159,6 +8522,21 @@ def main(argv):
         head = json.loads(f.readline())
         r = next(json.loads(l) for l in f if json.loads(l)["va"] == a.va)
         print(outline(Image(head["image"]), int(a.va, 16), r["size"], corpusmod.unpack(r["mask"])))
+        return 0
+    if a.cmd == "run":
+        import importlib
+        va = a.va.lower().replace("0x", "").zfill(8)
+        r = next(x for x in rows if x["va"] == va)
+        os.environ["C2_BUILD"] = r.get("c2") or head["c2"]
+        importlib.reload(lift2il)
+        try:
+            text = with_form(*runnable(Image(head["image"]), int(va, 16), r["size"], corpusmod.unpack(r["mask"]),
+                                       r.get("flags") or head.get("flags"), form=a.form))
+        except Exception as ex:                            # (Unsupported, or a piece of another function: ehlift.PartOf)
+            if not isinstance(ex, (lift2il.Unsupported, Unsupported)) and not hasattr(ex, "parent"):
+                raise
+            sys.exit("no C++: %s" % ex)
+        sys.stdout.write(text)
         return 0
     if a.cmd == "unit":
         va = a.va.lower().replace("0x", "").zfill(8)

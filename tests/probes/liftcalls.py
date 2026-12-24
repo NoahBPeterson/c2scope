@@ -31,6 +31,11 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00.5") or _os.environ.get
         _m = _re.search(r"(\d+) functions through C\+\+ and back: ", _t)
         check("liftcalls run --cpp, registers of a private convention: right or refused by the C++ writer",
               (_rc, bool(_m) and int(_m[1]) > 10, bool(_re.search(r"\bwrong\b", _t))), (0, True, False))
+        # the general form writes those registers down as parameters: every convention works
+        _rc, _t = _lcrun("run", "--cpp", "--form", "general", "--jobs", "3", "--only", REGS + r"|then forwarded|^/O2: a static that calls one with a switch|^a count and|vsprintf|pushed on by|^/O2: E|shifted left as 64")
+        _m = _re.search(r"(\d+) functions through C\+\+ and back: (\d+) right", _t)
+        check("liftcalls run --cpp --form general: registers of a private convention, argument lists, 64-bit shifts",
+              (_rc, bool(_m) and int(_m[2]) > 60, bool(_re.search(r"\bwrong\b", _t))), (0, True, False))
         # what cl itself makes of callers and callees in C++
         _rc, _t = _lcrun("run", "--cl", "--jobs", "3")
         _m = _re.search(r"(\d+) cases: (\d+) right(?:, (\d+) known)?$", _t.strip())
@@ -38,4 +43,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00.5") or _os.environ.get
               (_rc, bool(_m) and int(_m[1]) == int(_m[2]) + int(_m[3] or 0), bool(_m) and int(_m[1]) > 100, bool(_m) and int(_m[3] or 0) == 0),
               (0, True, True, True))
     else:
-        skip("liftcalls run (4 checks)", "no Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+        skip("liftcalls run (5 checks)", "no Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")

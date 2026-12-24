@@ -1093,6 +1093,49 @@ Known limits: a class caught by value is moved to its place in the frame as byte
 one that keeps its own address is wrong there; a caught template class has no C++ (its IL is right); `_set_se_translator`
 and exceptions of the processor are not run.
 
+## C++ that behaves the same, for any function (`il2c_lift.runnable`, `tools/liftrun.py`)
+
+`il2c_lift.unit` looks for the source's shape and refuses what it finds none for. `il2c_lift.runnable` refuses only what
+C++ cannot say. It gives one of two forms, and the text's first line says which:
+
+- **source**: `unit`'s text.
+- **general**: the IL written down as it is by `ehwrite.py`. It has `goto`s, the frame is one array of bytes at the
+  original's offsets (`fr` stands for the frame's base), and x87 temporaries are doubles. It matches nothing, but it is
+  more often right than the source form.
+
+The general form comes first for a function with handlers and for one whose own or whose callees' arguments are in
+registers no C++ convention uses; the source form comes first for all others.
+
+```
+il2c_lift.py run CORPUS.jsonl VA [--form general]
+il2c_lift.py lift GAME.exe VA --size N --c2 15.00 --runs [--form general]     # no corpus needed
+```
+
+**Registers no declaration can name** (cl gives a `static` its own convention). The function is written `FUNr_<va>`, with
+those registers as its first parameters in the order eax, ecx, edx, ebx, esi, edi, ebp, then its stack words. Every lifted
+caller calls it so: the lifted sides agree with each other, not with the binary's code.
+
+**Arguments built through esp** (`push ecx; mov ecx, esp; call copy_constructor; call f`): the slot below the frame has a
+name of its own in the array, the constructor gets its address, and the call passes what is in it by then.
+
+**The test.** `liftrun.py CORPUS.jsonl --va VA,.. | --vas FILE [--form source|general|both] [--jobs N] [--out DIR]` lifts,
+compiles with the row's own flags (several files in one cl process, `clbatch.py`) and runs both codes in unicorn from the
+same made-up states. It compares calls, arguments, what pointers to locals point to, stores and results. Without `--form` it judges the first form,
+and the other one for the functions where the first does not agree. DIR/out.jsonl has one verdict a function; each version's
+source is beside it. Needs a Python with unicorn (`uv sync --extra liftcheck`, or `LIFTCHECK_PYTHON`).
+
+| verdict | meaning |
+|---|---|
+| agrees | no run differs; `ins_run` of `nins` instructions were run |
+| agrees in part | the same, but the runs that got to something the judge does not run were left out |
+| wrong | a run differs: `kind`, `msg`, and the state (`seed`, `ov`) that shows it |
+| wrong after null | only after both sides read through a null pointer |
+| not judged | the reason is in `nj`: a `static`, whose registers cl chooses, or something the judge cannot run |
+| refused / cl error | no C++, or cl rejects it: `msg` |
+
+A difference is put down to rounding only where the original differs from itself, at that place or before it, when its
+floating instructions round another way.
+
 ## Every way of passing values (`tools/liftcalls.py`)
 
 A caller and its callee, both small, for each way cl passes values between functions. Most are written with cl's inline

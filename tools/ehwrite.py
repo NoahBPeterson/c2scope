@@ -112,10 +112,34 @@ def framed(lines, slots):
     return out
 
 
+X87 = re.compile(r"(?<![\w?@$.\[])(t\d+):([54])004\b")
+
+
+def wide(lines):
+    """A value the code keeps on the x87 stack has not been rounded to a float: its temporary is a double here (the C
+    runtime sets the unit to 53 bits), and only a store or an argument rounds it. (`a*a + b*b - c` with floats is another
+    number where the terms cancel out: M&B 00409ac0.)"""
+    out = []
+    for l in lines:
+        m = re.match(r"I \S+ (\S+) \S+ \S+ \| ", l)
+        if m and m[1] in ("OPARG", "OPCALL", "OPRET", "OPASM", "OPASMBLK"):
+            if m[1] == "OPCALL":                             # (its result: st0 as it is)
+                a, s, b = l.partition(" <- ")
+                l = X87.sub(r"\1:\g<2>008", a) + s + b
+        elif m:
+            l = X87.sub(r"\1:\g<2>008", l)
+        out.append(l)
+    return out
+
+
+LIST = 16                 # how many words of an argument list are copied into the frame array
+
+
 class Writer:
     def __init__(self, lf, img, va, params, emitter, tidy=lambda t: t):
         """emitter(lines, params, ret): a LiftEmitter that shares its declarations with the others of this unit"""
         self.lf, self.img, self.va, self.params, self.emitter, self.tidy = lf, img, va, params, emitter, tidy
+        self.entry = []                            # what else is set at the start: values given in registers
         self.body, self.frame, self.parts = parts(lf.eh_il)
         self.seh = self.frame["kind"] == "seh"
         self.to = [max(-1, int(x)) for x in self.frame["to"].split(",") if x != "-"]
@@ -164,7 +188,7 @@ class Writer:
             elif op in ("OPEHRESUME",) or op == "OPNONE":
                 continue
             out.append(l)
-        return framed(out, self.slots)
+        return wide(framed(out, self.slots))
 
     def text(self, il, who, ret, params=()):
         """(declarations, statements) of a part"""
@@ -350,9 +374,15 @@ class Writer:
                                                                           "    return 0;", "}"]
         d, s = self.structured(self.body, None, ret, self.params, [(a, lv + 1) for a, lv in excepts])
         b = ["    int eh_to = 0;"] * bool(excepts) + ["    %s = -1;" % self.st]
+        if objects:                                # (a return inside __try .. __finally calls __local_unwind2; the original's code
+            v = ret != "void"                      # runs its __finally blocks itself on the way there)
+            b += ["    %s eh_ret;" % ret] * v + ["    int eh_done = 0;"] * bool(excepts)
+            s = [re.sub(r"\breturn\b([^;]*);", lambda m: "{ %s%s__leave; }" % (
+                "eh_ret =%s; " % (m[1] or " 0") if v else "", "eh_done = 1; " if excepts else ""), l) for l in s]
         core = ["    " + l for l in s]
         if excepts:
             core = ["eh_again:", "    __try {"] + core + ["    } __except (eh_filter(fr, _exception_info(), &eh_to)) { }"]
+            core += ["    if (eh_done) __leave;"] * objects
             core += ["    eh_unwind(fr, eh_to);"] * objects
             core += ["    switch (eh_to) {"] + ["    case %d: %s = %d; break;" % (lv, self.st, self.to[lv]) for _a, lv in excepts] + ["    }", "    eh_to++;", "    goto eh_again;"]
         if objects:
@@ -360,16 +390,27 @@ class Writer:
                 core = [l[4:] for l in core]
             core = ["    __try {"] + ["    " + l if not l.startswith("eh_again") else l for l in core] + ["    } __finally {", "        eh_unwind(fr, -1);", "    }"]
         if ret != "void":
-            core.append("    return 0;")
+            core.append("    return %s;" % ("eh_ret" if objects else "0"))
         return (["#include <excpt.h>"] if excepts else []) + fin + out, sig, d, b + core
 
     def write(self, sig, ret, types):
         """types: the parameters' C types -> (declarations before the function, the function's text)"""
         head, sig, d, b = (self.sehs if self.seh else self.cxx)(sig, ret)
-        low = -min(self.slots + [0]) + 16
+        # (the whole frame: a local reached from another one's address has no slot of its own here: M&B 0054675e)
+        deep = [e for e, _b in getattr(self.lf, "at", {}).values() if isinstance(e, int) and -0x100000 < e < 0]
+        low = -min(self.slots + deep + [0]) + 16
         low += -low % 16
         high = max([o + 16 for o in self.slots] + [8 + 4 * len(self.params) + 16])
-        t = ["    __declspec(align(16)) char eh_frame[%d];" % (low + high), "    int fr = (int)eh_frame + %d;" % low] + d
+        # (aligned only for vectors: cl 13.10 loses the frame register of an aligned function that ends in a tail call)
+        big = any("__m128" in l for l in d + b)
+        # an address of the last parameter, or of what is behind it: a list of arguments (`...`), whose words come along
+        more, last = [], self.params[-1] if self.params else None
+        if last and not self.lf.ret_pop and re.fullmatch(r"a\d+", last) and any(
+                int(m[1]) >= int(last[1:]) for l in self.lf.eh_il if "s0=&" in l for m in re.finditer(r"\b_a(\d+):", l)):
+            top = int(last[1:]) + 4
+            high = max(high, top + 4 * LIST + 16)
+            more = ["    for (int eh_k = 0; eh_k < %d; ++eh_k) ((int*)(fr + %d))[eh_k] = ((volatile int*)&%s)[eh_k + 1];" % (LIST, top, last)]
+        t = ["    %schar eh_frame[%d];" % ("__declspec(align(16)) " if big else "", low + high), "    int fr = (int)eh_frame + %d;" % low] + d
         k = next((k for k, l in enumerate(b) if not re.match(r"^    int \w+ = ", l)), 0)
-        homes = ["    *(%s*)(fr + %s) = %s;" % (types[p], p[1:], p) for p in self.params]
+        homes = ["    *(%s*)(fr + %s) = %s;" % (types[p], p[1:], p) for p in self.params] + more + self.entry
         return head, sig + "{\n" + "\n".join(t + b[:k] + homes + b[k:]) + "\n}\n"

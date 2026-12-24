@@ -23,7 +23,7 @@ Integers and pointers, in arguments, stores and results, are compared exactly. W
 A run says nothing (it is not judged, `nj` says why) where C has no answer or the state cannot be real: a local array read
 outside its bounds on a forced branch, a copy onto itself, a return address overwritten, a domain error.
 """
-import sys, json, re, struct, math, random, collections, itertools
+import fractions, sys, json, re, struct, math, random, collections, itertools
 from unicorn import *
 from unicorn.x86_const import *
 import os
@@ -524,6 +524,11 @@ class Run:
         if f=='x87round64':
             if s.cw: raise NotJudged('x87 rounding mode')
             return s.rn(a[0]) if a[0]==a[0] and abs(a[0])<2**63 else -2**63
+        if f=='x87load80':
+            e,q=a[2]&0x7fff,(a[1]&M32)<<32|a[0]&M32; g=-1.0 if a[2]&0x8000 else 1.0
+            if e==0x7fff: return g*float('inf') if q<<1&(1<<64)-1==0 else float('nan')
+            try: return g*float(fractions.Fraction(q)*fractions.Fraction(2)**(e-16446)) if q else g*0.0
+            except OverflowError: return g*float('inf')
         if f=='x87round16': v=s.rn(a[0]) if a[0]==a[0] and abs(a[0])<2**62 else 1<<16; return v if -32768<=v<32768 else -32768
         if f=='cvtss2si': return round(f32(a[0])) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
         if f in('min4','max4'): p,q=(f32(float(z)) for z in a); return (p if p<q else q) if f=='min4' else (p if p>q else q)
@@ -805,7 +810,8 @@ class Asm:
     def __init__(s,img):
         s.img=img; uc=s.uc=Uc(UC_ARCH_X86,UC_MODE_32)
         uc.mem_map(img.base,img.size); uc.mem_write(img.base,bytes(img.mem))
-        for a,n in((FLO,FHI-FLO),(RET,0x1000),(TR,0x1000),(0,0x1000)): uc.mem_map(a,n)
+        for a,n in((FLO,FHI-FLO),(RET,0x1000),(TR,0x1000)): uc.mem_map(a,n)
+        uc.mem_map(0,0x1000,3)                      # (data: a call through a made-up small pointer runs nothing)
         uc.mem_write(0,b'\xff'*4096)
         s.mapped=set(); s.m=None; s.native=None; s.pend=None
         uc.hook_add(UC_HOOK_MEM_READ,s.on_read); uc.hook_add(UC_HOOK_MEM_WRITE,s.on_write)
@@ -815,7 +821,7 @@ class Asm:
     def unmapped(s,uc,acc,a,n,v,u):
         for p in {a&~0xfff,(a+n-1)&0xfffff000}:
             if p not in s.mapped:
-                try: uc.mem_map(p,0x1000)
+                try: uc.mem_map(p,0x1000,3)
                 except UcError: pass                     # (one of those mapped from the start)
                 s.mapped.add(p)
         if acc==UC_MEM_READ_UNMAPPED: s.fill(a,s.m.rd(a,n))
@@ -957,7 +963,7 @@ class Asm:
                 s.why=None; s.pc=None
                 try: uc.emu_start(pc,0xFFFFFFF0)
                 except UcError as e:
-                    if e.errno==UC_ERR_FETCH_UNMAPPED: s.pc=uc.reg_read(UC_X86_REG_EIP); s.why='stop'
+                    if e.errno in(UC_ERR_FETCH_UNMAPPED,UC_ERR_FETCH_PROT): s.pc=uc.reg_read(UC_X86_REG_EIP); s.why='stop'
                     else: raise NotJudged('emulator: %s at %x'%(e,uc.reg_read(UC_X86_REG_EIP)))
                 if s.why=='steps': raise Stop()
                 a=s.pc; s.at=a; guard+=1

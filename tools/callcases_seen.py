@@ -49,6 +49,11 @@ def written(case):
     # a register that holds something else at a call of a function that does not read it, though what it calls is not known
     case("ecx compared, then a call of a function that calls through a pointer", call2, "push esi|mov eax, [esp+8]|mov esi, [esp+12]|mov ecx, 1024|cmp eax, ecx|jg L1|test esi, 1|je L1|not eax|mov ecx, eax|and ecx, esi|test cl, cl|js L1|inc esi|L1:|call @f|add eax, esi|pop esi|ret",
          "call dword ptr @ph|add eax, 8|ret", "mov eax, 7|ret", passed=2)
+    # ecx an address at a call whose callee first calls something that saves ecx for itself, or gives it to cpuid
+    case("ecx saved by the callee's callee, which calls nothing", call2, "mov ecx, [esp+4]|mov edx, [esp+8]|push edx|push ecx|call @f|add esp, 8|ret",
+         "call @h|mov eax, [esp+4]|sub eax, [esp+8]|ret", "push ecx|cmp dword ptr @ph, 7|jb L1|xor ecx, ecx|L1:|mov ecx, esp|mov ecx, [ecx]|add esp, 4|ret", passed=2)
+    case("ecx left in front of cpuid", call2, "mov ecx, [esp+4]|mov edx, [esp+8]|push edx|push ecx|call @f|add esp, 8|ret",
+         "push ebx|mov eax, 0|cpuid|mov eax, [esp+8]|sub eax, [esp+12]|pop ebx|ret", passed=2)
     # a float result in xmm0 of a function that computes with vectors
     case("result xmm0, summed from a vector", "push esi|call @e|add esp, 4|movss dword ptr %s, xmm0" % RES(), "mov eax, [esp+4]|push ebp|mov ebp, esp|and esp, 0fffffff0h|sub esp, 32|movups xmm1, [eax+64]|"
          "addps xmm1, xmm1|movaps [esp], xmm1|movss xmm0, dword ptr [esp]|addss xmm0, dword ptr [esp+4]|mov esp, ebp|pop ebp|ret")

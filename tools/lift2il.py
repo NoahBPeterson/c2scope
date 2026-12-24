@@ -190,7 +190,7 @@ VOID_RET = os.environ.get("L2C_VOIDRET", "")         # Lifter.leftover_eax ("0":
 
 class Lifter:
     # what is known of the functions this one calls, by address
-    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_reads_guess", "_reads_named", "_callee_named", "_no_stack_args", "_callee_this",
+    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_reads_guess", "_reads_named", "_callee_named", "_ecx_deep", "_no_stack_args", "_callee_this",
                   "_callee_reads_arg", "_custom_regs", "_is_ftol", "_dvrm_kind")
 
     @staticmethod
@@ -225,6 +225,7 @@ class Lifter:
             self.ins = self._cut_padding(self.ins)
         self.md = img.md
         self.chkstk = None                 # (index of the __chkstk call, frame size): run() fills it
+        self._ecx_deep = {}                # the same -> True: that it reads no ecx is known from all it calls, not from it alone
         self._callee_named = {}            # callee with `...` -> the bytes of its named arguments (callee_reads)
         self.mem_slots = set()                   # .. and which of its dwords (_lN) a call takes
         self.memargs, self.mem_base = False, 0    # outgoing arguments as the frame's memory (mem_push, mem_args)
@@ -473,6 +474,32 @@ class Lifter:
         if m == "cwd" or m in ("mul", "imul", "div", "idiv") and len(i.operands) == 1 and i.operands[0].size == 2:
             out["edx"] = (0, 0xFFFF)
         return out
+
+    def argument_room(self, k):
+        """Is the `push ecx` at k room for an argument that is written through a copy of esp right behind it (`push ecx;
+        mov ecx, [esp+0x34]; mov eax, esp; mov [eax], ecx`: Spore 00fff4fc)? Then ecx was given nothing"""
+        if self.od_ret or self.ins[k].mnemonic != "push" or self.ins[k].op_str != "ecx":
+            return False
+        for q in range(k + 1, min(k + 4, len(self.ins) - 1)):
+            i = self.ins[q]
+            if i.mnemonic != "mov":
+                return False
+            if i.op_str in ("eax, esp", "ecx, esp", "edx, esp"):
+                return any(x.mnemonic == "mov" and x.op_str.startswith("dword ptr [%s], " % i.op_str[:3])
+                           for x in self.ins[q + 1:q + 3])
+        return False
+
+    def only_part(self, k, r):
+        """Does instruction k take register r only for the part it leaves as it is (`mov cl, [edi]`)? Then nothing was given in r"""
+        i = self.ins[k]
+        if r in self.part_writes(k) and i.mnemonic in ("sbb", "xor", "sub") and len(i.operands) == 2 and \
+                i.op_str.split(", ")[0] == i.op_str.split(", ")[1]:
+            return True                                      # (`sbb cl, cl`)
+        if r not in self.part_writes(k) or i.mnemonic not in ("mov", "movzx", "movsx") and not i.mnemonic.startswith("set"):
+            return False
+        o = i.operands[1] if len(i.operands) > 1 else None
+        return o is None or not (o.type == X.X86_OP_REG and full(self.md.reg_name(o.reg)) == r or o.type == X.X86_OP_MEM and r in {
+            full(self.md.reg_name(q)) for q in (o.mem.base, o.mem.index) if q})
 
     def find_merges(self):
         """Writes of a part of a register (`mov al, 1`, `or ah, 4`) whose other bits are read afterwards and are not
@@ -1448,6 +1475,15 @@ class Lifter:
         """Bytes that do not decode end the instruction list; when a jump goes to code behind them, they are data (as in
         cut_data) and the list goes on there."""
         end = self.va + self.size
+        k = 0
+        while k < len(self.ins):                             # (`jmp T` over a few bytes of data, which decode past T)
+            i, k = self.ins[k], k + 1
+            t = i.operands[0].imm & 0xFFFFFFFF if i.mnemonic == "jmp" and i.operands[0].type == X.X86_OP_IMM else 0
+            if i.address + i.size < t < min(end, i.address + 0x40) and not any(j.address == t for j in self.ins[k:k + 0x40]) and \
+                    self.ins[-1].address > t:
+                more = self.img.insns(t, end - t)
+                if more and more[-1].address + more[-1].size == self.ins[-1].address + self.ins[-1].size:
+                    self.ins = self.ins[:k] + more
         while self.ins and not any(i.address in self.switches for i in self.ins):
             e = self.ins[-1]
             to = [t for i in self.ins if i.mnemonic[0] == "j" and i.operands and i.operands[0].type == X.X86_OP_IMM
@@ -1974,7 +2010,7 @@ class Lifter:
         if self.inside(va):
             return None
         cache = self.__dict__.setdefault("_callee_" + r, {})
-        own, subs = "%s, %s" % (r, r), {r, r[1:], r[1] + "l", r[1] + "h"}
+        own, subs = {"%s, %s" % (x, x) for x in (r, r[1:], r[1] + "l")}, {r, r[1:], r[1] + "l", r[1] + "h"}
         if va in cache:
             return cache[va]
         cache[va] = None                                 # (recursion)
@@ -2006,7 +2042,7 @@ class Lifter:
                                                                i.address in self.ecx_passed(va)):
                     res = True
                     break
-                if not (m == "push" and i.op_str == r) and not (m in ("xor", "sub", "sbb") and i.op_str == own) and \
+                if not (m == "push" and i.op_str == r) and not (m in ("xor", "sub", "sbb") and i.op_str in own) and \
                         not (m in ("or", "and") and i.op_str in (r + ", -1", r + ", 0xffffffff", r + ", 0")) and \
                         not (m == "or" and i.op_str == r[1] + "l, 0xff"):
                     rd, wr = i.regs_access()
@@ -2015,6 +2051,8 @@ class Lifter:
                     if m in ("test", "cmp"):            # (capstone drops the register of `test [m], r`)
                         rd |= {self.md.reg_name(o.reg) for o in i.operands if o.type == X.X86_OP_REG}
                         wr = set()
+                    if m == "cpuid":                    # (its subleaf: never an argument)
+                        rd -= {"ecx"}
                     if m not in ("call", "jmp") or tgt is None:
                         if rd & subs:
                             res = True
@@ -2059,6 +2097,11 @@ class Lifter:
                 if n is not None and n >= len(ins):
                     unknown = True
         cache[va] = True if res else None if unknown else False
+        if cache[va] is None and depth == 3 and r == "ecx" and hasattr(self.img, "insns"):
+            import callregs, calleefacts                 # (its callees and theirs, however deep, __SEH_prolog among them)
+            f = calleefacts.facts(self.img, va) if calleefacts.starts(self.img, va) else {"lost": True}
+            if not f.get("lost") and "ecx" not in callregs.entry_reads(self.img, va) | f["regs"]:
+                cache[va], self._ecx_deep[va] = False, True
         return cache[va]
 
     @staticmethod
@@ -2082,6 +2125,9 @@ class Lifter:
             if m in ("pop", "call", "ret", "leave", "int3") or m[0] == "j":
                 return False
             if "esp" not in o:
+                continue
+            q = re.match(r"\w+, (?:byte|word|dword|qword) ptr \[esp \+ (\w+)\]$", o)
+            if q and m != "lea" and int(q[1], 0) >= at + 4:  # (another word read meanwhile: `mov ecx, [esp+0x82c]`, Spore 00e69000)
                 continue
             q = re.match(r"(dword|qword) ptr \[esp(?: \+ (\w+))?\](?:, ([^\[]*))?$", o)
             if not q or "esp" in (q.group(3) or "") or x.operands[0].mem.index:
@@ -2155,6 +2201,12 @@ class Lifter:
         at = 1 if thiscall else len(regs) if regs and regs[0] else 0
         return args[:at] + [tok(x) for x in add] + args[at:], \
             (add + regs if thiscall else regs[:at] + add + regs[at:]), thiscall, False
+
+    def never_ecx(self, va):
+        """Does the function at va, all of whose code could be followed, never read the ecx it is given?"""
+        import calleefacts
+        f = calleefacts.facts(self.img, va)
+        return not f["lost"] and "ecx" not in f["regs"]
 
     def settle(self, va, args, regs, thiscall, fast):
         """The registers of a direct call in the one order, and with the one convention, that the callee's own code says: a
@@ -3064,7 +3116,7 @@ class Lifter:
             # `mov ecx, 400h; cmp eax, ecx; ..; call _errno`: read for something else, and nothing the callee calls reads it
             t = op.imm & 0xFFFFFFFF
             import callregs
-            if self.callee_ecx(t) is None and not callregs._entry_read(self.img, t, "ecx"):
+            if (self.callee_ecx(t) is None or t in self._ecx_deep) and not callregs._entry_read(self.img, t, "ecx"):
                 return False
         return True
 
@@ -3283,7 +3335,8 @@ class Lifter:
                     if not any(self.ins[x].mnemonic not in (("call", "ret", "push") if r == "ecx" else ("call", "ret"))
                                and not self.is_tailjmp(self.ins[x])      # (`push ecx`: room for an argument)
                                for x in at) and not (r == "edx" and self.ret_joins(k)):
-                        if takes and i.operands[0].type == X.X86_OP_IMM and \
+                        if (takes or r == "ecx" and any(self.ins[x].mnemonic == "push" for x in at)) and \
+                                i.operands[0].type == X.X86_OP_IMM and \
                                 self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, r) is False:
                             self.kept.setdefault(k, set()).add(r)      # (`call a; call b`: b's ecx, which a leaves alone)
                             found = True
@@ -3598,9 +3651,12 @@ class Lifter:
                 continue                                # (a register a call only leaves changed: no variable)
             if root not in names:
                 ent = entries.get(root, [])
-                if ent and ent[0][1] == "ecx":
+                if ent and ent[0][1] == "ecx" and any(
+                        ent[0] in ds_ and k_[1] == "ecx" and not self.only_part(k_[0], "ecx") and not self.argument_room(k_[0])
+                        for k_, ds_ in self.reach_defs.items()):
                     names[root] = "_this"
-                elif ent and ent[0][1] in ("edx",):
+                elif ent and ent[0][1] == "edx" and any(
+                        ent[0] in ds_ and k_[1] == "edx" and not self.only_part(k_[0], "edx") for k_, ds_ in self.reach_defs.items()):
                     names[root] = "_aedx"
                 else:
                     names[root] = "t%d" % (1000 + len(names))
@@ -4120,6 +4176,8 @@ class Lifter:
 
     def temp(self, ty="1004"):
         self.ntemp += 1
+        if self.ntemp == 1000:                                  # (t1000 and up are the webs' names)
+            self.ntemp += 1 + max([int(n[1:]) - 1000 for n in self.names.values() if re.fullmatch(r"t1\d{3,}", n)] or [0])
         return "t%d:%s" % (self.ntemp, ty)
 
     def x87_pin(self, k, op, dsts, srcs):
@@ -5404,6 +5462,11 @@ class Lifter:
                             #                                    function pointer in a struct (libjpeg's error_exit, 00853160)
                         if v_ is not None and v_ != thiscall and not (conv_ is not None and conv_[0] == "cdecl" and args):
                             thiscall = v_
+                        if thiscall and args and ops[0].type == X.X86_OP_IMM and not self.od_ret and \
+                                self.callee_pop(ops[0].imm & 0xFFFFFFFF) == 0 and self.callee_reads(ops[0].imm & 0xFFFFFFFF)[0] and \
+                                self.never_ecx(ops[0].imm & 0xFFFFFFFF):
+                            thiscall = False                   # it reads stack arguments, pops none and never looks at ecx
+                            #                                    (`push ecx` just before: Spore 008b3c30)
                         if thiscall and ds_ and all(d[0] in self.pair_pieces for d in ds_) and ops[0].type == X.X86_OP_IMM \
                                 and self.callee_ecx(ops[0].imm & 0xFFFFFFFF) is False:
                             thiscall = False                   # half of a 64-bit sum, and the callee does not read it
@@ -5421,7 +5484,7 @@ class Lifter:
                                 args = args if ecx_ra_ else args[1:]
                                 thiscall = False
                             args = ["%s:1004" % self.var_read(k, r_) for r_ in ra_] + args
-                        if not ra_ and ops[0].type == X.X86_OP_IMM and not self.od_ret and not thiscall and not self.eh:
+                        if not ra_ and ops[0].type == X.X86_OP_IMM and not self.od_ret and not thiscall:
                             # registers the callee reads: its arguments, when every definition reaching here is this
                             # function's own (what the caller's caller left in esi or edi is none)
                             cr_ = self.custom_regs(ops[0].imm & 0xFFFFFFFF)
@@ -5711,6 +5774,14 @@ class Lifter:
                                     self.args_read.update(4 + 4 * j for j in range(n_))
                                 if pops_ and not rets_:
                                     self.ret_pop = max(self.ret_pop, 4 * len(args))
+                                own_ = self.pop_of(k)          # (an import that pops its arguments: LeaveCriticalSection)
+                                if own_ and not pops_ and not rets_ and not thiscall:
+                                    args = ["_a%d:1004" % (4 + 4 * j) for j in range(own_ // 4)]
+                                    self.args_read.update(4 + 4 * j for j in range(own_ // 4))
+                                    self.ret_pop = max(self.ret_pop, own_)
+                            if tgt.type == X.X86_OP_IMM and not self.od_ret and type(esp) is int and esp < 0 and \
+                                    not self.callee_reads(tgt.imm & 0xFFFFFFFF)[0]:
+                                args = []                      # (`jmp terminate`, the frame standing: it gets nothing)
                             note = "s0=?FUN_%08x@@YAXXZ" % (tgt.imm & 0xFFFFFFFF) if tgt.type == X.X86_OP_IMM else ""
                             regs_, fast_ = [], False
                             if thiscall:
@@ -5728,7 +5799,8 @@ class Lifter:
                             elif thiscall:
                                 note = (note + " thiscall=1").strip()
                             elif args and not self.od_ret and (self.callee_pop(tgt.imm & 0xFFFFFFFF) == 4 * len(args)
-                                                               if tgt.type == X.X86_OP_IMM else bool(self.ret_pop)):
+                                                               if tgt.type == X.X86_OP_IMM else bool(self.ret_pop) or
+                                                               self.pop_of(k) == 4 * len(args)):      # (.. or as the import is known to)
                                 note = (note + " stdcall=1").strip()   # (it pops them, as this function's own ret does)
                             toks = []
                             for x in args:
@@ -8144,7 +8216,7 @@ class Lifter:
             if o.type == X.X86_OP_MEM and o.size == 4 and not o.mem.base and not o.mem.index and \
                     m.startswith(("fadd", "fsub", "fmul", "fdiv")):      # (`fld dword` also of a literal: `return 1.5f`)
                 self.x87_f4.add(o.mem.disp & 0xFFFFFFFF)
-            elif o.type == X.X86_OP_MEM and o.size == 10:
+            elif o.type == X.X86_OP_MEM and o.size == 10 and m != "fld":      # (fld: put together below)
                 raise Unsupported("an 80-bit x87 value in memory (%s)" % m)      # (no type of cl's holds one)
         for seq_, fn_ in ((self.LOGSEQ, "log"), (self.LOG10SEQ, "log10"), (self.EXPSEQ, "exp")):
             # cl's inline log / exp (/fp:fast): ln 2 * log2(x); 2^(x log2 e) through f2xm1 / fscale
@@ -8189,6 +8261,20 @@ class Lifter:
                     {2: "1002"}.get(ops[0].size, MTY.get(ops[0].size, "1004")) if un is None else "2004")
                 self.emit(k, "OPASSIGN", [t], [src])
                 self.fpu.append(t)
+            elif ops[0].size == 10:                       # (cl has no such type: the three pieces, put together by a helper)
+                x = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0]
+
+                def at(n):
+                    if x[0] == "[":
+                        z = re.match(r"^\[(.*?)([+-]\d+)?\]$", x)
+                        d = int(z[2] or 0) + n
+                        return "[%s%s]" % (z[1], "%+d" % d if d else "")
+                    z = re.match(r"^_([la])(\d+)$", x)
+                    d = z and (int(z[2]) + n if z[1] == "a" else n - int(z[2]))
+                    if not z or z[1] == "l" and d >= 0:
+                        raise Unsupported("an 80-bit value of %s" % x)
+                    return "_%s%d" % (z[1], abs(d))
+                self.fpu.append(self.lib(k, "x87load80", self.temp(F8), [at(0) + ":2004", at(4) + ":2004", at(8) + ":2002"]))
             else:
                 self.fpu.append(self.opnd(k, ops[0], esp, ebp))
             return
@@ -8201,6 +8287,8 @@ class Lifter:
                 return                                    # dropping a value a later block's back edge left
             if not self.fpu:
                 raise Unsupported("x87 stack underflow")
+            if ops[0].type == X.X86_OP_MEM and ops[0].size == 10:
+                raise Unsupported("an 80-bit value stored: no type of this compiler's")
             if ops[0].type == X.X86_OP_REG:
                 j = self.st(ops[0])
                 self.fpu[j] = self.fpu[-1]
@@ -8316,6 +8404,11 @@ class Lifter:
             return
         if m in ("fnstsw", "fstsw") and ops and ops[0].type == X.X86_OP_REG:
             self.fax = self.fcmp
+            return
+        if m in ("fnstsw", "fstsw") and ops and ops[0].type == X.X86_OP_MEM and self.fcmp is None and re.match(
+                r"^_[la]\d+:", self.opnd(k, ops[0], esp, ebp)):
+            # the status word itself (_statusfp): no compare stands in front of it, and no intrinsic gives it
+            self.emit(k, "OPASM", [self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":1002"], [], "asm=fnstsw")
             return
         if m in ("fnstsw", "fstsw", "wait", "fwait"):
             return
@@ -10825,7 +10918,8 @@ class Lifter:
                          self.ins[k + 1].op_str == "qword ptr [esp]"):
                 # (nor `fld [eax]; ..; sub esp, 8; fstp qword [esp]`: a double argument, 00694fc0)
                 # (not when esp is copied right after: `sub esp, 0x24; mov [ebp-0x38], esp` / `mov ecx, esp` is
-                # room for an object built in the argument area, Spore 0043ffa0)
+                # room for an object built in the argument area, Spore 0043ffa0; also right behind the frame's own
+                # `sub esp`, 0056a3f0)
                 out.add(k)                          # also a late one: pushes follow before the first call, so
                 #                                     the room is the frame (a local passed by address), not arguments
             elif m == "and" and o.startswith("esp, "):
@@ -11011,6 +11105,80 @@ class Lifter:
         return esp, ebp                             # `and esp, -8`: no change to the offsets
 
 
+def unset_esp(il):
+    """Does the IL read esp itself, or a register the webs do not know?"""
+    return any("_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l) for l in (il if isinstance(il, list) else il.split("\n")))
+
+
+def argument_area(lf, il):
+    """The general form knows the frame alone, not esp: what the code does through esp is said with the frame's slots.
+      `mov esi, esp` (an object built where a later call's argument lies)    -> the slot's address
+      a call's stack argument at a place whose address was taken so          -> what is in that slot at the call
+      a word the callee pops and the IL gives no argument for: stored through such an address -> that slot"""
+    at = {i.address: (lf.at[k][0], i) for k, i in enumerate(lf.ins) if k in lf.at and isinstance(lf.at[k][0], int)}
+    made, taken_, out = {l.split("|", 1)[1].split("<-")[0].strip().split(":")[0] for l in il if "|" in l and "<-" in l}, {}, []
+    by_name = {}
+    for k, i in enumerate(lf.ins):
+        if i.mnemonic == "mov" and i.op_str.endswith(", esp") and k in lf.at and i.op_str[:3] != "ebp":
+            n = lf.names.get(lf.find((k, i.op_str[:3])))
+            if n:
+                by_name.setdefault(n, []).append(k)
+    late = []
+    for n, ks in by_name.items():
+        if n not in made and len(ks) == 1 and isinstance(lf.at[ks[0]][0], int) and any(re.search(r"\b%s:" % n, l) for l in il):
+            late.append((lf.ins[ks[0]].address, "I %x OPASSIGN 0 0 | %s:1004 <- _l%d:1004 ; s0=&" % (
+                lf.ins[ks[0]].address, n, -lf.at[ks[0]][0])))
+    for q, l in enumerate(il):
+        a = int(l.split()[1], 16)
+        for x in [x for x in late if l[:2] == "I " and x[0] <= a and not any(
+                p[:2] == "I " and x[0] <= int(p.split()[1], 16) for p in il[max(0, q - 1):q])]:
+            out.append(x[1])
+            late.remove(x)
+            taken_[-int(re.search(r"_l(\d+)", x[1])[1])] = a
+        m = re.match(r"^(I (\S+) OPASSIGN 0 0 \| (?:t\d+):1004 <- )_u_esp:1004$", l)
+        if m and a in at and at[a][0] < 0:
+            l = "%s_l%d:1004 ; s0=&" % (m[1], -at[a][0])
+            taken_[at[a][0]] = a
+        out.append(l)
+    il, out = out, []
+    for l in il:
+        m = re.match(r"^(I (\S+) OPCALL .*?<- \?FUN_([0-9a-f]{8})@@YAXXZ:1004)(.*?)((?: ;.*)?)$", l)
+        a = int(m[2], 16) if m else None
+        if m and a in at and at[a][1].mnemonic == "call" and "sret" not in m[5]:
+            esp, args = at[a][0], m[4].split()
+            regs = list(lf.call_regs.get(a, ())) + [""] * len(args)
+            size = lambda k: next((int(x) for x in re.findall(r"\bb[a-z]%d=(\d+)" % k, m[5])), 8 if args[k][-3:] in ("008",) else 4)
+            off, n = 0, 0
+            for k, x in enumerate(args):
+                if regs[k]:
+                    continue
+                if size(k) == 4 and not re.search(r"\bb[a-z]%d=" % k, m[5]) and taken_.get(esp + off, 1 << 40) < a:
+                    q = next((q for q in range(len(out) - 1, max(-1, len(out) - 1 - 2 * len(args)), -1) if
+                              re.search(r" OPARG .*\| %s <- " % re.escape(x), out[q])), None)
+                    if q is not None:
+                        src = out[q].split(" <- ")[1].split()[0]
+                        out[q] = out[q].split(" <- ")[0] + " <- _l%d:1004" % -(esp + off)
+                        if not src.startswith("_u_") and (src.split(":")[0] in made or not re.match(r"t\d+:", src)):     # (a value pushed there first: it is stored)
+                            w = next((j for j in range(q, -1, -1) if out[j].startswith("I ") and " OPARG " not in out[j] and
+                                      int(out[j].split()[1], 16) <= taken_[esp + off]), None)
+                            if w is not None:
+                                out.insert(w, "I %x OPASSIGN 0 0 | _l%d:1004 <- %s" % (taken_[esp + off], -(esp + off), src))
+                off += size(k)
+            pop = lf.callee_pop(int(m[3], 16)) or 0
+            more = []
+            while off < pop and esp + off < 0 and any(re.search(r"\b_l%d:" % -(esp + off), z) for z in il):
+                t = "t%d:1004" % (900000 + a % 0x10000 * 8 + len(more))
+                out.append("I %s OPARG 0 0 | %s <- _l%d:1004" % (m[2], t, -(esp + off)))
+                more.append(t)
+                off += 4
+            if more:
+                l = "%s%s %s%s" % (m[1], m[4], " ".join(more), m[5])
+                if "stdcall=1" not in l and "thiscall=1" not in l and "fastcall=1" not in l:
+                    l += " stdcall=1" if ";" in l else " ; stdcall=1"
+        out.append(l)
+    return out
+
+
 # instructions cl writes neither by itself nor for an intrinsic
 ASM = {"pushal", "popal", "pushaw", "popaw", "cld", "std", "lcall", "ljmp", "fnclex", "fnsave", "frstor", "fnstenv", "fldenv",
        "popfd", "enter", "iretd", "retf", "fxsave", "fxrstor"}
@@ -11039,6 +11207,21 @@ def assembly(img, va, size):
     return "it takes values from its caller on the x87 stack, which no calling convention does" if takes else None
 
 
+def standing_jump(lf):
+    """Refuse a function that jumps into another one with its own pushes still on the stack (strcpy into strcat's loop):
+    a compiler's tail call takes its frame down first, and no call of the C++ stands for this one."""
+    import calleefacts
+    whole = [lf] + getattr(lf, "parts", [])
+    own = [(q.ins[0].address, q.ins[-1].address + q.ins[-1].size) for q in whole if q.ins]
+    for q in whole:
+        for k, i in enumerate(q.ins):
+            if i.mnemonic == "jmp" and i.operands[0].type == X.X86_OP_IMM:
+                t, e = i.operands[0].imm & 0xFFFFFFFF, q.at.get(k)
+                if e and isinstance(e[0], int) and e[0] < 0 and not any(a <= t < b for a, b in own) and \
+                        not calleefacts.starts(lf.img, t):   # (`jmp terminate`: a call that does not come back)
+                    raise Unsupported("hand-written assembly (it goes on at %x, in another function, with its own pushes on the stack)" % t)
+
+
 LIFT = 1000                       # textmemo.work: a lift, per instruction
 
 
@@ -11051,6 +11234,8 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if bad and not partial and os.environ.get("L2C_FLOWBAD") != "1":
             raise Unsupported("the stack does not add up (%s)" % bad[0] if "flags" not in bad[0]
                               else bad[0])
+        if not partial and not od:
+            standing_jump(got[0])
         if not partial:
             ps = {"%x" % i.address for i in got[0].ins[2:] if i.mnemonic == "push" and i.op_str == "ebp"}
             no = unset(got[1], ps) if ps else None
@@ -11185,7 +11370,10 @@ def checked(make, od=False, partial=False, values=True):
                 raise Unsupported("x87 values on a jump back")
             return walk1(strict, rv, {**force, **more}, late, took)
         if not od and not partial and lf.lost_alias(il):
-            raise Unsupported("an argument slot filled through a copy of esp")
+            whole = argument_area(lf, il.split("\n") if isinstance(il, str) else il)
+            if lf.lost_alias(whole) or unset_esp(whole):
+                raise Unsupported("an argument slot filled through a copy of esp")
+            il = "\n".join(whole) if isinstance(il, str) else whole
         return lf, il
 
     def walk(strict):
@@ -11196,15 +11384,28 @@ def checked(make, od=False, partial=False, values=True):
             n = re.search(r"\| (_[al]\d+):1004 <-", l)      # (`mov [esp+0x14], esp`: where the object pushed is; nobody reads it)
             if n and not any(re.search(r"(<-.*[\s\[]|\[)%s:" % n.group(1), x) for x in behind(il, il.index(l))):
                 il.remove(l)
+        if not partial and unset_esp(il):
+            whole = argument_area(lf, il.split("\n") if isinstance(il, str) else il)
+            if not unset_esp(whole):
+                il = "\n".join(whole) if isinstance(il, str) else whole
         for l in il if isinstance(il, list) else il.split("\n"):
             if "_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l):    # (esp's own value, or a read the webs do not know)
                 lf.flow_bad.append("%s's value at %s" % (l.split("_u_")[1][:3], l.split()[1]))
                 break
+        lf.doubt = None
+        if not od and not partial and not lf.flow_bad and any(i.mnemonic == "call" and lf.pop_of(k) is None for k, i in enumerate(lf.ins)):
+            # `ret 4` and a read of the third argument, or one of the return address: the calls before it took more, or fewer,
+            # than was thought (00765d30)
+            for l in il if isinstance(il, list) else il.split("\n"):
+                n = max((int(x) for x in re.findall(r"\b_a(\d+):", l)), default=0) if lf.ret_pop else 0
+                if n > lf.ret_pop or re.search(r"(<-.*[\s\[]|\[)_l0:", l) and "s0=&" not in l:
+                    lf.doubt = l.split()[1]
+                    break
         return lf, il
     err = loose = None
     try:
         best = walk(0)
-        if not best[0].flow_bad:
+        if not best[0].flow_bad and not best[0].doubt:
             if partial or not unset(best[1]):
                 return best
             loose = best                      # reads a register no line sets: a walk that finds what it holds is right
@@ -11235,7 +11436,7 @@ def checked(make, od=False, partial=False, values=True):
         except Unsupported as ex:
             continue
         short.append(next((x for x in got[0].flow_bad if x.endswith(", 0 written")), None))
-        if not got[0].flow_bad:
+        if not got[0].flow_bad and not got[0].doubt:
             if not unset(got[1]) and not unwritten(got[1], got[0].mem_slots):
                 return got
             loose = loose or got
@@ -11247,7 +11448,7 @@ def checked(make, od=False, partial=False, values=True):
         return loose
     if best is None:
         raise err
-    if short and all(short):                    # a callee pops arguments no walk finds: wrong for certain
+    if short and all(short) and best[0].flow_bad:                    # a callee pops arguments no walk finds: wrong for certain
         raise Unsupported("the stack does not add up (%s)" % short[0])
     out = next((x for x in best[0].flow_bad if x.startswith("the jump out")), None)
     if out:

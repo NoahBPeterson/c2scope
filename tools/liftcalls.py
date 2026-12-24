@@ -8,6 +8,7 @@
   liftcalls.py run --cpp [..]    the C++ of each function from the lifter, compiled: the caller's calling the original
                                  callee, and the callee's called by the original caller. `no C++` counts the functions
                                  of a register convention no C++ declaration has
+  liftcalls.py run --cpp --form general [..]    the same with the general form (il2c_lift.runnable), which has every convention
   liftcalls.py seeds [--only ..] is the lift the same under every hash seed of Python: the IL and the C++ of each function
                                  under PYTHONHASHSEED 1, 2 and 3 (a set of strings that numbers or picks something)
   liftcalls.py run --cl [--flags "/O1 /fp:fast"]
@@ -56,6 +57,8 @@ KNOWN_CPP = {
     "an int of two paths shifted left as 64 bits / c": ("a count of 64 or more: C++ does not say what such a shift gives", r"wrong: at p\+192: \w+, the C\+\+'s 0{8}"),
 }
 KNOWN_CPP["a vector passed in xmm0 / e"] = KNOWN["a vector passed in xmm0"]
+KNOWN_GENERAL = {k + " / c": KNOWN[k] for k in ("o->get()->m(x): x pushed before the virtual get()",)}       # (--form general alone)
+KNOWN_GENERAL["o->get()->m(x): x pushed before the virtual get() / c"] = (KNOWN["o->get()->m(x): x pushed before the virtual get()"][0], "wrong: the recompiled code fails")
 KNOWN_CPP["second result in ecx / c"] = KNOWN["second result in ecx"]
 KNOWN_CPP["second result in ecx / e"] = ("the callee's own code does not show that ecx is a result; its C++ returns eax alone", r"wrong: at p\+196")
 OWN = "the caller goes on with a value in a register that it knows this callee leaves alone"
@@ -1186,15 +1189,27 @@ def fast(sym):
     return " /fp:fast" if "/fp:fast" in UNITS.get(sym.rsplit(" / ", 1)[0], ("", ""))[1] else ""
 
 
+def _general(row):
+    """one function in the general form (il2c_lift.runnable). -> like _unit; the third is {"own": {va: [registers, bytes the
+    callee pops, does the C++ pop its own]}} where registers of no C++ convention are in it"""
+    import corpus, il2c_lift
+    t, lf = il2c_lift.runnable(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), "/O2 /TP" + fast(row["sym"]), form="general")
+    own = {a: [list(r), lf.callee_pop(a) or 0, "__stdcall FUNr_%08x(" % a in t] for a, r in (getattr(lf, "own_words", None) or {}).items()}
+    kept = [lf.ins[k].operands[0].imm & 0xFFFFFFFF for k in getattr(lf, "kept_calls", ())]
+    return row["sym"], t, {"own": own} if own else None, kept
+
+
 def _unit(job):
     """(worker) one function's C++ from the lifter. -> (its name, the text or None, why not)"""
-    img, row = job
+    img, row, form = job
     import corpus, il2c_lift, w8_emit
     if _IMG[0] is None:
         _IMG[0] = w8_emit.Image(img)
         import ilexport
         ilexport.own_sweep(_IMG[0])
     try:
+        if form == "general":
+            return _general(row)
         t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]),
                               flags="/O2 /TP" + fast(row["sym"]))
         kept = [lf.ins[k].operands[0].imm & 0xFFFFFFFF for k in getattr(lf, "kept_calls", ())]
@@ -1214,6 +1229,26 @@ def _unit(job):
         return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:160]), []
 
 
+R32, WORDS = ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"), 24
+
+
+def to_registers(to, here, regs, pop, pops):
+    """FUNr_<to>(registers.., stack words..) called by C++ -> the original at `to`, those words in its registers"""
+    n = len(regs)
+    c = bytes([0x55, 0x53, 0x56, 0x57]) + (b"\xff\xb4\x24" + struct.pack("<I", 16 + 4 * n + 4 * WORDS)) * WORDS
+    c += b"".join(b"\x8b" + bytes([0x84 + 8 * R32.index(r), 0x24]) + struct.pack("<I", 4 * WORDS + 20 + 4 * q) for q, r in enumerate(regs))
+    c += b"\xe8" + struct.pack("<I", to - here - len(c) - 5 & 0xFFFFFFFF) + b"\x81\xc4" + struct.pack("<I", 4 * WORDS - pop)
+    return c + bytes([0x5F, 0x5E, 0x5B, 0x5D]) + (b"\xc2" + struct.pack("<H", 4 * n + pop) if pops else b"\xc3")
+
+
+def from_registers(to, here, regs, pop, pops):
+    """the original's caller, its values in registers -> the C++ at `to`, which takes them as its first words"""
+    c = (b"\xff\xb4\x24" + struct.pack("<I", 4 * WORDS)) * WORDS + bytes(0x50 + R32.index(r) for r in reversed(regs))
+    c += b"\xe8" + struct.pack("<I", to - here - len(c) - 5 & 0xFFFFFFFF)
+    c += b"\x81\xc4" + struct.pack("<I", 4 * WORDS + (-pop if pops else 4 * len(regs)))
+    return c + (b"\xc2" + struct.pack("<H", pop) if pop else b"\xc3")
+
+
 class Obj:
     """a compiled unit, put into an emulator's memory at `base`: its names FUN_<va> and g_<va> that it does not define are
     the original image's own addresses"""
@@ -1222,7 +1257,7 @@ class Obj:
             "__aullshr": bytes.fromhex("80f940731580f92073060fadd0d3eac38bc233d280e11fd3e8c333c033d2c3"),
             "_memset": bytes.fromhex("578b7c24088a44240c8b4c2410f3aa8b4424085fc3")}
 
-    def __init__(self, path, base):
+    def __init__(self, path, base, own=None):
         d = open(path, "rb").read()
         _m, ns, _t, sy, n, opt, _f = struct.unpack_from("<HHIIIHH", d)
         names = d[sy + 18 * n:]
@@ -1239,11 +1274,15 @@ class Obj:
             nm, v, sec, _ty, _c, aux = struct.unpack_from("<8sIhHBB", d, sy + 18 * k)
             nm = names[struct.unpack("<I", nm[4:])[0]:].split(b"\0")[0] if nm[:4] == b"\0" * 4 else nm.rstrip(b"\0")
             nm = nm.decode("latin-1")
-            f = re.search(r"(?:FUN(?:r[0-9a-f]{6})?|g|ga)_([0-9a-f]{8})", nm)
+            f = re.search(r"(?:FUN(?:r[0-9a-f]{6}|r)?|g|ga)_([0-9a-f]{8})", nm)
             if sec > 0 and sec in where:
                 syms[k] = self.names[nm] = base + where[sec] + v
-                if f and "FUN_" in nm:
+                if f and ("FUN_" in nm or "FUNr_" in nm):
                     self.defs[int(f[1], 16)] = syms[k]
+            elif sec == 0 and "FUNr_" in nm:                          # (the original takes these words in registers)
+                self.code += b"\xcc" * (-len(self.code) % 16)
+                syms[k] = base + len(self.code)
+                self.code += to_registers(int(f[1], 16), syms[k], *own[f[1]])
             elif sec == 0 and f:
                 syms[k] = int(f[1], 16)
             elif sec == 0 and (nm in self.HELP or v):
@@ -1269,7 +1308,8 @@ def cpp_runs(img, todo):
     A, UNIT, out = Machine(img), 0x50000000, {}
     for name, role, path, at, ret, via in todo:
         key, v = "%s / %s" % (name, role), ("right", "")
-        o = Obj(path, UNIT)
+        own = (via or {}).get("own") or {}
+        o = Obj(path, UNIT, {"%08x" % int(a): x for a, x in own.items()})
         th = re.search(r'"lbench-thunk (\S+)"', open(path[:-4] + ".cpp").read())      # (an adjustor thunk cl makes itself)
         o.defs.update({at[role]: a for n, a in o.names.items() if th and n.startswith(th[1])})
         if at[role] not in o.defs or o.missing:
@@ -1278,7 +1318,11 @@ def cpp_runs(img, todo):
         B = Machine(img)                                             # (a new one: an old one keeps the code it translated)
         B.uc.mem_map(UNIT, 0x20000)
         off = at[role] - B.base
-        if via:
+        if str(at[role]) in own:
+            here = UNIT + len(o.code)
+            o.code += from_registers(o.defs[at[role]], here, *own[str(at[role])])
+            o.defs[at[role]] = here
+        elif via and not own:
             to, code, depth = o.names.get("_il2c_caller_%08x" % at[role]), b"", 0
             for x in reversed(via["via"]):
                 code += b"\xff\xb4\x24" + struct.pack("<I", x + depth) if isinstance(x, int) else bytes([0x50 + ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi").index(x)])
@@ -1310,7 +1354,7 @@ def cpp_runs(img, todo):
     return out
 
 
-def cpp(names, jobs, d):
+def cpp(names, jobs, d, form="source"):
     """The cases through the whole lifter. -> {"case / role": (verdict, why)}: right / wrong / refused (no C++) / cl error"""
     from concurrent.futures import ProcessPoolExecutor
     import il2c_lift, regcallee
@@ -1322,14 +1366,15 @@ def cpp(names, jobs, d):
     os.environ.setdefault("C2_BUILD", "14.00")
     out, files, at, own, via = {}, [], {}, {}, {}
     with ProcessPoolExecutor(jobs) as ex:
-        for n, (sym, text, err, keeps) in enumerate(ex.map(_unit, [(img, r) for r in rows], chunksize=16)):
+        for n, (sym, text, err, keeps) in enumerate(ex.map(_unit, [(img, r, form) for r in rows], chunksize=16)):
             if isinstance(err, dict):
                 via[sym] = err
             elif text is not None and err:
                 own[sym] = err
             # (its caller goes on with a value in eax, ecx or edx, knowing that the callee leaves it there)
             case_ = sym.rsplit(" / ", 1)[0]
-            own.update({"%s / %s" % (case_, r): OWN for r, a in where[case_].items() if a in keeps})
+            own.update({"%s / %s" % (case_, r): OWN for r, a in where[case_].items() if a in keeps or
+                        keeps and r != sym.rsplit(" / ", 1)[1] and r != "c"})             # (or a function that one calls)
             if text is None:
                 q = err.find(il2c_lift.OWN_REGS)             # (the writer's own word that it cannot say the convention)
                 out[sym] = ("no C++", err[q:]) if q >= 0 else ("refused", err)
@@ -1369,11 +1414,11 @@ def verdict(r):
     return "right", ""
 
 
-def report_cpp(C, every):
+def report_cpp(C, every, form="source"):
     n, bad = collections.Counter(), 0
     for k in sorted(C):
         v, m = C[k]
-        v, m = known(KNOWN_CPP, k, v, m)
+        v, m = known(dict(KNOWN_CPP, **KNOWN_GENERAL) if form == "general" else KNOWN_CPP, k, v, m)
         bad += v not in ("right", "known", "no C++")
         n[v] += 1
         if every or v not in ("right", "no C++"):
@@ -1389,7 +1434,7 @@ def seed_texts(corp, out):
     got = {}
     for r in rows:
         o = _lift(r["va"])
-        got[r["sym"]] = [o.get("il") or o.get("refused") or o.get("error"), _unit((img, r))[1:]]
+        got[r["sym"]] = [o.get("il") or o.get("refused") or o.get("error"), _unit((img, r, "source"))[1:]]
     json.dump(got, open(out, "w"))
 
 
@@ -1415,6 +1460,7 @@ def main():
     ap.add_argument("cmd", choices=("run", "seeds", "show", "list", "_pairs", "_cpp", "_seed"))
     ap.add_argument("name", nargs="?")
     ap.add_argument("--cpp", action="store_true")
+    ap.add_argument("--form", choices=("source", "general"), default="source", help="--cpp: which of il2c_lift.runnable's two texts")
     ap.add_argument("--cl", action="store_true")
     ap.add_argument("--flags", default="/arch:SSE2")
     ap.add_argument("--only")
@@ -1449,7 +1495,7 @@ def main():
         if a.cmd == "seeds":
             return seeds(names, d)
         if a.cpp:
-            return report_cpp(cpp(names, a.jobs, d), a.all)
+            return report_cpp(cpp(names, a.jobs, d, a.form), a.all, a.form)
         R = run(names, a.jobs, d)
     if a.cmd == "show":
         r = R[names[0]]
