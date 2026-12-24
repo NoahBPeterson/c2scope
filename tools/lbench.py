@@ -844,7 +844,7 @@ def emitter_state():
              "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py",
              "tools/textmemo.py", "tools/textre.py", "tools/callregs.py", "tools/calleefacts.py", "tools/callees.py",
              "tools/crtfp.py", "tools/class_forms.py", "tools/xmmregs.py", "tools/x87flow.py", "tools/simd.py",
-             "tools/sysins.py", "tools/valform.py", "tools/ilcopy.py", "tools/callfold.py", "tools/objvals.py", "tools/calleebody.py", "tools/condtemp.py", "tools/insertform.py"]
+             "tools/sysins.py", "tools/flowform.py", "tools/iterform.py", "tools/lastform.py", "tools/stepbase.py", "tools/tailscope.py", "tools/valform.py", "tools/ilcopy.py", "tools/callfold.py", "tools/objvals.py", "tools/calleebody.py", "tools/condtemp.py", "tools/insertform.py"]
     head = subprocess.run(["git", "log", "-1", "--format=%h", "--"] + files, cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--"] + files, cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip())
@@ -857,7 +857,7 @@ LIFTER_FILES = ["nearmiss.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c
                 "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py", "c89.py", "grown.py", "eh_scopes.py",
                 "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py", "callregs.py",
                 "calleefacts.py", "callees.py", "crtfp.py", "class_forms.py", "xmmregs.py", "x87flow.py", "simd.py",
-                "sysins.py", "valform.py", "ilcopy.py", "callfold.py", "objvals.py", "calleebody.py", "condtemp.py", "insertform.py"]
+                "sysins.py", "flowform.py", "iterform.py", "lastform.py", "stepbase.py", "tailscope.py", "valform.py", "ilcopy.py", "callfold.py", "objvals.py", "calleebody.py", "condtemp.py", "insertform.py"]
 
 
 def lifter_hash():

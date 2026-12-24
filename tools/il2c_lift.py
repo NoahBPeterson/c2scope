@@ -4361,6 +4361,11 @@ def _settled(vs, text, lf, va, size, flags):
             x = vs[0][1]
         if x != vs[0][1] and _compiles(x):
             vs = [(vs[0][0] + "+obv", x)] + vs
+        if "/TC" not in (flags or "").split():
+            import lastform                      # the version that goes first against the instructions (lastform.py)
+            t_ = lastform.forms(vs[0][1], lf, _compiles)
+            if t_ != vs[0][1]:
+                vs = [(vs[0][0] + "+last", t_)] + [x for x in vs if x[1] != t_]
         import valform                           # which form a value had, read off the code (valform.py): the last word on
         x = valform.apply(vs[0][1], lf, flags, _compiles)          # the first version, the one without it next
         if x != vs[0][1]:
