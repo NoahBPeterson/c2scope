@@ -225,7 +225,7 @@ def _ends(img, va):
 def _ends_of(img, va, code):
     import capstone.x86 as X
     none = frozenset()
-    state, todo, read, ends = {va: (frozenset(["entry"]),) * 2}, [va], set(), {}
+    state, todo, read, half, ends = {va: (frozenset(["entry"]),) * 2}, [va], set(), set(), {}
     while todo:
         a = todo.pop()
         i, nx, far = code.get(a, (None, (), None))
@@ -244,6 +244,8 @@ def _ends_of(img, va, code):
         else:
             if any(r == "edx" for r, _h in R):
                 read |= s[1]
+            if any(r == "eax" for r, _h in R):
+                half |= s[0]
             for n, r in enumerate(("eax", "edx")):
                 if (r, "h") in W and not (m == "cdq" and r == "eax"):
                     s[n] = frozenset([a])
@@ -257,6 +259,8 @@ def _ends_of(img, va, code):
             if n not in state or new != old:
                 state[n] = new
                 todo.append(n)
+    # (`rdtsc; mov [m], eax`: the low half was all it was for)
+    read |= {a for a in half if a != "entry" and code[a][0].mnemonic in ("rdtsc", "rdmsr", "rdpmc")}
     return {a: tuple(s) for a, s in ends.items()}, read, code
 
 

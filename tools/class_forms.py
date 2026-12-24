@@ -55,7 +55,9 @@ class Unit:
     def text(self):
         b = "\n".join(self.body)
         keep = [d for d in self.decls if re.search(r"(?<![.\w])%s\b" % DECL.match(d).group(2), b)]
-        return self.head + "\n".join(self.classes) + ("\n\n" if self.classes else "") + self.sig + \
+        me = "FUN_%08x(" % self.va                     # (a function that calls itself from a member: declared before it)
+        own = self.sig.split("\n{")[0] + ";\n" if any(me in c for c in self.classes) and me not in self.head else ""
+        return self.head + own + "\n".join(self.classes) + ("\n\n" if self.classes else "") + self.sig + \
             "\n".join(keep + self.body) + "\n" + self.tail
 
     def count(self, name, lines=None):

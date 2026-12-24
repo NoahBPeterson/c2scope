@@ -4873,6 +4873,7 @@ class Lifter:
                         x = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" + ty
                         t = self.temp(t8)
                         self.emit(k, "OPMUL", [t], ["%s:%s" % (self.var_read(k, "eax"), ty), x])
+                        self.mul64[k] = t
                         if self.readers((k, "edx")):
                             h = self.temp(t8)
                             self.emit(k, "sar" if m == "imul" else "shr", [h], [t, "32:1004"])
@@ -6291,6 +6292,9 @@ class Lifter:
                 return "%s:1008" % self.var_written(a, "eax")
             if id_.mnemonic == "cdq" and self.reach_defs.get((d, "eax")) == self.reach_defs.get((k, "eax")):
                 self.emit(k, "OPASSIGN", [t], ["%s:1004" % self.var_read(k, "eax")])
+                return t
+            if a == d and a in self.mul64:
+                self.emit(k, "OPASSIGN", [t], [self.mul64[a]])
                 return t
             if ia.mnemonic == id_.mnemonic == "mov" and self.mem_pair(a, ia.operands[1], d, id_.operands[1]) and not any(
                     x.mnemonic == "call" or x.operands and x.operands[0].type == X.X86_OP_MEM and x.mnemonic not in (
@@ -8227,6 +8231,7 @@ class Lifter:
         self.preg = {}
         self.st64 = {}
         self.ret64 = {}
+        self.mul64 = {}                                # a one-operand mul / imul -> its 8-byte product
         self.push64 = {}
         items = []
         self.dvrm = self.find_dvrm()
