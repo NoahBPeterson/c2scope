@@ -49,8 +49,10 @@ def units(lines):
 def segments(u):
     """A compound statement's own lines and its nested blocks, in order: [("line", l) | ("block", lines)]."""
     d, out = ind(u[0]), []
+    if len(u) == 1:
+        return [("line", u[0])]
     for l in u:
-        if ind(l) == d:
+        if len(l) - len(l.lstrip(" ")) == d:
             out.append(("line", l))
         elif out and out[-1][0] == "block":
             out[-1][1].append(l)

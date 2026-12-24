@@ -14,6 +14,7 @@ swaps the two registers, written as an inline member function on the subobject i
 
     methods(text, va) -> the unit with those statements as __forceinline members of stand-in classes, or None
 """
+import collections
 import textmemo
 import textre as re
 
@@ -29,6 +30,12 @@ WINDOW = 32                       # how far apart the members of one small objec
 
 def _pure(e):
     return not re.search(r"->\w+\(|\b(?:FUN_[0-9a-f]{8}|_\w+|sqrt|acos|Sse\w+)\(", e)
+
+
+@textmemo.memo
+def _names(text):
+    """How often each name stands in the text (not as a member: `.x`)."""
+    return collections.Counter(re.findall(r"(?<![.\w])\w+", text))
 
 
 class Unit:
@@ -60,7 +67,7 @@ class Unit:
             "\n".join(keep + self.body) + "\n" + self.tail
 
     def count(self, name, lines=None):
-        return len(re.findall(r"(?<![.\w])%s\b" % name, "\n".join(self.body if lines is None else lines)))
+        return _names("\n".join(self.body if lines is None else lines)).get(name, 0)
 
     def defs(self, name):
         return re.findall(r"(?m)^\s+%s = (.*);$" % name, "\n".join(self.body))

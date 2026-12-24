@@ -47,7 +47,7 @@ def _scope(lines, k, ends):
         return k, had[1]
     j = k + 1
     while j < len(lines) and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip()) >= ind):
-        j += 1
+        j = had[1] if had and j == had[0] else j + 1         # (the same block's, further down)
     ends[ind] = (k, j)
     return k, j
 

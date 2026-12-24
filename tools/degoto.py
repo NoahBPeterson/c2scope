@@ -635,7 +635,7 @@ def r_cleanup(t, opts):
                 del lst[k]
                 changed = True
                 continue
-            if n.kind in ("label", "case") or _entry_in(n):
+            if n.kind in ("label", "case") or not reach and _entry_in(n):
                 reach = True
             if n.kind in ("label", "case"):
                 pass
