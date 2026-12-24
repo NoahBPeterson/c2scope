@@ -576,7 +576,14 @@ class Unit:
             c = self.cls(k)
             self.n += 1
             obj = "rp%d" % self.n
-            return self._place(i, stop, drop, opened, "%s %s;" % (c, obj), [v] + sorted(ts), obj)
+            a = i
+            while a > 0 and ind(ls[a - 1]) == ind(ls[i]):      # (a value read for the statement after it)
+                x = _SET1.match(ls[a - 1])
+                if a - 1 not in drop and not (x and _pure(ls[a - 1]) and not any(re.search(r"\b%s\b" % re.escape(w), ls[a - 1]) for w in names)
+                                              and len(_uses(ls, x.group(2), {a - 1})) == 1):
+                    break
+                a -= 1
+            return self._place(a, stop, drop, opened, "%s %s;" % (c, obj), [v] + sorted(ts), obj)
         return False
 
     def counts(self):

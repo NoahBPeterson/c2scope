@@ -4344,9 +4344,11 @@ def _settled(vs, text, lf, va, size, flags):
             vs = vs + loopform.variants(vs[k_:])
     if not asc_ and not (flags and "/Od" in flags.split()):
         import refptr
-        x = refptr.tail_calls(vs[0][1], lf)
-        if x and x != vs[0][1]:
-            vs = [(vs[0][0] + "+tail", x)] + vs
+        import iterparam
+        for n_, f_ in (("+tail", lambda t: refptr.tail_calls(t, lf)), ("+iter", lambda t: iterparam.rewrite(t, lf, va))):
+            x = f_(vs[0][1])
+            if x and x != vs[0][1]:
+                vs = [(vs[0][0] + n_, x)] + vs
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf
