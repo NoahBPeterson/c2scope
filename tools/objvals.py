@@ -1,4 +1,5 @@
 """objvals.py: small objects written as values: tags, pairs made by a constructor, the element a container returns."""
+import ast
 import os
 import textmemo
 import textre as re
@@ -705,16 +706,255 @@ def parted(text, o, n, lo):
     a, b = hd
     bl = _blocks(L, a, b)
     new = "x9" + o[3:]
-    if not bl or bl[0][lo] != a or count(new, text) or any(re.match(r"^ *\w+:$", l) for l in L[a:b]):
+    if not bl or bl[0][lo][0] != a or count(new, text) or any(re.match(r"^ *\w+:$", l) for l in L[a:b]):
         return text                                        # (only at the function's outer level, without labels: the text's
     ds = [q for q in range(a, b) if _DECL.match(L[q]) and _DECL.match(L[q]).group(3) == o]      # order is the code's)
-    if len(ds) != 1 or bl[0][ds[0]] != a:
+    if len(ds) != 1 or bl[0][ds[0]][0] != a:
         return text
     top = max([n] + [int(z) + 1 for q in range(lo, b) for z in re.findall(r"&%s\[(\d+)\]" % o, L[q])])
     for q in range(lo, b):
         L[q] = re.sub(r"\b%s\b" % o, new, L[q])
     L.insert(ds[0], "    int %s[%d];" % (new, top))
     return scopes("\n".join(L), (o, new))
+
+
+# ---- a vector's operator= -----------------------------------------------------------------------------------------
+
+def _defs(L, a, b):
+    """{temporary: (line, its value)} of those set once in the lines a..b-1."""
+    n, out = {}, {}
+    for q in range(a, b):
+        m = _SET.match(L[q])
+        if m:
+            n[m.group(1)] = n.get(m.group(1), 0) + 1
+            out[m.group(1)] = (q, m.group(2))
+    return {t: v for t, v in out.items() if n[t] == 1}
+
+
+_BARRIER = 'extern "C" void _ReadWriteBarrier(void);\n#pragma intrinsic(_ReadWriteBarrier)\n'
+
+
+def spent(text, path):
+    """`it = uninitialized_copy(first, last, dest, tag());`: a call that gets the address of a parameter's home (what it
+    returns goes there) and, for a parameter it never looks at, the value of the same home: an empty object by value,
+    which nothing sets. The other arguments are read before it."""
+    if not path or not re.search(r"\(int\)&[ax]\d", text):
+        return text
+    import calleebody
+    L = text.split("\n")
+    for a, b in _heads(L):
+        defs = _defs(L, a, b)
+
+        def val(e):
+            e = bare(e)
+            while e in defs:
+                e = bare(defs[e][1])
+            return e
+        for k in range(a, b):
+            m = re.match(r"^( +)(?:(t\d+) = \(int\))?(FUN_([0-9a-f]{8}))\(", L[k])
+            cs = calls(L[k]) if m else []
+            if len(cs) != 1 or len(cs[0][3]) < 4:
+                continue
+            name, x, y, args = cs[0]
+            vs = [val(e) for e in args]
+            out = [i for i, v in enumerate(vs) if re.match(r"^&[ax]\d+$", v)]
+            if len(out) != 1:
+                continue
+            h = vs[out[0]][1:]
+            tag = [i for i, v in enumerate(vs) if v in (h, "y" + h[1:])]
+            if len(tag) != 1 or tag[0] != len(args) - 1 or sum(c[0] == name for z in L for c in calls(z)) != 1:
+                continue
+            d = calleebody.declared(text).get(int(m.group(4), 16))
+            sm = calleebody.summary(path, int(m.group(4), 16), d[3].strip("_"), len(args)) if d and d[0] == "free" else None
+            if not sm or len(sm[0]) < len(args) or sm[0][tag[0]] != ("no", "no", False, False) or tag[0] in sm[4]:
+                continue
+            put = None
+            if h[0] == "x":                              # (the home held the last iterator meanwhile: a register's spill)
+                ps = [q for q in range(a, k) if re.match(r"^ +\*\(int\*\)&\(%s\) = " % h, L[q])]
+                if len(ps) > 1 or ps and count(h, "\n".join(L[a:b])) > 6:
+                    continue
+                put = ps[0] if ps else None
+            elif count(h, "\n".join(L[k + 1:b])):
+                continue
+            new, drop, pre = list(args), set(), []
+            for i in range(len(args) - 1, -1, -1):
+                if i in (tag[0], out[0]):
+                    continue
+                e = args[i]
+                if re.match(r"^\*\(volatile int\*\)&\(%s\)$" % h, vs[i]) and put is not None:
+                    e = L[put].split(" = ", 1)[1][:-1]
+                n = "il2c_a%d" % i
+                pre.append("%s%s = (int)(%s);" % (m.group(1), n, e))
+                new[i] = "(unsigned int)(%s)" % n
+            new[tag[0]] = "il2c_et()"
+            own = "x90" + h[1:] if h[0] == "a" else ""     # (the result's own place, not the parameter's: its address would
+            if own:                                       #  keep the parameter in memory from the start)
+                new[out[0]] = "(unsigned int)(((int)((int)&%s)))" % own
+            ret = retype(text, name, tag[0], len(args), "il2c_et")
+            if ret is None or "il2c_a0" in text or "il2c_a1" in text:
+                continue
+            pre.append(m.group(1) + "_ReadWriteBarrier();")
+            body = L[a:k] + pre + [L[k][:x] + ", ".join(new) + L[k][y:]] + L[k + 1:b]
+            if put is not None:
+                body[put - a] = None
+            body = [l for l in body if l is not None]
+            j = "\n".join(body)
+            for t in {bare(args[tag[0]]), *[bare(args[i]) for i in range(len(args)) if "volatile" in vs[i]], bare(args[out[0]])}:      # (their temporaries)
+                if t in defs and len(re.findall(r"\b%s\b" % t, j)) == 2:
+                    j = re.sub(r"(?m)^ +%s = .*\n" % t, "", j)
+            j = ("    int %s;\n" % own if own else "") + "\n".join("    int il2c_a%d;" % i for i in range(len(args)) if i not in (tag[0], out[0])) + "\n" + j
+            if not count("y" + h[1:], re.sub(r"(?m)^ +int y%s;\n" % h[1:], "", j)):
+                j = re.sub(r"(?m)^ +int y%s;\n" % h[1:], "", j)
+            text = "\n".join(L[:a] + j.split("\n") + L[b:])
+            text = retype(text, name, tag[0], len(args), "il2c_et")
+            if "struct il2c_et " not in text:
+                text = "struct il2c_et { il2c_et() {} };\n" + text
+            text = scopes(text)
+            return text if "_ReadWriteBarrier(void)" in text else _BARRIER + text
+    return text
+
+
+def _term(e, env):
+    """The value of an expression with its temporaries put in, as a sum: a sorted tuple of (factor, term) (None: not one)."""
+    e = re.sub(r"\((?:unsigned )?int\)|\(char\*\)", "", e)
+    e = re.sub(r"\*\(int\*\)", "M", e)
+    try:
+        t = ast.parse(e.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+
+    def go(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, int):
+            return {(): n.value}
+        if isinstance(n, ast.Name):
+            return go_name(n.id)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "M" and len(n.args) == 1:
+            x = go(n.args[0])
+            return None if x is None else {(("M", key(x)),): 1}
+        if isinstance(n, ast.BinOp):
+            x, y = go(n.left), go(n.right)
+            if x is None or y is None:
+                return None
+            if isinstance(n.op, (ast.Add, ast.Sub)):
+                s_ = 1 if isinstance(n.op, ast.Add) else -1
+                out = dict(x)
+                for k_, v in y.items():
+                    out[k_] = out.get(k_, 0) + s_ * v
+                return {k_: v for k_, v in out.items() if v}
+            if isinstance(n.op, ast.Mult):
+                if set(y) - {()}:
+                    x, y = y, x
+                if set(y) - {()}:
+                    return None
+                return {k_: v * y.get((), 0) for k_, v in x.items()}
+            if isinstance(n.op, ast.LShift) and not set(y) - {()}:
+                return {k_: v << y.get((), 0) for k_, v in x.items()}
+        return None
+
+    def go_name(t_):
+        if t_ in env:
+            e_ = env[t_]
+            return dict(e_) if isinstance(e_, tuple) else {((t_,),): 1}
+        return {((t_,),): 1}
+
+    def key(x):
+        return tuple(sorted(x.items(), key=repr))
+    r = go(t)
+    return None if r is None else key(r)
+
+
+@textmemo.memo
+def one_end(text):
+    """`.. mpEnd = mpBegin + n;` after an if with three arms: cl copies the statement into the arms, so each arm of the
+    machine code sets the same member from the same sum; the source has it once, behind them."""
+    if text.count(" + 4) = ") < 3:
+        return text
+    L = text.split("\n")
+    for a, b in _heads(L):
+        bl = _blocks(L, a, b)
+        if not bl:
+            continue
+        defs = _defs(L, a, b)
+        env = {}
+        for t, (q, e) in sorted(defs.items(), key=lambda z: z[1][0]):
+            if calls(L[q]) or "->" in L[q] or "M" in e or "*(" in e or re.search(r"\)\(%s\) \+ 4\) = " % t, text):
+                continue                                # (loads and calls stay names)
+            v = _term(e, env)
+            if v is not None:
+                env[t] = v
+        ends = []
+        for k in range(a, b):                          # an arm's end: the member's store, then only stores or a load's name
+            m = re.match(r"^( +)\*\(int\*\)\(\(char\*\)\((\w+)\) \+ 4\) = (.*);$", L[k])
+            if m:
+                ends.append((k, m.group(2), m.group(3)))
+        for o in {e[1] for e in ends}:
+            es = [e for e in ends if e[1] == o]
+            if len(es) != 3:
+                continue
+            got = []
+            for k, _o, e in es:
+                q = k + 1
+                while q < b and re.match(r"^ +\*\(int\*\)\(\(char\*\)\(%s\)(?: \+ 8)?\) = [^;]*;$" % o, L[q]):
+                    q += 1
+                if not L[q].lstrip().startswith("}"):
+                    break
+                lo = bl[0][k][0]
+                loc, begin = dict(env), None
+                for z in range(lo, q):
+                    s = _SET.match(L[z])
+                    if s and s.group(1) in defs and bare(s.group(2)) == "*(int*)((char*)(%s))" % o:
+                        loc[s.group(1)] = _term("*(int*)((char*)(%s))" % o, {})      # (the name of its first member)
+                    elif s and s.group(1) in defs and "->" not in L[z] and not calls(L[z]) and "*(" in L[z]:
+                        v = _term(s.group(2), loc)
+                        if v is not None:
+                            loc[s.group(1)] = v
+                    elif s and s.group(1) in defs and "->" not in L[z] and not calls(L[z]):
+                        v = _term(s.group(2), loc)
+                        if v is not None:
+                            loc[s.group(1)] = v
+                    s = re.match(r"^ +\*\(int\*\)\(\(char\*\)\(%s\)\) = (.*);$" % o, L[z])
+                    if s:
+                        begin = _term(s.group(1), loc)
+                v = _term(e, loc)
+                if v is None:
+                    break
+                if begin is not None:                   # (what it just stored there, as the member)
+                    d = dict(v)
+                    if len(begin) != 1 or d.get(begin[0][0]) != begin[0][1]:
+                        break
+                    del d[begin[0][0]]
+                    f = dict(_term("*(int*)((char*)(%s))" % o, {}))
+                    for x_, c in f.items():
+                        d[x_] = d.get(x_, 0) + c
+                    v = tuple(sorted(d.items(), key=repr))
+                got.append((k, q, v))
+            if len(got) != 3 or len({v for _k, _q, v in got}) != 1:
+                continue
+            v = dict(got[0][2])
+            mem = _term("*(int*)((char*)(%s))" % o, {})[0][0]
+            ns = [x_ for x_ in v if x_ != mem]
+            if v.get(mem) != 1 or len(ns) != 1 or len(ns[0]) != 1 or len(ns[0][0]) != 1:
+                continue
+            n, by = ns[0][0][0], v[ns[0]]
+            out = {bl[0][q - 1] for _k, q, _v in got}
+            # the block the three arms stand in: the one that holds the if of the first
+            top = bl[0][min(bl[0][k][0] for k, _q, _v in got) - 1]
+            last = max(q for _k, q, _v in got)
+            z = last
+            while bl[0].get(z) != top and z + 1 < b and L[z + 1].lstrip().startswith("}"):
+                z += 1
+            if L[z].strip() != "}" or bl[0].get(z) != top or len(out) != 3:
+                continue
+            ind = re.match(r"^ *", L[z]).group(0)
+            drop = {k for k, _q, _v in got}
+            new = [l for q, l in enumerate(L[:z + 1]) if q not in drop] + [
+                "%s*(int*)((char*)(%s) + 4) = (int)(((int)(%s) * %d) + (int)*(int*)((char*)(%s)));" % (ind, o, n, by, o)] + L[z + 1:]
+            text = "\n".join(new)
+            for t in defs:                              # (their sums' names)
+                if len(re.findall(r"\b%s\b" % t, text)) == 2 and not calls(L[defs[t][0]]) and "->" not in L[defs[t][0]]:
+                    text = re.sub(r"(?m)^ +%s = .*\n" % t, "", text)
+            return text
+    return text
 
 
 def first(text, lf):
