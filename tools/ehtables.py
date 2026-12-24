@@ -171,6 +171,12 @@ def runtime_unwind(img, va):
     return c[va]
 
 
+def abnormal(img, va):
+    """Is the function at va the C runtime's _abnormal_termination?"""
+    t = ["%s %s" % (i.mnemonic, i.op_str) for i in img.insns(va, 0x14)[:3]] if img.is_code(va) else []
+    return t[:2] == ["xor eax, eax", "mov ecx, dword ptr fs:[0]"] and t[2:] and t[2].startswith("cmp dword ptr [ecx + 4], 0x")
+
+
 def tables(img, code):
     """What the instructions `code` (the entry's first ones suffice) register: a funcinfo or {kind: "seh", scopes}, or None"""
     code = code[:40]

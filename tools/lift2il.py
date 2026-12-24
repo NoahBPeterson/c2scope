@@ -778,6 +778,13 @@ class Lifter:
         elif any("fs:[0]" in i.op_str for i in self.ins[:8]):
             j = next((q for q in range(3, min(12, len(self.ins) - 1)) if self.ins[q].mnemonic == "mov" and   # after the
                       self.ins[q].op_str.startswith("eax, 0x") and self.ins[q + 1].mnemonic == "call"), 0)  # EH frame's
+            if not j:                               # (the store that registers it between the two)
+                j = next((q for q in range(3, min(12, len(self.ins) - 2)) if self.ins[q].mnemonic == "mov" and
+                          self.ins[q].op_str.startswith("eax, 0x") and self.ins[q + 1].op_str == "dword ptr fs:[0], esp" and
+                          self.ins[q + 2].mnemonic == "call"), 0)
+                if j:
+                    n = self.ins[j].operands[1].imm
+                    return (j + 2, n) if n >= 0x1000 and self.ins[j + 2].operands[0].type == X.X86_OP_IMM else None
         if j + 1 >= len(self.ins):
             return None
         a, b = self.ins[j], self.ins[j + 1]
@@ -9161,6 +9168,13 @@ class Lifter:
                     return False
                 return any(u.mnemonic == "mov" and u.operands[0].type == X.X86_OP_MEM and
                            u.op_str.endswith(", " + reg) for u in self.ins[j + 1:j + 8])
+            def converted(j):                # `call _ftol` whose result no instruction reads: made to be returned
+                i = self.ins[j]
+                return i.mnemonic == "call" and i.operands[0].type == X.X86_OP_IMM and self.is_ftol(i.operands[0].imm & 0xFFFFFFFF) and \
+                    not any(r == "eax" and self.ins[q].mnemonic != "ret" and any(x[0] == j for x in ds)
+                            for (q, r), ds in self.reach_defs.items())
+            if reg == "eax" and any(x[0] not in ("entry", "undef") and converted(x[0]) for x in defs):
+                return True
             # `fnstsw ax` / `lahf`: a float compare's status word, never a return value (M&B 0048e5d0)
             return any(x[0] not in ("entry", "undef") and self.ins[x[0]].mnemonic not in ("call", "fnstsw", "lahf")
                        and not arg_only(x[0]) and not (self.od_ret and reg == "eax" and not self.od_tail(x[0], k))

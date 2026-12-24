@@ -388,8 +388,8 @@ def _lift_row(r):
         return dict(status="TIMEOUT", err="lifting took over %d s" % _LIFT["timeout"]), None, None
     except Exception as e:                        # the lifter's own failures are a result, not a crash
         st = "UNSUPPORTED" if type(e).__name__ == "Unsupported" else "EMIT-ERROR"
-        if st == "UNSUPPORTED" and str(e).startswith("EH funclet"):
-            st = "FRAGMENT"                       # an unwind funclet: no function, cl emits it with its parent
+        if st == "UNSUPPORTED" and (str(e).startswith("EH funclet") or hasattr(e, "parent")):
+            st = "FRAGMENT"                       # an unwind funclet, a handler, a later part: covered by the function it is part of
         return dict(status=st, err="%s: %s" % (type(e).__name__, str(e)[:120])), None, None
     finally:
         signal.alarm(0)

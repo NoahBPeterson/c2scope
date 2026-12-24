@@ -7,7 +7,9 @@
                                  the function goes on, each by its own reading of the tables
   lifteh.py run --cpp [..]       the C++ from the lifter, compiled and linked into the same program as the original
                                  functions; the program (under wine off Windows) calls both with the same arguments and
-                                 the same script of what each callee throws, and compares what they log and return
+                                 the same script of what each callee throws, and compares what they log and return.
+                                 --shape: the C++ that looks for the source's shape, to match (il2c_lift.unit), and not
+                                 the one that keeps the behaviour (unit_runs)
   lifteh.py show NAME            one case: its source, its IL, the C++ from the lifter, the verdict
   lifteh.py list                 the cases
 
@@ -19,7 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ehcases, liftforms
 
-KNOWN, KNOWN_CPP = {}, {}
+KNOWN = {}
+KNOWN_CPP = {"static": "the function's static object has no name the lifted C++ could be linked to"}
 SCRIPTS = 400                                             # runs of each function in the C++ test
 
 MAIN = r"""
@@ -159,7 +162,7 @@ def judged(names, jobs, d, flags):
 # ---- the way back: IL -> C++ -> cl -> a program that runs both ---------------------------------------------------------
 def _unit(job):
     """one function's C++ from the lifter: (case, text or None, why not)"""
-    img, row, va = job
+    img, row, va, shape = job
     import corpus, ehtables, il2c_lift, ilexport, w8_emit
     sys.setrecursionlimit(20000)
     g = _unit.__dict__
@@ -167,7 +170,8 @@ def _unit(job):
         g["img"], g["im"] = img, w8_emit.Image(img)
         ilexport.own_sweep(g["im"])
     try:
-        t, _lf = il2c_lift.unit(g["im"], int(va, 16), row["size"], corpus.unpack(row["mask"]), row["flags"])
+        f = il2c_lift.unit if shape else il2c_lift.unit_runs
+        t, _lf = f(g["im"], int(va, 16), row["size"], corpus.unpack(row["mask"]), row["flags"])
         return va, t, None
     except Exception as ex:
         if type(ex).__name__ != "Unsupported":
@@ -191,7 +195,7 @@ def undefined(path):
     return need, have
 
 
-def cpp(names, jobs, d, flags):
+def cpp(names, jobs, d, flags, shape=False):
     """-> {case: (verdict, why, C++)}: right / wrong / refused / cl error / link error"""
     from concurrent.futures import ProcessPoolExecutor
     import msvc
@@ -199,7 +203,7 @@ def cpp(names, jobs, d, flags):
     rows = {r["va"]: r for r in map(json.loads, list(open(corp))[1:])}
     out, new, alias, good = {}, [], [], []
     with ProcessPoolExecutor(jobs) as ex:
-        texts = list(ex.map(_unit, [(img, r, v) for v, r in rows.items()]))
+        texts = list(ex.map(_unit, [(img, r, v, shape) for v, r in rows.items()]))
     num = {k: n for n, k in enumerate(names)}
     for va, text, err in texts:
         k = where[int(va, 16)]
@@ -234,6 +238,19 @@ def cpp(names, jobs, d, flags):
         rsp = os.path.join(d, "new.rsp")
         open(rsp, "w").write("\n".join('"%s"' % a for a in sorted(set(alias))) + "\n")
         exe, txt = program(d, "new", names, flags, objs + good, new, ["/FORCE:MULTIPLE", "@" + msvc.winpath(rsp)])
+        for _try in range(9):                              # (units that name what nobody defines are left out)
+            bad = {} if exe else {m[1]: m[2] for m in re.finditer(r"(?m)^(u\d{3})\.obj : error (.*)$", txt)}
+            if not bad:
+                break
+            for u, m in bad.items():
+                n = int(u[1:])
+                if n in new:
+                    out[names[n]] = ("link error", m[-120:], out[names[n]][2])
+                    new.remove(n)
+                    good.remove(os.path.join(d, u + ".obj"))
+            if not new:
+                return out
+            exe, txt = program(d, "new", names, flags, objs + good, new, ["/FORCE:MULTIPLE", "@" + msvc.winpath(rsp)])
         if not exe:
             sys.exit("lifteh: link of the lifted C++ fails:\n" + txt[:3000])
         at = 0
@@ -265,6 +282,7 @@ def main():
     ap.add_argument("cmd", choices=("run", "show", "list"))
     ap.add_argument("name", nargs="?")
     ap.add_argument("--cpp", action="store_true")
+    ap.add_argument("--shape", action="store_true")
     ap.add_argument("--only")
     ap.add_argument("--flags", default="/O2 /EHsc")
     ap.add_argument("--jobs", type=int, default=4)
@@ -287,10 +305,10 @@ def main():
             v, m, o, _r = judged(names, 1, d, a.flags)[names[0]]
             print(ehcases.CASES[names[0]][1], "\n")
             print("\n".join(o.get("il") or []), "\n\nthe IL: %s  %s\n" % (v, m))
-            v, m, text = cpp(names, 1, d, a.flags)[names[0]]
+            v, m, text = cpp(names, 1, d, a.flags, a.shape)[names[0]]
             print(text, "\nthe C++: %s  %s" % (v, m))
             return 0
-        R = cpp(names, a.jobs, d, a.flags) if a.cpp else judged(names, a.jobs, d, a.flags)
+        R = cpp(names, a.jobs, d, a.flags, a.shape) if a.cpp else judged(names, a.jobs, d, a.flags)
     known = KNOWN_CPP if a.cpp else KNOWN
     n, bad = collections.Counter(), 0
     for k in names:
