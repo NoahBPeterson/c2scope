@@ -4745,10 +4745,26 @@ _BLOCK = re.compile(r"\bmem(?:cpy|set|move)\(\((?:const )?void\*\)\((\w+|\(int\)
 _GDECL = 'extern "C" unsigned char %s[];\n'
 
 
+def overlaid(text):
+    """A global read or written whole (*(int*)g_005e2470) and one of its bytes by a name of its own (*(unsigned char*)
+    g_005e2473): one object, (g_005e2470 + 3). As two, cl moves a load of the one over a store to the other."""
+    size = {"char": 1, "bool": 1, "short": 2, "int": 4, "float": 4, "double": 8, "__int64": 8}
+    wide = {}
+    for ty, x in re.findall(r"\*\((?:unsigned )?(\w+)\*\)(g_[0-9a-f]{8})\b", text):
+        wide[x] = max(wide.get(x, 0), size.get(ty, 0))
+    for x, n in sorted(wide.items()):
+        for d in range(1, n):
+            y = "g_%08x" % (int(x[2:], 16) + d)
+            if _GDECL % y in text and _GDECL % x in text:
+                text = re.sub(r"\b%s\b" % y, "(%s + %d)" % (x, d), text.replace(_GDECL % y, ""))
+    return text
+
+
 def one_object(text):
     """Globals inside a block the function copies or clears whole (memcpy(g_005aa138, p, 64); .. g_005aa148 ..) are parts of
     that one object: written so, (g_005aa138 + 16). As objects of their own cl takes them for untouched by the copy, and
     reads them before it."""
+    text = overlaid(text)
     if "mem" not in text:
         return text
     at = {}
@@ -7508,7 +7524,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
     if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)) and (
-            not (_GENERAL[0] and _ALWAYS[0]) or any(re.search(r"\b_axmm\d:e016", l_) for l_ in il)):
+            not (_GENERAL[0] and _ALWAYS[0]) or any(re.search(r"\b_axmm\d:(?!e00[48]\b)", l_) for l_ in il)):
         raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")
     if getattr(lf, "eh", None) and not partial:       # (the handlers and funclets: ehwrite.py; here the body alone)
         import ehlift

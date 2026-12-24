@@ -336,6 +336,11 @@ check("il2c_lift: a register that is an int here and half of 64 bits there is tw
 check("il2c_lift: a byte tested of a callee declared int is a byte", _l2.byte_calls(
     "int __cdecl FUN_00401000(...);\nbool __cdecl FUN_00402000(...);\nt = (bool)FUN_00401000(1) || (bool)FUN_00402000(2);\n"),
     "int __cdecl FUN_00401000(...);\nbool __cdecl FUN_00402000(...);\nt = (unsigned char)FUN_00401000(1) || (bool)FUN_00402000(2);\n")
+check("il2c_lift: a global and a byte of it under its own name are one object", _l2.overlaid(
+    'extern "C" unsigned char g_00500000[];\nextern "C" unsigned char g_00500003[];\nextern "C" unsigned char g_00500004[];\n'
+    "*(unsigned char*)g_00500003 = 0; *(int*)g_00500000 |= 9; *(int*)g_00500004 = 1;\n"),
+    'extern "C" unsigned char g_00500000[];\nextern "C" unsigned char g_00500004[];\n'
+    "*(unsigned char*)(g_00500000 + 3) = 0; *(int*)g_00500000 |= 9; *(int*)g_00500004 = 1;\n")
 check("il2c_lift: a C unit has no declaration in a for", _l2.c_loops("{ for (unsigned int il2c_n = (a); il2c_n; --il2c_n) x; }", "/O2 /TC"),
       "{ unsigned int il2c_n = (a); for (; il2c_n; --il2c_n) x; }")
 check("il2c_lift: no initialised declaration stands between cases", _l2.case_decls(
