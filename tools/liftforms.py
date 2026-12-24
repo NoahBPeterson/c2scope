@@ -263,7 +263,7 @@ def build_cases():
               "mov ecx, 3|rep movsd|movsb", "mov ecx, 3|rep movsd|movsw|movsb", "mov ecx, 5|rep movsb|movsd|movsd",
               "mov ecx, 3|rep movsw|movsd", "mov ecx, 2|rep movsd|mov cl, 3|rep movsb", "mov ecx, 2|rep movsd|mov ecx, 2|rep movsd|movsd",
               "mov eax, [esp+20]|and eax, 7|mov ecx, eax|rep movsd|movsd|movsw", "movsd|add esi, 4|movsd|sub edi, 2|movsd",
-              "lodsd|stosd|lodsd|add eax, 5|stosd|movsd", "lodsb|stosb|lodsw|stosw|movsb", "scasb|movsd|scasd|movsd"):
+              "lodsd|stosd|lodsd|add eax, 5|stosd|movsd", "lodsb|stosb|lodsw|stosw|movsb", "xor eax, eax|scasb|movsd|scasd|movsd"):
         case(t.replace("|", "; "), t, s_, r_)
     for t in ("stosd|stosd|stosd", "stosd|stosw|stosb", "stosb|stosd|stosw", "mov ecx, 3|rep stosd|stosw", "mov ecx, 3|rep stosd|stosb",
               "mov ecx, 3|rep stosd|stosw|stosb", "mov ecx, 3|rep stosd|stosd", "mov ecx, 5|rep stosb|stosd", "mov ecx, 3|rep stosw|stosd",
