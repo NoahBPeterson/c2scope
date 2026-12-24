@@ -187,6 +187,7 @@ def _make_build(job):
     """(child) the rows of one compiler build"""
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures.process import BrokenProcessPool
     j = json.load(open(job))
     import corpus, ilexport as E
     E.CORPUS = j["corp"]
@@ -194,14 +195,40 @@ def _make_build(job):
     _G.update(dir=j["dir"], n=j["n"], seconds=j["seconds"], texts=j["texts"], forms=None if j["forms"] in (None, "first", "both", "second") else [j["forms"]], all=j["forms"] == "both",
               second=j["forms"] == "second", tag="_".join(os.path.normpath(j["dir"]).split(os.sep)[-2:]),
               masks={int(r["va"], 16): corpus.unpack(r["mask"]) for r in E.c.rows})
-    with open(j["out"], "w") as f, ProcessPoolExecutor(j["jobs"], mp_context=multiprocessing.get_context("fork")) as ex:
-        vs = sorted(j["vas"], key=lambda v: -E.rows[v]["size"])        # (the long ones first and alone)
-        big = [[v] for v in vs if E.rows[v]["size"] > 1500]
-        small = vs[len(big):]
-        n = max(1, min(16, len(small) // (4 * j["jobs"])))
-        for x in as_completed([ex.submit(_make, q) for q in big + [small[k::(len(small) + n - 1) // n] for k in range((len(small) + n - 1) // n)]]):
-            f.write("".join(json.dumps(o) + "\n" for o in x.result()))
-            f.flush()
+    vs = sorted(j["vas"], key=lambda v: -E.rows[v]["size"])        # (the long ones first and alone)
+    big = [[v] for v in vs if E.rows[v]["size"] > 1500]
+    small = vs[len(big):]
+    n = max(1, min(16, len(small) // (4 * j["jobs"])))
+    todo = big + [small[k::(len(small) + n - 1) // n] for k in range((len(small) + n - 1) // n)]
+    jobs, lost = j["jobs"], []
+    with open(j["out"], "w") as f:
+        while todo or lost:
+            # (new processes now and then: what they remember of the image grows. A process that dies, short of memory mostly,
+            # takes its pool with it: the batches it left are done again, in the end one function at a time)
+            now, one = todo[:32 * jobs] or lost[:1], not todo
+            todo, lost, done = (todo[len(now):], lost, set()) if not one else ([], lost[1:], set())
+            try:
+                with ProcessPoolExecutor(1 if one else jobs, mp_context=multiprocessing.get_context("fork"), initializer=_little) as ex:
+                    fs = {ex.submit(_make, q): k for k, q in enumerate(now)}
+                    for x in as_completed(fs):
+                        f.write("".join(json.dumps(o) + "\n" for o in x.result()))
+                        f.flush()
+                        done.add(fs[x])
+            except BrokenProcessPool:
+                left = [[v] for k, q in enumerate(now) if k not in done for v in q]
+                if one:
+                    r = E.rows[now[0][0]]
+                    f.write(json.dumps(dict(va=now[0][0], size=r["size"], status=r["status"], c2=r["c2"], flags=r["flags"], nins=0,
+                                            error="lifting ends the process")) + "\n")
+                else:
+                    lost += left
+
+
+def _little():
+    """(a lifting process) no more than 5 GB: what needs more is reported, not killed"""
+    import resource
+    if sys.platform != "darwin":
+        resource.setrlimit(resource.RLIMIT_AS, (5 << 30, 5 << 30))
 
 
 # ---- 2. two machines side by side (needs unicorn, capstone, pefile) ---------------------------------------------------
@@ -363,7 +390,7 @@ def _side(image):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
             s.tsc, s.vtables, s.live, s.weak = set(), set(), set(), 0
-            s.framed, s.espst, s.gone, s.wpc = set(), set(), set(), getattr(s, "wpc", {})
+            s.level, s.probe, s.none, s.framed, s.espst, s.gone, s.wpc = 0, False, set(), set(), set(), set(), getattr(s, "wpc", {})
             s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
         def data(s, a, n):
@@ -470,6 +497,10 @@ def _side(image):
             s.cur = a
             if a == s.native:
                 s.native = None
+                e = uc.reg_read(U.UC_X86_REG_ESP)
+                if e < s.level or s.probe:
+                    (s.starts if e < s.level else s.none).add(s.level)     # (__chkstk made room: what stood there is another
+                    s.probe = True                             # object; room for nothing: all of it is)
             if s.steps > K.MAXSTEP:
                 s.why = "steps"
                 uc.emu_stop()
@@ -656,7 +687,7 @@ def _side(image):
                             continue
                     c = site(ncall, a, s.last)
                     if c is None:
-                        s.native, pc = ret, a
+                        s.native, pc, s.level = ret, a, esp + 4
                         continue
                     if not s.blob and OBJ <= a < OBJ + OBJN:
                         mem.wild = True
@@ -989,7 +1020,7 @@ def _side(image):
         A.starts |= {q for _j, q, _w in a[5]} | {p for p, _k, _at in A.esc}     # (another object starts there)
         ptrs = sorted(A.starts)
         for j, q, ws in a[5]:
-            if j not in ys:
+            if j not in ys or q in A.none:
                 continue
             for o, v, w in ws:
                 if w is None or q + o >= K.ESP0 or w in A.rid or w in A.told or any(q < p <= q + o for p in ptrs) or \
