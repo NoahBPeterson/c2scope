@@ -1,7 +1,7 @@
 """scaled.py: an element's offset (`i * 40`, lifted as the shifts and adds cl makes of it) written where it is used, as
 `v[i].x` has it: cl computes it once all the same, but as no variable of the source it takes part in the registers and
 in the order of an address's two registers (`[i + v]`, where a variable's is `[v + i]`: Spore 006884f0)."""
-import re
+import textre as re
 
 _DEF = re.compile(r"^( +)(t\d+) = \(int\)\((.*)\);$")
 _T = r"(?:\(int\)\()?(t\d+|a\d+)\)?"

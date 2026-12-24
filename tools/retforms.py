@@ -1,5 +1,5 @@
 """retforms.py: small spellings of a lifted unit's text that the original code shows (each from a function whose source is known)."""
-import re
+import textre as re
 import capstone.x86 as X
 
 

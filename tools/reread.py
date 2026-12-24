@@ -2,7 +2,7 @@
 
 reloads.mark writes a second load of one location as a volatile read. c2 reads it again by itself where the value is a
 call's object or stands in a condition, and where an address is read through a pointer of its own."""
-import re
+import textre as re
 
 PAT=re.compile(r'\*\(volatile (int|float|unsigned char|unsigned short|unsigned int)\*\)\(')
 def bal(t,i):

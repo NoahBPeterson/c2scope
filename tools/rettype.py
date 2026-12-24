@@ -18,7 +18,8 @@ draft gets the other hint without any caller. (Optimized code only: /Od keeps de
 by value in memory: not judged. Calls through pointers and tables are not seen, so this is a hint, not a proof.
 Idea and first version: voidscan.py of the Mount & Blade decompilation.
 """
-import re, struct, sys
+import struct, sys
+import textre as re
 
 EAX = ("eax", "ax", "al", "ah")
 

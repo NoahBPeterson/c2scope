@@ -3,7 +3,7 @@
 Text -> text readings (each returns the text as it was where its shape is not there), and evidence(): which of them the
 original's own machine code asks for. Every one was found on a function whose C++ differed from the target in order only.
 """
-import re
+import textre as re
 
 _FADDR = r"&(?:fr\d+\.)?(v_l\d+)(?:\[(\d+)\])?"
 _FST = re.compile(r"^( +)\(?\*\(((?:unsigned )?\w+)\*\)(?:\(\(char\*\)(%s) \+ (\d+)\)|(%s))\)? (\||\+|&)?= (.*);$" % (

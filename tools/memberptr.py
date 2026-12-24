@@ -13,7 +13,7 @@ own: it keeps values it stored in registers where the source's pointer made it r
   vsize   `end - begin` of two words 4 or 8 apart (a vector's size or capacity) as an inline method called on the
           member: `((il2c_vr*)((char*)base + K))->d4()`.
 """
-import re
+import textre as re
 
 SZ = {"int": 4, "unsigned int": 4, "float": 4, "short": 2, "unsigned short": 2, "char": 1, "unsigned char": 1,
       "signed char": 1, "double": 8, "bool": 1}

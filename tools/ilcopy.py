@@ -14,7 +14,8 @@ one (work/ilcheck issues.py, "lifted IL has an extra copy", "MSVC IL has a copy 
              the copy and the second test are the source's, cl drops the test only after the IL we compare
 Each only where nothing between can change what is read again (inplace._blocks).
 """
-import re
+import textmemo
+import textre as re
 
 import inplace
 
@@ -27,12 +28,13 @@ PURE = re.compile(r"^[\w\s()+\-*|^<>~]*$")
 
 def _assigns(ls, name):
     """Lines that write variable `name` (its definitions, compound assignments, increments)."""
-    return [q for q, x in enumerate(ls) if re.match(r"^\s+%s\s*(?:[-+*/|&^%%]|<<|>>)?= (?!=)" % re.escape(name), x)
-            or re.search(r"(?:\+\+|--)\s*%s\b|\b%s\s*(?:\+\+|--)" % (name, name), x)]
+    return [q for q, x in enumerate(ls) if name in x and (
+        re.match(r"^\s+%s\s*(?:[-+*/|&^%%]|<<|>>)?= (?!=)" % re.escape(name), x)
+        or re.search(r"(?:\+\+|--)\s*%s\b|\b%s\s*(?:\+\+|--)" % (name, name), x))]
 
 
 def _taken(ls, name):
-    return any(re.search(r"&\s*\(*\s*%s\b" % re.escape(name), x) and not re.search(r"&&\s*\(*\s*%s\b" % name, x)
+    return any(name in x and re.search(r"&\s*\(*\s*%s\b" % re.escape(name), x) and not re.search(r"&&\s*\(*\s*%s\b" % name, x)
                for x in ls)
 
 
@@ -44,6 +46,7 @@ def _pure(e):
         not re.search(r"\b(?:float|double)\b", e)
 
 
+@textmemo.memo
 def recompute(text, diff=False):
     """A temporary of plain int arithmetic on variables that are each written once (or parameters never written),
     read two or more times: the expression at each use (each such temporary of the text as given, once: not the
@@ -59,7 +62,7 @@ def recompute(text, diff=False):
         bare = re.sub(r"\((?:unsigned |signed )?(?:int|char|short)\)", "", e)
         if not _pure(e) or not re.search(r"[-+*|^]|<<|>>", bare) or (diff and not re.search(r"\w\s*\)*\s-\s", bare)):
             continue
-        dl = [q for q, x in enumerate(ls) if DECL.match(x) and DECL.match(x).group(1) == t]
+        dl = [q for q, x in enumerate(ls) if t in x and DECL.match(x) and DECL.match(x).group(1) == t]
         if len(dl) != 1 or not re.match(r"^\s+int %s;$" % t, ls[dl[0]]):
             continue
         if _assigns(ls, t) != [k] or _taken(ls, t):
@@ -89,6 +92,7 @@ def recompute(text, diff=False):
 STORE = re.compile(r"^(\s+)\*\((int|unsigned int)\*\)(\(.+\)) = \((?:unsigned )?int\)\((t\d+)\);$")
 
 
+@textmemo.memo
 def readback(text):
     """`*(int*)(P) = (int)(t);` then t read again in the plain statements after it (same block), nothing between
     writing memory, calling, or changing P's variables: `*(int*)(P)` there."""
@@ -124,6 +128,7 @@ def readback(text):
     return "\n".join(ls) if changed else text
 
 
+@textmemo.memo
 def reset(text):
     """`if (t != 0) { *(int*)(P) = (int)(x); ((C*)(t))->m(..);` with t loaded from P: the member read again into a
     local of its own, stored, and that local tested before the call."""
@@ -178,6 +183,7 @@ def reset(text):
     return "\n".join(out) if changed else text
 
 
+@textmemo.memo
 def assign(text):
     """`t = *(int*)(P); if (x != t) { .. *(int*)(P) = x; .. t ..` (an inlined smart pointer's assignment: `if (p !=
     mp) { old = mp; if (p) p->AddRef(); mp = p; if (old) old->Release(); }`): the member read again into a local of
@@ -216,6 +222,7 @@ def assign(text):
     return "\n".join(ls) if changed else text
 
 
+@textmemo.memo
 def nestcall(text):
     """`t = f(..); .. g(.., t) ..` / `.. ((C*)(t))->m(..) ..` where the reading statement is not a plain call statement
     (callfold.fold's): an `if` condition, an assignment with casts around the call, a `return`. Only when that
@@ -240,7 +247,7 @@ def nestcall(text):
             if occ.get(t) != 3 or not foldtmp.calls(e) or not re.match(r"^\((?:unsigned )?int\)", e) or \
                     re.search(r"\b(?:float|double)\b", e):
                 continue
-            dl = [q for q, x in enumerate(ls) if DECL.match(x) and DECL.match(x).group(1) == t]
+            dl = [q for q, x in enumerate(ls) if t in x and DECL.match(x) and DECL.match(x).group(1) == t]
             if len(dl) != 1 or not re.match(r"^\s+int %s;$" % t, ls[dl[0]]):
                 continue
             j = k + 1

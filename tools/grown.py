@@ -2,7 +2,8 @@
 
 c2 threads the second test through the arms of the first (n = 1 is not 0), and the lift of that is a loop run once with a
 flag. Here it is the two tests again (Spore 00843bc0 and every container's DoInsertValue)."""
-import os, re
+import os
+import textre as re
 import degoto, joinret, layout
 from degoto import N
 

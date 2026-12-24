@@ -14,7 +14,7 @@ At /Od every variable has a slot, so a value the original held only in a registe
 Every function takes a unit's text and returns a new text, or None when it changes nothing.
 """
 import os
-import re
+import textre as re
 
 _W = r"(?:fb\.|fa\.)?v_l\d+(?:_\w+)?|a\d+|t\d+|\(int\)this|this|self"
 

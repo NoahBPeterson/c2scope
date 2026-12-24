@@ -1,5 +1,5 @@
 """sassign.py: structure assignments, where the code reads a field a second time or fills a local from a pointer."""
-import re
+import textre as re
 E_=r'\(char\*\)(\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))(?: \+ (\d+))?'
 ST=re.compile(r'^( +)\*\((int|float)\*\)\(%s\) = \((?:int|float)\)\((.*)\);$'%E_)
 LD=re.compile(r'^\(*(?:\((?:int|float)\)\(?)*\*\((volatile )?(int|float)\*\)\(%s\)\)*$'%E_)
@@ -7,7 +7,7 @@ TL=re.compile(r'^( +)(t\d+) = \((?:int|float)\)\((.*)\);$')
 def fields(t, vol=True, minn=2):
     """consecutive fields copied, one of them read a second time: the structure assignment they are"""
     ls=t.split('\n'); n=0; k=0; sizes=set()
-    cnt=lambda x:sum(len(re.findall(r'\b%s\b'%x,l)) for l in ls if l and not re.match(r'^ +(?:int|float) %s;$'%x,l))
+    cnt=lambda x:sum(len(re.findall(r'\b%s\b'%x,l)) for l in ls if l and x in l and not re.match(r'^ +(?:int|float) %s;$'%x,l))
     while k<len(ls):
         # a copy starting at line k: one line, or a load and then its store
         def copy(j):
@@ -40,7 +40,7 @@ LS=re.compile(r'^( +)\(\*\(int\*\)&(v_l\w+)\[(\d+)\]\) = \((?:int|float)\)\((.*)
 def local(t, minn=3, whole=False):
     """a local's dwords loaded from consecutive places: the structure it is, copied"""
     ls=t.split('\n'); n=0; sizes=set()
-    cnt=lambda x:sum(len(re.findall(r'\b%s\b'%x,l)) for l in ls if l and not re.match(r'^ +(?:int|float) %s;$'%x,l))
+    cnt=lambda x:sum(len(re.findall(r'\b%s\b'%x,l)) for l in ls if l and x in l and not re.match(r'^ +(?:int|float) %s;$'%x,l))
     k=0
     while k<len(ls):
         m0=LS.match(ls[k] or '')

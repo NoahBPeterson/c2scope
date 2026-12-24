@@ -19,7 +19,10 @@ of preference (the caller compiles them and keeps the first that matches), `shap
 
 usage: degoto.py FILE.cpp [--all]      the first variant (--all: every variant), and the shapes
 """
-import collections, copy, os, re, sys, time
+import collections, copy, os, sys
+import textre as re
+
+import textmemo
 
 KEYWORDS = ("return", "goto", "break", "continue", "if", "else", "do", "while", "for", "switch", "case", "default", "try",
             "catch", "struct", "class", "typedef", "__EH")
@@ -29,10 +32,23 @@ class N:
     """A statement: kind in stmt, label, goto, ret, break, continue, if, do, while, for, switch, case, swgoto, blk."""
     __slots__ = ("kind", "text", "cond", "then", "els", "body", "parts", "cases", "dflt", "lab", "moved", "seq")
 
-    def __init__(self, kind, **kw):
+    def __init__(self, kind, text=None, cond=None, then=None, els=None, body=None, parts=None, cases=None, dflt=None,
+                 lab=None, moved=None, seq=None):
         self.kind = kind
-        for k in self.__slots__[1:]:
-            setattr(self, k, kw.get(k))
+        self.text = text
+        self.cond = cond
+        self.then = then
+        self.els = els
+        self.body = body
+        self.parts = parts
+        self.cases = cases
+        self.dflt = dflt
+        self.lab = lab
+        self.moved = moved
+        self.seq = seq
+
+    def __deepcopy__(self, memo):
+        return _clone(self, memo)
 
     def __repr__(self):
         return "N(%s %s)" % (self.kind, self.text or self.cond or self.lab or "")
@@ -40,6 +56,57 @@ class N:
 
 class Fail(Exception):
     pass
+
+
+def _clone(n, memo):
+    """copy.deepcopy of a statement, without its machinery (a node or list met twice stays one)."""
+    got = memo.get(id(n))
+    if got is not None:
+        return got
+    c = N.__new__(N)
+    memo[id(n)] = c
+    c.kind, c.text, c.cond, c.dflt, c.lab, c.moved, c.seq = n.kind, n.text, n.cond, n.dflt, n.lab, n.moved, n.seq
+    c.then = None if n.then is None else clone_list(n.then, memo)
+    c.els = None if n.els is None else clone_list(n.els, memo)
+    c.body = None if n.body is None else clone_list(n.body, memo)
+    c.parts = None if n.parts is None else [(h, clone_list(b, memo)) for h, b in n.parts]
+    c.cases = None if n.cases is None else [(list(vs), L) for vs, L in n.cases]
+    return c
+
+
+def fresh(lst):
+    """clone_list for a tree straight from parse: no node stands in it twice."""
+    out, new = [], N.__new__
+    for n in lst:
+        c = new(N)
+        c.kind = n.kind
+        c.text = n.text
+        c.cond = n.cond
+        c.dflt = n.dflt
+        c.lab = n.lab
+        c.moved = c.seq = None
+        x = n.then
+        c.then = x if x is None else fresh(x)
+        x = n.els
+        c.els = x if x is None else fresh(x)
+        x = n.body
+        c.body = x if x is None else fresh(x)
+        x = n.parts
+        c.parts = x if x is None else [(h, fresh(b)) for h, b in x]
+        x = n.cases
+        c.cases = x if x is None else [(list(vs), L) for vs, L in x]
+        out.append(c)
+    return out
+
+
+def clone_list(lst, memo=None):
+    """A statement list copied with everything in it."""
+    memo = {} if memo is None else memo
+    got = memo.get(id(lst))
+    if got is None:
+        got = memo[id(lst)] = []
+        got += [_clone(n, memo) for n in lst]
+    return got
 
 
 # ------------------------------------------------------------------------------------------------------ parsing
@@ -61,18 +128,23 @@ LABEL = re.compile(r"^(L\w+):;?$")
 GOTO = re.compile(r"^goto (L\w+);$")
 
 
+_RETURN = re.compile(r"^return\b")
+_DOEND = re.compile(r"^\} while \((.*)\);$")
+_CASE = re.compile(r"^(case .*|default):$")
+
+
 def _simple(s):
     """One line that is not control flow: a statement node."""
-    if LABEL.match(s):
+    if s[0] == "L" and LABEL.match(s):
         return N("label", lab=LABEL.match(s).group(1))
-    m = GOTO.match(s)
+    m = s[0] == "g" and GOTO.match(s)
     if m:
         return N("goto", lab=m.group(1))
     if s == "break;":
         return N("break")
     if s == "continue;":
         return N("continue")
-    if re.match(r"^return\b", s):
+    if s[0] == "r" and _RETURN.match(s):
         return N("ret", text=s)
     return N("stmt", text=s)
 
@@ -102,8 +174,8 @@ def _block(lines, i, top=False):
     return out, i
 
 
-def _stmt(lines, i):
-    s = lines[i].strip()
+def _stmt(lines, i, s=None):
+    s = lines[i].strip() if s is None else s.strip()        # (s: the rest of a `} else if` line)
     if s.startswith("if ("):
         e = _pend(s, 3)
         cond, rest = s[4:e], s[e + 1:].strip()
@@ -118,8 +190,7 @@ def _stmt(lines, i):
                     raise Fail("else closed by %s" % c)
                 return node, j + 1
             if c.startswith("} else if (") and c.endswith("{"):
-                lines = list(lines)
-                inner, j2 = _stmt_from(lines, j, c[len("} else "):])
+                inner, j2 = _stmt(lines, j, c[len("} else "):])
                 node.els = [inner]
                 return node, j2
             if c != "}":
@@ -131,7 +202,7 @@ def _stmt(lines, i):
     if s == "do {":
         body, j = _block(lines, i + 1)
         c = lines[j].strip()
-        m = re.match(r"^\} while \((.*)\);$", c)
+        m = _DOEND.match(c)
         if not m:
             raise Fail("do closed by %s" % c)
         return N("do", body=body, cond=m.group(1)), j + 1
@@ -153,7 +224,7 @@ def _stmt(lines, i):
             if kw == "for":
                 return N("for", text=head, body=body), j + 1
             return N("switch", cond=head, body=body), j + 1
-    if re.match(r"^(case .*|default):$", s):
+    if s[-1] == ":" and _CASE.match(s):
         return N("case", text=s), i + 1
     if s.endswith("{"):
         # a block of another kind (`try {` .. `} catch (...) {` .. `}`, a bare `{`): kept as is
@@ -171,11 +242,6 @@ def _stmt(lines, i):
                 continue
             raise Fail("block closed by %s" % c)
     return _simple(s), i + 1
-
-
-def _stmt_from(lines, j, s):
-    lines[j] = s
-    return _stmt(lines, j)
 
 
 def _swgoto(head, rest):
@@ -293,6 +359,7 @@ def _strip(c):
     return c
 
 
+@textmemo.memo
 def negate(c):
     """!c: `!(x)` is x; a single integer comparison flips its operator (a float comparison does not: NaN); anything
     else is `!(c)`."""
@@ -306,6 +373,7 @@ def negate(c):
     return "!(%s)" % c
 
 
+@textmemo.memo
 def _operand(c):
     """c as an operand of && / ||: parenthesized unless it is one comparison or simpler."""
     c = _strip(c)
@@ -323,13 +391,16 @@ def _or(a, b):
     return "%s || %s" % (_operand(a), _operand(b))
 
 
+_KEYWORD = re.compile(r"^(%s)\b" % "|".join(KEYWORDS))
+_DECLLINE = re.compile(r"^[\w ]+\*? \w+(\[\d+\])?;$")
+
+
 def _expr_stmt(n):
     """The expression of an expression statement (an assignment or a call), or None."""
     if n.kind != "stmt":
         return None
     s = n.text
-    if not s.endswith(";") or s.startswith(("/*", "//")) or "{" in s or re.match(r"^(%s)\b" % "|".join(KEYWORDS), s) \
-            or re.match(r"^[\w ]+\*? \w+(\[\d+\])?;$", s):
+    if not s.endswith(";") or s.startswith(("/*", "//")) or "{" in s or _KEYWORD.match(s) or _DECLLINE.match(s):
         return None
     return s[:-1].strip()
 
@@ -455,11 +526,24 @@ def _idx(lst, node):
 
 def walk_nodes(lst, path=()):
     """(list, index, node, path) for every statement, path = ((node, role, list), ..) from the outside in."""
-    for i, n in enumerate(lst):
-        yield lst, i, n, path
-        for role, sub in children(n):
-            for x in walk_nodes(sub, path + ((n, role, lst),)):
-                yield x
+    # (one generator with a stack of the lists it is in, not a generator per level; the lists may change under it, so
+    # a statement's children are taken when the walk goes on from it)
+    it, todo = enumerate(lst), []
+    while True:
+        for i, n in it:
+            yield lst, i, n, path
+            k = n.kind
+            if k == "stmt" or k == "ret":
+                continue
+            sub = children(n)
+            if sub:
+                todo.append((it, lst, path))
+                for role, x in reversed(sub):
+                    todo.append((enumerate(x), x, path + ((n, role, lst),)))
+                break
+        if not todo:
+            return
+        it, lst, path = todo.pop()
 
 
 def gotos(t):
@@ -551,7 +635,7 @@ def r_cleanup(t, opts):
                 del lst[k]
                 changed = True
                 continue
-            if n.kind in ("label", "case") or _entry_in(n):
+            if n.kind in ("label", "case") or not reach and _entry_in(n):
                 reach = True
             if n.kind in ("label", "case"):
                 pass
@@ -1786,16 +1870,42 @@ def _drop_tail_continue(b):
             break
 
 
-def run_strategy(body_lines, void, rules, opts, limit=400):
-    t = Tree(parse(body_lines), void)
-    if opts.get("addr"):
-        number(t.body)
+STEP = 100                        # textmemo.work: a step of the rules, per line
+_KEPT = textmemo.table()          # run_strategy: (lines, void, rules, options the rules read) -> the tree, or its Fail
+_FORMS = ("addr", "ends", "swap", "tidy", "search", "until")     # options only run_strategy's last part reads
+
+
+def _goto_free(body_lines, void, rules, opts, limit):
+    """The tree without its gotos. Strategies that only differ in what is done to the finished tree (_FORMS) share it:
+    each gets a copy."""
+    key = ("\n".join(body_lines), void, tuple(rules), tuple(sorted((k, v) for k, v in opts.items() if k not in _FORMS)), limit)
+    got = _KEPT.get(key)
+    if got is None:
+        try:
+            t = _goto_free1(body_lines, void, rules, opts, limit)
+            got = (t.body, t.decls)
+        except Fail as ex:
+            if "until" in opts and str(ex) == "took too long":
+                raise
+            got = ex
+        _KEPT[key] = got
+    if isinstance(got, Fail):
+        raise got.with_traceback(None)
+    t = Tree(clone_list(got[0]), void)
+    t.decls = list(got[1])
+    return t
+
+
+def _goto_free1(body_lines, void, rules, opts, limit):
+    t = Tree(fresh(_parsed("\n".join(body_lines))), void)
+    number(t.body)                                # (read by the +addr forms only)
     steps = 0
     while has_goto(t.body):
         steps += 1
         if steps > limit:
             raise Fail("no progress")
-        if opts.get("until") and time.process_time() > opts["until"]:
+        textmemo.work(STEP * len(body_lines))
+        if opts.get("until") and textmemo.spent() > opts["until"]:
             raise Fail("took too long")
         for r in rules:
             if RULES[r](t, opts):
@@ -1804,6 +1914,16 @@ def run_strategy(body_lines, void, rules, opts, limit=400):
             raise Fail("no rule applies")
     while r_cleanup(t, opts):
         pass
+    return t
+
+
+@textmemo.memo
+def _parsed(body):
+    return parse(body.split("\n"))
+
+
+def run_strategy(body_lines, void, rules, opts, limit=400):
+    t = _goto_free(body_lines, void, rules, opts, limit)
     if opts.get("swap"):
         swap_moved(t.body, t.void)
     if opts.get("tidy"):
@@ -1935,12 +2055,12 @@ def variants(text, strategies=None):
     if given is None and ADDR[0]:                  # the code's own order of the arms, and its last return last
         strategies = [(n + "+addr", r, dict(o, addr=True)) for n, r, o in strategies if o.get("tidy")] + [
             ("ends-" + n, r, dict(o, addr=True, ends=True, tidy=True)) for n, r, o in STRATEGIES if n in ("natural", "tails")]
-    t0, cap = time.process_time(), float(os.environ.get("L2C_DEGOTO_SECS", "15"))
+    t0, cap = textmemo.spent(), float(os.environ.get("L2C_DEGOTO_SECS", "15"))
     for name, rules, opts in strategies:
-        if time.process_time() - t0 > (cap if out else 2 * cap):    # thousands of bytes: the forms found so far
+        if textmemo.spent() - t0 > (cap if out else 2 * cap):    # thousands of bytes: the forms found so far
             why.append("%s: took too long" % name)
             break
-        if opts.get("join") and time.process_time() - t0 > cap / 3:     # (the joined forms only where the others were quick:
+        if opts.get("join") and textmemo.spent() - t0 > cap / 3:     # (the joined forms only where the others were quick:
             why.append("%s: no time" % name)                          # they doubled the lifts lbench cut off at 60 seconds)
             continue
         opts = dict(opts, until=t0 + 2 * cap)

@@ -10,7 +10,8 @@ usage: crtfp.py build [--out tools/crtfp.json]     link one test exe per functio
 A fingerprint is the stub's first 6 instructions and the first 14 of each routine it calls, with addresses
 (4+ hex digits) erased: the library code is the same in every binary linked against that CRT.
 """
-import json, os, re, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)

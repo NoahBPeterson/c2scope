@@ -18,7 +18,7 @@ the rule was read from. A rule keeps the meaning; the version is kept only where
   byval     parameters read from their stack slots in a loop: structures passed by value                 006df120, 005959a0
 """
 import os
-import re
+import textre as re
 
 import callfold
 

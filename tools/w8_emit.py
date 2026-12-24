@@ -19,7 +19,9 @@ usage: w8_emit.py VA [VA..] [--out DIR]
 Transcription-grade C++: real statements, types, control flow and callees. Not byte-exact — a
 compiling, checkable starting point.
 """
-import argparse, collections, json, os, re, sys
+import argparse, collections, json, os, sys
+import textmemo
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -68,6 +70,9 @@ def base_relocs(pe, rva, size, base):
     return sorted(out)
 
 
+_INSNS = textmemo.table()
+
+
 class Image:
     def __init__(self, path=IMAGE):
         self.pe = pefile.PE(path, fast_load=True)
@@ -102,8 +107,11 @@ class Image:
         return None
 
     def insns(self, va, n):
-        o = self.off(va)
-        return list(self.md.disasm(self.data[o:o + n], va)) if o is not None else []
+        got = _INSNS.get((id(self), va, n))       # (a callee's code is read again by many questions of one lift)
+        if got is None:
+            o = self.off(va)
+            got = _INSNS[id(self), va, n] = list(self.md.disasm(self.data[o:o + n], va)) if o is not None else []
+        return list(got)
 
 
 def g(va):

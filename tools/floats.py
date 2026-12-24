@@ -1,5 +1,5 @@
 """floats.py: float arithmetic written where it is used, without copies (the priorities of the SSE registers)."""
-import re
+import textre as re
 FN=re.compile(r"(?m)^[^\n;]*\bFUN_[0-9a-f]{8}\([^;\n]*\)\n\{\n")
 def body(t):
     ms=list(FN.finditer(t))

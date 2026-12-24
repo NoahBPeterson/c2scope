@@ -3,7 +3,7 @@
 The readings write `int* lq1 = &..;` where they need it; C (cl 15.00) has declarations only at a block's start, so such
 a version did not compile in a C unit. unit(): that and the other C++ the readings write: linkage, `(...)`, a struct's
 name without `struct`, a functional cast."""
-import re
+import textre as re
 
 _T = r"(?:(?:const|volatile|unsigned|signed|struct) )*\w+(?: (?:int|char|short))?"
 _DECL = re.compile(r"^( +)(%s(?: ?\*+(?: ?const)?| )) ?(\w+)((?:\[\w+\])*)(?: = (.*))?;$" % _T)

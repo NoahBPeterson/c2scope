@@ -6,7 +6,8 @@ the callee itself, lifted, into the unit as a static function, so cl makes the s
 same registers (Spore 00805290: `mov edi, [esp+8]; push K; call 8051b0`, 8051b0(p, K) with p in edi). Without this the
 argument was dropped. L2C_REGCALLEE=0 turns it off."""
 import os
-import re
+import textmemo
+import textre as re
 
 REGS = ("eax", "ebx", "esi", "edi")
 _TAKES, _SRC = {}, {}
@@ -86,7 +87,8 @@ def source(img, va, size):
     keep = (il2c_lift._LAST_EM, list(il2c_lift._T0))
     _DEPTH[0] += 1
     try:
-        text, lf = il2c_lift.unit0(img, va, size, None, None)
+        with textmemo.apart():
+            text, lf = il2c_lift.unit0(img, va, size, None, None)
     except Exception:
         return None
     finally:

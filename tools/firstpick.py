@@ -11,7 +11,7 @@ JSON line per function: the rules that fired and the first version before and af
 """
 import json
 import os
-import re
+import textre as re
 
 
 # off unless asked for (L2C_FP_<NAME>=1): nest lost 9 first matches on the small benchmark for 1; framepad moved no
@@ -39,6 +39,14 @@ class Ev:
         self.lf = lf
         self.ins = list(getattr(lf, "ins", None) or [])
         self._c = {}
+
+    def code(self, va):
+        """May va be a function's address? (True where the image does not say)"""
+        img = getattr(self.lf, "img", None)
+        try:
+            return img.is_code(va) if hasattr(img, "is_code") else True
+        except Exception:
+            return True
 
     def get(self, key, fn):
         if key not in self._c:
@@ -446,6 +454,46 @@ def o2_earlyret(vs, ev):
 O2_RULES = [("earlyret", o2_earlyret), ("suborder", o2_suborder), ("result", o2_result), ("ifelse", o2_ifelse),
             ("okchain", o2_okchain), ("folded", o2_folded), ("reread", o2_reread), ("samediff", o2_samediff),
             ("vsize", o2_vsize), ("framepad", o2_framepad), ("leafvalue", o2_leafvalue), ("nest", o2_nest)]
+
+
+# what a rule waits for: rule -> (its evidence, what it looks for with it: the last steps of the versions' names)
+_WANTS = {
+    "earlyret": lambda ev: {"tails"} if ev.get("erj", early_return_joined) else (),
+    "suborder": lambda ev: _places(ev.get("rol", right_operand_loaded_last), False),
+    "result": lambda ev: {"result"} if ev.get("zsr", zero_saved_returned) else (),
+    "ifelse": lambda ev: {"ifelse"} if ev.get("muf", mov_under_flags) else (),
+    "okchain": lambda ev: {"okchain"} if ev.get("sa1", setcc_and1) else (),
+    "folded": lambda ev: {"folded"} if any(ev.code(v) for v in ev.get("rci", repeated_code_immediates) or ()) else (),
+    "reread": lambda ev: _places(ev.get("lts", load_then_saved), True),
+    "samediff": lambda ev: {"samediff"} if ev.get("ssub", self_sub) else (),
+    "vsize": lambda ev: {"vsize"} if ev.get("smr", sub_from_memory_reread) else (),
+    "leafvalue": lambda ev: () if any(i.mnemonic == "call" for i in ev.ins) or ev.get("eaxnv", eax_not_a_value)
+    else {"value"},
+}
+# the steps il2c_lift.unit's structfix stage may still write, and those its last one (_wider) may
+STRUCTFIX = {"result", "okchain", "folded", "again", "keepread", "samediff"}
+WIDER = {"gread", "ifelse"}
+
+
+def _places(got, both):
+    if not got:
+        return ()
+    fixed = any(g for _o, g in got)
+    return ({"gread"} if fixed else set()) | (set() if fixed and not both else {"again", "keepread"})
+
+
+def wanted(lf):
+    """The last steps of the names order() may put first for this function's code; None: a rule that does not say (it
+    needs every version). With none of them still to come, the first answer is known (il2c_lift.unit, FIRST): the
+    stages after only add versions at the end. A new rule adds its line to _WANTS, or the first answer waits for
+    every version."""
+    ev, out = Ev(lf), set()
+    for name, _fn in O2_RULES:
+        if _on(name):
+            if name not in _WANTS:
+                return None
+            out |= set(_WANTS[name](ev))
+    return out
 
 
 def _apply(rules, vs, ev, va):

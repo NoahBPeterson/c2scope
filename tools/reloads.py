@@ -11,7 +11,8 @@ to their lines; il2c_lift writes them as volatile reads, which c2 never joins. `
 one as its source has it: `p = this + 60; (p[1] - p[0]) >> 4`, the two reads of an inline size() through one pointer
 variable, where the later read needs no volatile.
 """
-import collections, os, re
+import collections, os
+import textre as re
 
 INT = {"1004": 4, "2004": 4, "1001": 1, "2001": 1, "1002": 2, "2002": 2, "b001": 1, "e004": 4}
 MEM = re.compile(r"\[([^\]]+)\]:([0-9a-f]{4})")
