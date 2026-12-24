@@ -5,6 +5,10 @@ writes through and which it keeps (docs/c2/callee.md). For a function that is on
 is read, written and kept. Templates and the functions of one class stand in one unit with their callers, so an
 original's caller was compiled with that knowledge, and its stores are ordered, kept or dropped by it. The body written
 here is read from the callee's machine code (calleesum.py): the same accesses through the same parameters, no more.
+
+c2 also keeps which of eax, ecx and edx the code of such a function leaves alone, and its callers hold values there over
+the call. The body therefore changes every one of them the original's callee changes (changes()): by a remainder for edx
+and a variable shift for ecx, whose result goes to il2c_sink. stubregs.py reads from an object whether it does.
 """
 import textre as re
 
@@ -81,14 +85,35 @@ def summary(path, va, conv, nstack):
         sorted(s.gwr), sorted(s.grd)
 
 
+_IMG = {}
+
+
+def changes(path, va):
+    """which of eax, ecx and edx a call of the original's function may change: all three where its code does not tell"""
+    import calleefacts, w8_emit
+    if path not in _IMG:
+        _IMG[path] = w8_emit.Image(path)
+    f = calleefacts.facts(_IMG[path], va)
+    return {"eax", "ecx", "edx"} & f["mod"] if not f["lost"] else {"eax", "ecx", "edx"}
+
+
+def spoil(mods):
+    """the statements that make a body change the registers mods; v is an int of the body, not known to be constant"""
+    if {"ecx", "edx"} <= mods:
+        return ["v = (v >> v) % (v | 1);"]
+    if "edx" in mods:
+        return ["v = v % il2c_sink;"]
+    return ["v = v >> v;"] if "ecx" in mods else []
+
+
 def slots(ty):
     """The dwords an argument of this type takes on the stack."""
     m = re.match(r"^il2c_bi_(\w+)$", ty)
     return len(m.group(1)) if m else 2 if ty in ("double", "__int64") else 1
 
 
-def body(d, text, sm):
-    """(new declaration, body) or None."""
+def body(d, text, sm, mods=frozenset()):
+    """(new declaration, body) or None. mods: the registers it has to change (spoil)."""
     kind, _t, ret, conv, tys = d
     ps, calls, uw, ur, retd, gw, gr = sm
     if ret not in _SIMPLE:
@@ -124,6 +149,10 @@ def body(d, text, sm):
         L.append("il2c_ext(v);")
     elif uw:
         L.append("*(char*)il2c_kept = (char)v;")
+    more = [] if calls or any(p[3] for p in ps) else spoil(mods)      # (a call of an unknown function changes all three)
+    if more:
+        L += ["v += il2c_sink;"] * (not rd_) + more
+        rd_ = True
     if ret != "void":
         L.append("return (%s)v;" % ret)
     elif rd_ and not calls:
@@ -154,7 +183,7 @@ def bodies(text, path, want=None):
         conv = "thiscall" if d[0] == "member" else d[3].strip("_")
         n = sum(slots(t) for t in d[4]) - (2 if conv == "fastcall" else 0)
         sm = summary(path, va, conv, max(n, 0))
-        b = sm and body(d, text, sm)
+        b = sm and body(d, text, sm, changes(path, va))
         if not b:
             continue
         text = text.replace(d[1], b[0], 1)
