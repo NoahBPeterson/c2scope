@@ -303,7 +303,7 @@ class IL:
 class Run:
     throws=noret=()
     link=None
-    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.state=-1; s.todo=[]; s.act=[]; s.hd=None; s.fun=False; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.inexact=False; s.stray=set(); s.cw=False; s.taken=0; s.at=0
+    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.state=-1; s.todo=[]; s.act=[]; s.hd=None; s.fun=False; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.inexact=False; s.stray=set(); s.cw=False; s.rc=0; s.taken=0; s.at=0
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
         if n[:5]=='_axmm': return xmm0(s.seed,n[2:])
@@ -316,6 +316,7 @@ class Run:
         if not m or not s.m.img.tls: return None
         dw=lambda a:struct.unpack('<I',s.m.rd(a&M32,4))[0]
         return dw(dw(0x2c)+4*dw(s.m.img.tls))+int(m.group(1),16)&M32
+    def rn(s,v): return (round,math.floor,math.ceil,math.trunc)[s.rc](v)      # what the x87 control word says
     def faddr(s,n):
         m=re.match(r'^_([al])(\d+)$',n)
         return None if not m else (ESP0+int(m.group(2))) if m.group(1)=='a' else ESP0-int(m.group(2))
@@ -473,7 +474,7 @@ class Run:
             if f[3]=='C' and (z!=z or f32(r)<z): r+=1
             return r
         if f.startswith('X87RoundToInt') and s.cw: raise NotJudged('x87 rounding mode')
-        if f.startswith('X87RoundToInt'): return round(a[0]) if a[0]==a[0] and abs(a[0])<2**62 else -2**63
+        if f.startswith('X87RoundToInt'): return s.rn(a[0]) if a[0]==a[0] and abs(a[0])<2**62 else -2**63
         if f in('SseMaxZero','SseSaturate','SseClamp','SseMax','SseMin','SseClamp01','SseSaturate255ToByte'):
             mx=lambda p,q:p if p>q else q
             mn=lambda p,q:p if p<q else q
@@ -510,8 +511,8 @@ class Run:
             return 0
         if f=='x87round64':
             if s.cw: raise NotJudged('x87 rounding mode')
-            return round(a[0]) if a[0]==a[0] and abs(a[0])<2**63 else -2**63
-        if f=='x87round16': return round(a[0]) if a[0]==a[0] and -32768.5<=a[0]<32767.5 else -32768
+            return s.rn(a[0]) if a[0]==a[0] and abs(a[0])<2**63 else -2**63
+        if f=='x87round16': v=s.rn(a[0]) if a[0]==a[0] and abs(a[0])<2**62 else 1<<16; return v if -32768<=v<32768 else -32768
         if f=='cvtss2si': return round(f32(a[0])) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
         if f in('min4','max4'): p,q=(f32(float(z)) for z in a); return (p if p<q else q) if f=='min4' else (p if p>q else q)
         g=re.match(r'^fcmp(\w+)([48])$',f)
@@ -520,7 +521,7 @@ class Run:
             return struct.unpack('<f' if g.group(2)=='4' else '<d',(b'\xff' if CMPSS[g.group(1)](p,q) else b'\0')*int(g.group(2)))[0]
         if f in('x87round','cvtsd2si'):
             if s.cw and f=='x87round': raise NotJudged('x87 rounding mode')
-            return round(a[0]) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
+            return (s.rn(a[0]) if f=='x87round' else round(a[0])) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
         if f=='asfloat': return struct.unpack('<f',struct.pack('<I',a[0]&M32))[0]
         if f=='asint': return struct.unpack('<i',struct.pack('<f',f32(a[0])))[0]
         g=re.match(r'^f(xor|and|or|andn)([48])$',f)
@@ -698,7 +699,7 @@ class Run:
                 s.kept=(s.v,s.nar,nx); s.fun=True; s.il.eh.leave(s.state,int(s.src(x['s'][0],x))); nx=s.next()
             elif op=='OPASM':
                 if x['d']: s.put(x['d'][0],0x27f if n.get('asm')=='fnstcw' else 0)
-                else: s.cw=True
+                else: w=int(s.src(x['s'][0],x))&0xffff; s.cw=w&0x300!=0x200; s.rc=w>>10&3      # (the rounding asked for; another precision: not judged)
             elif op=='OPRET' and s.fun:                      # a funclet's end
                 if hasattr(s.il.eh,'seh') and s.il.eh.found is None and not x['s']: raise Wrong('flow','a filter that says nothing')
                 nx=s.next(s.src(x['s'][0],x) if x['s'] else None)
@@ -783,6 +784,7 @@ EXP=bytes.fromhex('d9c0d9fcd9c9d8e1d9f0d9e8dec1d9fdddd9')         # 2^st0
 X87CALL={k:bytes.fromhex(v) for k,v in dict(sqrt='d9fa',sin='d9fe',cos='d9ff',tan='d9f2ddd8',atan2='d9f3',atan='d9e8d9f3',log='d9edd9c9d9f1',
     log10='d9ecd9c9d9f1',exp='d9eadec9',pow='d9c9d9f1',acos='d9c0d8c8d9e8dee1d9fad9c9d9f3',asin='d9c0d8c8d9e8dee1d9fad9f3').items()}
 for k in('exp','pow'): X87CALL[k]+=EXP
+X87CALL['fmod']=bytes.fromhex('d9c9d9f8dfe09e7af9ddd9')
 class Wrong(Exception):
     def __init__(s,kind,msg): s.kind,s.msg=kind,msg
 # ------------------------------------------------------------------------------------------------ the code
