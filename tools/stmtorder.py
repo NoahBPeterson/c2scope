@@ -307,7 +307,7 @@ def _defs(text, v):
     return len(re.findall(r"(?m)^\s+%s = " % v, text))
 
 
-_CLOBBER = re.compile(r"FUN_\w+\(|->|\)\)\(|\b(?:mem\w+|_Inter\w+|str\w+|\w+_[0-9a-f]{8})\(|^\s*\+\+|^\s*--|\+\+;$|--;$")
+_CLOBBER = re.compile(r"->\w+\(|FUN_\w+\(|\)\)\(|\b(?:mem\w+|_Inter\w+|str\w+|\w+_[0-9a-f]{8})\(|^\s*\+\+|^\s*--|\+\+;$|--;$")
 
 
 def _kept(text, v):
