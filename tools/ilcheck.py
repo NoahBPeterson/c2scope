@@ -147,7 +147,7 @@ def parse(l):
     return dict(a=int(f[1],16),op=f[2],d=split_ops(d.strip()),s=split_ops(s.strip()),n=dict(x.split('=',1) for x in nt.split() if '=' in x),t=l)
 class IL:
     def __init__(s,o):
-        s.L=[]; s.lab={}
+        s.L=[]; s.lab={}; s.xret='xret' in o      # (xret: the result is a float in xmm0)
         for l in o['il']:
             if l.startswith('L '): s.lab[int(l.split()[1],16)]=len(s.L)
             elif l.startswith('I '): s.L.append(parse(l))
@@ -186,6 +186,7 @@ class Run:
     def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.inexact=False; s.stray=set(); s.cw=False; s.taken=0; s.at=0
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
+        if n[:5]=='_axmm': return xmm0(s.seed,n[2:])
         m=re.match(r'^_a(e..)$',n)
         if m: return s.regs0[m.group(1)]
         raise NotJudged('name '+n)
@@ -211,7 +212,9 @@ class Run:
             if k=='v': raise NotJudged('vector from scalar')
             return sx(w,sz) if sg else w&((1<<8*sz)-1)
         if n[0]=='_' : 
-            w=s.name(n); return sx(w,sz) if sg else w&((1<<8*sz)-1)
+            w=s.name(n)
+            if isinstance(w,float): return w
+            return sx(w,sz) if sg else w&((1<<8*sz)-1)
         raise Wrong('unset','%s is read and nothing sets it'%n)
     def toint(s,x):
         if s.at in s.il.ftol: return sx(int(x),4) if abs(x)<2**63 else 0       # _ftol: the low half of an __int64
@@ -534,7 +537,7 @@ class Run:
             elif op=='OPRET':
                 r=None
                 if x['s']:
-                    ty=x['s'][0].rsplit(':',1)[1]; r=(s.src(x['s'][0],x),{1:'2001',2:'2002'}.get(s.narrow(x['s'][0]) if x['s'][0][0]!='[' and not re.match(r'-?\d+:',x['s'][0]) else 4,ty) if TY[ty][0]=='i' and TY[ty][1]==4 else ty)
+                    ty=x['s'][0].rsplit(':',1)[1]; r=(s.src(x['s'][0],x),{1:'2001',2:'2002'}.get(s.narrow(x['s'][0]) if x['s'][0][0]!='[' and not re.match(r'-?\d+:',x['s'][0]) else 4,ty) if TY[ty][0]=='i' and TY[ty][1]==4 else 'xmm:'*s.il.xret+ty)
                 s.ev.append(('ret',s.m.segment(),r)); return
             elif op=='OPCALL':
                 t=x['s'][0]; f=re.match(r'^\?__lift_(\w+?)@@',t)
@@ -674,6 +677,7 @@ class Asm:
                     if j[2] in('ja','jae') and j[3]==d: s.swja[j[0]]=i[0]; s.stops.add(j[0])
         s.swf={}; s.last=s.last2=None; s.free=None; s.word=set(); s.unk=False
         for k,v in R0.items(): uc.reg_write(REGS[k],v)
+        for k,z in o.get('entry_xmm',{}).items(): uc.reg_write(XREG[k],flow(xmm0(seed,k),z))
         uc.reg_write(UC_X86_REG_ESP,ESP0); uc.reg_write(UC_X86_REG_EFLAGS,0x202); uc.reg_write(UC_X86_REG_FPCW,0x27f); uc.reg_write(UC_X86_REG_FPTAG,0xffff); uc.reg_write(UC_X86_REG_FPSW,0); uc.reg_write(UC_X86_REG_MXCSR,0x1f80)
         mem.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))}); uc.mem_write(ESP0,struct.pack('<I',RET))
         pc=s.lo; s.quiet=False; ncall=0; guard=0
@@ -779,7 +783,7 @@ class Asm:
                 if w is None: raise NotJudged('by-value object')
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
                 rg=il.regargs.get(key,()); fk=[mem.fl.get(sp+4*k) if sp+4*k in mem.fl else None for k in range(w)]
-                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in rg]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)],{q-sp:z for q,z in mem.built.items() if sp<=q<sp+4*w},[f is not None and f[1]>=4 for f in fk]))
+                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(XREG[q]).to_bytes(16,'little') if q[:3]=='xmm' else uc.reg_read(REGS[q]) if q else None) for q in rg]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)],{q-sp:z for q,z in mem.built.items() if sp<=q<sp+4*w},[f is not None and f[1]>=4 for f in fk]))
                 for q in [q for q in mem.built if q<sp+4*w]:
                     z=mem.built.pop(q)
                     if q<sp or not any(y.startswith(('bc','bw')) for y in x['n']): raise Wrong('call','the IL has no call at %x (to %x)'%(z[2],z[0]))
@@ -787,7 +791,7 @@ class Asm:
                 ncall+=1
                 if ncall>MAXCALL or key in o.get('throws',()): raise Stop()
                 mem.g+=1
-                for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if z is not None]+stack:
+                for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if isinstance(z,int)]+stack:
                     if FLO<=q<FHI: mem.poke(q)
                 ra,rd,rf=result(seed,mem.g); info=i[4] if i and len(i)>4 else None
                 if info and info[0] and info[0]!=4*w: raise Wrong('argument count' if not tail else 'thunk argument','the callee at %x takes %d stack bytes, the IL passes %d (call at %x)'%(tg,info[0],4*w,a if not tail else key))
@@ -798,7 +802,7 @@ class Asm:
                 if i and i[3] is not None and not(info and info[0] is not None):
                     if bytes(s.img.mem[tg-s.img.base:tg-s.img.base+2])==b'\xff\x25': s.word.add(key)      # (an import's `jmp [m]`: as through a pointer)
                     else: s.unk=True                                                           # (__SEH_prolog and the like)
-                pop=info[0] if info and info[0] is not None else (4*w if this or 'stdcall' in x['n'] else 0)
+                pop=info[0] if info and info[0] is not None else (4*w if this or 'stdcall' in x['n'] or 'fastcall' in x['n'] else 0)
                 # what lies below the arguments' end is the callee's: its frame, and arguments it may change. Nobody can
                 # know those bytes afterwards (an object built there later and not filled whole)
                 mem.dead.update(q for q in mem.w if FLO<=q<sp+pop)
@@ -807,7 +811,8 @@ class Asm:
                 if not info or info[1]: uc.reg_write(UC_X86_REG_ECX,mix(seed,mem.g,5)&M32)
                 if not info or info[2]: uc.reg_write(UC_X86_REG_EDX,rd)
                 fl=any(TY.get(d.rsplit(':',1)[1],'i')[0]=='f' for d in x['d'])
-                if info and len(info)>6 and info[6] is not None:           # (what the callee's own code leaves in st0)
+                if fl and 'xret' in x['n']: uc.reg_write(UC_X86_REG_XMM0,flow(rf,TY[x['d'][0].rsplit(':',1)[1]][1])); fl=False
+                elif info and len(info)>6 and info[6] is not None:           # (what the callee's own code leaves in st0)
                     if fl and not info[6]: raise Wrong('result','the callee at %x returns no float, the IL reads one (call at %x)'%(tg,key))
                     fl=info[6]
                 if tail: nxt=struct.unpack('<I',mem.rd(esp,4))[0]; uc.reg_write(UC_X86_REG_ESP,esp+4+pop)
@@ -954,6 +959,9 @@ class Asm:
             s.quiet=True; u.mem_write(TR,b'\xdd\x15'+struct.pack('<I',TR+0x100)+b'\x90'); u.emu_start(TR,TR+6); st=struct.unpack('<d',bytes(u.mem_read(TR+0x100,8)))[0]
         except UcError: pass
         return u.reg_read(UC_X86_REG_EAX),u.reg_read(UC_X86_REG_EDX),st,u.reg_read(UC_X86_REG_XMM0),u.reg_read(UC_X86_REG_FP0)[0],-t&7      # (mm0: the mantissa of the x87 register it shares)
+XREG={'xmm%d'%k:globals()['UC_X86_REG_XMM%d'%k] for k in range(8)}
+def xmm0(seed,r): return ((mix(seed,int(r[3:]),79)%4001)-2000)/16.0
+def flow(x,sz): return int.from_bytes(struct.pack('<f' if sz==4 else '<d',x),'little')
 def regs0(seed): 
     d={k:mix(seed,n,77)&M32 for n,k in enumerate(REGS)}
     d['ecx']=0x38000000+(mix(seed,78)%0x100000&~3); return d
@@ -1020,6 +1028,9 @@ def compare(ea,ei,mem,done):
                     if any(p!=q and h and c for p,q,h,c in zip(x,by,kn,ck)): raise Wrong('argument','by-value struct at %x'%a[1])
                     continue
                 kind,sz,_=TY.get(y,('i',4,0))
+                if j<len(rg) and isinstance(rg[j],bytes):                   # a float in an xmm register
+                    if not isinstance(w,float) or not near(struct.unpack('<f' if sz==4 else '<d',rg[j][:sz])[0],f32(w) if sz==4 else w): raise Wrong('argument','the float in a register, argument %d of the call at %x'%(j,a[1]))
+                    continue
                 if j<len(rg) and rg[j] is not None: st.insert(0,rg[j])      # its value is the register's
                 if kind=='f':
                     if sz==8: x=struct.unpack('<d',struct.pack('<II',*st[:2]))[0]; st=st[2:]
@@ -1040,7 +1051,10 @@ def compare(ea,ei,mem,done):
             seg(a[1],b[1],mem,0)
             if a[2][5] and not(b[2] and TY[b[2][1]][0]=='f'): raise Wrong('return','the code leaves a float in st0, the IL returns none')
             if b[2]:
-                w,ty=b[2]; kind,sz,_=TY[ty]
+                w,ty=b[2]; x0=ty[:4]=='xmm:'; kind,sz,_=TY[ty[4*x0:]]
+                if x0:                                                      # a static function's float, in xmm0
+                    if not near(struct.unpack('<f' if sz==4 else '<d',a[2][3].to_bytes(16,'little')[:sz])[0],f32(float(w)) if sz==4 else float(w)): raise Wrong('return','the float returned in xmm0')
+                    continue
                 if kind=='v':
                     if a[2][3 if sz==16 else 4].to_bytes(16,'little')[:sz]!=w: raise Wrong('return','the returned vector')
                     continue

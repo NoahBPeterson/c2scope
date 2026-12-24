@@ -789,7 +789,9 @@ class LiftEmitter(il2c.Emitter):
             self.gl.add(g)
             argv = [self.rvalue(a, L) for a in srcs[1:]]
             rty = self.ctype_of(d[0]) if d else "void"
-            e = "((%s (__cdecl*)(...))(*(int*)g_%08x))(%s)" % (rty, g, ", ".join(argv))
+            fast = L["notes"].get("fastcall") == "1"
+            e = "((%s (__%s*)(%s))(*(int*)g_%08x))(%s)" % (rty, "fastcall" if fast else "cdecl", ", ".join(
+                self.arg_ctype(a) for a in srcs[1:]) if fast else "...", g, ", ".join(argv))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         mv = re.match(r"^\?__lift_(mm_\w+)@@YAXXZ$", tgt)
         if mv:                                   # a vector instruction: its intrinsic (lift2il vec)
@@ -952,7 +954,8 @@ class LiftEmitter(il2c.Emitter):
                 if tgt.startswith("_l"):
                     self.decl.setdefault(self.name_of(tgt), "int")
             else:
-                e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
+                e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__fastcall" if L["notes"].get("fastcall") == "1" else
+                                                         "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
                                                  ", ".join(tys) or "void", fv, ", ".join(
                                                      "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
@@ -1037,11 +1040,11 @@ class LiftEmitter(il2c.Emitter):
             c.setdefault("fast_sigs", set()).update([tuple(tys)] * fast_)
             c["sigs"].update([tuple(tys)] * (not fast_))
             e = "FUN_%08x(%s)" % (va, ", ".join("(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
-            if va == getattr(self, "self_va", None) and len(argv) != len(self.params):
-                # a recursive call with another argument count than the definition reads: through a cast (cl
-                # still calls it directly)
-                e = "((%s (__cdecl*)(%s))&FUN_%08x)(%s)" % (CTYPE.get(self.ty(d[0]), "int") if d else "void",
-                                                          ", ".join(tys), va, ", ".join(
+            if va == getattr(self, "self_va", None) and (fast_ or len(argv) != len(self.params)):
+                # a recursive call with another argument count than the definition reads (or whose first parameter it
+                # writes char* self): through a cast (cl still calls it directly)
+                e = "((%s (__%s*)(%s))&FUN_%08x)(%s)" % (CTYPE.get(self.ty(d[0]), "int") if d else "void",
+                                                         "fastcall" if fast_ else "cdecl", ", ".join(tys), va, ", ".join(
                     "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
         for st in set(t for t in tys if t.startswith(("il2c_bv", "FUN_", "il2c_bw_"))):
             e = e.replace("(%s)(*(%s*)(" % (st, st), "(*(%s*)(" % st)   # the object itself, no functional cast
@@ -6526,6 +6529,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         od = (bool(flags) and "/Od" in flags.split()) or os.environ.get("L2C_OD") == "1"
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)):
+        raise Unsupported("a float in an xmm register of a static function (no declaration says so)")
     il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
