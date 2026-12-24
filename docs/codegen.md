@@ -665,6 +665,10 @@ What c2 (`/O2`, 15.00) did to a branch, and the source that gives it back. Read 
 - **A parameter stepped in its stack slot** (`mov eax, [first]; add eax, 8; mov [first], eax; cmp eax, [last]`) while a
   callee-saved register is free: an iterator class of one pointer passed by value, not a plain pointer. `*r = dest` at the
   start and `return r` at the end is such a class returned (the lifter: iterparam).
+- **A second pointer stepped beside the loop's own** (`lea ecx, [esi+0x14]`, then `[ecx-0x10]`, `[ecx-0xc]`, .. ): cl made
+  it, because the elements hold member objects. The register holds the second address of the form (element + member) + field:
+  members at 0xc and 0x18 of three floats each give 0x14; members at 8 and 0x14 give 0x10. Fields all written off the element
+  give no such register. Move the member boundaries until the displacement fits (the lifter: grouped).
 - **`mov eax, [p]; and al, 3`**: a bit field. A masked int loads only the byte.
 - **`mov ecx, [esp+12]; movzx eax, cl; movzx ecx, ch`**: `buf[0]`, `buf[1]` of a char array, not shifts of an int. A byte
   load of the slot where the int was read whole is also a char array.

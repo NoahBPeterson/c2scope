@@ -4344,8 +4344,9 @@ def _settled(vs, text, lf, va, size, flags):
             vs = vs + loopform.variants(vs[k_:])
     if not asc_ and not (flags and "/Od" in flags.split()):
         import refptr
-        import iterparam
-        for n_, f_ in (("+tail", lambda t: refptr.tail_calls(t, lf)), ("+iter", lambda t: iterparam.rewrite(t, lf, va))):
+        import iterparam, grouped
+        for n_, f_ in (("+tail", lambda t: refptr.tail_calls(t, lf)), ("+iter", lambda t: iterparam.rewrite(t, lf, va)),
+                       ("+group", lambda t: grouped.rewrite(t, lf))):
             x = f_(vs[0][1])
             if x and x != vs[0][1]:
                 vs = [(vs[0][0] + n_, x)] + vs

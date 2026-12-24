@@ -59,3 +59,22 @@ void tc_made(Maker* m, int* n)
     }
     if (e) e->drop();
 }
+
+// elements with member objects: cl keeps a pointer to the second one's middle beside the loop's
+struct Axis { float a, b, c; __forceinline Axis& operator=(const Axis& o) { a = o.a; b = o.b; c = o.c; return *this; } };
+struct Knot { float w; Axis u, v; int tag; };
+struct Knots { Knot* p; };
+struct KnotsOut { Knot* p; __forceinline KnotsOut(Knot* q) : p(q) {} };
+KnotsOut gr_copy(Knots first, Knots last, Knot* to)
+{
+    KnotsOut r(to);
+    for (; first.p != last.p; ++first.p, ++r.p)
+        if (r.p) {
+            const Knot* s = first.p;
+            r.p->w = s->w;
+            r.p->u = s->u;
+            r.p->v = s->v;
+            r.p->tag = s->tag;
+        }
+    return r;
+}
