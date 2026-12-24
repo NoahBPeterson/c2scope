@@ -57,6 +57,8 @@ KNOWN_CPP = {
     "an int of two paths shifted left as 64 bits / c": ("a count of 64 or more: C++ does not say what such a shift gives", r"wrong: at p\+192: \w+, the C\+\+'s 0{8}"),
 }
 KNOWN_CPP["a vector passed in xmm0 / e"] = KNOWN["a vector passed in xmm0"]
+KNOWN_GENERAL = {k + " / c": KNOWN[k] for k in ("o->get()->m(x): x pushed before the virtual get()",)}       # (--form general alone)
+KNOWN_GENERAL["o->get()->m(x): x pushed before the virtual get() / c"] = (KNOWN["o->get()->m(x): x pushed before the virtual get()"][0], "wrong: the recompiled code fails")
 KNOWN_CPP["second result in ecx / c"] = KNOWN["second result in ecx"]
 KNOWN_CPP["second result in ecx / e"] = ("the callee's own code does not show that ecx is a result; its C++ returns eax alone", r"wrong: at p\+196")
 OWN = "the caller goes on with a value in a register that it knows this callee leaves alone"
@@ -1178,7 +1180,8 @@ def _general(row):
     import corpus, il2c_lift
     t, lf = il2c_lift.runnable(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), "/O2 /TP" + fast(row["sym"]), form="general")
     own = {a: [list(r), lf.callee_pop(a) or 0, "__stdcall FUNr_%08x(" % a in t] for a, r in (getattr(lf, "own_words", None) or {}).items()}
-    return row["sym"], t, {"own": own} if own else None, []
+    kept = [lf.ins[k].operands[0].imm & 0xFFFFFFFF for k in getattr(lf, "kept_calls", ())]
+    return row["sym"], t, {"own": own} if own else None, kept
 
 
 def _unit(job):
@@ -1236,6 +1239,7 @@ class Obj:
     the original image's own addresses"""
     HELP = {"_memcpy": bytes.fromhex("56578b7c240c8b7424108b4c241489f8f3a45f5ec3"), "__fltused": b"\0" * 4, "__allshl": bytes.fromhex("80f940731580f92073060fa5c2d3e0c38bd033c080e11fd3e2c333c033d2c3"),
             "__allshr": bytes.fromhex("80f92073060fadd0d3fac38bc2c1fa1f80e11fd3f8c3"),
+            "__aullshr": bytes.fromhex("80f940731580f92073060fadd0d3eac38bc233d280e11fd3e8c333c033d2c3"),
             "_memset": bytes.fromhex("578b7c24088a44240c8b4c2410f3aa8b4424085fc3")}
 
     def __init__(self, path, base, own=None):
@@ -1354,7 +1358,8 @@ def cpp(names, jobs, d, form="source"):
                 own[sym] = err
             # (its caller goes on with a value in eax, ecx or edx, knowing that the callee leaves it there)
             case_ = sym.rsplit(" / ", 1)[0]
-            own.update({"%s / %s" % (case_, r): OWN for r, a in where[case_].items() if a in keeps})
+            own.update({"%s / %s" % (case_, r): OWN for r, a in where[case_].items() if a in keeps or
+                        keeps and r != sym.rsplit(" / ", 1)[1] and r != "c"})             # (or a function that one calls)
             if text is None:
                 q = err.find(il2c_lift.OWN_REGS)             # (the writer's own word that it cannot say the convention)
                 out[sym] = ("no C++", err[q:]) if q >= 0 else ("refused", err)
@@ -1394,11 +1399,11 @@ def verdict(r):
     return "right", ""
 
 
-def report_cpp(C, every):
+def report_cpp(C, every, form="source"):
     n, bad = collections.Counter(), 0
     for k in sorted(C):
         v, m = C[k]
-        v, m = known(KNOWN_CPP, k, v, m)
+        v, m = known(dict(KNOWN_CPP, **KNOWN_GENERAL) if form == "general" else KNOWN_CPP, k, v, m)
         bad += v not in ("right", "known", "no C++")
         n[v] += 1
         if every or v not in ("right", "no C++"):
@@ -1475,7 +1480,7 @@ def main():
         if a.cmd == "seeds":
             return seeds(names, d)
         if a.cpp:
-            return report_cpp(cpp(names, a.jobs, d, a.form), a.all)
+            return report_cpp(cpp(names, a.jobs, d, a.form), a.all, a.form)
         R = run(names, a.jobs, d)
     if a.cmd == "show":
         r = R[names[0]]

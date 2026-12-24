@@ -132,6 +132,9 @@ def wide(lines):
     return out
 
 
+LIST = 16                 # how many words of an argument list are copied into the frame array
+
+
 class Writer:
     def __init__(self, lf, img, va, params, emitter, tidy=lambda t: t):
         """emitter(lines, params, ret): a LiftEmitter that shares its declarations with the others of this unit"""
@@ -400,7 +403,14 @@ class Writer:
         high = max([o + 16 for o in self.slots] + [8 + 4 * len(self.params) + 16])
         # (aligned only for vectors: cl 13.10 loses the frame register of an aligned function that ends in a tail call)
         big = any("__m128" in l for l in d + b)
+        # an address of the last parameter, or of what is behind it: a list of arguments (`...`), whose words come along
+        more, last = [], self.params[-1] if self.params else None
+        if last and not self.lf.ret_pop and re.fullmatch(r"a\d+", last) and any(
+                int(m[1]) >= int(last[1:]) for l in self.lf.eh_il if "s0=&" in l for m in re.finditer(r"\b_a(\d+):", l)):
+            top = int(last[1:]) + 4
+            high = max(high, top + 4 * LIST + 16)
+            more = ["    for (int eh_k = 0; eh_k < %d; ++eh_k) ((int*)(fr + %d))[eh_k] = ((volatile int*)&%s)[eh_k + 1];" % (LIST, top, last)]
         t = ["    %schar eh_frame[%d];" % ("__declspec(align(16)) " if big else "", low + high), "    int fr = (int)eh_frame + %d;" % low] + d
         k = next((k for k, l in enumerate(b) if not re.match(r"^    int \w+ = ", l)), 0)
-        homes = ["    *(%s*)(fr + %s) = %s;" % (types[p], p[1:], p) for p in self.params] + self.entry
+        homes = ["    *(%s*)(fr + %s) = %s;" % (types[p], p[1:], p) for p in self.params] + more + self.entry
         return head, sig + "{\n" + "\n".join(t + b[:k] + homes + b[k:]) + "\n}\n"

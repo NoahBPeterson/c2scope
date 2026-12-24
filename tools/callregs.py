@@ -133,12 +133,12 @@ def _saves(img, code):
 
 def _ecx_passed(code, va):
     """The places of `push ecx` that push ecx's value: behind the function's first branch or call (in front of it one makes
-    room for a local), with nothing stored to that dword before the next call (`push ecx; fstp dword ptr [esp]`)."""
+    room for a local; not behind a `sub esp`, which made all of it), with nothing stored to that dword before the next call (`push ecx; fstp dword ptr [esp]`)."""
     first, a = set(), va
     while a in code and a not in first:
         first.add(a)
         i, nx, _far = code[a]
-        a = nx[0] if len(nx) == 1 and i.mnemonic != "call" else None
+        a = nx[0] if len(nx) == 1 and i.mnemonic != "call" and not (i.mnemonic == "sub" and i.op_str.startswith("esp, ")) else None
     out = set()
     for a, (i, nx, _far) in code.items():
         if i.mnemonic == "push" and i.op_str == "ecx" and a not in first:

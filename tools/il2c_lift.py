@@ -4099,7 +4099,7 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
             ["int self" if x == "ecx" and this else "int v_a" + x for x in mine] + typed))
     head, text = w.write(sig.replace("bool ", "unsigned char ", 1), ret, types)
     for x in mine:
-        text = re.sub(r"(?m)^    (?:int|char\*) v_a%s;\n" % x, "", text)
+        text = re.sub(r"(?m)^    [\w* ]+ v_a%s;\n" % x, "", text)
     em = _LAST_EM = first[0]
     for q in first[1:]:
         for k, v in q.__dict__.items():
@@ -4111,7 +4111,7 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
         text = re.sub(r"\breturn;", "return 0;", text)
     if getattr(em, "self_assigned", False):
         text = re.sub(r"(?m)^(\w[\w ]* __fastcall FUN_%08x\()char\* self" % va, r"\1int self", text)
-    if not mine and re.search(r"\bv_aedx\b", text):           # (its edx is read: a __fastcall's second argument)
+    if not mine and "int edx_unused" in text and re.search(r"\bv_aedx\b", text):           # (its edx is read: a __fastcall's second argument)
         text = re.sub(r"(?m)^    int v_aedx;\n", "", text).replace("int edx_unused", "int v_aedx", 1)
     ccs = {"e": "==", "ne": "!=", "l": "<", "le": "<=", "g": ">", "ge": ">=", "b": "<", "be": "<=", "a": ">", "ae": ">="}
     helpers = ["__forceinline bool il2c_cc_%s%s(%s a, %s b) { return a %s b; }" % (c, "u" if u else "", t, t, ccs[c])
