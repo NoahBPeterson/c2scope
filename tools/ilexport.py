@@ -63,7 +63,7 @@ def one(v):
         except Exception as e: o['partial_error']=repr(e)[:100]
         return o
     o['il']=il; o['flow_bad']=[str(x)[:100] for x in lf.flow_bad][:3]
-    L=[]; parts=getattr(lf,'parts',[]); code=list(lf.ins); own={i.address for i in code}; end=max(va+r['size'],lf.va+lf.size)
+    L=[]; parts=getattr(lf,'parts',[]); code=list(getattr(lf,'asis',lf.ins)); own={i.address for i in code}; end=max(va+r['size'],lf.va+lf.size)
     if parts:                                              # (the handlers' and funclets' own instructions, as they are)
         o['size']=end-va
         for q in parts:
@@ -81,11 +81,15 @@ def one(v):
         if t is not None and (i.mnemonic=='call' or not(va<=t<va+r['size'])): e.append(callee(t))
         L.append(e)
     o['regargs']={str(a):x for a,x in lf.call_regs.items() if any(x)}
+    if getattr(lf,'inner',None): o['inner']=lf.inner        # (calls of a __finally block of its own: the IL goes there)
+    x_=getattr(lf,'extent',None)
+    if x_ is not None and x_.tab and x_.tab['kind']=='seh': o['scopes']=x_.tab['table']
+    if o.get('scopes'): o['leaves']=[int(l.split()[1],16) for l in il if ' OPEHLEAVE ' in l]
     o['ins']=L; o['helpers']=helpers(lf,il)
     o['throws']=[i.address for i in lf.code if i.mnemonic=='call' and i.operands[0].type==2 and lf.throws(i.operands[0].imm&0xffffffff)]
     import ehtables
     end_={q.ins[k].address for q in [lf]+parts for k in q.flow_end if q.ins[k].mnemonic=='call'} if getattr(lf,'eh',None) else set()
-    o['noret']=sorted({i.address for i in code if i.mnemonic=='call' and (i.address in end_ or i.operands[0].type==2 and ehtables.no_return(img,i.operands[0].imm&0xffffffff))}-set(o['throws']))
+    o['noret']=sorted({i.address for i in code if (i.address in end_ or i.mnemonic=='call' and i.operands[0].type==2 and ehtables.no_return(img,i.operands[0].imm&0xffffffff))}-set(o['throws']))
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
     o['sys']=system(lf,il)
     return o
@@ -107,7 +111,10 @@ def helpers(lf,il):
     operators call (_allshl, _alldiv, _aulldvrm: the IL has the operator at the call). ilcheck runs them as they are."""
     h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []
     h+=[i.address for k,i in enumerate(lf.ins) if i.mnemonic=='call' and lf.alloca_align(k)]
-    h+=[i.address for i in lf.ins if i.mnemonic=='call' and i.operands[0].type==X.X86_OP_IMM and lf.sets_ebp(i.operands[0].imm&0xffffffff)]
+    if hasattr(lf,'asis'):                                 # (the runtime's prologs and epilogs, written out by the lift)
+        import ehtables as T
+        h+=[i.address for i in lf.asis if i.mnemonic=='call' and i.operands[0].type==X.X86_OP_IMM and any(
+            g(lf.img,i.operands[0].imm&0xffffffff) for g in (T.runtime_prolog,T.runtime_epilog))]
     ops=[l.split(None,3) for l in il if l[:2]=='I ']; calls={x[1] for x in ops if x[2]=='OPCALL'}
     wide={x[1] for x in ops if x[2] not in('OPCALL','OPARG','OPASSIGN') and re.search(r'\| \S+:[12]008 <-',x[3])}-calls
     h+=[i.address for i in lf.code if i.mnemonic=='call' and '%x'%i.address in wide]

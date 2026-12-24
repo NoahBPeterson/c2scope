@@ -100,43 +100,74 @@ def stub(img, h):
 
 
 def scopetable(img, t, limit=64):
-    """__except_handler3's table as [(enclosing level, filter or None, handler)]"""
+    """_except_handler3's table as [(enclosing level, filter or None, handler)]; _except_handler4's has the places of two
+    cookies before it and -2 for no level"""
     out = []
-    while len(out) < limit:
+    index(img)                                            # (the table has no length: another function's follows it)
+    k = bisect.bisect_right(img._eh_tabs, t)
+    nxt = img._eh_tabs[k] if k < len(img._eh_tabs) else 1 << 32
+    if s32(dword(img, t)) in (-2,) or (s32(dword(img, t)) or 0) < -1:
+        t += 16
+    while len(out) < limit and t + 12 * len(out) < nxt:
         e, f, h = (dword(img, t + 12 * len(out) + 4 * k) for k in range(3))
         if e is None or not h or not img.is_code(h) or f and not img.is_code(f):
             break
-        e = s32(e)
+        e = -1 if s32(e) == -2 else s32(e)
         if e != -1 and not 0 <= e < len(out):
             break
         out.append((e, f or None, h))
     return out
 
 
-def seh_prolog(img, va):
-    """Is the function at va the C runtime's __SEH_prolog (`push handler; mov eax, fs:[0]; push eax; mov eax, [esp+0x10];
-    mov [esp+0x10], ebp; lea ebp, [esp+0x10]; sub esp, eax`)?"""
-    c = img.__dict__.setdefault("_seh_prolog", {})
-    if va not in c:
-        t = ["%s %s" % (i.mnemonic, i.op_str) for i in img.insns(va, 28)] if img.is_code(va) else []
-        c[va] = len(t) > 6 and t[0].startswith("push 0x") and t[1] == "mov eax, dword ptr fs:[0]" and \
-            "lea ebp, [esp + 0x10]" in t and "sub esp, eax" in t
+def runtime_prolog(img, va):
+    """Which of the C runtime's prologs the function at va is, by its code, or None. They make the frame of the function
+    that calls them (ebp = its entry esp - 4) and its registration (ebp - 0xc: fs:[0]'s old value, handler, state):
+      eh1    __EH_prolog      mov eax, stub; call                  13.10 at /O1
+      eh3    __EH_prolog3*    push N; mov eax, stub; call          14.00 and 15.00 at /O1 (_catch, _GS, _catch_GS too)
+      seh    __SEH_prolog     push N; push scope table; call       13.10
+      seh4   __SEH_prolog4*   push N; push scope table; call       14.00 and 15.00 (_GS too)"""
+    c = img.__dict__.setdefault("_eh_prologs", {})
+    if va in c:
+        return c[va]
+    c[va] = None
+    t = ["%s %s" % (i.mnemonic, i.op_str) for i in img.insns(va, 80)[:16]] if img.is_code(va) else []
+    if len(t) > 9:
+        if t[:2] == ["push -1", "push eax"] and "lea ebp, [esp + 0xc]" in t[:10]:
+            c[va] = "eh1"
+        elif t[:3] == ["push eax", "push dword ptr fs:[0]", "lea eax, [esp + 0xc]"]:
+            c[va] = "eh3"
+        elif t[0].startswith("push 0x") and t[1] == "mov eax, dword ptr fs:[0]" and "lea ebp, [esp + 0x10]" in t and "sub esp, eax" in t:
+            c[va] = "seh"
+        elif t[0].startswith("push 0x") and t[1] == "push dword ptr fs:[0]" and "lea ebp, [esp + 0x10]" in t and "sub esp, eax" in t:
+            c[va] = "seh4"
     return c[va]
 
 
-def eh_prolog(img, va):
-    """Is the function at va the C runtime's __EH_prolog, which /O1 code calls with the stub's address in eax? The number
-    of bytes that the call leaves on the stack beside the registration, or None: 13.10's saves ebp and pushes the state,
-    the stub and the old list (`push -1; push eax; mov eax, fs:[0]; push eax; ..; lea ebp, [esp+0xc]; ..; ret`); the
-    __EH_prolog3 family of 14.00 on also takes the frame's size from the stack and pushes ebx, esi, edi."""
-    c = img.__dict__.setdefault("_eh_prolog", {})
+def runtime_epilog(img, va):
+    """Is the function at va one of the runtime's epilogs (`mov ecx, [ebp-0xc]; mov fs:[0], ecx; pop ecx; ..; push ecx;
+    ret`; the _GS ones check the cookies and jump there)?"""
+    c = img.__dict__.setdefault("_eh_epilogs", {})
     if va not in c:
-        t = ["%s %s" % (i.mnemonic, i.op_str) for i in img.insns(va, 80)] if img.is_code(va) else []
-        c[va] = None
-        if len(t) > 8 and t[0] == "push -1" and t[1] == "push eax" and "lea ebp, [esp + 0xc]" in t[:10]:
-            c[va] = "7"
-        elif len(t) > 12 and t[0] == "push eax" and t[1] == "push dword ptr fs:[0]" and "lea eax, [esp + 0xc]" in t[:4]:
-            c[va] = "8"
+        c[va] = False
+        ii = img.insns(va, 0x28) if img.is_code(va) else []
+        t = ["%s %s" % (i.mnemonic, i.op_str) for i in ii]
+        if len(t) > 6 and t[0] in ("mov ecx, dword ptr [ebp - 0xc]", "mov ecx, dword ptr [ebp - 0x10]") and \
+                t[1] == "mov dword ptr fs:[0], ecx" and t[2] == "pop ecx" and "push ecx" in t:
+            c[va] = True
+        elif len(t) > 3 and re.match(r"mov ecx, dword ptr \[ebp - 0x1[04c]\]", t[0]) and t[1] == "xor ecx, ebp" and ii[2].mnemonic == "call":
+            c[va] = ii[3].mnemonic == "jmp" and imm(ii[3]) is not None and runtime_epilog(img, imm(ii[3])) or \
+                ii[3].mnemonic == "call" and imm(ii[3]) is not None and runtime_epilog(img, imm(ii[3]))
+    return c[va]
+
+
+def runtime_unwind(img, va):
+    """Is the function at va the C runtime's _local_unwind2 / 3 (registration, level) or _local_unwind4 (cookie, registration,
+    level): what `return` inside a __try calls to run the __finally blocks it leaves? -> which argument the level is, or None"""
+    c = img.__dict__.setdefault("_eh_unwinds", {})
+    if va not in c:
+        t = ["%s %s" % (i.mnemonic, i.op_str) for i in img.insns(va, 0x60)] if img.is_code(va) else []
+        ok = t[:3] == ["push ebx", "push esi", "push edi"] and "push dword ptr fs:[0]" in t and "mov ebx, dword ptr [eax + 8]" in t
+        c[va] = None if not ok else 1 if t[3] == "mov eax, dword ptr [esp + 0x10]" else 2 if t[3] == "mov edx, dword ptr [esp + 0x10]" else None
     return c[va]
 
 
@@ -152,14 +183,14 @@ def tables(img, code):
                 if r:
                     return dict(r, push=i.address)
         if i.mnemonic == "call" and imm(i) and n and code[n - 1].mnemonic == "push" and imm(code[n - 1]) and \
-                seh_prolog(img, imm(i)):
-            return dict(kind="seh", scopes=scopetable(img, imm(code[n - 1])), push=code[n - 1].address)
-        if fs and i.mnemonic == "push" and s32(imm(i) or 0) == -1 and n + 2 < len(code):     # push -1; push table; push handler
+                (runtime_prolog(img, imm(i)) or "").startswith("seh"):
+            return dict(kind="seh", scopes=scopetable(img, imm(code[n - 1])), push=code[n - 1].address, table=imm(code[n - 1]))
+        if fs and i.mnemonic == "push" and s32(imm(i) or 0) in (-1, -2) and n + 2 < len(code):     # push -1; push table; push handler
             a, b = code[n + 1], code[n + 2]
             if a.mnemonic == b.mnemonic == "push" and imm(a) and imm(b) and img.is_code(imm(b)) and not stub(img, imm(a)):
                 sc = scopetable(img, imm(a))
                 if sc:
-                    return dict(kind="seh", scopes=sc, push=a.address)
+                    return dict(kind="seh", scopes=sc, push=a.address, table=imm(a))
     return None
 
 
@@ -174,14 +205,22 @@ def index(img):
         for m in re.finditer(rb"(?=\xb8(....)\xe9)", d[raw:raw + sz], re.S):
             if dword(img, struct.unpack("<I", m.group(1))[0]) in MAGIC:
                 stubs[b + m.start()] = struct.unpack("<I", m.group(1))[0]
+    tabs = set()                                          # the scope tables: `push T; push handler`, `push T; call __SEH_prolog`
     near = {s - k: s for s in stubs for k in range(48, -1, -1)}              # (a stub's cookie checks stand before it)
     for b, raw, sz in code:
         for m in re.finditer(rb"(?=\x68(....))", d[raw:raw + sz], re.S):
             h = struct.unpack("<I", m.group(1))[0]
+            q = raw + m.start() + 5
+            if d[q] in (0x68, 0xe8) and not img.is_code(h) and img.off(h) is not None:
+                t = struct.unpack("<I", d[q + 1:q + 5])[0]
+                if d[q] == 0x68 and img.is_code(t) or d[q] == 0xe8 and (runtime_prolog(
+                        img, b + m.start() + 10 + t & 0xFFFFFFFF) or "").startswith("seh"):
+                    tabs.add(h)
             if h in near and stub(img, h) == stubs[near[h]]:
                 fi = funcinfo(img, stubs[near[h]])
                 for a in [h] + [f for _t, f in fi["states"] if f] + [c["handler"] for t in fi["tries"] for c in t["catches"]]:
                     out[a].add(b + m.start())
+    img._eh_tabs = sorted(tabs)
     img._eh_index = {a: sorted(s) for a, s in out.items()}
     return img._eh_index
 
@@ -316,6 +355,9 @@ def extent(img, va, size=0):
     elif x.tab:                                          # (the table has no length: the next function's follows it)
         sc = x.tab["scopes"]
         own, s = {a for _e, f, h in sc for a in (f, h)}, starts(img)
+        far = max([h for _e, _f, h in sc if va < h < va + REACH] + [va])      # (a finally block is entered past its loads)
+        own |= {imm(i) for i in img.insns(va, far + 0x40 - va) if i.mnemonic == "call" and imm(i) is not None and
+                any(0 < imm(i) - h < 0x20 for _e, f, h in sc if not f)}
         for n, (_e, f, h) in enumerate(sc):
             if h < va or any(q not in own for q in s[bisect.bisect_right(s, va):bisect.bisect_right(s, max(f or 0, h))]):
                 del sc[n:]

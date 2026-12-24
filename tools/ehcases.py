@@ -18,6 +18,7 @@ O make(int k);
 void take(O o, int k);
 extern int g0, g1;
 extern "C" int cnt(int k);
+extern "C" unsigned long _exception_code(); extern "C" int _abnormal_termination();
 """
 
 ENV_CPP = r"""
@@ -152,6 +153,19 @@ def fill():
     c("throws itself", "int T(int a, int b) { int r = a; try { if (a > 2) throw a; if (b > 2) throw B0(b); r = may(1); } catch (int e) { r = e * 2; } catch (B0& e) { r = e.code; } return r; }")
     c("throws only", "int T(int a, int b) { if (a > b) throw P0(); ev(1); if (a == b) throw D0(3); return may(a); }")
     c("function try", "struct Q : O { O2 m; Q(int a, int b); }; Q::Q(int a, int b) try : O(a), m(b) { may(5); } catch (int e) { ev(e); } int T(int a, int b) { Q q(a, b); return q.v; }")
+    c = lambda n, t: case("__try", n, t)
+    c("__except", "int T(int a, int b) { int r = b; __try { r = may(a); r += may(b); } __except (1) { ev(r); r = a - 1; } return r + 1; }")
+    c("__except, a filter's call", "int filter(int c) { ev(c & 255); return g0 > 5; } int T(int a, int b) { int r = b; __try { r = may(a); } __except (filter(_exception_code())) { r = a; } return r; }")
+    c("__except, a filter of the frame", "int T(int a, int b) { int r = b; __try { r = may(a); } __except (a > 3) { r = 5; } return r; }")
+    c("__except, returns", "int T(int a, int b) { __try { return may(a) + may(b); } __except (1) { return b; } }")
+    c("__except, in a loop", "int T(int a, int b) { int r = 0; for (int i = 0; i < 3; i++) { __try { r += may(a + i); } __except (1) { r += b; if (b > 3) break; } } return r; }")
+    c("__finally", "int T(int a, int b) { int r = b; __try { r = may(a); g0 = r; } __finally { ev(b); g1 = a; } return r; }")
+    c("__finally, that calls", "int T(int a, int b) { int r = 1; ev(a); __try { r += may(a); if (r > 4) r += may(b); } __finally { ev(r); cnt(b); g1 += 2; } return r + a; }")
+    c("__finally in __except", "int T(int a, int b) { int r = 0; __try { __try { r = may(a); } __finally { ev(8); } r += may(b); } __except (1) { r = 7; } return r; }")
+    c("__except in __finally", "int T(int a, int b) { int r = 0; __try { __try { r = may(a); } __except (a < 4) { r = 3; } r += may(b); } __finally { g0 = r; ev(r); } return r; }")
+    c("__except twice", "int T(int a, int b) { int r = 0; __try { r = may(a); } __except (1) { r = 3; } ev(r); __try { r += may(b); } __except (b > 2) { r += 4; } return r; }")
+    c("__finally, _abnormal_termination", "int T(int a, int b) { int r = 0; __try { r = may(a); } __finally { ev(_abnormal_termination() ? 1 : 2); } return r + b; }")
+    c("__finally, a return in the __try", "int T(int a, int b) { int r = 0; __try { if (may(a) > 3) return b; r = may(b); } __finally { ev(r); } return r; }")
 
 
 fill()

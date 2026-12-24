@@ -15,7 +15,12 @@ slots; the parts then follow the body in the IL:
   I <a> OPEHSTATE     <- N                               (in the body too) the state is N from here on
   I <a> OPASSIGN ..   ; eh=home                          (in the body) a value kept in the frame for a funclet alone
 
-and for SEH OPEHFRAME kind=seh to=<enclosing levels>, OPEHFILTER / OPEHFINALLY / OPEHEXCEPT with level=N.
+and for __try OPEHFRAME kind=seh to=<enclosing levels> info=<the frame slot of the exception pointers>, and
+  I <a> OPEHFILTER    ; level=N esp=N                    the filter of level N: its OPRET says 1 (take it), 0 or -1
+  I <a> OPEHFINALLY   ; level=N[,N] esp=N                the __finally block, as an exception runs it (without an exception
+                                                         the body goes through its own copy of the code)
+  I <a> OPEHEXCEPT    ; level=N s0=L<x>                  the __except block: the body's code at L<x>
+  I <a> OPEHLEAVE     <- N                               (in the body) the __finally blocks out to level N run here
 What an exception does with them (the C runtime's __CxxFrameHandler): the try blocks are tried in the order of their
 numbers; one is entered when the state is in low..high. The states are then left one by one down to low, the handler runs
 with the state high + 1, and the function goes on where the handler says."""
@@ -63,8 +68,9 @@ def masked(img, ins, mask, va):
     return out
 
 
-def flow(img, code, heads, at, va):
-    """the addresses of `code` reached from `at` without entering another head"""
+def flow(img, code, heads, at, va, fin=()):
+    """the addresses of `code` reached from `at` without entering another head. A call right before a __finally block
+    (fin: where they start) does not come back: nothing falls into one."""
     import callregs
     out, todo = set(), list(at)
     L = ehtables._tools(img)
@@ -83,7 +89,7 @@ def flow(img, code, heads, at, va):
                     todo += callregs.table(img, i, va, ehtables.REACH)
                 if m == "jmp":
                     break
-            if m == "call" and imm(i) is not None and L.throws(imm(i)):
+            if m == "call" and (imm(i) is not None and L.throws(imm(i)) or nx in fin):
                 break
             a = nx
     return out
@@ -180,7 +186,10 @@ class Part(lift2il.Lifter):
         return set(self.eh_ins)
 
     def leftover_eax(self):
-        return False
+        return self.kind == "finally"                         # (nobody reads what a finally block leaves there)
+
+    def callers_read(self):
+        return self.kind == "filter"
 
 
 def part_class(kind):
@@ -213,9 +222,62 @@ def lift_part(lf, kind, head, ins, esp, resumes, n, od):
     return number(il, n), p
 
 
+def written_out(img, code, x):
+    """The entry's call of a runtime prolog, and the calls of its epilog, as the instructions they stand for, at the
+    addresses of what they replace. -> (code, what Lifter's `prolog` needs) or (code, None)"""
+    call = next((a for a in sorted(code) if code[a].mnemonic == "call"), None)
+    kind = ehtables.runtime_prolog(img, imm(code[call])) if call is not None and imm(code[call]) else None
+    if not kind:
+        return code, None
+    code = dict(code)
+    before = [a for a in sorted(code) if a < call]
+    if kind == "eh1":
+        first, room, saves = call - 5, 12, b""
+        low = -min([o.mem.disp for i in code.values() for o in i.operands if o.type == 3 and o.mem.base and
+                    img.md.reg_name(o.mem.base) == "ebp"] + [0])
+        a = call + 5
+        while a in code and code[a].op_str == "ecx" and code[a].mnemonic == "push" and room + 4 <= low:      # (locals)
+            room += 4
+            code[a] = next(img.md.disasm(b"\x90", a, 1))
+            a += 1
+    else:
+        two = before[-2:]
+        if len(two) < 2:
+            raise Unsupported("EH: a runtime prolog called in another way")
+        size = next((imm(code[a]) for a in two if code[a].mnemonic == "push" and imm(code[a]) is not None and (
+            kind == "eh3" or a == two[0])), None)
+        if size is None:
+            raise Unsupported("EH: a runtime prolog called in another way")
+        first, room, saves = two[0], size + (12 if kind == "eh3" else 16), b"\x53\x56\x57" + (b"\x50" if kind != "seh" else b"")
+    H = next((imm(code[a], 1) for a in before if code[a].op_str.startswith("eax, 0x") and code[a].mnemonic == "mov"), None)
+    end, more = call + 5, 0
+    while len(saves) and end - first < 9 + len(saves) and room >= 128 and room - 128 <= 8:
+        more, room = more + 1, room - 4                       # (`push ecx` for four of the bytes: the room is too short)
+    b = b"\x55\x8b\xec" + b"\x51" * more + (b"\x83\xec" + bytes([room]) if room < 128 else b"\x81\xec" + room.to_bytes(4, "little")) + saves
+    if len(b) > end - first:
+        raise Unsupported("EH: a runtime prolog's call too short to write out")
+    b += b"\x90" * (end - first - len(b))
+    for a in [a for a in code if first <= a < end]:
+        del code[a]
+    made = list(img.md.disasm(b, first))
+    code.update({i.address: i for i in made})
+    skip = {i.address for i in made if i.mnemonic == "push" and i.op_str == "eax"}      # (the cookie)
+    for a in sorted(code):
+        i = code[a]
+        if i.mnemonic in ("call", "jmp") and imm(i) is not None and i.size == 5 and ehtables.runtime_epilog(img, imm(i)):
+            pops = (b"" if kind in ("eh1", "seh") else b"\x59") + b"\x5f\x5e\x5b\xc9"
+            if i.mnemonic == "jmp":
+                raise Unsupported("EH: a jump to a runtime epilog")
+            for q in img.md.disasm(pops.rjust(5, b"\x90"), a):
+                code[q.address] = q
+                if q.mnemonic == "pop" and q.op_str == "ecx":
+                    skip.add(q.address)
+    return code, dict(kind=kind, stub=H if kind.startswith("eh") else None, skip=skip, made=[i.address for i in made if i.mnemonic != "nop"])
+
+
 def regions(img, x, node_disp=-4):
     """{head: (its instructions, {places in it where a handler goes on})}; the body under x.va"""
-    code, heads = x.code, set(x.heads)
+    code, heads = getattr(x, "plain", x.code), set(x.heads)
     reg = {h: flow(img, code, heads, [h], x.va) for h in [x.va] + sorted(heads)}
     res = {h: set() for h in reg}
     tries = (x.tab or {}).get("tries", ()) if x.tab else ()
@@ -230,6 +292,8 @@ def regions(img, x, node_disp=-4):
                 out.add(-1 if v in (0xFF, 0xFFFFFFFF) else v)
             elif i.mnemonic == "and" and slot in i.op_str and imm(i, 1) == 0:
                 out.add(0)
+            elif i.mnemonic == "or" and slot in i.op_str and imm(i, 1) is not None:
+                out.add(-1)
         return out
 
     def home(t):
@@ -265,6 +329,139 @@ def regions(img, x, node_disp=-4):
     if any(c > 1 for c in seen.values()):
         raise Unsupported("code that two handlers share at %x" % min(a for a, c in seen.items() if c > 1))
     return {h: ([code[a] for a in sorted(reg[h])], res[h]) for h in reg}
+
+
+def seh_parts(img, x, code):
+    """__try / __except / __finally: (the body's instructions, where its __except blocks start, {head: instructions} of
+    the filters and finally blocks, the calls of a finally block that the body's code makes).
+    An __except block is the body's code: it starts with `mov esp, [ebp - 0x18]`. A __finally block is a function to the
+    C runtime when an exception passes, and is called by the code that leaves the __try: that call and the block's ret are
+    made jumps, so the body has the block's code in it as the source did."""
+    sc = x.tab["scopes"]
+    if not sc:
+        raise Unsupported("EH: a scope table that is not read")
+    code = dict(code)
+    exc = {h for _e, f, h in sc if f}
+    fin = {h for _e, f, h in sc if not f}
+    fil = {f for _e, f, h in sc if f}
+    parts = {h: [code[a] for a in sorted(flow(img, code, exc | fil | fin, [h], x.va))] for h in fin | fil}
+    within = {i.address: h for h in fin for i in parts[h]}
+    for h in exc:
+        i = code.get(h)
+        if i is None or i.mnemonic != "mov" or i.op_str != "esp, dword ptr [ebp - 0x18]":
+            raise Unsupported("EH: an __except block of another shape at %x" % h)
+        code[h] = next(img.md.disasm(b"\x90" * i.size, h, 1))
+        for q in range(1, i.size):
+            code[h + q] = next(img.md.disasm(b"\x90", h + q, 1))
+    todo, body, calls = [x.va] + sorted(exc), {}, {}
+    while todo:
+        at = todo.pop()
+        for a in flow(img, code, fil, [at], x.va, fin):
+            i = body[a] = code[a]
+            if i.mnemonic == "call" and imm(i) in within:
+                calls[a] = imm(i)
+    for a, i in list(body.items()):
+        # a jump to another function with the frame still up (`mov esp, [ebp - 0x18]; jmp terminate`): called, never left
+        if i.mnemonic == "jmp" and imm(i) is not None and imm(i) not in x.code and i.size == 5:
+            q = x.code.get(max((b for b in x.code if b < a), default=None))
+            if q is not None and q.mnemonic not in ("leave", "pop") and not (q.mnemonic == "call" and imm(q) and
+                                                                             ehtables.runtime_epilog(img, imm(q))):
+                body[a] = next(img.md.disasm(b"\xe8" + (imm(i) - a - 5 & 0xFFFFFFFF).to_bytes(4, "little"), a, 1))
+    back = {}
+    for a, t in sorted(calls.items()):
+        h = within[t]
+        if h in back:
+            raise Unsupported("a __finally block called from two places (%x)" % h)
+        back[h] = a
+        j = next(img.md.disasm(b"\xe9" + (t - a - 5 & 0xFFFFFFFF).to_bytes(4, "little"), a, 1))
+        new = flow(img, code, fil, [t], x.va, fin)
+        for q in new:
+            if q in body and q != a:
+                raise Unsupported("a __finally block the code before it runs into (%x)" % h)
+        body[a] = j
+        for q in sorted(new):
+            i = body[q] = code[q]
+            if i.mnemonic == "ret":
+                body[q] = next(img.md.disasm(b"\xe9" + (a - q & 0xFFFFFFFF).to_bytes(4, "little"), q, 1))
+            elif i.mnemonic == "call" and imm(i) in within:
+                raise Unsupported("a __finally block inside another (%x)" % h)
+    return [body[a] for a in sorted(body)], exc, parts, calls
+
+
+def finish_seh(lf, il, x, parts, od):
+    """the body's IL with the filters and the __finally blocks behind it"""
+    lf.parts, eh, sc = [], lf.eh, x.tab["scopes"]
+    up = eh["node"] + 12
+    out = ["I %x OPEHFRAME 0 0 | <- ; kind=seh to=%s slot=%d info=%d" % (lf.va, ",".join(str(e) for e, _f, _h in sc),
+                                                                        eh["state"], up - 20)]
+    low = min([e for e, _b in lf.at.values()] + [eh["node"]])
+    esp = (low - 0x1000) // 16 * 16 - 4
+    for n, h in enumerate(sorted(parts)):
+        kind = "filter" if any(f == h for _e, f, _h in sc) else "finally"
+        lv = [k for k, (_e, f, q) in enumerate(sc) if (f if kind == "filter" else q if not f else None) == h]
+        lines, p = lift_part(lf, kind, h, parts[h], esp, (), n, od)
+        out.append("I %x OPEH%s 0 0 | <- ; level=%s esp=%d" % (h, kind.upper(), ",".join(map(str, lv)), esp))
+        # (a __finally block's code is in the body too: the labels of this copy have a 1 before their eight digits)
+        out += [re.sub(r"(^L |s0=L|:L|def=L)([0-9a-f]+)", lambda m: m[1] + "%x" % (int(m[2], 16) + (1 << 32)), l) for l in lines]
+        lf.parts.append(p)
+    for k, (_e, f, h) in enumerate(sc):
+        if f:
+            out.append("I %x OPEHEXCEPT 0 0 | <- ; level=%d s0=L%x" % (h, k, h))
+            if "L %x" % h not in il:
+                q = next((q for q, l in enumerate(il) if l == "I %x OPEHRESUME 0 0 | <-" % h), None)
+                if q is None:
+                    raise Unsupported("EH: an __except block that is not lifted (%x)" % h)
+                il.insert(q, "L %x" % h)
+    return leaves(lf.img, il) + out
+
+
+def leaves(img, il):
+    """`return` in a __try calls the C runtime to run the __finally blocks it leaves: `I a OPEHLEAVE <- N`, they run from the
+    level the function is in out to N"""
+    for k, l in enumerate(il):
+        m = re.search(r" OPCALL 0 0 \| [^<]*<- \?FUN_([0-9a-f]{8})@@YAXXZ:1004 (.*?) ;", l)
+        n = ehtables.runtime_unwind(img, int(m[1], 16)) if m else None
+        if n is None:
+            continue
+        a, args = l.split()[1], [x.split(":")[0] for x in m[2].split()]
+        set_ = {re.search(r"\| (t\d+):", q)[1]: q.split(" <- ")[1] for q in il[max(0, k - 8):k] if q.startswith("I %s OPARG " % a)}
+        to = re.match(r"(-?\d+):", set_.get(args[n], "")) if len(args) == n + 1 else None
+        if not to:
+            raise Unsupported("EH: a __try left for a level that is not a constant (%s)" % a)
+        for q in range(max(0, k - 8), k):
+            if il[q].startswith("I %s OPARG " % a):
+                il[q] = "I 0 OPNONE"
+        il[k] = "I %s OPEHLEAVE 0 0 | <- %d:1004" % (a, max(-1, int(to[1])) if int(to[1]) < 1 << 31 else -1)
+    return [l for l in il if l != "I 0 OPNONE"]
+
+
+def read_after(lf, il, a, n, body):
+    """Is the frame slot n read after the instruction at a: on a way through the body's code, or in a handler (the lines
+    from `body` on)?"""
+    if any(re.search(r"(?<![\w])%s:" % n, l.split(" <- ", 1)[-1]) for l in il[body:]):
+        return True
+    off = int(n[2:]) if n[1] == "a" else -int(n[2:])
+    k = next(k for k, i in enumerate(lf.ins) if i.address == a)
+    b = next(b for b, ks in enumerate(lf.bl) if k in ks)
+    seen, todo = set(), [(b, k + 1)]
+    while todo:
+        b, k = todo.pop()
+        for q in lf.bl[b]:
+            if q < k or q not in lf.at:
+                continue
+            i, (esp, ebp) = lf.ins[q], lf.at[q]
+            hit = [o for o in i.operands if o.type == 3 and o.mem.base and not o.mem.index and {"esp": esp, "ebp": ebp}.get(
+                lf.md.reg_name(o.mem.base), 1 << 30) + o.mem.disp == off] if ebp is not None or i.op_str.count("[esp") else []
+            if hit and (i.mnemonic != "mov" or i.operands[1].type == 3):
+                return True
+            if hit:
+                break
+        else:
+            for t in lf.succ[b]:
+                if t not in seen:
+                    seen.add(t)
+                    todo.append((t, -1))
+    return False
 
 
 def finish(lf, il, x, reg, od):
@@ -317,10 +514,10 @@ def finish(lf, il, x, reg, od):
         # `mov [slot], esp`: cl notes where it builds an object passed by value. No code reads it unless the constructor
         # is one whose cleanup it writes out
         n = re.search(r"\| (_[al]\d+):", il[k])[1]
-        if any(re.search(r"(?<![\w])%s:" % n, l.split(" <- ", 1)[-1]) for l in il):
+        if read_after(lf, il, int(il[k].split()[1], 16), n, len(il) - len(out)):
             raise Unsupported("EH: the stack pointer kept in the frame is read")
-        il[k] = None
-    return [l for l in il if l]
+        il[k] = "I 0 OPNONE"
+    return [l for l in il if l != "I 0 OPNONE"]
 
 
 def run(img, va, size, mask, partial, od):
@@ -329,13 +526,28 @@ def run(img, va, size, mask, partial, od):
     body = None
     if n > size:
         mask = masked(img, [i for a, i in x.code.items() if a >= va + size], mask, va) if mask is not None else None
-    if x.heads and x.tab["kind"] == "c++":
-        reg = regions(img, x)
-        ins, res = reg[va]
+    lf = None
+    x.plain, pro = written_out(img, x.code, x)
+    seh = x.tab and x.tab["kind"] == "seh" and not partial
+    if seh:
+        ins, res, parts, inner = seh_parts(img, x, x.plain)
+        body_at = {i.address for i in ins} | set(x.heads)
 
         def body():
-            lf = lift2il.Lifter(img, va, n, mask, ins=ins)
+            lf = lift2il.Lifter(img, va, n, mask, ins=ins, prolog=pro)
             lf.listed, lf.heads = size, set(x.heads)
+            lf.asis = [x.code[a] for a in sorted(x.code) if a in body_at or a not in x.plain]
+            lf.resumes, lf.flow_end, lf.inner = set(res), ends(img, lf.ins), sorted(inner)
+            return lf
+    elif x.heads and x.tab["kind"] == "c++" or pro:
+        reg = regions(img, x)
+        ins, res = reg[va]
+        body_at = {i.address for i in ins}
+
+        def body():
+            lf = lift2il.Lifter(img, va, n, mask, ins=ins, prolog=pro)
+            lf.listed, lf.heads = size, set(x.heads)
+            lf.asis = [x.code[a] for a in sorted(x.code) if a in body_at or a not in x.plain]
             lf.resumes, lf.flow_end = set(res), ends(img, lf.ins)
             return lf
     else:
@@ -352,6 +564,8 @@ def run(img, va, size, mask, partial, od):
             raise Unsupported("it goes on at %x, in code that other hand-written functions run too" % x.shared[0])
         raise
     lf.extent = x
-    if lf.eh and not partial:
+    if seh:
+        il = finish_seh(lf, il, x, parts, od)
+    elif lf.eh and not partial:
         il = finish(lf, il, x, reg, od)
     return lf, il
