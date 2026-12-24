@@ -39,7 +39,7 @@ def count(name, s):
     return len(re.findall(r"\b%s\b" % name, s))
 
 
-_CALL = re.compile(r"(?:->|[ (])(FUN_[0-9a-f]{8})\(")
+_CALL = re.compile(r"(?:->|[ ()])(FUN_[0-9a-f]{8})\(")
 _JUMP = re.compile(r"^\s*(?:if|while|for|do|switch|case|default|goto|break|continue|return|else|\w+:|\})")
 
 
@@ -741,6 +741,9 @@ def spent(text, path):
     if not path or not re.search(r"\(int\)&[ax]\d", text):
         return text
     import calleebody
+    was = text
+    for m in re.finditer(r"(?m)^static __forceinline void (il2c_w5_(\w{8})v)\([^)]*\) \{ (FUN_\2)\(b0, b1, b2, b3, b4\); \}\n", text):
+        text = text.replace(m.group(0), "").replace(m.group(1) + "(", m.group(3) + "(")
     L = text.split("\n")
     for a, b in _heads(L):
         defs = _defs(L, a, b)
@@ -749,7 +752,7 @@ def spent(text, path):
             e = bare(e)
             while e in defs:
                 e = bare(defs[e][1])
-            return e
+            return e[5:] if e.startswith("(int)*(volatile") else e
         for k in range(a, b):
             m = re.match(r"^( +)(?:(t\d+) = \(int\))?(FUN_([0-9a-f]{8}))\(", L[k])
             cs = calls(L[k]) if m else []
@@ -776,42 +779,77 @@ def spent(text, path):
                 put = ps[0] if ps else None
             elif count(h, "\n".join(L[k + 1:b])):
                 continue
-            new, drop, pre = list(args), set(), []
-            for i in range(len(args) - 1, -1, -1):
-                if i in (tag[0], out[0]):
-                    continue
-                e = args[i]
-                if re.match(r"^\*\(volatile int\*\)&\(%s\)$" % h, vs[i]) and put is not None:
-                    e = L[put].split(" = ", 1)[1][:-1]
-                n = "il2c_a%d" % i
-                pre.append("%s%s = (int)(%s);" % (m.group(1), n, e))
-                new[i] = "(unsigned int)(%s)" % n
-            new[tag[0]] = "il2c_et()"
-            own = "x90" + h[1:] if h[0] == "a" else ""     # (the result's own place, not the parameter's: its address would
-            if own:                                       #  keep the parameter in memory from the start)
-                new[out[0]] = "(unsigned int)(((int)((int)&%s)))" % own
-            ret = retype(text, name, tag[0], len(args), "il2c_et")
-            if ret is None or "il2c_a0" in text or "il2c_a1" in text:
+            if out[0] or m.group(2) or "%s(" % name.replace("FUN_", "il2c_uc_") in text:
                 continue
-            pre.append(m.group(1) + "_ReadWriteBarrier();")
-            body = L[a:k] + pre + [L[k][:x] + ", ".join(new) + L[k][y:]] + L[k + 1:b]
-            if put is not None:
-                body[put - a] = None
-            body = [l for l in body if l is not None]
+            new = []
+            for i in range(1, len(args) - 1):
+                if put is not None and re.match(r"^\*\(volatile int\*\)&\(%s\)$" % h, vs[i]):
+                    new.append(L[put].split(" = ", 1)[1][:-1])
+                else:
+                    new.append(args[i])
+            uc, n = name.replace("FUN_", "il2c_uc_"), range(len(new))
+            put_, line = L[put] if put is not None else None, "%s%s(%s);" % (m.group(1), uc, ", ".join("(int)(%s)" % e for e in new))
+            body = [l for q, l in enumerate(L[a:k], a) if q != put] + [line] + L[k + 1:b]
             j = "\n".join(body)
-            for t in {bare(args[tag[0]]), *[bare(args[i]) for i in range(len(args)) if "volatile" in vs[i]], bare(args[out[0]])}:      # (their temporaries)
-                if t in defs and len(re.findall(r"\b%s\b" % t, j)) == 2:
+            for t in {bare(args[-1]), bare(args[0]), *[bare(args[i]) for i in range(len(args)) if "volatile" in vs[i]]}:
+                if t in defs and len(re.findall(r"\b%s\b" % t, j)) == 2:                             # (their temporaries)
                     j = re.sub(r"(?m)^ +%s = .*\n" % t, "", j)
-            j = ("    int %s;\n" % own if own else "") + "\n".join("    int il2c_a%d;" % i for i in range(len(args)) if i not in (tag[0], out[0])) + "\n" + j
-            if not count("y" + h[1:], re.sub(r"(?m)^ +int y%s;\n" % h[1:], "", j)):
-                j = re.sub(r"(?m)^ +int y%s;\n" % h[1:], "", j)
+            for o in (h, "y" + h[1:]):
+                if o[0] != "a" and not count(o, re.sub(r"(?m)^ +int %s;\n" % o, "", j)):
+                    j = re.sub(r"(?m)^ +int %s;\n" % o, "", j)
+            if put_ and count(h, j):
+                continue                                 # (read elsewhere as well)
             text = "\n".join(L[:a] + j.split("\n") + L[b:])
-            text = retype(text, name, tag[0], len(args), "il2c_et")
-            if "struct il2c_et " not in text:
-                text = "struct il2c_et { il2c_et() {} };\n" + text
-            text = scopes(text)
-            return text if "_ReadWriteBarrier(void)" in text else _BARRIER + text
-    return text
+            hs = [q for q, l in enumerate(text.split("\n")) if re.search(r"\b%s\([^{]*\);$" % name, l) and not l.startswith(" ")]
+            if len(hs) != 1:
+                return was
+            Z = text.split("\n")
+            Z[hs[0]] = "\n".join([
+                "struct il2c_it { int p; explicit il2c_it(int q) : p(q) {} };",
+                *([] if "struct il2c_et " in text else ["struct il2c_et { il2c_et() {} };"]),
+                "il2c_it __cdecl %s(%s, il2c_et);" % (name, ", ".join("il2c_it" for _ in n)),
+                "static __forceinline void %s(%s)" % (uc, ", ".join("int a%d" % q for q in n)), "{",
+                "    const il2c_it i(%s(%s, il2c_et()));" % (name, ", ".join("il2c_it(a%d)" % q for q in n)), "}"])
+            return "\n".join(Z)
+    return was
+
+
+@textmemo.memo
+def reread(text):
+    """`x.mpBegin` kept in a temporary at its first use and named again later: read again each time, as the source does
+    (cl finds the equal loads itself and weighs each by its own uses). Only where nothing on the way can have written."""
+    L = text.split("\n")
+    for a, b in _heads(L):
+        bl = _blocks(L, a, b)
+        if not bl:
+            continue
+        for t, (k, e) in _defs(L, a, b).items():
+            m = re.match(r"^\*\(int\*\)\(\(char\*\)\((\w+)\)(?: \+ \d+)?\)$", bare(e))
+            us = [q for q in range(a, b) if q != k and re.search(r"\b%s\b(?!;)" % t, L[q])]
+            if not m or len(us) < 2 or us[0] < k or len(re.findall(r"(?m)^ +%s = " % m.group(1), text)) > 1:
+                continue
+
+            def clean(u):
+                q = u - 1
+                while q > k:
+                    l = L[q].strip()
+                    if l.startswith("} else"):                                    # (the other arm is not on the way)
+                        o = bl[0][q - 1][0]
+                        if o <= k:
+                            return False
+                        q = o - 1
+                        if L[q].strip().startswith("} else"):
+                            continue
+                    if calls(L[q]) or "->" in L[q] or "il2c_uc" in L[q] or re.match(r"^\*.* [-+|&^]?= ", l) or l.endswith(":") or \
+                            re.match(r"^(?:for|while|do)\b", l):
+                        return False
+                    q -= 1
+                return True
+            if all(clean(u) for u in us):
+                for u in us:
+                    L[u] = re.sub(r"\b%s\b" % t, lambda _m: "((int)(%s))" % bare(e), L[u])
+                L[k] = ""
+    return "\n".join(l for l in L if l)
 
 
 def _term(e, env):
@@ -1007,3 +1045,63 @@ def joined(text):
         return "%s%s%s = %s;\n%s}\n%sreturn (int)(%s + (int)%s);" % (m.group(1), m.group(2), m.group(7), m.group(4), m.group(1), m.group(1),
                                                                   m.group(7), m.group(5))
     return _LASTTWO.sub(new, text) if "return" in text else text
+
+
+_LOAD = re.compile(r"^(?:\(int\))?\*\(int\*\)(\(\(char\*\)\([^;]*\))$")
+
+
+@textmemo.memo
+def pointers(text, every=False):
+    """`copy(x.mpBegin, x.mpEnd, ..)`: a word of memory that is handed on as it was read, and that the function also
+    reads for arithmetic (`x.mpEnd - x.mpBegin`): a pointer. cl keeps a pointer read and an integer read of one address
+    apart, so the original reads it twice where ours, with integers only, has one register or a spill for both.
+    With every: each word handed on straight from memory."""
+    L = text.split("\n")
+    done = False
+    for a, b in _heads(L):
+        defs, body, hits = _defs(L, a, b), "\n".join(L[a:b]), []
+        for k in range(a, b):
+            if "(" not in L[k]:
+                continue
+            for name, x, y, args in calls(L[k]):
+                for i, e in enumerate(args):
+                    v, t = bare(e), None
+                    if v in defs and defs[v][0] == k - 1 and len(re.findall(r"\b%s\b" % v, body)) == 3:
+                        t, v = v, bare(defs[v][1])       # (read just before the call, for it alone)
+                    m = _LOAD.match(v)
+                    if not m or _close(v, v.index("((char*)") if v.startswith("*") else v.index("((char*)")) != len(v) - 1:
+                        continue
+                    if not every:
+                        n = body.count("*(int*)" + m.group(1))
+                        if n - sum(bare(z).endswith("*(int*)" + m.group(1)) for q in range(a, b) if "FUN_" in L[q]
+                                   for c in calls(L[q]) for z in c[3]) - (t is not None) < 1:
+                            continue
+                    hits.append((k, name, i, len(args), e, m.group(1), t))
+        for k, name, i, n, e, at, t in hits:
+            c = next((c for c in calls(L[k]) if c[0] == name and i < len(c[3]) and c[3][i] in (e, "(char*)(%s)" % e)), None)
+            if not c:
+                continue
+            T = "\n".join(L)
+            d = re.search(r"(?m)^(?!  ).*\b%s\(\.\.\.\)" % name, T)
+            args, ty = list(c[3]), "*(char**)" + at
+            if not d:
+                new = retype(T, name, i, n, "char*")
+                if new is None:
+                    args[i] = "(unsigned int)(%s)" % ty
+                    continue
+                if new != T:
+                    L = new.split("\n")
+                    for q in range(a, len(L)):           # (its other calls hand an integer on)
+                        for o in reversed(calls(L[q])):
+                            if o[0] == name and len(o[3]) == n and not o[3][i].startswith("(char*)("):
+                                z = list(o[3])
+                                z[i] = "(char*)(%s)" % z[i]
+                                L[q] = L[q][:o[1]] + ", ".join(z) + L[q][o[2]:]
+                    c = next(c for c in calls(L[k]) if c[0] == name and c[3][i] == "(char*)(%s)" % e)
+                    args = list(c[3])
+            args[i] = ty
+            L[k] = L[k][:c[1]] + ", ".join(args) + L[k][c[2]:]
+            if t:
+                L[k - 1] = ""
+            done = True
+    return "\n".join(l for l in L if l) if done else text
