@@ -256,6 +256,13 @@ def _constant_store(l, L):
     return bool(re.match(r"^(?:-?[\d.]+f?|p?a\d+)$", v) or len(d) == 1 and _FCONST.match(d[0].group(3)))
 
 
+def _whole(c, L):
+    """c's offset from the object, where its base is one temporary `X + K` (X a variable that changes)."""
+    d = [m for m in map(_DEF.match, L) if m and m.group(2) == c[0]]
+    m = re.match(r"^\(int\)\((?:\(int\)\()?\w+\)? \+ \(int\)(\d+)\)$", d[0].group(3)) if len(d) == 1 else None
+    return c[1] + (int(m.group(1)) if m else 0)
+
+
 def _ok(L, run, writes, count, al):
     """The dwords' temporaries are the copy's alone, and nothing written between touches what is copied."""
     n, d0, c0 = len(run), run[0][0], run[0][1]
@@ -263,11 +270,14 @@ def _ok(L, run, writes, count, al):
     lo, hi = min(own), max(own)
     if d0[0] == c0[0] and abs(d0[1] - c0[1]) < 4 * n:
         return False
-    if d0[1] == c0[1] != 0 and "&" not in d0[0] + c0[0]:     # a copy constructor's members, each by itself
+    if _whole(d0, L) == _whole(c0, L) != 0 and "&" not in d0[0] + c0[0]:     # a copy constructor's members, each by itself
         return False
-    if "&" not in d0[0] and [x[3] for x in run] != sorted(x[3] for x in run) or \
-            "&" not in d0[0] and [x[2] for x in run if x[4]] != sorted(x[2] for x in run if x[4]):
+    if not ("&" in d0[0] and "&" not in c0[0]) and [x[3] for x in run] != sorted(x[3] for x in run) or \
+            not ("&" in d0[0] and "&" not in c0[0]) and [x[2] for x in run if x[4]] != sorted(x[2] for x in run if x[4]):
         return False      # cl splits a copy in ascending order (into the frame it has taken any order: 00d30fb0)
+    again = {t for *_x, t in run if t and count.get(t, 0) != 3}
+    if len(again) > 1 or any(sum(1 for l in L if re.match(r"^ *%s = " % t, l)) > 1 for t in again):
+        return False
     for d, c, a, b, t in run:              # (one that is used again is read back from the copy)
         if t and count.get(t, 0) != 3 and ("&" in d0[0] or any(
                 re.search(r"\b%s\b" % t, L[q]) for q in range(lo, hi + 1) if q not in own)):
@@ -629,7 +639,7 @@ def _early_args(ins):
             elif j.mnemonic == "mov" and j.operands[0].type == X.X86_OP_REG and j.operands[1].type == X.X86_OP_MEM:
                 loads.append(q)
             q -= 1
-        ok = False
+        ok = far = False
         if len(pushes) > 1 and all(ins[p].operands[0].type != X.X86_OP_MEM for p in pushes):
             first = min(pushes)
             for q in loads:
@@ -639,7 +649,8 @@ def _early_args(ins):
                         ins[x].op_str.split(",")[0] == r and ins[x].mnemonic not in ("push", "cmp", "test")
                         for x in range(q + 1, p)):
                     ok = True
-            ok = ok and all(q < first for q in loads)
+                far = far or "[esp" not in mem and any(ins[p].op_str == r for p in pushes)
+            ok = ok and far and all(q < first for q in loads)
         res.setdefault(i.operands[0].imm & 0xFFFFFFFF, []).append(ok)
     return res
 
@@ -750,12 +761,12 @@ def built_values(text):
         n = len(re.findall(r"\b" + re.escape(s) + r"(?![\w\[])", "\n".join(L)))
         return n + (len(re.findall(r"\b%s(?![\w\[])" % s[:-3], "\n".join(L))) if s.endswith("[0]") else 0)
     while k < len(L):
-        s = _split(L[k])
-        d = cell(s[1]) if s else None
+        s, al = _split(L[k]), _aliases(L)
+        d = cell(s[1], al) if s else None
         if not d or "&" in d[0]:
             k += 1
             continue
-        ind, sets, gets, stores, q = s[0], {}, {}, [], k
+        ind, sets, gets, at, q = s[0], {}, {}, {}, k
         while q >= 0 and _split(L[q]) and _split(L[q])[0] == ind:       # the straight run around the first store
             q -= 1
         lo = q + 1
@@ -765,39 +776,42 @@ def built_values(text):
         for j in range(lo, q):
             m = _FSET.match(L[j])
             i_, a, b = _split(L[j])
-            c, g = cell(a), _FGET.match(strip(b))
+            c, g = cell(a, al), _FGET.match(strip(b))
             if m:
-                sets[slot(re.search(r"v_l\d+(?:\[\d+\])?", m.group(2)).group(0))] = (j, m.group(3))
+                x = slot(re.search(r"v_l\d+(?:\[\d+\])?", m.group(2)).group(0))
+                sets[x] = (j, m.group(3), x)
             elif re.match(r"^t\d+$", a.strip()) and g:
-                gets[a.strip()] = (j, slot(g.group(1)))
+                gets[a.strip()] = (j, sets.get(slot(g.group(1))))
             elif c and j >= k:
                 v = strip(b)
-                if g:
-                    stores.append((c, j, None, slot(g.group(1))))
-                elif v in gets:
-                    stores.append((c, j, gets[v][0], gets[v][1]))
-        at = {c[1]: x for x in stores for c in [x[0]] if c[0] == d[0] and x[3] in sets}
+                x = (None, sets.get(slot(g.group(1)))) if g else gets.get(v)
+                if x and x[1] and c[0] == d[0]:                         # (member's offset: store, dword read, slot set)
+                    at.setdefault(c[1], (j, x[0], x[1]))
         run = []
-        while d[1] + 4 * len(run) in at and len(run) < 4:
+        while d[1] + 4 * len(run) in at:
             run.append(at[d[1] + 4 * len(run)])
+        run = run[:4 if len(run) == 4 else 3]
         n = len(run)
-        slots = [x[3] for x in run]
-        if n < 2 or len(set(slots)) < n or any(uses(x) != (2 if "[" in x else 3) for x in slots) or any(
-                x[2] is not None and len(re.findall(r"\b%s\b" % _split(L[x[2]])[1].strip(), text)) != 3 for x in run) or \
-                [x[1] for x in run] != sorted(x[1] for x in run):
+        slots = [x[2] for x in run]
+        if n < 2 or len({x[2] for x in slots}) < n or any(
+                uses(x[2]) - ("[" not in x[2]) != 2 * sum(1 for l in L if _FSET.match(l) and slot(
+                    re.search(r"v_l\d+(?:\[\d+\])?", _FSET.match(l).group(2)).group(0)) == x[2]) for x in slots) or any(
+                x[1] is not None and len(re.findall(r"\b%s\b" % _split(L[x[1]])[1].strip(), text)) != 3 for x in run) or \
+                [x[0] for x in run] != sorted(x[0] for x in run):
             k += 1
             continue
         vals = []
         for x in slots:
-            v = sets[x][1].strip()
+            v = x[1].strip()
             c = [l for l in L if re.match(r"^ *%s = " % re.escape(v), l)] if re.match(r"^t\d+$", v) else []
             c = _split(c[0])[2] if len(c) == 1 and _split(c[0]) else ""
             vals.append(c if _FCONST.match(c) else v)
-        drop = {x[1] for x in run} | {x[2] for x in run} | {sets[x][0] for x in slots}
+        drop = {x[0] for x in run} | {x[1] for x in run} | {x[0] for x in slots}
         new = "%s*(il2c_fv%d*)%s = il2c_fv%d(%s);" % (ind, n, _addr_text(d[0], d[1]), n, ", ".join(vals))
         sizes.add(n)
+        put = k - sum(1 for q in drop if q is not None and q < k)
         L = [new if q == k else l for q, l in enumerate(L) if q == k or q not in drop]
-        k = L.index(new) + 1
+        k = put + 1
     if not sizes:
         return text
     out, i = "\n".join(L), 0
@@ -813,7 +827,7 @@ def built_values(text):
     return drop_decls(_unused_constants(out[:i] + "".join(
         "struct il2c_fv%d { float %s; __forceinline il2c_fv%d(%s) { %s } };\n" % (
             n, ", ".join(xs[:n]), n, ", ".join("float " + c + "_" for c in xs[:n]), " ".join("%s = %s_;" % (c, c) for c in xs[:n]))
-        for n in sorted(sizes)) + out[i:]))
+        for n in sorted(sizes) if "struct il2c_fv%d " % n not in out) + out[i:]))
 
 
 def _unused_constants(text):
