@@ -3744,9 +3744,43 @@ class Lifter:
             self.ins = [i for k, i in enumerate(self.ins) if k not in gone]
             self.blocks()
 
+    def cut_cookie(self):
+        """/GS: `mov r, [G]; xor r, esp; mov [esp+N], r` at the entry and `mov ecx, [esp+N]; ..; xor ecx, esp; call F` before
+        each ret, F being `cmp ecx, [G]; jne ..; ret`. The code generator puts them in around a function with buffers; they
+        are no part of what it does."""
+        ins, gone = self.ins, set()
+        at = next((k for k, i in enumerate(ins[:14]) if k and i.mnemonic == "xor" and i.op_str[3:] in (", esp", ", ebp") and
+                   ins[k - 1].mnemonic == "mov" and ins[k - 1].operands[1].type == X.X86_OP_MEM and
+                   not ins[k - 1].operands[1].mem.base and ins[k - 1].op_str.startswith(i.op_str[:3] + ",")), None)
+        if at is None:
+            return
+        r, frame, g = ins[at].op_str[:3], ins[at].op_str[5:], ins[at - 1].operands[1].mem.disp & 0xFFFFFFFF
+        put = next((k for k in range(at + 1, min(at + 8, len(ins))) if r in ins[k].op_str), None)
+        if put is None or ins[put].mnemonic != "mov" or not re.fullmatch(r"dword ptr \[e[sb]p.*\], " + r, ins[put].op_str):
+            return
+        for k, i in enumerate(ins):
+            if i.mnemonic != "call" or i.operands[0].type != X.X86_OP_IMM:
+                continue
+            f = self.img.insns(i.operands[0].imm & 0xFFFFFFFF, 16)
+            if len(f) < 3 or f[0].mnemonic != "cmp" or not f[0].op_str.startswith("ecx, dword ptr [0x") or \
+                    f[0].operands[1].mem.disp & 0xFFFFFFFF != g or f[1].mnemonic != "jne" or not f[2].mnemonic.endswith("ret"):
+                continue
+            x = next((q for q in range(k - 1, max(k - 8, 0), -1) if ins[q].op_str == "ecx, " + frame), None)
+            m = next((q for q in range((x or 0) - 1, max((x or 0) - 12, 0), -1) if ins[q].op_str.startswith("ecx, ")), None)
+            if x is None or m is None or ins[x].mnemonic != "xor" or ins[m].mnemonic != "mov" or \
+                    not re.fullmatch(r"ecx, dword ptr \[e[sb]p.*\]", ins[m].op_str):
+                return
+            gone |= {k, x, m}
+        if gone:
+            self.cookie = {ins[k].address: ins[k] for k in gone}
+            gone |= {at - 1, at, put}
+            self.ins = [next(self.md.disasm(b"\x90", i.address)) if k in gone else i for k, i in enumerate(ins)]
+            self.blocks()                                     # (a jump to the check still has its place)
+
     def run(self):
         self.blocks()
         self.cut_data()
+        self.cut_cookie()
         self.chkstk = self.find_chkstk()
         import callregs
         self.ret8 = not self.od_ret and callregs.returns64(self.img, self.va)          # edx:eax returned

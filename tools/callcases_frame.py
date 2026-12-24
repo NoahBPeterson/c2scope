@@ -24,6 +24,10 @@ def written(case):
          a + "test eax, 1|je L1|cmp eax, ecx|je L4|jmp L2|L1:|cmp ecx, 5|L2:|jl L3|" + b)
     case("a compare and a test share a jump", call2, a + "test eax, 1|je L1|cmp eax, ecx|jmp L2|L1:|test ecx, eax|L2:|jle L3|" + b)
     case("a compare read in two blocks", call2, a + "cmp eax, ecx|jg L1|je L4|jmp L3|L1:|mov ecx, 7|jne L3|" + b)
+    # /GS
+    case("a security cookie", call2, "sub esp, 8|mov eax, dword ptr @g|xor eax, esp|mov [esp+4], eax|mov eax, [esp+12]|test eax, 1|"
+         "je L1|add eax, [esp+16]|L1:|mov ecx, [esp+4]|xor ecx, esp|call @f|add esp, 8|ret",
+         "cmp ecx, dword ptr @g|jne L1|ret|L1:|mov edx, 1|ret")
     # a jump back to the first instruction
     case("a loop to the function's own entry", "mov ecx, %s|and ecx, 7|mov edx, %s|call @e|" % (INT(0), INT(1)) + R,
          "lea edx, [edx+edx*2+1]|add edx, ecx|dec ecx|jns @e|mov eax, edx|ret")

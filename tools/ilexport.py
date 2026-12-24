@@ -61,7 +61,7 @@ def one(v):
         return o
     o['il']=il; o['flow_bad']=[str(x)[:100] for x in lf.flow_bad][:3]
     L=[]
-    for i in lf.ins:
+    for i in (getattr(lf,'cookie',{}).get(i.address,i) for i in lf.ins):
         t=i.operands[0].imm&0xffffffff if i.operands and i.operands[0].type==X.X86_OP_IMM and i.mnemonic[0] in 'jc' and i.mnemonic[:3]!='cmp' else None
         e=[i.address,i.size,i.mnemonic,t]
         if t is not None and (i.mnemonic=='call' or not(va<=t<va+r['size'])): e.append(callee(t))
@@ -89,6 +89,7 @@ def helpers(lf,il):
     """The calls the lifter leaves out of the IL on purpose: the stack probe (_alloca's too), _ftol, and what 64-bit
     operators call (_allshl, _alldiv, _aulldvrm: the IL has the operator at the call). ilcheck runs them as they are."""
     h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []
+    h+=[a for a,i in getattr(lf,'cookie',{}).items() if i.mnemonic=='call']                       # (/GS's check)
     h+=[i.address for k,i in enumerate(lf.ins) if i.mnemonic=='call' and lf.alloca_align(k)]
     ops=[l.split(None,3) for l in il if l[:2]=='I ']; calls={x[1] for x in ops if x[2]=='OPCALL'}
     wide={x[1] for x in ops if x[2] not in('OPCALL','OPARG','OPASSIGN') and re.search(r'\| \S+:[12]008 <-',x[3])}-calls
