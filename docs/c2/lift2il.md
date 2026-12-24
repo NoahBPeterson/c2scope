@@ -855,6 +855,23 @@ Left: the structure rows are a long tail (each rule above is worth one to four r
 single cause and the place for a rule from loadcse.md's table; inline-asm x87 control-word code (`fnstcw`) has no
 C form; the /O2 EH rows needed multi-object inline constructors ("EH scopes").
 
+## Forms read off the instructions (`tools/valform.py`, `lastform.py`, 2026-12-24)
+
+The last steps of the first answer. Each rule looks for one thing in the code that the text as it stands would not compile
+to, and writes the source that does. A result that would not compile (`il2c_lift._compiles`) is dropped.
+
+| Module | What the code shows | What is written |
+|---|---|---|
+| `valform.py` | a constant's width, a byte compared as an int, one unsigned compare for a range, two copies of what follows an `if`, a loop test that is there once, 16-bit moves, a missing sign word | the type or form that gives it; `find` of a sorted vector as the library has it |
+| `iterform.py` | the next element loaded before the step | `*it++`, a deque's and a hash table's iterator, `begin()` |
+| `stepbase.py` | a member's first load through its object, the member's address after it | the load through the object, then the address |
+| `tailscope.py` | a last call that is a jump | locals whose address went out in a block that ends before it |
+| `lastform.py` | a call's float result stored once | `*p = f();`, unless p itself is read from memory (cl may read it before the call: Spore 00ba5e10) |
+
+A recognised library algorithm (`libforms.py`) is final: the object rules do not touch it afterwards. Switches:
+`L2C_VALFORM`, `L2C_LASTFORM`, `L2C_ITERFORM`, `L2C_STEPBASE`, `L2C_TAILSCOPE`, `L2C_FLOATRESULT`, `L2C_LIBFORMS` = 0.
+`L2C_RULERR=1` shows an error inside `libforms` instead of leaving the rule out.
+
 ## The search when the first answer misses (`lbench.py`, 2026-12-24)
 
 The lifter writes some 430 versions of an /O2 function (a reading of its control flow, one or more rewrites on top). They
