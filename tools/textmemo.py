@@ -19,7 +19,7 @@ import functools
 
 _CACHES = []
 WORK = [0]                        # work(): the units done since the program began
-RATE = 1000000                    # units a second (see spent)
+RATE = 20000000                   # units a second (see spent)
 
 
 def memo(fn=None, keep=0):
