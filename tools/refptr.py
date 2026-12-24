@@ -115,6 +115,9 @@ _AGAIN = re.compile(r"(?m)^(( *)if \(t\d+ != \(int\)0\) \{\n(?:\2    t\d+ = \(in
                     r"((?:\2    t\d+ = \(int\)\((?:v_l\d+|\(int\)\(a\d+\))\);\n)+)\2\}\n")
 
 
+_ADDR = re.compile(r"(?m)^( *t\d+ = \(int\)\(\(int\)&(v_l\d+|x\d+|a\d+)\);\n)( *(?:\*\(int\*\)&\()?\2\)? = \(int\)\(.*\);\n)")
+
+
 def last_release(text):
     """`if (p == 0) { return; } p->Release(); return;` at the end: the test every other release has. What cl kept in
     registers is read again after the test's end, not inside."""
@@ -705,7 +708,7 @@ def raised(text, lf):
     """text with its reference counts as objects, or None."""
     if not ON or "!= (int)0) {" not in text or "->" not in text or "__asm" in text:
         return None
-    u = Unit(last_release(text), lf)
+    u = Unit(last_release(_ADDR.sub(r"\3\1", text)), lf)   # (an address taken before its variable is set: behind that)
     if not u.slots:
         return None
     for s in STEPS:
