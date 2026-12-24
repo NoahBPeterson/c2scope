@@ -2651,8 +2651,8 @@ class Lifter:
                 continue
             if last.address in self.switches:
                 sw = self.switches[last.address]
-                for t in sorted({t for _v, t in sw["cases"]} | {sw["default"]} - {None}):
-                    if t in bstart:
+                for t in sorted({t for _v, t in sw["cases"]} | ({sw["default"]} - {None} if sw["ja"] is None else set())):
+                    if t in bstart:                    # (the default is reached from the range check, not from here)
                         succ[n].append(bstart[t])
                 continue
             if m.startswith("j"):
@@ -2673,7 +2673,16 @@ class Lifter:
         register as a fresh value would be a variable nothing sets. L2C_CALLREGS=0: off."""
         self.kept, self.edx_ret = {}, set()
         self._webs()
-        if os.environ.get("L2C_CALLREGS", "1") != "1" or self.od_ret:
+        if os.environ.get("L2C_CALLREGS", "1") != "1":
+            return
+        if self.od_ret:                                 # /Od: what the callee returns, of the calls whose edx is read
+            import callregs
+            for k, i in enumerate(self.ins):
+                if i.mnemonic == "call" and i.operands[0].type == X.X86_OP_IMM and any(
+                        self.ins[x].mnemonic not in ("call", "ret") for x in self.readers((k, "edx"))) and \
+                        not self.inside(i.operands[0].imm & 0xFFFFFFFF) and \
+                        callregs.returns64(self.img, i.operands[0].imm & 0xFFFFFFFF):
+                    self.edx_ret.add(k)
             return
         for _pass in range(6):
             found = False
@@ -4177,6 +4186,7 @@ class Lifter:
                         if i.address == sw["ja"]:
                             if sw["default"] > i.address:     # (registers may be saved between here and the jump)
                                 edge(sw["default"], esp, k)
+                            sw["fpu"] = list(self.fpu)
                             depth.setdefault(sw["default"], esp)
                         if i.address == (sw["cmp"] or sw["movzx"]):
                             sw["idxtok"] = "%s:1004" % self.var_read(k, sw["idx"])
@@ -4190,7 +4200,11 @@ class Lifter:
                         for _v, t in sw["cases"]:
                             depth.setdefault(t, esp)
                         for t in sorted({t for _v, t in sw["cases"]} | {sw["default"]} - {None}):
+                            here = self.fpu
+                            if t == sw["default"] and "fpu" in sw and all(t != x for _v, x in sw["cases"]):
+                                self.fpu = sw["fpu"]
                             self.fpu_branch(t, len(self.lines) - 1)
+                            self.fpu = here
                         continue
                     if m == "push" and k in region_at:         # room for an object, as `sub esp, N` below
                         esp -= 4
@@ -5785,7 +5799,7 @@ class Lifter:
             a = self.out_args.pop(esp, None)
             if a is None or not re.match(r"^(t|-?)\d+:", a[0]) and self.ins[k - 1].mnemonic != "push":     # (memory as
                 #                                                                       it was at the push, not here)
-                raise Unsupported("popfd of a value not pushed in sight")
+                raise Unsupported("inline assembly (popfd of a value not pushed in sight)")
             if not self.out_args:
                 self.out_top = None
             self.lib(k, name, None, [a[0]])
@@ -6752,6 +6766,8 @@ class Lifter:
         if tgt not in self.bstart:
             return
         st = self.fpu_state(self.bstart[tgt])
+        if self.x87f.d[self.fpu_from] is None and len(st) != (self.x87f.d[self.bl[self.bstart[tgt]][0]] or 0):
+            return                                        # (a jump no path reaches: /Od's `jmp L; jmp L`)
         if tgt not in self.fpu_entry:
             self.fpu_pend.setdefault(tgt, []).append([pos, st])
             return
@@ -6837,7 +6853,7 @@ class Lifter:
         """The x87 state block bn starts with, from every edge into it: a value that is the same on all of them stays what it
         is; one that is not (`if (x > max) x = max;`: st0 is x on one edge, max on the other), or that a jump back
         changes (self.fpu_force), or that no edge known yet brings, is a variable each edge sets."""
-        k = self.bl[bn][0]
+        k = self.fpu_from = self.bl[bn][0]
         prev = self.ins[self.bl[bn - 1][-1]] if bn else None
         fall = self.fpu_state(bn) if prev is not None and prev.mnemonic not in ("ret", "jmp") and not (
             self.x87f.d[self.bl[bn - 1][0]] is None and self.x87f.d[k] is not None) else None
@@ -9755,7 +9771,51 @@ class Lifter:
         return esp, ebp                             # `and esp, -8`: no change to the offsets
 
 
+# instructions cl writes neither by itself nor for an intrinsic
+ASM = {"pushal", "popal", "pushaw", "popaw", "cld", "std", "lcall", "ljmp", "fnclex", "fnsave", "frstor", "fnstenv", "fldenv",
+       "popfd", "enter", "iretd", "retf", "fxsave", "fxrstor"}
+
+
+def assembly(img, va, size):
+    """What in the code at va shows that no C compiler wrote it (a runtime function in assembly, an __asm block), or None"""
+    try:
+        import x87flow
+        lf = Lifter(img, va, size, partial=True)
+        takes = x87flow.signature(img, va)[0]
+    except Exception:
+        return None
+    end = lf.ins[-1].address + lf.ins[-1].size
+    for k, i in enumerate(lf.ins):
+        m = i.mnemonic
+        if m in ASM:
+            return "%s at %x" % (m, i.address)
+        t = i.operands[0].imm & 0xFFFFFFFF if i.operands and i.operands[0].type == X.X86_OP_IMM else None
+        if m[0] == "j" and m != "jmp" and t is not None and not va <= t < end:
+            return "a conditional jump to another function at %x" % i.address
+        if m == "call" and t == i.address + i.size:
+            return "a call of the next instruction, for its own address, at %x" % i.address
+        if m == "xchg" and "esp" in i.op_str:
+            return "xchg with esp at %x" % i.address
+    return "it takes values from its caller on the x87 stack, which no calling convention does" if takes else None
+
+
 def run_checked(img, va, size, mask=None, partial=False, od=False):
+    """run_walks, or why not: the walks' reason, in front of it what shows that the code is hand-written assembly. An
+    IL whose stack contradicts itself is wrong somewhere: refused (L2C_FLOWBAD=1 gives it anyway)."""
+    try:
+        got = run_walks(img, va, size, mask, partial, od)
+        if got[0].flow_bad and not partial and os.environ.get("L2C_FLOWBAD") != "1":
+            raise Unsupported("the stack does not add up (%s)" % got[0].flow_bad[0] if "flags" not in got[0].flow_bad[0]
+                              else got[0].flow_bad[0])
+        return got
+    except Unsupported as ex:
+        why = None if partial or str(ex).startswith(("EH", "a piece", "hand-written")) else assembly(img, va, size)
+        if why:
+            raise Unsupported("hand-written assembly (%s): %s" % (why, ex))
+        raise
+
+
+def run_walks(img, va, size, mask=None, partial=False, od=False):
     """(a Lifter after run(), its IL). The plain walk, unless what it assumed of the stack contradicts itself
     (flow_bad: two depths at one join, a return with bytes left, a callee that pops another count, an argument slot
     nothing wrote): then the stricter walks, the first that agrees with itself."""

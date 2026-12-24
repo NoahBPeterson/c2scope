@@ -211,6 +211,9 @@ def wants(i, need):
     if m[:-2] in ("add", "sub", "mul", "div", "min", "max") and m[-2:] in ("ps", "pd"):
         w = 4 if m[-1] == "s" else 8
         return lanes(w), lanes(w)
+    if m in ("movss", "movsd") and len(o) == 2:              # from a register: the low element only; from memory: all
+        w = 0xF if m == "movss" else 0xFF
+        return (need & ~w, need & w) if o[1].type == 1 else (0, 0)
     if m in ("sqrtps", "sqrtpd", "rcpps", "rsqrtps"):
         return 0, lanes(8 if m[-1] == "d" else 4)
     g = re.match(r"^cmp\w+p([sd])$", m)
