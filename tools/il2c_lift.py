@@ -1645,6 +1645,12 @@ def static_conv(text, va, regs, first=True):
         d = re.search(r"(?m)^    ([\w ]+\*?) %s;\n" % t, body)
         if not d:
             return None
+        if re.search(r"(?m)^\s*%s = " % t, body):
+            # set again later: a parameter copied to the variable first (what follows counts a temporary's assignments)
+            new.append("%s t9%s" % (d.group(1).strip(), t[1:]))
+            at = re.match(r"\s*\{\n(?:    (?!return\b|goto\b)[\w ]+\*? \w+(?:\[\d+\])*;\n)*", body).end()
+            body = body[:at] + "    %s = (%s)(t9%s);\n" % (t, d.group(1).strip(), t[1:]) + body[at:]
+            continue
         new.append("%s %s" % (d.group(1).strip(), t))
         body = body[:d.start()] + body[d.end():]
     for d in re.findall(r"(?m)^    [\w ]+\*? v_a(?:e[abcd]x|esi|edi|ebp);\n", body):   # (edx beside them: given, too)
@@ -4899,6 +4905,8 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
             if alts:
                 text = alts[0][1]
                 lf.alt_variants = alts
+                for t in undef:                          # (the parameter static_conv copies a variable from)
+                    regs_["t9" + t[1:]] = regs_[t]
                 if getattr(lf, "goto_variants", None):   # goto rewrites: each takes the first order
                     lf.goto_variants = [(n_, static_conv(t_, va, list(undef), True) or t_)
                                         for n_, t_ in lf.goto_variants]
