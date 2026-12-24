@@ -400,7 +400,7 @@ class Scopes:
         return e
 
     def touches(self, u, sl, extra=()):
-        return any(re.search(r"\b%s\b" % re.escape(x), l) for l in u for x in list(sl) + list(extra))
+        return any(re.search(r"(?<!\.)\b%s\b" % re.escape(x), l) for l in u for x in list(sl) + list(extra))
 
     def own_slots(self, us, sl):
         """Frame slots only these statements (and the pure loads around them) use: the destructor's own locals."""
@@ -649,12 +649,26 @@ class Scopes:
                 tdef |= lhs(u)
             else:
                 hoist.append(u)
+        # a store between a call of the constructor's and the state's store stays after the call: what follows is not the
+        # constructor's (cl moved the state's store down)
+        call = next((q for q, u in enumerate(zone) if any(u is x for x in inn) and re.search(
+            r"\bFUN_[0-9a-f]{8}\(|->\w+\(", "\n".join(u))), None)
+        cut = next((q for q, u in enumerate(zone) if call is not None and q > call and any(u is x for x in hoist) and not (
+            len(u) == 1 and re.match(r"^\s+t\d+ = ", u[0]) and self.h["pure"](u[0].split(" = ", 1)[1].rstrip(";")))
+            and not has_ctl(u) and not any(PRIM.match(l) for l in u) and not re.search(
+                r"\bFUN_[0-9a-f]{8}\(|->\w+\(", "\n".join(u))), None)
+        if cut is not None:
+            (a_, b_, c_), decl, cls = self.ctor(us[:first + cut], lo, sl, s, dt)
+            return (a_, b_, c_ + zone[cut:]), decl, cls
         ctl = has_ctl(flat(inn)) or any(PRIM.match(l) for l in flat(inn))
         foreign = {x for x in re.findall(r"\bv_l\d+\b", "\n".join(flat(inn))) if x not in sl}
         itext = "\n".join(flat(inn))
         outside = "\n".join(l for l in self.lines if l not in set(flat(inn)))
         if ctl or foreign:
-            return (before, [], zone), "%s %s;" % (cname, obj), plain
+            out = max([q + 1 for q, u in enumerate(zone) if any(re.match(r"^\s*return\b", l) for l in u)], default=0)
+            if any(self.touches(u, sl) for u in zone[:out]):       # a return before the state's store: nothing to destroy yet
+                raise Fail("EH: a return inside the construction")
+            return (before + zone[:out], [], zone[out:]), "%s %s;" % (cname, obj), plain
         free = [t for t in sorted(set(re.findall(r"\b(t\d+|a\d+|self)\b", itext))) if t not in tdef]
         byref = []
         for t in sorted(tdef):
@@ -803,6 +817,12 @@ class Scopes:
                 raise Fail("EH: new result")
         if has_ctl(then) or any(PRIM.match(l) for l in then):
             raise Fail("EH: new constructor shape")
+        # `t = a8;` read back after the constructor's call where t is a8 at all times (each `t = ..` is this load or is
+        # stored to a8 next, and nothing else is): cl's reload of a variable the call took, not a statement
+        for l in list(then):
+            q_ = re.match(r"^\s+(t\d+) = \(int\)\(\(int\)\((a\d+)\)\);$", l)
+            if q_ and self.same_var(*q_.groups()):
+                then.remove(l)
         # the constructor: p is `this`
         tdef = {m2.group(1) for l in then for m2 in [re.match(r"^\s+(t\d+) = ", l)] if m2}
         for r in pid[1:]:
@@ -813,6 +833,9 @@ class Scopes:
         tdef -= set(pid)
         if re.search(r"\bv_l\d+\b", ttext):
             raise Fail("EH: a new constructor uses the frame")
+        for t in tdef:                                         # read before it is set there: a value from outside
+            if re.search(r"\b%s\b" % t, re.split(r"(?m)^\s+%s = " % t, ttext, maxsplit=1)[0]):
+                raise Fail("EH: a new constructor changes a variable")
         free = [t for t in sorted(set(re.findall(r"\b(t\d+|a\d+|self)\b", ttext))) if t not in tdef]
         rest = "\n".join(l for l in self.lines if l not in set(blocks[0]))
         if any(re.search(r"\b%s\b" % t, rest) for t in tdef):
@@ -881,6 +904,17 @@ class Scopes:
         # the leaving store, wherever it is in this block
         after = [u for u in after if u[0].strip() != "__LV(%d);" % s]
         return pre + mid + [[line]] + after
+
+    def same_var(self, t, a):
+        """Is t the parameter a's value wherever it is set?"""
+        ls = [l.strip() for l in self.lines]
+        load, store = "%s = (int)((int)(%s));" % (t, a), {"*(int*)&(%s) = (int)(%s);" % (a, t), "%s = (int)(%s);" % (a, t)}
+        if any(re.search(r"&\(?%s\b" % a, l) and l not in store for l in ls):
+            return False
+        return all(ls[k + 1] in store if k + 1 < len(ls) else False for k, l in enumerate(ls)
+                   if l.startswith("%s = " % t) and l != load) and all(
+                       l in store and k and ls[k - 1].startswith("%s = " % t) for k, l in enumerate(ls)
+                       if re.match(r"^(?:\*\(\w+\*\)&\(%s\)|%s) [-+*/|&^]?= " % (a, a), l))
 
     # ---- the unit
     def arg_slots(self):
@@ -970,12 +1004,39 @@ class Scopes:
         return "\n".join(head + self.classes) + "\n\n" + sig + body + "\n"
 
 
+def two_places(t):
+    """Is an object's slot also a plain local of the function where it should be the object's? A stand-in object whose
+    slots the code fills before the object's declaration (with a call or a state of its own in between), or reaches
+    in code outside the object's scope that jumps back into it: two variables, and the object's one is never set."""
+    m = re.search(r"(?m)^\{$", t)
+    if not m or not re.search(r"\bG\d+_\w+ o\d+\b", t):
+        return False
+    mem = {c.group(1): set(re.findall(r"\b(v_l\d+)(?:\[\d+\])?;", c.group(2).split("__forceinline")[0]))
+           for c in re.finditer(r"(?ms)^struct (G\d+_\w+) \{\n(.*?)^\};", t[:m.start()])}
+    ls = [l for l in t[m.end():].split("\n") if not DECL.match(l.replace("        ", "    ")) and
+          not re.match(r"^\s+[\w ]+\*? v_l\d+(?:\[\d+\])?;$", l)]
+    for i, l in enumerate(ls):
+        o = re.match(r"^(\s*)(G\d+_\w+) o\d+(\(?)", l)
+        if not o:
+            continue
+        end = next((q for q in range(i + 1, len(ls)) if ls[q].strip() and ind(ls[q]) < len(o.group(1))), len(ls))
+        labels = {x.group(1) for y in ls[i:end] for x in [re.match(r"^\s*(\w+):;?$", y)] if x}
+        back = any(re.search(r"\bgoto (?:%s);" % ("|".join(labels) or "-"), y) for y in ls[:i] + ls[end:])
+        for v in mem.get(o.group(2), ()):
+            at = [q for q, y in enumerate(ls) if re.search(r"(?<!\.)\b%s\b" % v, y)]
+            w = re.compile(r"^\s*(?:%s|\(?\*\([\w ]+\*\)&\(?%s(?:\[\d+\])?\)?|\*\(\w+\*\)\(\(int\*\)&%s \+ \d+\)) = (?!.*\b%s\b)" % (v, v, v, v))
+            if any(i <= q < end for q in at) or back and at or not o.group(3) and any(q < i for q in at) and any(w.match(ls[q]) for q in at) and all(
+                    w.match(ls[q]) or re.match(r"^\s*[^=()]*(?:\([^=]*\))? = [(int) ]*&%s\)*;$" % v, ls[q]) for q in at):
+                return True
+    return False
+
+
 def scopes(lf, em, va, params, typed, head, body, helpers, guards=False):
     if guards:
         return Scopes(lf, em, va, params, typed, head, body, helpers, True).run()
     try:
         t = Scopes(lf, em, va, params, typed, head, body, helpers).run()
-        if set(re.findall(r"\bgoto (\w+);", t)) <= set(re.findall(r"(?m)^\s*(\w+):;?$", t)):
+        if set(re.findall(r"\bgoto (\w+);", t)) <= set(re.findall(r"(?m)^\s*(\w+):;?$", t)) and not two_places(t):
             return t
     except Fail:
         pass
