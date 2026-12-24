@@ -929,7 +929,7 @@ def _side(image):
             return True
         if near(x.to_bytes(4, "little"), y.to_bytes(4, "little"), A, B):
             return True
-        if 64 < (y - x) & M32 < M32 - 64 and (y - x) & M32 in apart_of(A, B):
+        if 16 < (y - x) & M32 < M32 - 16 and (y - x) & M32 in apart_of(A, B):
             return True
         if y in B.vtables and A.orig.base <= x < A.orig.base + A.orig.size:
             return True                                        # (a class of the unit: cl made its table; its slots are not looked at)
@@ -951,6 +951,10 @@ def _side(image):
             w, n = (by.get(t) or byb[t])
             w += (t - w) % (1 << 32) & ~3                      # the dword of the store the address is in
             x, y = ([c.get(w + k) for k in range(4)] for c in (a0, b0))
+            if None in x and None not in y and y != x and A.fpvals:       # (a value stored over itself is no store: a rounding apart it is)
+                z = [text(A, w + k, 1)[0] if q is None else q for k, q in enumerate(x)]
+                if near(bytes(z), bytes(y), A, B):
+                    continue
             if None not in x and None not in y and same(int.from_bytes(bytes(x), "little"), int.from_bytes(bytes(y), "little"), A, B):
                 continue
             how = "the C++ does not store" if not any(q is not None for q in y) else "only the C++ stores" if not any(

@@ -2256,6 +2256,8 @@ class Lifter:
                         whole = False
                         break
                     esp += i.operands[1].imm if m == "add" else -i.operands[1].imm
+                elif m == "lea" and re.match(r"esp, \[esp [+-] (0x)?[0-9a-f]+\]$", i.op_str):
+                    esp += i.operands[1].mem.disp            # (`lea esp, [esp+8]`, an add that leaves the flags: the CRT's pow)
                 elif m == "mov" and i.op_str == "ebp, esp" or n == 1 and self.frame_bias(ins):
                     ebp = esp - (self.frame_bias(ins) or 0 if n == 1 else 0)
                 elif m == "add" and n and self.frame_bias(ins) and re.match(r"ebp, (0x)?[0-9a-f]+$", i.op_str) and ebp is not None:
@@ -3317,7 +3319,8 @@ class Lifter:
                 if ent and ent[0][1] == "ecx" and any(
                         ent[0] in ds_ and k_[1] == "ecx" and not self.only_part(k_[0], "ecx") for k_, ds_ in self.reach_defs.items()):
                     names[root] = "_this"
-                elif ent and ent[0][1] in ("edx",):
+                elif ent and ent[0][1] == "edx" and any(
+                        ent[0] in ds_ and k_[1] == "edx" and not self.only_part(k_[0], "edx") for k_, ds_ in self.reach_defs.items()):
                     names[root] = "_aedx"
                 else:
                     names[root] = "t%d" % (1000 + len(names))

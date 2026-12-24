@@ -4627,7 +4627,11 @@ _GENERAL = [False]        # an EH function by ehwrite.py: the behaviour, not the
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit_fit; a function with exception handling whose shape the writers there refuse: unit_runs"""
     try:
-        return unit_fit(img, va, size, mask, flags, partial, od)
+        text, lf = unit_fit(img, va, size, mask, flags, partial, od)
+        for at in ("goto_variants", "alt_variants"):
+            if getattr(lf, at, None):
+                setattr(lf, at, [(n, case_decls(v)) for n, v in getattr(lf, at)])
+        return case_decls(text), lf
     except Exception as ex:
         if type(ex).__name__ != "Unsupported" or partial or _GENERAL[0] or _SECOND[0] or hasattr(ex, "parent") or \
                 os.environ.get("L2C_EHWRITE", "1") != "1" or not eh_function(img, va, size):
@@ -7958,6 +7962,25 @@ def bool_vars(text):
         else:
             head = re.sub(r"(?m)^((?:extern \"C\" )?)int( __\w+ %s\()" % fn, r"\1bool\2", head)
     return head + body
+
+
+def case_decls(t):
+    """`T* op1 = x;` that stands in a switch itself, with a case behind it: no jump may pass an initialiser (C2360), so the
+    declaration and the value apart"""
+    if "switch (" not in t:
+        return t
+    out, stack = [], []
+    for l in t.split("\n"):
+        m = re.match(r"^( +)((?:const |struct )?\w+(?: \w+)*(?: ?\*+)? ?)((?:op|mp|il2c_mp)\d+) = (.*;)$", l)
+        if m and stack and stack[-1]:
+            l = "%s%s%s;\n%s%s = %s" % (m[1], m[2], m[3], m[1], m[3], m[4])
+        s = l.strip()
+        if s.startswith("}") and stack:
+            stack.pop()
+        if s.endswith("{"):
+            stack.append(s.startswith("switch (") or " switch (" in s)
+        out.append(l)
+    return "\n".join(out)
 
 
 def cl_major():
