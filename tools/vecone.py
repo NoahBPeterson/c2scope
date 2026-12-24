@@ -192,7 +192,14 @@ class Write(vecinsert.Write):
 
     def element(self, out, near, d, null):
         """What the code does with an element at one address from one at another, as an inline function of the two."""
-        out = about([x if x[0] == "if" else x for x in out], near, self.p.k)
+        body = self.inline(about(out, near, self.p.k))
+        args = [self.t.of(v) for v, _a in near]
+        name = "il2c_el%d" % (sum(" il2c_el" in h for h in self.helpers) + 1)
+        self.helpers.append("static __forceinline void %s(int p, int o) { %s }" % (name, "if (p) { %s }" % body if null else body))
+        self.add(d, "%s(%s);" % (name, ", ".join(args)))
+
+    def inline(self, out):
+        """The text of what is done with the element at p and the one at o."""
         names, lines = self.t.names, self.lines
         self.t.names, self.lines = {atom(P): "p", atom(O): "o"}, []
         runs = []
@@ -212,21 +219,14 @@ class Write(vecinsert.Write):
             else:
                 self.effects(x, 0)
         body = " ".join(l.strip() for l in self.lines)
-        args = [names.get(v) or self.named(v, names) for v, _a in near]
         self.t.names, self.lines = names, lines
-        name = "il2c_el%d" % (sum("il2c_el" in h for h in self.helpers) + 1)
-        self.helpers.append("static __forceinline void %s(int p, int o) { %s }" % (name, "if (p) { %s }" % body if null else body))
-        self.add(d, "%s(%s);" % (name, ", ".join(args)))
-
-    def named(self, v, names):
-        self.t.names = names
-        return self.t.of(v)
+        return body
 
     def construct(self, out, to, fr, d):
         """An element constructed at `to` from the one at `fr`."""
         if len(out) == 1 and out[0][0] == "new" and out[0][2] == to:
             x = out[0]
-            if self.copies(x, fr):
+            if self.copies(x, fr) or self.built(x, fr):
                 x = x[:3] + ([fr],) + x[4:]
             self.add(d, "(int)(new ((void*)%s) %s(%s));" % (self.t.wrap(self.t.of(to)), x[1], ", ".join(self.t.of(a) for a in x[3])))
             return True
@@ -262,6 +262,29 @@ class Write(vecinsert.Write):
         if ev.value(call.group(1)) != fr:
             return False
         self.head = self.head[:m.start()] + "    %s(unsigned int);\n" % x[1] + self.head[m.end():]
+        return True
+
+    def built(self, x, fr):
+        """`new (to) N(..)` whose inline constructor copies the element's members: written again as a constructor that is
+        given the address of the element it copies."""
+        m = re.search(r"    __forceinline %s\(([^)]*)\) \{\n(.*?)\n    \}\n" % x[1], self.head, re.S)
+        if not m:
+            return False
+        ps = [p.split()[-1] for p in m.group(1).split(",") if p.strip()]
+        u = branchform.Unit("void __cdecl FUN_00000000(int il2c_this)\n{\n%s\n}\n" % re.sub(r"(?m)^    ", "", m.group(2)).replace("(int)this", "il2c_this"))
+        ev = vecinsert.Eval(["il2c_this"])
+        ev.env["il2c_this"] = x[2]
+        for p, v in zip(ps, x[3]):
+            ev.env[p] = v
+        w = vecinsert.Walk(ev)
+        w.run(u.body)
+        out = vecinsert.nest(w.out)
+        if any(y[0] not in ("store", "call", "if") for y in flat(out)):
+            return False
+        body = self.inline(about(strip(out), [(x[2], P), (fr, O)], self.p.k))
+        if re.search(r"\bM\(", body):
+            return False
+        self.head = self.head[:m.start()] + "    __forceinline %s(int o) { const int p = (int)this; %s }\n" % (x[1], body) + self.head[m.end():]
         return True
 
     def made(self, x, rest, d):
