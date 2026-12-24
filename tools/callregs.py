@@ -139,6 +139,14 @@ def _effects(img, i, popped):
     return R, W
 
 
+def dead_store(code, a):
+    """Is what the mov at a stores in the frame overwritten by the next instruction? (it reads nothing then)"""
+    i, nx, _far = code[a]
+    j = code.get(nx[0], (None,))[0] if len(nx) == 1 else None
+    return i.mnemonic == "mov" and j is not None and j.mnemonic == "mov" and i.operands[0].type == 3 and i.operands[1].type == 1 and \
+        i.op_str.split(", ")[0] == j.op_str.split(", ")[0] and "esp" in i.op_str and j.operands[1].type != 3
+
+
 def entry_reads(img, va, deep=4):
     cache = img.__dict__.setdefault("_entry_reads", {})
     if va in cache:
@@ -153,6 +161,8 @@ def entry_reads(img, va, deep=4):
     cut = False
     for a, (i, _nx, far) in code.items():
         R, W = _effects(img, i, popped)
+        if dead_store(code, a):
+            R = set()
         t = far
         if i.mnemonic == "call":
             W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}

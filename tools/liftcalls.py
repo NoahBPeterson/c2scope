@@ -37,19 +37,34 @@ DBL = lambda n: "[esi+%d]" % (96 + 8 * n)             # +96  4 doubles
 OBJ, PE, PF = "[esi+128]", "[esi+132]", "[esi+136]"    # an object (its first dword a table: e f e f ..), &e, &f
 RES = lambda n=0: "[esi+%d]" % (192 + 4 * n)          # results go here; an object's members are its dwords 1..15
 CASES, GROUP, RETS = collections.OrderedDict(), {}, {}
-KNOWN = {                                             # name -> why it does not pass yet
-    "result xmm0 (a private convention)": "a result in xmm0 is not modelled: the lift reads a register nothing sets",
-    "second result in ecx": "a result in ecx beside eax is not modelled: the lift reads a register nothing sets",
-    "tail call of the caller itself": "nothing calls the caller, so nothing says that what the jump comes back with is a result",
+KNOWN = {                       # a case that does not pass yet -> (why, what it fails with now: a regular expression over "verdict: message")
+    "result xmm0 (a private convention)": ("a result in xmm0 is not modelled: the lift reads a register nothing sets", "wrong: .* is read and nothing sets it"),
+    "second result in ecx": ("a result in ecx beside eax is not modelled: the lift reads a register nothing sets", "wrong: .* is read and nothing sets it"),
+    "tail call of the caller itself": ("nothing calls the caller, so nothing says that what the jump comes back with is a result",
+                                       "wrong: return: .* the IL's None"),
+    "o->get()->m(x): x pushed before the virtual get()": ("`o->get(x)->m()` is the same code: only the methods themselves tell", r"wrong: store: at p\+192"),
+    "a vector passed in xmm0": ("refused: vector arguments are not supported", "refused: .*a vector argument in xmm0"),
+    "a conditional jump out of the function": ("refused on purpose: the function list has cut one function in two", "refused: .*a conditional jump out of the function"),
 }
-KNOWN.update({k: "a jump through a pointer: only the function's own callers show how many arguments go along" for k in (
+KNOWN.update({k: ("a jump through a pointer: only the function's own callers show how many arguments go along", r"wrong: store: at p\+192") for k in (
     "a function pointer tail called", "virtual tail call, 1", "virtual tail call, 2", "virtual tail call, 3")})
-KNOWN["o->get()->m(x): x pushed before the virtual get()"] = "`o->get(x)->m()` is the same code: only the methods themselves tell"
-KNOWN["a vector passed in xmm0"] = "refused: vector arguments are not supported"
-KNOWN["a conditional jump out of the function"] = "refused on purpose: the function list has cut one function in two"
-KNOWN_CPP = {k + " / " + r: KNOWN[k] for k in ("result xmm0 (a private convention)", "second result in ecx") for r in "ce"}
-KNOWN_CPP["a vector passed in xmm0 / c"] = KNOWN["a vector passed in xmm0"]
-OWN = "registers no convention of C++ passes (the unit has a stand-in for the call, or a local for the register)"
+KNOWN_CPP = {
+    "a vector passed in xmm0 / c": (KNOWN["a vector passed in xmm0"][0], r"wrong: at p\+192"), "a vector passed in xmm0 / e": KNOWN["a vector passed in xmm0"],
+    "a conditional jump out of the function / e": KNOWN["a conditional jump out of the function"],
+    "an int of two paths shifted left as 64 bits / c": ("a count of 64 or more: C++ does not say what such a shift gives", r"wrong: at p\+192: \w+, the C\+\+'s 0{8}"),
+}
+KNOWN_CPP.update({k + " / " + r: (KNOWN[k][0], r"wrong: at p\+%d" % at) for k, at in (
+    ("result xmm0 (a private convention)", 192), ("second result in ecx", 196)) for r in "ce"})
+
+
+def known(table, k, v, m):
+    """a case's verdict against the table of known failures: `known` only for the failure that is recorded"""
+    if k not in table:
+        return v, m
+    if v == "right":
+        return "passes", "is in the list of known failures: take it out"
+    return ("known", table[k][0]) if re.match(table[k][1], "%s: %s" % (v, m), re.S) else (v, "%s (known to fail, but with %s)" % (m, table[k][1]))
+
 _G = [""]
 IN, UP = "push esi|mov esi, [esp+8]", "pop esi|ret"
 R32 = ("eax", "ecx", "edx", "ebx", "esi", "edi")
@@ -904,26 +919,27 @@ def _unit(job):
         ilexport.own_sweep(_IMG[0])
     try:
         t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
-        return row["sym"], t, OWN if _own(_IMG[0], lf) else None
+        # (a callee the lift put a stand-in for: what the unit calls is not the original's, by the lifter's own word)
+        stand = [va for va in getattr(lf, "custom_calls", None) or () if re.search(r"static [^\n]*FUN_%08x\([^\n]*il2c_y\(" % va, t)]
+        c = re.search(r"il2c_caller_%s\((.*)\)$" % row["va"], t, re.M)       # (a static function: its caller, and what goes where)
+        if c:
+            web, via = getattr(lf, "entry_web_regs", {}), []
+            for p in [x for x in c[1].split(", ") if x != "void"]:
+                ty, nm = re.match(r"(.*?)(\w+)$", p).groups()
+                m = re.match(r"a(\d+)$", nm)
+                via.append(int(m[1]) if m else "ecx" if nm in ("self", "this_") else nm[3:] if nm.startswith("v_a") else web[nm][0])
+                via += [via[-1] + 4] if m and ty.strip() in ("double", "__int64", "unsigned __int64") else []
+            return row["sym"], t, {"via": via, "pop": lf.callee_pop(lf.va) or 0}
+        return row["sym"], t, "a stand-in for FUN_%08x, which takes registers of its own" % stand[0] if stand else None
     except Exception as e:
-        return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:100])
-
-
-def _own(img, lf):
-    """Does the function, or one it calls, take arguments no calling convention of C++ can say: another register than ecx
-    and edx, edx without ecx, or a register beside stack arguments the caller cleans?"""
-    import callregs
-    for va in {lf.va} | {i.operands[0].imm & 0xFFFFFFFF for i in lf.ins if i.mnemonic in ("call", "jmp") and i.operands[0].type == 2}:
-        r = callregs.entry_reads(img, va)
-        if r - {"ecx", "edx"} or r == {"edx"} or r and lf.callee_reads(va)[0] and not lf.callee_pop(va):
-            return True
-    return False
+        return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:160])
 
 
 class Obj:
     """a compiled unit, put into an emulator's memory at `base`: its names FUN_<va> and g_<va> that it does not define are
     the original image's own addresses"""
-    HELP = {"_memcpy": bytes.fromhex("56578b7c240c8b7424108b4c241489f8f3a45f5ec3"), "__fltused": b"\0" * 4, "__allshr": bytes.fromhex("80f92073060fadd0d3fac38bc2c1fa1f80e11fd3f8c3"),
+    HELP = {"_memcpy": bytes.fromhex("56578b7c240c8b7424108b4c241489f8f3a45f5ec3"), "__fltused": b"\0" * 4, "__allshl": bytes.fromhex("80f940731580f92073060fa5c2d3e0c38bd033c080e11fd3e2c333c033d2c3"),
+            "__allshr": bytes.fromhex("80f92073060fadd0d3fac38bc2c1fa1f80e11fd3f8c3"),
             "_memset": bytes.fromhex("578b7c24088a44240c8b4c2410f3aa8b4424085fc3")}
 
     def __init__(self, path, base):
@@ -943,7 +959,7 @@ class Obj:
             nm, v, sec, _ty, _c, aux = struct.unpack_from("<8sIhHBB", d, sy + 18 * k)
             nm = names[struct.unpack("<I", nm[4:])[0]:].split(b"\0")[0] if nm[:4] == b"\0" * 4 else nm.rstrip(b"\0")
             nm = nm.decode("latin-1")
-            f = re.search(r"(?:FUN|g|ga)_([0-9a-f]{8})", nm)
+            f = re.search(r"(?:FUN(?:r[0-9a-f]{6})?|g|ga)_([0-9a-f]{8})", nm)
             if sec > 0 and sec in where:
                 syms[k] = self.names[nm] = base + where[sec] + v
                 if f and "FUN_" in nm:
@@ -967,10 +983,11 @@ class Obj:
 
 
 def cpp_runs(img, todo):
-    """(needs unicorn) todo: [(case, role, object file, {role: va}, ret)]. The recompiled function in the original's place,
+    """(needs unicorn) todo: [(case, role, object file, {role: va}, ret, via)]. via: the function has a register convention
+    of its own, so the C++ is a static function and `il2c_caller_`; the values go to that one from where they are. The recompiled function in the original's place,
     the others as they are, beside the original. -> {"case / role": (verdict, why)}"""
     A, UNIT, out = Machine(img), 0x50000000, {}
-    for name, role, path, at, ret in todo:
+    for name, role, path, at, ret, via in todo:
         key, v = "%s / %s" % (name, role), ("right", "")
         o = Obj(path, UNIT)
         th = re.search(r'"lbench-thunk (\S+)"', open(path[:-4] + ".cpp").read())      # (an adjustor thunk cl makes itself)
@@ -981,6 +998,15 @@ def cpp_runs(img, todo):
         B = Machine(img)                                             # (a new one: an old one keeps the code it translated)
         B.uc.mem_map(UNIT, 0x20000)
         off = at[role] - B.base
+        if via:
+            to, code, depth = o.names.get("_il2c_caller_%08x" % at[role]), b"", 0
+            for x in reversed(via["via"]):
+                code += b"\xff\xb4\x24" + struct.pack("<I", x + depth) if isinstance(x, int) else bytes([0x50 + ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi").index(x)])
+                depth += 4
+            here = UNIT + len(o.code)
+            code += b"\xe8" + struct.pack("<i", to - here - len(code) - 5) + b"\x81\xc4" + struct.pack("<I", depth) + b"\xc2" + struct.pack("<H", via["pop"])
+            o.code += code
+            o.defs[at[role]] = here
         B.mem[off:off + 5] = b"\xe9" + struct.pack("<i", o.defs[at[role]] - at[role] - 5)
         for seed in range(SEEDS):
             mem, args = world(seed, (at["e"], at.get("f", at["e"])))
@@ -1007,19 +1033,23 @@ def cpp_runs(img, todo):
 def cpp(names, jobs, d):
     """The cases through the whole lifter. -> {"case / role": (verdict, why)}: right / wrong / refused (no C++) / cl error"""
     from concurrent.futures import ProcessPoolExecutor
+    import il2c_lift
     py = liftforms.check_python()
     if not py:
         sys.exit("liftcalls: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
     img, corp, where = build(names, d)
     rows = [json.loads(l) for l in open(corp)][1:]
     os.environ.setdefault("C2_BUILD", "14.00")
-    out, files, at, own = {}, [], {}, set()
+    out, files, at, own, via = {}, [], {}, {}, {}
     with ProcessPoolExecutor(jobs) as ex:
         for n, (sym, text, err) in enumerate(ex.map(_unit, [(img, r) for r in rows], chunksize=16)):
-            if text is not None and err:
-                own.add(sym)
+            if isinstance(err, dict):
+                via[sym] = err
+            elif text is not None and err:
+                own[sym] = err
             if text is None:
-                out[sym] = ("refused", err)
+                q = err.find(il2c_lift.OWN_REGS)             # (the writer's own word that it cannot say the convention)
+                out[sym] = ("no C++", err[q:]) if q >= 0 else ("refused", err)
                 continue
             at["u%04d" % n] = sym
             files.append(os.path.join(d, "u%04d.cpp" % n))
@@ -1031,12 +1061,12 @@ def cpp(names, jobs, d):
         sym = at[os.path.basename(f)[:-4]]
         if sym not in out:
             k, r = sym.rsplit(" / ", 1)
-            todo.append((k, r, f[:-4] + ".obj", where[k], RETS[k]))
+            todo.append((k, r, f[:-4] + ".obj", where[k], RETS[k], via.get(sym)))
     tf, rf = os.path.join(d, "cpp.json"), os.path.join(d, "cppran.json")
     json.dump(todo, open(tf, "w"))
     subprocess.run([py, os.path.abspath(__file__), "_cpp", tf, "--keep", rf, "--image", img], check=True)
     out.update({k: tuple(v) for k, v in json.load(open(rf)).items()})
-    out.update({k: ("no C++", OWN) for k in own if out[k][0] != "right"})
+    out.update({k: ("no C++", why) for k, why in own.items() if out[k][0] != "right"})
     return out
 
 
@@ -1054,10 +1084,8 @@ def report_cpp(C, every):
     n, bad = collections.Counter(), 0
     for k in sorted(C):
         v, m = C[k]
-        if k in KNOWN_CPP:
-            bad += v == "right"
-            v, m = ("right", "is in KNOWN_CPP: take it out") if v == "right" else ("known", KNOWN_CPP[k])
-        bad += v in ("wrong", "cl error")
+        v, m = known(KNOWN_CPP, k, v, m)
+        bad += v not in ("right", "known", "no C++")
         n[v] += 1
         if every or v not in ("right", "no C++"):
             print("%-11s %-62s %s" % (v, k, m[:150]))
@@ -1105,17 +1133,10 @@ def main():
     n, bad = collections.Counter(), 0
     for k in names:
         v, m = verdict(R[k])
-        known = k in KNOWN
-        if known and v != "right":
-            n["known"] += 1
-            m = KNOWN[k]
-            v = "known"
-        else:
-            n[v] += 1
-            if known:
-                v, m = "right", "is in KNOWN: take it out"
-            bad += v != "right" or known
-        if a.all or v != "right" or known:
+        v, m = known(KNOWN, k, v, m)
+        n[v] += 1
+        bad += v not in ("right", "known")
+        if a.all or v != "right":
             print("%-11s %-62s %s" % (v, k, m[:150]))
     print("%d cases: %s" % (len(names), ", ".join("%d %s" % (c, k) for k, c in n.most_common())))
     return 1 if bad else 0

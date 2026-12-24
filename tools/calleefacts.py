@@ -190,8 +190,10 @@ class Facts:
                 rd, wt = set(), set()
         if m == "push" and reg(ops[0]):
             rd = set()
-        if m == "mov" and reg(ops[1]) in ("ebx", "esi", "edi") and slot(ops[0]) is not None:
-            rd -= {reg(ops[1])}                              # (saved by a mov into the frame)
+        if m == "mov" and reg(ops[1]) and slot(ops[0]) is not None:
+            k = next(iter(self.img.insns(i.address + i.size, 16)), None)
+            if k is not None and k.mnemonic == "mov" and k.op_str.split(", ")[0] == i.op_str.split(", ")[0] and k.operands[1].type != X.X86_OP_MEM:
+                rd -= {reg(ops[1])}                          # (overwritten at once: nothing reads it)
         if m not in ("call",):
             regs |= {r for r in rd if r not in mod and r != "ebp"}
         for o in ops:
@@ -251,6 +253,7 @@ class Facts:
                 regs |= {r for r in f["regs"] if r not in mod and r != "ebp"}
                 if type(esp) is int:
                     words |= {k for k in ((esp + 4 * w - 4) // 4 for w in f["words"]) if k >= 0 and k not in wr}
+                    regs |= {sav[z] for z in (esp + 4 * w for w in f["words"]) if z in sav and sav[z] != "ebp"}   # (pushed for it)
                 mod |= f["mod"]
                 b = self.before(i)
                 if f["pop"] is None and f["regs"] == {"eax"} and f["mod"] <= {"eax", "ecx"} and b is not None and \
@@ -293,7 +296,7 @@ class Facts:
                 if m not in ("cmp", "test") and any(name(x) == "esp" for x in i.regs_access()[1]):
                     esp = LOST                               # (`xchg eax, esp`: __chkstk)
             for o in ops:
-                if o.type == X.X86_OP_MEM and o.access & 2 and m != "lea":
+                if o.type == X.X86_OP_MEM and (o.access & 2 or m in ("fst", "fstp", "fist", "fistp", "fisttp")) and m != "lea":
                     q = slot(o)
                     if q is not None:
                         for z in list(sav):
@@ -310,7 +313,19 @@ class Facts:
         return nx, (esp, ebp, frozenset(mod), frozenset(wr), frozenset(sav.items()), fp), None, words, regs, low
 
 
+def starts(img, va):
+    """Can a function start at va: the bytes in front of it are padding, a `ret` or a jmp? (A call that is not filled in,
+    in a packed or partly relocated image, points into the middle of anything.)"""
+    o = img.off(va) if hasattr(img, "off") else None
+    if not o:
+        return hasattr(img, "off") is False
+    b = img.data[o - 5:o]
+    return b[-1:] in (b"\xcc", b"\x90", b"\xc3", b"\0") or b[2:3] == b"\xc2" or b[:1] == b"\xe9" or b[3:4] == b"\xeb" or img.off(va - 1) is None
+
+
 def facts(img, va, size=None):
+    if not (size and size(va)) and not starts(img, va):
+        return UNKNOWN
     f = img.__dict__.get("_callee_facts")
     if f is None:
         f = img._callee_facts = Facts(img, size)
