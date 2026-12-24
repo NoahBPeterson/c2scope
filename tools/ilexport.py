@@ -12,9 +12,9 @@ def own_sweep(img):
     img._callers={k:dict(s) for k,s in callers.sweep(img).items()}
     img._callees={k:(s.fresh,s.used,s.stale,dict(s.clean)) for k,s in callees.sweep(img).items()}
 def init(build):
-    global cm,w8_emit,lift2il,c,img,rows,X
+    global cm,w8_emit,lift2il,xmmregs,c,img,rows,X
     os.environ['C2_BUILD']=build
-    import corpus as cm, w8_emit, lift2il
+    import corpus as cm, w8_emit, lift2il, xmmregs
     from capstone import x86 as X
     c=cm.Corpus(CORPUS); img=w8_emit.Image(c.head['image']); rows={r['va']:r for r in c.rows}
     if os.environ.get('EXPORT_TEMP')=='1': own_sweep(img)
@@ -70,6 +70,9 @@ def one(v):
     o['ins']=L; o['helpers']=helpers(lf,il)
     o['throws']=[i.address for i in lf.ins if i.mnemonic=='call' and i.operands[0].type==2 and lf.throws(i.operands[0].imm&0xffffffff)]
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
+    if getattr(lf,'xmm_ret',False): o['xret']=1
+    x=xmmregs.takes(img,va) if lf.xmm_on() and not o['od'] else {}
+    if x: o['entry_xmm']=x                                # the floats it is given in xmm registers: their bytes
     o['sys']=system(lf,il)
     return o
 def system(lf,il):

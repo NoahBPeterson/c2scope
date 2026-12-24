@@ -895,6 +895,13 @@ class Lifter:
             if i.operands[0].type == X.X86_OP_IMM and not getattr(self, "od_ret", False) and \
                     self.callee_edx(i.operands[0].imm & 0xFFFFFFFF):
                 rn.add("edx")                          # (a __fastcall callee's second argument)
+            if i.operands[0].type == X.X86_OP_IMM and not getattr(self, "od_ret", False) and self.xmm_on():
+                import xmmregs                         # (floats in the xmm registers of a static function)
+                t_ = i.operands[0].imm & 0xFFFFFFFF
+                if not self.inside(t_):
+                    rn |= set(xmmregs.takes(self.img, t_))
+                    if m == "call":
+                        wn |= set(xmmregs.changes(self.img, t_) or ()) | ({"xmm0"} if xmmregs.gives(self.img, t_) else set())
         if m.startswith("cmov") and i.operands[0].type == X.X86_OP_REG:
             rn.add(full(self.md.reg_name(i.operands[0].reg)))   # not taken, it keeps its value (capstone: write only)
         # a partial write (mov al, x) keeps the rest of the register: a read as well
@@ -910,6 +917,40 @@ class Lifter:
         if i.address in getattr(self, "byte_fresh", ()):
             rn = rn - {full(self.md.reg_name(i.operands[0].reg))}      # (a byte of its own: byte_webs)
         return rn & keep, wn & keep
+
+    def xmm_on(self):
+        """Has the image SSE code at all (this function, or one it calls)? L2C_XMMREGS=0: floats in xmm registers are no
+        arguments and no result"""
+        return os.environ.get("L2C_XMMREGS", "1") == "1" and hasattr(self.img, "insns") and hasattr(self, "va")
+
+    def xmm_args(self, k, args, regs, thiscall):
+        """The arguments of the direct call at k with the floats its callee takes in xmm registers: behind the other
+        registers, before the stack. -> (arguments, registers)"""
+        import xmmregs
+        va = self.ins[k].operands[0].imm & 0xFFFFFFFF
+        got = xmmregs.takes(self.img, va) if self.xmm_on() and not self.od_ret and not self.inside(va) else {}
+        if not got:
+            return args, regs
+        if 16 in got.values():
+            raise Unsupported("a vector argument in %s" % next(r for r, z in got.items() if z == 16))
+        for r in got:
+            if self.var_read(k, r) in self.vecs or any(not isinstance(d[0], int) and d[0] != "entry" or isinstance(
+                    d[0], int) and self.ins[d[0]].mnemonic == "call" and not self.xmm_result(d[0])
+                    for d in self.reach_defs.get((k, r)) or (("undef", r),)):
+                raise Unsupported("%x passes a float in %s that nothing here says" % (self.ins[k].address, r))
+        toks = ["%s:%s" % (self.var_read(k, r), "e008" if z == 8 else "e004") for r, z in got.items()]
+        self.xmm_conv = True
+        at = len(regs) + thiscall if "" not in regs else len(args)
+        regs = list(regs) + [""] * (at - thiscall - len(regs))
+        return args[:at] + toks + args[at:], regs + list(got)
+
+    def xmm_result(self, k):
+        """The type of the float the direct call at k comes back with in xmm0, or None"""
+        op = self.ins[k].operands[0]
+        if op.type != X.X86_OP_IMM or self.od_ret or not self.xmm_on() or self.inside(op.imm & 0xFFFFFFFF):
+            return None
+        import xmmregs
+        return {4: "e004", 8: "e008"}.get(xmmregs.gives(self.img, op.imm & 0xFFFFFFFF))
 
     def only_for(self, i, r):
         """Is register r set just before instruction i for i alone (`mov eax, -1; bsf eax, ecx`, `xor ecx, ecx; cpuid`:
@@ -1668,6 +1709,9 @@ class Lifter:
                     c = self.callee_ecx(tgt, depth - 1, r) if tgt is not None and depth else None
                     if c:
                         res = True
+                    elif tgt is not None and c is False and self.callee_writes(tgt, r) is False:
+                        n += 1                           # (the stack probe: `mov eax, N; call __chkstk` leaves it alone)
+                        continue
                     elif c is None:
                         unknown = True
                     break                                # (a call clobbers ecx)
@@ -1764,6 +1808,10 @@ class Lifter:
         """The registers of a direct call in the one order, and with the one convention, that the callee's own code says: a
         plain call, a tail jump and the callee's call of itself all pass (ecx, edx, the stack) or (eax, edi, ecx, the
         stack) alike, whatever each has made of its ecx. -> as reg_operands"""
+        import xmmregs
+        if thiscall and self.callee_ecx(va) is False and (self.reg_args(va) or self.custom_regs(va) or
+                                                          self.xmm_on() and xmmregs.takes(self.img, va)):
+            args, thiscall = args[1:], False                  # (a static function's own registers, and ecx is none of them)
         regs = (["ecx"] if thiscall else []) + list(regs)
         at = regs.index("") if "" in regs else len(regs)     # (stack arguments in front of eax: eax_place)
         has = {x: a for x, a in zip(regs, args) if x}
@@ -2568,10 +2616,10 @@ class Lifter:
                 "rep") for d in ds) else set()
         at = [k for k, i in enumerate(self.ins) if (i.mnemonic == "call" or self.is_tailjmp(i)) and
               i.operands[0].type != X.X86_OP_IMM]
-        out = {k for k in at if sets(k, "ecx") and sets(k, "edx") and not any(
-            q != k for d in sets(k, "edx") for q in self.readers(d) if q not in at)}
+        out = {k for k in at if sets(k, "ecx") and sets(k, "edx") and not any(self.readers(d) for d in sets(k, "edx"))}
         slots = {self.import_slot(k) for k in out} - {None}
-        return out | {k for k in at if slots and self.import_slot(k) in slots and sets(k, "ecx") and sets(k, "edx")}
+        return out | {k for k in at if slots and self.import_slot(k) in slots and sets(k, "ecx") and sets(k, "edx") and
+                      (k, "edx") not in self.reach_defs}
 
     def in_defs(self, k, r):
         """The definitions of r that reach instruction k, which does not read it"""
@@ -2788,8 +2836,11 @@ class Lifter:
         names, self.webname = {}, {}
         self.entry_webs = set()
         self.entry_web_regs = {}
+        seen_ = {d for ds in self.reach_defs.values() for d in ds}
         for key in list(parent):
             root = find(key)
+            if root[1] in XMM and isinstance(root[0], int) and root not in seen_ and self.ins[root[0]].mnemonic == "call":
+                continue                                # (a register a call only leaves changed: no variable)
             if root not in names:
                 ent = [x for x in parent if find(x) == root and x[0] == "entry"]
                 if ent and ent[0][1] == "ecx":
@@ -2798,6 +2849,12 @@ class Lifter:
                     names[root] = "_aedx"
                 else:
                     names[root] = "t%d" % (1000 + len(names))
+                    if len(ent) == 1 and ent[0][1] in XMM and any(
+                            k_[1] == ent[0][1] and ent[0] in ds_ and not (
+                                self.ins[k_[0]].mnemonic in ("xorps", "xorpd", *simd.SAME0, *simd.SAME1) and simd.same_reg(self.ins[k_[0]]))
+                            for k_, ds_ in self.reach_defs.items()):
+                        names[root] = "_a" + ent[0][1]
+                        self.entry_web_regs[names[root]] = [ent[0][1]]
                     if any(e[1] in ("eax", "ebx", "esi", "edi", "ebp") for e in ent):   # (ebp: an EH funclet
                         #                                    reading its parent's frame, Spore 01211470)
                         self.entry_webs.add(names[root])   # a value in a register no standard convention passes
@@ -3632,6 +3689,12 @@ class Lifter:
         self.chkstk = self.find_chkstk()
         import callregs                                # edx:eax returned: every ret has both set, a caller reads edx
         self.ret8 = not self.od_ret and callregs.sets_edx(self.img, self.va) and callregs.edx_wanted(self.img, self.va)
+        if not self.od_ret and self.xmm_on():
+            import xmmregs                             # (a static function's float result in xmm0)
+            z = xmmregs.gives(self.img, self.va)
+            if z:
+                self.vec_ret, self.vec_ret_ty = "xmm0", "e008" if z == 8 else "e004"
+                self.xmm_ret = self.xmm_conv = True
         self.webs()
         if not self.od_ret and os.environ.get("L2C_BYTEWEBS", "1") == "1":
             self.byte_fresh = self.byte_webs()
@@ -3641,7 +3704,10 @@ class Lifter:
             self.void_ret = True
             self.webs()
         self.find_vecs()
-        simd.vec_ret(self)
+        if getattr(self, "xmm_ret", False) and self.vecs:
+            raise Unsupported("a float result in xmm0 beside vectors")
+        if not getattr(self, "xmm_ret", False):
+            simd.vec_ret(self)
         simd.mmx_x87(self)
         self.part_pend = []
         self.find_merges()
@@ -4414,6 +4480,8 @@ class Lifter:
                         elif k in self.fast_ptr:       # a __fastcall function through a pointer
                             args = ["%s:1004" % self.var_read(k, r_) for r_ in ("ecx", "edx")] + args[thiscall:]
                             regs_, thiscall, fast_ = ["ecx", "edx"], False, True
+                        if ops[0].type == X.X86_OP_IMM:
+                            args, regs_ = self.xmm_args(k, args, regs_, thiscall)
                         if thiscall:
                             regs_ = ["ecx"] + regs_
                         self.call_regs[i.address] = regs_ + [""] * (len(args) - len(regs_))
@@ -4481,6 +4549,13 @@ class Lifter:
                             t = self.temp(F4 if self.x87_tail(k + 1) and self.float_fn() else self.call_ftype(k))
                             self.emit(k, "OPCALL", [t], [callee] + toks, note)
                             self.fpu.append(t)
+                            flags = None
+                            esp = esp_after
+                            continue
+                        if self.xmm_result(k) and any(d_ == (k, "xmm0") for ds_ in self.reach_defs.values() for d_ in ds_):
+                            self.xmm_conv = True
+                            self.emit(k, "OPCALL", ["%s:%s" % (self.var_written(k, "xmm0"), self.xmm_result(k))],
+                                      [callee] + toks, (note + " xret=1").strip())
                             flags = None
                             esp = esp_after
                             continue
@@ -4633,6 +4708,17 @@ class Lifter:
                                     self.args_read.update(4 + 4 * j for j in range(n_))
                                     if not any(q.mnemonic == "ret" for q in self.ins):
                                         self.ret_pop = max(self.ret_pop, self.callee_pop(t_) or 0)
+                            elif not self.od_ret and not self.max_ret_pop:
+                                # through a pointer: the target is not known, but the callers of this function are, and
+                                # what they pass on the stack goes along
+                                import callers
+                                n_, pops_ = callers.given(self.img, self.va) or (0, None)
+                                rets_ = any(q.mnemonic == "ret" for q in self.ins)
+                                if n_ > arity and pops_ is not None and not (pops_ and rets_):
+                                    args = ["_a%d:1004" % (4 + 4 * j) for j in range(n_)]
+                                    self.args_read.update(4 + 4 * j for j in range(n_))
+                                if pops_ and not rets_:
+                                    self.ret_pop = max(self.ret_pop, 4 * len(args))
                             note = "s0=?FUN_%08x@@YAXXZ" % (tgt.imm & 0xFFFFFFFF) if tgt.type == X.X86_OP_IMM else ""
                             regs_, fast_ = [], False
                             if thiscall:
@@ -4642,13 +4728,15 @@ class Lifter:
                             elif k in self.fast_ptr:
                                 args = ["%s:1004" % self.var_read(k, r_) for r_ in ("ecx", "edx")] + args[thiscall:]
                                 regs_, thiscall, fast_ = ["ecx", "edx"], False, True
+                            if tgt.type == X.X86_OP_IMM:
+                                args, regs_ = self.xmm_args(k, args, regs_, thiscall)
                             self.call_regs[i.address] = ["ecx"] * thiscall + regs_
                             if fast_:
                                 note = (note + " fastcall=1").strip()
                             elif thiscall:
                                 note = (note + " thiscall=1").strip()
-                            elif args and tgt.type == X.X86_OP_IMM and not self.od_ret and \
-                                    self.callee_pop(tgt.imm & 0xFFFFFFFF) == 4 * len(args):
+                            elif args and not self.od_ret and (self.callee_pop(tgt.imm & 0xFFFFFFFF) == 4 * len(args)
+                                                               if tgt.type == X.X86_OP_IMM else bool(self.ret_pop)):
                                 note = (note + " stdcall=1").strip()   # (it pops them, as this function's own ret does)
                             toks = []
                             for x in args:
@@ -4657,7 +4745,13 @@ class Lifter:
                                 toks.append(t)
                             fn = "?FUN_%08x@@YAXXZ:1004" % (tgt.imm & 0xFFFFFFFF) if tgt.type == X.X86_OP_IMM else \
                                 self.opnd(k, tgt, esp, ebp)   # `jmp [edx+0x18]`: the callee is the vtable slot
-                            if tgt.type == X.X86_OP_IMM and not self.od_ret and not self.fpu and \
+                            if getattr(self, "xmm_ret", False):
+                                if tgt.type != X.X86_OP_IMM or not self.xmm_result(k):
+                                    raise Unsupported("a float result in xmm0 from a jump")
+                                r = self.temp(self.xmm_result(k))
+                                self.emit(k, "OPCALL", [r], [fn] + toks, (note + " xret=1").strip())
+                                self.emit(k, "OPRET", [], [r])
+                            elif tgt.type == X.X86_OP_IMM and not self.od_ret and not self.fpu and \
                                     x87flow.signature(self.img, tgt.imm & 0xFFFFFFFF)[1] and \
                                     x87flow.signature(self.img, self.va)[1]:
                                 # the callee comes back with a value in st0, and so does this function on every path

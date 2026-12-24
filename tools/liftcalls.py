@@ -42,8 +42,6 @@ KNOWN = {                                             # name -> why it does not 
     "second result in ecx": "a result in ecx beside eax is not modelled: the lift reads a register nothing sets",
     "tail call of the caller itself": "nothing calls the caller, so nothing says that what the jump comes back with is a result",
 }
-KNOWN.update({k: "a jump through a pointer: only the function's own callers show how many arguments go along" for k in (
-    "a function pointer tail called", "virtual tail call, 1", "virtual tail call, 2", "virtual tail call, 3")})
 KNOWN["o->get()->m(x): x pushed before the virtual get()"] = "`o->get(x)->m()` is the same code: only the methods themselves tell"
 KNOWN["a vector passed in xmm0"] = "refused: vector arguments are not supported"
 KNOWN["a conditional jump out of the function"] = "refused on purpose: the function list has cut one function in two"
@@ -794,6 +792,8 @@ def pair_runs(img, todo):
             s.prog, s.sp, s.depth, s.copy = prog, sp, depth, False
             s.regs0 = regs
             for t, rs in (prog[va][1].get("entry_regs") or {}).items():
+                if rs[0] not in regs:
+                    raise K.Wrong("call", "%s is read and the caller passes nothing in it" % rs[0])
                 s.v[t] = regs[rs[0]]
 
         def narrow(s, t):
@@ -848,7 +848,11 @@ def pair_runs(img, todo):
                     if sz < 4 or s.nar.get(nm, 4) < 4:                # only the low bytes are the argument's
                         z = min(sz, s.nar.get(nm, 4))
                         b = b[:z] + b"\xdb" * (4 - z)
-                if k in passed:
+                if passed.get(k, "").startswith("xmm"):
+                    if kind != "f" or sz != (s.prog[tg][1].get("entry_xmm") or {}).get(passed[k]):
+                        raise K.Wrong("call", "a value of type %s in %s" % (ty, passed[k]))
+                    regs[passed[k]] = float(w)
+                elif k in passed:
                     if len(b) != 4:
                         raise K.Wrong("call", "%d bytes in %s" % (len(b), passed[k]))
                     regs[passed[k]] = struct.unpack("<I", b)[0]
@@ -869,6 +873,9 @@ def pair_runs(img, todo):
             if got is None:                                          # (cl's own IL may name a result nobody reads)
                 return -777.25 if kind == "f" else 0xDBDBDBDBDBDBDBDB & ((1 << 8 * sz) - 1)
             v, ty = got
+            if s.prog[tg][1].get("xret", 0) != int(n.get("xret", 0)):
+                raise K.Wrong("result", "in xmm0 for one side only")
+            ty = ty.split(":")[-1]
             fk = K.TY.get(ty, ("i", 4, 0))
             if (fk[0] == "f") != (kind == "f"):
                 raise K.Wrong("result", "the caller reads a result of type %s, the callee returns %s" % (dst.rsplit(":", 1)[1], ty))

@@ -144,7 +144,8 @@ def table(img):
 
 
 def owner(img, a):
-    """The start of the function the code at a belongs to: the call target before it whose jumps reach a. None: not seen"""
+    """The start of the function the code at a belongs to: the call target before it whose jumps reach a, else an aligned
+    address (at last any) behind another function's end from which they do. None: not seen"""
     import bisect, callregs
     starts = img.__dict__.get("_starts")
     if starts is None:
@@ -156,7 +157,70 @@ def owner(img, a):
                 return va
         except Exception:
             pass
+    # no call reaches it (a virtual function, a callback): from the padding or the ret in front of an aligned address
+    lo = max(a - 0x4000, starts[n - 1] if n else 0)
+    for va in [*range(a & ~15, lo, -16), *range(a, max(lo, a - 0x800), -1)]:       # (/O1 aligns no function)
+        o = img.off(va - 3)
+        b = img.data[o:o + 3] if o else b""
+        if len(b) == 3 and (b[2] in (0xCC, 0xC3) or b[0] == 0xC2 and b[2] == 0 or b[1] == 0xFF and b[2] & 0xF8 == 0xE0):   # (ret, jmp reg)
+            try:
+                if a in callregs.body(img, va)[0]:
+                    return va
+            except Exception:
+                pass
     return None
+
+
+def given(img, va, most=24):
+    """(dwords of stack arguments the calls of the function at va pass, whether it pops them itself), by the pushes before
+    each call and what comes after it: `add esp, N` (`pop ecx`) is the caller's own cleanup, a saved register's pop or a ret
+    without one says the callee popped them; None where no call tells either. None: no call of it is seen."""
+    memo = img.__dict__.setdefault("_given", {})
+    if va in memo:
+        return memo[va]
+    import callregs
+    exact, popped, rough = set(), set(), set()
+    for a in callregs.sites(img, va)[:most]:
+        f = owner(img, a)
+        code = callregs.body(img, f)[0] if f is not None else {}
+        n, at = 0, a
+        back = sorted((x for x in code if x < a), reverse=True)
+        for x in back:
+            i = code[x][0]
+            if x + i.size != at or i.mnemonic in ("call", "ret") or i.mnemonic[0] == "j":
+                break
+            at = x
+            if i.mnemonic == "push" and not (i.op_str in ("ebx", "esi", "edi", "ebp") and not any(
+                    y < x and code[y][0].mnemonic in ("mov", "lea", "pop") and code[y][0].op_str.startswith(i.op_str + ",") for y in back)):
+                n += 1                                  # (a register the function has not set yet is only saved)
+            elif i.op_str.startswith("esp, "):
+                n += int(i.op_str[5:], 0) // 4 if i.mnemonic == "sub" and re.match(r"(0x)?[0-9a-f]+$", i.op_str[5:]) else 0
+                break
+        rough.add(n)
+        at, seen = a + 5, 0
+        while at in code and seen < 24:
+            i, nx, _far = code[at]
+            m, o, seen = i.mnemonic, i.op_str, seen + 1
+            if m == "add" and o.startswith("esp, "):
+                k = int(o[5:], 0) // 4
+                if n and k <= n:
+                    exact.add(k)
+                break
+            if m == "pop" and o == "ecx" and n:
+                k = 1
+                while k < n and nx and nx[0] in code and code[nx[0]][0].op_str == "ecx" and code[nx[0]][0].mnemonic == "pop":
+                    k, nx = k + 1, code[nx[0]][1]
+                exact.add(k)
+                break
+            if m in ("ret", "pop"):
+                popped.add(n)
+                break
+            if m in ("call", "push", "sub") and (m != "sub" or o.startswith("esp")) or m[0] == "j" and m != "jmp" or not nx:
+                break
+            at = nx[0]
+    memo[va] = (min(exact), False) if exact else (min(popped), True) if popped and min(popped) else \
+        (min(rough), None) if rough else None
+    return memo[va]
 
 
 def passed_on(img, va, deep=4, most=12):
