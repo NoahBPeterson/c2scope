@@ -34,7 +34,7 @@ def unit(name):
     return (r, "l") if r in REGS else None
 
 
-def body(img, va, limit=0x1800, most=900):
+def body(img, va, limit=0x1800, most=5000):
     """The function's instructions as its jumps reach them: {address: (instruction, [the next ones], where a jump out of
     the function goes or None)}. The bool: every path was followed (each jump table read, nothing that does not decode)."""
     import capstone.x86 as X

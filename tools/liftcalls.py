@@ -486,6 +486,8 @@ def seen():
          "push ecx|fld dword ptr [esp+8]|fstp dword ptr [esp]|call @f|add esp, 4|ret", "fld dword ptr [esp+4]|fadd st(0), st(0)|ret")
     case("three registers of its own", "push ebx|mov eax, %s|mov ebx, %s|push esi|mov esi, %s|call @e|pop esi|pop ebx|" % (INT(0), INT(1), INT(2)) + R, "add eax, esi|add eax, ebx|ret")
     case("a callee that saves every register it uses", P(0) + "call @e|add esp, 4", "push eax|push ebx|push edx|mov eax, [esp+16]|mov edx, 3|mov ebx, eax|imul ebx, edx|mov dword ptr @g, ebx|pop edx|pop ebx|pop eax|ret")
+    get = "xor eax, eax|cmp dword ptr @g, eax|je L1|ret|L1:|mov eax, [ecx+8]|ret"
+    case("f(o->get(), y): get reads ecx on its second way only", P(0) + TH + "call @e|push eax|call @f|add esp, 8|" + R, get, two)
     case("eax lives over a call that never writes it", "mov eax, %s|call @e|" % INT(0) + R, "mov dword ptr @g, 5|ret")
     # aligned frames
     case("this in ebp, the frame aligned", P(0) + TH + "call @e|" + R, "push ebp|mov ebp, esp|and esp, -8|sub esp, 8|mov eax, [ebp+8]|push ebp|mov ebp, ecx|mov [esp+4], eax|"
