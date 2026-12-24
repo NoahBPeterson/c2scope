@@ -9086,8 +9086,9 @@ class Lifter:
     def entry_room(self, k):
         """`push ecx; fld [esp+8]; fstp [esp]; call f; add esp, 4` at the entry: is the push the room of a call's argument,
         not a local's slot? The walk follows the dword down to the calls below which it lies. It is an argument when a
-        callee takes it: its `ret N` pops that far, or its code reads that far. Else, when the function stores it, never
-        reads it nor takes its address, and gives it back with the call's own arguments: a local is not only written."""
+        callee takes it: its `ret N` pops that far, or its code reads that far. Else, when the function stores it before
+        the call, never reads it nor takes its address, and the cleanup right after the call gives it back: a local is
+        not only written (but for what an exception handler reads)."""
         if self.od_ret or not hasattr(self.img, "insns"):
             return False
         ins, at, stored, called, q, n = self.ins, 0, False, False, k + 1, 0      # at: where the dword is, from esp
@@ -9111,7 +9112,9 @@ class Lifter:
                     continue
                 if j or m not in ("mov", "fstp", "fst", "movss", "movsd", "movlps", "movq", "movlpd", "movsd"):
                     return False                           # read, or its address taken: a local
-                stored = True
+                stored, called = True, False
+            if m in ("push", "pop") or m[0] == "j":
+                called = False
             if m == "push":
                 at += 4
             elif m == "pop":
@@ -9120,7 +9123,7 @@ class Lifter:
                 at -= 4
             elif m in ("add", "sub") and i.op_str.startswith("esp, ") and o[1].type == X.X86_OP_IMM:
                 if m == "add" and o[1].imm > at:
-                    return called and stored
+                    return called and stored and not self.eh
                 at += o[1].imm * (1 if m == "sub" else -1)
             elif m == "call":
                 t = o[0].imm & 0xFFFFFFFF if o[0].type == X.X86_OP_IMM else None
