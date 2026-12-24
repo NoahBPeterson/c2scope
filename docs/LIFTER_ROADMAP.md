@@ -70,13 +70,16 @@ bytes of an empty object differ.
 
 | Functions | Before | After |
 |---|---|---|
-| 1,198 with known source | 894 | **896** |
+| 1,198 with known source | 894 | **897** |
 | 1,000 hard ones | 389 | **394** |
-| 1,500 more hard ones | 524 | **538** |
+| 1,500 more hard ones | 524 | **539** |
 
-24 gained, 3 lost (00577b20, 00badf20, 00fef140, all by `rejoin.py`). New: `rejoin.py` (jumps sent past a test whose answer was known),
+25 gained, 2 lost (00577b20, 00fef140, by `rejoin.py`). New: `rejoin.py` (jumps sent past a test whose answer was known),
 `loopturn.py` and `loopcall.py` (loops with several ways out), `basearg.py` (an object passed as its second base class),
 `fpool.py` / `fltform.py` (float constants and grouping), `valplace.py` (vector components, stepped pointers).
+
+Of the 340 functions whose C++ the round changed and that need no `goto`, 317 behave like the original, 14 could not be judged
+(a static callee) and 9 were wrong before as well.
 
 **Where the three steps stand** (one game's functions, stock compiler, no inline assembly in the counts):
 
