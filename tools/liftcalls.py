@@ -357,6 +357,14 @@ def indirect():
          "mov eax, [ecx+4]|inc eax|ret", "mov eax, [esp+4]|sub eax, [ecx+8]|ret 4")
     case("virtual, float argument and result", "fld dword ptr %s|mov ecx, %s|mov eax, [ecx]|push ecx|fstp dword ptr [esp]|call dword ptr [eax]|fstp dword ptr %s" % (FLT(0), OBJ, RES()),
          "fld dword ptr [esp+4]|fadd st(0), st(0)|ret 4")
+    E2, SET = "lea eax, [ecx+edx*2]|", "mov ecx, %s|mov edx, %s|" % (INT(0), INT(1))
+    case("call [global] fastcall", SET + "call dword ptr @pe|" + R, E2 + "ret")
+    case("call [p->f] fastcall", SET + "call dword ptr %s|" % PE + R, E2 + "ret")
+    case("call reg fastcall", SET + "mov eax, %s|call eax|" % PE + R, E2 + "ret")
+    case("call [global] fastcall, 1 more on the stack", P(2) + SET + "call dword ptr @pe|" + R, E2 + "sub eax, [esp+4]|ret 4")
+    case("call [global] fastcall, twice", "push ebx|" + SET + "call dword ptr @pe|mov ebx, eax|mov edx, 7|mov ecx, eax|call dword ptr @pe|add eax, ebx|pop ebx|" + R, E2 + "ret")
+    case("call [global] fastcall, edx picked by a branch", SET + "test ecx, 1|je L1|mov edx, 5|L1:|call dword ptr @pe|" + R, E2 + "ret")
+    case("call [global] cdecl, edx stored too", "mov edx, %s|mov %s, edx|push 3|call dword ptr @pe|add esp, 4|" % (INT(1), RES(4)) + R, "mov eax, [esp+4]|xor eax, 5|ret")
     case("a function pointer passed and called", "mov eax, offset @f|push eax|" + P(0) + "call @e|add esp, 8|" + R, "mov eax, [esp+4]|push eax|call dword ptr [esp+12]|add esp, 4|inc eax|ret",
          "mov eax, [esp+4]|xor eax, 5|ret")
     case("a function pointer tail called", "mov eax, offset @f|push eax|" + P(0) + "call @e|add esp, 8|" + R, "jmp dword ptr [esp+8]", "mov eax, [esp+4]|xor eax, 5|ret")
@@ -409,6 +417,13 @@ def joins():
     case("an argument pushed in both arms", T + "je L1|" + P(0) + "jmp L2|L1:|" + P(1) + "L2:|call @e|add esp, 4|" + R, one)
     case("an argument pushed in both arms, one before", P(2) + T + "je L1|" + P(0) + "jmp L2|L1:|" + P(1) + "L2:|call @e|add esp, 8|" + R, two)
     case("a constant or a value pushed", T + "je L1|push eax|jmp L2|L1:|push 7|L2:|call @e|add esp, 4|" + R, one)
+    A = "mov eax, %s|mov ecx, %s|test byte ptr %s, 1|" % (INT(0), INT(1), INT(2))
+    case("pushed in both arms, one then changes the register", A + "je L1|push eax|mov eax, ecx|jmp L2|L1:|push ecx|L2:|push eax|call @e|add esp, 8|" + R, two)
+    case("pushed in both arms, one then loads the register", A + "je L1|push eax|mov eax, %s|jmp L2|L1:|push %s|L2:|push eax|call @e|add esp, 8|" % (INT(3), INT(4)) + R, two)
+    case("pushed in two of three arms' jumps", A + "je L1|push eax|jmp L3|L1:|test ecx, 2|je L2|push ecx|jmp L3|L2:|push 9|L3:|push ecx|call @e|add esp, 8|" + R, two)
+    case("pushed, then the register changes in a loop", A + "push edi|mov edi, 3|xor edx, edx|L1:|push eax|add eax, ecx|push eax|call @e|add esp, 8|mov ecx, edi|dec edi|jne L1|pop edi|" + R, two)
+    case("pushed from memory, then the memory changes", "push %s|mov dword ptr %s, 9|push 3|call @e|add esp, 8|" % (INT(0), INT(0)) + R, two)
+    case("pushed from memory, then a call changes it", "push %s|push esi|call @f|add esp, 4|push eax|call @e|add esp, 8|" % INT(0) + R, two, "mov eax, [esp+4]|add dword ptr [eax], 5|mov eax, [eax+4]|ret")
     case("pushed before the branch, called in both arms", P(0) + T + "je L1|call @e|add esp, 4|jmp L2|L1:|call @f|add esp, 4|L2:|" + R, one, "mov eax, [esp+4]|neg eax|ret")
     case("the callee picked by a branch", T + "mov ecx, offset @e|jne L1|mov ecx, offset @f|L1:|" + P(0) + "call ecx|add esp, 4|" + R, one, "mov eax, [esp+4]|neg eax|ret")
     case("this picked by a branch", T + "mov ecx, %s|je L1|add ecx, 4|L1:|call @e|" % OBJ + R, "mov eax, [ecx+4]|inc eax|ret")
@@ -721,6 +736,22 @@ class Machine:
         return bytes(uc.mem_read(DATA, 1024)), bytes(uc.mem_read(self.base, self.size)), r
 
 
+def signatures(fs):
+    """One callee, one signature: do the calls of a function in a case (the plain ones, the tail jumps, its own) all pass
+    the same registers in the same order, by the same convention? -> None, or the verdict"""
+    import ilcheck as K
+    seen = {}
+    for o in fs.values():
+        for x in K.IL(o).L:
+            if x["op"] != "OPCALL" or "FUN_" not in x["n"].get("s0", ""):
+                continue
+            regs = [r for r in (o.get("regargs") or {}).get(str(x["a"]), ()) if r]
+            regs = regs if "thiscall" not in x["n"] or regs[:1] == ["ecx"] else ["ecx"] + regs
+            seen.setdefault(x["n"]["s0"], set()).add((next((c for c in ("thiscall", "fastcall") if c in x["n"]), "cdecl / stdcall"), *regs))
+    bad = [" / ".join(" ".join(q) for q in sorted(v)) for v in seen.values() if len(v) > 1]
+    return ("wrong", "two signatures of one callee: " + bad[0]) if bad else None
+
+
 def pair_runs(img, todo):
     """todo: [(case, {role: exported function}, ret)]. The caller's IL run with its calls going to the callees' IL, beside
     the real code. -> {case: (verdict, why)}"""
@@ -849,7 +880,10 @@ def pair_runs(img, todo):
             return v
     out = {}
     for name, fs, ret in todo:
-        v = ("right", "")
+        v = signatures(fs) or ("right", "")
+        if v[0] != "right":
+            out[name] = v
+            continue
         prog, ok = {"regs": {}}, 0
         for r, o in fs.items():
             il = K.IL(o)
