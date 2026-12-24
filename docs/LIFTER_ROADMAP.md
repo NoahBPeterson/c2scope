@@ -380,7 +380,20 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
 
 ## Done
 
-- 2026-12-23: every instruction form cl can write (5,122, `tools/liftforms.py`) lifts to IL and to C++ that does the same
-  thing. On real functions (lifted IL run beside the code): Mount & Blade 229 -> 236 of 332 agree, Spore 446 -> 458 of
-  543. Next of the same kind: arguments and results in other registers, x87 values across jumps and calls.
+- 2026-12-23: calling conventions, x87 values across jumps and calls, system instructions, MMX and SSE2. Three tests, each
+  lifts small functions and runs the IL, and the C++ compiled from it, beside the code: `tools/liftforms.py` (5,860
+  instruction forms, all right), `tools/liftcalls.py` (553 callers with their callees, 543 right, the other 10 listed with
+  the reason) and `tools/liftx87.py` (321, all right). On real functions (lifted IL run beside the code), after the first
+  instruction test and now:
+
+  | set | functions | agree before | agree now | wrong now | refused now |
+  |---|---|---|---|---|---|
+  | Mount & Blade | 332 | 236 | 301 | 0 | 27 |
+  | Spore | 543 | 458 | 534 | 0 | 1 |
+  | Mount & Blade, not looked at while fixing | 400 | 323 | 362 | 6 | 23 |
+  | Spore, not looked at while fixing | 400 | 368 | 392 | 0 | 3 |
+
+  The rest could not be judged or ran too long. The last two rows were run after each round, and the last few fixes
+  come from them. "Agree" is for the made-up inputs tried, not a proof. Next of the same kind: a second result in ecx, a
+  result or a vector argument in xmm0, how many arguments a jump through a pointer passes on.
 - 2026-12-10: lift-alone measured for the first time; held-out set chosen; every function Spore had not matched was run.
