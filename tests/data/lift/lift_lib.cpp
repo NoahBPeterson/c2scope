@@ -1,4 +1,4 @@
-// a small vector of our own (tests/probes/lift_lib.py): its two insertions, for three kinds of element. Compiled a second
+// a small vector of our own (tests/probes/lift_lib.py): its three insertions, for three kinds of element. Compiled a second
 // time with FAR defined for what the first calls.
 #include <string.h>
 #include <new>
@@ -34,6 +34,7 @@ template <class T> void __cdecl fill_new(T* at, unsigned n, const T* v, Plain);
 template <class T> T* __cdecl move_new(T* a, T* b, T* to);
 template <class T> T* __cdecl move_up(T* a, T* b, T* end);
 template <class T> void __cdecl fill(T* a, T* b, const T* v);
+template <class T> void __cdecl copy_to(const T* a, const T* b, T* to);
 
 #ifdef FAR
 const char who[] = "who";
@@ -51,12 +52,13 @@ template <class T> void __cdecl fill_new(T* at, unsigned n, const T* v, Plain) {
 template <class T> T* __cdecl move_new(T* a, T* b, T* to) { for (; a != b; ++a, ++to) ::new ((void*)to) T(*a); return to; }
 template <class T> T* __cdecl move_up(T* a, T* b, T* end) { while (b != a) *--end = *--b; return end; }
 template <class T> void __cdecl fill(T* a, T* b, const T* v) { for (; a != b; ++a) *a = *v; }
+template <class T> void __cdecl copy_to(const T* a, const T* b, T* to) { for (; a != b; ++a, ++to) *to = *a; }
 #define ALL(T) template Place<T> __cdecl copy_new(const T*, const T*, T*, Plain); template void __cdecl fill_new(T*, unsigned, const T*, Plain); \
-    template T* __cdecl move_new(T*, T*, T*); template T* __cdecl move_up(T*, T*, T*); template void __cdecl fill(T*, T*, const T*);
+    template T* __cdecl move_new(T*, T*, T*); template T* __cdecl move_up(T*, T*, T*); template void __cdecl fill(T*, T*, const T*); template void __cdecl copy_to(const T*, const T*, T*);
 ALL(Named) ALL(Pair) ALL(Large)
 #else
 
-template <class T> static __forceinline void copied(const T* a, const T* b, T* to) { Plain tag; Place<T> p(copy_new(a, b, to, tag)); }
+template <class T> static __forceinline T* copied(const T* a, const T* b, T* to) { Plain tag; Place<T> p(copy_new(a, b, to, tag)); return p.at; }
 template <class T> static __forceinline void filled(T* at, unsigned n, const T* v) { Plain tag; fill_new(at, n, v, tag); }
 
 template <class T> static __forceinline T* moved(T* a, T* b, T* to) { return move_new(a, b, to); }
@@ -96,6 +98,41 @@ template <class T> struct Array {
             room = now + want;
         }
     }
+    __forceinline void put_range(T* at, const T* a, const T* b) {
+        if (a != b) {
+            const unsigned n = b - a;
+            if (n <= (unsigned)(room - last)) {
+                const unsigned behind = last - at;
+                T* const end = last;
+                if (n < behind) {
+                    copied(end - n, end, end);
+                    last += n;
+                    move_up(at, end - n, end);
+                    copy_to(a, b, at);
+                } else {
+                    const T* const mid = a + behind;
+                    copied(mid, b, end);
+                    last += n - behind;
+                    copied(at, end, last);
+                    last += behind;
+                    copy_to(a, mid, at);
+                }
+            } else {
+                const unsigned had = last - first;
+                const unsigned twice = had > 0 ? 2 * had : 1;
+                const unsigned want = twice > had + n ? twice : had + n;
+                T* const now = storage(want);
+                T* end = moved(first, at, now);
+                end = copied(a, b, end);
+                end = moved(at, last, end);
+                if (first)
+                    give(first);
+                first = now;
+                last = end;
+                room = now + want;
+            }
+        }
+    }
     __forceinline void put_many(T* at, unsigned n, const T& value) {
         if (n <= (unsigned)(room - last)) {
             if (n > 0) {
@@ -132,14 +169,20 @@ template <class T> struct Array {
     }
 };
 
-struct Named_array : Array<Named> { void one(Named* at, const Named& v); void many(Named* at, unsigned n, const Named& v); };
-struct Pair_array : Array<Pair> { void one(Pair* at, const Pair& v); void many(Pair* at, unsigned n, const Pair& v); };
-struct Large_array : Array<Large> { void one(Large* at, const Large& v); void many(Large* at, unsigned n, const Large& v); };
+struct Named_array : Array<Named> { void one(Named* at, const Named& v); void many(Named* at, unsigned n, const Named& v);
+    void range(Named* at, const Named* a, const Named* b, Plain); };
+struct Pair_array : Array<Pair> { void one(Pair* at, const Pair& v); void many(Pair* at, unsigned n, const Pair& v);
+    void range(Pair* at, const Pair* a, const Pair* b, Plain); };
+struct Large_array : Array<Large> { void one(Large* at, const Large& v); void many(Large* at, unsigned n, const Large& v);
+    void range(Large* at, const Large* a, const Large* b, Plain); };
 
 void Named_array::one(Named* at, const Named& v) { put_one(at, v); }
 void Named_array::many(Named* at, unsigned n, const Named& v) { put_many(at, n, v); }
+void Named_array::range(Named* at, const Named* a, const Named* b, Plain) { put_range(at, a, b); }
 void Pair_array::one(Pair* at, const Pair& v) { put_one(at, v); }
 void Pair_array::many(Pair* at, unsigned n, const Pair& v) { put_many(at, n, v); }
+void Pair_array::range(Pair* at, const Pair* a, const Pair* b, Plain) { put_range(at, a, b); }
 void Large_array::one(Large* at, const Large& v) { put_one(at, v); }
 void Large_array::many(Large* at, unsigned n, const Large& v) { put_many(at, n, v); }
+void Large_array::range(Large* at, const Large* a, const Large* b, Plain) { put_range(at, a, b); }
 #endif

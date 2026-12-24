@@ -1,5 +1,5 @@
 # lift_lib.py: a library's algorithm written as the library writes it (docs/c2/lift2il.md "Library algorithms"; tools/libforms.py,
-# vecinsert.py, vecone.py). tests/data/lift/lift_lib.cpp is a vector of our own; its members are lifted from the linked image.
+# vecinsert.py, vecone.py, vecrange.py). tests/data/lift/lift_lib.cpp is a vector of our own; its members are lifted from the linked image.
 def _lib(flags, on="1"):
     r = subprocess.run([sys.executable, "tests/data/lift/lift_lib_run.py", flags], capture_output=True, text=True, cwd=HERE,
                        env=dict(os.environ, C2_BUILD="15.00", L2C_LIBFORMS=on, L2C_RULERR="1"))
@@ -9,11 +9,11 @@ def _lib(flags, on="1"):
         return {"?": (r.stdout + r.stderr)[-300:]}
 
 
-_all = {"%s::%s" % (c, f): "MATCH" for c in ("Named", "Pair", "Large") for f in ("one", "many")}
+_all = {"%s::%s" % (c, f): "MATCH" for c in ("Named", "Pair", "Large") for f in ("one", "many", "range")}
 check("library algorithms: the first lift of a vector's insertions matches", _lib("/O2 /MD /Gy /TP /EHsc /GS-"), _all)
 check("library algorithms: the same without exception handling", _lib("/O2 /MD /Gy /TP /GS-"), _all)
 _off = _lib("/O2 /MD /Gy /TP /EHsc /GS-", "0")
-check("library algorithms: L2C_LIBFORMS=0 is the plain reading", (len(_off), sum(v == "MATCH" for v in _off.values()) < 3), (6, True))
+check("library algorithms: L2C_LIBFORMS=0 is the plain reading", (len(_off), sum(v == "MATCH" for v in _off.values()) < 3), (9, True))
 
 sys.path.insert(0, os.path.join(HERE, "tools"))
 import libforms as _lb, vecinsert as _vi, vecone as _vo

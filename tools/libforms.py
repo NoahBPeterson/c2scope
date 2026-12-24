@@ -12,17 +12,18 @@ image (img), the function's address (va) and its flags. Whether one pays is meas
     uv run tools/ruletry.py RUNDIR libforms:rewrite --corpus CORPUS       # fires, gains, loses, closer, further
 
 and what to write next is found over a project with source by tools/inlinemine.py (which inline functions its matched
-functions call, and what is left of each in the lift). L2C_LIBFORMS=0 turns all of it off, L2C_VECINSERT=0 and
-L2C_VECONE=0 one entry.
+functions call, and what is left of each in the lift). L2C_LIBFORMS=0 turns all of it off, L2C_VECINSERT=0,
+L2C_VECONE=0 and L2C_VECRANGE=0 one entry.
 """
 import os
 import types
 
 import vecinsert
 import vecone
+import vecrange
 
 ON = os.environ.get("L2C_LIBFORMS", "1") == "1"
-ENTRIES = (("vecinsert", vecinsert), ("vecone", vecone))
+ENTRIES = (("vecinsert", vecinsert), ("vecone", vecone), ("vecrange", vecrange))
 
 
 def rewrite(text, ctx=None):

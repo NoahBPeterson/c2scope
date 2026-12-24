@@ -477,7 +477,7 @@ vector `_mm_cvtss_f32`. cl realigns the frame of any function with an `__m128`, 
 a plain ebp frame gets must not be there (with it cl takes ebx for the frame). `SseMin` and `SseSaturate255ToByte`
 (sse_helpers.h) cover the `minss` shapes. RenderWare's vector code in Spore is /GL: it lifts, and cannot match.
 
-## Library algorithms (`tools/libforms.py`, `tools/vecinsert.py`, `tools/vecone.py`, 2026-12-24)
+## Library algorithms (`tools/libforms.py`, `tools/vecinsert.py`, `tools/vecone.py`, `tools/vecrange.py`, 2026-12-24)
 
 A container's templates are in every program once per element type, and the lift of one was right and far from the
 source: cl's registers follow where the library's inline functions begin and end, which no rewrite of one statement
@@ -491,6 +491,7 @@ version that goes first, and the plain reading stays the next one. `L2C_LIBFORMS
 |---|---|
 | `vecinsert` | `insert(position, n, value)` of a vector {begin, end, capacity} |
 | `vecone` | `insert(position, value)`, which is also `push_back`'s slow half |
+| `vecrange` | `insert(position, first, last)` |
 
 What decided exactness, each found by taking the matching text apart (15.00; 14.00 gives the same):
 

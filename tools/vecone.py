@@ -164,16 +164,7 @@ class Write(vecinsert.Write):
 
     def grow(self, d):
         super().grow(d)
-        # one variable for the end in the new storage: `++end; end = move(.., end);`
-        ls = [i for i, l in enumerate(self.lines) if re.match(r"^ +int r\d+ = ", l)]
-        if len(ls) == 2:
-            a, b = (re.match(r"^ +int (r\d+) = ", self.lines[i]).group(1) for i in ls)
-            l = self.lines[ls[1]].replace("int %s = " % b, "%s = " % a)
-            m = re.match(r"^( +)(.*), %s \+ (\d+)\);$" % a, l)
-            if m:
-                l = "%s%s += %s;\n%s%s, %s);" % (m.group(1), a, m.group(3), m.group(1), m.group(2), a)
-            self.lines[ls[1]] = l
-            self.lines[ls[1] + 1:] = [re.sub(r"\b%s\b" % b, a, l) for l in self.lines[ls[1] + 1:]]
+        self.one_end()
 
     def members(self, out):
         """The effects on an element with what is done to one member under a test as an inline function of the two members

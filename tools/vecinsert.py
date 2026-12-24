@@ -826,7 +826,7 @@ class Insert:
         if op != "<=" or not q or not n or n[0] != "p" or q[2][:2] != ("m", 4):
             raise No("test for room")
         self.k, self.div = q[0], q[1]
-        self.n = n[1]
+        self.n, self.nv = n[1], x                    # (its name in the text, its value)
         if strip(rest):
             raise No("something after both")
         self.room(strip(room))
@@ -836,7 +836,7 @@ class Insert:
     def room(self, out):
         if out and out[0][0] == "if":
             op, x, y = test(out[0][1])
-            nn = atom(("p", self.n))
+            nn = self.nv
             if (op, x, y) in (("<=", nn, con(0)), ("==", nn, con(0))) and not strip(out[0][2]):
                 out = out[1:] or strip(out[0][3])
             elif (op, x, y) in (("<", con(0), nn), ("!=", nn, con(0))) and not strip(out[0][3]) and not out[1:]:
@@ -862,10 +862,13 @@ class Insert:
         if self.turned:
             x, y = y, x
         q = quotient(y, 4)
-        if op not in ("<", "<=") or x != atom(("p", self.n)) or not q or q[0] != self.k or q[2][0] != "p":
+        if op not in ("<", "<=") or x != self.nv or not q or q[0] != self.k or q[2][0] != "p":
             return False
         self.pos, self.extra, self.end = q[2][1], y, [a for a, f in one(y)[1][1] if f == 1][0]
-        left = [p for p in self.params if p not in (self.n, self.pos)]
+        return self.others([p for p in self.params if p not in (self.n, self.pos)])
+
+    def others(self, left):
+        """What the remaining parameters are."""
         if len(left) != 1:
             return False
         self.val = left[0]
@@ -892,12 +895,12 @@ class Insert:
         got = {a[2], a[3]}
         if got != {x, y} or op not in ("<", "<="):
             raise No("the larger size")
-        need = next((v for v in got if dict(v[1]).get(("p", self.n)) == 1), None)
+        need = next((v for v in got if dict(v[1]).get(one(self.nv)) == 1), None)
         twice = next((v for v in got if v != need), None)
         g = one(twice) if twice else None
         if not need or not g or g[0] != "phi" or con(1) not in g[2:]:
             raise No("twice the size")
-        self.prev = add(need, atom(("p", self.n)), -1)
+        self.prev = add(need, self.nv, -1)
         q = quotient(self.prev, 4)
         if not q or q[2][:2] != ("m", 0) or mul(self.prev, 2) not in g[2:]:
             raise No("the size before")
@@ -1274,6 +1277,7 @@ class Write:
     def grow(self, d):
         p, t = self.p, self.t
         t.names, t.fields, t.own, t.slot = {}, {}, (), None
+        self.known(d)
         self.add(d, "unsigned int ps = (M(4) - M(0)) %s %d;" % p.div)
         self.sizes(d)
         t.names[p.ns] = "ns"
@@ -1332,6 +1336,9 @@ class Write:
         self.add(d, "M(4) = %s;" % t.of(got[4]))
         self.add(d, "M(8) = nd + ns * %d;" % p.k)
 
+    def known(self, d):
+        """Names that hold in both halves."""
+
     def storage(self, d, args):
         """(the number of bytes is a variable of its own: with `ns * k` as the operand cl multiplies elsewhere)"""
         self.add(d, "int nd;")
@@ -1349,6 +1356,18 @@ class Write:
     def made(self, x, rest, d):
         """An element constructed in the new storage by itself (vecone)."""
         return False
+
+    def one_end(self):
+        """One variable for the end in the new storage: `++end; end = move(.., end);`"""
+        ls = [i for i, l in enumerate(self.lines) if re.match(r"^ +int r\d+ = ", l)]
+        if len(ls) == 2:
+            a, b = (re.match(r"^ +int (r\d+) = ", self.lines[i]).group(1) for i in ls)
+            l = self.lines[ls[1]].replace("int %s = " % b, "%s = " % a)
+            m = re.match(r"^( +)(.*), %s \+ (\d+)\);$" % a, l)
+            if m:
+                l = "%s%s += %s;\n%s%s, %s);" % (m.group(1), a, m.group(3), m.group(1), m.group(2), a)
+            self.lines[ls[1]] = l
+            self.lines[ls[1] + 1:] = [re.sub(r"\b%s\b" % b, a, l) for l in self.lines[ls[1] + 1:]]
 
     def freed(self, x, d):
         """What is done with the old storage, as an inline function of its address."""
@@ -1455,7 +1474,7 @@ class Write:
                 self.t.names[v] = name
 
     def gap(self):
-        return mul(atom(("p", self.p.n)), self.p.k)
+        return mul(self.p.nv, self.p.k)
 
     def move(self, x, d):
         """A copy of whole elements by memcpy: its result and as many elements on."""
