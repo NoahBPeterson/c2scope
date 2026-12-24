@@ -3612,6 +3612,85 @@ def _od_unit(img, va, size, mask, flags, partial, od):
     return text, lf
 
 
+def _settled(vs, text, lf, va, size, flags):
+    """unit's last steps, which see every version: what the instructions leave no doubt about, callees with a register
+    convention of their own, and the order the versions are tried in."""
+    if os.environ.get("L2C_STRUCTFIX2", os.environ.get("L2C_W2STRUCT", "1")) == "1" and size <= 4000:
+        import structfix2
+        vs = structfix2.settle(vs, va, lf)
+    import regcallee                                # callees with a register convention of their own, into the unit
+    asc_ = bool(flags) and "/TC" in flags.split()
+    if asc_ and regcallee.on():                                        # (a rule after c89 wrote a C++ declaration)
+        vs = [(n_, t_.replace('extern "C" ', "")) for n_, t_ in vs]
+    at_ = [(n_, regcallee.attach(t_, c=asc_)) for n_, t_ in vs]
+    if any(a_ != b_ for (_n, a_), (_m, b_) in zip(at_, vs)):
+        vs = [x for (n_, t_), (_n, a_) in zip(vs, at_) for x in (
+            [(n_, a_)] + ([(n_ + "+reglast", regcallee.attach(t_, True, asc_))] if a_ != t_ and regcallee.attach(t_, True, asc_) != a_ else []))]
+    if getattr(lf, "custom_calls", None):
+        import copyfix2                         # callees with registers of their own: static stand-ins
+        vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
+    if os.environ.get("L2C_FIRSTPICK", "1") == "1":
+        import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
+        vs = firstpick.order(vs, lf, va, flags)
+    if len(vs) > 1 or vs[0][1] != text:
+        setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
+    return vs[0][1], lf
+
+
+def _as_c(vs):
+    """The readings' C++ spellings as C (a version cl refuses is never tried)."""
+    import c89
+    have, out = set(), []
+    for n_, t_ in vs:
+        t_ = c89.unit(t_) or t_
+        if t_ not in have:
+            have.add(t_)
+            out.append((n_, t_))
+    return out
+
+
+def _no_default_cases(vs):
+    """Without the cases that are a jump table's filled gaps."""
+    import copyfix2
+    have, out = set(), []
+    for n_, t_ in vs:
+        t_ = copyfix2.default_cases(t_)
+        if t_ not in have:
+            have.add(t_)
+            out.append((n_, t_))
+    return out
+
+
+FIRST = [False]                   # unit: only the version that is tried first is wanted (lbench without variants)
+
+
+def _known(vs, text, lf, va, size, flags, still, bases=None):
+    """FIRST: unit's answer when the versions still to come cannot be the first one, else None. They only come after
+    those in vs, so the first one is vs[0] or one firstpick moves there; still: the steps the coming stages write into
+    the names it looks for; bases: the readings _wider has yet to go through (None: it is counted in `still`). vs has
+    been through every step that changes the versions there are, but those of the end."""
+    import firstpick
+    if not FIRST[0]:
+        return None
+    want = firstpick.wanted(lf) if os.environ.get("L2C_FIRSTPICK", "1") == "1" else set()
+    if want is None or want & still:
+        return None
+    if os.environ.get("L2C_COPYO2", "1") == "1" and os.environ.get("L2C_DFLCASE", "1") == "1" and "default:" in text:
+        vs = _no_default_cases(vs)
+    if bases and want & firstpick.WIDER and (len(vs) < 3 or any(
+            n in {"plain", "regs"} | {m for m, _t in vs[:3]} for n, _t in bases)):
+        return None                               # (_with: the steps count on the first readings only)
+    return _settled(list(vs), text, lf, va, size, flags)
+
+
+def _first_form_first(vs, lf, va, flags):
+    """vs (at least the first) as the stages up to structfix leave its first version."""
+    t = _EMPTY_LABEL.sub(r"\1;\2", vs[0][1])
+    x = first_form(t, lf, va, flags) if os.environ.get("L2C_ROTNAMES", "1") == "1" else t
+    vs = ilshape.variants([(vs[0][0], t) if x == t else ("regs", x)])[:1]
+    return _as_c(vs) if flags and "/TC" in flags.split() and os.environ.get("L2C_C89", "1") == "1" else vs
+
+
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit0, then (an /O2 unit) every reading again with its single-use temporaries written at
     their use (foldtmp), as variants a caller that compiles them (lbench) tries after the plain ones."""
@@ -3720,6 +3799,11 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             add(name + "+reload", t)
         else:
             add(name, t)
+    if FIRST[0]:
+        import firstpick
+        got_ = firstpick.wanted(lf) == set() and _known(_first_form_first(vs, lf, va, flags), text, lf, va, size, flags, set())
+        if got_:
+            return got_
     fold_ = os.environ.get("L2C_FOLDTMP", "1") == "1"
     if os.environ.get("L2C_STRUCTCOPY", "1") == "1":
         for name, t in list(vs)[:3]:
@@ -3973,19 +4057,19 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if getattr(lf, "goto_shapes", None) and os.environ.get("L2C_ADDRORD", "1") == "1" and size <= 4000 and not _late(20):
         vs += addr_forms(lambda: read(*lift(reload=on)), post, lf, va, flags, {t_ for _n, t_ in vs})
     if flags and "/TC" in flags.split() and os.environ.get("L2C_C89", "1") == "1":
-        import c89                               # the readings' C++ spellings as C (a version cl refuses is never tried)
-        have, vs_ = set(), []
-        for n_, t_ in vs:
-            t_ = c89.unit(t_) or t_
-            if t_ not in have:
-                have.add(t_)
-                vs_.append((n_, t_))
-        vs = vs_
+        vs = _as_c(vs)
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    import firstpick
+    got_ = _known(vs, text, lf, va, size, flags, firstpick.STRUCTFIX, bases[3:])
+    if got_:
+        return got_
     if os.environ.get("L2C_STRUCTFIX", "1") == "1" and size <= 4000:
         import structfix                         # source structures behind machine-code shapes (structfix.py): last
         vs = vs + structfix.variants(vs, va, img, {t_ for _n, t_ in vs}, lf, lambda t_: first_form(t_, lf, va, flags))
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    got_ = _known(vs, text, lf, va, size, flags, set(), bases[3:])
+    if got_:
+        return got_
     if os.environ.get("L2C_BRANCHFORM", "1") == "1" and not _late(25) and size <= 4000:
         import branchform                       # branches and joins as c2 found them (branchform.py): last
         vs = vs + branchform.variants(vs, late=lambda: _late(42))
@@ -4015,13 +4099,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                 vs.append((name, x))
     if os.environ.get("L2C_COPYO2", "1") == "1" and os.environ.get("L2C_DFLCASE", "1") == "1" and "default:" in text:
         import copyfix2                         # the jump table's filled gaps are no cases
-        seen_, vs_ = set(), []
-        for n_, t_ in vs:
-            t_ = copyfix2.default_cases(t_)
-            if t_ not in seen_:
-                seen_.add(t_)
-                vs_.append((n_, t_))
-        vs, text = vs_, copyfix2.default_cases(text)
+        vs, text = _no_default_cases(vs), copyfix2.default_cases(text)
     if os.environ.get("L2C_COPYO2", "1") == "1" and not _late(40):
         import copyfix2                         # register copies the source's own variables explain (copyfix2.py)
         try:
@@ -4046,26 +4124,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
     if os.environ.get("L2C_WIDE", "24") != "0" and size <= 4000 and not _late(10):
         vs = vs + _wider(bases, {t_ for _n, t_ in vs}, fold_, 3)
-    if os.environ.get("L2C_STRUCTFIX2", os.environ.get("L2C_W2STRUCT", "1")) == "1" and size <= 4000:
-        import structfix2
-        vs = structfix2.settle(vs, va, lf)
-    import regcallee                                # callees with a register convention of their own, into the unit
-    asc_ = bool(flags) and "/TC" in flags.split()
-    if asc_ and regcallee.on():                                        # (a rule after c89 wrote a C++ declaration)
-        vs = [(n_, t_.replace('extern "C" ', "")) for n_, t_ in vs]
-    at_ = [(n_, regcallee.attach(t_, c=asc_)) for n_, t_ in vs]
-    if any(a_ != b_ for (_n, a_), (_m, b_) in zip(at_, vs)):
-        vs = [x for (n_, t_), (_n, a_) in zip(vs, at_) for x in (
-            [(n_, a_)] + ([(n_ + "+reglast", regcallee.attach(t_, True, asc_))] if a_ != t_ and regcallee.attach(t_, True, asc_) != a_ else []))]
-    if getattr(lf, "custom_calls", None):
-        import copyfix2                         # callees with registers of their own: static stand-ins
-        vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
-    if os.environ.get("L2C_FIRSTPICK", "1") == "1":
-        import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
-        vs = firstpick.order(vs, lf, va, flags)
-    if len(vs) > 1 or vs[0][1] != text:
-        setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
-    return vs[0][1], lf
+    return _settled(vs, text, lf, va, size, flags)
 
 
 def addr_forms(lift, post, lf, va, flags, have):
