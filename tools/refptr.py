@@ -661,6 +661,37 @@ def mend(text):
     return "\n".join(ls)
 
 
+_LAST = re.compile(r"    if \(\(int\)\((a\d+)\) != \(int\)0\) \{\n        \(\((il2c_vc\d+)\*\)\(\(int\)\(\1\)\)\)->s(\d+)\(\);\n"
+                   r"        return;\n    \}\n    return;\n\}\n?$")
+
+
+def by_value(text):
+    """A parameter the function lets go of last (`if (v) v->Release();` before its only return) is an object passed by
+    value: its class's destructor does that."""
+    m = _LAST.search(text) if ON else None
+    e = text.find("\n{\n")
+    if not m or e < 0 or re.search(r"\breturn\b", text[e:m.start()]):
+        return None
+    a, slot = m.group(1), m.group(3)
+    head, body = text[:e], text[e:m.start()]
+    f = head.rfind("\n") + 1
+    if not re.search(r"\bint %s\b" % a, head[f:]) or re.search(r"(?m)^ *%s = |[(,] ?%s = |&\(?%s\b" % (a, a, a), body):
+        return None
+    c = next((x for x, b in re.findall(r"(?ms)^struct (il2c_rp\d+) \{\n(.*?)^\};", text)
+              if re.search(r"~%s\(\) \{ if \(p\) \(\(il2c_ro\*\)p\)->s%s\(\);" % (x, slot), b)), None)
+    if not c:
+        c = "il2c_rv"
+        v = re.search(r"(?ms)^struct %s \{\n.*?^\};\n" % m.group(2), text)
+        if not v:
+            return None
+        own = v.group(0).replace(m.group(2), "il2c_rw")
+        head = head[:f] + own + "struct il2c_rv {\n    int p;\n    __forceinline ~il2c_rv() { if (p) ((il2c_rw*)p)->s%s(); }\n};\n" % slot + head[f:]
+        f = head.rfind("\n") + 1
+    head = head[:f] + re.sub(r"\bint %s\b" % a, "%s %s" % (c, a), head[f:])
+    body = re.sub(r"\b%s\b" % a, a + ".p", body)
+    return head + body + "}\n"
+
+
 def nothrow(t):
     """The declarations of functions with C++ names, and virtual ones, throwing nothing."""
     t = re.sub(r"(?m)^(struct C_\w+ \{ .*\)); \};$", r"\1 throw(); };", t)
