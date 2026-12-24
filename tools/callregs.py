@@ -59,6 +59,8 @@ def body(img, va, limit=0x1800, most=5000):
                     t = i.operands[0]
                     if t.type == X.X86_OP_IMM:
                         t = t.imm & 0xFFFFFFFF
+                        if m != "jmp" and va + limit <= t < va + 0x10000 and limit < 0x10000:
+                            return body(img, va, 0x10000, 20000)     # (a branch stays in its function: a long one)
                         inside = va <= t < va + limit and not (m == "jmp" and _apart(img, i, t))
                         nx = ([] if m == "jmp" else nx) + ([t] if inside else [])
                         far = None if inside else t
@@ -234,26 +236,12 @@ def _entry_reads(img, va, deep):
         return cache[va]
     if (va, deep) in cache:
         return cache[va, deep]
-    try:
-        code, _whole = body(img, va)
-    except Exception:
-        cache[va] = frozenset(), 0
-        return cache[va]
-    popped = _saves(img, code)
-    pushed = _ecx_passed(code, va)
-    gen, kill = {}, {}
-    far_ = 0
-    for a, (i, _nx, far) in code.items():
-        R, W = _effects(img, i, popped)
-        if a in pushed:
-            R = R | {("ecx", "l")}
-        t = far
-        if i.mnemonic == "call":
-            W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
-            t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
-        if t is not None and t != va:                         # (a recursive call adds nothing)
+    code, own = _entry_own(img, va)
+    gen, kill, far_ = {}, {}, 0
+    for a, (R, W, t) in own.items():
+        if t is not None:
             sub, n = _entry_reads(img, t, deep - 1) if deep else ((), ALL)
-            R, far_ = R | {(r, "l") for r in sub}, max(far_, min(n + 1, ALL))
+            R, far_ = R | {(r, "l") for r in sub} if sub else R, max(far_, min(n + 1, ALL))
         gen[a], kill[a] = R, W
     live = {a: set(g) for a, g in gen.items()}
     order, changed = sorted(code, reverse=True), True
@@ -269,6 +257,32 @@ def _entry_reads(img, va, deep):
     key = va if far_ < ALL else (va, deep)
     cache[key] = got, far_
     return cache[key]
+
+
+def _entry_own(img, va):
+    """(the code, {address: (reads, writes, the function called there)})"""
+    cache = img.__dict__.setdefault("_entry_own", {})
+    if va in cache:
+        return cache[va]
+    try:
+        code, _whole = body(img, va)
+    except Exception:
+        cache[va] = {}, {}
+        return cache[va]
+    popped = _saves(img, code)
+    pushed = _ecx_passed(code, va)
+    own = {}
+    for a, (i, _nx, far) in code.items():
+        R, W = _effects(img, i, popped)
+        if a in pushed:
+            R = R | {("ecx", "l")}
+        t = far
+        if i.mnemonic == "call":
+            W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
+            t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
+        own[a] = R, W, t if t != va else None                 # (a recursive call adds nothing)
+    cache[va] = code, own
+    return cache[va]
 
 
 def _ends(img, va):

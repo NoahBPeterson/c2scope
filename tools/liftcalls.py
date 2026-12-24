@@ -38,7 +38,7 @@ FLT = lambda n: "[esi+%d]" % (64 + 4 * n)             # +64  8 floats
 DBL = lambda n: "[esi+%d]" % (96 + 8 * n)             # +96  4 doubles
 OBJ, PE, PF = "[esi+128]", "[esi+132]", "[esi+136]"    # an object (its first dword a table: e f e f ..), &e, &f
 RES = lambda n=0: "[esi+%d]" % (192 + 4 * n)          # results go here; an object's members are its dwords 1..15
-CASES, GROUP, RETS = collections.OrderedDict(), {}, {}
+CASES, GROUP, RETS, PASSED = collections.OrderedDict(), {}, {}, {}
 KNOWN = {                                             # name -> why it does not pass yet
     "result xmm0 (a private convention)": "a result in xmm0 is not modelled: the lift reads a register nothing sets",
     "second result in ecx": "a result in ecx beside eax is not modelled: the lift reads a register nothing sets",
@@ -61,14 +61,17 @@ def lines(s):
     return [x.strip() for x in s.split("|") if x.strip()]
 
 
-def case(name, c, e="ret", f=None, frame=True, ret=None):
+def case(name, c, e="ret", f=None, frame=True, ret=None, passed=None):
     """c, e, f: the functions' code; frame: c gets the standard entry (esi = p) and exit; ret: what the caller itself
-    returns ("i1", "i2", "i4", "i8", "f8"), compared as well"""
+    returns ("i1", "i2", "i4", "i8", "f8"), compared as well; passed: how many arguments c's IL passes in all (one too
+    many does no harm when the two run)"""
     assert name not in CASES, name
     CASES[name] = {"c": lines(IN + "|" + c + "|" + UP) if frame else lines(c), "e": lines(e)}
     if f:
         CASES[name]["f"] = lines(f)
     GROUP[name], RETS[name] = _G[0], ret
+    if passed is not None:
+        PASSED[name] = passed
 
 
 def mix(srcs, ld="mov"):
@@ -942,6 +945,9 @@ def run(names, jobs, d):
     subprocess.run([py, os.path.abspath(__file__), "_pairs", tf, "--keep", rf, "--image", img], check=True)
     for k, v in json.load(open(rf)).items():
         out[k]["pair"] = tuple(v)
+        n = sum(l.split()[2] == "OPARG" for l in out[k]["il"]["c"]["il"] if l[0] == "I") if k in PASSED else None
+        if v[0] == "right" and n != PASSED.get(k):
+            out[k]["pair"] = "wrong", "c passes %d arguments, not %d" % (n, PASSED[k])
     for k in names:
         out[k]["unit"] = k in UNITS
     for k in names if len(names) == 1 and names[0] in UNITS else ():

@@ -28,6 +28,9 @@ def written(case):
     case("a security cookie", call2, "sub esp, 8|mov eax, dword ptr @g|xor eax, esp|mov [esp+4], eax|mov eax, [esp+12]|test eax, 1|"
          "je L1|add eax, [esp+16]|L1:|mov ecx, [esp+4]|xor ecx, esp|call @f|add esp, 8|ret",
          "cmp ecx, dword ptr @g|jne L1|ret|L1:|mov edx, 1|ret")
+    # a function longer than callregs first reads: its `push esi` is a save, though the pop is far away
+    case("a long callee that saves esi", P(0) + "call @e|add esp, 4|" + R, "push ebp|mov ebp, esp|push esi|mov eax, [ebp+8]|test eax, 1|je L1|" +
+         "L2:|inc eax|test eax, 2|je L3|jmp L3|L1:|" + "imul eax, eax, 1000003|" * 1100 + "jmp L2|L3:|pop esi|pop ebp|ret", passed=1)
     # a jump back to the first instruction
     case("a loop to the function's own entry", "mov ecx, %s|and ecx, 7|mov edx, %s|call @e|" % (INT(0), INT(1)) + R,
          "lea edx, [edx+edx*2+1]|add edx, ecx|dec ecx|jns @e|mov eax, edx|ret")
