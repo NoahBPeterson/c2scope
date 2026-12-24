@@ -78,7 +78,7 @@ class Facts:
             return self.guess.get(va) or dict(UNKNOWN, mod=frozenset()), self.busy[va]
         if va in self.part:
             return self.part[va]
-        if deep > 200 or self.ins(va) is None:
+        if deep > 200 or not self.img.insns(va, 240):
             return UNKNOWN, deep
         self.busy[va], first = deep, len(self.open)
         self.met.discard(va)
@@ -104,6 +104,15 @@ class Facts:
         return got, low
 
     def walk(self, va, deep):
+        """one reading of the function at va; its instructions are kept no longer than that (a function's callees and
+        theirs can be thousands)"""
+        keep, self.code = self.code, {}
+        try:
+            return self._walk(va, deep)
+        finally:
+            self.code = keep
+
+    def _walk(self, va, deep):
         n = self.size(va)
         lo, hi = (va, va + n) if n else (va - 0x1000, va + 0x4000)
         # a state: esp and ebp against the entry's esp (None: not known; LOST), registers changed, argument words written,

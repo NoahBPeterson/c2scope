@@ -71,6 +71,7 @@ def base_relocs(pe, rva, size, base):
 
 
 _INSNS = textmemo.table()
+_KEPT = [0]                        # .. how many instructions; no more than 50,000 (some 3 KB each)
 
 
 class Image:
@@ -110,7 +111,12 @@ class Image:
         got = _INSNS.get((id(self), va, n))       # (a callee's code is read again by many questions of one lift)
         if got is None:
             o = self.off(va)
-            got = _INSNS[id(self), va, n] = list(self.md.disasm(self.data[o:o + n], va)) if o is not None else []
+            got = list(self.md.disasm(self.data[o:o + n], va)) if o is not None else []
+            if not _INSNS or _KEPT[0] > 50000:
+                _INSNS.clear()
+                _KEPT[0] = 0
+            _KEPT[0] += len(got)
+            _INSNS[id(self), va, n] = got
         return list(got)
 
 
