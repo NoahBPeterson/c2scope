@@ -311,7 +311,7 @@ def forms(text, lf=None):
     for fn in (struct_copies, constant_members, params_stored, built_values, member_address, in_condition, member_object,
                released, appended, bit_test):
         text = drop_decls(fn(text) or text)
-    return read_again(first_of(wrapped(text, lf)), lf)
+    return read_again(first_of(wrapped(constants_before(plain_source(text), lf), lf)), lf)
 
 
 # --- objects of the frame (il2c_lift.frame_objects, on the body as lift2il's IL gives it: one local per slot) ---
@@ -967,3 +967,47 @@ def bit_test(text):
             return m.group(0)
         return "%sif ((((int)1 << %s) & %s) %s 0)" % (ind, n if copy else by, mask, op)
     return _BITTEST.sub(new, text)
+
+
+_SO = re.compile(r"^( *)\*\(il2c_so(\d+)\*\)\(\(char\*\)\((\w+)\)(?: \+ (\d+))?\) = [^;]*;$")
+_AT = re.compile(r"^\*\([\w ]+\*\)\(\(char\*\)\((?:\(int\)\()?(\w+)\)*(?: \+ (\d+))?\)$")
+
+
+def plain_source(text):
+    """A structure copied through a pointer made for it alone (a rule for dword stores gave it one): the address in the
+    assignment."""
+    for m in list(re.finditer(r"(?m)^ *char\* (op\d+) = (\(char\*\)\(\w+\) \+ \d+);\n( *\*\(il2c_so(\d+)\*\)[^\n]* = "
+                              r"\*\(il2c_so\4\*\))\(\1\);$", text)):
+        if _count(m.group(1), text) == 2:
+            text = text.replace(m.group(0), "%s(%s);" % m.group(3, 2), 1)
+    return text
+
+
+def constants_before(text, lf):
+    """A constant stored behind a structure assignment that the original stores before the copy's last dword: written
+    before the assignment (the scheduler holds a store of a constant back, never ahead of the statements before it)."""
+    if lf is None or "il2c_so" not in text:
+        return text
+    at = {}
+    for k, i in enumerate(lf.ins):
+        m = re.match(r"^\w+ ptr \[(e(?!sp)[a-z]+)(?: \+ (?:0x)?([0-9a-f]+))?\], ", i.op_str)
+        if m and i.mnemonic in ("mov", "movss", "movsd", "fstp", "fst"):
+            at.setdefault(int(m.group(2) or "0", 16), []).append(k)
+    L, k = text.split("\n"), 0
+    while k < len(L):
+        c = _SO.match(L[k])
+        k += 1
+        if not c:
+            continue
+        d, n = int(c.group(4) or 0), 4 * int(c.group(2))
+        last, q, put = at.get(d + n - 4, []), k, k - 1
+        while q < len(L) and _split(L[q]) and _split(L[q])[0] == c.group(1) and not _CALLS.search(L[q]) and not _SO.match(L[q]):
+            s = _AT.match(_split(L[q])[1].strip())
+            o = int(s.group(2) or 0) if s else 0
+            if s and s.group(1) == c.group(3) and _constant_store(L[q], L) and not d - 8 < o < d + n and len(last) == 1 and \
+                    len(at.get(o, ())) == 1 and at[o][0] < last[0] and not re.search(r"\b%d\b" % o, L[k - 1]):
+                L.insert(put, L.pop(q))
+                put += 1
+                k += 1
+            q += 1
+    return "\n".join(L)

@@ -4065,6 +4065,13 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if os.environ.get("L2C_FIRSTPICK", "1") == "1":
         import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
         vs = firstpick.order(vs, lf, va, flags)
+    if objforms.ON and not asc_:                  # the version that goes first, once more: later rules wrote stores anew
+        try:
+            t_ = objforms.forms(vs[0][1], lf)
+        except Exception:
+            t_ = vs[0][1]
+        if t_ not in {x[1] for x in vs}:
+            vs = [(vs[0][0] + "+obj", t_)] + vs
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf
