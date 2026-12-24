@@ -312,6 +312,21 @@ def edx_for_return(img, va):
         return None
     ends, read, code = E
 
+    def tested(a):
+        """Is the instruction there for its flags (`dec edx; je`: cl /O1's switch counts its operand down)?"""
+        seen, todo = set(), list(code[a][1]) if code[a][0].mnemonic in ("dec", "inc", "sub", "add", "and", "or", "xor") else []
+        while todo:
+            q = todo.pop()
+            if q in seen or q not in code:
+                continue
+            seen.add(q)
+            m = code[q][0].mnemonic
+            if m[0] == "j" and m != "jmp" or m.startswith(("set", "cmov")) or m in ("adc", "sbb"):
+                return True
+            if m in ("mov", "lea", "push", "pop", "jmp", "movzx", "movsx"):
+                todo += code[q][1]
+        return False
+
     def own(a):
         i = code[a][0]
         m, ops = i.mnemonic, i.operands
@@ -320,6 +335,8 @@ def edx_for_return(img, va):
         if m in ("mul", "imul") and len(ops) == 1:            # (`mul r; seto cl`: operator new[]'s overflow check)
             return ops[0].size == 4 and not any(x.mnemonic in ("seto", "setno", "jo", "jno") for x in
                                                 img.insns(a + i.size, 0x10)[:4])
+        if tested(a):
+            return False
         return m == "cdq" or m != "pop" and bool(ops) and ops[0].type == 1 and img.md.reg_name(ops[0].reg) == "edx"
 
     def passed(a):

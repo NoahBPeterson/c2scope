@@ -3877,12 +3877,14 @@ def check_regs(img, va, lf, text):
     callee defined in the unit as a static function is all right: cl gives that one the registers itself."""
     if not hasattr(img, "insns") or not getattr(lf, "ins", None):
         return
-    if re.search(r"(?m)^static [^\n;]*\bFUN_%08x\(" % va, text):
-        return                                    # (a static function and a caller for it: cl's choice again)
-    m = re.search(r"(?m)^\s+[\w ]+[ *]v_a(e[abcd]x|esi|edi|ebp);$", text)
+    # (a static function and a caller for it: cl's choice again)
+    own = not re.search(r"(?m)^static [^\n;]*\bFUN_%08x\(" % va, text)
+    m = own and re.search(r"(?m)^\s+[\w ]+[ *]v_a(e[abcd]x|esi|edi|ebp);$", text)
     if m:
         raise Unsupported(OWN_REGS + "it is given a value in %s" % m[1])
-    r, words, pop = taken(img, va)
+    r, words, pop = taken(img, va) if own else (frozenset(), None, None)
+    if r - {"ecx", "edx"}:
+        raise Unsupported(OWN_REGS + "it is given a value in %s" % " and ".join(sorted(r - {"ecx", "edx"})))
     if r and r <= {"ecx", "edx"} and words and pop == 0 and re.search(
             r"(?m)^(?:extern \"C\" )?[^\n;]*(__fastcall|__thiscall) FUN_%08x\(char\* self, int \w+, \w[^\n;]*\)$" % va, text):
         raise Unsupported(OWN_REGS + "it is given a value in %s and leaves its stack arguments to the caller" % " and ".join(sorted(r)))
@@ -6536,7 +6538,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
     if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)):
-        raise Unsupported("a float in an xmm register of a static function (no declaration says so)")
+        raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")
     il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
