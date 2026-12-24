@@ -469,12 +469,15 @@ def bound(u):
 
 
 RULES = (loaded, cursor, _tree(again), predicate, _tree(shifts), _tree(maxs), _tree(tests), _tree(bound))
+# in the first answer: rules that lost no match on 1,198 solved and 1,658 other functions. The rest are guesses about the
+# source (each right in some functions and wrong in others), so they are in a version of their own (il2c_lift "regs-expr")
+SURE = (RULES[2],) + RULES[4:7]
 
 
-def source(text):
-    """Every rule in turn: the new text, or None when none applies."""
+def source(text, rules=RULES):
+    """The rules in turn: the new text, or None when none applies."""
     out = text
-    for f in RULES:
+    for f in rules:
         try:
             x = f(out)
             if x and f is predicate:                     # (a sort_heap: the end pointer itself goes down)
