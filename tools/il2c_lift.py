@@ -1875,6 +1875,13 @@ def frame_objects(body, lf):
                                            not re.search(r"\bFUN_\w+\(", l) for l in us):
             esc.discard(N)
             lf.aggregates -= {a for a in lf.aggregates if a[0] == -N}
+    for N in sorted(esc, reverse=True) if os.environ.get("L2C_DEADSLOTS", "1") == "1" else ():
+        # read before anything sets it or gets its address (`p = o.ptr; if (!p) p = o.room;` after a method of o): a member
+        l = next((l for l in code_.split("\n") if re.search(r"\bv_l%d\b" % N, l)), "")
+        if wid[N] == 4 and any(x > N for x in esc) and re.match(r"^\s+t\d+ = \((?:int|float)\)\(v_l%d\);$" % N, l) and not any(
+                a[0] == -N and a[1] > 4 for a in lf.aggregates):
+            esc.discard(N)
+            dead = {**dead, N: 1}
     # its address with a variable added, and the next slot named by itself (or itself so used): an array of at least the
     # two (`float next[2]; .. next[i] = x; .. if (next[0] < next[1])`; an unrolled loop's `a[i]`, `a[i + 1]`, `a[i + 2]`)
     var, walk, into, held = set(), set(), {}, 0
@@ -1971,6 +1978,12 @@ def frame_objects(body, lf):
             copied[N] = int(c.group(1))
             esc.discard(N)
             lf.aggregates -= {a for a in lf.aggregates if a[0] == -N}
+    src = {}                                                  # {slot: (base, offset) its one store copies}
+    ld = dict(re.findall(r"(?m)^\s+(t\d+) = \(int\)\(\*\(int\*\)(\(\(char\*\)\(t\d+\)(?: \+ \d+)?\))\);$", code_))
+    for M, v in re.findall(r"(?m)^\s+v_l(\d+) = \(int\)\((t\d+)\);$", code_):
+        q = re.match(r"^\(\(char\*\)\((t\d+)\)(?: \+ (\d+))?\)$", ld.get(v, ""))
+        if q and wr.get(int(M)) == 1:
+            src[int(M)] = (q.group(1), int(q.group(2) or 0))
     starts = sorted(esc | set(dies), reverse=True)
     named = sorted(set(decl) | {-o for o in lf.frame_offsets() if o < 0}, reverse=True)
     for q, N in enumerate(starts):
@@ -2021,6 +2034,11 @@ def frame_objects(body, lf):
             st = lambda M: [k for k, l in enumerate(ls_) if re.match(r"^\s+v_l%d = " % M, l)]
             M = N - 4
             while M in members and decl[M] == "float" and any(0 < abs(x - y) <= 4 for x in st(M) for y in st(M + 4)):
+                end, M = min(end, M - 4), M - 4
+        if N in esc and os.environ.get("L2C_DEADSLOTS", "1") == "1":
+            # its words copied from as many next to each other somewhere else (`o = p->o;`): one object
+            M = N - 4
+            while M in members and src.get(N) and (src.get(M) or (0, 0)) == (src[N][0], src[N][1] + N - M) and wid[M] == 4:
                 end, M = min(end, M - 4), M - 4
         sure = [M for M in members if (wr[M] and not rd[M]) or (rd[M] and not wr[M]) or M in dead or M in copied]
         if sure:
@@ -5723,6 +5741,23 @@ def nest_getters(text, vas, virt=True):
                 ln = re.sub(r"\(unsigned int\)\(%s\)" % tn, "(unsigned int)(%s)" % expr, ln, 1)
                 lhs = re.match(r"^\s+(\w+) = ", lines[j])
                 if ln != lines[j] and not (lhs and lhs.group(1) == tn):
+                    # memory read between the two (`x = p->x; f(x, g())`): after the call, so an argument left of it
+                    gone = []
+                    for q in range(j - 1, k, -1) if os.environ.get("L2C_NESTLOADS", "1") == "1" else ():
+                        d = re.match(r"^\s+(t\d+) = (.*);$", lines[q] or "")
+                        if not d or "*(" not in d.group(2):
+                            continue
+                        v = r"\b%s\b" % d.group(1)
+                        if len(re.findall(v, body)) - len(re.findall(r"(?m)^\s+[\w ]+\*? %s;$" % d.group(1), body)) != 2 or \
+                                not re.search(v, ln) or re.search(v, ln).start() > ln.index(expr):
+                            gone = None
+                            break
+                        ln = re.sub(v, lambda _m: "(%s)" % d.group(2), ln)
+                        gone.append(q)
+                    if gone is None:
+                        break
+                    for q in gone:
+                        lines[q] = None
                     lines[j] = ln
                     lines[k] = None
                 break
