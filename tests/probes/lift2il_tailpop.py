@@ -27,3 +27,17 @@ _self.img = _Img(bytes(_code), 0x1000)
 _pop = _self.callee_pop
 check("lift2il callee_pop: `ret 8` -> 8, `ret` -> 0, a tail jump to `ret 8` -> 8, a jump to itself -> None",
       (_pop(0x1000), _pop(0x1010), _pop(0x1020), _pop(0x1030)), (8, 0, 8, None))
+# what an import pops: the C runtime's functions and a C++ name that says __cdecl nothing (Spore 0095c420, ceil)
+import callees as _ce
+_im = type("I", (), {})()
+_im.pe, _im._iat = object(), {1: "ceil", 2: "ceil", 3: "?f@@YAXH@Z", 4: "?f@@YGXH@Z", 5: "Sleep", 6: "_CxxThrowException"}
+_im._iat_dll = {1: "MSVCR80.dll", 2: "other.dll", 3: "other.dll", 4: "other.dll", 5: "KERNEL32.dll", 6: "MSVCR80.dll"}
+check("callees import_pop: 0 for the C runtime's and for a name with __cdecl in it, else what the SDK says, or None",
+      [_ce.import_pop(_im, _a) for _a in (1, 2, 3, 4, 5, 6, 7)], [0, None, 0, None, 4, 8, None])
+# a slot an unwind funclet reads: its stores stay where the function reads the slot too (Spore 0071ac50, 007cc7f0)
+_self.eh_kept = ["I 1 OPASSIGN 0 0 | _l16:1004 <- t1:1004", "I 2 OPASSIGN 0 0 | _l20:1004 <- t1:1004",
+                 "I 3 OPASSIGN 0 0 | _a4:1004 <- t1:1004"]
+_self.lines = _self.eh_kept + ["I 4 OPASSIGN 0 0 | _l24:1004 <- _l20:1004", "I 5 OPRET 0 0 |  <- [_a4:1004+8]:1004"]
+_self.eh_unread()
+check("lift2il eh_unread: only the stores to a slot nothing in the function reads go",
+      [_l.split()[1] for _l in _self.lines], ["2", "3", "4", "5"])

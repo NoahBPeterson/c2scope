@@ -467,6 +467,15 @@ extern "C" void __cdecl C(int*p,int a,int b){ p[48]=E(p[0])+E(a); }
 NI float E(float*q){ return q[1]-q[2]; }
 extern "C" void __cdecl C(float*p,int a,int b){ if(E(p+16)>0) ((int*)p)[48]=a; else ((int*)p)[48]=b; }
 """),
+    ("stdcall through pointers in a frame over a page", """
+NI int __stdcall E(int*q,int x,int y){ q[1]=x-y; return q[0]+y; } int (__stdcall*volatile tE)(int*,int,int)=E;
+extern "C" void __cdecl C(int*p,int a,int b){ int t[1100]; t[0]=a; t[1]=0; tE(t,b,3); p[48]=t[1]; tE(p+49,t[0],p[2]);}
+"""),
+    ("callee in a frame over a page, called inside another call's arguments", """
+NI int F(int*q,float x){ return q[3]+(int)x; } NI int E(int x,int y,int z){ int t[1100]; for(int i=0;i<16;i++) t[i]=i*x;
+int r=F(t,3); if(r>y) r+=z; return r-t[y&15]; }
+extern "C" void __cdecl C(float*p,int a,int b){ ((int*)p)[48]=F((int*)p+E(a&3,b,1)%4,p[16]); ((int*)p)[49]=E(b,a,7);}
+"""),
 ]
 
 KNOWN = {              # name -> (why, what it fails with: as liftcalls.KNOWN). Some fail at some flags only.

@@ -92,16 +92,23 @@ def imports(img):
         return {}
     if not hasattr(img, "_iat"):
         import pefile
-        img._iat = {}
+        img._iat, img._iat_dll = {}, {}
         try:
             pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
             for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
                 for imp in e.imports:
                     if imp.name:
                         img._iat[imp.address] = imp.name.decode()
+                        img._iat_dll[imp.address] = (e.dll or b"").decode()
         except Exception:
             pass
     return img._iat
+
+
+def import_dll(img, addr):
+    """The name of the DLL the import slot at addr is filled from, "" when it is none"""
+    imports(img)
+    return getattr(img, "_iat_dll", {}).get(addr, "")
 
 
 def import_thunk(img, va):

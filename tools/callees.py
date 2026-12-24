@@ -150,6 +150,8 @@ def table(img):
 
 
 _POPS = None
+CRT_DLL = re.compile(r"(?i)msvcr(?:t|\d+)d?\.dll$")
+CDECL = re.compile(r"\?.*@@Y[AB]")                    # (`?f@@YAXH@Z`, a free __cdecl function)
 
 
 def api_pops():
@@ -177,7 +179,16 @@ def import_name(img, addr):
 def import_pop(img, addr):
     """The bytes the imported function whose slot is at addr pops, or None"""
     n = import_name(img, addr)
-    return api_pops().get(n) if n else None
+    if not n:
+        return None
+    if n == "_CxxThrowException":
+        return 8                                       # (the runtime's one __stdcall function code calls)
+    if n in api_pops():
+        return api_pops()[n]
+    import crtfp
+    if CRT_DLL.match(crtfp.import_dll(img, addr)) and n[0] != "?" or CDECL.match(n):
+        return 0                                       # the C runtime's own functions, a C++ name that says __cdecl
+    return None
 
 
 def this_vote(img, key):

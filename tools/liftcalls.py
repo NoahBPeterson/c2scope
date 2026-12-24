@@ -76,13 +76,15 @@ def lines(s):
     return [x.strip() for x in s.split("|") if x.strip()]
 
 
-def case(name, c, e="ret", f=None, frame=True, ret=None):
-    """c, e, f: the functions' code; frame: c gets the standard entry (esi = p) and exit; ret: what the caller itself
+def case(name, c, e="ret", f=None, h=None, frame=True, ret=None):
+    """c, e, f, h: the functions' code; frame: c gets the standard entry (esi = p) and exit; ret: what the caller itself
     returns ("i1", "i2", "i4", "i8", "f8"), compared as well"""
     assert name not in CASES, name
     CASES[name] = {"c": lines(IN + "|" + c + "|" + UP) if frame else lines(c), "e": lines(e)}
     if f:
         CASES[name]["f"] = lines(f)
+    if h:
+        CASES[name]["h"] = lines(h)
     GROUP[name], RETS[name] = _G[0], ret
 
 
@@ -619,6 +621,29 @@ def programs():
          "push edi|mov eax, esi|mov edi, [esi+4]|call @e|pop edi",
          "test edi, edi|push esi|mov esi, eax|je L1|mov [esi+192], edi|push esi|call @f|add esp, 4|L1:|pop esi|ret",
          "mov ecx, [esp+4]|mov eax, [ecx+8]|mov [ecx+196], eax|ret")
+    case("a stdcall and a cdecl through pointers, one after the other",
+         "mov eax, @pe|push 6|push [esi]|call eax|mov [esi+192], eax|mov eax, @pf|push 8|push [esi+4]|call eax|add esp, 8|mov [esi+196], eax",
+         "mov eax, [esp+4]|imul eax, [esp+8]|ret 8", "mov eax, [esp+4]|lea eax, [eax+eax*2]|sub eax, [esp+8]|ret")
+    case("cdecl through pointers, results pushed for the next, one cleanup",
+         "push edi|mov edi, @pf|lea eax, [esi+200]|push eax|push [esi+4]|call edi|push [esi]|call dword ptr @pe|lea edx, [esi+192]|push edx|push eax|call edi|add esp, 20|mov [esi+196], eax|pop edi",
+         "mov eax, [esp+4]|add eax, 5|ret", "mov eax, [esp+4]|mov ecx, [esp+8]|mov [ecx], eax|neg eax|ret")
+    case("cdecl through a pointer inside another call's arguments, ecx left over",
+         "mov eax, @pe|push edi|mov [esi+204], eax|lea edi, [esi+200]|mov ecx, [esi+4]|mov edx, [edi+4]|push [esi+8]|push [esi]|mov [esi+200], ecx|call edx|add esp, 4|push eax|lea ecx, [esi+192]|call @f|pop edi",
+         "mov eax, [esp+4]|lea eax, [eax+eax*2]|ret", "mov eax, [esp+4]|sub eax, [esp+8]|mov [ecx], eax|ret 8")
+    case("a getter and a method inside a cdecl call's arguments, one cleanup",
+         "mov eax, @pf|mov [esi+200], eax|lea eax, [esi+200]|mov [esi], eax|push 0|push -1|lea ecx, [esi+4]|call @e|mov edx, [esi]|push eax|mov eax, [edx]|push 1|push 7|mov ecx, esi|call eax|push eax|call @h|add esp, 16|mov [esi+192], eax",
+         "push esi|mov esi, ecx|push 1|push 2|push 3|push 4|call dword ptr @ph|add esp, 16|mov eax, [esi+4]|pop esi|ret",
+         "mov eax, [ecx+8]|add eax, [esp+4]|sub eax, [esp+8]|ret 8",
+         "mov eax, [esp+4]|sub eax, [esp+8]|sub eax, [esp+12]|sub eax, [esp+16]|ret")
+    case("a cleanup of a dword less, a float stored over it for the next call",
+         "push 1|push [esi]|call @e|push 2|push [esi+4]|mov [esi+192], eax|call @e|fld dword ptr [esi+64]|add esp, 12|fstp dword ptr [esp]|push [esi+8]|call @f|fstp dword ptr [esi+196]|add esp, 8",
+         "mov eax, [esp+4]|imul eax, [esp+8]|ret",
+         "push ebp|mov ebp, esp|sub esp, 8|lea eax, [ebp-4]|push eax|call dword ptr @ph|add esp, 4|fild dword ptr [ebp+8]|fadd dword ptr [ebp+12]|mov esp, ebp|pop ebp|ret",
+         "mov eax, [esp+4]|mov dword ptr [eax], 3|ret")
+    case("ecx and edx pushed on by the callee, a float over a pushed ecx first",
+         "fld dword ptr [esi+64]|push 9|push ecx|mov edx, [esi+4]|mov ecx, [esi]|fstp dword ptr [esp]|call @e|add esp, 8|mov [esi+192], eax",
+         "fld dword ptr [esp+4]|sub esp, 32|push ebx|mov ebx, [esp+44]|push esi|push edi|push 0|push 512|lea eax, [esp+20]|push eax|push ecx|fstp dword ptr [esp]|push ecx|push edx|call @f|add esp, 24|add eax, ebx|pop edi|pop esi|pop ebx|add esp, 32|ret",
+         "mov eax, [esp+12]|add eax, [esp+4]|lea eax, [eax+eax*2]|sub eax, [esp+8]|add eax, [esp+20]|sub eax, [esp+24]|mov ecx, [esp+16]|mov [ecx], eax|ret")
 
 
 UNITS = {}                                             # name -> (C++ text, flags): the cases cl compiles (callcases.py)
@@ -673,13 +698,16 @@ def source(names):
         out.append("// %s" % k)
         out += ['extern "C" void %s();' % fn(n, r) for r in CASES[k]]
         out.append('extern "C" { int g%04d = 0; void (*pe%04d)() = %s; }' % (n, n, fn(n, "e")))
+        for r in "fh":                                     # (@pf, @ph: as @pe, for the case that calls through it)
+            if any(re.search(r"@p%s\b" % r, l) for b in CASES[k].values() for l in b):
+                out.append('extern "C" { void (*p%s%04d)() = %s; }' % (r, n, fn(n, r)))
         for r, body in CASES[k].items():
             out.append('extern "C" __declspec(naked) void %s() { __asm {' % fn(n, r))
             for l in body:
-                l = re.sub(r"@pe\b", "[pe%04d]" % n, l)
+                l = re.sub(r"@p([efh])\b", lambda m: "[p%s%04d]" % (m[1], n), l)
                 l = re.sub(r"dword ptr @g\b", "dword ptr [g%04d]" % n, l)
                 l = re.sub(r"@g\b", "offset g%04d" % n, l)
-                l = re.sub(r"@([ef])\b", lambda m: fn(n, m[1]), l)
+                l = re.sub(r"@([efh])\b", lambda m: fn(n, m[1]), l)
                 out.append("    " + l)
             out.append("} }")
     return "\n".join(out) + "\n"
