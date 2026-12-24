@@ -5,7 +5,7 @@ import os as _os, re as _re, subprocess as _sp, sys as _sys
 import liftforms as _lf
 
 
-REGS = r"^args in (eax|ecx|esi|eax ecx|ecx edx|ebx)( \+ 1 on the stack, the call(ee|er) cleans)?$|^edx forwarded alone|^eax forwarded"
+REGS = r"^args in (eax|ecx|esi|eax ecx|ecx edx|ebx)( \+ 1 on the stack, the call(ee|er) cleans)?$|^edx forwarded alone|^eax forwarded|^esi read, then forwarded$"
 
 
 def _lcrun(*a):

@@ -1286,7 +1286,7 @@ def cpp_runs(img, todo):
 def cpp(names, jobs, d):
     """The cases through the whole lifter. -> {"case / role": (verdict, why)}: right / wrong / refused (no C++) / cl error"""
     from concurrent.futures import ProcessPoolExecutor
-    import il2c_lift
+    import il2c_lift, regcallee
     py = liftforms.check_python()
     if not py:
         sys.exit("liftcalls: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
@@ -1307,6 +1307,9 @@ def cpp(names, jobs, d):
                 q = err.find(il2c_lift.OWN_REGS)             # (the writer's own word that it cannot say the convention)
                 out[sym] = ("no C++", err[q:]) if q >= 0 else ("refused", err)
                 continue
+            q = text.find(regcallee.STANDIN[:20])
+            if q >= 0:                                       # (a static callee's stand-in that says itself what it lacks)
+                own.setdefault(sym, text[q:text.index("*/", q) + 2])
             at["u%04d" % n] = sym
             files.append(os.path.join(d, "u%04d.cpp" % n))
             open(files[-1], "w").write(text)
