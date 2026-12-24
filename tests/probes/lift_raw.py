@@ -52,3 +52,9 @@ check("lift2il: an 80-bit x87 value in memory is refused", _raw(5, _1000="db6c24
 # fild dword [esp+4]; fmul dword [esp+8]; jmp __ftol2 (push ebp; mov ebp, esp; sub esp, 0x20; and esp, -16; fld st0; fst [esp+18]; fistp qword [esp+10]; ..)
 _t = _raw(13, _1000="db442404 d84c2408 e9f3000000", _1100="55 8bec 83ec20 83e4f0 d9c0 d9542418 df7c2410 df6c2410 8b542418 8b442410 85c0 743c dee9 85d2 791e c9 c3")
 check("lift2il: a tail jump to _ftol returns the int", _t[-1] if isinstance(_t, list) else _t, "OPRET  <- t3:1004")
+# sub esp, 16; mov [esp], 7; mov eax, [esp+20]; push 0; push eax (three times); call 1100; mov edx, eax; add esp, 16; mov eax, [esp]; ..
+# 1100: push esi; mov esi, [esp+8]; push 5; push 3; call [1800]; mov ecx, [esp+24]; push eax; call [1804]; ..: the slot is the fourth
+# argument or the fifth, by which of the two calls takes the 5 off
+_t = _raw(0x26, _1000="83ec10 c7042407000000 8b442414 6a00 50 50 50 e8e8000000 8bd0 83c410 8b0424 03c2 83c410 c3",
+          _1100="56 8b742408 6a05 6a03 ff1500180000 8b4c2418 50 ff1504180000 03c6 5e c3")
+check("lift2il: a callee that may read four or five arguments gets what its caller takes off", len([x for x in _t if x.startswith("OPARG")]), 4)

@@ -87,7 +87,7 @@ class Seg(dict):
     """the bytes one side stored outside the frame between two events; fl: those that are part of a float (its address, size)"""
     def __init__(s): s.fl={}
 class Mem:
-    def __init__(s,img,seed): s.img,s.seed,s.g,s.w=img,seed,0,{}; s.wild=False; s.fr={}; s.fl={}; s.log=Seg(); s.c={}; s.dead=set(); s.built={}   # dead: frame bytes a call wrote over (the code's side)
+    def __init__(s,img,seed): s.img,s.seed,s.g,s.w=img,seed,0,{}; s.wild=False; s.fr={}; s.fl={}; s.log=Seg(); s.c={}; s.dead=set(); s.left={}; s.built={}   # dead: frame bytes a call wrote over (the code's side)
     def base(s,a,g):
         if a<0x1000: return 0x31000000+(mix(s.seed,a)%0x100000&~3)
         ro=s.img.dword(a)
@@ -124,6 +124,8 @@ class Mem:
             if flt: s.fl[t]=s.log.fl[t]=(a,len(b))
             else: s.fl.pop(t,None); s.log.fl.pop(t,None)
     def segment(s): x=s.log; s.log=Seg(); return x
+    def given(s,regs,sp,stack):  # what a call is given: not a frame address an earlier call left in the padding of an object by value (left: the IL's run asks)
+        q=regs+[z for j,z in enumerate(stack) if sp+4*j not in s.dead]; s.left[s.g]=set(stack)-set(q); return q
     def poke(s,a):  # what a callee given a frame address stores there
         for k,x in enumerate(struct.pack('<I',val(s.seed,a,s.g,9))): s.w[(a+k)&M32]=(x,s.g); s.dead.discard((a+k)&M32)
 IMGO=None
@@ -735,13 +737,13 @@ class Run:
                         elif ty is None and th: ty=s.il.ehtypes[-1]
                         if th or ty not in(None,'-'):
                             for (y,w,_) in args:
-                                if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
+                                if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI and (w&M32) not in s.m.left.get(s.m.g,()): s.m.poke(w&M32)
                             pc=s.raised(ty)
                             if pc is None: return
                             continue
                     if x['a'] in s.throws or x['a'] in s.noret: raise Stop()                # (_CxxThrowException does not come back)
                     for (y,w,_) in args:
-                        if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
+                        if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI and (w&M32) not in s.m.left.get(s.m.g,()): s.m.poke(w&M32)
                     a,d,fl=result(s.seed,s.m.g)
                     if x['d']:
                         dt=x['d'][0].rsplit(':',1)[1]; k,sz,_=TY[dt]
@@ -1062,7 +1064,12 @@ class Asm:
                     pc=nx; continue
                 if lines is None: raise Wrong('call','the IL has no call at %x'%(key or a))
                 if not lines and key in il.x87call:                     # (the library's sqrt(st0) and its like, an import here)
-                    b=il.x87call[key]+b'\x90'; uc.mem_write(TR+0x200,b); q,s.quiet=s.quiet,True
+                    b=il.x87call[key]; t=uc.reg_read(UC_X86_REG_FPSW)>>11&7; st=[uc.reg_read(UC_X86_REG_FP0+(t+k&7)) for k in(0,1)]
+                    if b in(X87CALL['sin'],X87CALL['cos'],X87CALL['tan']) and st[0][1]&0x7fff>=16383+63: raise Stop()      # (out of fsin's range)
+                    if b==X87CALL['pow'] and (st[1][1]&0x8000 or not st[1][0]):       # x <= 0: no logarithm
+                        if st[1][0] or st[0][1]&0x8000 or not st[0][0]: raise Stop()
+                        b=b'\xdd\xd8'                               # 0 to a positive power: x itself
+                    b+=b'\x90'; uc.mem_write(TR+0x200,b); q,s.quiet=s.quiet,True
                     try: uc.emu_start(TR+0x200,TR+0x200+len(b)-1)
                     except UcError: raise NotJudged('a runtime helper fails')
                     finally: s.quiet=q
@@ -1090,14 +1097,14 @@ class Asm:
                     elif ty is None and th: ty=il.ehtypes[-1]
                     if th or ty not in(None,'-'):
                         mem.g+=1
-                        for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if isinstance(z,int)]+[z for j,z in enumerate(stack) if sp+4*j not in mem.dead]:
+                        for q in mem.given(([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if isinstance(z,int)],sp,stack):
                             if FLO<=q<FHI: mem.poke(q)
                         pc=s.raised(ty,seed,il)
                         if pc is None: return
                         continue
                 if key in o.get('throws',()) or key in o.get('noret',()): raise Stop()
                 mem.g+=1
-                for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if isinstance(z,int)]+[z for j,z in enumerate(stack) if sp+4*j not in mem.dead]:
+                for q in mem.given(([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if isinstance(z,int)],sp,stack):
                     if FLO<=q<FHI: mem.poke(q)
                 ra,rd,rf=result(seed,mem.g); info=i[4] if i and len(i)>4 else None
                 if info and info[0] and info[0]!=4*w: raise Wrong('argument count' if not tail else 'thunk argument','the callee at %x takes %d stack bytes, the IL passes %d (call at %x)'%(tg,info[0],4*w,a if not tail else key))
@@ -1443,6 +1450,7 @@ def check(o,asm,seeds=SEEDS):
             try: asm.run(o,il,seed,wrap(mk(),True),m1); da=True
             except Stop: asm.unbuilt(o,il)
             ea=asm.ev
+            m2.left=m1.left
             r=Run(il,seed,mk(),m2); r.throws=o.get('throws',()); r.noret=o.get('noret',()); r.regs0=regs0(seed); m2.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))})
             err=None
             try: r.go(); di=True

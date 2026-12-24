@@ -190,7 +190,7 @@ VOID_RET = os.environ.get("L2C_VOIDRET", "")         # Lifter.leftover_eax ("0":
 
 class Lifter:
     # what is known of the functions this one calls, by address
-    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_callee_named", "_no_stack_args", "_callee_this",
+    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_reads_guess", "_callee_named", "_no_stack_args", "_callee_this",
                   "_callee_reads_arg", "_custom_regs", "_is_ftol", "_dvrm_kind")
 
     @staticmethod
@@ -2279,6 +2279,20 @@ class Lifter:
             q += 1
         return None
 
+    def reads_at(self, k):
+        """callee_reads of the function the call k names. Where an inner call through a pointer left its depth a guess
+        (`push 0; push 0; call [m1]; mov ecx, [esp+20h]; push eax; call [m2]`: 8 and 4 bytes, or 4 and 8, so the slot is
+        the fifth or the fourth argument), no more than the caller takes off right after a callee that pops nothing."""
+        va = self.ins[k].operands[0].imm & 0xFFFFFFFF
+        reads, whole = self.callee_reads(va)
+        if va in self.__dict__.get("_reads_guess", ()) and self.callee_pop(va) == 0:
+            for x in self.ins[k + 1:k + 12]:
+                if x.mnemonic in ("push", "pop", "call", "ret") or x.mnemonic[0] == "j":
+                    break
+                if x.mnemonic == "add" and x.op_str.startswith("esp, ") and x.operands[1].type == X.X86_OP_IMM:
+                    return min(reads, x.operands[1].imm), whole
+        return reads, whole
+
     def callee_reads(self, va, limit=0x800, deep=3):
         """(bytes of stack arguments the function at va is seen to read, whether the whole body was followed)."""
         if self.inside(va):
@@ -2345,6 +2359,7 @@ class Lifter:
                     p = self.callee_pop(t.imm & 0xFFFFFFFF) if t.type == X.X86_OP_IMM else None
                     if p is None and esp > -(1 << 19):
                         p = self.unknown_pop(ins, idx, n, esp)
+                        self.__dict__.setdefault("_reads_guess", {})[va] = True
                     if p is None:
                         whole = False
                         if ebp is None:
@@ -2414,7 +2429,7 @@ class Lifter:
             return min(N, P)
         if P <= 0:
             return P
-        reads, whole = self.callee_reads(op.imm & 0xFFFFFFFF) if op.type == X.X86_OP_IMM else (0, False)
+        reads, whole = self.reads_at(k) if op.type == X.X86_OP_IMM else (0, False)
         pro, B, calls, unk = getattr(self, "pro", set()), 0, 0, False
         if N == 0 and whole and 0 < reads < P and self.slot_reused(k, P):
             return reads
@@ -2495,7 +2510,7 @@ class Lifter:
         op = self.ins[k].operands[0]
         if self.pop_of(k) != 0:
             return n
-        reads = min(self.callee_reads(op.imm & 0xFFFFFFFF)[0], P) if op.type == X.X86_OP_IMM else 0
+        reads = min(self.reads_at(k)[0], P) if op.type == X.X86_OP_IMM else 0
         n, at, new, copy = max(n, reads), 0, set(), {}
         for q in range(k + 1, len(self.ins)):
             i = self.ins[q]
@@ -5238,7 +5253,7 @@ class Lifter:
                                 self.flow_bad.append("%x pops %d, %d written" % (i.address, pop_, self.taken))
                         if not self.od_ret and ops[0].type == X.X86_OP_IMM and self.callee_pop(ops[0].imm & 0xFFFFFFFF) == 0:
                             # (`push y; push x; call f; mov [esp], eax; call g`: the slots of f's arguments are g's)
-                            rd_ = self.callee_reads(ops[0].imm & 0xFFFFFFFF)[0]
+                            rd_ = self.reads_at(k)[0]
                             if rd_ > (top - esp if top is not None else 0):
                                 self.flow_bad.append("%x reads %d bytes of arguments" % (i.address, rd_))
                         toks = []
