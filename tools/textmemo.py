@@ -14,21 +14,27 @@ function, so a worker does not grow.
 
 (The patterns those rules build are kept by textre.py.)
 """
+import contextlib
 import functools
 
 _CACHES = []
+WORK = [0]                        # work(): the units done since the program began
+RATE = 1000000                    # units a second (see spent)
 
 
 def memo(fn):
     """fn, computed once per arguments (hashable) until clear(). An exception is kept as well."""
     kept = {}
     _CACHES.append(kept)
+    done = WORK
 
     @functools.wraps(fn)
     def run(*args, **kw):
         key = args if not kw else args + (run, *sorted(kw.items()))
         got = kept.get(key)
         if got is None:
+            if args and type(args[0]) is str:
+                done[0] += len(args[0])
             try:
                 got = (fn(*args, **kw), None)
             except Exception as ex:
@@ -63,11 +69,35 @@ def clear():
         kept.clear()
 
 
-_AT = [None]
+def work(n):
+    """n units of work done. A rule under memo counts the length of its text, each time it runs; a loop that is long for
+    a short text, or works on something else than a text, says so itself."""
+    WORK[0] += n
+
+
+def spent():
+    """The work done so far, in seconds of the machine RATE was measured on. What the lifter leaves out of a function
+    that takes long is decided by this and not by the clock: the same function gets the same versions on a busy machine
+    and on an idle one. Only differences mean something."""
+    return WORK[0] / RATE
+
+
+@contextlib.contextmanager
+def apart():
+    """Another function's lift inside this one's, done once for all its callers (regcallee): its work does not count,
+    or what the caller gets would depend on what the process lifted before."""
+    keep, _HELD[0] = (WORK[0], _HELD[0]), True
+    try:
+        yield
+    finally:
+        WORK[0], _HELD[0] = keep
+
+
+_AT, _HELD = [None], [False]
 
 
 def begin(what):
     """The function being lifted; another one than the last empties the caches."""
-    if _AT[0] != what:
+    if _AT[0] != what and not _HELD[0]:
         _AT[0] = what
         clear()

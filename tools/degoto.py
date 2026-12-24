@@ -19,7 +19,7 @@ of preference (the caller compiles them and keeps the first that matches), `shap
 
 usage: degoto.py FILE.cpp [--all]      the first variant (--all: every variant), and the shapes
 """
-import collections, copy, os, sys, time
+import collections, copy, os, sys
 import textre as re
 
 import textmemo
@@ -1870,6 +1870,7 @@ def _drop_tail_continue(b):
             break
 
 
+STEP = 100                        # textmemo.work: a step of the rules, per line
 _KEPT = textmemo.table()          # run_strategy: (lines, void, rules, options the rules read) -> the tree, or its Fail
 _FORMS = ("addr", "ends", "swap", "tidy", "search", "until")     # options only run_strategy's last part reads
 
@@ -1903,7 +1904,8 @@ def _goto_free1(body_lines, void, rules, opts, limit):
         steps += 1
         if steps > limit:
             raise Fail("no progress")
-        if opts.get("until") and time.process_time() > opts["until"]:
+        textmemo.work(STEP * len(body_lines))
+        if opts.get("until") and textmemo.spent() > opts["until"]:
             raise Fail("took too long")
         for r in rules:
             if RULES[r](t, opts):
@@ -2053,12 +2055,12 @@ def variants(text, strategies=None):
     if given is None and ADDR[0]:                  # the code's own order of the arms, and its last return last
         strategies = [(n + "+addr", r, dict(o, addr=True)) for n, r, o in strategies if o.get("tidy")] + [
             ("ends-" + n, r, dict(o, addr=True, ends=True, tidy=True)) for n, r, o in STRATEGIES if n in ("natural", "tails")]
-    t0, cap = time.process_time(), float(os.environ.get("L2C_DEGOTO_SECS", "15"))
+    t0, cap = textmemo.spent(), float(os.environ.get("L2C_DEGOTO_SECS", "15"))
     for name, rules, opts in strategies:
-        if time.process_time() - t0 > (cap if out else 2 * cap):    # thousands of bytes: the forms found so far
+        if textmemo.spent() - t0 > (cap if out else 2 * cap):    # thousands of bytes: the forms found so far
             why.append("%s: took too long" % name)
             break
-        if opts.get("join") and time.process_time() - t0 > cap / 3:     # (the joined forms only where the others were quick:
+        if opts.get("join") and textmemo.spent() - t0 > cap / 3:     # (the joined forms only where the others were quick:
             why.append("%s: no time" % name)                          # they doubled the lifts lbench cut off at 60 seconds)
             continue
         opts = dict(opts, until=t0 + 2 * cap)

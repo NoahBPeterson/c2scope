@@ -13,7 +13,7 @@ il2c.Emitter writes the body; this module supplies what il2c otherwise reads fro
     `__stdcall` with `ret N`, else `__cdecl`; int when some ret returns eax, else void.
 il2c.py itself is not changed.
 """
-import collections, json, os, struct, sys, time
+import collections, json, os, struct, sys
 import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -3560,8 +3560,9 @@ _SOFAR = [None]                  # (va, the versions finished so far, goto shape
 
 
 def _late(limit=15):
-    """Did this function's first lifts already take long? Then no further readings: lbench gives a lift 60 seconds."""
-    return bool(_T0[0]) and time.time() - _T0[0] > limit
+    """Did this function already take much work (textmemo.spent: seconds, but counted, not measured)? Then no further
+    readings: lbench gives a lift 60 seconds."""
+    return bool(_T0[0]) and textmemo.spent() - _T0[0] > limit
 
 
 def _wider(bases, done, fold_, skip):
@@ -3577,7 +3578,7 @@ def _wider(bases, done, fold_, skip):
             have.add(t)
             out.append((n, t))
     for name, t in bases[skip:skip + int(os.environ.get("L2C_WIDE", "24"))]:
-        if time.time() - _T0[0] > 25:             # (lbench gives a lift 60 seconds)
+        if _late(25):                             # (lbench gives a lift 60 seconds)
             break
         for tag, fn in (("+sink", sinkstep.sink), ("+callin", lambda t_: sinkstep.sink_all(t_, plain=True, calls=True)),
                         ("+gread", callfold.globals_read), ("+inplace", inplace.in_place), ("+reread", inplace.reread),
@@ -3730,7 +3731,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             import firstpick                     # (an /Od unit's versions: the same ordering, firstpick.od)
             return firstpick.od(text, lf, va)
         return text, lf
-    _T0[0] = time.time()
+    _T0[0] = textmemo.spent() or 1e-9
     if size > 4500:                              # (the structuring alone takes most of lbench's 60 seconds)
         _FOLDING[0], keep = True, lift2il.VOID_RET
         lift2il.VOID_RET = "0"
