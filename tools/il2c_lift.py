@@ -4666,13 +4666,19 @@ def in_place_sub(text):
 
 def block_locals(text):
     """A local in memory that one block alone uses, declared in that block: its life ends there, so a call after the
-    block can be a jump (Spore 00c50eb0)."""
+    block can be a jump (Spore 00c50eb0). A use of its address (a temporary set to it: `p = &lo; .. f(p)`) is a use."""
     out = text
     for m in re.finditer(r"(?m)^    ((?:unsigned |signed )?\w+ (v_l\d+)(?:\[\d+\])?;)\n", text):
         ls = out.split("\n")
         ind = lambda q: len(ls[q]) - len(ls[q].lstrip())
         d = next((k for k, l in enumerate(ls) if l.strip() == m.group(1)), None)
-        us = [k for k, l in enumerate(ls) if k != d and re.search(r"\b%s\b" % m.group(2), l)]
+        held, size = {m.group(2)}, 0
+        while len(held) != size:
+            size, ad = len(held), "|".join(sorted(held - {m.group(2)}) + ["&%s" % m.group(2)])
+            held |= {x.group(1) for l in ls for x in [re.match(r"^\s+(t\d+|v_l\d+) = \((?:int|unsigned int|char\*)\)\(*(?:\((?:int|char\*)\)\(*)*"
+                                                               r"(?:%s)\)*(?: [+-] [^;*]*)?;$" % ad, l)] if x}
+        us = [k for k, l in enumerate(ls) if k != d and re.search(r"\b(?:%s)\b" % "|".join(held), l) and not re.match(
+            r"^\s+(?:unsigned |signed )?\w+ \w+(?:\[\d+\])?;$", l)]
         if d is None or not us:
             continue
         q, lvl = us[0], ind(us[0])
