@@ -127,6 +127,7 @@ class Loop:
         self.u, self.lst, self.n = u, lst, n
         self.i = degoto._idx(lst, n)
         self.guard = None
+        self.nested = any(x[0].kind in ("do", "while", "for") for x in path or ())
         if path and path[-1][0].kind == "if" and path[-1][1] == "then" and not path[-1][0].els and lst[-1] is n:
             self.guard, _role, self.outer = path[-1]
         self.ahead = [(lst, k) for k in range(self.i - 1, -1, -1)]
@@ -141,7 +142,7 @@ class Loop:
         if not re.match(r"^\w+$", v):              # (a value read from memory: not followed)
             return [v]
         return [x for x in self.inside if x.kind == "stmt" and re.match(r"^%s (?:[-+*/|&^]|<<|>>)?= " % v, x.text)] + \
-               [x for x in self.inside if re.search(r"[(,&] ?%s = |&\(?%s\b" % (v, v), (x.text or "") + (x.cond or ""))]
+               [x for x in self.inside + [self.n] if re.search(r"[(,&] ?%s = |&\(?%s\b" % (v, v), (x.text or "") + (x.cond or ""))]
 
     def steps(self):
         """{variable: (step, its statement)} of the variables the loop's own level moves by a constant once."""
@@ -180,6 +181,16 @@ class Loop:
                 return lst, k, m.group(2)
             seen += "\n".join(degoto.emit([x])) + "\n"
         return None
+
+    def early(self, v):
+        """Is v read between its assignment ahead of the loop and the loop?"""
+        e = self.entry(v)
+        for lst, k in self.ahead:
+            if e and lst is e[0] and k == e[1]:
+                break
+            if count("\n".join(degoto.emit([lst[k]])), v):
+                return True
+        return False
 
     def live(self, v):
         """Is v read after the loop?"""
@@ -457,7 +468,7 @@ def scaled(u, L):
     if not c or c[1] not in ("<", "!=", ">", ">="):
         return False
     v = strip(c[0])
-    if v not in st or abs(st[v][0]) == 1 or L.live(v):
+    if v not in st or abs(st[v][0]) == 1 or L.live(v) or L.early(v):
         return False
     K, sv = st[v]
     e = L.entry(v)
@@ -635,7 +646,7 @@ def index(u, L):
           count(L.n.cond, i)]
     for i, (_one, si) in cs:
         for v, (K, sv) in st.items():
-            if v == i or abs(K) == 1 or L.live(v) or count(L.n.cond, v):
+            if v == i or abs(K) == 1 or L.live(v) or L.early(v) or count(L.n.cond, v):
                 continue
             e = L.entry(v)
             if not e:
@@ -809,7 +820,7 @@ def fors(u, L):
 def params(u, L):
     """`t = a8; .. --t ..` where a8 is read nowhere else: the parameter itself steps (a copy the machine
     code shows is `pa8`, paramslots.py, and stays)."""
-    for v, (_k, _s) in L.steps().items():
+    for v, (_k, _s) in L.steps().items() if not L.nested else ():     # (the next round starts again at a8)
         e = L.entry(v)
         a = e and strip(e[2])
         if v[0] != "t" or not a or not re.match(r"^a\d+$", a) or not re.search(r"\bint %s\b" % a, u.sig) or count(u.text(), a) != 2 or \

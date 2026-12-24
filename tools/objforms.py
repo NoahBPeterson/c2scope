@@ -145,6 +145,22 @@ def _aliases(L):
     return {k: v for k, v in out.items() if v}
 
 
+def _functions(L):
+    """per line, the first line of the function it is in"""
+    out, at = [], 0
+    for q, l in enumerate(L):
+        if l == "{" or re.match(r"^(?: {4})?\S.*\) \{$", l) and not _JUMP.match(l):
+            at = q
+        out.append(at)
+    return out
+
+
+def _reaches(L, q, k):
+    """line q was run whenever line k is: its block is still open there."""
+    ind = len(L[q]) - len(L[q].lstrip())
+    return q < k and all(len(l) - len(l.lstrip()) >= ind for l in L[q:k] if l.strip())
+
+
 def struct_copies(text, least=3, most=16, at="store", early=False):
     """Each run of `least` or more dwords copied from consecutive places to consecutive places, as one structure
     assignment. at: where it stands, 'store' the first store of the run (loads issued early are the scheduler's) or
@@ -155,8 +171,11 @@ def struct_copies(text, least=3, most=16, at="store", early=False):
     for l in L:
         for w in re.findall(r"\bt\d+\b", l):
             count[w] = count.get(w, 0) + 1
-    al = _aliases(L)
+    every, al, fn, F = _aliases(L), {}, None, _functions(L)
     while k < len(L):
+        if fn != F[k]:                            # (a temporary of another function has another value or none)
+            fn = F[k]
+            al = {v: x for v, x in every.items() if F[x[0]] == fn}
         s0 = _split(L[k])
         if not s0 or _CALLS.search(L[k]) or not (cell(s0[2], al)):
             k += 1
@@ -204,11 +223,11 @@ def struct_copies(text, least=3, most=16, at="store", early=False):
             place = min(x[3] if at == "store" else x[2] for x in got)
             src = _addr_text(*c0[:2])
             for v, (q, b, o) in al.items():       # the source through the pointer it already has
-                if v.startswith("il2c_s") and (b, o) == c0[:2] and q < place and re.search(r"\b%s\b" % v, L[got[0][2]]):
+                if v.startswith("il2c_s") and (b, o) == c0[:2] and _reaches(L, q, place) and re.search(r"\b%s\b" % v, L[got[0][2]]):
                     src = v
             dst = _addr_text(*d0[:2])
             for v, (q, b, o) in al.items():       # (an address with a name of its own)
-                if v[0] == "t" and q < place:
+                if v[0] == "t" and _reaches(L, q, place):
                     if (b, o) == d0[:2]:
                         dst = _addr_text(v, 0)
                     elif (b, o) == c0[:2]:
@@ -235,7 +254,7 @@ def struct_copies(text, least=3, most=16, at="store", early=False):
                 if q not in own:
                     out.append(l)
             L = out
-            al = _aliases(L)
+            every, fn, F = _aliases(L), None, _functions(L)
             k = max(0, k - 1 - (max(own) - min(own)))
             while k < len(L) and L[k] in new:
                 k += 1
@@ -887,11 +906,11 @@ def in_condition(text):
 
 
 def _closed(e):
-    """Does e close every parenthesis it opens, and no other?"""
+    """Is e one expression: every parenthesis closed that it opens, no other, and no comma outside them?"""
     d = 0
     for ch in e:
         d += (ch == "(") - (ch == ")")
-        if d < 0:
+        if d < 0 or ch == "," and not d:
             return False
     return d == 0
 

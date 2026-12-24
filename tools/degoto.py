@@ -359,15 +359,29 @@ def _strip(c):
     return c
 
 
-@textmemo.memo
+FLOATS = [frozenset()]            # the float locals of the body being rewritten (set where its declarations are read)
+
+
+def floats(decls, sig=""):
+    FLOATS[0] = frozenset(re.findall(r"\b(?:float|double) (\w+)", "\n".join(decls) + "\n" + sig))
+
+
 def negate(c):
     """!c: `!(x)` is x; a single integer comparison flips its operator (a float comparison does not: NaN); anything
     else is `!(c)`."""
+    return _negate(c, not FLOATS[0].isdisjoint(_NAMES.findall(c)))
+
+
+_NAMES = re.compile(r"\b[a-z]\w*")
+
+
+@textmemo.memo
+def _negate(c, floating):
     c = _strip(c)
     if c.startswith("!(") and _pend(c, 1) == len(c) - 1:
         return c[2:-1].strip()
     ops = _top_ops(c)
-    if len(ops) == 1 and ops[0][1] in _FLIP and not re.search(r"\b(float|double)\b|\d\.\d|\d\.0f\b|\bfconst", c):
+    if len(ops) == 1 and ops[0][1] in _FLIP and not floating and not re.search(r"\b(float|double)\b|\d\.\d|\d\.0f\b|\bfconst|\w\.f\b", c):
         i, op = ops[0]
         return "%s %s %s" % (c[:i].strip(), _FLIP[op], c[i + len(op):].strip())
     return "!(%s)" % c
@@ -2061,6 +2075,7 @@ def _decls_split(body):
     k = 0
     while k < len(body) and re.match(r"^    (?!return\b|goto\b)[\w ]+\*?\s*\**\w+(\[\d+\])?;$", body[k]):
         k += 1
+    floats(body[:k])
     return body[:k], body[k:]
 
 
@@ -2110,6 +2125,7 @@ def variants(text, strategies=None):
         try:
             for s, a, e in reversed(bodies):
                 decl, rest = _decls_split(lines[a:e])
+                floats(decl, lines[s])
                 got = run_strategy(rest, _void(lines[s]), rules, opts)
                 new[a:e] = decl + got
         except Fail as ex:
