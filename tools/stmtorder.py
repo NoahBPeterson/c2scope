@@ -14,6 +14,17 @@ the original computed it, when the code itself shows it:
             stack: `(&global)->g(.., f(..), ..)`.
   barrier   a constant stored twice to one place (a base's vtable, then the class's), the second store issued after an
             fstp: a store of a constant is ready at once and an fstp waits for its load, so something held it back.
+  vtend     a destructor's last vtable stores (the base classes'): kept in the order written by the same barrier.
+  atomic    the pointer of one interlocked call in its argument; `if (InterlockedExchangeAdd(p, 0) < 1)`, the read's
+            result used once, in the test.
+  counter   a do loop whose test compares its counter with a value, two or more steps before the test: the counter's
+            step first (`++i; p += 12; } while (i < n)`). A count down to 0 stays last: there `sub r, 1` sets the
+            test's flags, and written first it is `dec r` and a compare of its own.
+  innerarg  a load used once, as an argument of a call that is an argument itself: read there, after the outer
+            call's other arguments.
+  lastarg   a load used once, as the last argument of the next call, where the others are loads written in place.
+  bvcopy    a class passed by value and copied member by member (each load followed by its own store to the end): one
+            with a copy constructor; a plain structure's copy loads the last dword before it stores the one before.
 """
 import os
 import re
@@ -152,14 +163,134 @@ def barrier(text, lf):
                     break
                 ls.insert(q, m.group(1) + "_ReadWriteBarrier();")
                 out = "\n".join(ls)
-                if "void _ReadWriteBarrier" not in out:
-                    out = 'extern "C" void _ReadWriteBarrier();\n#pragma intrinsic(_ReadWriteBarrier)\n' + out
-                return out
+                return out if "void _ReadWriteBarrier" in out else _BARRIER + out
     return None
+
+
+_VTS = re.compile(r"^    \*\(int\*\)\(\(char\*\)\(t\d+\)(?: \+ \d+)?\) = \(int\)\(\(int\)g_\w+\);$")
+_BARRIER = 'extern "C" void _ReadWriteBarrier();\n#pragma intrinsic(_ReadWriteBarrier)\n'
+
+
+def vtend(text, lf=None):
+    """The barrier before two or more vtable stores that end a function (Spore 00fc57b0)."""
+    ls = text.split("\n")
+    for k, l in enumerate(ls):
+        if l != "    return;":
+            continue
+        q = k
+        while q > 0 and _VTS.match(ls[q - 1]):
+            q -= 1
+        if k - q >= 2 and not ls[q - 1].rstrip().endswith(("{", "_ReadWriteBarrier();")) and \
+                re.search(r"->|FUN_", "\n".join(ls[max(0, q - 40):q])):
+            ls.insert(q, "    _ReadWriteBarrier();")
+            out = "\n".join(ls)
+            return out if "void _ReadWriteBarrier" in out else _BARRIER + out
+    return None
+
+
+_ATARG = re.compile(r"(?m)^( +)(t\d+) = ([^;\n]*);\n( +[^;\n]*\(long volatile\*\)\()\2(\)[^;\n]*;)$")
+_ATREAD = re.compile(r"(?m)^( +)(t\d+) = \(int\)(_InterlockedExchangeAdd\([^;\n]*, 0\));\n\1((?:\} else )?if \([^\n]*)$")
+
+
+def atomic(text, lf=None):
+    """Spore 0094ea80 (InterlockedIncrement of a member through an adjusted this), 01006880 (a count read)."""
+    for m in list(_ATARG.finditer(text)):
+        v, e = m.group(2), m.group(3)
+        if _uses(text, v) == 3 and "volatile" not in e and "FUN_" not in e and "->" not in e:
+            text = _drop_decl(text.replace(m.group(0), "%s(%s)%s" % (m.group(4), e, m.group(5)), 1), v)
+    for m in list(_ATREAD.finditer(text)):
+        v = m.group(2)
+        if _uses(text, v) == 3 and re.search(r"\b%s\b" % v, m.group(4)):
+            new = re.sub(r"\b%s\b" % v, lambda _m: "((int)%s)" % m.group(3), m.group(4))
+            text = _drop_decl(text.replace(m.group(0), m.group(1) + new, 1), v)
+    return text
+
+
+_LOOPT = re.compile(r"^( +)\} while \((t\d+|a\d+) (?:<|!=|>|<=|>=) (.*)\);$")
+
+
+def counter(text, lf=None):
+    """The step of the counter first (Spore 00acd790)."""
+    ls, did = text.split("\n"), False
+    for k in range(len(ls)):
+        m = _LOOPT.match(ls[k])
+        if not m or re.match(r"^\(int\)\(?0\)?$", m.group(3)):
+            continue
+        st = re.compile(r"^%s    (t\d+|a\d+) = \(int\)\(\1 [-+] \(int\)\(?-?\d+\)?\);$" % m.group(1))
+        q = k
+        while q > 0 and st.match(ls[q - 1]):
+            q -= 1
+        c = [z for z in range(q, k) if st.match(ls[z]).group(1) == m.group(2)]
+        if k - q > 1 and len(c) == 1 and c[0] != q:
+            ls.insert(q, ls.pop(c[0]))
+            did = True
+    return "\n".join(ls) if did else None
+
+
+_ARGLD = re.compile(r"^( +)(t\d+) = (\(int\)\(\*\((?:unsigned )?\w+\*\)[^;]*\));$")
+_PLAIN = re.compile(r"^ +t\d+ = \(int\)\((?:t\d+|\(int\)\(self\))\);$")
+
+
+def innerarg(text, lf=None):
+    """Spore 00a4f0b0: `error("..", name(p->sym), p + 44, a, b)`."""
+    ls, k, did = text.split("\n"), 0, False
+    while k < len(ls) - 1:
+        m = _ARGLD.match(ls[k])
+        v = m and m.group(2)
+        if m and re.search(r"[(,] ?\((?:unsigned )?int\)\((?:\(int\))?FUN_\w+\((?:[^()]|\([^()]*\))*\((?:unsigned )?int\)\(%s\)" % v,
+                           ls[k + 1]) and _uses("\n".join(ls), v) == 3:
+            ls[k + 1] = re.sub(r"\b%s\b" % v, lambda _m: m.group(3), ls[k + 1], count=1)
+            del ls[k]
+            ls, did = _drop_decl("\n".join(ls), v).split("\n"), True
+            continue
+        k += 1
+    return "\n".join(ls) if did else None
+
+
+def lastarg(text, lf=None):
+    """Spore 00e82770: `GetManager()->Find(key->type, key->group)`, the last one named by the lifter."""
+    ls, k, did = text.split("\n"), 0, False
+    while k < len(ls) - 1:
+        m, q = _ARGLD.match(ls[k]), k + 1
+        if m:
+            while q < len(ls) - 1 and _PLAIN.match(ls[q]):
+                q += 1
+            v, s = m.group(2), ls[q]
+            tail = re.search(r"\((?:unsigned )?int\)\(%s\)\);$" % v, s)
+            if tail and s.startswith(m.group(1)) and s[len(m.group(1))] != " " and re.search(r"(?:FUN_\w+|->s\d+)\(", s) and \
+                    re.search(r"(?:FUN_\w+|->s\d+)\([^;]*\*\((?:unsigned )?int\*\)\(\(char\*\)", s[:tail.start()]) and \
+                    _uses("\n".join(ls), v) == 3:
+                ls[q] = re.sub(r"\b%s\b" % v, lambda _m: m.group(3), s, count=1)
+                del ls[k]
+                ls, did = _drop_decl("\n".join(ls), v).split("\n"), True
+                continue
+        k += 1
+    return "\n".join(ls) if did else None
+
+
+def bvcopy(text, lf):
+    """Spore 0060f1f0 (three four-dword classes by value)."""
+    import structfix
+    ds = re.findall(r"struct il2c_bv\d+ \{ int d\[(\d+)\]; \};", text)
+    if not ds or not all(2 <= int(d) <= 8 for d in ds):
+        return None
+    mem = re.compile(r"^(?:dword ptr \[(e\w\w)(?: \+ (\w+))?\], (e\w\w)|(e\w\w), dword ptr \[(e\w\w)(?: \+ (\w+))?\])$")
+    at = lambda x: int(x, 0) if x else 0
+    own = block = 0
+    want = {4 * (int(d) - 1) for d in ds}
+    for k in range(len(lf.ins) - 2):
+        a, b, c = [mem.match(i.op_str) if i.mnemonic == "mov" else None for i in lf.ins[k:k + 3]]
+        if not a or not b or not c or not c.group(1) or at(c.group(2)) not in want:
+            continue
+        if a.group(1) == c.group(1) and at(a.group(2)) == at(c.group(2)) - 4 and b.group(4) == c.group(3):
+            own += 1                                # store n-1, load n, store n
+        elif a.group(4) == c.group(3) and b.group(1) == c.group(1) and at(b.group(2)) == at(c.group(2)) - 4:
+            block += 1                              # load n, store n-1, store n
+    return structfix.bvctor(text) if own and not block else None
 
 
 def rules():
     on = lambda n: os.environ.get("L2C_SO_" + n.upper(), "1") == "1"
     if os.environ.get("L2C_STMTORDER", "1") != "1":
         return []
-    return [f for f in (zero, step, rmw, argcall, barrier) if on(f.__name__)]
+    return [f for f in (zero, step, rmw, argcall, barrier, vtend, atomic, counter, innerarg, lastarg, bvcopy) if on(f.__name__)]
