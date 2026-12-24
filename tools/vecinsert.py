@@ -81,6 +81,7 @@ class Eval:
         self.n = 0
         self.at = 0
         self.calls = []
+        self.dirty = {}                 # a local whose address a call was given: when
 
     # -- reading
     def value(self, s):
@@ -236,6 +237,8 @@ class Eval:
     def name(self, t):
         if self.ver.get((t, 0)) is not None:
             return self.ver[t, 0]
+        if t in self.dirty:
+            return atom(("s", t, 0, "int", self.at))
         if t in self.env:
             return self.env[t]
         if t.startswith("g_") or t.startswith("FUN_"):
@@ -253,9 +256,15 @@ class Eval:
         if f in ("__min", "__max"):
             raise No(f)
         self.n += 1
-        self.at += 1
         r = atom(("r", self.n))
-        self.calls.append((f, this, args, r))
+        self.calls.append((f, this, args, r, self.at))
+        self.at += 1
+        for v in args + ([this[1]] if this else []):
+            a = one(v) if not v[0] else v[1][0][0] if len(v[1]) == 1 else None
+            if a and a[0] == "a":
+                self.dirty[a[1]] = self.at
+                for k in [k for k in self.ver if k[0] == a[1]]:
+                    del self.ver[k]
         return r
 
     # -- memory
@@ -275,12 +284,12 @@ class Eval:
             k = (q[1], q[2])
             if ty != "float" and k in self.ver and self.ver[k] is not None:
                 return self.ver[k]
-            if q[1] in self.env and q[2] == 0 and k not in self.ver:
+            if q[1] in self.env and q[2] == 0 and k not in self.ver and q[1] not in self.dirty:
                 return self.env[q[1]]
-            return atom(("s", q[1], q[2], ty))
+            return atom(("s", q[1], q[2], ty, self.at))
         if q[0] == "m":
             return atom(("m", q[1], self.at)) if ty in ("int", "unsigned int") else atom(("l", ty, p, self.at))
-        return atom(("l", ty, p, 0))
+        return atom(("l", ty, p, self.at))
 
     def store(self, p, ty, v):
         q = self.place(p)
@@ -361,7 +370,7 @@ class Walk:
                 old = ev.load(p, ty)
                 v = add(old, v, 1 if op == "+" else -1)
             q = ev.store(p, ty, v)
-            self.out.append(("store", q, ty, v, op))
+            self.out.append(("store", q, ty, v, op, ev.at - 1 if q[0] != "s" else ev.at))
             return
         m = ASG.match(s)
         if m and m.group(1) in ev.ver or m and not re.match(r"^(t|p?a|hv|x|vq|il2c_)", m.group(1)):
@@ -370,7 +379,7 @@ class Walk:
             if m.group(2):
                 raise No("op= of a slot")
             q = ev.store(atom(("a", m.group(1), 0)), "int", v)
-            self.out.append(("store", q, "int", v, ""))
+            self.out.append(("store", q, "int", v, "", ev.at))
             return
         if m:
             name, op, rhs = m.groups()
@@ -403,29 +412,30 @@ class Walk:
         return v
 
     def flush(self, k):
-        for f, this, args, r in self.ev.calls[k:]:
-            self.out.append(("call", f, this, args, r))
+        for f, this, args, r, at in self.ev.calls[k:]:
+            self.out.append(("call", f, this, args, r, at))
 
     def branch(self, n):
         ev = self.ev
         k = len(ev.calls)
         c = ev.value(n.cond)
         self.flush(k)
-        env, ver, at = dict(ev.env), dict(ev.ver), ev.at
+        env, ver, dirty = dict(ev.env), dict(ev.ver), dict(ev.dirty)
         outs = []
         for arm in (n.then, n.els or []):
             w = Walk(ev)
-            ev.env, ev.ver = dict(env), dict(ver)
+            ev.env, ev.ver, ev.dirty = dict(env), dict(ver), dict(dirty)
             w.run(arm)
-            outs.append((w.out, ev.env, ev.ver))
-        (o1, e1, v1), (o2, e2, v2) = outs
+            outs.append((w.out, ev.env, ev.ver, ev.dirty))
+        (o1, e1, v1, d1), (o2, e2, v2, d2) = outs
         self.out.append(("if", c, o1, o2))
         done1, done2 = ends(o1), ends(o2)
         if done1 and not done2:
-            ev.env, ev.ver = e2, v2
+            ev.env, ev.ver, ev.dirty = e2, v2, d2
         elif done2 and not done1:
-            ev.env, ev.ver = e1, v1
+            ev.env, ev.ver, ev.dirty = e1, v1, d1
         else:
+            ev.dirty = dict(d1, **d2)
             ev.env = {x: phi(c, e1.get(x), e2.get(x)) for x in e1 if x in e2}
             ev.ver = {x: phi(c, v1[x], v2[x]) if v1.get(x) is not None and v2.get(x) is not None else None for x in set(v1) | set(v2)}
 
@@ -491,8 +501,14 @@ class Text:
     def __init__(self, k):
         self.k = k
         self.names = {}                 # value -> text
-        self.loads = {}                 # an address in the value copied from -> the field of the copy
         self.own = ()                   # the locals that are in the text
+        self.slot = self.whole = None   # the frame's place of the copy; its fields
+        self.fields = {}
+
+    def slots(self, name, off, ty):
+        """The copy's field that stands at name + off, or None."""
+        if self.slot and name == self.slot[0]:
+            return self.whole if off == self.slot[1] and self.whole else self.fields.get(off - self.slot[1])
 
     def of(self, v, top=False):
         if v in self.names:
@@ -535,8 +551,8 @@ class Text:
             return "(int)&" + a[1]
         if a[0] == "s" and a[1] in self.own and a[3] in ("int", "float"):
             return "*(%s*)((char*)&%s + %d)" % (a[3], a[1], a[2])
-        if a[0] == "l" and a[2] in self.loads and a[1] in ("int", "float"):
-            return self.loads[a[2]]
+        if a[0] == "s" and self.slots(a[1], a[2], a[3]):
+            return self.slots(a[1], a[2], a[3])
         if a[0] == "l" and a[1] in ("int", "unsigned int"):
             return "*(int*)(%s)" % self.of(a[2])
         if a[0] == "o" and a[1] in ("==", "!=", "<", ">", "<=", ">=", "&", "|"):
@@ -696,6 +712,7 @@ class Write:
         self.p, self.decl, self.tags, self.lines, self.pre = p, [], {}, [], []
         self.t = Text(p.k)
         self.structs, self.helpers = [], []
+        self.nk = 0
 
     def add(self, d, s):
         self.lines.append("    " * d + s)
@@ -757,11 +774,40 @@ class Write:
         s = "%s(%s);" % (f, ", ".join(self.t.of(a) for a in args))
         self.add(d, "%s = %s" % (ret, s) if ret else s)
 
+    def early(self, out):
+        """{place in out: [atoms]}: loads of the frame or of memory whose value is used behind a call or store that comes
+        after the load are kept in a local, made where the load stood."""
+        mark = lambda x: x[0] == "call" or x[0] == "store" and x[1][0] != "s"
+        at = [x[5] for x in flat(out) if mark(x)]
+        uses, res = {}, {}
+        for i, top in enumerate(out):
+            for x in flat([top]):
+                for a in atoms([y for y in x if not isinstance(y, list) or x[0] == "call"]):
+                    if a[0] in "sl" and len(a) > 3 and atom(a) not in self.t.names:
+                        uses.setdefault(a, []).append((i, x is top, x[5] if mark(x) else None))
+        for a in sorted(uses, key=repr):
+            t, u = a[-1], uses[a]
+            last = max((h for _i, _t, h in u if h is not None), default=None)
+            if last is None or not any(t <= k < last for k in at):
+                continue
+            if len({i for i, _t, _h in u}) == 1 and not u[0][1]:
+                continue                                     # (used inside one branch only: made there)
+            i = next(i for i, x in enumerate(out) if any(mark(y) and y[5] >= t for y in flat([x])) or i == u[0][0])
+            if a[0] == "l" and not any(top and (h is None or h >= t) for _i, top, h in u):
+                raise No("a load under a condition")
+            res.setdefault(i, []).append(a)
+        return res
+
     def effects(self, out, d):
-        for x in out:
+        keep = self.early(out)
+        for i, x in enumerate(out):
+            for a in keep.get(i, ()):
+                self.nk += 1
+                self.add(d, "%s k%d = %s;" % ("float" if "float" in a[1:] else "int", self.nk, self.t.of(atom(a))))
+                self.t.names[atom(a)] = "k%d" % self.nk
             if x[0] == "call":
                 self.call(x, d)
-            elif x[0] == "store" and x[1][0] == "s" and x[1][1] not in self.t.own and x[1][1] != self.slot:
+            elif x[0] == "store" and x[1][0] == "s" and x[1][1] not in self.t.own:
                 continue                                 # (a value kept in the frame: read by what it is)
             elif x[0] == "store" and x[1][0] == "m":
                 a = one(x[3])
@@ -772,6 +818,22 @@ class Write:
                     raise No("how a member changes")
                 else:
                     self.add(d, "M(%d) = %s;" % (x[1][1], self.t.of(x[3])))
+            elif x[0] == "store":
+                if x[1][0] == "s":                           # (a field of the copy beside its constructor)
+                    lhs = "*(%s*)((char*)&%s + %d)" % (x[2], x[1][1], x[1][2])
+                else:
+                    lhs = "*(%s*)(%s)" % (x[2], self.t.of(x[1][1]))
+                if x[2] not in ("int", "float", "unsigned int"):
+                    raise No("a store of " + str(x[2]))
+                old = [t for t, f in x[3][1] if t[0] == "l" and f == 1 and t[2] == x[1][-1]]
+                if x[4] and old:
+                    v = add(x[3], atom(old[-1]), -1)
+                    neg = all(f < 0 for _a, f in v[1]) and v[0] <= 0
+                    self.add(d, "%s %s= %s;" % (lhs, "-" if neg else "+", self.t.of(mul(v, -1) if neg else v)))
+                elif x[4]:
+                    raise No("how a place changes")
+                else:
+                    self.add(d, "%s = %s;" % (lhs, self.t.of(x[3])))
             elif x[0] == "if":
                 op, a, b = test(x[1])
                 c = "%s %s %s" % (self.t.wrap(self.t.of(a)), op, self.t.wrap(self.t.of(b)))
@@ -802,6 +864,9 @@ class Write:
         st = [x for x in p.before if x[0] == "store" and x[1][0] == "s"]
         rest = [x for x in p.before if not (x[0] == "store" and x[1][0] == "s")]
         obj = [x for x in rest if x[0] == "object"]
+        ctor = [x for x in rest if x[0] == "call" and x[2] and one(x[2][1]) and one(x[2][1])[0] == "a"]
+        if st and ctor and one(ctor[0][2][1])[1] == st[0][1][1]:
+            st, rest = [], p.before
         if obj:
             if len(obj) != 1 or len(rest) != 1 or st or obj[0][3] != atom(("p", p.val)):
                 raise No("the copy's object")
@@ -827,7 +892,17 @@ class Write:
             self.tmp = self.slot = name
             if p.k == 4:
                 self.add(d, "%s tmp = *(%s*)%s;" % (fields[0], fields[0], p.val))
-                self.t.loads[atom(("p", p.val))] = "tmp"
+                self.t.whole = "tmp"
+            elif any(y in p.before[:p.before.index(st[-1])] for y in rest):
+                # each member's own copy, with what it does besides
+                fs = sorted(fields.items())
+                self.t.fields = {o: "tmp.f%d" % o for o in fields}
+                self.t.slot = (name, st0(st))
+                self.structs.append("struct il2c_el { %s };" % " ".join("%s f%d;" % (ty, o) for o, ty in fs))
+                self.t.names[add(atom(("a", name, 0)), con(st0(st)))] = "(int)&tmp"
+                self.add(d, "il2c_el tmp;")
+                self.members(p.before, d)
+                return
             else:
                 fs = sorted(fields.items())
                 own = ""
@@ -835,13 +910,14 @@ class Write:
                     own = " __forceinline il2c_el(const il2c_el& o) : %s {}" % ", ".join("f%d(o.f%d)" % (o, o) for o, _ty in fs)
                 self.structs.append("struct il2c_el { %s%s };" % (" ".join("%s f%d;" % (ty, o) for o, ty in fs), own))
                 self.add(d, "il2c_el tmp = *(il2c_el*)%s;" % p.val)
-                for o in fields:
-                    self.t.loads[add(atom(("p", p.val)), con(o))] = "tmp.f%d" % o
+                self.t.fields = {o: "tmp.f%d" % o for o in fields}
+            self.t.slot = (name, st0(st))
+            for x in [("store", ("s", name, o), None, v) for o, v in wide.items()]:
+                self.t.names[x[3]] = self.t.slots(name, x[1][2], None)
             self.t.names[add(atom(("a", name, 0)), con(st0(st)))] = "(int)&tmp"
             self.effects(rest, d)
             return
-        ctor = [x for x in rest if x[0] == "call"]
-        if ctor and ctor[0][2] and one(ctor[0][2][1]) and one(ctor[0][2][1])[0] == "a":
+        if ctor:
             self.tmp = one(ctor[0][2][1])[1]
             self.t.own = {self.tmp}
             m = next((l for l in p.u.decls + [n.text for _l, _i, n, _p in walk_nodes(p.u.body) if n.kind == "stmt"]
@@ -852,6 +928,16 @@ class Write:
             self.effects(rest, d)
             return
         raise No("no copy of the value")
+
+    def members(self, out, d):
+        """The copy's effects in their order, its members set one after another."""
+        for x in out:
+            if x[0] == "store" and x[1][0] == "s" and self.t.slots(x[1][1], x[1][2], None):
+                f = self.t.slots(x[1][1], x[1][2], None)
+                self.add(d, "%s = %s;" % (f, self.t.of(x[3]).replace("*(int*)", "*(%s*)" % x[2])))
+                self.t.names[x[3]] = f
+            else:
+                self.effects([x], d)
 
     def room(self, d):
         p, t = self.p, self.t
@@ -869,7 +955,7 @@ class Write:
 
     def grow(self, d):
         p, t = self.p, self.t
-        t.names, t.loads, t.own = {}, {}, ()
+        t.names, t.fields, t.own, t.slot = {}, {}, (), None
         dv = "%s %d" % p.div
         self.add(d, "unsigned int ps = (M(4) - M(0)) %s;" % dv)
         self.add(d, "unsigned int g = ps > 0 ? 2 * ps : 1;")
@@ -886,6 +972,9 @@ class Write:
                 if x[1][0] != "m" or x[4]:
                     raise No("a store in the growth")
                 stores.append(x)
+                continue
+            if x[0] == "if" and not stores:
+                self.freed(x, d)
                 continue
             if stores or x[0] != "call":
                 raise No("order of the growth")
@@ -916,6 +1005,20 @@ class Write:
         self.add(d, "M(0) = nd;")
         self.add(d, "M(4) = %s;" % t.of(got[4]))
         self.add(d, "M(8) = nd + ns * %d;" % p.k)
+
+    def freed(self, x, d):
+        """What is done with the old storage, as an inline function of its address."""
+        was = {a for a in atoms([x[1], x[2], x[3]]) if a[0] == "m"}
+        if len(was) != 1 or next(iter(was))[1] != 0:
+            raise No("the old storage")
+        a = atom(next(iter(was)))
+        lines, self.lines = self.lines, []
+        self.t.names[a] = "p"
+        self.effects([x], 0)
+        body, self.lines = " ".join(l.strip() for l in self.lines), lines
+        del self.t.names[a]
+        self.helpers.append("static __forceinline void il2c_free(int p) { %s }" % body)
+        self.add(d, "il2c_free(M(0));")
 
     def step(self, x, d):
         """`end += n;` in front of the call that takes the first copy's end and n elements on."""
