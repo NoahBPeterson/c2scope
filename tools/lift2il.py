@@ -1935,7 +1935,7 @@ class Lifter:
         if self.inside(va):
             return None
         cache = self.__dict__.setdefault("_callee_" + r, {})
-        own, subs = "%s, %s" % (r, r), {r, r[1:], r[1] + "l", r[1] + "h"}
+        own, subs = {"%s, %s" % (x, x) for x in (r, r[1:], r[1] + "l")}, {r, r[1:], r[1] + "l", r[1] + "h"}
         if va in cache:
             return cache[va]
         cache[va] = None                                 # (recursion)
@@ -1966,7 +1966,7 @@ class Lifter:
                 if m == "push" and i.op_str == r == "ecx" and self.pushed_argument(ins, n):
                     res = True
                     break
-                if not (m == "push" and i.op_str == r) and not (m in ("xor", "sub", "sbb") and i.op_str == own) and \
+                if not (m == "push" and i.op_str == r) and not (m in ("xor", "sub", "sbb") and i.op_str in own) and \
                         not (m in ("or", "and") and i.op_str in (r + ", -1", r + ", 0xffffffff", r + ", 0")):
                     rd, wr = i.regs_access()
                     rd = {self.md.reg_name(r) for r in rd}
@@ -2113,6 +2113,12 @@ class Lifter:
         at = 1 if thiscall else len(regs) if regs and regs[0] else 0
         return args[:at] + [tok(x) for x in add] + args[at:], \
             (add + regs if thiscall else regs[:at] + add + regs[at:]), thiscall, False
+
+    def never_ecx(self, va):
+        """Does the function at va, all of whose code could be followed, never read the ecx it is given?"""
+        import calleefacts
+        f = calleefacts.facts(self.img, va)
+        return not f["lost"] and "ecx" not in f["regs"]
 
     def settle(self, va, args, regs, thiscall, fast):
         """The registers of a direct call in the one order, and with the one convention, that the callee's own code says: a
@@ -5073,6 +5079,11 @@ class Lifter:
                             #                                    function pointer in a struct (libjpeg's error_exit, 00853160)
                         if v_ is not None and v_ != thiscall and not (conv_ is not None and conv_[0] == "cdecl" and args):
                             thiscall = v_
+                        if thiscall and args and ops[0].type == X.X86_OP_IMM and not self.od_ret and \
+                                self.callee_pop(ops[0].imm & 0xFFFFFFFF) == 0 and self.callee_reads(ops[0].imm & 0xFFFFFFFF)[0] and \
+                                self.never_ecx(ops[0].imm & 0xFFFFFFFF):
+                            thiscall = False                   # it reads stack arguments, pops none and never looks at ecx
+                            #                                    (`push ecx` just before: Spore 008b3c30)
                         if thiscall and ds_ and all(d[0] in self.pair_pieces for d in ds_) and ops[0].type == X.X86_OP_IMM \
                                 and self.callee_ecx(ops[0].imm & 0xFFFFFFFF) is False:
                             thiscall = False                   # half of a 64-bit sum, and the callee does not read it
@@ -10322,13 +10333,15 @@ class Lifter:
             elif m == "sub" and o.startswith("esp, ") and (lead or any(
                     self.ins[q].mnemonic == "push" for q in range(k + 1, first_flow)) or o[5:] in frame_adds or
                     self.sub_is_frame(k, first_flow)) and not (not lead and self.room_is_args(k, first_flow)) and \
-                    not (not lead and k + 1 < len(self.ins) and self.ins[k + 1].mnemonic == "mov" and
+                    not ((not lead or any(self.ins[q].mnemonic == "sub" and self.ins[q].op_str.startswith("esp, ") for q in out)) and
+                         k + 1 < len(self.ins) and self.ins[k + 1].mnemonic == "mov" and
                          self.ins[k + 1].op_str.endswith(", esp") and os.environ.get("L2C_ARGROOM", "1") == "1") and \
                     not (not lead and o == "esp, 8" and k + 1 < len(self.ins) and self.ins[k + 1].mnemonic == "fstp" and
                          self.ins[k + 1].op_str == "qword ptr [esp]"):
                 # (nor `fld [eax]; ..; sub esp, 8; fstp qword [esp]`: a double argument, 00694fc0)
                 # (not when esp is copied right after: `sub esp, 0x24; mov [ebp-0x38], esp` / `mov ecx, esp` is
-                # room for an object built in the argument area, Spore 0043ffa0)
+                # room for an object built in the argument area, Spore 0043ffa0; also right behind the frame's own
+                # `sub esp`, 0056a3f0)
                 out.add(k)                          # also a late one: pushes follow before the first call, so
                 #                                     the room is the frame (a local passed by address), not arguments
             elif m == "and" and o.startswith("esp, "):

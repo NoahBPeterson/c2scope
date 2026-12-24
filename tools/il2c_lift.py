@@ -409,8 +409,10 @@ class LiftEmitter(il2c.Emitter):
             x = L["dsts"][0] if L["dsts"] else L["srcs"][0]
             nm = self.lvalue(x)
             nm = re.sub(r"^\*\(\w[\w ]*\*\)&\(?([A-Za-z_]\w*)\)?$", r"\1", nm)   # (a slot declared as another type)
-            if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$", nm):
-                raise Unsupported("inline asm on %s" % nm)
+            if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$", nm):    # (no variable: a word of the general form's frame)
+                w, asm = "*(unsigned short*)&(%s)" % nm, "__asm { %s word ptr [il2c_cw] }" % L["notes"]["asm"]
+                return ("stmt", "{ unsigned short il2c_cw%s; %s%s }" % (
+                    ("", asm, " %s = il2c_cw;" % w) if L["dsts"] else (" = " + w, asm, "")))
             return ("stmt", "__asm { %s word ptr [%s] }" % (L["notes"]["asm"], nm))
         if L["op"] == "OPEHSTATE":
             return ("stmt", "__EH(%s);" % L["srcs"][0].split(":")[0])

@@ -734,7 +734,8 @@ def _side(image):
                     ra, rd, rf = mem.result(mem.g)
                     if this and a in s.makers:                # a constructor returns its object
                         ra = this
-                    uc.reg_write(U.UC_X86_REG_EAX, ra)
+                    if c["eax"] or s.blob:                    # (a static callee can leave eax, and cl knows: zlib's putShortMSB)
+                        uc.reg_write(U.UC_X86_REG_EAX, ra)
                     if c["ecx"] or s.blob:
                         uc.reg_write(U.UC_X86_REG_ECX, K.mix(seed, mem.g, 5) & M32)
                     if c["edx"] or c["wide"] or s.blob:
@@ -1035,6 +1036,8 @@ def _side(image):
                 if w is None or q + o >= K.ESP0 or w in A.rid or w in A.told or any(q < p <= q + o for p in ptrs) or \
                         any(e <= q + o < e + 12 for e in A.eh) or o and not A.near_write(q, o, w):
                     continue
+                if q & 3 and o:                               # (at an odd address stands a char or a short: past it, another's bytes)
+                    continue
                 if A.wpc.get(w) in A.espst or not A.own(A.wpc.get(w) or 0):       # (esp, or what __SEH_prolog leaves: the unwinder's)
                     continue
                 if A.wpc.get(w) in O.room:                    # (`push ecx` to make room for the object: no value of it)
@@ -1096,7 +1099,7 @@ def _side(image):
             if not lines and i and len(i) > 4 and any(re.match(r"b[a-z]\d+$", k) and v.endswith(".%x" % i[3])
                                                       for q in s.il.calls.values() for x in q for k, v in x["n"].items()):
                 # (the copy constructor of an object passed by value: the IL has it as a note of the call that gets the object)
-                return dict(key=key, this=True, words=1, pop=4, over=False, ecx=True, edx=True, float=False, wide=False, sizes=[4],
+                return dict(key=key, this=True, words=1, pop=4, over=False, eax=True, ecx=True, edx=True, float=False, wide=False, sizes=[4],
                             x=dict(a=key, op="OPCALL", d=[], s=["?FUN_%08x@@YAXXZ:1004" % i[3]], n={"thiscall": "1"}))
             if not lines:
                 return "helper" if lines is not None or key in s.o.get("helpers", ()) else "none"
@@ -1112,7 +1115,7 @@ def _side(image):
                 w = pop // 4
             t = [K.TY.get(d.rsplit(":", 1)[1], ("i", 4, 0)) for d in x["d"]]
             return dict(key=key, this=this, words=w, over=key in s.o.get("noret", ()) or key in s.o.get("throws", ()), pop=pop if pop is not None else 4 * w if this or "stdcall" in x["n"] else 0,
-                        ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 and q[0] != "f" for q in t), x=x)
+                        eax=not info or len(info) < 4 or info[3] or bool(x["d"]), ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 and q[0] != "f" for q in t), x=x)
 
         def sizes(s, key, n):
             """how many bytes of each stack word the callee can look at"""
@@ -1250,6 +1253,7 @@ def _side(image):
                 for w in re.findall(r"(?:^|, )(-?(?:0x)?[0-9a-f]+)$", i.op_str) if i.mnemonic[0] != "j" and i.mnemonic != "call" else ():
                     c = int(w, 0) & M32
                     pool += [c, (c + 1) & M32, (c - 1) & M32, c * 0x1010101 & M32 if c < 256 else c]
+            pool = [c for c in pool if not O.lo <= c < O.hi]        # (`mov eax, 0x8413c0; ret`, where a catch goes on: no value to call)
             doneA = [False]
             floats = any(i[2][0] == "f" or "ss" in i[2][-3:] or "sd" in i[2][-3:] or "ps" in i[2] for i in o["ins"])
 
@@ -1355,7 +1359,7 @@ def _side(image):
                             v = dict(asked)[q]
                             y = (y + rng.choice((0, 0, 1, -1))) & m
                             v = v & ~(m << 8 * k) & M32 | y << 8 * k
-                            if not frame(v) and not OBJ <= v < OBJ + OBJN:
+                            if not frame(v) and not OBJ <= v < OBJ + OBJN and not O.lo <= v < O.hi:
                                 ov[q] = v
                     else:
                         for _ in range(rng.choice((1, 1, 2, 4))):
