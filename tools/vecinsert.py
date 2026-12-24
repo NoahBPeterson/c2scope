@@ -896,6 +896,7 @@ class Write:
         self.t = Text(p.k)
         self.structs, self.helpers = [], []
         self.nk = 0
+        self.vty = None                 # the type of the value's copy, where it is a number
 
     def add(self, d, s):
         self.lines.append("    " * d + s)
@@ -929,7 +930,9 @@ class Write:
             w = one(x[3][-1])
             if x[1] in ("memcpy", "memmove", "memset"):
                 continue
-            if w and (w[0] == "s" or w[0] == "p" and self.tag_place(x, len(x[3]) - 1, w)):
+            if len(x[3]) == 5 and self.is_slot(x[3][0]) or len(x[3]) == 4 and self.is_copy(x[3][2]) and x[3][0] == atom(self.p.end):
+                self.tags[x[1]] = len(x[3])              # (first, last, place, tag) and (place, n, value, tag)
+            elif w and (w[0] == "s" or w[0] == "p" and self.tag_place(x, len(x[3]) - 1, w)):
                 self.tags[x[1]] = max(len(x[3]), self.tags.get(x[1], 0))
 
     def helper(self, kind, f, n, body, ret):
@@ -940,6 +943,15 @@ class Write:
         if s not in self.helpers:
             self.helpers.append(s)
         return name
+
+    def is_slot(self, v):
+        a = one(v)
+        return bool(a) and a[0] == "a" and not self.is_copy(v)
+
+    def is_copy(self, v):
+        """Is v the address of the value's copy: the one that all the fills are given?"""
+        a = one(v)
+        return bool(a) and a[0] == "a" and len([x for x in self.p.arms[0] + self.p.arms[1] if x[0] == "call" and v in x[3][1:]]) > 1
 
     def tag_place(self, x, i, w):
         """Is the last argument, which reads as a parameter, one too many for what the call does?"""
@@ -972,7 +984,7 @@ class Write:
         for a in sorted(uses, key=repr):
             t, u = a[-1], uses[a]
             last = max((h for _i, _t, h in u if h is not None), default=None)
-            if last is None or not any(t <= k < last for k in at):
+            if (last is None or not any(t <= k < last for k in at)) and (a[0] == "s" or len(u) < 2):
                 continue
             if len({i for i, _t, _h in u}) == 1 and not u[0][1]:
                 continue                                     # (used inside one branch only: made there)
@@ -1084,6 +1096,7 @@ class Write:
                 raise No("a copy of a part")
             self.tmp = self.slot = name
             if p.k <= 4:
+                self.vty = fields[0]
                 self.add(d, "%s tmp = *(%s*)%s;" % (fields[0], fields[0], p.val))
                 self.t.whole = "tmp"
             elif any(y in p.before[:p.before.index(st[-1])] for y in rest):
@@ -1128,6 +1141,7 @@ class Write:
                     fields[o[0]] = a
         if not rest and fields:
             ty = self.elem({o: a[1] for o, a in fields.items()})
+            self.vty = ty if ty != "il2c_el" else None
             self.add(d, "const %s tmp = *(%s*)%s;" % (ty, ty, p.val))
             for o, a in fields.items():
                 self.t.names[atom(a)] = "tmp" if ty != "il2c_el" else "tmp.f%d" % o
@@ -1253,6 +1267,8 @@ class Write:
     def loop(self, x, d):
         kind, null = x[0], x[-2]
         ty = self.elem({s[0]: s[1] for s in x[4 if kind == "ucopy" else 3]})
+        if kind != "ucopy" and self.vty:
+            ty = self.vty                                # (cl fills with dwords what are floats)
         put = "*p = %s;" if not null else "if (p) *p = %s;"
         if kind == "ucopy":
             f = "il2c_ucopy"
@@ -1329,8 +1345,36 @@ class Write:
         k = self.p.k
         t.names[add(x[4], mul(atom(("d", size) + self.p.div), k))] = r
 
+    def own_end(self, head):
+        """An object whose end the lift wrote without its tests, which stand empty behind the arms: `if (p) if (p[-1])` around
+        what the destructor does."""
+        conds, out = [], self.p.after
+        while len(out) == 1 and out[0][0] == "if" and not (out[0][2] and out[0][3]):
+            op, a, b = test(out[0][1])
+            if not out[0][2]:
+                op = {"==": "!=", "!=": "=="}.get(op) or No
+            conds.append((op, a, b))
+            out = out[0][2] or out[0][3]
+            if not out:
+                break
+        if out or not conds or not self.tmp or "." not in str(sorted(self.t.own)) or any(c[0] is No for c in conds):
+            return head
+        m = re.search(r"~G0_\w+\(\) \{\n([^\n]*;)\n    \}", head)
+        if not m:
+            return head
+        t = Text(self.p.k)
+        t.own = self.t.own
+        test_ = " && ".join("%s %s %s" % (t.wrap(t.of(a)), op, t.wrap(t.of(b))) for op, a, b in conds).replace(self.tmp + ".", "")
+        self.p.after = []
+        return head[:m.start(1)] + "        if (%s)\n    %s" % (test_, m.group(1)) + head[m.end(1):]
+
     def unit(self):
         p = self.p
+        name = next((x[2] for x in p.before if x[0] == "object"), None)
+        head = p.u.head
+        if name and p.after:
+            self.tmp, self.t.own = name, {a[1] for a in atoms([tuple(p.after)]) | {b for x in flat(p.after) for b in atoms(x)} if a[0] in "as" and str(a[1]).startswith(name + ".")}
+            head = self.own_end(head)
         self.find_tags(p.before + p.arms[0] + p.arms[1] + p.after + p.rest)
         self.add(1, "if ((unsigned int)%s <= (unsigned int)((M(8) - M(4)) %s %d)) {" % ((p.n,) + p.div))
         self.add(2, "if ((unsigned int)%s > 0) {" % p.n)
@@ -1339,7 +1383,6 @@ class Write:
         self.add(1, "} else {")
         self.grow(2)
         self.add(1, "}")
-        head = p.u.head
         for f, n in self.tags.items():
             m = re.search(r"(?m)^((?:extern \"C\" )?)(\w+) (__\w+) %s\(\.\.\.\)([^;]*);\n" % f, head)
             if not m:
