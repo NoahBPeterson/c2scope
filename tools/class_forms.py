@@ -32,7 +32,7 @@ def _pure(e):
     return not re.search(r"->\w+\(|\b(?:FUN_[0-9a-f]{8}|_\w+|sqrt|acos|Sse\w+)\(", e)
 
 
-@textmemo.memo
+@textmemo.memo(keep=64)
 def _names(text):
     """How often each name stands in the text (not as a member: `.x`)."""
     return collections.Counter(re.findall(r"(?<![.\w])\w+", text))

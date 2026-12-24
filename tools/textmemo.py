@@ -22,8 +22,11 @@ WORK = [0]                        # work(): the units done since the program beg
 RATE = 1000000                    # units a second (see spent)
 
 
-def memo(fn):
-    """fn, computed once per arguments (hashable) until clear(). An exception is kept as well."""
+def memo(fn=None, keep=0):
+    """fn, computed once per arguments (hashable) until clear(). An exception is kept as well. keep: no more results than
+    that at a time (`@textmemo.memo(keep=64)`), for large ones that are only asked for again soon."""
+    if fn is None:
+        return functools.partial(memo, keep=keep)
     kept = {}
     _CACHES.append(kept)
     done = WORK
@@ -39,6 +42,8 @@ def memo(fn):
                 got = (fn(*args, **kw), None)
             except Exception as ex:
                 got = (None, ex)
+            if keep and len(kept) >= keep:
+                kept.clear()
             kept[key] = got
         if got[1] is not None:
             raise got[1].with_traceback(None)

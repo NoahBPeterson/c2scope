@@ -91,6 +91,8 @@ class Unit:
                 got = cls._read(text)
             except degoto.Fail as ex:
                 got = ex
+            if len(_READ) >= 64:                   # (large; a text's rules run one after another)
+                _READ.clear()
             _READ[text] = got
         if isinstance(got, degoto.Fail):
             raise got.with_traceback(None)
@@ -1643,7 +1645,7 @@ _FIELD = re.compile(r"^\(int\)\(*(?:\(int\))?\(*\*\(int\*\)\(\(char\*\)\((?:t\d+
 
 def reread(u):
     """A member read once and kept, read again at each use where no call comes between (c2 makes the one load of it)."""
-    after, defs = None, definitions(u)
+    after, defs, every = None, definitions(u), None
     sets = collections.Counter(q for q, _e, _n in defs)
     ch = False
     for v, e, n in defs:
@@ -1655,14 +1657,18 @@ def reread(u):
             continue
         after = after or liveness(u)[0]          # (before the first change)
         rx = re.compile(r"\b%s\b" % v)
-        nodes = [x for _l, _i, x, _p in walk_nodes(u.body) if x is not n]
-        if any(v in after.get(id(x), ()) and CALL.search((x.text if x.kind == "stmt" else x.cond) or "") for x in nodes):
+        if every is None:                        # (as they are since the last change)
+            every = [x for _l, _i, x, _p in walk_nodes(u.body)]
+            calls = [after[id(x)] for x in every if id(x) in after and CALL.search(
+                (x.text if x.kind == "stmt" else x.cond) or "")]
+            stores = [x for x in every if id(x) in after and x.kind == "stmt" and x.text.startswith("*(")]
+        if any(v in a for a in calls):           # (n itself makes no call and is no store)
             continue
         at = re.search(r"\(char\*\)\(\w+\) \+ (\d+)\)", e).group(1)
         st = re.compile(r"^\*\(\w[\w ]*\*\)\(\(char\*\)\(.*?\) \+ %s\) [-+|&^]?= " % at)
-        if any(v in after.get(id(x), ()) and x.kind == "stmt" and st.match(x.text) for x in nodes):
+        if any(st.match(x.text) and v in after[id(x)] for x in stores):
             continue                                 # (written while the old value is still wanted: 00c446d0)
-        nodes = [x for x in nodes if x.text and v in x.text or x.cond and v in x.cond]
+        nodes = [x for x in every if x is not n and (x.text and v in x.text or x.cond and v in x.cond)]
         if sum(len(rx.findall(getattr(x, f) or "")) for x in nodes for f in ("text", "cond")) < 2:
             continue
         for x in nodes:
@@ -1673,7 +1679,7 @@ def reread(u):
             if x is n:
                 del lst[degoto._idx(lst, n)]
                 break
-        ch = True
+        ch, every = True, None
     return ch
 
 

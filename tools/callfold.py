@@ -132,10 +132,16 @@ def _indent(s):
     return len(s) - len(s.lstrip())
 
 
-def _dead_later(lines, j, t):
+def _jumps(lines):
+    """Is there a goto or a label among the lines?"""
+    return any(x is not None and ("goto" in x or "L" in x and ":" in x) and re.search(r"\bgoto\b|^\s*L\w+:", x)
+               for x in lines)
+
+
+def _dead_later(lines, j, t, jumps=None):
     """Structured code, no loop around statement j and no goto: control after j only moves down the text, so t's value
-    is dead after j when each later read of t has a write of t above it in its own block, after j."""
-    if any(x is not None and ("goto" in x or "L" in x and ":" in x) and re.search(r"\bgoto\b|^\s*L\w+:", x) for x in lines):
+    is dead after j when each later read of t has a write of t above it in its own block, after j. jumps: _jumps(lines), where the caller has it."""
+    if _jumps(lines) if jumps is None else jumps:
         return False
     lvl = _indent(lines[j])
     for q in range(j - 1, -1, -1):              # the blocks around j: none a loop
@@ -150,7 +156,7 @@ def _dead_later(lines, j, t):
                 break
     for r in range(j + 1, len(lines)):
         x = lines[r]
-        if x is None or not re.search(r"\b%s\b" % t, x):
+        if x is None or t not in x or not re.search(r"\b%s\b" % t, x):
             continue
         m = re.match(r"^\s*%s = (.*)$" % t, x)
         if m and not re.search(r"\b%s\b" % t, m.group(1)):
@@ -223,7 +229,7 @@ def fold(text):
         m = DECL.match(l)
         if m:
             decl[m.group(1)] = decl.get(m.group(1), []) + [k]
-    changed = True
+    changed, jumps = True, None                   # (folding moves no goto)
     while changed:
         changed = False
         occ = collections.Counter(re.findall(r"\bt\d+\b", "\n".join(l or "" for l in lines)))
@@ -259,7 +265,9 @@ def fold(text):
             if len(re.findall(r"\b%s\b" % t, rhs)) != 1:
                 continue
             only = occ.get(t) == 3 and not re.match(r"^%s%s = " % (ind, t), lines[j])
-            if not only and not _dead_after(lines, j, ind, t) and not _dead_later(lines, j, t):
+            if not only and jumps is None:
+                jumps = _jumps(lines)
+            if not only and not _dead_after(lines, j, ind, t) and not _dead_later(lines, j, t, jumps):
                 continue
             cp = re.match(r"^%s(t\d+) = \(int\)\(%s\);$" % (ind, t), lines[j])
             if cp and len(decl.get(cp.group(1), [])) == 1:
