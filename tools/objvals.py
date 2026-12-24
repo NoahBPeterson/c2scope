@@ -81,10 +81,25 @@ def _is_zero(e, L, k):
 
 @textmemo.memo
 def tags(text):
+    """The tags of _tags, also where one function is called several times, if each of its calls makes one."""
+    skip = set()
+    while "*(unsigned char*)&" in text:
+        new, bad = _tags(text, frozenset(skip)), set()
+        for l in new.split("\n"):
+            for name, _a, _b, args in calls(l):
+                m = re.search(r"\b%s\(([^()]*)\); ?\}?;?$" % name, new, re.M) if "il2c_tag" in new else None
+                ts = _split(m.group(1)) if m else []
+                if any(ty == "il2c_tag" and (k >= len(args) or args[k] != "il2c_tag()") for k, ty in enumerate(ts)):
+                    bad.add(name)
+        if not bad - skip:
+            return new
+        skip |= bad
+    return text
+
+
+def _tags(text, many=None):
     """`f(first, last, false_type())`: a byte of 0 stored in a slot of its own whose whole dword is then pushed is an
     empty class passed by value, made on the spot."""
-    if "*(unsigned char*)&" not in text:
-        return text
     done, again = True, []
     while done:
         done = False
@@ -115,7 +130,7 @@ def tags(text):
             rest = rest[:end] if end >= 0 else rest
             if count(x, rest) and not any(bare(e) == "&" + x for e in args):
                 continue
-            if sum(c[0] == name for z in L for c in calls(z)) != 1:
+            if many is not None and name in many or many is None and sum(c[0] == name for z in L for c in calls(z)) != 1:
                 continue
             top = "\n".join(L[:k])                     # (the home of a parameter that held an object of the whole
             if re.search(r"\(int\)&(?:hs_|p)?%s\b" % re.sub(r"^\D+", "a", x), top):
@@ -138,7 +153,7 @@ def tags(text):
 
 def tag_calls(text):
     """The functions that are handed a tag."""
-    return {int(m.group(1), 16) for m in re.finditer(r"\bFUN_([0-9a-f]{8})\([^;{}\n]*il2c_tag[(),]", text)}
+    return {int(m.group(1), 16) for m in re.finditer(r"\bFUN_([0-9a-f]{8})\([^;{}\n]*il2c_(?:tag|et)[(),]", text)}
 
 
 _FOUND = re.compile(
@@ -549,17 +564,175 @@ def widths(text, seen):
     return text
 
 
+def empties(text, path):
+    """`f(n, Hash(), Equal(), Alloc())` with const references: an address handed to a function that never looks at that
+    parameter is an empty object's, made on the spot (cl puts it on any free place, a parameter's home). path: the image."""
+    if not path or not re.search(r"\(int\)&(?:a|x|v_l)\d", text):
+        return text
+    import calleebody
+    decl = calleebody.declared(text)
+    for va, d in decl.items():
+        name = "FUN_%08x" % va
+        L = text.split("\n")
+        at = [(k, c) for k, l in enumerate(L) for c in calls(l) if c[0] == name]
+        if len(at) != 1:
+            continue
+        k, (_n, a, b, args) = at[0]
+        held = {}
+        for i, e in enumerate(args):
+            v = bare(e)
+            if re.match(r"^t\d+$", v):
+                ds = [q for q, l in enumerate(L) if re.match(r"^\s*%s = " % v, l)]
+                if len(ds) != 1 or count(v, text) != 3:
+                    continue
+                e_ = bare(L[ds[0]].split(" = ", 1)[1][:-1])
+                if e_.startswith("&"):
+                    held[i] = ds[0]
+                    v = e_
+            if re.match(r"^&(?:a|x|v_l)\d+$", v):
+                held.setdefault(i, None)
+        if not held or d[4] is not None and len(d[4]) != len(args):
+            continue
+        conv, this = ("thiscall", 1) if d[0] == "member" else (d[3].strip("_"), 0)
+        tys = d[4] or ["unsigned int"] * len(args)
+        n = sum(calleebody.slots(t) for t in tys)
+        sm = calleebody.summary(path, va, conv, n) if conv != "fastcall" else None
+        if not sm or len(sm[0]) < n + this:
+            continue
+        drop, ty = set(), "const il2c_et&"
+        for i, q in held.items():
+            p = this + sum(calleebody.slots(t) for t in tys[:i])
+            if sm[0][p] != ("no", "no", False, False) or (p - this) in sm[4] or p in sm[4]:
+                continue
+            new = retype(text, name, i, len(args), ty)
+            if new is None:
+                continue
+            text = new
+            args[i] = "il2c_et()"
+            drop |= {q} if q is not None else set()
+        if "il2c_et()" not in args:
+            continue
+        L = text.split("\n")
+        L[k] = L[k][:a] + ", ".join(args) + L[k][b:]
+        text = "\n".join(l for q, l in enumerate(L) if q not in drop)
+    if "il2c_et()" in text and "struct il2c_et " not in text:
+        text = "struct il2c_et { il2c_et() {} };\n" + text
+    return text
+
+
+_PUT = re.compile(r"^( +)(?:\(\*\((int|float)\*\)&(v_l\d+)\[(\d+)\]\)|\*\((int|float)\*\)&(v_l\d+)\[(\d+)\]|"
+                  r"\*\((int|float)\*\)\(\(char\*\)\((.+?)\)(?: \+ (\d+))?\)) = (.*);$")
+_TAKE = re.compile(r"^( +)(t\d+) = (?:\(int\)|\(float\))?\(*\*\((?:int|float)\*\)&(v_l\d+)\[(\d+)\]\)*;$")
+
+
+@textmemo.memo
+def copied(text):
+    """`mPolicy = Policy(10000.0f);`: three words or more of an object set and, in the same breath, stored to a second
+    place as well: the object is made by its constructor and copied whole. It lives from there on in a block of its own
+    (an object that had the place before is another one)."""
+    if "&v_l" not in text:
+        return text
+    L, hit = text.split("\n"), []
+    k = 0
+    while k < len(L):
+        e = k
+        while e < len(L) and L[e].startswith(" ") and L[e].endswith(";") and not _JUMP.match(L[e]) and not calls(L[e]) and "->" not in L[e] \
+                and not _DECL.match(L[e]):
+            e += 1
+        if e - k < 6:
+            k = e + 1
+            continue
+        obj, dst, take = {}, {}, {}
+        for q in range(k, e):
+            m = _TAKE.match(L[q])
+            if m:
+                take[m.group(2)] = (m.group(3), int(m.group(4)), q)
+                continue
+            m = _PUT.match(L[q])
+            if not m:
+                continue
+            if m.group(3) or m.group(6):
+                obj.setdefault(m.group(3) or m.group(6), {})[int(m.group(4) or m.group(7))] = (q, bare(m.group(11)).replace("(float)", ""))
+            else:
+                dst.setdefault(m.group(9), {})[int(m.group(10) or 0)] = (q, bare(m.group(11)))
+        done = False
+        for o, ws in obj.items():
+            for b, ds in dst.items():
+                at = {}
+                for off, (q, v) in ds.items():
+                    w = take[v][1] if v in take and take[v][0] == o and count(v, text) == 3 else next(
+                        (w for w, (_q, z) in ws.items() if z == v), None)
+                    if w is not None:
+                        at.setdefault(off - 4 * w, {})[w] = (q, v)
+                for off, got in at.items():
+                    n = len(got)
+                    if n < 3 or sorted(got) != list(range(n)) or set(ws) != set(got) or not any(v in take for _q, v in got.values()):
+                        continue
+                    drop = {q for q, _v in got.values()} | {take[v][2] for _q, v in got.values() if v in take}
+                    last = max(drop | {ws[w][0] for w in got})
+                    ind = re.match(r"^ *", L[last]).group(0)
+                    lo = min(ws[w][0] for w in got)
+                    out = [l for q, l in enumerate(L[k:last + 1], k) if q not in drop]
+                    L[k:last + 1] = out + ["%s*(il2c_so%d*)((char*)(%s) + %d) = *(il2c_so%d*)&%s;" % (ind, n, b, off, n, o)]
+                    hit.append((o, n, lo - sum(q < lo for q in drop)))
+                    done = True
+                    break
+                if done:
+                    break
+            if done:
+                break
+        k = k + 1 if done else e + 1
+        if done:
+            break
+    if not hit:
+        return text
+    o, n, lo = hit[0]
+    text = "\n".join(L)
+    if "struct il2c_so%d " % n not in text:
+        text = "struct il2c_so%d { int w[%d]; };\n" % (n, n) + text
+        lo += 1
+    return parted(text, o, n, lo)
+
+
+def parted(text, o, n, lo):
+    """The object o from line lo on as one of its own, of n words, where o was used before."""
+    L = text.split("\n")
+    hd = next(((a, b) for a, b in _heads(L) if a <= lo < b), None)
+    if not hd or not any(count(o, L[q]) and not _DECL.match(L[q]) for q in range(hd[0], lo)):
+        return text
+    a, b = hd
+    bl = _blocks(L, a, b)
+    new = "x9" + o[3:]
+    if not bl or bl[0][lo] != a or count(new, text) or any(re.match(r"^ *\w+:$", l) for l in L[a:b]):
+        return text                                        # (only at the function's outer level, without labels: the text's
+    ds = [q for q in range(a, b) if _DECL.match(L[q]) and _DECL.match(L[q]).group(3) == o]      # order is the code's)
+    if len(ds) != 1 or bl[0][ds[0]] != a:
+        return text
+    top = max([n] + [int(z) + 1 for q in range(lo, b) for z in re.findall(r"&%s\[(\d+)\]" % o, L[q])])
+    for q in range(lo, b):
+        L[q] = re.sub(r"\b%s\b" % o, new, L[q])
+    L.insert(ds[0], "    int %s[%d];" % (new, top))
+    return scopes("\n".join(L), (o, new))
+
+
 def first(text, lf):
     """The version that goes first, with the objects of this module (the last step of il2c_lift.unit)."""
     if not ON or "FUN_" not in text:
         return text
-    if WIDTHS:
+    x = pairs(tags(found(ends(joined(text)))))
+    if WIDTHS and "(int)&v_l" in x:
         seen = touched(lf)
-        text = widths(text, seen) if seen is not None else text
-    x = tail_calls(scopes(pairs(tags(found(ends(joined(text)))))), tail_targets(lf))
-    if BODIES and "il2c_tag" in x:
+        x = widths(x, seen) if seen is not None else x
+    path = getattr(getattr(lf, "img", None), "path", None)
+    if BODIES:
+        try:
+            x = empties(x, path)
+        except Exception:
+            pass
+    x = tail_calls(scopes(copied(x)), tail_targets(lf))
+    if BODIES and ("il2c_tag" in x or "il2c_et()" in x):
         import calleebody                               # a function that takes a tag is a container's own: its body
-        to, path = tag_calls(x), getattr(getattr(lf, "img", None), "path", None)       #  stands in the caller's unit
+        to = tag_calls(x)                               #  stands in the caller's unit
         if to and path:
             x = calleebody.bodies(x, path, lambda va, d: va in to)[0]
     return x
