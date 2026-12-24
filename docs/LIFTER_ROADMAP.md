@@ -23,6 +23,27 @@ all versions 298 -> **342 of 1,473 (23.2%)**; 1,000
 functions nobody studied, best of all versions 717 -> **765** (first version right 519 -> 564); regression set 986 -> **1,000 of 1,198**.
 A lift cut off by the 60-second limit now keeps the versions it has.
 
+**Third round, 2026-12-24** (four sets of rules, one for each way the first C++ differed from the source, and a check that
+runs it). First version only, functions whose source is known: 806 -> **875 of 1,198**, none lost; functions without a
+match when the set was made: 55 -> **59 of 499**. The held-out set above was not run again.
+
+| Rules (docs/c2/lift2il.md) | What they undo | Alone, of 1,198 | Added in the merge |
+|---|---|---|---|
+| `liftrun.py`'s findings (il2c.md section 6) | C++ that did something else than the original | 814 | +8 |
+| `stmtorder.py` | c2's scheduler: statements in machine-code order | 832 | +40 with the next row |
+| `srcflow.py` | lowered switches, jumps sent past a known test, merged returns | 819 | |
+| `loopform.py` | loops turned around, stepped pointers, counts down to zero | 818 | +9 |
+| `objforms.py` | small objects as dwords, inlined helpers | 817 | +8 |
+| `exprform.py` | one temporary per instruction | 806 | 4 more, but only when several versions are tried |
+
+- Of 1,409 functions whose lifted IL behaves like the original, the recompiled C++ does so for 1,291 (92%); 44 are wrong,
+  32 differ only after a null read (`tools/liftrun.py`).
+- The searches compile up to 60 versions in one cl process (`tools/clbatch.py`): 47 -> 272 compiles a second with 8
+  processes. 40 of 200 solved functions used their whole 60 seconds before and none does now, yet only 2 of them match:
+  most misses do not miss for lack of time. New rewrites are what is missing.
+- Known left: a joined return (0105bde0), larger objects in the frame (00f2e440, 00896210), a structure copy against
+  copies field by field in the same order (00eec3d0, 0058a950), `exprform`'s guesses in the first version.
+
 The second line is what decompiling a binary gets, since the original bytes are there to check against (3 of the 298 hold
 inline assembly, 4 a `goto`). 649 of its misses ran out of time. Measure with `work/passwalk/measure.sh TAG small first all`.
 

@@ -4332,6 +4332,10 @@ def _settled(vs, text, lf, va, size, flags):
             vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
         if not FIRST[0]:
             vs = vs + loopform.variants(vs[k_:])
+    if objforms.ON and not FIRST[0] and "*)" in vs[0][1] and "il2c_so" in vs[0][1]:
+        x = objforms.as_fields(vs[0][1])          # (a copy the source may have written member by member)
+        if x not in {t_ for _n, t_ in vs}:
+            vs = vs[:2] + [(vs[0][0] + "+fields", x)] + vs[2:]
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf

@@ -307,6 +307,24 @@ def _defs(text, v):
     return len(re.findall(r"(?m)^\s+%s = " % v, text))
 
 
+_CLOBBER = re.compile(r"FUN_\w+\(|->|\)\)\(|\b(?:mem\w+|_Inter\w+|str\w+|\w+_[0-9a-f]{8})\(|^\s*\+\+|^\s*--|\+\+;$|--;$")
+
+
+def _kept(text, v):
+    """text (what follows v's definition) reads v again after a call or a store that could change what v was read from,
+    or in a loop's next round."""
+    dirty = False
+    for l in text.split("\n"):
+        if re.search(r"\b%s\b" % v, l) and (dirty or re.match(r"^\s*(?:while|for|do)\b|^\s*\} while", l)):
+            return True
+        a = _ASSIGN.match(l)
+        st = re.match(r"^\s*(?:\*|\(\*|g_)[^=]*[^=!<>]=[^=]", l)
+        dirty |= bool(_CLOBBER.search(l)) or bool(st) and not a
+        if re.search(r"\b%s\b" % v, l) and len(_CLOBBER.findall(l)) > 1:
+            return True
+    return False
+
+
 def globinc(text, lf=None):
     """Spore 00c44940 (a bump allocator)."""
     did = False
@@ -319,6 +337,8 @@ def globinc(text, lf=None):
         s = re.search(r"(?m)^ +(t\d+) = \(int\)\(%s [-+] \(int\)\d+\);\n +\*\(int\*\)%s = \(int\)\(\1\);$" % (v, g), rest)
         if not s or re.search(r"\b%s\b" % v, re.split(r"(?m)^ {0,%d}\}" % len(m.group(1)), rest[s.end():])[0]):
             continue                                # still used after the store: a variable
+        if _kept(rest[:s.start()], v):
+            continue                                # (a call or store between: the value read before it is meant)
         text = _drop_decl(text[:i] + re.sub(r"\b%s\b" % v, lambda _m: "((int)(%s))" % e, rest), v)
         did = True
     return text if did else None
@@ -359,6 +379,15 @@ def retest(text, lf):
             if m.group(0) in text and _defs(text, v) == 1:
                 i = text.index(m.group(0))
                 cut = i + m.group(0).index("\n") + 1
+                if _kept(text[cut:], v):
+                    body = i + len(m.group(0))
+                    end = re.search(r"(?m)^%s\}" % m.group(1), text[body:])
+                    if not end or re.search(r"\b%s\b" % v, text[body + end.start():]):
+                        continue                    # (used behind the block too: one variable)
+                    test = re.sub(r"\b%s\b" % v, lambda _m: "((int)(%s))" % e, text[cut:body])
+                    text = text[:i] + test + "%s    %s = (int)(%s);\n" % (m.group(1), v, e) + text[body:]
+                    did = True                      # the second read, kept: `if (p->q) { T* r = p->q; ..`
+                    continue
                 text = _drop_decl(text[:i] + re.sub(r"\b%s\b" % v, lambda _m: "((int)(%s))" % e, text[cut:]), v)
                 did = True
     return text if did else None

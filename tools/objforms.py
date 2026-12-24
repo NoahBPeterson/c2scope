@@ -282,6 +282,17 @@ def _whole(c, L):
     return c[1] + (int(m.group(1)) if m else 0)
 
 
+def _root(L, b, lo):
+    """The variable whose value b has: through copies made once, before line lo."""
+    for _n in range(8):
+        d = [q for q, l in enumerate(L) if _DEF.match(l) and _DEF.match(l).group(2) == b]
+        m = re.match(r"^[()]*(?:\((?:int|char\*)\)[()]*)*(t\d+|p?a\d+|self|this)\)*$", _DEF.match(L[d[0]]).group(3)) if len(d) == 1 and d[0] < lo else None
+        if not m or any(re.match(r"^ *%s (?:[-+*/|&^%%]|<<|>>)?= " % m.group(1), l) for l in L[d[0] + 1:]):
+            break
+        b = m.group(1)
+    return b
+
+
 def _ok(L, run, writes, count, al):
     """The dwords' temporaries are the copy's alone, and nothing written between touches what is copied."""
     n, d0, c0 = len(run), run[0][0], run[0][1]
@@ -302,9 +313,12 @@ def _ok(L, run, writes, count, al):
                 re.search(r"\b%s\b" % t, L[q]) for q in range(lo, hi + 1) if q not in own)):
             return False
     ds, cs = (d0[1], d0[1] + 4 * n), (c0[1], c0[1] + 4 * n)
+    known = {_root(L, d0[0], lo), _root(L, c0[0], lo)}
     for j, w in writes:
         if j in own or not lo <= j <= hi:
             continue
+        if "&" not in w[0] and _root(L, w[0], lo) not in known:
+            return False      # (through a pointer that may point into the source: c2 kept the source's order there)
         if any(w[0] == b and w[1] < e and f < w[1] + 8 for b, (f, e) in ((d0[0], ds), (c0[0], cs))):
             return False
     for q in range(lo, hi + 1):
@@ -766,6 +780,28 @@ _FGET = re.compile(r"^\(*(?:\(int\)\(*)?\*\(int\*\)&(v_l\d+(?:\[\d+\])?)\)*$")
 _FCONST = re.compile(r"^(?:\(float\))?\(*-?[\d.]+(?:e[-+]?\d+)?f?\)*$")
 
 
+def _moved(L, at, value, k, own):
+    """The value line `at` puts into a slot is another one, or not there yet, when it is read at line k."""
+    names, mem = _words(value), "*(" in value
+    for q in range(min(at, k), max(at, k)):
+        if q == at or q in own and not re.match(r"^ *t\d+ = ", L[q]):
+            if q in own and q != at and mem and not _FSET.match(L[q]):
+                return True                       # (a member's store, then the load of the next value)
+            continue
+        s = _split(L[q])
+        if not s or s[1].strip() in names or mem and "*(" in s[1]:
+            return True
+    return False
+
+
+def as_fields(text):
+    """The structure assignments struct_copies wrote, a member at a time again: the source may have had that."""
+    def new(m):
+        ind, n, d, s = m.group(1), int(m.group(2)), m.group(3), m.group(4)
+        return "\n".join("%s*(int*)((char*)(%s) + %d) = *(int*)((char*)(%s) + %d);" % (ind, d, 4 * q, s, 4 * q) for q in range(n))
+    return re.sub(r"(?m)^( *)\*\(il2c_so(\d+)\*\)([^;=\n]+) = \*\(il2c_so\2\*\)([^;=\n]+);$", new, text)
+
+
 def built_values(text):
     """Three (or 2, 4) floats put into slots of the frame of their own, then copied as dwords to consecutive members: a
     small structure made by its constructor and assigned, `p->mPos = V3(0, 0, 0)` (Spore 00a3c5a0, 006f69c0)."""
@@ -812,6 +848,9 @@ def built_values(text):
         run = run[:4 if len(run) == 4 else 3]
         n = len(run)
         slots = [x[2] for x in run]
+        if any(_moved(L, x[0], x[1], k, {y for r in run for y in (r[0], r[1], r[2][0])}) for x in slots):
+            k += 1                                # (a member's value is not there yet at the first store)
+            continue
         if n < 2 or len({x[2] for x in slots}) < n or any(
                 uses(x[2]) - ("[" not in x[2]) != 2 * sum(1 for l in L if _FSET.match(l) and slot(
                     re.search(r"v_l\d+(?:\[\d+\])?", _FSET.match(l).group(2)).group(0)) == x[2]) for x in slots) or any(

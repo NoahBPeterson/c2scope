@@ -104,6 +104,8 @@ def _make(v):
         return dict(base, refused="%s: %s" % (type(e).__name__, str(e)[:120]))
     finally:
         signal.alarm(0)
+    if "il" not in o:
+        return dict(base, refused=str(o.get("refused") or o.get("error") or "no IL")[:160])
     o["cpp"], live = [], set()
     il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
     o["live"] = sorted(int(a, 16) for a in live)                       # stores to a frame slot that some path reads again

@@ -39,6 +39,12 @@ def il2c_stmtorder_tests():
     ok("stmtorder.globinc: the old value used before the store: read again", (so.globinc(bump) or "").count("*(int*)g_00500000") == 3)
     ok("stmtorder.globinc: used after the store: a variable",
           so.globinc(bump.replace("}\n", "    t5 = (int)(t1);\n}\n")) is None)
+    ok("stmtorder.globinc: a call before the old value's use: a variable",
+          so.globinc(bump.replace("    t4 =", "    ((C_1*)(a4))->s0((int)(a4));\n    t4 =")) is None)
+    later = test.replace("    }\n", "        FUN_00401000((unsigned int)(t1));\n    }\n", 1)
+    out = so.retest(later, copied) or ""
+    ok("stmtorder.retest: used after a call as well: read once more, into the variable",
+          out.count("g_00500000") == 2 and out.count("(unsigned int)(t1)") == 2)
 
 
 il2c_stmtorder_tests()

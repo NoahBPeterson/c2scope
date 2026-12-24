@@ -193,17 +193,13 @@ class MsvcPortabilityTests(unittest.TestCase):
     def test_run_retries_once_after_a_stale_server_port(self):
         resets, runs = [], []
 
-        class R:
-            def __init__(self, rc):
-                self.returncode = rc
-
-        def fake_run(cmd, **kw):
+        def fake_run(cmd, env_, out, timeout):
             runs.append(cmd)
             if len(runs) == 1:
-                kw["stdout"].write(b"wine: cannot find the server port: 0x0000044e\n")
-                return R(1)
-            kw["stdout"].write(b"ok\n")
-            return R(0)
+                out.write(b"wine: cannot find the server port: 0x0000044e\n")
+                return 1
+            out.write(b"ok\n")
+            return 0
 
         with mock.patch.object(msvc, "NATIVE", False), \
              mock.patch.object(msvc, "run_remote", return_value=None), \
@@ -211,22 +207,22 @@ class MsvcPortabilityTests(unittest.TestCase):
              mock.patch.object(msvc, "ensure_wine", side_effect=lambda e, reset=False: resets.append(reset)), \
              mock.patch.object(msvc, "tc", return_value=Path("cl.exe")), \
              mock.patch.object(msvc, "convert", side_effect=lambda a: a), \
-             mock.patch.object(subprocess, "run", side_effect=fake_run):
+             mock.patch.object(msvc, "run_tree", side_effect=fake_run):
             rc, text = msvc.run("cl", ["/c", "x.c"], capture=True)
         self.assertEqual((rc, text), (0, "ok\n"))
         self.assertEqual(resets, [False, True])
         self.assertEqual(len(runs), 2)
 
     def _run_with(self, results, answers=True, tool="cl"):
-        """msvc.run with subprocess.run giving `results` ((rc, output) per compile) in turn, and the health check
+        """msvc.run with run_tree giving `results` ((rc, output) per compile) in turn, and the health check
         `answers`. -> (msvc.run's answer, the compiles run, ensure_wine's reset arguments)."""
         resets, runs = [], []
 
-        def fake_run(cmd, **kw):
+        def fake_run(cmd, env_, out, timeout):
             rc, text = results[len(runs)]
             runs.append(cmd)
-            kw["stdout"].write(text)
-            return mock.Mock(returncode=rc)
+            out.write(text)
+            return rc
 
         with mock.patch.object(msvc, "NATIVE", False), \
              mock.patch.object(msvc, "run_remote", return_value=None), \
@@ -235,7 +231,7 @@ class MsvcPortabilityTests(unittest.TestCase):
              mock.patch.object(msvc, "server_answers", return_value=answers) as health, \
              mock.patch.object(msvc, "tc", return_value=Path("cl.exe")), \
              mock.patch.object(msvc, "convert", side_effect=lambda a: a), \
-             mock.patch.object(subprocess, "run", side_effect=fake_run):
+             mock.patch.object(msvc, "run_tree", side_effect=fake_run):
             r = msvc.run(tool, ["/c", "x.c"], capture=True)
         self.health = health.call_count
         return r, len(runs), resets

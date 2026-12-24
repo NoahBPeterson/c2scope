@@ -43,3 +43,17 @@ _lf = _ty.SimpleNamespace(pro=[0], ins=[_ty.SimpleNamespace(mnemonic="sub", op_s
                           aggregates={(-20, 16)}, frame_offsets=lambda: [-24, -20, -4])
 _of.frame_order("    int v_l24;\n    int v_l20;\n    int v_l4;\n", _lf)
 check("lift objects: the frame's sizes in order", sorted(_lf.aggregates), [(-20, 20)])
+
+# what a rule may not move: a store that may write into the copy's source, a member's value set after the first store
+_cp = ["    *(int*)((char*)(a4) + %d) = *(int*)((char*)(a8) + %d);" % (4 * _q, 4 * _q) for _q in range(4)]
+_w = lambda b: "int f(int a4, int a8, int a12)\n{\n%s\n}" % "\n".join(b)
+check("lift objects: four members copied are one structure assignment", "(il2c_so4*)" in _of.struct_copies(_w(_cp)), True)
+check("lift objects: not with a store through another pointer between them",
+      "il2c_so" in _of.struct_copies(_w(_cp[:2] + ["    *(int*)((char*)(a12)) = 5;"] + _cp[2:])), False)
+check("lift objects: a structure assignment as its members again",
+      [_l.replace(" + 0)", ")") for _l in _of.as_fields(_of.struct_copies(_w(_cp))).split("\n") if "= *" in _l].__len__(), 4)
+_v = lambda order: _w(["    int t1;", "    float v_l12;", "    float v_l8;"] + [{
+    "s0": "    v_l12 = t1;", "s1": "    v_l8 = t2;", "d1": "    t1 = *(float*)((char*)(a8));", "d2": "    t2 = *(float*)((char*)(a8) + 4);",
+    "m0": "    *(int*)((char*)(a4)) = *(int*)&v_l12;", "m1": "    *(int*)((char*)(a4) + 4) = *(int*)&v_l8;"}[_o] for _o in order.split()])
+check("lift objects: a value set after the first member's store is not read before it",
+      ["il2c_fv2(" in _of.built_values(_v(_o)) for _o in ("d1 d2 s0 s1 m0 m1", "d1 s0 m0 d2 s1 m1")], [True, False])
