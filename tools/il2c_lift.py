@@ -30,6 +30,7 @@ import cursorcopy
 import structcopy
 import unspill
 import whileloop
+import srcflow
 import swtree
 import rotnames
 import joinret
@@ -4127,7 +4128,7 @@ def first_form(text, lf, va, flags=None):
     functions as member functions, and what c2 may take to overlap. Each step that fails leaves the text as it was."""
     import class_forms
     steps = [grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
-             lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or joinret.join, lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
+             lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or (lambda t: joinret.join(t, trivial=not getattr(lf, "src_form", False))), lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
              step_first, lambda t: rot_order(t, lf)]
     if not (flags and "/TC" in flags.split()):
         steps.append(lambda t: class_forms.methods(t, va, "sd") if len(t) < 40000 else None)
@@ -4676,6 +4677,7 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
             # the lift as it came, gotos and all: tried last (lbench), after every goto-free rewrite
             lf.goto_variants = list(lf.goto_variants) + [("goto", raw)]
         text = lf.goto_variants[0][1]
+        lf.src_form = lf.goto_variants[0][0].startswith("src-")   # (its equal short returns are the source's)
     if vr:                                             # the join-temporary returns, first (degoto'd if still goto)
         try:
             vv = degoto.variants(vr) if degoto.HAS_GOTO.search(vr) else [("valret", vr)]
@@ -6284,6 +6286,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         if os.environ.get("L2C_SWTREE", "1") == "1" and _SWCHAINS[0] is not None:
             il = swtree.run(il, lf)
         il = sub_switch(il, lf)
+        if _SWCHAINS[0] is not None and os.environ.get("L2C_SRCFLOW", "1") == "1":
+            il = srcflow.trees(il, lf)            # (a table and compares of one value: one switch)
         if _FOLDING[0] and _SWCHAINS[0] is not None and os.environ.get("L2C_SWTREE", "1") == "1":
             il2 = swtree.run(il, lf, True)
             lf.swchains = len(il2) != len(il)
