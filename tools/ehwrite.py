@@ -112,6 +112,26 @@ def framed(lines, slots):
     return out
 
 
+X87 = re.compile(r"(?<![\w?@$.\[])(t\d+):([54])004\b")
+
+
+def wide(lines):
+    """A value the code keeps on the x87 stack has not been rounded to a float: its temporary is a double here (the C
+    runtime sets the unit to 53 bits), and only a store or an argument rounds it. (`a*a + b*b - c` with floats is another
+    number where the terms cancel out: M&B 00409ac0.)"""
+    out = []
+    for l in lines:
+        m = re.match(r"I \S+ (\S+) \S+ \S+ \| ", l)
+        if m and m[1] in ("OPARG", "OPCALL", "OPRET", "OPASM", "OPASMBLK"):
+            if m[1] == "OPCALL":                             # (its result: st0 as it is)
+                a, s, b = l.partition(" <- ")
+                l = X87.sub(r"\1:\g<2>008", a) + s + b
+        elif m:
+            l = X87.sub(r"\1:\g<2>008", l)
+        out.append(l)
+    return out
+
+
 class Writer:
     def __init__(self, lf, img, va, params, emitter, tidy=lambda t: t):
         """emitter(lines, params, ret): a LiftEmitter that shares its declarations with the others of this unit"""
@@ -164,7 +184,7 @@ class Writer:
             elif op in ("OPEHRESUME",) or op == "OPNONE":
                 continue
             out.append(l)
-        return framed(out, self.slots)
+        return wide(framed(out, self.slots))
 
     def text(self, il, who, ret, params=()):
         """(declarations, statements) of a part"""

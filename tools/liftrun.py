@@ -70,32 +70,53 @@ def _versions(lf, text, n):
     return out[:n]
 
 
-def _make(v):
-    """(worker) one function: ilexport's facts plus `cpp`: [{name, text, obj or err}]"""
+def _texts(v, r, forms):
+    """[(name, form, text)], the lifter, why the first form is not the lifter's usual one. A form over the time limit or
+    refused is left out; the last reason is raised when none is there."""
     import signal
-    import corpus, il2c_lift, ilexport as E, w8_emit, w8_score
-    r = E.rows[v]
+    import corpus, il2c_lift, ilexport as E
+    va, out, first, why = int(v, 16), [], None, None
+    for f in forms:
+        if out and not _G["all"]:                              # (the forms are tried in turn: the first that gives a text)
+            break
+        n0, _G["n"] = _G["n"], _G["n"] if f != "general" else 1
+        il2c_lift._SOFAR[0], il2c_lift.FIRST[0] = None, _G["n"] == 1
+        signal.alarm(_G["seconds"])
+        try:
+            text, lf = il2c_lift.runnable(E.img, va, r["size"], corpus.unpack(r["mask"]), r["flags"], form=f)
+            out += [(name, lf.form, t) for name, t in _versions(lf, text, _G["n"])]
+            first, why = first or lf, why or lf.form_why
+        except Late as e:
+            got = il2c_lift._SOFAR[0]
+            if f != "general" and got and got[0] == va and got[1]:
+                out += [(name, "source", t) for name, t in list(got[1])[:_G["n"]]]
+            why = e = Exception("lifting takes over %d s" % _G["seconds"])
+        except Exception as e:
+            if hasattr(e, "parent"):
+                raise
+            why = e if why is None else why
+        finally:
+            signal.alarm(0)
+            _G["n"] = n0
+    if not out:
+        raise why
+    return out, first, why
 
-    def late(*_a):
-        raise Late()
-    signal.signal(signal.SIGALRM, late)
-    signal.alarm(_G["seconds"])
+
+def _lifted(v):
+    """one function: ilexport's facts plus `cpp`: [{name, form, src}], the texts written"""
+    import signal
+    import ilexport as E, w8_emit, il2c_lift
+    r = E.rows[v]
     base = dict(va=v, size=r["size"], status=r["status"], c2=r["c2"], flags=r["flags"], nins=0)
+    lf = why = None
     try:
         w8_emit.MASKS = _G["masks"]
-        text = lf = None
         if v in _G["texts"]:
-            vs = [("given", _G["texts"][v])]
+            vs = [("given", "given", _G["texts"][v])]
         else:
-            il2c_lift._SOFAR[0] = None
-            try:
-                text, lf = il2c_lift.unit(E.img, int(v, 16), r["size"], corpus.unpack(r["mask"]), flags=r["flags"])
-                vs = _versions(lf, text, _G["n"])
-            except Late:
-                got = il2c_lift._SOFAR[0]
-                if not (got and got[0] == int(v, 16) and got[1]):
-                    return dict(base, error="lifting takes over %d s" % _G["seconds"])
-                vs = list(got[1])[:_G["n"]]
+            forms = ["general", "source"] if il2c_lift.eh_function(E.img, int(v, 16), r["size"]) else ["source", "general"]
+            vs, lf, why = _texts(v, r, _G["forms"] or forms)
         signal.alarm(_G["seconds"])
         o = dict(base, **E.one(v))
     except Late:
@@ -104,27 +125,43 @@ def _make(v):
         return dict(base, refused="%s: %s" % (type(e).__name__, str(e)[:120]))
     finally:
         signal.alarm(0)
+    if why is not None:
+        o["form_why"] = str(why)[:200]
     o["cpp"], live = [], set()
-    il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
+    if "il" in o:
+        il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
     o["live"] = sorted(int(a, 16) for a in live)                       # stores to a frame slot that some path reads again
     o["objs"] = sorted({x["off"] for x in (getattr(lf, "eh", None) or {}).get("states", ()) if x["kind"] == "local" and x["off"] < 0})
-    for k, (name, t) in enumerate(vs):
+    for k, (name, form, t) in enumerate(vs):
         p = os.path.join(_G["dir"], "%s.%d.cpp" % (v, k))
         with open(p, "w") as f:
             f.write(t + "\n")
-        obj, log = w8_score.compile_one((p, r["flags"], "lr_%s_%s_%d" % (_G["tag"], v, k)))
-        x = dict(name=name, src=p)
+        o["cpp"].append(dict(name=name, form=form, src=p))
+    return o
+
+
+def _make(vs):
+    """(worker) some functions lifted, their texts compiled together"""
+    import signal
+    import clbatch
+
+    def late(*_a):
+        raise Late()
+    signal.signal(signal.SIGALRM, late)
+    out = [_lifted(v) for v in vs]
+    todo = [(o, x) for o in out for x in o.get("cpp", ())]
+    done = clbatch.compile_many([(x["src"], o["flags"], "lr_%s_%s" % (_G["tag"], os.path.basename(x["src"])[:-4])) for o, x in todo])
+    for (o, x), (obj, log) in zip(todo, done):
         if obj:
-            x["obj"] = p[:-4] + ".obj"
+            x["obj"] = x["src"][:-4] + ".obj"
             with open(obj, "rb") as f, open(x["obj"], "wb") as g:
                 g.write(f.read())
         else:
             x["err"] = next((l.split(": ", 1)[-1].strip()[:160] for l in (log or "").splitlines() if " error " in l), "cl failed")
-        o["cpp"].append(x)
-    return o
+    return out
 
 
-def make(corp, vas, d, jobs=3, n=1, seconds=60, texts=None):
+def make(corp, vas, d, jobs=3, n=1, seconds=60, texts=None, forms=None):
     """VAs -> d/units.jsonl"""
     import corpus, lbench, subprocess
     rows = {r["va"]: r for r in corpus.Corpus(corp).rows}
@@ -138,7 +175,7 @@ def make(corp, vas, d, jobs=3, n=1, seconds=60, texts=None):
         for build, vs in sorted(by.items()):          # a compiler build is a process's: one child for each
             job = os.path.join(d, "make_%s.json" % build)
             with open(job, "w") as g:
-                json.dump(dict(corp=corp, vas=vs, dir=d, jobs=jobs, n=n, seconds=seconds, texts=texts or {}, out=out + "." + build), g)
+                json.dump(dict(corp=corp, vas=vs, dir=d, jobs=jobs, n=n, seconds=seconds, texts=texts or {}, forms=forms, out=out + "." + build), g)
             subprocess.run([sys.executable, os.path.abspath(__file__), "_make", job], check=True, env=dict(os.environ, C2_BUILD=build))
             f.write(open(out + "." + build).read())
             os.remove(out + "." + build)
@@ -153,11 +190,15 @@ def _make_build(job):
     import corpus, ilexport as E
     E.CORPUS = j["corp"]
     E.init(os.environ["C2_BUILD"])
-    _G.update(dir=j["dir"], n=j["n"], seconds=j["seconds"], texts=j["texts"], tag=os.path.basename(j["dir"]),
+    _G.update(dir=j["dir"], n=j["n"], seconds=j["seconds"], texts=j["texts"], forms=None if j["forms"] in (None, "both") else [j["forms"]], all=j["forms"] == "both", tag=os.path.basename(j["dir"]),
               masks={int(r["va"], 16): corpus.unpack(r["mask"]) for r in E.c.rows})
     with open(j["out"], "w") as f, ProcessPoolExecutor(j["jobs"], mp_context=multiprocessing.get_context("fork")) as ex:
-        for x in as_completed([ex.submit(_make, v) for v in j["vas"]]):
-            f.write(json.dumps(x.result()) + "\n")
+        vs = sorted(j["vas"], key=lambda v: -E.rows[v]["size"])        # (the long ones first and alone)
+        big = [[v] for v in vs if E.rows[v]["size"] > 1500]
+        small = vs[len(big):]
+        n = max(1, min(16, len(small) // (4 * j["jobs"])))
+        for x in as_completed([ex.submit(_make, q) for q in big + [small[k::(len(small) + n - 1) // n] for k in range((len(small) + n - 1) // n)]]):
+            f.write("".join(json.dumps(o) + "\n" for o in x.result()))
             f.flush()
 
 
@@ -472,6 +513,9 @@ def _side(image):
                 return
             if not s.blob and OBJ <= a < OBJ + OBJN:            # (a made-up pointer that happens to be our object's place)
                 s.m.wild = True
+            if a == 0 and s.what(s.cur) == "fs":                # (fs:[0], the list of exception registrations)
+                uc.mem_write(0, struct.pack("<I", s.fs0))
+                return
             if frame(a):
                 for k in range(n):
                     w = s.wid.get(a + k)
@@ -488,6 +532,9 @@ def _side(image):
 
         def on_write(s, uc, acc, a, n, v, u):
             if s.quiet or s.m is None or OBJ <= a < OBJ + OBJN:
+                return
+            if a == 0 and s.what(s.cur) == "fs":
+                s.fs0 = v & M32
                 return
             b = (v & ((1 << 8 * n) - 1)).to_bytes(n, "little")
             if s.orig.base <= a < s.orig.base + s.orig.size and not s.writable(a):      # a stray pointer into the code
@@ -522,7 +569,7 @@ def _side(image):
             ev, s.pend, s.native, s.last, s.cur, s.skip = [], None, None, None, start, None
             s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.fsw = ev, {}, set(), 0, [], {}, [], [], getattr(s, "fsw", {})
             s.len = getattr(s, "len", {})
-            s.pairs, s.ticks, s.seed, s.plain = [], 0, seed, set()
+            s.pairs, s.ticks, s.seed, s.plain, s.fs0 = [], 0, seed, set(), M32
             for a, n in s.dirty:
                 uc.mem_write(a, bytes(s.orig.mem[a - s.orig.base:a - s.orig.base + n]))
             s.dirty = []
@@ -534,8 +581,8 @@ def _side(image):
             s.regs0 = {k: v & ~3 for k, v in K.regs0(seed).items()}
             for k, v in s.regs0.items():
                 uc.reg_write(K.REGS[k], v)
-            for r, v in ((U.UC_X86_REG_ESP, K.ESP0), (U.UC_X86_REG_EFLAGS, 0x202), (U.UC_X86_REG_FPCW, (0x27F, 0x7F, 0xA7F)[s.coarse]), (U.UC_X86_REG_FPTAG, 0xFFFF),
-                         (U.UC_X86_REG_FPSW, 0), (U.UC_X86_REG_MXCSR, (0x1F80, 0x7F80, 0x5F80)[s.coarse])):
+            for r, v in ((U.UC_X86_REG_ESP, K.ESP0), (U.UC_X86_REG_EFLAGS, 0x202), (U.UC_X86_REG_FPCW, (0x27F, 0x7F, 0xA7F, 0x47F, 0x87F)[s.coarse]), (U.UC_X86_REG_FPTAG, 0xFFFF),
+                         (U.UC_X86_REG_FPSW, 0), (U.UC_X86_REG_MXCSR, (0x1F80, 0x7F80, 0x5F80, 0x3F80, 0x5F80)[s.coarse])):
                 uc.reg_write(r, v)
             mem.w.update({K.ESP0 + k: (x, 0) for k, x in enumerate(struct.pack("<I", K.RET))})
             uc.mem_write(K.ESP0, struct.pack("<I", K.RET))
@@ -596,6 +643,8 @@ def _side(image):
                             ptr.append((j, q, [(o, bytes(mem.w[q + o + z][0] for z in range(4)), s.wid.get(q + o))
                                                for o in range(0, WINDOW, 4) if all(q + o + z in mem.w for z in range(4))]))
                     ev.append(("call", a, this, words, mem.segment(), ptr, s.last))
+                    if c["over"]:                             # (it throws or ends the program: nothing after it runs)
+                        return
                     ncall += 1
                     if ncall > K.MAXCALL:
                         raise K.Stop()
@@ -940,7 +989,7 @@ def _side(image):
             elif pop and pop // 4 > w:
                 w = pop // 4
             t = [K.TY.get(d.rsplit(":", 1)[1], ("i", 4, 0)) for d in x["d"]]
-            return dict(key=key, this=this, words=w, pop=pop if pop is not None else 4 * w if this or "stdcall" in x["n"] else 0,
+            return dict(key=key, this=this, words=w, over=key in s.o.get("noret", ()) or key in s.o.get("throws", ()), pop=pop if pop is not None else 4 * w if this or "stdcall" in x["n"] else 0,
                         ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 for q in t), x=x)
 
         def sizes(s, key, n):
@@ -1120,8 +1169,8 @@ def _side(image):
                     res["rounding"] += 1
                     return None
                 # is the state one where the last bit decides (the sine of 1e10)? The original beside itself, its float
-                # instructions rounding to single precision, then upwards
-                for A.coarse in (1, 2) if bad[-1] and floats else ():
+                # instructions rounding to single precision, upwards, and both, up and down
+                for A.coarse in (1, 2, 3, 4) if bad[-1] and floats else ():
                     A.told = set()
                     ev, vals, ours = A.ev, A.fpvals, (B.ev, B.fpvals)
                     calls.clear()
@@ -1257,7 +1306,9 @@ def _judge(l):
                 import traceback
                 x = dict(verdict="not judged", nj={"crash " + traceback.format_exc()[-400:]: 1})
                 _D["duo"].fresh()
-        out.append(dict(x, name=c["name"], src=c["src"]))
+        out.append(dict(x, name=c["name"], form=c.get("form"), src=c["src"]))
+    if o.get("form_why"):
+        r["form_why"] = o["form_why"]
     return dict(r, **dict(out[0], versions=out[1:]))
 
 
@@ -1277,7 +1328,7 @@ def judge(units, image, out, jobs, runs):
     print(dict(c))
 
 
-def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None):
+def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None, forms=None):
     """lift, compile and judge -> the verdicts"""
     import subprocess
     import liftforms
@@ -1285,7 +1336,7 @@ def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None):
     if not py:
         sys.exit("liftrun: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
     image = json.loads(open(corp).readline())["image"]
-    units, out = make(corp, vas, d, jobs, n, texts=texts), os.path.join(d, "out.jsonl")
+    units, out = make(corp, vas, d, jobs, n, texts=texts, forms=forms), os.path.join(d, "out.jsonl")
     subprocess.run([py, os.path.abspath(__file__), "_judge", units, image, out, str(jobs), str(runs)], check=True, stdout=subprocess.DEVNULL)
     return [json.loads(l) for l in open(out)]
 
@@ -1300,12 +1351,14 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--versions", type=int, default=1, help="judge up to N of the lifter's versions, not only the first")
     ap.add_argument("--runs", type=int, default=1200, help="at most this many states a function")
+    ap.add_argument("--form", choices=("source", "general", "both"), help="which C++ (il2c_lift.runnable): the source's own shape, the IL "
+                    "written down as it is, or both, each judged (default: what runnable gives, the general one where the other is refused)")
     ap.add_argument("--texts", help='{"VA": "C++"}: these texts in place of the lifter\'s')
     a = ap.parse_args()
     vas = ["%08x" % int(v, 16) for v in a.va.replace(",", " ").split() + (open(a.vas).read().split() if a.vas else [])]
     texts = json.load(open(a.texts)) if a.texts else None
     c = collections.Counter()
-    for r in run(a.corpus, vas or sorted(texts or ()), a.out, a.jobs, a.versions, a.runs, texts):
+    for r in run(a.corpus, vas or sorted(texts or ()), a.out, a.jobs, a.versions, a.runs, texts, a.form):
         c[r["verdict"]] += 1
         print("%s %6d bytes  %-14s %s" % (r["va"], r["size"], r["verdict"], (
             "%s: %s (seed %d)" % (r["kind"], r["msg"], r["seed"])) if r["verdict"] == "wrong" else r.get("msg") or (

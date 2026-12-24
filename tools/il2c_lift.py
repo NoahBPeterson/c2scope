@@ -4402,6 +4402,7 @@ def check_regs(img, va, lf, text):
             raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(r)))
 
 
+_ALWAYS = [False]         # unit_runs: also for a function whose frame needs no array
 _GENERAL = [False]        # an EH function by ehwrite.py: the behaviour, not the source's shape
 
 
@@ -4420,19 +4421,45 @@ class PlainFrame(Exception):
     """nothing in the function needs ehwrite.py"""
 
 
-def unit_runs(img, va, size, mask=None, flags=None, od=None):
+def unit_runs(img, va, size, mask=None, flags=None, od=None, always=False):
     """(C++ text, lifter) to run and not to match: a function with exception handling keeps all that it does (ehwrite.py).
     unit() looks for the source's own shape there; it has stand-ins (an undefined destructor, `__lift_catch_use`) that give
     the original's bytes and cannot run. A function that hands out the address of a local gets the same frame, one array:
-    unit() declares each local by itself, and how large the one behind an address is, is a guess."""
-    keep, _FOLDING[0], _GENERAL[0] = _FOLDING[0], False, True
+    unit() declares each local by itself, and how large the one behind an address is, is a guess. Any other function goes to
+    unit(); always: it is written this way too, the frame an array and a jump that has no structured form a goto."""
+    keep, _FOLDING[0], _GENERAL[0], _ALWAYS[0] = _FOLDING[0], False, True, always
     try:
-        return _unit(img, va, size, mask, flags, None, od)
+        text, lf = _unit(img, va, size, mask, flags, None, od)
+        check_regs(img, va, lf, text)
+        return text, lf
     except PlainFrame:
         _GENERAL[0], _FOLDING[0] = False, keep
         return unit(img, va, size, mask, flags, None, od)
     finally:
-        _GENERAL[0], _FOLDING[0] = False, keep
+        _GENERAL[0], _FOLDING[0], _ALWAYS[0] = False, keep, False
+
+
+def runnable(img, va, size, mask=None, flags=None, od=None, form=None):
+    """(C++ text, lifter) for any function whose code lifts to IL. lf.form says which C++ it is:
+      source    unit()'s, which looks for the source's own shape;
+      general   unit_runs(always=True): the IL written down as it is, with gotos, the frame one array of bytes. A function
+                with exception handlers gets this one first, and so does every function unit() refuses (lf.form_why: why).
+    form: only that one. What neither can write raises Unsupported."""
+    why = None
+    order = [form] if form else ["general", "source"] if eh_function(img, va, size) else ["source", "general"]
+    for k, f in enumerate(order):
+        try:
+            if f == "general":
+                text, lf = unit_runs(img, va, size, mask, flags, od, always=True)
+            else:
+                text, lf = unit(img, va, size, mask, flags, None, od)
+        except Exception as ex:
+            if hasattr(ex, "parent") or k == len(order) - 1:
+                raise
+            why = "%s: %s" % (type(ex).__name__, ex)
+            continue
+        lf.form, lf.form_why = f, why
+        return text, lf
 
 
 def eh_function(img, va, size):
@@ -7225,7 +7252,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                          CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
                          lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
     if _GENERAL[0] and not partial:
-        if not lf.eh and not any(re.search(r"<- _l\d+:\S+ ; .*\bs0=&", l) for l in lf.eh_il):
+        if not lf.eh and not _ALWAYS[0] and not any(re.search(r"<- _l\d+:\S+ ; .*\bs0=&", l) for l in lf.eh_il):
             raise PlainFrame()
         return eh_general(lf, img, va, params, ret, typed0, lang_c, bool(od), inl), lf
     if lf.eh:
@@ -7725,6 +7752,8 @@ INTRIN = {
 def sse_helpers_text():
     """spore-decomp's reviewed sse_helpers.h (SseRoundToInt, SseClamp, ...), included as text so a lifted unit compiles
     alone; a port into the project replaces it with `#include "sse_helpers.h"`. L2C_SSE_HELPERS names the file."""
+    if _GENERAL[0]:
+        return SSE_FALLBACK
     p, d = os.environ.get("L2C_SSE_HELPERS") or "", os.path.abspath(__file__)
     while not p or not os.path.isfile(p) and "L2C_SSE_HELPERS" not in os.environ:
         d, last = os.path.dirname(d), d                     # beside this checkout, or beside the one a worktree is in
