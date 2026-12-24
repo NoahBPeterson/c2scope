@@ -661,14 +661,14 @@ def mend(text):
     return "\n".join(ls)
 
 
-_LAST = re.compile(r"    if \(\(int\)\((a\d+)\) != \(int\)0\) \{\n        \(\((il2c_vc\d+)\*\)\(\(int\)\(\1\)\)\)->s(\d+)\(\);\n"
+_FREED = re.compile(r"    if \(\(int\)\((a\d+)\) != \(int\)0\) \{\n        \(\((il2c_vc\d+)\*\)\(\(int\)\(\1\)\)\)->s(\d+)\(\);\n"
                    r"        return;\n    \}\n    return;\n\}\n?$")
 
 
 def by_value(text):
     """A parameter the function lets go of last (`if (v) v->Release();` before its only return) is an object passed by
     value: its class's destructor does that."""
-    m = _LAST.search(text) if ON else None
+    m = _FREED.search(text) if ON else None
     e = text.find("\n{\n")
     if not m or e < 0 or re.search(r"\breturn\b", text[e:m.start()]):
         return None

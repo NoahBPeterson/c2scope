@@ -7,7 +7,8 @@ struct Ref {
     Ref(Counted* q) : p(q) { if (p) p->grab(); }
     Ref(const Ref& o) : p(o.p) { if (p) p->grab(); }
     ~Ref() { if (p) p->drop(); }
-    Ref& operator=(const Ref& o) { if (o.p != p) { Counted* old = p; Counted* q = o.p; if (q) q->grab(); p = q; if (old) old->drop(); } return *this; }
+    Ref& operator=(const Ref& o) { return *this = o.p; }
+    Ref& operator=(Counted* q) { if (q != p) { Counted* old = p; if (q) q->grab(); p = q; if (old) old->drop(); } return *this; }
 };
 
 // the smallest first, moved up by one each time
@@ -77,4 +78,26 @@ KnotsOut gr_copy(Knots first, Knots last, Knot* to)
             r.p->tag = s->tag;
         }
     return r;
+}
+
+// a counted pointer passed by value: let go of by the function that gets it, copied into the argument's place by its caller
+int rp_before(Counted* a, Counted* b);
+__declspec(noinline) void rp_up(Ref* first, int at, int top, Ref v)
+{
+    for (int i = (at - 1) >> 1; at > top && rp_before(first[i].p, v.p); i = (at - 1) >> 1) {
+        first[at] = first[i];
+        at = i;
+    }
+    first[at] = v;
+}
+void rp_all(Ref* first, Ref* last)
+{
+    int n = last - first;
+    if (n >= 2) {
+        int h = ((n - 2) >> 1) + 1;
+        do {
+            --h;
+            rp_up(first, h, n, first[h]);
+        } while (h != 0);
+    }
 }

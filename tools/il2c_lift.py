@@ -4296,9 +4296,9 @@ def _settled(vs, text, lf, va, size, flags):
     import regcallee                                # callees with a register convention of their own, into the unit
     asc_ = bool(flags) and "/TC" in flags.split()
     if _RAW[0] and size <= 4500 and not asc_ and not (flags and "/Od" in flags.split()):
-        import refptr                            # reference-counted pointers as objects (refptr.py): the version that goes first
+        import refptr, argobj                    # reference-counted pointers as objects (refptr.py): the version that goes first
         try:
-            x = refptr.raised(_RAW[0], lf)
+            x = refptr.raised(argobj.unslot(_RAW[0], lf) or _RAW[0], lf)
             x = x and refptr.mend(first_form(x, lf, va, flags))
         except Exception:
             x = None
@@ -4343,9 +4343,8 @@ def _settled(vs, text, lf, va, size, flags):
         if not FIRST[0]:
             vs = vs + loopform.variants(vs[k_:])
     if not asc_ and not (flags and "/Od" in flags.split()):
-        import refptr
-        import iterparam, grouped
-        for n_, f_ in (("+tail", lambda t: refptr.tail_calls(t, lf)), ("+iter", lambda t: iterparam.rewrite(t, lf, va)),
+        import refptr, iterparam, grouped, argobj
+        for n_, f_ in (("+val", refptr.by_value), ("+arg", lambda t: argobj.rewrite(t, lf)), ("+tail", lambda t: refptr.tail_calls(t, lf)), ("+iter", lambda t: iterparam.rewrite(t, lf, va)),
                        ("+group", lambda t: grouped.rewrite(t, lf))):
             x = f_(vs[0][1])
             if x and x != vs[0][1]:

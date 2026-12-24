@@ -1,4 +1,4 @@
-# tools/refptr.py, iterparam.py, grouped.py, vtstores.py: reference counts, iterators by value, member objects, last calls that are jumps and runs of
+# tools/refptr.py, iterparam.py, grouped.py, argobj.py, vtstores.py: reference counts, iterators by value, member objects, last calls that are jumps and runs of
 # vtable stores in the lifted C++. Self-made source compiled, lifted from its own bytes and recompiled: the first C++
 _py = """
 import sys, json
@@ -22,6 +22,8 @@ for _nm, _what in (("rp_front", "counted pointers moved along an array"),
                    ("rp_made", "a counted local filled by a callee"),
                    ("it_copy", "iterators passed by value, one returned"),
                    ("gr_copy", "elements with member objects copied: cl's second pointer"),
+                   ("rp_up", "a counted pointer passed by value"),
+                   ("rp_all", "one copied into the argument's place"),
                    ("tc_made", "a last call that is a jump")):
     check("lift refptr: %s" % _what, next((v for k, v in _got.items() if k.startswith("?%s@@" % _nm)), _got.get("error", "?")),
           "MATCH")
