@@ -367,8 +367,41 @@ class Walk:
         self.out = []
 
     def run(self, lst):
-        for n in lst:
-            self.node(n)
+        i = 0
+        while i < len(lst):
+            if i + 2 < len(lst) and lst[i + 1].kind == "do" and self.flagged(*lst[i:i + 3]):
+                i += 3
+                continue
+            self.node(lst[i])
+            i += 1
+
+    def flagged(self, set0, do, last):
+        """`f = 0; do { if (a) { t = x; if (t == 0) break; } else t = 1; S; f = 1; break; } while (0); if (f == 0) Z`,
+        which stands for a jump into the else of `if (t != 0) S else Z`."""
+        m = re.match(r"^(il2c_f\d+) = 0;$", set0.text or "") if set0.kind == "stmt" else None
+        if not m or do.cond.strip() not in ("0", "(0)") or last.kind != "if" or last.els or last.cond.strip("() ") != m.group(1) + " == 0" or len(do.body) < 3:
+            return False
+        one_, brk = do.body[-2:]
+        first = do.body[0]
+        if one_.kind != "stmt" or one_.text != m.group(1) + " = 1;" or not is_break(brk) or first.kind != "if":
+            return False
+        for a, b in ((first.then, first.els), (first.els, first.then)):
+            t = a and b and a[-1].kind == "if" and not a[-1].els and len(a[-1].then) == 1 and is_break(a[-1].then[0]) and re.match(
+                r"^(\w+) == (?:\(int\))?0$", a[-1].cond)
+            if t:
+                break
+        else:
+            return False
+        rest = do.body[1:-2]
+        if any(is_break(n) for l, _i, n, _p in walk_nodes(rest + (b or []))):
+            return False
+        self.node(degoto.N("if", cond=first.cond, then=[n for n in first.then if n is not a[-1]], els=[n for n in first.els if n is not a[-1]]))
+        v = one(self.ev.env.get(t.group(1), con(0)))
+        other = v and v[0] == "phi" and (v[3] if a is first.then else v[2])
+        if not other or other[1] or not other[0]:
+            raise No("a jump into an else")
+        self.node(degoto.N("if", cond=t.group(1) + " != 0", then=rest, els=last.then))
+        return True
 
     def node(self, n):
         ev = self.ev
@@ -516,8 +549,19 @@ class Walk:
                 v = add(ev.env[name], v, 1 if op == "+" else -1)
             ev.env[name] = v
             return
-        if re.match(r"^(?:int|float|unsigned int) \w+ = ", s):
-            return self.stmt(re.sub(r"^(?:unsigned )?\w+ ", "", s, count=1))
+        m = re.match(r"^(?:int|float|unsigned int|char ?\*|int ?\*) ?(\w+) = (.*);$", s)
+        if m:
+            v = ev.value(m.group(2))
+            self.flush(k)
+            ev.env[m.group(1)] = v
+            return
+        m = re.match(r"^\(int\)\(new \(\(void\*\)\((.*)\)\) (N\d+_\w+)\((.*)\)\);$", s)
+        if m:
+            to, args = ev.value(m.group(1)), [ev.value(x) for x in split_top(m.group(3))]
+            self.flush(k)
+            self.out.append(("new", m.group(2), to, args, None, ev.at))
+            ev.at += 1
+            return
         m = re.match(r"^((G\d+)_\w+) (\w+)\((.*)\);$", s)
         if m:
             self.out.append(("object", m.group(1), m.group(3), ev.value(m.group(4)) if m.group(4) else None))
@@ -568,6 +612,10 @@ class Walk:
             ev.ver = {x: phi(c, v1[x], v2[x]) if v1.get(x) is not None and v2.get(x) is not None else None for x in set(v1) | set(v2)}
 
 
+def is_break(n):
+    return n.kind == "break" or n.kind == "stmt" and n.text == "break;"
+
+
 def ends(out):
     """Does every way through the effects return?"""
     return bool(out) and (out[-1][0] == "ret" or out[-1][0] == "if" and ends(out[-1][2]) and ends(out[-1][3]))
@@ -603,7 +651,8 @@ def nest(out):
                 rest = nest(out[i + 1:])
                 res.append(("if", x[1], a, b + rest) if da else ("if", x[1], a + rest, b))
                 return res
-            res.append(("if", x[1], a, b))
+            if a or b:
+                res.append(("if", x[1], a, b))
         else:
             res.append(x)
     return res
@@ -883,7 +932,7 @@ def guards(c, out):
 
 def when(x):
     """The time of an effect that changes memory, or None."""
-    if x[0] in ("call",) or x[0] == "store" and x[1][0] != "s":
+    if x[0] in ("call", "new") or x[0] == "store" and x[1][0] != "s":
         return x[5]
     return x[-1] if x[0] in LOOPS else None
 
@@ -1175,12 +1224,10 @@ class Write:
     def grow(self, d):
         p, t = self.p, self.t
         t.names, t.fields, t.own, t.slot = {}, {}, (), None
-        dv = "%s %d" % p.div
-        self.add(d, "unsigned int ps = (M(4) - M(0)) %s;" % dv)
-        self.add(d, "unsigned int g = ps > 0 ? 2 * ps : 1;")
-        self.add(d, "unsigned int ns = g > ps + %s ? g : ps + %s;" % (p.n, p.n))
+        self.add(d, "unsigned int ps = (M(4) - M(0)) %s %d;" % p.div)
+        self.sizes(d)
         t.names[p.ns] = "ns"
-        self.add(d, "int nd = ns != 0 ? %s(%s) : 0;" % (p.alloc[1], ", ".join(["ns * %d" % p.k] + [t.of(a) for a in p.alloc[3][1:]])))
+        self.storage(d, [t.of(a) for a in p.alloc[3][1:]])
         for v in p.nd:
             t.names[v] = "nd"
         self.tmp = self.slot = None
@@ -1192,8 +1239,9 @@ class Write:
                     raise No("a store in the growth")
                 stores.append(x)
                 continue
-            if x[0] == "if" and not stores:
-                self.freed(x, d)
+            if x[0] in ("if", "new", "ptr") and not stores:
+                if not self.made(x, rest, d):
+                    self.freed(x, d)
                 continue
             if x[0] in LOOPS and not stores:
                 self.step(x, d)
@@ -1203,6 +1251,8 @@ class Write:
                 raise No("order of the growth")
             if x[1] in ("memcpy", "memmove"):
                 self.move(x, d)
+                continue
+            if self.made(x, rest, d):
                 continue
             r = "r%d" % one(x[4])[1]
             if not any(one(x[4]) in atoms(y) for y in p.rest if y is not x):
@@ -1228,6 +1278,17 @@ class Write:
         self.add(d, "M(0) = nd;")
         self.add(d, "M(4) = %s;" % t.of(got[4]))
         self.add(d, "M(8) = nd + ns * %d;" % p.k)
+
+    def storage(self, d, args):
+        self.add(d, "int nd = ns != 0 ? %s(%s) : 0;" % (self.p.alloc[1], ", ".join(["ns * %d" % self.p.k] + args)))
+
+    def sizes(self, d):
+        self.add(d, "unsigned int g = ps > 0 ? 2 * ps : 1;")
+        self.add(d, "unsigned int ns = g > ps + %s ? g : ps + %s;" % (self.p.n, self.p.n))
+
+    def made(self, x, rest, d):
+        """An element constructed in the new storage by itself (vecone)."""
+        return False
 
     def freed(self, x, d):
         """What is done with the old storage, as an inline function of its address."""
@@ -1325,13 +1386,16 @@ class Write:
 
     def step(self, x, d):
         """`end += n;` in front of the call that takes the first copy's end and n elements on."""
-        gap = mul(atom(("p", self.p.n)), self.p.k)
+        gap = self.gap()
         for v in x[3] if x[0] == "call" else x[1:4] if x[0] == "ucopy" else ():
             was = add(v, gap, -1)
             if v not in self.t.names and self.t.names.get(was, "")[:1] in ("r", "u") and self.t.names[was] != "ns":
                 name = self.t.names.pop(was)
-                self.add(d, "%s += %s * %d;" % (name, self.p.n, self.p.k))
+                self.add(d, "%s += %s;" % (name, self.t.of(gap)))
                 self.t.names[v] = name
+
+    def gap(self):
+        return mul(atom(("p", self.p.n)), self.p.k)
 
     def move(self, x, d):
         """A copy of whole elements by memcpy: its result and as many elements on."""
@@ -1383,6 +1447,11 @@ class Write:
         self.add(1, "} else {")
         self.grow(2)
         self.add(1, "}")
+        return self.finish(head)
+
+    def finish(self, head):
+        """The unit: the declarations with what the text needs, the function's lines."""
+        p = self.p
         for f, n in self.tags.items():
             m = re.search(r"(?m)^((?:extern \"C\" )?)(\w+) (__\w+) %s\(\.\.\.\)([^;]*);\n" % f, head)
             if not m:
