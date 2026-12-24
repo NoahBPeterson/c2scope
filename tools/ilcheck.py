@@ -645,7 +645,7 @@ class Asm:
                 d=int(il.sw[i[0]]['n']['def'][1:],16)
                 for j in o['ins'][max(0,k-5):k]:
                     if j[2] in('ja','jae') and j[3]==d: s.swja[j[0]]=i[0]; s.stops.add(j[0])
-        s.swf={}; s.last=s.last2=None; s.free=None
+        s.swf={}; s.last=s.last2=None; s.free=None; s.word=set()
         for k,v in R0.items(): uc.reg_write(REGS[k],v)
         uc.reg_write(UC_X86_REG_ESP,ESP0); uc.reg_write(UC_X86_REG_EFLAGS,0x202); uc.reg_write(UC_X86_REG_FPCW,0x27f); uc.reg_write(UC_X86_REG_FPTAG,0xffff); uc.reg_write(UC_X86_REG_FPSW,0); uc.reg_write(UC_X86_REG_MXCSR,0x1f80)
         mem.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))}); uc.mem_write(ESP0,struct.pack('<I',RET))
@@ -663,8 +663,8 @@ class Asm:
                 esp=uc.reg_read(UC_X86_REG_ESP)
                 if a==RET:
                     want=ESP0+4+s.retpop(o)
-                    if esp!=want: raise NotJudged('stack off by %d at the ret'%(esp-want))
-                    ev.append(('ret',mem.segment(),s.state())); return
+                    if esp!=want: s.isoff(); raise NotJudged('stack off by %d at the ret'%(esp-want))
+                    s.built(); ev.append(('ret',mem.segment(),s.state())); return
                 if s.pend: q,s.pend=s.pend,None; mem.wr(q,bytes(uc.mem_read(q,4)))
                 if a in SYS:
                     s.seen.add(a); g=mem.segment(); s.system(SYS[a][2]); ev.append(('sys',a,s.dev.log[-1],g)); pc=a+SYS[a][1]; continue
@@ -718,7 +718,7 @@ class Asm:
                 # a call (or a tail jump out of the function: the return address is on the stack)
                 if tail:
                     key=s.last; i=ins.get(key)
-                    if i and i[2]=='ret': raise NotJudged('the stack is off at a ret')
+                    if i and i[2]=='ret': s.isoff(); raise NotJudged('the stack is off at a ret')
                     if i and i[2][0]!='j': raise NotJudged('the code runs off its end')
                     tg=a; sp=esp+4
                 else:
@@ -727,7 +727,9 @@ class Asm:
                 if not lines and not tail and tg is not None and s.img.base<=tg<s.img.base+s.img.size and s.img.mem[tg-s.img.base] not in (0xff,):
                     HELP[tg]+=1
                     if lines is None and tg in il.bc and i[4][0]==4:      # copy-constructs an argument: judged at its call
-                        cx=uc.reg_read(UC_X86_REG_ECX); mem.built[cx]=(tg,struct.unpack('<I',mem.rd(esp,4))[0],a)
+                        cx=uc.reg_read(UC_X86_REG_ECX)
+                        if cx in mem.built: s.built()
+                        mem.built[cx]=(tg,struct.unpack('<I',mem.rd(esp,4))[0],a)
                         for q,z in enumerate((UC_X86_REG_EAX,UC_X86_REG_ECX,UC_X86_REG_EDX)): uc.reg_write(z,cx if not q else mix(seed,mem.g,q,a)&M32)
                         uc.reg_write(UC_X86_REG_ESP,esp+4); pc=a+i[1]; continue
                     if lines is None and key not in o.get('helpers',()) and tg<HELPLO: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
@@ -745,6 +747,8 @@ class Asm:
                 if lines is None: raise Wrong('call','the IL has no call at %x'%(key or a))
                 if not lines: raise NotJudged('a runtime helper')
                 x=lines[0]; this,w=il.words(x)
+                if 'thiscall' in x['n'] and len(x['s'])<2: raise Wrong('argument','a thiscall without its this (call at %x)'%key)
+                if i and i[2]=='call' and i[3] is None: s.word.add(key)
                 if w is None: raise NotJudged('by-value object')
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
                 rg=il.regargs.get(key,()); fk=[mem.fl.get(sp+4*k) if sp+4*k in mem.fl else None for k in range(w)]
@@ -783,9 +787,14 @@ class Asm:
                 pc=nxt
                 if pc==RET:
                     a=RET; esp=uc.reg_read(UC_X86_REG_ESP)
-                    if esp!=ESP0+4+(pop if tail else s.retpop(o)): raise NotJudged('stack off at a tail call')
-                    ev.append(('ret',mem.segment(),s.state())); return
+                    if esp!=ESP0+4+(pop if tail else s.retpop(o)): s.isoff(); raise NotJudged('stack off at a tail call')
+                    s.built(); ev.append(('ret',mem.segment(),s.state())); return
         finally: s.quiet=True
+    def isoff(s):
+        """the stack is off at the end: through a pointer, only the IL says what a call took off"""
+        if s.word: raise Wrong('argument','the stack is off at the ret: the IL passes too few or too many dwords, or the wrong way, at one of the calls through a pointer at '+', '.join('%x'%q for q in sorted(s.word)))
+    def built(s):
+        for tg,_v,a in s.m.built.values(): raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
     def retpop(s,o):
         for i in o['ins']:
             if i[2]=='ret':
