@@ -128,8 +128,8 @@ class Facts:
                 continue
             nexts, s, k, w, r, l = self.step(i, s, lo, hi, deep)
             low = min(low, l)
-            if i.mnemonic == "mov" and i.operands[0].type == X.X86_OP_MEM and not i.operands[0].mem.base and i.operands[1].type == X.X86_OP_REG:
-                dump |= r
+            if i.mnemonic == "mov" and i.operands[0].type == X.X86_OP_MEM and i.operands[1].type == X.X86_OP_REG and not i.operands[0].mem.index:
+                dump |= r & {self.img.md.reg_name(i.operands[1].reg)}
             words |= w
             regs |= r
             if k is not None:                                # an end: the bytes its ret pops, -1: not known
@@ -146,7 +146,7 @@ class Facts:
                     todo.append(t)
         if any(self.code[a].mnemonic in ASM for a in at if a in self.code):
             words, regs = set(), set()                       # (its helpers serve one and two operands: which is data)
-        if len(dump) > 4:                                    # (__report_gsfailure writes every register down: no arguments)
+        if len(dump) > 4:                                    # (__report_gsfailure, _invoke_watson write every register down: no arguments)
             regs -= dump
         if bad or not pops:
             mod |= {"eax", "ecx", "edx"}
@@ -206,6 +206,20 @@ class Facts:
             k = next(iter(self.img.insns(i.address + i.size, 16)), None)
             if k is not None and k.mnemonic == "mov" and k.op_str.split(", ")[0] == i.op_str.split(", ")[0] and k.operands[1].type != X.X86_OP_MEM:
                 rd -= {reg(ops[1])}                          # (overwritten at once: nothing reads it)
+        # `mov [ebp-4], ebx` .. `mov ebx, [ebp-4]`: a save too (memcpy's); a read when anything else takes the slot
+        keep = m == "mov" and len(ops) == 2 and slot(ops[0]) is not None and slot(ops[0]) < 0 and reg(ops[1]) in ("ebx", "esi", "edi") and \
+            reg(ops[1]) not in mod and reg(ops[1])
+        if keep:
+            rd -= {keep}
+        back = None
+        for o in ops:
+            q = slot(o) if o.type == X.X86_OP_MEM and o.access & 1 else None
+            if q is not None and sav.get(q, "")[:2] == "m:":
+                r = sav[q][2:]
+                if m == "mov" and reg(ops[0]) == r:
+                    back = r
+                else:
+                    regs.add(r)
         if m not in ("call",):
             regs |= {r for r in rd if r not in mod and r != "ebp"}
         for o in ops:
@@ -269,7 +283,7 @@ class Facts:
                 regs |= {r for r in f["regs"] if r not in mod and r != "ebp"}
                 if type(esp) is int:
                     words |= {k for k in ((esp + 4 * w - 4) // 4 for w in f["words"]) if k >= 0 and k not in wr}
-                    regs |= {sav[z] for z in (esp + 4 * w for w in f["words"]) if z in sav and sav[z] != "ebp"}   # (pushed for it)
+                    regs |= {sav[z][-3:] for z in (esp + 4 * w for w in f["words"]) if z in sav and sav[z] != "ebp"}   # (pushed for it)
                 mod |= f["mod"]
                 b = self.before(i)
                 if f["pop"] is None and f["regs"] == {"eax"} and f["mod"] <= {"eax", "ecx"} and b is not None and \
@@ -318,6 +332,10 @@ class Facts:
                         for z in list(sav):
                             if z < q + o.size and q < z + 4:
                                 del sav[z]
+            if keep:
+                sav[slot(ops[0])] = "m:" + keep
+            if back:
+                mod.discard(back)
         if m[0] == "f" and fp is not None:
             fp += -2 if m in FPOP2 else -1 if m in FPOP else 1 if m in FPUSH else 0
             if m in ("fninit", "finit"):
@@ -345,7 +363,10 @@ def facts(img, va, size=None):
     f = img.__dict__.get("_callee_facts")
     if f is None:
         f = img._callee_facts = Facts(img, size)
-    return f.of(va)
+    r = f.of(va)
+    if "ebp" in r["mod"]:                        # (no compiled function comes back with another ebp: a prolog and an epilog
+        r = dict(r, regs=frozenset())            #  of the runtime library are in its way, and what it saves is not known)
+    return r
 
 
 def only_for(ins, at, r, name):

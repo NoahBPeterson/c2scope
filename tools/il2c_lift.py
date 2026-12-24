@@ -358,6 +358,8 @@ class LiftEmitter(il2c.Emitter):
             return ("stmt", "__asm { %s word ptr [%s] }" % (L["notes"]["asm"], nm))
         if L["op"] == "OPEHSTATE":
             return ("stmt", "__EH(%s);" % L["srcs"][0].split(":")[0])
+        if L["op"] == "OPEHLEAVE":               # (ehwrite.py: the __finally blocks a `return` leaves)
+            return ("stmt", "eh_unwind(fr, %s);" % L["srcs"][0].split(":")[0])
         if L["op"] == "OPEHRESUME":
             return ("stmt", "__EHRESUME;")
         if L["op"] == "OPINLINE":                # an inlined callee's body: its call (inline_sites)
@@ -3420,6 +3422,61 @@ def _x87_ret(lf):
     return "double" if lift2il.PRECISE[0] and lift2il.x87flow.wide_result(lf.img, lf.va) else "float"
 
 
+def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
+    """What the writers above refuse: ehwrite.py, which keeps the behaviour and not the source's shape."""
+    global _LAST_EM
+    import ehwrite
+    types = {p: t.rsplit(" ", 1)[0] for p, t in zip(params, typed)}
+    first = []
+
+    def emitter(il, params_, ret_):
+        em = LiftEmitter(lift2il.temp_names(il, lf), params_, ret_, set(), {})
+        em.img, em.lang_c, em.od, em.inl, em.self_va, em.ptypes, em.this_alias = img, lang_c, od, inl, va, types, set()
+        if first:                                # one unit: what the parts need is declared once
+            for k, v in first[0].__dict__.items():
+                if k in ("gl", "fnaddr", "calls", "prelude", "prelude_late", "intrin", "tls", "cc_helpers", "intrin_pragma"):
+                    setattr(em, k, v)
+        first.append(em)
+        return em
+    ret = "unsigned char" if ret == "bool" else ret
+    w = ehwrite.Writer(lf, img, va, params, emitter)
+    lf.lines = lf.eh_il                              # (`this` may be there for a funclet alone)
+    head, text = w.write(_eh_sig(lf, va, typed).replace("bool ", "unsigned char ", 1), ret, types)
+    em = _LAST_EM = first[0]
+    for q in first[1:]:
+        for k, v in q.__dict__.items():
+            if v is True and k not in ("od", "inl", "lang_c", "partial"):
+                setattr(em, k, True)
+            elif isinstance(v, set) and v is not getattr(em, k, None) and k in ("intrin_pragma",):
+                setattr(em, k, getattr(em, k, set()) | v)
+    if ret != "void":
+        text = re.sub(r"\breturn;", "return 0;", text)
+    if getattr(em, "self_assigned", False):
+        text = re.sub(r"(?m)^(\w[\w ]* __fastcall FUN_%08x\()char\* self" % va, r"\1int self", text)
+    if re.search(r"\bv_aedx\b", text):           # (its edx is read: a __fastcall's second argument)
+        text = re.sub(r"(?m)^    int v_aedx;\n", "", text).replace("int edx_unused", "int v_aedx", 1)
+    ccs = {"e": "==", "ne": "!=", "l": "<", "le": "<=", "g": ">", "ge": ">=", "b": "<", "be": "<=", "a": ">", "ae": ">="}
+    helpers = ["__forceinline bool il2c_cc_%s%s(%s a, %s b) { return a %s b; }" % (c, "u" if u else "", t, t, ccs[c])
+               for c, u in sorted(em.cc_helpers) for t in ["unsigned int" if u else "int"]]
+    if getattr(em, "nz_helper", False):
+        helpers.append("template<class T> __forceinline bool il2c_nz(T v) { return v != 0; }")
+    lf.eh_general = True
+    head = heads(em, lang_c, cxx=not lang_c) + helpers + head
+    for f in sorted({int(x, 16) for x in re.findall(r"@@FA([0-9a-f]{8})@@", "\n".join(head) + text)}):
+        c = em.calls.get(f)                      # a function's address: declared here when nothing calls it
+        if c is None:
+            head.insert(0, "void __cdecl FUN_%08x(...);" % f)
+        elif c["this_sigs"] and not c["sigs"]:   # (a method's: the bits of the pointer to member)
+            r = c.get("fret") or ("bool" if c.get("rts") == {"bool"} else "int" if c["ret"] else "void")
+            e = "il2c_mfa((%s (C_%08x::*)(%s))&C_%08x::FUN_%08x)" % (r, f, ", ".join(sorted(c["this_sigs"])[0]), f, f)
+            if not any("il2c_mfa(T" in h for h in head):
+                head.insert(0, "template<class T> __forceinline int il2c_mfa(T p) { return *(int*)&p; }")
+            text, head = text.replace("@@FA%08x@@" % f, e), [h.replace("@@FA%08x@@" % f, e) for h in head]
+            continue
+        text, head = text.replace("@@FA%08x@@" % f, "&FUN_%08x" % f), [h.replace("@@FA%08x@@" % f, "&FUN_%08x" % f) for h in head]
+    return "\n".join(head) + "\n\n" + text
+
+
 def _eh_sig(lf, va, typed):
     """A plain function's signature in an EH unit: C++ linkage (an extern "C" function is nothrow under /EHsc)."""
     ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else _x87_ret(lf) if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
@@ -3917,7 +3974,45 @@ def check_regs(img, va, lf, text):
             raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(r)))
 
 
+_GENERAL = [False]        # an EH function by ehwrite.py: the behaviour, not the source's shape
+
+
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
+    """(C++ text, lifter): unit_fit; a function with exception handling whose shape the writers there refuse: unit_runs"""
+    try:
+        return unit_fit(img, va, size, mask, flags, partial, od)
+    except Exception as ex:
+        if type(ex).__name__ != "Unsupported" or partial or _GENERAL[0] or _SECOND[0] or hasattr(ex, "parent") or \
+                os.environ.get("L2C_EHWRITE", "1") != "1" or not eh_function(img, va, size):
+            raise
+        return unit_runs(img, va, size, mask, flags, od)
+
+
+class PlainFrame(Exception):
+    """nothing in the function needs ehwrite.py"""
+
+
+def unit_runs(img, va, size, mask=None, flags=None, od=None):
+    """(C++ text, lifter) to run and not to match: a function with exception handling keeps all that it does (ehwrite.py).
+    unit() looks for the source's own shape there; it has stand-ins (an undefined destructor, `__lift_catch_use`) that give
+    the original's bytes and cannot run. A function that hands out the address of a local gets the same frame, one array:
+    unit() declares each local by itself, and how large the one behind an address is, is a guess."""
+    keep, _FOLDING[0], _GENERAL[0] = _FOLDING[0], False, True
+    try:
+        return _unit(img, va, size, mask, flags, None, od)
+    except PlainFrame:
+        _GENERAL[0], _FOLDING[0] = False, keep
+        return unit(img, va, size, mask, flags, None, od)
+    finally:
+        _GENERAL[0], _FOLDING[0] = False, keep
+
+
+def eh_function(img, va, size):
+    import ehtables
+    return bool(ehtables.tables(img, img.insns(va, min(size, 200))))
+
+
+def unit_fit(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): _unit1's, refused when it loses an argument in a register (check_regs; `partial`: kept)"""
     text, lf = _unit1(img, va, size, mask, flags, partial, od)
     if not partial and not _FOLDING[0]:
@@ -6566,6 +6661,12 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
     if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)):
         raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")
+    if getattr(lf, "eh", None) and not partial:       # (the handlers and funclets: ehwrite.py; here the body alone)
+        import ehlift
+        lf.eh_il, il = il, ehlift.plain(il)
+        lf.lines = ehlift.plain(lf.lines)
+    elif _GENERAL[0]:
+        lf.eh_il = list(il)
     il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
@@ -6668,6 +6769,10 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     typed0 = ["%s %s" % ("__int64" if lf.arg_types.get("i64:%s" % p[1:]) else
                          CTYPE.get(lf.arg_types.get(int(p[1:]), "1004"), "int") if
                          lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
+    if _GENERAL[0] and not partial:
+        if not lf.eh and not any(re.search(r"<- _l\d+:\S+ ; .*\bs0=&", l) for l in lf.eh_il):
+            raise PlainFrame()
+        return eh_general(lf, img, va, params, ret, typed0, lang_c, bool(od), inl), lf
     if lf.eh:
         if os.environ.get("L2C_EHGUARD") == "1":
             t_ = eh_scoped(lf, il, this_alias, img, va, params, ret, typed0)

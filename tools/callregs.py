@@ -232,39 +232,56 @@ def dead_store(code, a):
         i.op_str.split(", ")[0] == j.op_str.split(", ")[0] and "esp" in i.op_str and j.operands[1].type != 3
 
 
-def entry_reads(img, va, deep=4):
-    return _entry_reads(img, va, deep)[0]
+def entry_reads(img, va):
+    cache = img.__dict__.setdefault("_entry_reads", {})
+    if va not in cache:
+        cache[va] = frozenset(r for r in REGS if _entry_read(img, va, r))
+    return cache[va]
 
 
-def _entry_reads(img, va, deep):
-    """-> (the registers, how many calls deep that had to look: ALL when it was cut off). An answer is kept for the depths it
-    holds at, so that it does not depend on what was asked before."""
-    cache, ALL = img.__dict__.setdefault("_entry_reads", {}), 99
-    if va in cache and cache[va][1] <= deep:
-        return cache[va]
-    if (va, deep) in cache:
-        return cache[va, deep]
+def _entry_read(img, va, r):
+    """Does r as the caller left it reach a read, in the function at va or in one it calls before r is written? The calls
+    are followed level by level, so the answer does not depend on what was asked before: eax, ecx and edx through any
+    number that is found in practice (a call ends them, so few are), the others, which nearly every function leaves
+    alone, through 4."""
+    seen, level = {va}, [va]
+    for _n in range(16 if r in ("eax", "ecx", "edx") else 5):
+        below = []
+        for a in level:
+            read, calls = _entry_walk(img, a, r)
+            if read:
+                return True
+            below += calls
+        level = [t for t in dict.fromkeys(below) if t not in seen]
+        seen.update(level)
+        if not level or len(seen) > 400:
+            break
+    return False
+
+
+def _entry_walk(img, va, r):
+    """(is r read in the function's own code before it is written, the functions called with it still there)"""
+    cache = img.__dict__.setdefault("_entry_walk", {})
+    if (va, r) in cache:
+        return cache[va, r]
     code, own = _entry_own(img, va)
-    gen, kill, far_ = {}, {}, 0
-    for a, (R, W, t) in own.items():
-        if t is not None:
-            sub, n = _entry_reads(img, t, deep - 1) if deep else ((), ALL)
-            R, far_ = R | {(r, "l") for r in sub} if sub else R, max(far_, min(n + 1, ALL))
-        gen[a], kill[a] = R, W
-    live = {a: set(g) for a, g in gen.items()}
-    order, changed = sorted(code, reverse=True), True
-    while changed:
-        changed = False
-        for a in order:
-            new = set(gen[a])
-            for n in code[a][1]:
-                new |= live.get(n, set()) - kill[a]
-            if new != live[a]:
-                live[a], changed = new, True
-    got = frozenset(r for r, _h in live.get(va, ()))
-    key = va if far_ < ALL else (va, deep)
-    cache[key] = got, far_
-    return cache[key]
+    seen, todo, calls = set(), [(va, frozenset("lh"))], {}
+    while todo:
+        a, left = todo.pop()
+        if (a, left) in seen or a not in own:
+            continue
+        seen.add((a, left))
+        R, W, t = own[a]
+        if any((r, h) in R for h in left):
+            cache[va, r] = True, ()
+            return cache[va, r]
+        if t is not None and "l" in left:
+            calls[t] = True
+        left = frozenset(h for h in left if (r, h) not in W)
+        if left:
+            todo += [(n, left) for n in code[a][1]]
+    cache[va, r] = False, tuple(sorted(calls))
+    return cache[va, r]
 
 
 def _entry_own(img, va):
