@@ -10,7 +10,7 @@ called in its place. Every changed text is compiled with the run's flags and com
 change that makes it a MATCH says where an inline function was, which of its operands were parameters and whether it
 was a member function. `table` groups those places by their shape (variables, offsets, sizes and callees abstracted) and
 counts in how many functions each shape was the whole difference: the shapes worth a rule. No source is needed; with
-one, inlinedict.py says which functions the project's sources call.
+one, inlinefind.py finds a known function's code at the place.
 
 The forms of one region (statements lst[i:j], inputs, at most one value used after it):
   free      static T f(a, b, ..)
@@ -79,6 +79,8 @@ class Region:
                     ins.append(v)
             if m:
                 defined.add(m.group(1))
+        if id(lst[j - 1]) not in after or i and id(lst[i - 1]) not in after:
+            return                                           # (code no path reaches: nothing is known of what it leaves)
         if i:                                                # (a temporary of an arm or a loop only: not live on entry)
             live = after[id(lst[i - 1])]
             ins = [v for v in ins if not re.match(r"^[ta]\d+$", v) or v in live or v not in self.sets(text)]
