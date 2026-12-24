@@ -572,6 +572,9 @@ class Unit:
             after = _uses(ls, v, r)
             if v[0] != "a" and after or any(q > stop for q in after):
                 return False
+            if any(x and r & set(_uses(ls, x.group(1), (q,))) for q in after for x in [
+                    re.match(r"^ *(t\d+) = \(int\)\(\(int\)&\(?%s\)?\);$" % v, ls[q])]):
+                return False                       # (`p = &a8; q = a4; a8 = 0; q->Get(p);`: the address is the object's)
             ts = self._caches(v, i + 1, stop, given, drop)
             if ts is None or any(_uses(ls, t, r | ({d} if given else set())) for t in ts):
                 return False

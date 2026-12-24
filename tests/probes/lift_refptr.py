@@ -52,3 +52,11 @@ _loop = ["mov eax, dword ptr [esp + 4]", "cmp eax, dword ptr [esp + 8]", "mov dw
 check("lift refptr: a parameter is an iterator only while a register was left",
       [_ip.stepped(_ty.SimpleNamespace(ins=_I(*(_p + _loop))))[0] != set() for _p in ([], ["push ebx", "push ebp", "push esi", "push edi"])],
       [True, False])
+# the object in a parameter's stack word, its address taken before the word is cleared: `t4 = &a8; a8 = 0; get(t4)`
+_t = ('struct il2c_vc0 { virtual void s0(); virtual void s1(); };\n\nint f(int a4, int a8)\n{\n    int t1;\n    int t2;\n    int t3;\n    int t4;\n'
+      '    t3 = (int)((int)(a8));\n%s    a8 = (int)((int)0);\n    FUN_00402000((unsigned int)(%s));\n    t1 = (int)((int)(a8));\n'
+      '    if (t1 != (int)0) {\n        ((il2c_vc0*)(t1))->s0();\n    }\n    FUN_00402010((unsigned int)((int)&a8));\n'
+      '    t2 = (int)((int)(a8));\n    if (t2 != (int)0) {\n        ((il2c_vc0*)(t2))->s1();\n    }\n    return t3;\n}')
+_x = [_rp.raised(_t % a, _ty.SimpleNamespace(ins=[])) or "" for a in (("", "(int)&a8"), ("    t4 = (int)((int)&a8);\n    t3 = (int)(t3 + (int)1);\n", "t4"))]
+check("lift refptr: an object in a parameter's word, unless the word's address was taken before it",
+      ["il2c_rp0 rp1;" in _x[0], "il2c_rp0 rp1;" in _x[1]], [True, False])
