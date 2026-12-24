@@ -397,6 +397,8 @@ def simd_cases():
     case("xmm across a jump", "mov eax, [esp+8]|test eax, eax|je skip|paddw xmm0, xmm1|skip:", pi, zi)
     case("mulss xmm,m32; the low float of a vector", "movss xmm2, dword ptr [edx+16]|mulss xmm2, xmm0|movss dword ptr [edx+32], xmm2|"
          "addps xmm0, xmm1|movups [edx+36], xmm0", ps, "")
+    case("movq xmm,xmm (double)", "movsd xmm0, qword ptr [edx]|movq xmm1, xmm0|addsd xmm0, qword ptr [edx+8]|mulsd xmm1, xmm0|"
+         "movsd qword ptr [edx+32], xmm1", "mov edx, [esp+4]", "")
     # variables loaded by halves or lanes and never set: what the registers held on entry does not reach the result
     case("movlps xmm (unset),m64", "movlps xmm2, qword ptr [edx]|mulps xmm2, xmm1|cvtps2pi mm0, xmm2|"
          "movq qword ptr [edx+32], mm0", ps, "emms")

@@ -4915,7 +4915,7 @@ class Lifter:
             else:
                 self.lib(k, "asint", self.dst(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":1004", [rd(1, "e004")])
             return flags
-        if m in ("movq", "movlpd") and not (x0 and x1):
+        if m == "movq" or m == "movlpd" and not (x0 and x1):      # (movq xmm, xmm: a double's copy, the rest zeroed)
             self.emit(k, "OPASSIGN", [wr("e008")], [rd(1, "e008")])
             return flags
         if m in ("movlps", "movhps"):                        # half a vector

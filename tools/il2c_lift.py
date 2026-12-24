@@ -4495,6 +4495,13 @@ def byte_locals(text):
     return text
 
 
+def asm_frame(ins, flags):
+    """MMX or packed SSE2 in an ebp frame that aligns nothing: /Od code, or an __asm block at /O2 (cl keeps the frame
+    pointer for a function with __asm; the same work in intrinsics has no frame, or one realigned for its vectors)"""
+    return "/Oy-" not in flags.split() and [i.op_str for i in ins[:2]] == ["ebp", "ebp, esp"] and \
+        not any(i.mnemonic == "and" and i.op_str.startswith("esp,") for i in ins) and any(i.mnemonic in simd.STRONG for i in ins)
+
+
 def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): _unit, then function addresses used as values resolved (`&FUN_<va>`, declared when no call
     declares it; a callee known only as a stand-in member keeps the data form g_<va>)."""
@@ -4505,8 +4512,9 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         left.clear()
     _LAST_EM = None
     try:
-        if not partial and flags and "/Od" in flags.split() and os.environ.get("L2C_ASMBLOCK", "1") == "1" and any(
-                i.mnemonic in lift2il.PONLY for i in img.insns(va, size)):
+        if not partial and flags and os.environ.get("L2C_ASMBLOCK", "1") == "1" and (
+                "/Od" in flags.split() and any(i.mnemonic in lift2il.PONLY for i in img.insns(va, size)) or
+                asm_frame(img.insns(va, size), flags)):
             # packed SSE at /Od: hand-written assembly first (asmlift refuses what cl's own /Od code does: intrinsics
             # through memory), then the intrinsics
             import asmlift
