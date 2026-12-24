@@ -190,16 +190,6 @@ class Write(vecinsert.Write):
                 res.append(x)
         return res
 
-    def storage(self, d, args):
-        """(the number of bytes is a variable of its own: with `ns * k` as the operand cl multiplies elsewhere)"""
-        self.add(d, "int nd;")
-        self.add(d, "if (ns != 0) {")
-        self.add(d + 1, "const unsigned int nb = ns * %d;" % self.p.k)
-        self.add(d + 1, "nd = %s(%s);" % (self.p.alloc[1], ", ".join(["nb"] + args)))
-        self.add(d, "} else {")
-        self.add(d + 1, "nd = 0;")
-        self.add(d, "}")
-
     def element(self, out, near, d, null):
         """What the code does with an element at one address from one at another, as an inline function of the two."""
         out = about([x if x[0] == "if" else x for x in out], near, self.p.k)

@@ -751,9 +751,27 @@ class Text:
             return self.slots(a[1], a[2], a[3])
         if a[0] == "l" and a[1] in ("int", "unsigned int"):
             return "*(int*)(%s)" % self.of(a[2])
+        if a[0] == "l" and (a[1] in NUMBER or a[1].startswith("il2c_so")):
+            return "*(%s*)(%s)" % (a[1], self.of(a[2]))
+        if a[0] == "cast" and a[1] in NUMBER and a[1] != "float":
+            return "(%s)%s" % (a[1], self.wrap(self.of(a[2])))
         if a[0] == "o" and a[1] in ("==", "!=", "<", ">", "<=", ">=", "&", "|"):
             return "(%s %s %s)" % (self.wrap(self.of(a[2])), a[1], self.wrap(self.of(a[3])))
         raise No("no name for " + repr(a)[:80])
+
+
+NUMBER = ("float", "short", "unsigned short", "char", "unsigned char")
+
+
+def storable(ty, v):
+    """May v be written as the value of a store of this type: is it one, or a number that is made one?"""
+    a = one(v)
+    kinds = {a[1] for a in atoms(v) if a[0] == "l"}
+    if ty.startswith("il2c_so"):
+        return bool(a) and a[0] == "l" and a[1] == ty
+    if ty == "float":
+        return bool(a) and a[0] == "l" and a[1] == "float"
+    return "float" not in kinds and not any(k.startswith("il2c_so") for k in kinds)
 
 
 WRAP = re.compile(r"(?m)^static __forceinline \w+ (il2c_w\w+)\(([^)]*)\) \{ (?:return (?:\(int\))?)?(FUN_\w+)\(([^)]*)\); \}\n")
@@ -1048,7 +1066,7 @@ class Write:
         for i, x in enumerate(out):
             for a in keep.get(i, ()):
                 self.nk += 1
-                self.add(d, "%s k%d = %s;" % ("float" if "float" in a[1:] else "int", self.nk, self.t.of(atom(a))))
+                self.add(d, "%s k%d = %s;" % (a[1] if a[0] == "l" and (a[1] in NUMBER or a[1].startswith("il2c_so")) else "float" if "float" in a[1:] else "int", self.nk, self.t.of(atom(a))))
                 self.t.names[atom(a)] = "k%d" % self.nk
             if x[0] in LOOPS:
                 self.loop(x, d)
@@ -1074,7 +1092,10 @@ class Write:
                     lhs = "*(%s*)((char*)&%s + %d)" % (x[2], x[1][1], x[1][2])
                 else:
                     lhs = "*(%s*)(%s)" % (x[2], self.t.of(x[1][1]))
-                if x[2] not in ("int", "float", "unsigned int"):
+                if x[2] not in ("int", "float", "unsigned int") and not storable(str(x[2]), x[3]):
+                    raise No("a store of " + str(x[2]))
+                if x[2] in ("int", "unsigned int") and any(a[0] == "l" and (a[1] == "float" or a[1].startswith("il2c_so")) and atom(a) not in self.t.names
+                                                           for a in atoms(x[3])):
                     raise No("a store of " + str(x[2]))
                 old = [t for t, f in x[3][1] if t[0] == "l" and f == 1 and t[2] == x[1][-1]]
                 if x[4] and old:
@@ -1280,7 +1301,14 @@ class Write:
         self.add(d, "M(8) = nd + ns * %d;" % p.k)
 
     def storage(self, d, args):
-        self.add(d, "int nd = ns != 0 ? %s(%s) : 0;" % (self.p.alloc[1], ", ".join(["ns * %d" % self.p.k] + args)))
+        """(the number of bytes is a variable of its own: with `ns * k` as the operand cl multiplies elsewhere)"""
+        self.add(d, "int nd;")
+        self.add(d, "if (ns != 0) {")
+        self.add(d + 1, "const unsigned int nb = ns * %d;" % self.p.k)
+        self.add(d + 1, "nd = %s(%s);" % (self.p.alloc[1], ", ".join(["nb"] + args)))
+        self.add(d, "} else {")
+        self.add(d + 1, "nd = 0;")
+        self.add(d, "}")
 
     def sizes(self, d):
         self.add(d, "unsigned int g = ps > 0 ? 2 * ps : 1;")
