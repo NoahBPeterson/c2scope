@@ -139,6 +139,14 @@ __declspec(naked) int f0042(int a, int b) { __asm { push esi } __asm { mov esi, 
 __declspec(naked) void h_xmm() { __asm { mulss xmm0, xmm0 } __asm { addss xmm0, [esp + 4] } __asm { ret } }
 __declspec(naked) void f0043(float a, float b) { __asm { movss xmm0, [esp + 4] } __asm { push dword ptr [esp + 8] } __asm { call h_xmm } __asm { add esp, 4 } __asm { movss g_f, xmm0 } __asm { ret } }
 __declspec(naked) void f0044() { __asm { mulss xmm0, xmm0 } __asm { movss g_f, xmm0 } __asm { ret } }
+// an argument the callee never looks at, and one of which it reads the low byte
+__declspec(naked) int __cdecl h_dead(int a, int tag) { __asm { mov eax, [esp + 4] } __asm { add eax, 3 } __asm { ret } }
+__declspec(naked) int f0045(int a) { __asm { push 291 } __asm { push dword ptr [esp + 8] } __asm { call h_dead } __asm { add esp, 8 } __asm { ret } }
+__declspec(naked) int __cdecl h_low(int a, int tag) { __asm { movzx eax, byte ptr [esp + 8] } __asm { add eax, [esp + 4] } __asm { ret } }
+__declspec(naked) int f0046(int a) { __asm { push 291 } __asm { push dword ptr [esp + 8] } __asm { call h_low } __asm { add esp, 8 } __asm { ret } }
+// a local whose own address is taken, behind one whose address is given away
+__declspec(naked) int __cdecl h_near(int* p, int v) { __asm { mov ecx, [esp + 4] } __asm { mov eax, [ecx] } __asm { add eax, [esp + 8] } __asm { ret } }
+__declspec(naked) int f0047(int a, int b) { __asm { sub esp, 12 } __asm { mov eax, [esp + 16] } __asm { mov [esp], eax } __asm { mov ecx, [esp + 20] } __asm { mov [esp + 8], ecx } __asm { lea edx, [esp + 8] } __asm { cmp eax, ecx } __asm { ja L1 } __asm { lea edx, [esp + 16] } __asm { L1: push dword ptr [edx] } __asm { lea eax, [esp + 4] } __asm { push eax } __asm { call h_near } __asm { add esp, 20 } __asm { ret } }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -352,7 +360,7 @@ check("il2c_lift: no initialised declaration stands between cases", _l2.case_dec
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(45)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(48)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -375,8 +383,15 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(45)])
+              [(k, "agrees", "general", "") for k in range(48)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
+        _src = {k: open("%s/a/%s.0.cpp" % (_d, _vas[k])).read() for k in (45, 46)}
+        for _k, _new, _want in ((45, "290", ("agrees", 1)), (46, "547", ("agrees", 1)), (46, "290", ("wrong", None))):
+            _json.dump({_vas[_k]: _re.sub(r"\b291\b", _new, _src[_k])}, open(_d + "/t.json", "w"))
+            _lr(_corp, "--va", _vas[_k], "--out", _d + "/u", "--texts", _d + "/t.json", "--jobs", "1")
+            _r = _json.loads(open(_d + "/u/out.jsonl").readline())
+            check("liftrun: 291 passed as %s to a function that reads %s of it" % (_new, "nothing" if _k == 45 else "a byte"),
+                  (_r["verdict"], _r.get("unread") if _want[1] else None), _want)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
             for _b in _left:

@@ -4,7 +4,11 @@ facts(img, va) -> {"pop": bytes its `ret` takes, None when no path to a ret adds
                    "mod": the registers a call of it may change (of the seven; ebp too),
                    "words": the stack arguments it reads before it writes them, on some path (0 = the first),
                    "regs": the registers it reads before it writes them: its register arguments,
-                   "fp": does it come back with a value on the x87 stack? None: not known}
+                   "fp": does it come back with a value on the x87 stack? None: not known,
+                   "sizes": {stack argument: how many of its bytes, from the lowest, any path reads}: an argument that is not in it
+                   is one the function never looks at. None where something could read one unseen: an argument's address
+                   taken, an index register, esp or a path not known, an exception handler. An argument given on to
+                   another function counts as read.}
 
 It is written apart from the lifter's own readers (lift2il's callee_reads, callee_writes, callregs.py) and shares no code
 with them: a rule that is wrong there shows as a difference here. Every path is followed with what it does to esp and ebp,
@@ -28,7 +32,7 @@ FPUSH = {"fld", "fld1", "fldz", "fldpi", "fldl2e", "fldl2t", "fldlg2", "fldln2",
 LOST = "lost"                                               # esp was moved by something not known (__chkstk, _alloca)
 MOST = 6000                                                 # instructions of one function
 ASM = {"fxam", "stmxcsr", "fnstenv", "fldenv", "fnsave", "frstor"}      # the runtime library's hand-written math
-UNKNOWN = {"pop": None, "mod": frozenset(("eax", "ecx", "edx")), "words": frozenset(), "regs": frozenset(), "fp": None}
+UNKNOWN = {"pop": None, "mod": frozenset(("eax", "ecx", "edx")), "words": frozenset(), "regs": frozenset(), "fp": None, "sizes": None}
 
 
 def plus(esp, n):
@@ -73,7 +77,7 @@ def jump_table(img, i, lo, hi):
 class Facts:
     def __init__(self, img, size=None):
         self.img, self.size = img, size or (lambda va: None)
-        self.done, self.busy, self.code = {}, {}, {}
+        self.done, self.busy, self.code, self.use = {}, {}, {}, {}
         self.guess, self.part, self.open, self.met = {}, {}, [], set()       # (cycles of calls: _of)
 
     def ins(self, a):
@@ -128,11 +132,11 @@ class Facts:
     def walk(self, va, deep):
         """one reading of the function at va; its instructions are kept no longer than that (a function's callees and
         theirs can be thousands)"""
-        keep, self.code = self.code, {}
+        keep, self.code, self.use = (self.code, self.use), {}, {}
         try:
             return self._walk(va, deep)
         finally:
-            self.code = keep
+            self.code, self.use = keep
 
     def _walk(self, va, deep):
         n = self.size(va)
@@ -175,7 +179,8 @@ class Facts:
             mod |= {"eax", "ecx", "edx"}
         pop = next(iter(pops)) if len(pops) == 1 else None
         fp = None if bad or len(fps) != 1 or None in fps else fps == {1} if fps <= {0, 1} else None
-        return {"pop": pop, "mod": frozenset(mod), "words": frozenset(words), "regs": frozenset(regs), "fp": fp, "lost": bad or not pops or None in pops}, low
+        return {"pop": pop, "mod": frozenset(mod), "words": frozenset(words), "regs": frozenset(regs), "fp": fp, "lost": bad or not pops or None in pops,
+                "sizes": None if bad or not pops or None in pops or None in self.use else dict(self.use)}, low
 
     def before(self, i, most=1, want=None):
         """the instruction in front of i, or the nearest of `most` that `want` accepts"""
@@ -247,6 +252,18 @@ class Facts:
                     regs.add(r)
         if m not in ("call",):
             regs |= {r for r in rd if r not in mod and r != "ebp"}
+        if m == "mov" and len(ops) == 2 and "esp" in (reg(ops[1]), ebp is not None and reg(ops[1]) == "ebp" and "esp") and \
+                reg(ops[0]) not in ("ebp", "esp") or m in ("pushal", "enter", "xchg") and "esp" in i.op_str or m == "enter":
+            self.use[None] = 0                               # (an address of the stack in a register: what it reaches is not followed)
+        for o in ops:
+            if o.type == X.X86_OP_MEM and (o.mem.segment and name(o.mem.segment) == "fs"):
+                self.use[None] = 0                           # (a handler reads the frame too)
+            b = name(o.mem.base) if o.type == X.X86_OP_MEM and o.mem.base else ""
+            if b == "esp" or b == "ebp" and (ebp is not None or "ebp" not in mod or
+                                             any(c.mnemonic == "mov" and c.op_str == "ebp, esp" for c in self.code.values())):
+                z = plus({"esp": esp, "ebp": ebp}[b], o.mem.disp)
+                if type(z) is not int or (o.mem.index or m == "lea") and z >= 4 and not (m == "lea" and reg(ops[0]) in ("esp", "ebp")):
+                    self.use[None] = 0
         for o in ops:
             if o.type != X.X86_OP_MEM or m == "lea":
                 continue
@@ -257,6 +274,8 @@ class Facts:
             #    (the runtime library takes a double's top 16 bits with `mov eax, [ebp+0xe]`: two bytes too many)
             if o.access & 1 or m in ("fld", "fild", "push", "call", "jmp", "cmp", "test") or m[0] == "f" and m not in ("fst", "fstp", "fist", "fistp", "fisttp", "fnstcw", "fnstsw"):
                 words |= ws - wr
+                for z in ws - wr:
+                    self.use[z] = max(self.use.get(z, 0), min(4, q + size - 4 - 4 * z))
             elif size >= 4:
                 wr |= ws
         # `push ecx; mov eax, esp; movss [eax], xmm0`: room, filled through a pointer
@@ -297,6 +316,7 @@ class Facts:
                 nx = jump_table(self.img, i, lo, hi)
                 if not nx:
                     mod |= {"eax", "ecx", "edx"}
+                    self.use[None] = 0
                     return [], (esp, ebp, frozenset(mod), frozenset(wr), frozenset(), None), -1, words, regs, low
             else:
                 mod |= {"eax", "ecx", "edx"}
@@ -309,6 +329,7 @@ class Facts:
             elif ehtables.runtime_prolog(self.img, t):       # (__SEH_prolog and its like: the caller's frame made for it)
                 esp, ebp = None, -4
                 mod |= {"eax", "ebp"}
+                self.use[None] = 0
             elif ehtables.runtime_epilog(self.img, t):       # (and taken down: the saved registers back)
                 esp, ebp = 0, None
                 mod = mod - {"ebx", "esi", "edi", "ebp"} | {"ecx"}
@@ -317,7 +338,9 @@ class Facts:
                 low = min(low, deep)
                 regs |= {r for r in f["regs"] if r not in mod and r != "ebp"}
                 if type(esp) is int:
-                    words |= {k for k in ((esp + 4 * w - 4) // 4 for w in f["words"]) if k >= 0 and k not in wr}
+                    over = {k for k in ((esp + 4 * w - 4) // 4 for w in f["words"]) if k >= 0 and k not in wr}
+                    words |= over
+                    self.use.update(dict.fromkeys(over, 4))
                     regs |= {sav[z][-3:] for z in (esp + 4 * w for w in f["words"]) if z in sav and sav[z] != "ebp"}   # (pushed for it)
                 mod |= f["mod"]
                 b = self.before(i)

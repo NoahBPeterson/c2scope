@@ -35,7 +35,9 @@ comes after the original read through a null pointer, where it would have crashe
 look at one before calling it a bug; `null` counts them); wrong (kind, msg, and `seed` / `ov`,
 the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
 the original ran. `rounding`: differing runs left out because the original differs from itself there when its floating
-instructions round another way. `wild`: differing runs left out because a made-up pointer had hit code or our object
+instructions round another way. `unread`: stack arguments that differ where the callee's own code
+never looks (an empty object passed by value; past the byte it reads): not compared; every other argument is, also where
+the callee's code does not tell. `wild`: differing runs left out because a made-up pointer had hit code or our object
 before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
 given away that ours has elsewhere, where the original may read the word itself: a local of its own, or a member).
 
@@ -129,6 +131,13 @@ def _lifted(v):
         o["form_why"] = str(why)[:200]
     # ("xmm0d", a double there: two words)
     o["own_words"] = {str(a): [w for y in x for w in ([y[:4], y[:4] + "+"] if y[:3] == "xmm" and y[4:] else [y])] for a, x in own.items()}
+    # what each function called here reads of its stack arguments, by its own code ({argument: bytes}; not known: left out)
+    import calleefacts
+    o["reads"] = {}
+    for a in set(re.findall(r"OPCALL .*?<- \?FUN_([0-9a-f]{8})@@", "\n".join(o["il"]) if isinstance(o.get("il"), list) else o.get("il") or "")):
+        z = calleefacts.facts(E.img, int(a, 16))["sizes"]
+        if z is not None:
+            o["reads"][a] = {str(k): n for k, n in z.items()}
     o["cpp"], live = [], set()
     if "il" in o:
         il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
@@ -394,7 +403,7 @@ def _side(image):
         def __init__(s, img):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
-            s.tsc, s.vtables, s.live, s.weak = set(), set(), set(), 0
+            s.tsc, s.vtables, s.live, s.weak, s.dead = set(), set(), set(), 0, set()
             s.room, s.level, s.probe, s.none, s.framed, s.espst, s.gone, s.wpc = {}, 0, False, set(), set(), set(), set(), getattr(s, "wpc", {})
             s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
@@ -1030,11 +1039,17 @@ def _side(image):
                 stores(a[4], b[4], A, B, "before the call at %x" % key)
                 if a[2] is not None and not same(a[2], b[2], A, B):
                     raise K.Wrong("argument", "this of the call at %x" % key)
-                sz = O.sizes(key, len(a[3]))
+                sz, given = O.sizes(key, len(a[3])), O.given_to(key)
                 for j, (x, y) in enumerate(zip(a[3], b[3])):
                     if j in a[7] and (j in b[7] or not y or y & (1 << 8 * sz[j]) - 1 == UNSET & (1 << 8 * sz[j]) - 1 or A.own(x) and sz[j] == 4):
                         continue                              # (what an earlier call left on the stack: `sub esp, N` for an object)
-                    if not same(x, y, A, B, min(sz[j], a[8].get(j, 4))):
+                    n = min(sz[j], a[8].get(j, 4))
+                    if given is not None and given.get(str(j), 0) < n and not same(x, y, A, B, n):
+                        n = given.get(str(j), 0)              # (an empty object passed by value, a byte of a pushed register:
+                        if not n or same(x, y, A, B, n):      # the callee's own code never looks at the rest)
+                            A.dead.add((key, j))
+                            continue
+                    if not same(x, y, A, B, n):
                         raise K.Wrong("argument", "argument %d of the call at %x: %x, the C++ %x" % (j, key, x, y))
                 pointed(a, b, A, B, O, done)
             elif a[0] == "ret":
@@ -1071,8 +1086,13 @@ def _side(image):
         ys = {j: (q, dict((o, v) for o, v, _w in ws)) for j, q, ws in b[5]}
         A.starts |= {q for _j, q, _w in a[5]} | {p for p, _k, _at in A.esc}     # (another object starts there)
         ptrs = sorted(A.starts)
+        given = O.given_to(a[6])
         for j, q, ws in a[5]:
             if j not in ys or q in A.none:
+                continue
+            if j and given is not None and str(j - 1) not in given:      # (only looks like an address: the callee never reads it)
+                if any(ys[j][1].get(o) != v for o, v, _w in ws):
+                    A.dead.add((a[6], j - 1))
                 continue
             for o, v, w in ws:
                 if w is None or q + o >= K.ESP0 or w in A.rid or w in A.told or any(q < p <= q + o for p in ptrs) or \
@@ -1089,7 +1109,8 @@ def _side(image):
                 A.told.add(w)
                 y = ys[j][1].get(o)
                 if y is None or not same(int.from_bytes(v, "little"), int.from_bytes(y, "little"), A, B):
-                    if w in A.plain:                          # (read again on another path: it may be a local of its own)
+                    if w in A.plain or o and K.ESP0 - q - o in O.named:      # (read again on another path, or its own address
+                        #                                       is taken, `&(a < b ? a : b)`: it may be a local of its own)
                         A.weak += 1
                         continue
                     raise K.Wrong("pointee", "argument %d of the call at %x points to an object whose word +%d is %s, the C++'s %s" % (
@@ -1141,6 +1162,7 @@ def _side(image):
                 s.xret = max([K.TY.get(x["s"][0].rsplit(":", 1)[1], ("f", 4))[1] for x in s.rets.values() if x["s"]] or [4])
             # where the words of the function's callers begin: past the arguments it names (further, when it takes their address)
             args = [(int(m[1]), "s0=&" in l) for l in o["il"] for m in re.finditer(r"\b_a(\d+):", l)]
+            s.named = {int(m[1]) for l in o["il"] for m in [re.search(r" <- _l(\d+):1004 ;.*\bs0=&", l)] if m}
             s.above = K.ESP0 + (0x104 if any(z for _a, z in args) else 12 + max([z for z, _a in args] or [0]))
 
         def call(s, key):
@@ -1175,6 +1197,13 @@ def _side(image):
             return dict(key=key, this=this, words=w, over=key in s.o.get("noret", ()) or key in s.o.get("throws", ()), pop=pop if pop is not None else 4 * w if this or "stdcall" in x["n"] else 0,
                         eax=not info or len(info) < 4 or info[3] or bool(x["d"]), ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 and q[0] != "f" for q in t), x=x,
                         xret=t[0][1] if "xret" in x["n"] else 0)
+
+        def given_to(s, key):
+            """{stack argument: bytes of it the callee reads} of the call at key by the callee's own code (calleefacts.py),
+            None where that is not known: then every argument is compared"""
+            c = s.call(key)
+            m = re.match(r"\?FUN_([0-9a-f]{8})@@", c["x"]["s"][0]) if type(c) is dict and not c["regs"] else None
+            return s.o.get("reads", {}).get(m[1]) if m else None
 
         def sizes(s, key, n):
             """how many bytes of each stack word the callee can look at"""
@@ -1254,7 +1283,7 @@ def _side(image):
                 text = f.read()
             O.own = "FUNr_" in text
             O.bool = bool(re.search(r"(?m)^(?:extern \"C\" )?bool (?:__\w+ )?FUNr?_%s\(" % o["va"], text))
-            if re.search(r"(?m)^(?:__declspec\(noinline\) )?static (?:__declspec\(noinline\) )?[^\n;=]*\bFUN_[0-9a-f]{8}\(", text):
+            if re.search(r"(?m)^(?:__declspec\(noinline\) )?static (?!__forceinline)(?:__declspec\(noinline\) )?[^\n;=]*\bFUN_[0-9a-f]{8}\(", text):
                 return dict(verdict="not judged", nj={"a static function: cl chooses the registers it is given values in": 1})
             O.sret = bool(re.search(r"(?m)^il2c_R [^;{}]*\bFUN_%s\(" % o["va"], text))
             # what the constructor of a stand-in class made with `new` is one call of: T's own constructor
@@ -1263,7 +1292,7 @@ def _side(image):
             FILL.clear()
             A.starts = {K.ESP0 + x for x in o.get("objs", ())}     # (what the unwind code destroys: objects of their own)
             A.kind, A.fsw, A.len, A.cmps, A.edges = {}, {}, {}, {}, set()
-            A.tsc, B.tsc, A.live, A.weak = set(), set(), set(o.get("live", ())), 0
+            A.tsc, B.tsc, A.live, A.weak, A.dead = set(), set(), set(o.get("live", ())), 0, set()
             B.fsw, B.len = {}, {}
             targets = {i[3] for i in o["ins"] if len(i) > 4}
             stubs = {a for a, n in B.names_at.items() if (B.known(n) in targets or n == start) and obj_code(obj, n)}
@@ -1478,6 +1507,8 @@ def _side(image):
             if soft:
                 r["soft"] = dict(soft)
             r.update({k: res[k] for k in ("wild", "rounding", "null") if res[k]})
+            if A.dead:                                        # (arguments that differ and no code of the callee reads)
+                r["unread"] = len(A.dead)
             if wrong:
                 r.update(verdict="wrong", kind=wrong[0][0], msg=wrong[0][1], seed=wrong[0][2], ov=wrong[0][3], kinds=[w[0] for w in wrong])
             elif after:
@@ -1599,7 +1630,7 @@ def main():
         print("%s %6d bytes  %-14s %s" % (r["va"], r["size"], r["verdict"], (
             "%s: %s (seed %d)" % (r["kind"], r["msg"], r["seed"])) if r["verdict"] == "wrong" else r.get("msg") or (
             "%d runs, %d of %d instructions%s" % (r["runs"], r["ins_run"], r["nins"], "".join(
-                ", %d %s" % (r[k], k) for k in ("rounding", "wild", "null") if r.get(k))) if "runs" in r else "")))
+                ", %d %s" % (r[k], k) for k in ("rounding", "wild", "null", "unread") if r.get(k))) if "runs" in r else "")))
         for x in r.get("versions", ()):
             print("    %-22s %s %s" % (x["name"], x["verdict"], x.get("msg", "")))
     print(", ".join("%d %s" % (n, k) for k, n in c.most_common()))
