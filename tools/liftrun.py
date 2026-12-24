@@ -363,6 +363,7 @@ def _side(image):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
             s.tsc, s.vtables, s.live, s.weak = set(), set(), set(), 0
+            s.framed, s.espst, s.wpc = set(), set(), getattr(s, "wpc", {})
             s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
         def data(s, a, n):
@@ -373,7 +374,7 @@ def _side(image):
         def load(s, obj):
             """our object at OBJ, its relocations resolved: FUN_ / g_ names to the original's addresses, the rest to
             made-up ones (s.ext: address -> name)"""
-            s.names, s.ext, s.syms, s.kind, s.names_at = {}, {}, {}, {}, {}
+            s.names, s.ext, s.syms, s.kind, s.names_at, s.framed = {}, {}, {}, {}, {}, set()
             blob, at = bytearray(), {}
             for k, sec in enumerate(obj.sections):
                 if sec["name"].startswith((".debug", ".drectve")):
@@ -456,6 +457,10 @@ def _side(image):
                               q.mem.scale, q.mem.disp) for q in i.operands])
                 if k == "fs":
                     s.fsw[a] = m.startswith("mov") and o.startswith("dword ptr fs:")
+                if m == "mov" and o.endswith("], esp"):
+                    s.espst.add(a)
+                if "[esp + e" in o or " + esp" in o:                            # (an index into a frame array)
+                    s.framed.add(a)
             return k
 
         def on_code(s, uc, a, n, u):
@@ -518,6 +523,8 @@ def _side(image):
             if a == 0 and s.what(s.cur) == "fs":                # (fs:[0], the list of exception registrations)
                 uc.mem_write(0, struct.pack("<I", s.fs0))
                 return
+            if s.cur in s.framed and not frame(a):              # (the index a made-up word: no array is that long)
+                s.m.wild = True
             if frame(a):
                 for k in range(n):
                     w = s.wid.get(a + k)
@@ -850,6 +857,12 @@ def _side(image):
     def text(side, a, n=64):
         return side.m.rd(a, n)
 
+    def apart_of(A, B):
+        """how far apart the two sides' frame objects are: an address made of one, outside the frame through a made-up index
+        or a made-up strlen, is as far from the other side's"""
+        at = {k: q for q, k, _n in A.esc}
+        return {(q - at[k]) & M32 for q, k, _n in B.esc if k in at} - {0}
+
     def same(x, y, A, B, size=4):
         """one argument, returned or stored dword of the original (x) and of ours (y)"""
         m = (1 << 8 * size) - 1
@@ -864,6 +877,8 @@ def _side(image):
             return True
         if near(x.to_bytes(4, "little"), y.to_bytes(4, "little"), A, B):
             return True
+        if 64 < (y - x) & M32 < M32 - 64 and (y - x) & M32 in apart_of(A, B):
+            return True
         if y in B.vtables and A.orig.base <= x < A.orig.base + A.orig.size:
             return True                                        # (a class of the unit: cl made its table; its slots are not looked at)
         if OBJ <= y < OBJ + len(B.blob):                       # our own copy of a constant: the same bytes
@@ -875,9 +890,7 @@ def _side(image):
     def stores(a, b, A, B, where):
         (a, a0, by, loose), (b, b0, byb, _u) = a, b
         diff = sorted(t for t in set(a) | set(b) if a.get(t) != b.get(t))
-        # (an address made of a frame object's, outside the frame through a made-up index: apart as the two objects are)
-        at = {k: q for q, k, _n in A.esc} if diff else {}
-        apart = {(q - at[k]) & M32 for q, k, _n in B.esc if k in at} - {0} if diff else ()
+        apart = apart_of(A, B) if diff else ()
         for t in diff:
             if t in loose or a0.get(t) == b0.get(t):
                 continue
@@ -963,6 +976,8 @@ def _side(image):
             for o, v, w in ws:
                 if w is None or q + o >= K.ESP0 or w in A.rid or w in A.told or any(q < p <= q + o for p in ptrs) or \
                         any(e <= q + o < e + 12 for e in A.eh) or o and not A.near_write(q, o, w):
+                    continue
+                if A.wpc.get(w) in A.espst or not A.own(A.wpc.get(w) or 0):       # (esp, or what __SEH_prolog leaves: the unwinder's)
                     continue
                 if A.wpc.get(w) in O.room:                    # (`push ecx` to make room for the object: no value of it)
                     continue

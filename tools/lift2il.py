@@ -457,6 +457,15 @@ class Lifter:
             out["edx"] = (0, 0xFFFF)
         return out
 
+    def only_part(self, k, r):
+        """Does instruction k take register r only for the part it leaves as it is (`mov cl, [edi]`)? Then nothing was given in r"""
+        i = self.ins[k]
+        if r not in self.part_writes(k) or i.mnemonic not in ("mov", "movzx", "movsx") and not i.mnemonic.startswith("set"):
+            return False
+        o = i.operands[1] if len(i.operands) > 1 else None
+        return o is None or not (o.type == X.X86_OP_REG and full(self.md.reg_name(o.reg)) == r or o.type == X.X86_OP_MEM and r in {
+            full(self.md.reg_name(q)) for q in (o.mem.base, o.mem.index) if q})
+
     def find_merges(self):
         """Writes of a part of a register (`mov al, 1`, `or ah, 4`) whose other bits are read afterwards and are not
         known to be 0: the lift writes the whole register then (merge_part). self.merge: {(k, reg): (low bit, mask)};
@@ -3288,7 +3297,8 @@ class Lifter:
                 continue                                # (a register a call only leaves changed: no variable)
             if root not in names:
                 ent = entries.get(root, [])
-                if ent and ent[0][1] == "ecx":
+                if ent and ent[0][1] == "ecx" and any(
+                        ent[0] in ds_ and k_[1] == "ecx" and not self.only_part(k_[0], "ecx") for k_, ds_ in self.reach_defs.items()):
                     names[root] = "_this"
                 elif ent and ent[0][1] in ("edx",):
                     names[root] = "_aedx"

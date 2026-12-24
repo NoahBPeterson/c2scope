@@ -15,6 +15,8 @@ No read of a register: a `push` (a save, or `push ecx` for a dword of room: both
 `xor r, r` and its like, `or r, -1`, the fillers. No read of an argument: `lea`, and an access with an index register."""
 import capstone.x86 as X
 
+import ehtables
+
 GPR = ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp")
 WIDE = {"al": "eax", "ah": "eax", "ax": "eax", "cl": "ecx", "ch": "ecx", "cx": "ecx", "dl": "edx", "dh": "edx", "dx": "edx",
         "bl": "ebx", "bh": "ebx", "bx": "ebx", "si": "esi", "di": "edi", "bp": "ebp"}
@@ -146,7 +148,8 @@ class Facts:
                     todo.append(t)
         if any(self.code[a].mnemonic in ASM for a in at if a in self.code):
             words, regs = set(), set()                       # (its helpers serve one and two operands: which is data)
-        if len(dump) > 4:                                    # (__report_gsfailure, _invoke_watson write every register down: no arguments)
+        segs = any(self.code[a].mnemonic == "mov" and self.code[a].op_str.endswith((", cs", ", ss")) for a in at if a in self.code)
+        if len(dump) > 4 or segs and len(dump) > 1:                                    # (__report_gsfailure, _invoke_watson write every register down: no arguments)
             regs -= dump
         if bad or not pops:
             mod |= {"eax", "ecx", "edx"}
@@ -277,6 +280,12 @@ class Facts:
             t = ops[0].imm & 0xFFFFFFFF
             if t == i.address + i.size:                      # (`call $+5; pop eax`)
                 esp = plus(esp, -4)
+            elif ehtables.runtime_prolog(self.img, t):       # (__SEH_prolog and its like: the caller's frame made for it)
+                esp, ebp = None, -4
+                mod |= {"eax", "ebp"}
+            elif ehtables.runtime_epilog(self.img, t):       # (and taken down: the saved registers back)
+                esp, ebp = 0, None
+                mod = mod - {"ebx", "esi", "edi", "ebp"} | {"ecx"}
             else:
                 f, low = self._of(t, deep + 1)
                 low = min(low, deep)

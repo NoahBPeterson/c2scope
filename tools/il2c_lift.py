@@ -107,6 +107,9 @@ SLOT_BITS = {(a, b) for a in ("__int64", "unsigned __int64", "double", "float") 
              a.endswith("64") and b in ("float", "double")}
 
 
+_INT_BYTES = {CTYPE[t]: int(t[-1]) for t in ("1001", "1002", "1004", "1008", "2001", "2002", "2004", "2008", "b001")}
+
+
 class LiftEmitter(il2c.Emitter):
     many = None
     signed_cc = os.environ.get("L2C_SIGNEDCC", "1") == "1"
@@ -131,6 +134,7 @@ class LiftEmitter(il2c.Emitter):
         self.defsrc = {}                     # temporary -> the frame slot / argument it copies
         self.addk = {}                       # temporary -> (base, N) of `t = base + N` (a member's address)
         self.vc_this = {}                    # OPARG temporary -> (t, `base + N`): a virtual call's object (vcall_member)
+        self.whole = False                   # (the general form) a temporary written narrower than it is read changes whole
 
     def canon(self, t, depth=0):
         """The expression a temporary stands for, through register copies and loads (two temporaries loaded the
@@ -179,6 +183,18 @@ class LiftEmitter(il2c.Emitter):
                 votes[n_][simd.VEC[t_]] += 1
         for n_, c_ in votes.items():
             self.decl.setdefault(self.name_of(n_), c_.most_common(1)[0][0])
+
+    def int_types(self):
+        """self.whole: a temporary some instructions read as a byte and others as a dword is declared as wide as its widest
+        mention (`mov ebx, [..]; test bl, 16; test ebx, 0x80000`), whichever comes first"""
+        wide = {}
+        for l_ in self.raw if hasattr(self, "raw") else ():
+            for n_, t_ in re.findall(r"(?<![\w])(t\d+):([0-9a-f]{4})\b", l_):
+                wide.setdefault(n_, set()).add(t_)
+        for n_, ts in wide.items():
+            if len({t_[-1] for t_ in ts}) > 1 and all(t_ in CTYPE and t_[0] in "12b" for t_ in ts):
+                w = max(ts, key=lambda t_: (int(t_[-1]), t_[0] == "1"))
+                self.decl.setdefault(n_, CTYPE[w])
 
     def var(self, n, ty):
         if ty in simd.VEC and re.match(r"^t\d+$", n):
@@ -254,6 +270,9 @@ class LiftEmitter(il2c.Emitter):
             self.tls.add(int(mt.group(1), 16))
             return "*(%s*)&tls_%x" % (CTYPE.get(mt.group(2), "int"), int(mt.group(1), 16))
         if m:
+            if self.whole and re.match(r"^t\d+$", m.group(1)) and m.group(2)[0] in "12b" and m.group(2) in CTYPE and \
+                    _INT_BYTES.get(self.decl.get(m.group(1)), 0) > int(m.group(2)[-1]):
+                return m.group(1)                       # (the IL's narrow value fills it: the bits above are 0)
             va = self._gva(m.group(1))
             if va is not None:
                 self.gl.add(va)
@@ -474,6 +493,8 @@ class LiftEmitter(il2c.Emitter):
         orig = self.stmt
         pending = []
         self.vec_types()                                           # a vector's frame slot is one whatever reads it first
+        if self.whole:
+            self.int_types()
         self.slot_groups()
 
         def stmt2(L):
@@ -4008,6 +4029,7 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
     def emitter(il, params_, ret_):
         em = LiftEmitter(lift2il.temp_names(il, lf), params_, ret_, set(), {})
         em.img, em.lang_c, em.od, em.inl, em.self_va, em.ptypes, em.this_alias = img, lang_c, od, inl, va, types, set()
+        em.whole = True
         if first:                                # one unit: what the parts need is declared once
             for k, v in first[0].__dict__.items():
                 if k in ("gl", "fnaddr", "calls", "prelude", "prelude_late", "intrin", "tls", "cc_helpers", "intrin_pragma"):

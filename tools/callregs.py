@@ -307,6 +307,10 @@ def _entry_own(img, va):
         if i.mnemonic == "call":
             W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
             t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
+            if t is not None and hasattr(img, "is_code"):
+                import ehtables
+                if ehtables.runtime_prolog(img, t):           # (__SEH_prolog and its like change eax alone)
+                    W, t = W - {(r, h) for r in ("ecx", "edx") for h in "lh"}, None
         own[a] = R, W, t if t != va else None                 # (a recursive call adds nothing)
     cache[va] = code, own
     return cache[va]
