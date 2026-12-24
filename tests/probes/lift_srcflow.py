@@ -63,3 +63,13 @@ for _k in range(20, 27):
 _o = _sf.trees(list(_il))
 check("srcflow.trees: a case that goes to a test keeps the test",
       [l.split("sw=")[1].split()[0] for l in _o if " OPSWITCH " in l], ["0:L21,1:L20,2:L4", "0:L25,1:L21,2:L24"])
+# `if (a && (s, b)) x = 1; else x = 0;`: no wrapper loop
+_v = _dg.variants("int f(int a, int b)\n{\n    int t1;\n    int t2;\n    if (a == b) {\n        t2 = (int)(h(a));\n        if (t2 > (int)5) {\n"
+                  "            t1 = (int)((int)1);\n            goto L1;\n        }\n    }\n    t1 = (int)((int)0);\n    L1:;\n    g(t1);\n    return (int)(t1);\n}")
+check("srcflow.and_else", ("while (0)" in _v[0][1], "if (a == b && (t2 = (int)(h(a)), t2 > (int)5)) {" in _v[0][1]), (False, True))
+# arms that store and return the stored value: one store, one return
+_t = _sf.one_store("int f(int a4)\n{\n    int t1;\n    int t2;\n    int t3;\n    int t4;\n    if ((int)*(int*)((char*)(a4)) == (int)0) {\n"
+                   "        t1 = (int)((int)5);\n        if (a4 != (int)3) {\n            t2 = (int)(h(a4));\n"
+                   "            *(int*)((char*)(a4)) = (int)(t2);\n            t3 = (int)(t2);\n            return (int)(t3);\n        }\n"
+                   "        *(int*)((char*)(a4)) = (int)(t1);\n    }\n    t4 = (int)(*(int*)((char*)(a4)));\n    return (int)(t4);\n}")
+check("srcflow.one_store", (_t.count("return"), _t.count("*(int*)((char*)(a4)) = "), "t1 = t2;" in _t) if _t else None, (1, 1, True))

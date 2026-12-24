@@ -401,6 +401,28 @@ def retest(t, opts):
     return False
 
 
+def and_else(t, opts):
+    """`if (a) { S; if (b) { X; goto L; } } Y; L:` is `if (a && (S, b)) { X } else { Y }`: only the way on which every test
+    held skips Y, so the tests are one condition."""
+    from degoto import gotos, _comma, _and
+    for lst, i, g, p in gotos(t):
+        if len(p) < 2 or i != len(lst) - 1:
+            continue
+        L = t.labels.get(g.lab)
+        inner, outer = p[-1][0], p[-2][0]
+        if any(x.kind != "if" or x.els is not None for x in (inner, outer)) or lst is not inner.then or \
+                outer.then[-1] is not inner or t.owner[id(outer.then)][2] is not L or \
+                t.label_at(g.lab)[1] < next(q for q, x in enumerate(L) if x is outer) + 2:
+            continue
+        c = _comma(outer.then[:-1], inner.cond)
+        if c is None:
+            continue
+        outer.cond, outer.then = _and(outer.cond, c), inner.then
+        t.reindex()
+        return True
+    return False
+
+
 def split_exit(t, opts):
     """`if (c) { A; goto M; } X; if (d) goto N; M: B; N:` is `if (c) { A } if (c || (X, d)) { B }`: the way through A
     knows c, so c2 sent it into B."""
