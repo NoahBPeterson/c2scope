@@ -331,13 +331,21 @@ class Lifter:
         #                                    pushed on one side of a branch held in variables
         self.i64_ret = False               # some OPRET returns edx:eax as one __int64 (find_i64)
 
+    def masked(self, off):
+        """Is the dword at off an address by the mask? A mask can be a guess, which takes any number that falls into the
+        image for one (`push 0xfc4c71`: a property's hash). Where the image has the loader's list, that decides."""
+        if off not in self.mask or not self.img.relocs or self.img.reloc_at(self.va + off):
+            return off in self.mask
+        o = self.img.off(self.va + off)
+        return o is None or self.img.off(int.from_bytes(self.img.data[o:o + 4], "little")) is None
+
     # ---- registers read / written (full 32-bit names)
     def disp_reloc(self, i):
         """Is i's 4-byte memory displacement a relocated address?"""
         if getattr(i, "disp_size", 0) != 4 or not getattr(i, "disp_offset", 0):
             return False
         off = i.address + i.disp_offset - self.va
-        return off in self.mask if self.mask is not None else bool(self.img.reloc_at(i.address + i.disp_offset))
+        return self.masked(off) if self.mask is not None else bool(self.img.reloc_at(i.address + i.disp_offset))
 
     def disp_relocs(self):
         """The relocated displacements of indexed / based memory operands in the function (cached)."""
@@ -4079,7 +4087,7 @@ class Lifter:
             off = i.address + i.size - 4 - self.va
             if op.size == 4 and getattr(i, "imm_size", 4) == 4 and i.mnemonic != "imul" and \
                     not (self.mask is not None and number_imm(i.mnemonic, v, code_end(self.img))) and \
-                    (off in self.mask if self.mask is not None else self.img.reloc_at(i.address + i.size - 4)) and \
+                    (self.masked(off) if self.mask is not None else self.img.reloc_at(i.address + i.size - 4)) and \
                     not (self.mask is not None and self.switch_const(k)):
                 # (imul's immediate is a multiplier: 0x1010101 splats a byte; a mask guessed for an image without
                 # .reloc can cover it, Spore 011ea8d0)
@@ -4178,7 +4186,7 @@ class Lifter:
     def temp(self, ty="1004"):
         self.ntemp += 1
         if self.ntemp == 1000:                                  # (t1000 and up are the webs' names)
-            self.ntemp += 1 + max([int(n[1:]) - 1000 for n in self.names.values() if re.fullmatch(r"t1\d{3,}", n)] or [0])
+            self.ntemp += 1 + max([int(n[1:]) - 1000 for n in self.names.values() if re.fullmatch(r"t\d{4,}", n)] or [0])
         return "t%d:%s" % (self.ntemp, ty)
 
     def x87_pin(self, k, op, dsts, srcs):
@@ -7409,7 +7417,7 @@ class Lifter:
             addr = t
         r = full(self.md.reg_name(ro.reg))
         fn = "?__lift_%s@@YAXXZ" % ("xadd" if "xadd" in i.mnemonic else "xchg")
-        v = self.consts.get(self.var_read(k, r))
+        v = self.const_at(k, r)
         d = self.one_def(k, r)
         if v is None and d is not None and self.ins[d].mnemonic in ("mov", "or") and \
                 self.ins[d].operands[1].type == X.X86_OP_IMM and (self.ins[d].mnemonic == "mov" or
@@ -7439,7 +7447,7 @@ class Lifter:
     def block_fill(self, k, i):
         """`rep stosd` (edi, eax, ecx dwords): memset when eax is 0 or one byte repeated (cl's zeroing of a struct
         or array, the memset intrinsic); another fill value is no memset."""
-        v = self.consts.get(self.var_read(k, "eax"))
+        v = self.const_at(k, "eax")
         v32 = v & 0xFFFFFFFF if v is not None else None
         notbyte = v32 is not None and v32 not in (0, 0xFFFFFFFF) and \
             len({(v32 >> s_) & 0xFF for s_ in (0, 8, 16, 24)}) != 1     # (no memset of one byte)
@@ -7479,7 +7487,7 @@ class Lifter:
             raise Unsupported("rep stosd of 0x%x" % v)
         n = "%s:1004" % self.var_read(k, "ecx")
         self.note_aggregate(k, ("edi",), n, unit)
-        c = self.consts.get(n.rsplit(":", 1)[0])
+        c = self.const_at(k, "ecx")
         nb = self.var_tail(k, unit, c, kind="stos")
         if nb is not None:
             n, unit = nb, 1
@@ -7512,7 +7520,7 @@ class Lifter:
     def note_aggregate(self, k, regs, n, unit):
         """A block copy / fill of a constant count on a frame address: those bytes are one object (an array or a
         struct), not separate scalars; a memcpy from one scalar's address would read past it, and cl drops it."""
-        c = self.consts.get(n.rsplit(":", 1)[0])
+        c = self.const_at(k, "ecx")
         if not c or c <= 0:
             return
         for r in regs:
@@ -7525,7 +7533,7 @@ class Lifter:
         a memcpy of the same size is what cl /O2 turns back into `mov ecx, N; rep movsd` (an intrinsic)."""
         unit = 4 if "movsd" in (i.mnemonic + " " + i.op_str) else 1
         n = "%s:1004" % self.var_read(k, "ecx")
-        c = self.consts.get(n.rsplit(":", 1)[0])
+        c = self.const_at(k, "ecx")
         ds = self.reach_defs.get((k, "edi"), set())
         d = next(iter(ds))[0] if len(ds) == 1 else None
         if isinstance(d, int) and d in self.esp_alias and c and c > 0 and self.out_top is not None:
@@ -8541,7 +8549,7 @@ class Lifter:
             v = m.disp & 0xFFFFFFFF
             i = self.ins[k]
             off = i.address + i.size - 4 - self.va
-            if (self.disp_reloc(i) if other else self.mask is not None and off in self.mask and
+            if (self.disp_reloc(i) if other else self.mask is not None and self.masked(off) and
                     getattr(i, "disp_size", 4) == 4) and 0x400000 <= v < 0x7fffffff:
                 terms.append("?ga_%08x@@3HA:1004" % v)             # a relocated displacement: an address
             else:
@@ -8985,6 +8993,20 @@ class Lifter:
                 if self.reach_defs.get((k1, n)) != self.reach_defs.get((k2, n)):
                     return False
         return True
+
+    def const_at(self, k, r):
+        """The constant register r holds at instruction k, or None. self.consts knows what was written so far; a jump from
+        further down can bring another value (`mov ecx, 13; L: rep movsd; .. mov ecx, 18; jmp L`: M&B 004014f0)."""
+        v = self.consts.get(self.var_read(k, r))
+        for d in self.reach_defs.get((k, r), ()) if v is not None else ():
+            if isinstance(d[0], int) and d[0] >= k:
+                i = self.ins[d[0]]
+                x = self.const_of(d[0], i.operands[1]) if i.mnemonic == "mov" and i.operands[0].size == 4 else \
+                    0 if i.mnemonic in ("xor", "sub") and i.operands[0].type == i.operands[1].type == X.X86_OP_REG and \
+                    i.operands[0].reg == i.operands[1].reg else 0xFFFFFFFF if i.mnemonic == "or" and i.op_str.endswith(("-1", "0xffffffff")) else None
+                if x is None or x != v & 0xFFFFFFFF:
+                    return None
+        return v
 
     def const_of(self, k, op):
         """The 32-bit value of an immediate, or of a register whose one definition is `mov r, imm` / `xor r, r`."""

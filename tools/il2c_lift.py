@@ -7658,6 +7658,12 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    if not partial and _GENERAL[0] and not getattr(lf, "xmm_conv", False) and any("_axmm" in l_ for l_ in il) and hasattr(img, "insns"):
+        import xmmregs
+        if not xmmregs.takes(img, va):
+            # (`movlps xmm0, [m]` in a loop keeps the half nobody set: a vector of the function's own, no argument)
+            n_ = 1 + max([int(x) for l_ in il for x in re.findall(r"\bt(\d+):", l_)] or [0])
+            il, lf.lines = ([re.sub(r"\b_axmm(\d)(?=:e016\b)", lambda m: "t%d" % (n_ + int(m[1])), l_) for l_ in x] for x in (il, lf.lines))
     if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)) and (
             not (_GENERAL[0] and _ALWAYS[0]) or any(re.search(r"\b_axmm\d:(?!e00[48]\b)", l_) for l_ in il)):
         raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")

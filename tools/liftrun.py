@@ -34,8 +34,9 @@ Verdicts: agrees; agrees in part (more of the runs could not be judged than coul
 comes after the original read through a null pointer, where it would have crashed: cl leaves out `if (p)` after `*p`, so
 look at one before calling it a bug; `null` counts them); wrong (kind, msg, and `seed` / `ov`,
 the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
-the original ran. `rounding`: differing runs left out because the original differs from itself there when its floating
-instructions round another way. `unread`: stack arguments that differ where the callee's own code
+the original ran. a piece: the row is no function (an exception handler, a funclet: part of another). `stub`: {callee: registers}, a
+callee's body in our unit that leaves registers alone the original's changes (stubregs.py). `rounding`: differing runs left out because the original differs from itself there when its floating
+instructions round another way; `place`: the same, with its frame at another address. `unread`: stack arguments that differ where the callee's own code
 never looks (an empty object passed by value; past the byte it reads): not compared; every other argument is, also where
 the callee's code does not tell. `wild`: differing runs left out because a made-up pointer had hit code or our object
 before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
@@ -124,6 +125,8 @@ def _lifted(v):
     except Late:
         return dict(base, error="lifting takes over %d s" % _G["seconds"])
     except Exception as e:
+        if hasattr(e, "parent") or str(e).startswith("EH funclet"):
+            return dict(base, piece=str(e)[:120])
         return dict(base, refused="%s: %s" % (type(e).__name__, str(e)[:120]))
     finally:
         signal.setitimer(signal.ITIMER_VIRTUAL, 0)
@@ -138,6 +141,11 @@ def _lifted(v):
         z = calleefacts.facts(E.img, int(a, 16))["sizes"]
         if z is not None:
             o["reads"][a] = {str(k): n for k, n in z.items()}
+    # and which registers each function with a body in our unit changes in the original (stubregs.py)
+    o["mods"] = {}
+    for a in {a for _n, _f, t in vs for a in re.findall(r"(?m)^[^\n;]*noinline\)[^\n;{]*\bFUN_([0-9a-f]{8})\(", t)} - {v}:
+        z = calleefacts.facts(E.img, int(a, 16))
+        o["mods"][a] = sorted({"eax", "ecx", "edx"} & z["mod"]) if not z["lost"] else ["eax", "ecx", "edx"]
     o["cpp"], live = [], set()
     if "il" in o:
         il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
@@ -297,7 +305,9 @@ def _side(image):
                 return UNSET
             if s.orig and frame(a) and a >= s.side.above:       # (a made-up count led far past the frame and the arguments: its
                 s.wild = True                                     # callers' words, which lie elsewhere under the C++'s frame)
-            if not frame(a):
+            if frame(a):
+                a -= s.side.moved                              # (the arguments are the same words wherever the frame lies)
+            else:
                 for k in range(g, 0, -1):
                     if K.mix(s.seed, a, k, 7) % 3 == 0:
                         return s.pick((a, k))
@@ -405,7 +415,7 @@ def _side(image):
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
             s.tsc, s.vtables, s.live, s.weak, s.dead = set(), set(), set(), 0, set()
             s.room, s.level, s.probe, s.none, s.framed, s.espst, s.gone, s.wpc = {}, 0, False, set(), set(), set(), set(), getattr(s, "wpc", {})
-            s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
+            s.edges, s.cmps, s.pairs, s.dirty, s.coarse, s.moved = None, {}, [], [], 0, 0       # (edges: the original's side only)
 
         def data(s, a, n):
             o = a - OBJ
@@ -1312,7 +1322,7 @@ def _side(image):
                         A.ext[t] = n
                         if t in B.names.values():             # (the project's names have it: the C++'s call goes to the same place)
                             B.ext[t] = n
-            named = targets - set(B.names.values()) if any(n.lstrip("_") in CDECL for n in B.ext.values()) else set()
+            named = targets - set(B.names.values()) - set(want.values()) if any(n.lstrip("_") in CDECL for n in B.ext.values()) else set()
             t0, cov, res = time.time(), set(), collections.Counter()
             calls, wrong, nj, soft = [], [], collections.Counter(), collections.Counter()
 
@@ -1411,18 +1421,25 @@ def _side(image):
                     return None
                 # is the state one where the last bit decides (the sine of 1e10)? The original beside itself, its float
                 # instructions rounding to single precision, upwards, and both, up and down
-                for A.coarse in (1, 2, 3, 4) if bad[-1] and floats else ():
+                # Or one where the place of the frame decides (a pointer into it, which a callee is taken to have left in an
+                # object, against a made-up number)? The original again, its frame elsewhere
+                for A.coarse, A.moved in ([(k, 0) for k in (1, 2, 3, 4)] if floats else []) + [(0, 0x40), (0, -0x1C0)] if bad[-1] else ():
                     A.told = set()
+                    at0, A.starts = A.starts, {x + A.moved for x in A.starts}
+                    K.ESP0, A.above, how = K.ESP0 + A.moved, O.above + A.moved, "rounding" if A.coarse else "place"
                     ev, vals, ours = A.ev, A.fpvals, (B.ev, B.fpvals)
                     calls.clear()
                     try:
-                        again = run(A, O.lo, O.hi, seed, Mem(s.img, seed, ov, A), ownA, siteA)
+                        try:
+                            again = run(A, O.lo, O.hi, seed, Mem(s.img, seed, ov, A), ownA, siteA)
+                        finally:
+                            K.ESP0, A.moved, A.above, A.starts = K.ESP0 - A.moved, 0, O.above, at0
                         B.ev, B.fpvals, A.ev, A.fpvals = A.ev, A.fpvals, ev, vals
                         compare(A, B, O, again and doneA[0])
                     except K.Wrong as e:                       # (where the C++ differs or before it: no later place explains that)
                         if O.at < bad[-1].at[0] or O.at == bad[-1].at[0] and (
                                 bad[-1].kind != "argument" or str(e).split(":")[0] == bad[-1].at[1]):
-                            res["rounding"] += 1
+                            res[how] += 1
                             return None
                     finally:
                         A.coarse, A.ev, A.fpvals, (B.ev, B.fpvals) = 0, ev, vals, ours
@@ -1506,7 +1523,7 @@ def _side(image):
                 soft["member"] = A.weak
             if soft:
                 r["soft"] = dict(soft)
-            r.update({k: res[k] for k in ("wild", "rounding", "null") if res[k]})
+            r.update({k: res[k] for k in ("wild", "rounding", "place", "null") if res[k]})
             if A.dead:                                        # (arguments that differ and no code of the callee reads)
                 r["unread"] = len(A.dead)
             if wrong:
@@ -1538,6 +1555,8 @@ def flags_alone(flags):
 def _judge(l):
     o = json.loads(l)
     r = {k: o.get(k) for k in ("va", "size", "status", "c2")}
+    if "piece" in o:
+        return dict(r, verdict="a piece", msg=o["piece"])
     if "il" not in o or not o.get("cpp"):
         return dict(r, verdict="refused" if "refused" in o else "error", msg=o.get("refused") or o.get("error"))
     if "duo" not in _D:
@@ -1556,6 +1575,11 @@ def _judge(l):
                 import traceback
                 x = dict(verdict="not judged", nj={"crash " + traceback.format_exc()[-400:]: 1})
                 _D["duo"].fresh()
+        if o.get("mods") and "obj" in c:
+            import stubregs
+            from coff import Object
+            q = stubregs.lost(Object(c["obj"]), o["mods"], o["va"])
+            x = dict(x, stub=q) if q else x
         out.append(dict(x, name=c["name"], form=c.get("form"), src=c["src"]))
     if o.get("form_why"):
         r["form_why"] = o["form_why"]
@@ -1578,13 +1602,13 @@ def judge(units, image, out, jobs, runs):
     print(dict(c))
 
 
-def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None, forms=None):
+def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None, forms=None, seconds=60):
     """lift, compile and judge -> the verdicts. forms None: the form runnable gives first, and the other one for the
     functions where that one does not agree (the row is the one that agrees, `versions` has the other)"""
     if forms is None and n == 1 and not texts:
-        out = run(corp, vas, d, jobs, n, runs, forms="first")
+        out = run(corp, vas, d, jobs, n, runs, forms="first", seconds=seconds)
         left = [r["va"] for r in out if r.get("form") and r["verdict"] != "agrees"]
-        two = {r["va"]: r for r in (run(corp, left, os.path.join(d, "second"), jobs, n, runs, forms="second") if left else [])}
+        two = {r["va"]: r for r in (run(corp, left, os.path.join(d, "second"), jobs, n, runs, forms="second", seconds=seconds) if left else [])}
         for r in out:
             x = two.get(r["va"])
             if x and x.get("form") and x["form"] != r["form"]:
@@ -1603,9 +1627,28 @@ def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None, forms=None):
     if not py:
         sys.exit("liftrun: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
     image = json.loads(open(corp).readline())["image"]
-    units, out = make(corp, vas, d, jobs, n, texts=texts, forms=forms), os.path.join(d, "out.jsonl")
+    units, out = make(corp, vas, d, jobs, n, seconds, texts=texts, forms=forms), os.path.join(d, "out.jsonl")
     subprocess.run([py, os.path.abspath(__file__), "_judge", units, image, out, str(jobs), str(runs)], check=True, stdout=subprocess.DEVNULL)
     return [json.loads(l) for l in open(out)]
+
+
+def batches(corp, vas, d, size, *a):
+    """run() on `size` functions at a time; each batch's verdicts go to the end of d/all.jsonl, and what is there already is not
+    done again: a run of a whole program that stops half-way loses one batch"""
+    import shutil
+    os.makedirs(d, exist_ok=True)
+    keep = os.path.join(d, "all.jsonl")
+    done = {json.loads(l)["va"]: json.loads(l) for l in open(keep)} if os.path.exists(keep) else {}
+    left = [v for v in vas if v not in done]
+    for k in range(0, len(left), size):
+        b = os.path.join(d, "batch")
+        shutil.rmtree(b, ignore_errors=True)
+        rs = run(corp, left[k:k + size], b, *a)
+        with open(keep, "a") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rs))
+        done.update({r["va"]: r for r in rs})
+        print("%s %d of %d: %s" % (time.strftime("%H:%M"), len(done), len(vas), dict(collections.Counter(r["verdict"] for r in done.values()).most_common())), flush=True)
+    return [done[v] for v in vas if v in done]
 
 
 def main():
@@ -1618,6 +1661,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--versions", type=int, default=1, help="judge up to N of the lifter's versions, not only the first")
     ap.add_argument("--runs", type=int, default=1200, help="at most this many states a function")
+    ap.add_argument("--seconds", type=int, default=60, help="CPU seconds a function's lifting may take (more for the biggest)")
+    ap.add_argument("--batch", type=int, help="this many functions at a time, the verdicts kept in OUT/all.jsonl; started again, it goes on")
     ap.add_argument("--form", choices=("source", "general", "both"), help="which C++ (il2c_lift.runnable): the source's own shape, the IL "
                     "written down as it is, or both, each judged (default: the one runnable gives, and the other where the first does not agree; the row is the one that agrees)")
     ap.add_argument("--texts", help='{"VA": "C++"}: these texts in place of the lifter\'s')
@@ -1625,12 +1670,13 @@ def main():
     vas = ["%08x" % int(v, 16) for v in a.va.replace(",", " ").split() + (open(a.vas).read().split() if a.vas else [])]
     texts = json.load(open(a.texts)) if a.texts else None
     c = collections.Counter()
-    for r in run(a.corpus, vas or sorted(texts or ()), a.out, a.jobs, a.versions, a.runs, texts, a.form):
+    go = (lambda *x: batches(*x[:3], a.batch, *x[3:])) if a.batch else run
+    for r in go(a.corpus, vas or sorted(texts or ()), a.out, a.jobs, a.versions, a.runs, texts, a.form, a.seconds):
         c[r["verdict"]] += 1
         print("%s %6d bytes  %-14s %s" % (r["va"], r["size"], r["verdict"], (
             "%s: %s (seed %d)" % (r["kind"], r["msg"], r["seed"])) if r["verdict"] == "wrong" else r.get("msg") or (
             "%d runs, %d of %d instructions%s" % (r["runs"], r["ins_run"], r["nins"], "".join(
-                ", %d %s" % (r[k], k) for k in ("rounding", "wild", "null", "unread") if r.get(k))) if "runs" in r else "")))
+                ", %d %s" % (r[k], k) for k in ("rounding", "place", "wild", "null", "unread") if r.get(k))) if "runs" in r else "")))
         for x in r.get("versions", ()):
             print("    %-22s %s %s" % (x["name"], x["verdict"], x.get("msg", "")))
     print(", ".join("%d %s" % (n, k) for k, n in c.most_common()))
