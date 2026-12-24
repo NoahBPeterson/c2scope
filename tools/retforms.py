@@ -53,6 +53,10 @@ def scope(t, lf):
         us=[k for k,l in enumerate(ls) if k!=d and re.search(r'\b%s\b'%m.group(2),l)]
         if d is None or not us: continue
         a,b=us[0],us[-1]
+        # (its address in a temporary: the block reaches to the last use of that)
+        for k in range(a,len(ls)):
+            for q in re.findall(r'^\s+(t\d+) = .*&\(?%s\b'%m.group(2),ls[k]) if '*)&'+m.group(2) not in ls[k] or '(int)&'+m.group(2) in ls[k] else ():
+                b=max([b]+[j for j,l in enumerate(ls) if j>k and re.search(r'\b%s\b'%q,l) and not re.match(r'^\s+\w+ %s;$'%q,l)])
         run=ls[a:b+1]
         if any(l and (not l.startswith('    ') or l[4]==' ' and 0) for l in run): continue
         if not ls[a].startswith('    ') or ls[a][4]==' ' or ls[b][4]==' ' or ls[b].strip().startswith(('return','}')): continue

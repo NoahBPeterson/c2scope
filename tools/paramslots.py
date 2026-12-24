@@ -23,7 +23,8 @@ def slots(t, v, refs=True, garb=True):
                 if any(adr.search(x) and re.search(r"\b%s\b"%tk,x) for x in lines[k+1:k+3]):
                     lines[k]=g.group(1)+"(y%s));"%a[1:]; ys=True
         body='\n'.join(lines[:end])
-        taken=[k for k in range(end) if adr.search(st.sub('',lines[k]))]
+        part=re.compile(r"\*\([\w ]+\*\)\(\(char\*\)&%s(?: \+ \d+)?\)"%a)      # (one field of the parameter: its address stays here)
+        taken=[k for k in range(end) if adr.search(part.sub('',st.sub('',lines[k])))]
         if not taken: continue
         C=next(k for k in range(end) if st.match(lines[k]) or k in taken)
         isst=bool(st.match(lines[C])); before=[k for k in range(C) if use.search(lines[k])]
