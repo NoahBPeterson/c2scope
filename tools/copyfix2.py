@@ -2865,10 +2865,10 @@ def conv_stub(text, calls, lang_c=False):
             if len(types) != n:
                 continue
         ps = ["p%d" % i for i in range(n)]
-        saved = [(r, p) for r, p in zip(regs, ps) if r not in ("eax", "")]
-        ex = [p for r, p in zip(regs, ps) if r == "eax"]
+        saved = [(r, p) for r, p in zip(regs, ps) if r not in ("eax", "ecx", "edx", "")]
+        ex = [p for r, p in zip(regs, ps) if r in ("eax", "ecx", "edx")]
         stack = ps[len(regs):] + [p for r, p in zip(regs, ps) if not r]
-        body = "int q = il2c_y(%s);" % (ex[0] if ex else "")
+        body = "int q = il2c_y(%s);" % ", ".join(ex)
         order = ["esi", "edi", "ebx"]
         names = [r for r, _p in saved]
         fill = [r for r in order[:max([order.index(r) for r in names] or [-1]) + 1] if r not in names]
