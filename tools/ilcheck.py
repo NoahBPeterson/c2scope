@@ -645,7 +645,7 @@ class Asm:
                 d=int(il.sw[i[0]]['n']['def'][1:],16)
                 for j in o['ins'][max(0,k-5):k]:
                     if j[2] in('ja','jae') and j[3]==d: s.swja[j[0]]=i[0]; s.stops.add(j[0])
-        s.swf={}; s.last=s.last2=None; s.free=None; s.word=set()
+        s.swf={}; s.last=s.last2=None; s.free=None; s.word=set(); s.unk=False
         for k,v in R0.items(): uc.reg_write(REGS[k],v)
         uc.reg_write(UC_X86_REG_ESP,ESP0); uc.reg_write(UC_X86_REG_EFLAGS,0x202); uc.reg_write(UC_X86_REG_FPCW,0x27f); uc.reg_write(UC_X86_REG_FPTAG,0xffff); uc.reg_write(UC_X86_REG_FPSW,0); uc.reg_write(UC_X86_REG_MXCSR,0x1f80)
         mem.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))}); uc.mem_write(ESP0,struct.pack('<I',RET))
@@ -663,7 +663,7 @@ class Asm:
                 esp=uc.reg_read(UC_X86_REG_ESP)
                 if a==RET:
                     want=ESP0+4+s.retpop(o)
-                    if esp!=want: s.isoff(); raise NotJudged('stack off by %d at the ret'%(esp-want))
+                    if esp!=want: s.isoff(want); raise NotJudged('stack off by %d at the ret'%(esp-want))
                     s.built(); ev.append(('ret',mem.segment(),s.state())); return
                 if s.pend: q,s.pend=s.pend,None; mem.wr(q,bytes(uc.mem_read(q,4)))
                 if a in SYS:
@@ -718,7 +718,7 @@ class Asm:
                 # a call (or a tail jump out of the function: the return address is on the stack)
                 if tail:
                     key=s.last; i=ins.get(key)
-                    if i and i[2]=='ret': s.isoff(); raise NotJudged('the stack is off at a ret')
+                    if i and i[2]=='ret': s.isoff(ESP0+4+s.retpop(o)); raise NotJudged('the stack is off at a ret')
                     if i and i[2][0]!='j': raise NotJudged('the code runs off its end')
                     tg=a; sp=esp+4
                 else:
@@ -768,6 +768,9 @@ class Asm:
                     if info[4] and info[4][-1]>=w: raise Wrong('argument','the callee at %x reads stack argument %d, the IL passes %d dwords (call at %x)'%(tg,info[4][-1]+1,w,key))
                     no=[q for q in info[5] if q not in rg and not(q=='ecx' and this)]
                     if no: raise Wrong('argument','the callee at %x takes a value in %s, the IL passes none (call at %x)'%(tg,no[0],key))
+                if i and i[3] is not None and not(info and info[0] is not None):
+                    if bytes(s.img.mem[tg-s.img.base:tg-s.img.base+2])==b'\xff\x25': s.word.add(key)      # (an import's `jmp [m]`: as through a pointer)
+                    else: s.unk=True                                                           # (__SEH_prolog and the like)
                 pop=info[0] if info and info[0] is not None else (4*w if this or 'stdcall' in x['n'] else 0)
                 # what lies below the arguments' end is the callee's: its frame, and arguments it may change. Nobody can
                 # know those bytes afterwards (an object built there later and not filled whole)
@@ -787,12 +790,14 @@ class Asm:
                 pc=nxt
                 if pc==RET:
                     a=RET; esp=uc.reg_read(UC_X86_REG_ESP)
-                    if esp!=ESP0+4+(pop if tail else s.retpop(o)): s.isoff(); raise NotJudged('stack off at a tail call')
+                    if esp!=ESP0+4+(pop if tail else s.retpop(o)): s.isoff(ESP0+4+(pop if tail else s.retpop(o))); raise NotJudged('stack off at a tail call')
                     s.built(); ev.append(('ret',mem.segment(),s.state())); return
         finally: s.quiet=True
-    def isoff(s):
+    def isoff(s,want):
         """the stack is off at the end: through a pointer, only the IL says what a call took off"""
-        if s.word: raise Wrong('argument','the stack is off at the ret: the IL passes too few or too many dwords, or the wrong way, at one of the calls through a pointer at '+', '.join('%x'%q for q in sorted(s.word)))
+        d=s.uc.reg_read(UC_X86_REG_ESP)-want
+        if d==0: raise NotJudged('the return address is overwritten')      # (a buffer made up too small)
+        if s.word and not s.unk and abs(d)<0x1000: raise Wrong('argument','the stack is off by %d at the ret: the IL passes too few or too many dwords, or the wrong way, at one of the calls through a pointer at '%d+', '.join('%x'%q for q in sorted(s.word)))
     def built(s):
         for tg,_v,a in s.m.built.values(): raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
     def retpop(s,o):
