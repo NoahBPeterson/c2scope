@@ -34,6 +34,7 @@ import cursorcopy
 import structcopy
 import unspill
 import whileloop
+import srcflow
 import swtree
 import rotnames
 import joinret
@@ -53,6 +54,7 @@ import atomic
 import sassign
 import sysins
 import c2build
+import objforms
 from il2c import CTYPE, Unsupported, strip_reg
 import simd
 
@@ -2083,6 +2085,8 @@ def frame_objects(body, lf):
     and then the room up to the next slot the code names: cl leaves no gap in a frame."""
     if os.environ.get("L2C_FRAMEOBJ", "1") != "1":
         return escaped_objects(body, lf)
+    if objforms.ON:
+        objforms.frame_joins(body, lf)
     W_ = {"char": 1, "short": 2, "int": 4, "float": 4, "double": 8, "__int64": 8, "bool": 1}
     decl = {int(m.group(2)): m.group(1) for m in re.finditer(r"(?m)^    ([\w ]+?) v_l(\d+);$", body)}
     wid = {N: W_.get(ty.split()[-1], 0) for N, ty in decl.items()}
@@ -2312,6 +2316,8 @@ def frame_objects(body, lf):
         n = (n + 3) // 4 * 4 if n % 4 and N - ((n + 3) // 4 * 4) >= stop else n // 4 * 4
         if n > 4:
             lf.aggregates.add((-N, n))
+    if objforms.ON:
+        objforms.frame_order(body, lf, top)
     return body
 
 
@@ -4500,9 +4506,35 @@ def _settled(vs, text, lf, va, size, flags):
     if getattr(lf, "custom_calls", None):
         import copyfix2                         # callees with registers of their own: static stand-ins
         vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
+    vs = [(n_, squares_in_place(t_)) for n_, t_ in vs]     # (a square whose copies a later step removed: 00c88870)
+    if not (flags and "/Od" in flags.split()):
+        import stmtorder                         # (a parameter's own value stored back: its type is settled only now)
+        vs = [(n_, stmtorder.last(t_)) for n_, t_ in vs]
     if os.environ.get("L2C_FIRSTPICK", "1") == "1":
         import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
         vs = firstpick.order(vs, lf, va, flags)
+    if objforms.ON and not asc_:                  # the version that goes first, once more: later rules wrote stores anew
+        try:
+            t_ = objforms.forms(vs[0][1], lf)
+        except Exception:
+            t_ = vs[0][1]
+        if t_ != vs[0][1]:
+            vs = [(vs[0][0] + "+obj", t_)] + [x for x in vs if x[1] != t_]
+    if os.environ.get("L2C_LOOPFORM", "1") == "1" and size <= 4500:
+        import loopform                          # the loops as the source has them (loopform.py), the reading as it was next
+        try:
+            x = loopform.undo(vs[0][1])
+        except Exception:
+            x = None
+        k_ = 0
+        if x and _compiles(x):
+            vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
+        if not FIRST[0]:
+            vs = vs + loopform.variants(vs[k_:])
+    if objforms.ON and not FIRST[0] and "*)" in vs[0][1] and "il2c_so" in vs[0][1]:
+        x = objforms.as_fields(vs[0][1])          # (a copy the source may have written member by member)
+        if x not in {t_ for _n, t_ in vs}:
+            vs = vs[:2] + [(vs[0][0] + "+fields", x)] + vs[2:]
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf
@@ -4999,6 +5031,7 @@ def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
     if os.environ.get("L2C_ROTNAMES", "1") == "1":
         x = first_form(vs[0][1], lf, va, flags)
+        named = list(_NAMED)
         if x != vs[0][1]:
             vs = [("regs", x)] + [v for v in vs if v[1] != x]
             for nm_, on_, fn_ in (("regs+carg", carg, callfold.fold), ("regs+gread", gread, callfold.globals_read),
@@ -5029,6 +5062,9 @@ def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
                     if y not in have:
                         have.add(y)
                         vs.append(("regs" + tag, y))
+            for nm_, y in (("regs-named", named[0]), ("regs-expr", named[1])):
+                if y and y not in [v[1] for v in vs]:
+                    vs.insert(1, (nm_, y))
     if os.environ.get("L2C_MEMBERPTR", "1") == "1" and not _late(10):
         # a member's fields through a pointer to the member (memberptr.py): last, kept where they match
         import memberptr
@@ -5251,11 +5287,14 @@ def first_form(text, lf, va, flags=None):
     register says so (rotnames), one return for the ways out that return the same value (joinret), inlined member
     functions as member functions, and what c2 may take to overlap. Each step that fails leaves the text as it was."""
     import class_forms
-    steps = [grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
-             lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or joinret.join, lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
+    steps = [lambda t: srcflow.one_store(t) if os.environ.get("L2C_SRCFLOW", "1") == "1" else None, grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
+             lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or (lambda t: joinret.join(t, trivial=not getattr(lf, "src_returns", False))), lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
              step_first, lambda t: rot_order(t, lf)]
+    objs = objforms.ON and not (flags and {"/Od", "/TC"} & set(flags.split()))
+    if objs:
+        steps.append(lambda t: objforms.struct_copies(t, early=True))     # (before methods: a copy it takes into a member function is one there too)
     if not (flags and "/TC" in flags.split()):
-        steps.append(lambda t: class_forms.methods(t, va, "sd") if len(t) < 40000 else None)
+        steps.append(lambda t: objforms.own_methods(class_forms.methods(t, va, "sd"), objs) if len(t) < 40000 else None)
     old_cl = os.environ.get("C2_BUILD", "").startswith(("13", "3052", "9466", "vc70"))     # (no __restrict)
     def pointers(t):
         """The scheduler's own rules (unsched.solve) say which accesses go through a pointer of their own; what they
@@ -5273,16 +5312,57 @@ def first_form(text, lf, va, flags=None):
                                                              retforms.copied_result, layout.common_tail, layout.cases, layout.retried,
                                                              retforms.compared_value,
                                                              lambda t: None if _NOJOIN[0] else layout.arrange(t, lf), lambda t: taken.inside(t, lf),
-                                                             lambda t: rotnames.defined_first(t, lf), lambda t: paramslots.arm_copy(t, va), grown.stored, found.found] + ([] if flags and "/Od" in flags.split() else [found.inner, found.refs, floats.in_place, found.one_ret, found.dblstore, found.slot_first, lambda t: swaps.containers(t, va), grown.copy_back, grown.source, grown.source_block, atomic.steps, lambda t: grown.call_args(t, lf), lambda t: grown.ucopy(t, lf), found.room, sassign.fields, sassign.local, grown.reserve, unfold.member, lambda t: None if old_cl else unfold.early_object(t, lf)]):
+                                                             lambda t: rotnames.defined_first(t, lf), lambda t: paramslots.arm_copy(t, va), grown.stored, found.found] + ([] if flags and "/Od" in flags.split() else [found.inner, found.refs, floats.in_place, found.one_ret, found.dblstore, found.slot_first, lambda t: swaps.containers(t, va), grown.copy_back, grown.source, grown.source_block, atomic.steps, lambda t: grown.call_args(t, lf), lambda t: grown.ucopy(t, lf), found.room, sassign.fields, sassign.local, grown.reserve, unfold.member, lambda t: None if old_cl else unfold.early_object(t, lf)]) + ([lambda t: objforms.forms(t, lf)] if objs else []):
         try:
             new = fn(text)
         except Exception:
             continue
         if new and _compiles(new):
             text = new
+    if os.environ.get("L2C_KEPTFOLD", "1") == "1" and not (flags and "/Od" in flags.split()):
+        import keptfold                          # single-use values c2 cannot fold, written at their use (keptfold.py)
+        try:
+            new = keptfold.fold(text)
+        except Exception:
+            new = None
+        if new and _compiles(new):
+            text = new
+        try:
+            new = keptfold.and1_returns(text)
+        except Exception:
+            new = None
+        if new and _compiles(new):
+            text = new
+    if os.environ.get("L2C_REREAD1", "1") == "1" and not (flags and "/Od" in flags.split()):
+        import inplace                           # `b = a` of a value just loaded: the load again (inplace.reread)
+        try:                                     # (2026-12-20: 3 gained, none lost on 1,198 solved + 4,663 benchmark texts)
+            new = inplace.reread(text)
+        except Exception:
+            new = None
+        if new and new != text and _compiles(new):
+            text = new
+    if not (flags and "/Od" in flags.split()):
+        import stmtorder                         # statements where the scheduler and the scratch picks put them
+        for fn in stmtorder.rules():
+            try:
+                new = fn(text, lf)
+            except Exception:
+                continue
+            if new and new != text and _compiles(new):
+                text = new
+    _NAMED[:] = None, None
+    if os.environ.get("L2C_EXPRFORM", "1") == "1" and not (flags and "/Od" in flags.split()):
+        import exprform                          # steps only cl makes, back in the source's expressions (exprform.py)
+        every = exprform.source(text)
+        new = every and exprform.source(text, exprform.SURE)
+        if new and _compiles(new):
+            _NAMED[0], text = text, new
+        if every and every != text and _compiles(every):
+            _NAMED[1] = every
     return text
 
 
+_NAMED = [None, None]                           # versions to try too: the form before exprform, and with all its rules
 _STEPD = re.compile(r"^( +)(t\d+|a\d+) = \(int\)\(\2 - \(int\)(\d+)\);$")
 
 
@@ -5372,6 +5452,10 @@ def rot_order(text, lf):
         for r in lf.acc[k][1]:
             if r in no:
                 got[lf.var_written(k, r)].add(r)
+    def busy(x, y, r):
+        kx = next((k for k in range(len(lf.ins)) if any(lf.var_written(k, q) == x for q in lf.acc[k][1] if q in no)), None)
+        ky = next((k for k in range(len(lf.ins)) if r in lf.acc[k][1] and lf.var_written(k, r) == y), None)
+        return kx is not None and ky is not None and any(r in lf.acc[k][0] for k in range(kx + 1, ky + 1))
     ls, pat = text.split("\n"), re.compile(r"^( +)(t\d+) = (.*);$")
     for k in range(len(ls) - 2):
         a, b = pat.match(ls[k]), pat.match(ls[k + 1])
@@ -5380,6 +5464,8 @@ def rot_order(text, lf):
         x, y = a.group(2), b.group(2)
         if len(got[x]) != 1 or len(got[y]) != 1 or no[min(got[x])] <= no[min(got[y])]:
             continue
+        if os.environ.get("L2C_ROTBUSY", "1") == "1" and busy(x, y, min(got[y])):
+            continue                                     # (y's register held another value: x had to skip it, 0067aee0)
         if l2c_nest.has_call(a.group(3)) or l2c_nest.has_call(b.group(3)) or re.search(r"\b%s\b" % x, b.group(3)) or \
                 re.search(r"\b%s\b" % y, a.group(3)):
             continue
@@ -5822,6 +5908,8 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
             # the lift as it came, gotos and all: tried last (lbench), after every goto-free rewrite
             lf.goto_variants = list(lf.goto_variants) + [("goto", raw)]
         text = lf.goto_variants[0][1]
+        lf.src_form = lf.goto_variants[0][0].startswith("src-")   # (layout.arrange)
+        lf.src_returns = lf.src_form and lf.goto_variants[0][0] in degoto.RESTORED     # (its short returns are the source's)
     if vr:                                             # the join-temporary returns, first (degoto'd if still goto)
         try:
             vv = degoto.variants(vr) if degoto.HAS_GOTO.search(vr) else [("valret", vr)]
@@ -6278,6 +6366,9 @@ def restrict_calls(text, lf=None):
                 break
             q -= 1
         if first is None:
+            continue
+        # (right after a store through a pointer: with __restrict the vtable's load would pass that one too)
+        if objforms.ON and objforms.stored_before(out, q, ind):
             continue
         n += 1
         T = "il2c_vc%s" % m.group(1)
@@ -7458,6 +7549,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         if os.environ.get("L2C_SWTREE", "1") == "1" and _SWCHAINS[0] is not None:
             il = swtree.run(il, lf)
         il = sub_switch(il, lf)
+        if _SWCHAINS[0] is not None and os.environ.get("L2C_SRCFLOW", "1") == "1":
+            il = srcflow.trees(il, lf)            # (a table and compares of one value: one switch)
         if _FOLDING[0] and _SWCHAINS[0] is not None and os.environ.get("L2C_SWTREE", "1") == "1":
             il2 = swtree.run(il, lf, True)
             lf.swchains = len(il2) != len(il)

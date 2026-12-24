@@ -22,22 +22,6 @@ LOAD = re.compile(r"\*\(\s*(?:const\s+)?(?:unsigned\s+)?\w+\s*\*\s*\)")
 CALL = re.compile(r"\b(?!(?:%s)\b)[A-Za-z_]\w*\s*\(" % "|".join(TYPES))
 
 
-_DECLARES = re.compile(r"^\s*\w+ (\w+);$")
-
-
-def _words(lines):
-    """{word: how often it stands in the lines, those that declare it (`int t5;`) apart}."""
-    out = collections.Counter()
-    for l in lines:
-        ws = _WORDS.findall(l)
-        d = _DECLARES.match(l)
-        out.update(ws if d is None else [w for w in ws if w != d.group(1)])
-    return out
-
-
-_WORDS = re.compile(r"\w+")
-
-
 def table_first(rhs, t):
     """t stands in the arguments of a virtual call: a call written there runs after that call's table is read"""
     at = re.search(r"\b%s\b" % re.escape(t), rhs).start()

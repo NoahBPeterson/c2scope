@@ -36,6 +36,16 @@ UNSIGNED_CC = {"b", "be", "a", "ae"}
 NEG = {"e": "ne", "ne": "e", "l": "ge", "ge": "l", "le": "g", "g": "le", "b": "ae", "ae": "b", "be": "a", "a": "be"}
 
 
+
+def shift_count(b):
+    """A shift count without the byte cast its `cl` operand gives it: C++ promotes the count anyway, and with the cast
+    cl copies one byte into cl (`mov cl, bl`) where the original, an int count, copies four (`mov ecx, ebx`).
+    L2C_SHIFTCAST=1 keeps the cast. Measured 2026-12-20: benchmark texts 70 changed, 2 more matches, none lost (37
+    closer, 14 further); 1,198 solved first versions 5 changed, none gained or lost (4 closer, 1 further)."""
+    if os.environ.get("L2C_SHIFTCAST") == "1":
+        return b
+    return b[len("(unsigned char)"):] if b.startswith("(unsigned char)(") else b
+
 class Unsupported(Exception):
     pass
 
@@ -480,7 +490,7 @@ class Emitter:
                 m0 = strip_reg(d[0])
                 if op == "shr" and dt[0] == "1" or op == "sar" and dt[0] == "2":     # C++ shifts by the operand's sign
                     m0 = m0[:-len(dt)] + ("2" if op == "shr" else "1") + dt[1:]
-                return "%s %s= %s;" % (self.mem(m0, vol), BINOP[op], self.rvalue(s[1], L))
+                return "%s %s= %s;" % (self.mem(m0, vol), BINOP[op], shift_count(self.rvalue(s[1], L)))
             return "%s %s= %s;" % (self.mem(strip_reg(d[0]), vol), BINOP[op], self.rvalue(s[1], L, dt))
         if op in BINOP:
             dt = self.ty(d[0])
@@ -493,6 +503,8 @@ class Emitter:
             b = self.rvalue(s[1], L, want if BINOP[op] not in ("<<", ">>") else None) if len(s) > 1 else None
             if b is None:
                 raise Unsupported("operation %s" % op)
+            if BINOP[op] in ("<<", ">>"):
+                b = shift_count(b)
             return "%s = (%s)(%s %s %s);" % (self.lvalue(d[0]), CTYPE.get(dt, "int"), a, BINOP[op], b)
         if op in UNOP:
             dt = self.ty(d[0])

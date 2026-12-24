@@ -826,7 +826,7 @@ def cmd_run(a):
         for x in allr:
             f.write(json.dumps(x) + "\n")
     summ = summarize(allr)
-    summ.update(task=a.task, corpus=corp.name, tag=tag, seed=a.seed, sample=a.sample, max_size=a.max_size, bands=a.bands,
+    summ.update(task=a.task, corpus=corp.name, corpus_file=os.path.abspath(a.corpus), tag=tag, seed=a.seed, sample=a.sample, max_size=a.max_size, bands=a.bands,
                 emitter=file_sha(os.path.join(HERE, "w8_emit.py")), emitter_commit=ecommit, emitter_dirty=edirty, when=time.strftime("%Y-%m-%d %H:%M"))
     with open(os.path.join(outdir, "summary.json"), "w") as f:
         json.dump(summ, f, indent=1)
@@ -837,9 +837,14 @@ def emitter_state():
     """(commit of the last change to the lifters, True when they have uncommitted edits): a run of a half-edited emitter
     is not comparable with anything (2026-11-25: band1c measured a rule that was reverted before its commit)."""
     files = ["tools/nearmiss.py", "tools/w8_emit.py", "tools/lift2il.py", "tools/il2c_lift.py", "tools/il2c_od.py", "tools/il2c.py", "tools/w8_diff.py",
-             "tools/w8_score.py", "tools/degoto.py", "tools/branchform.py", "tools/structfix.py", "tools/argref.py", "tools/second.py", "tools/regfix2.py", "tools/schedfix2.py", "tools/firstpick.py", "tools/structfix2.py", "tools/regcallee.py",
-             "tools/nullout.py", "tools/c89.py", "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py", "tools/textmemo.py", "tools/textre.py",
-             "tools/callregs.py", "tools/calleefacts.py", "tools/callees.py", "tools/crtfp.py", "tools/class_forms.py", "tools/xmmregs.py", "tools/x87flow.py", "tools/simd.py", "tools/sysins.py"]
+             "tools/w8_score.py", "tools/degoto.py", "tools/branchform.py", "tools/srcflow.py", "tools/loopform.py",
+             "tools/objforms.py", "tools/exprform.py", "tools/stmtorder.py", "tools/keptfold.py",
+             "tools/structfix.py", "tools/argref.py", "tools/second.py", "tools/regfix2.py", "tools/schedfix2.py",
+             "tools/firstpick.py", "tools/structfix2.py", "tools/regcallee.py", "tools/nullout.py", "tools/c89.py",
+             "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py",
+             "tools/textmemo.py", "tools/textre.py", "tools/callregs.py", "tools/calleefacts.py", "tools/callees.py",
+             "tools/crtfp.py", "tools/class_forms.py", "tools/xmmregs.py", "tools/x87flow.py", "tools/simd.py",
+             "tools/sysins.py"]
     head = subprocess.run(["git", "log", "-1", "--format=%h", "--"] + files, cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--"] + files, cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip())
@@ -847,9 +852,12 @@ def emitter_state():
 
 
 LIFTER_FILES = ["nearmiss.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c_od.py", "il2c.py", "w8_diff.py", "w8_score.py", "lift.py",
-                "degoto.py", "branchform.py", "structfix.py", "argref.py", "second.py", "regfix2.py", "nullout.py", "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py",
-                "c89.py", "grown.py", "eh_scopes.py", "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py",
-                "callregs.py", "calleefacts.py", "callees.py", "crtfp.py", "class_forms.py", "xmmregs.py", "x87flow.py", "simd.py", "sysins.py"]
+                "degoto.py", "branchform.py", "srcflow.py", "loopform.py", "objforms.py", "exprform.py",
+                "stmtorder.py", "keptfold.py", "structfix.py", "argref.py", "second.py", "regfix2.py", "nullout.py",
+                "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py", "c89.py", "grown.py", "eh_scopes.py",
+                "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py", "callregs.py",
+                "calleefacts.py", "callees.py", "crtfp.py", "class_forms.py", "xmmregs.py", "x87flow.py", "simd.py",
+                "sysins.py"]
 
 
 def lifter_hash():

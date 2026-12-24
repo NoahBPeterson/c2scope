@@ -382,7 +382,7 @@ def o2_folded(vs, ev):
     (`folded`), where the addresses they split are the repeated ones."""
     rep = ev.get("rci", repeated_code_immediates) or {}
     out = []
-    for k in _with(vs, "folded"):
+    for k in _with(vs, "folded", 1, False):       # (the first version's own: another one lacks its other steps, 0081a350)
         split = {int(x, 16) for x in re.findall(r"\bFUN_([0-9a-f]{8})_icf\d+\b", vs[k][1])}
         if split and split <= set(rep):
             out.append(k)

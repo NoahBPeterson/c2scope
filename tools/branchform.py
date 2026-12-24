@@ -81,6 +81,7 @@ class Unit:
         got = self.read(text)
         self.head, self.sig, self.tail = got[:3]           # (every rule changes a tree of its own)
         self.decls, self.body = list(got[3]), degoto.fresh(got[4])
+        degoto.floats(self.decls, self.sig)
 
     @classmethod
     def read(cls, text):

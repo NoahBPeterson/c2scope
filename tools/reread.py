@@ -21,6 +21,9 @@ def ctx(t,i):
     return 'other'
 
 
+LEAVES = re.compile(r"\n +if \(([^\n]*) == \((?:unsigned )?int\)0\) \{\s*(?:break|continue|return[^;{}]*);\s*\}\s*$")
+
+
 def plain(t):
     out = t
     for m in reversed(list(PAT.finditer(t))):
@@ -42,6 +45,8 @@ def plain(t):
             if line.lstrip().startswith(("}", "while")) or nx.startswith(("continue", "break")):
                 continue
             if kind == "obj" and not re.search(r"\{\s*(?:t\d+ = [^;]*;\s*)*$", out[:ls]):
-                continue                               # (something between the test and the call)
+                g = LEAVES.search(out[:ls])            # (`if (p == 0) break; p->f()` tests it just before too)
+                if not g or out[m.end() - 1:e] not in g.group(1):
+                    continue                           # (something between the test and the call)
             out = out[:m.start()] + "*(%s*)(" % m.group(1) + out[m.end():]
     return out if out != t else None
