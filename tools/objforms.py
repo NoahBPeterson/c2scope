@@ -309,7 +309,7 @@ def drop_decls(text):
 def forms(text, lf=None):
     """The rules of this file on a finished first form."""
     for fn in (struct_copies, constant_members, params_stored, built_values, member_address, in_condition, member_object,
-               released):
+               released, appended, bit_test):
         text = drop_decls(fn(text) or text)
     return read_again(first_of(wrapped(text, lf)), lf)
 
@@ -843,6 +843,22 @@ def member_address(text):
     return text
 
 
+def own_methods(text, on=True):
+    """What class_forms.methods made, or None where a member function with a loop is handed the object its own object
+    lies in (`((M*)(p + 144))->f(p, ..)`): that loop is the caller's, it works on both (Spore 00690f60, 00d194c0)."""
+    if not text or not on:
+        return text
+    for m in re.finditer(r"(?ms)^struct (il2c_m\d+_\w+) \{\n +__forceinline [^\n]*\{\n(.*?)^\};", text):
+        if not re.search(r"\b(?:do|while|for)\b", m.group(2)):
+            continue
+        for c in re.finditer(r"\(\(%s\*\)(.*)\)->f\((.*)\);" % m.group(1), text):
+            args = {re.sub(r"^\(int\)\((\w+)\)$", r"\1", a) for a in split_args(c.group(2))}
+            base = re.match(r"^\(*(?:\(int\)\(*)*(\w+)\)* \+ ", c.group(1))
+            if "self" in args or base and re.match(r"^t\d+$", base.group(1)) and base.group(1) in args:
+                return None
+    return text
+
+
 def in_condition(text):
     """x = a->F(); if ((unsigned char)(x) != 0)  ->  if (a->F()): a bool's test is the call's own."""
     for m in list(re.finditer(r"(?m)^( *)(t\d+) = (\(int\)[^\n]*->[^\n]*);\n"
@@ -898,3 +914,56 @@ def read_again(text, lf):
                "%s(*(float*)&%s[1]) = %s;\n" % (ind, n[0], base, d[0].group(2) or 0, ind, arr, n[0], ind, y, n[0], ind, arr, y)
     return re.sub(r"(?m)^( *)\(\*\(float\*\)&(v_l\d+)\[0\]\) = (t\d+);\n\1(t\d+) = " + ld +
                   r";\n\1\(\*\(float\*\)&\2\[1\]\) = \4;\n", new, text)
+
+
+# --- two small shapes ---
+
+def appended(text):
+    """A node put at the end of a list, `n->prev = h->prev; n->next = h; h->prev = n; n->prev->next = n`: each member
+    written from the list itself. Lifted, h->prev is a temporary read before, the last store goes through a temporary
+    read back (Spore 00690f60)."""
+    L, done = text.split("\n"), False
+    for k in range(len(L) - 1):
+        m, last = _DEF.match(L[k]), _split(L[k + 1])
+        c = cell(m.group(3)) if m else None
+        d = cell(last[1]) if c and last else None
+        if not d or c[1] != 4 or d[:2] != (m.group(2), 0) or strip(last[2]) != c[0]:
+            continue
+        node, at, val, q = c[0], {}, {}, k - 1
+        while q >= 0 and k - q < 8 and _split(L[q]) and _split(L[q])[0] == m.group(1):
+            _i, a, b = _split(L[q])
+            if cell(a):
+                at.setdefault(cell(a)[:2], (q, strip(b)))
+            else:
+                val.setdefault(a.strip(), (q, b))
+            q -= 1
+        head = at.get((node, 0), (0, ""))[1]
+        prev = at.get((node, 4), (0, ""))[1]
+        if prev not in val or at.get((head, 4), (0, ""))[1] != node or len(re.findall(r"\b%s\b" % prev, text)) != 3 or \
+                len(re.findall(r"\b%s\b" % m.group(2), text)) != 3 or not at[(node, 0)][0] < at[(node, 4)][0] < at[(head, 4)][0]:
+            continue
+        ind = m.group(1)
+        L[at[(node, 0)][0]] = "%s*(int*)%s = *(int*)%s;" % (ind, _addr_text(node, 4), _addr_text(head, 4))
+        L[at[(node, 4)][0]] = "%s*(int*)%s = (int)(%s);" % (ind, _addr_text(node, 0), head)
+        L[k + 1] = "%s*(int*)(*(int*)%s) = (int)(%s);" % (ind, _addr_text(node, 4), node)
+        L[k] = L[val[prev][0]] = None
+        text, done = "\n".join(l for l in L if l is not None), True
+        return appended(text)
+    return text
+
+
+_BITTEST = re.compile(
+    r"(?m)^( *)(t\d+) = \(int\)\(\(int\)1\);\n(?:\1(t\d+) = \(int\)\((t\d+)\);\n)?"
+    r"\1(t\d+) = \(int\)\(\2 << \(unsigned char\)\((t\d+)\)\);\n"
+    r"\1(t\d+) = \(unsigned char\)\(\(unsigned char\)\(\5\) & \(unsigned char\)(\d+)\);\n\1if \(\7 (!=|==) \(unsigned char\)0\)")
+
+
+def bit_test(text):
+    """((1 << n) & MASK) != 0, a set of enumerators: written in int. c2 narrows the and to the mask's byte by itself
+    (`shl eax, cl; test al, MASK`), not the shift."""
+    def new(m):
+        ind, _one, copy, n, sh, by, r, mask, op = m.groups()
+        if copy and (by != copy or _count(copy, text) != 3) or _count(sh, text) != 3 or _count(r, text) != 3:
+            return m.group(0)
+        return "%sif ((((int)1 << %s) & %s) %s 0)" % (ind, n if copy else by, mask, op)
+    return _BITTEST.sub(new, text)

@@ -4138,7 +4138,7 @@ def first_form(text, lf, va, flags=None):
     if objs:
         steps.append(lambda t: objforms.struct_copies(t, early=True))     # (before methods: a copy it takes into a member function is one there too)
     if not (flags and "/TC" in flags.split()):
-        steps.append(lambda t: class_forms.methods(t, va, "sd") if len(t) < 40000 else None)
+        steps.append(lambda t: objforms.own_methods(class_forms.methods(t, va, "sd"), objs) if len(t) < 40000 else None)
     old_cl = os.environ.get("C2_BUILD", "").startswith(("13", "3052", "9466", "vc70"))     # (no __restrict)
     def pointers(t):
         """The scheduler's own rules (unsched.solve) say which accesses go through a pointer of their own; what they
