@@ -71,6 +71,7 @@ def nest(text, only=None, take=None):
             continue
         ev = set(re.findall(r"\b(?:t\d+|v_\w+|a\d+|self|fb?\w*)\b", e))
         ea = re.sub(r"&\(?v_\w+", "", e)            # (a local's address is not its value)
+        inp = set(re.findall(r"\*\)&\(?(v_\w+)", e))    # (but `*(int*)&v_l8` reads it)
         mem = "*(" in e or "v_" in ea or "g_" in e
         for j in range(k, len(lines)):
             l = lines[j]
@@ -119,6 +120,9 @@ def nest(text, only=None, take=None):
             if w and w.group(1) in ev:
                 break
             if "v_" in ea and is_store(l):
+                break
+            at = set(re.findall(r"v_\w+", l.split(" = ")[0]))
+            if inp and is_store(l) and (inp & at or not at):
                 break
         if lines[k - 1] is None:
             kk = sum(1 for x in lines[:k] if x is None)
