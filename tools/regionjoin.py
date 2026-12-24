@@ -13,7 +13,8 @@ code gets right, instruction by instruction of the original (Listing), and then
 
 It ends when no part brings anything. Every text is made of pieces of the lifter's versions, all of the same function; that a
 join still does what the function does is shown by a match only, so nothing but a match is taken from here as the answer.
-L2C_REGIONJOIN=0 turns it off.
+(A part may miss a line it depends on: such a text can come close and compute something else. So a row that no version
+matches keeps the closest version that is not a joined one: lbench._second.) L2C_REGIONJOIN=0 turns it off.
 """
 import os
 
@@ -278,7 +279,7 @@ def join(tried, comp, look, budget=20.0, width=3, most=12, each=40, rounds=8, lo
                 n += 1
                 if not sc:
                     continue
-                y = (sc, names.get(base[1], "") + ">join", x)
+                y = (sc, names.get(base[1], "") + ">joined", x)
                 if sc["status"] == "MATCH":
                     return y, n, pool
                 w = look(x)
@@ -310,7 +311,7 @@ def join(tried, comp, look, budget=20.0, width=3, most=12, each=40, rounds=8, lo
                 n += 1
                 if not sc:
                     continue
-                y = (sc, names.get(base[1], "") + ">join", x)
+                y = (sc, names.get(base[1], "") + ">joined", x)
                 if sc["status"] == "MATCH":
                     return y, n, pool
                 w = look(x)

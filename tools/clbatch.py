@@ -199,10 +199,13 @@ class Texts:
     def __init__(self, stem, flags, tag):
         self.stem, self.flags, self.tag, self.got, self.each = stem, flags, tag, {}, 0.1
         self.share, self.compiled, self.runs = can_share(flags.split()), 0, 0
+        self.stop = None                           # (now()) after which nothing more is compiled, whoever asks
 
     def fetch(self, texts, until=None):
         todo = [t for t in dict.fromkeys(texts) if t not in self.got]
-        if not todo:
+        if self.stop is not None:
+            until = self.stop if until is None else min(until, self.stop)
+        if not todo or self.stop is not None and now() > self.stop:
             return
         tasks = []
         for t in todo:
@@ -230,7 +233,7 @@ class Texts:
     def build(self, text):
         if text not in self.got:
             self.fetch([text])
-        return self.got.pop(text)
+        return self.got.pop(text, (None, "out of time"))
 
     def ahead(self, items, until=None, seen=(), most=None, steps=STEPS):
         """items: tuples whose last member is a text. seen: stripped texts the search will skip. most(): how many more

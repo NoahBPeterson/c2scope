@@ -446,6 +446,7 @@ def _ranked(vs):
 
 
 def _build_init(corpus_path):
+    os.environ.setdefault("W8_CL_TIMEOUT", "90")   # (a version some rewrite sends cl's memory into gigabytes with: 00f715d0)
     _BUILD["img"] = corpusmod.Corpus(corpus_path).image()
 
 
@@ -574,6 +575,8 @@ def _build_row2(w, vers):
     if obj is None:
         clerr.append([vs[0][0], first["err"][-140:]])
     early = float(os.environ.get("L2C_EARLY_INS", "0"))   # first form this far off (% of instructions aligned): stop
+    if regionjoin.on():                            # one limit for all that follows (near's compiles know no other)
+        vers.texts.stop = c0 + max(VARIANT_BUDGET, float(os.environ.get("L2C_SECOND", "40")))
     import vorder
     order = None                                  # the versions in the order of what they are worth on this function
     if vorder.on() and not _first_only() and not os.environ.get("L2C_VARIANT_RANK"):
@@ -728,17 +731,19 @@ def _second(r, img, fl, tried, vers, rest, phases):
     while not got and pool and (was is None or far() < was) and now() - t0 < 2 * budget:
         was = far()
         have = {t for _s, _n, t in tried}
-        tried = tried + [x for x in ((vers(t), names.get(t, "join"), t) for _w, t in regionjoin.closest(pool, 5, 1 << 30)
+        tried = tried + [x for x in ((vers(t), names.get(t, ">joined"), t) for _w, t in regionjoin.closest(pool, 5, 1 << 30)
                                       if t not in have) if x[0]]
         got = timed("readings", readings)
         if not got:
             add(tried)
             got = both()
-    if not got and pool:                           # the closest is what the row keeps
-        w, t = regionjoin.closest(pool, 1, 0)[0]
+    # the closest is what the row keeps; not a joined one: only a match shows that its parts fit together
+    kept = regionjoin.closest([x for x in pool if "joined" not in names.get(x[1], "joined")], 1, 0) if not got else ()
+    if kept:
+        w, t = kept[0]
         sc = vers(t)
         if sc:
-            got = (dict(sc, cost=regionjoin.cost(w)), names.get(t, "join"), t)
+            got = (dict(sc, cost=regionjoin.cost(w)), names[t], t)
     return got, ntried
 
 
@@ -1016,7 +1021,7 @@ def emitter_state():
              "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py",
              "tools/textmemo.py", "tools/textre.py", "tools/callregs.py", "tools/calleefacts.py", "tools/callees.py",
              "tools/crtfp.py", "tools/class_forms.py", "tools/xmmregs.py", "tools/x87flow.py", "tools/simd.py",
-             "tools/sysins.py"]
+             "tools/sysins.py", "tools/regionjoin.py", "tools/vorder.py", "tools/vorder.json", "tools/clbatch.py"]
     head = subprocess.run(["git", "log", "-1", "--format=%h", "--"] + files, cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--"] + files, cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip())
@@ -1029,7 +1034,7 @@ LIFTER_FILES = ["nearmiss.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c
                 "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py", "c89.py", "grown.py", "eh_scopes.py",
                 "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py", "callregs.py",
                 "calleefacts.py", "callees.py", "crtfp.py", "class_forms.py", "xmmregs.py", "x87flow.py", "simd.py",
-                "sysins.py"]
+                "sysins.py", "regionjoin.py", "vorder.py", "vorder.json", "clbatch.py"]
 
 
 def lifter_hash():

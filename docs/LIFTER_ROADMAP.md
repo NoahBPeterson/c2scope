@@ -178,7 +178,7 @@ rate. Plan:
 | 3. use | the writer picks the spelling the model says gives the original's choice | held-out lift-alone up; compiles per match down toward 1 |
 | 4. repeat | next decision by size | |
 
-Search meanwhile (tools/lbench.py): `L2C_VARIANT_RANK` (order by wins, tools/vrank.py), `L2C_VARIANT_MIN` (drop
+Search meanwhile (since 2026-12-24 docs/c2/lift2il.md "The search when the first answer misses"; before that, tools/lbench.py): `L2C_VARIANT_RANK` (order by wins, tools/vrank.py), `L2C_VARIANT_MIN` (drop
 variants that never win), `L2C_EARLY_INS` (stop when the first form is far off); per-row `ntried`, `vsecs`,
 `first_ins` are recorded to choose these.
 
