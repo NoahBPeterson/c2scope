@@ -3849,6 +3849,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
     if os.environ.get("L2C_ROTNAMES", "1") == "1":
         x = first_form(vs[0][1], lf, va, flags)
+        named = _NAMED[0]
         if x != vs[0][1]:
             vs = [("regs", x)] + [v for v in vs if v[1] != x]
             for nm_, on_, fn_ in (("regs+carg", carg, callfold.fold), ("regs+gread", gread, callfold.globals_read),
@@ -3879,6 +3880,8 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                     if y not in have:
                         have.add(y)
                         vs.append(("regs" + tag, y))
+            if named and named not in [v[1] for v in vs]:
+                vs.insert(1, ("regs-named", named))
     if os.environ.get("L2C_MEMBERPTR", "1") == "1" and not _late(10):
         # a member's fields through a pointer to the member (memberptr.py): last, kept where they match
         import memberptr
@@ -4155,9 +4158,16 @@ def first_form(text, lf, va, flags=None):
             continue
         if new and _compiles(new):
             text = new
+    _NAMED[0] = None
+    if os.environ.get("L2C_EXPRFORM", "1") == "1" and not (flags and "/Od" in flags.split()):
+        import exprform                          # steps only cl makes, back in the source's expressions (exprform.py)
+        new = exprform.source(text)
+        if new and _compiles(new):
+            _NAMED[0], text = text, new
     return text
 
 
+_NAMED = [None]                                 # the form before exprform, when exprform changed it: a version to try too
 _STEPD = re.compile(r"^( +)(t\d+|a\d+) = \(int\)\(\2 - \(int\)(\d+)\);$")
 
 
