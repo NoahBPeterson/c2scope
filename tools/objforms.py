@@ -222,10 +222,15 @@ def struct_copies(text, least=3, most=16, at="store", early=False):
             sizes.add(n)
             new = [new] + ["%s%s = (int)(*(int*)%s);" % (ind, x[4], _addr_text(d0[0], d0[1] + 4 * q))
                            for q, x in enumerate(got) if x[4] and count.get(x[4], 0) > 3]
-            out = []
+            out, zero = [], []
+            for q in range(place, max(own)):      # constants stored among the copy's moves: written before it (00f749d0)
+                m = _DEF.match(L[q])
+                if q not in own and (m and _FCONST.match(m.group(3)) or _constant_store(L[q], L)):
+                    zero.append(q)
+            own |= set(zero)
             for q, l in enumerate(L):
                 if q == place:
-                    out += new
+                    out += [L[x] for x in zero] + new
                     k = len(out)
                 if q not in own:
                     out.append(l)
@@ -239,6 +244,16 @@ def struct_copies(text, least=3, most=16, at="store", early=False):
     if not sizes:
         return text
     return declare("\n".join(L), sizes)
+
+
+def _constant_store(l, L):
+    """A plain store of a constant (or of a float temporary that holds one) through a pointer."""
+    s = _split(l)
+    if not s or not re.match(r"^\*\([\w ]+\*\)\(\(char\*\)\(\w+\)", s[1]):
+        return False
+    v = re.sub(r"\((?:unsigned )?\w+\)|[() ]", "", s[2])
+    d = [m for m in map(_DEF.match, L) if m and m.group(2) == v]
+    return bool(re.match(r"^-?[\d.]+f?$", v) or len(d) == 1 and _FCONST.match(d[0].group(3)))
 
 
 def _ok(L, run, writes, count, al):
@@ -296,7 +311,7 @@ def forms(text, lf=None):
     for fn in (struct_copies, constant_members, params_stored, built_values, member_address, in_condition, member_object,
                released):
         text = drop_decls(fn(text) or text)
-    return first_of(wrapped(text, lf))
+    return read_again(first_of(wrapped(text, lf)), lf)
 
 
 # --- objects of the frame (il2c_lift.frame_objects, on the body as lift2il's IL gives it: one local per slot) ---
@@ -858,3 +873,28 @@ def released(text):
             ind, x, inner, cls, n[0], cls, x, inner, slot, z, inner, n[0])
     return re.sub(r"(?m)^( *)if \((t\d+) != \(int\)\(?0\)?\) \{\n( *)([^\n]*v_l\d+\)*) = ([^\n;]*0\)*);\n"
                   r"\3\(\((il2c_vc\d+)\*\)\(\2\)\)->", new, text)
+
+
+def read_again(text, lf):
+    """A float that is tested and then stored into an array of the frame, whose neighbour comes from the next member:
+    the array is filled through a pointer (`V2(const float* p) { x = p[0]; y = p[1]; }`), which reads the tested value
+    again. c2 keeps the two values apart: `movaps xmm0, xmm1; movss [esp+N], xmm0` (Spore 00f749d0)."""
+    ins = lf.ins if lf is not None else ()
+    if not any(a.mnemonic == "movaps" and any(b.mnemonic == "movss" and b.op_str.startswith("dword ptr [esp") and
+                                              b.op_str.endswith(a.op_str.split(",")[0]) for b in ins[k + 1:k + 4])
+               for k, a in enumerate(ins)):
+        return text
+    n = [0]
+    ld = r"\*\(float\*\)(?:\(\(char\*\)\((\w+)\)(?: \+ (\d+))?\))"
+
+    def new(m):
+        ind, arr, x, y, base, off = m.groups()
+        d = [q for q in re.finditer(r"(?m)^ *%s = %s;$" % (x, ld), text)]
+        if len(d) != 1 or d[0].group(1) != base or int(off or 0) != int(d[0].group(2) or 0) + 4 or \
+                not re.search(r"if \([^\n]*\b%s\b" % x, text) or len(re.findall(r"(?m)^ *%s = " % base, text)) > 1:
+            return m.group(0)
+        n[0] += 1
+        return "%sconst float* rf%d = (const float*)((char*)(%s) + %s);\n%s(*(float*)&%s[0]) = rf%d[0];\n%s%s = rf%d[1];\n" \
+               "%s(*(float*)&%s[1]) = %s;\n" % (ind, n[0], base, d[0].group(2) or 0, ind, arr, n[0], ind, y, n[0], ind, arr, y)
+    return re.sub(r"(?m)^( *)\(\*\(float\*\)&(v_l\d+)\[0\]\) = (t\d+);\n\1(t\d+) = " + ld +
+                  r";\n\1\(\*\(float\*\)&\2\[1\]\) = \4;\n", new, text)
