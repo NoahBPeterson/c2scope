@@ -492,6 +492,7 @@ class Text:
         self.k = k
         self.names = {}                 # value -> text
         self.loads = {}                 # an address in the value copied from -> the field of the copy
+        self.own = ()                   # the locals that are in the text
 
     def of(self, v, top=False):
         if v in self.names:
@@ -530,8 +531,10 @@ class Text:
             return "(int)" + a[1]
         if a[0] == "m":
             return "M(%d)" % a[1]
-        if a[0] == "a":
+        if a[0] == "a" and a[1] in self.own:
             return "(int)&" + a[1]
+        if a[0] == "s" and a[1] in self.own and a[3] in ("int", "float"):
+            return "*(%s*)((char*)&%s + %d)" % (a[3], a[1], a[2])
         if a[0] == "l" and a[2] in self.loads and a[1] in ("int", "float"):
             return self.loads[a[2]]
         if a[0] == "l" and a[1] in ("int", "unsigned int"):
@@ -601,9 +604,12 @@ class Insert:
         a, b, after = strip(x[2]), strip(x[3]), out[at + 1:]
         if self.turned:
             a, b = b, a
-        if after and not strip(after):
-            after = []
-        self.arms, self.after = (a, b), strip(after)
+        after = strip(after)
+        # what both arms end in was merged by cl: the operands differ by the arm
+        while after and after[0][0] == "call" and any(y[:2] == ("phi", x[1]) for y in atoms(after[0])):
+            a, b = a + [pick(after[0], x[1], not self.turned)], b + [pick(after[0], x[1], self.turned)]
+            after = after[1:]
+        self.arms, self.after = (a, b), after
 
     def is_extra(self, c):
         op, x, y = test(c)
@@ -655,6 +661,21 @@ class Insert:
         self.rest = [x for x in out[al + 1:] if not (x[0] == "store" and x[1][0] == "s")]
 
 
+def pick(x, c, side):
+    """x with every value that depends on the condition c as it is where c holds (side) or does not."""
+    if isinstance(x, list):
+        return [pick(y, c, side) for y in x]
+    if not isinstance(x, tuple):
+        return x
+    if len(x) == 2 and isinstance(x[0], int) and isinstance(x[1], tuple):        # a sum
+        out = con(x[0])
+        for a, f in x[1]:
+            v = pick(a[2 if side else 3], c, side) if a[:2] == ("phi", c) else atom(pick(a, c, side))
+            out = add(out, v, f)
+        return out
+    return tuple(pick(y, c, side) for y in x)
+
+
 def flat(out):
     for x in out:
         yield x
@@ -689,14 +710,25 @@ class Write:
             if i == 0 and w and w[0] == "a" and w[1] != self.tmp and len(args) > 3:
                 it = True
                 continue
-            if i == len(args) - 1 and w and i >= 3 and (w[0] == "s" or w[0] == "p" and self.tag_place(x, i, w)):
-                tag = True
-                self.tags.setdefault(x[1], set()).add(len(args))
-                continue
+            if i == len(args) - 1 and x[1] in self.tags:
+                if self.tags[x[1]] == len(args):
+                    tag = True
+                    continue
+                if self.tags[x[1]] != len(args) + 1:
+                    raise No("a tag in one call only")
+                tag = True                                # (the lift saw nothing set for it in this call)
             out.append(a)
-        if x[1] in self.tags and self.tags[x[1]] != ({len(args)} if tag else None):
-            raise No("a tag in one call only")
         return out, (it, tag)
+
+    def find_tags(self, out):
+        """The functions whose last argument is nothing the algorithm has a place for, in one of their calls: a slot nobody
+        set, or the home of a parameter that is not meant there."""
+        for x in flat(out):
+            if x[0] != "call" or x[2] or len(x[3]) < 4 or x is self.p.alloc:
+                continue
+            w = one(x[3][-1])
+            if w and (w[0] == "s" or w[0] == "p" and self.tag_place(x, len(x[3]) - 1, w)):
+                self.tags[x[1]] = max(len(x[3]), self.tags.get(x[1], 0))
 
     def helper(self, kind, f, n, body, ret):
         """The name of the inline function of n values with this body."""
@@ -729,6 +761,8 @@ class Write:
         for x in out:
             if x[0] == "call":
                 self.call(x, d)
+            elif x[0] == "store" and x[1][0] == "s" and x[1][1] not in self.t.own and x[1][1] != self.slot:
+                continue                                 # (a value kept in the frame: read by what it is)
             elif x[0] == "store" and x[1][0] == "m":
                 a = one(x[3])
                 old = [t for t, f in x[3][1] if t[:2] == ("m", x[1][1]) and f == 1 and t != self.p.end]
@@ -756,7 +790,15 @@ class Write:
     # -- the value's copy
     def copy(self, d):
         p = self.p
-        self.tmp = None
+        self.tmp = self.slot = None
+        whole = next((x for x in p.before if x[0] == "call" and x[1] in ("memcpy", "memmove")), None)
+        if whole and whole[3][1:] == [atom(("p", p.val)), con(p.k)] and one(whole[3][0]) and one(whole[3][0])[0] == "a":
+            self.slot = self.tmp = one(whole[3][0])[1]
+            self.structs.append("struct il2c_el { int x[%d]; };" % (p.k // 4))
+            self.add(d, "il2c_el tmp = *(il2c_el*)%s;" % p.val)
+            self.t.names[whole[3][0]] = "(int)&tmp"
+            self.effects([x for x in p.before if x is not whole], d)
+            return
         st = [x for x in p.before if x[0] == "store" and x[1][0] == "s"]
         rest = [x for x in p.before if not (x[0] == "store" and x[1][0] == "s")]
         obj = [x for x in rest if x[0] == "object"]
@@ -764,6 +806,7 @@ class Write:
             if len(obj) != 1 or len(rest) != 1 or st or obj[0][3] != atom(("p", p.val)):
                 raise No("the copy's object")
             self.tmp = obj[0][2]
+            self.t.own = {a[1] for x in flat(p.arms[0] + p.arms[1] + p.after) for a in atoms(x) if a[0] in "as" and str(a[1]).startswith(self.tmp + ".")}
             self.add(d, "%s %s(%s);" % (obj[0][1], obj[0][2], p.val))
             return
         if st:
@@ -771,14 +814,17 @@ class Write:
             if any(x[1][1] != name for x in st):
                 raise No("a copy in two places")
             fields = {}
+            wide = {}
             for x in st:
+                wide.update(split_copy(x, p.u.head))
+            for x in [("store", ("s", name, o), None, v) for o, v in sorted(wide.items())]:
                 a = one(x[3])
                 if not a or a[0] != "l" or a[1] not in ("int", "float") or a[2] != add(atom(("p", p.val)), con(x[1][2] - st0(st))):
                     raise No("the copy of a field")
                 fields[x[1][2] - st0(st)] = a[1]
             if sorted(fields) != list(range(0, p.k, 4)):
                 raise No("a copy of a part")
-            self.tmp = name
+            self.tmp = self.slot = name
             if p.k == 4:
                 self.add(d, "%s tmp = *(%s*)%s;" % (fields[0], fields[0], p.val))
                 self.t.loads[atom(("p", p.val))] = "tmp"
@@ -797,6 +843,7 @@ class Write:
         ctor = [x for x in rest if x[0] == "call"]
         if ctor and ctor[0][2] and one(ctor[0][2][1]) and one(ctor[0][2][1])[0] == "a":
             self.tmp = one(ctor[0][2][1])[1]
+            self.t.own = {self.tmp}
             m = next((l for l in p.u.decls + [n.text for _l, _i, n, _p in walk_nodes(p.u.body) if n.kind == "stmt"]
                       if re.search(r"\b%s(?:\[\d+\])?;" % self.tmp, l)), None)
             if not m:
@@ -822,7 +869,7 @@ class Write:
 
     def grow(self, d):
         p, t = self.p, self.t
-        t.names, t.loads = {}, {}
+        t.names, t.loads, t.own = {}, {}, ()
         dv = "%s %d" % p.div
         self.add(d, "unsigned int ps = (M(4) - M(0)) %s;" % dv)
         self.add(d, "unsigned int g = ps > 0 ? 2 * ps : 1;")
@@ -831,7 +878,7 @@ class Write:
         self.add(d, "int nd = ns != 0 ? %s(%s) : 0;" % (p.alloc[1], ", ".join(["ns * %d" % p.k] + [t.of(a) for a in p.alloc[3][1:]])))
         for v in p.nd:
             t.names[v] = "nd"
-        self.tmp = None
+        self.tmp = self.slot = None
         stores, rest = [], list(p.rest)
         while rest:
             x = rest.pop(0)
@@ -893,9 +940,12 @@ class Write:
         f = self.helper("mv", x[1], 3, "return (int)((%s*)%s((void*)p2, (const void*)p0, (unsigned int)p1 - (unsigned int)p0) + ((%s*)p1 - (%s*)p0));" % (ty, x[1], ty, ty), "int")
         self.add(d, "int %s = %s(%s, %s, %s);" % (r, f, t.of(fr), t.of(add(size, fr)), t.of(to)))
         t.names[add(x[4], size)] = r
+        k = self.p.k
+        t.names[add(x[4], mul(atom(("d", size) + self.p.div), k))] = r
 
     def unit(self):
         p = self.p
+        self.find_tags(p.before + p.arms[0] + p.arms[1] + p.after + p.rest)
         self.add(1, "if ((unsigned int)%s <= (unsigned int)((M(8) - M(4)) %s %d)) {" % ((p.n,) + p.div))
         self.add(2, "if ((unsigned int)%s > 0) {" % p.n)
         self.room(3)
@@ -905,7 +955,6 @@ class Write:
         self.add(1, "}")
         head = p.u.head
         for f, n in self.tags.items():
-            n = n.copy().pop()
             m = re.search(r"(?m)^((?:extern \"C\" )?)(\w+) (__\w+) %s\(\.\.\.\)([^;]*);\n" % f, head)
             if not m:
                 raise No("declaration of " + f)
@@ -918,6 +967,15 @@ class Write:
         pre += "".join(s + "\n" for s in self.structs + self.helpers)
         body = [re.sub(r"\bM\((\d+)\)", lambda m: "*(int*)((char*)self + %s)" % m.group(1), l) for l in self.lines]
         return head + pre + p.u.sig + "\n{\n" + "\n".join(body) + p.u.tail
+
+
+def split_copy(x, head):
+    """{offset: value} of the dwords a store into the frame sets: a structure's one by one."""
+    a, off = one(x[3]), x[1][2]
+    m = a and a[0] == "l" and re.search(r"struct %s \{ ((?:int \w+; )+)\}" % re.escape(a[1]), head)
+    if not m:
+        return {off: x[3]}
+    return {off + 4 * i: atom(("l", "int", add(a[2], con(4 * i)), a[3])) for i in range(m.group(1).count(";"))}
 
 
 def st0(st):
