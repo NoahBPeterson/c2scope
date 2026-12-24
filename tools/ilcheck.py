@@ -23,7 +23,7 @@ Integers and pointers, in arguments, stores and results, are compared exactly. W
 A run says nothing (it is not judged, `nj` says why) where C has no answer or the state cannot be real: a local array read
 outside its bounds on a forced branch, a copy onto itself, a return address overwritten, a domain error.
 """
-import sys, json, re, struct, math, random, collections, itertools
+import fractions, sys, json, re, struct, math, random, collections, itertools
 from unicorn import *
 from unicorn.x86_const import *
 import os
@@ -491,6 +491,11 @@ class Run:
         if f=='x87round64':
             if s.cw: raise NotJudged('x87 rounding mode')
             return round(a[0]) if a[0]==a[0] and abs(a[0])<2**63 else -2**63
+        if f=='x87load80':
+            e,q=a[2]&0x7fff,(a[1]&M32)<<32|a[0]&M32; g=-1.0 if a[2]&0x8000 else 1.0
+            if e==0x7fff: return g*float('inf') if q<<1&(1<<64)-1==0 else float('nan')
+            try: return g*float(fractions.Fraction(q)*fractions.Fraction(2)**(e-16446)) if q else g*0.0
+            except OverflowError: return g*float('inf')
         if f=='x87round16': return round(a[0]) if a[0]==a[0] and -32768.5<=a[0]<32767.5 else -32768
         if f=='cvtss2si': return round(f32(a[0])) if a[0]==a[0] and abs(a[0])<2**31 else -2**31
         if f in('min4','max4'): p,q=(f32(float(z)) for z in a); return (p if p<q else q) if f=='min4' else (p if p>q else q)
@@ -676,7 +681,7 @@ class Run:
             elif op=='OPEHLEAVE':
                 s.kept=(s.v,s.nar,nx); s.fun=True; s.il.eh.leave(s.state,int(s.src(x['s'][0],x))); nx=s.next()
             elif op=='OPASM':
-                if x['d']: s.put(x['d'][0],0x27f)
+                if x['d']: s.put(x['d'][0],0x27f if n.get('asm')!='fnstsw' else 0)
                 else: s.cw=True
             elif op=='OPRET' and s.fun:                      # a funclet's end
                 if hasattr(s.il.eh,'seh') and s.il.eh.found is None and not x['s']: raise Wrong('flow','a filter that says nothing')

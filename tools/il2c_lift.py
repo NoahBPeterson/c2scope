@@ -52,6 +52,7 @@ import swaps
 import atomic
 import sassign
 import sysins
+import c2build
 from il2c import CTYPE, Unsupported, strip_reg
 import simd
 
@@ -74,6 +75,9 @@ HELPERS.update({
     "x87round16": ("int", ["double"], "short r; __asm { fld qword ptr [a] } __asm { fistp word ptr [r] } return r;"),
     "x87round64": ("__int64", ["double"],
                    "__int64 r; __asm { fld qword ptr [a] } __asm { fistp qword ptr [r] } return r;"),
+    "x87load80": ("double", ["unsigned int", "unsigned int", "unsigned short"],
+                  "double r; struct { unsigned int lo, hi; unsigned short se; } t; t.lo = a; t.hi = b; t.se = c; "
+                  "__asm { fld tbyte ptr [t] } __asm { fstp qword ptr [r] } return r;"),
     "bsf": ("int", ["int"], "unsigned long r; _BitScanForward(&r, a); return (int)r;"),
     "bsr": ("int", ["int"], "unsigned long r; _BitScanReverse(&r, a); return (int)r;"),
     # b: what the destination held, which a source of 0 leaves in it
@@ -7958,7 +7962,8 @@ def bool_vars(text):
 
 def cl_major():
     """the major version of the compiler the unit is for (14 = Visual C++ 2005)"""
-    m = re.match(r"\d+", os.environ.get("C2_BUILD", "14"))
+    b = os.environ.get("C2_BUILD", "14")
+    m = re.match(r"\d+", c2build.ALIASES.get(b, b))
     return int(m.group(0)) if m else 14
 
 

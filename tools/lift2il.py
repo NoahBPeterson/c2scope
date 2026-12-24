@@ -460,6 +460,9 @@ class Lifter:
     def only_part(self, k, r):
         """Does instruction k take register r only for the part it leaves as it is (`mov cl, [edi]`)? Then nothing was given in r"""
         i = self.ins[k]
+        if r in self.part_writes(k) and i.mnemonic in ("sbb", "xor", "sub") and len(i.operands) == 2 and \
+                i.op_str.split(", ")[0] == i.op_str.split(", ")[1]:
+            return True                                      # (`sbb cl, cl`)
         if r not in self.part_writes(k) or i.mnemonic not in ("mov", "movzx", "movsx") and not i.mnemonic.startswith("set"):
             return False
         o = i.operands[1] if len(i.operands) > 1 else None
@@ -2006,6 +2009,11 @@ class Lifter:
                 if n is not None and n >= len(ins):
                     unknown = True
         cache[va] = True if res else None if unknown else False
+        if cache[va] is None and depth == 3 and r == "ecx" and hasattr(self.img, "insns"):
+            import callregs, calleefacts                 # (its callees and theirs, however deep, __SEH_prolog among them)
+            f = calleefacts.facts(self.img, va) if calleefacts.starts(self.img, va) else {"lost": True}
+            if not f.get("lost") and "ecx" not in callregs.entry_reads(self.img, va) | f["regs"]:
+                cache[va] = False
         return cache[va]
 
     @staticmethod
@@ -4739,7 +4747,7 @@ class Lifter:
                         esp -= 4
                     elif m == "pop":
                         a_ = self.out_args.get(esp) if k not in pro and not self.od_ret else None
-                        if a_ is not None and (ops[0].type == X.X86_OP_MEM or self.readers((k, full(self.md.reg_name(ops[0].reg))))):
+                        if a_ is not None and (ops[0].type == X.X86_OP_MEM or self.ins[k - 1].mnemonic == "push" or self.readers((k, full(self.md.reg_name(ops[0].reg))))):
                             self.out_args.pop(esp)            # `push 8; pop ecx`: a move
                             if not self.out_args:
                                 self.out_top = None
@@ -5779,8 +5787,28 @@ class Lifter:
                         ty = "1004" if m == "idiv" else "2004"
                         num = "%s:%s" % (self.var_read(k, "eax"), ty)
                         den = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" + ty
-                        self.emit(k, "OPDIV", ["%s:%s" % (self.var_written(k, "eax"), ty)], [num, den])
-                        self.emit(k, "OPMOD", ["%s:%s" % (self.var_written(k, "edx"), ty)], [num, den])
+                        ds = self.reach_defs.get((k, "edx"), ())
+                        if m == "div" and ds and not self.od_ret and any(
+                                isinstance(x_[0], int) and self.ins[x_[0]].mnemonic in ("div", "shr", "sub", "add", "mul", "mov") and
+                                self.ins[x_[0]].op_str != "edx, 0" for x_ in ds):
+                            # edx:eax by a dword, edx not zeroed (the second half of a 64-bit division)
+                            w, hi, lo, n8, d8, q8 = (self.temp("2008") for _ in range(6))
+                            self.emit(k, "OPASSIGN", [w], ["%s:2004" % self.var_read(k, "edx")])
+                            self.emit(k, "shl", [hi], [w, "32:1004"])
+                            self.emit(k, "OPASSIGN", [lo], [num])
+                            self.emit(k, "or", [n8], [hi, lo])
+                            self.emit(k, "OPASSIGN", [d8], [den])
+                            self.emit(k, "OPDIV", [q8], [n8, d8])
+                            r8 = self.temp("2008")
+                            self.emit(k, "OPMOD", [r8], [n8, d8])
+                            self.emit(k, "OPASSIGN", ["%s:2004" % self.var_written(k, "eax")], [q8])
+                            self.emit(k, "OPASSIGN", ["%s:2004" % self.var_written(k, "edx")], [r8])
+                            continue
+                        two = [("OPDIV", "%s:%s" % (self.var_written(k, "eax"), ty)), ("OPMOD", "%s:%s" % (self.var_written(k, "edx"), ty))]
+                        if two[0][1] == num and self.readers((k, "edx")) and two[1][1] != num:
+                            two.reverse()                      # (the quotient goes into the dividend's own variable: the rest first)
+                        for op_, d_ in two:
+                            self.emit(k, op_, [d_], [num, den])
                     elif m in ("rep movsd", "rep movsb") or (m == "rep" and i.op_str.startswith("movs")) or \
                             i.op_str.startswith(("movsd", "movsb")) and m == "rep":
                         self.block_copy(k, i)
@@ -7735,6 +7763,20 @@ class Lifter:
                     {2: "1002"}.get(ops[0].size, MTY.get(ops[0].size, "1004")) if un is None else "2004")
                 self.emit(k, "OPASSIGN", [t], [src])
                 self.fpu.append(t)
+            elif ops[0].size == 10:                       # (cl has no such type: the three pieces, put together by a helper)
+                x = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0]
+
+                def at(n):
+                    if x[0] == "[":
+                        z = re.match(r"^\[(.*?)([+-]\d+)?\]$", x)
+                        d = int(z[2] or 0) + n
+                        return "[%s%s]" % (z[1], "%+d" % d if d else "")
+                    z = re.match(r"^_([la])(\d+)$", x)
+                    d = z and (int(z[2]) + n if z[1] == "a" else n - int(z[2]))
+                    if not z or z[1] == "l" and d >= 0:
+                        raise Unsupported("an 80-bit value of %s" % x)
+                    return "_%s%d" % (z[1], abs(d))
+                self.fpu.append(self.lib(k, "x87load80", self.temp(F8), [at(0) + ":2004", at(4) + ":2004", at(8) + ":2002"]))
             else:
                 self.fpu.append(self.opnd(k, ops[0], esp, ebp))
             return
@@ -7747,6 +7789,8 @@ class Lifter:
                 return                                    # dropping a value a later block's back edge left
             if not self.fpu:
                 raise Unsupported("x87 stack underflow")
+            if ops[0].type == X.X86_OP_MEM and ops[0].size == 10:
+                raise Unsupported("an 80-bit value stored: no type of this compiler's")
             if ops[0].type == X.X86_OP_REG:
                 j = self.st(ops[0])
                 self.fpu[j] = self.fpu[-1]
@@ -7862,6 +7906,11 @@ class Lifter:
             return
         if m in ("fnstsw", "fstsw") and ops and ops[0].type == X.X86_OP_REG:
             self.fax = self.fcmp
+            return
+        if m in ("fnstsw", "fstsw") and ops and ops[0].type == X.X86_OP_MEM and self.fcmp is None and re.match(
+                r"^_[la]\d+:", self.opnd(k, ops[0], esp, ebp)):
+            # the status word itself (_statusfp): no compare stands in front of it, and no intrinsic gives it
+            self.emit(k, "OPASM", [self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":1002"], [], "asm=fnstsw")
             return
         if m in ("fnstsw", "fstsw", "wait", "fwait"):
             return
@@ -10519,6 +10568,21 @@ def assembly(img, va, size):
     return "it takes values from its caller on the x87 stack, which no calling convention does" if takes else None
 
 
+def standing_jump(lf):
+    """Refuse a function that jumps into another one with its own pushes still on the stack (strcpy into strcat's loop):
+    a compiler's tail call takes its frame down first, and no call of the C++ stands for this one."""
+    import calleefacts
+    whole = [lf] + getattr(lf, "parts", [])
+    own = [(q.ins[0].address, q.ins[-1].address + q.ins[-1].size) for q in whole if q.ins]
+    for q in whole:
+        for k, i in enumerate(q.ins):
+            if i.mnemonic == "jmp" and i.operands[0].type == X.X86_OP_IMM:
+                t, e = i.operands[0].imm & 0xFFFFFFFF, q.at.get(k)
+                if e and isinstance(e[0], int) and e[0] < 0 and not any(a <= t < b for a, b in own) and \
+                        not calleefacts.starts(lf.img, t):   # (`jmp terminate`: a call that does not come back)
+                    raise Unsupported("hand-written assembly (it goes on at %x, in another function, with its own pushes on the stack)" % t)
+
+
 LIFT = 1000                       # textmemo.work: a lift, per instruction
 
 
@@ -10531,6 +10595,8 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if bad and not partial and os.environ.get("L2C_FLOWBAD") != "1":
             raise Unsupported("the stack does not add up (%s)" % bad[0] if "flags" not in bad[0]
                               else bad[0])
+        if not partial and not od:
+            standing_jump(got[0])
         return got
     except Unsupported as ex:
         why = None if partial or str(ex).startswith(("EH", "part of", "a piece", "hand-written")) else assembly(img, va, size)

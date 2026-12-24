@@ -363,7 +363,7 @@ def _side(image):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
             s.tsc, s.vtables, s.live, s.weak = set(), set(), set(), 0
-            s.framed, s.espst, s.wpc = set(), set(), getattr(s, "wpc", {})
+            s.framed, s.espst, s.gone, s.wpc = set(), set(), set(), getattr(s, "wpc", {})
             s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
         def data(s, a, n):
@@ -590,7 +590,7 @@ def _side(image):
             ev, s.pend, s.native, s.last, s.cur, s.skip = [], None, None, None, start, None
             s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.fsw = ev, {}, set(), 0, [], {}, [], [], getattr(s, "fsw", {})
             s.len = getattr(s, "len", {})
-            s.pairs, s.ticks, s.seed, s.plain, s.fs0, s.wpc, s.inf = [], 0, seed, set(), M32, {}, False
+            s.pairs, s.ticks, s.seed, s.plain, s.fs0, s.wpc, s.inf, s.gone = [], 0, seed, set(), M32, {}, False, set()
             for a, n in s.dirty:
                 uc.mem_write(a, bytes(s.orig.mem[a - s.orig.base:a - s.orig.base + n]))
             s.dirty = []
@@ -667,14 +667,19 @@ def _side(image):
                     words = [struct.unpack("<I", mem.rd(esp + 4 + 4 * k, 4))[0] for k in range(c["words"] + by)]
                     if nr and not by:
                         words = [reg(K.REGS[x]) for x in c["regs"]] + words
+                    zone = [s.wid.get(esp + 4 * k) for k in range(1 + c["words"] + by)]
+                    past = {k + (nr if nr and not by else 0) for k, w in enumerate(zone[1:]) if w in s.gone}
+                    s.gone.update(w for w in zone if w)       # (once passed, an argument's word is the callee's)
                     for k in range(4 + 4 * (c["words"] + by)):       # (an argument's word is read by the callee)
                         s.rid.add(s.wid.get(esp + k))
                     ptr = []
                     for j, q in enumerate([this] + words):
                         if q is not None and frame(q):
                             ptr.append((j, q, [(o, bytes(mem.w[q + o + z][0] for z in range(4)), s.wid.get(q + o))
-                                               for o in range(0, WINDOW, 4) if all(q + o + z in mem.w for z in range(4))]))
-                    ev.append(("call", a, this, words, mem.segment(), ptr, s.last))
+                                               for o in range(0, WINDOW, 4) if all(q + o + z in mem.w for z in range(4))] if not s.blob else
+                                        [(o, bytes(mem.w.get(q + o + z, (UNSET >> 8 * z & 255,))[0] for z in range(4)), s.wid.get(q + o))
+                                         for o in range(0, WINDOW, 4) if any(q + o + z in mem.w for z in range(4))]))
+                    ev.append(("call", a, this, words, mem.segment(), ptr, s.last, past))
                     if c["over"]:                             # (it throws or ends the program: nothing after it runs)
                         return
                     ncall += 1
@@ -767,6 +772,17 @@ def _side(image):
                 v = a - b * q if n.endswith("rem") else q
                 w(U.UC_X86_REG_EAX, v)
                 w(U.UC_X86_REG_EDX, v >> 32)
+                pop = 16
+            elif n in ("alldvrm", "aulldvrm"):               # (the quotient in edx:eax, the rest in ebx:ecx)
+                a, b = arg(0) | arg(1) << 32, arg(2) | arg(3) << 32
+                if n[1] == "l":
+                    a, b = sg(a), sg(b)
+                if not b:
+                    raise K.Stop()
+                q = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+                for r_, v in ((U.UC_X86_REG_EAX, q), (U.UC_X86_REG_EDX, q >> 32), (U.UC_X86_REG_ECX, a - b * q),
+                              (U.UC_X86_REG_EBX, a - b * q >> 32)):
+                    w(r_, v)
                 pop = 16
             elif n in ("allshl", "allshr", "aullshr"):
                 a, c = uc.reg_read(U.UC_X86_REG_EAX) | uc.reg_read(U.UC_X86_REG_EDX) << 32, uc.reg_read(U.UC_X86_REG_ECX) & 255
@@ -937,6 +953,8 @@ def _side(image):
                     raise K.Wrong("argument", "this of the call at %x" % key)
                 sz = O.sizes(key, len(a[3]))
                 for j, (x, y) in enumerate(zip(a[3], b[3])):
+                    if j in a[7] and y & (1 << 8 * sz[j]) - 1 == UNSET & (1 << 8 * sz[j]) - 1:
+                        continue                              # (what an earlier call left on the stack: `sub esp, N` for an object)
                     if not same(x, y, A, B, sz[j]):
                         raise K.Wrong("argument", "argument %d of the call at %x: %x, the C++ %x" % (j, key, x, y))
                 pointed(a, b, A, B, O, done)

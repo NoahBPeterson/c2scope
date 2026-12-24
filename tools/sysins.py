@@ -111,6 +111,9 @@ for _n, _i, _x in (("bittest", "_bittest", "bt"), ("bittestandset", "_bittestand
                    ("ibittestandreset", "_interlockedbittestandreset", "lock btr")):
     CXX[_n] = (["long*", "long"], "unsigned char", _i + "({0}, {1})", 14,
                "{ __asm { mov eax, a } __asm { mov ecx, b } __asm { %s dword ptr [eax], ecx } __asm { setb al } }" % _x)
+for _n, _x in (("bittest", ""), ("bittestandset", "a[b >> 5] |= 1L << (b & 31); "), ("bittestandreset", "a[b >> 5] &= ~(1L << (b & 31)); "),
+               ("bittestandcomplement", "a[b >> 5] ^= 1L << (b & 31); ")):                # (no lock: C says it)
+    CXX[_n] = CXX[_n][:4] + ("{ unsigned char r = (unsigned char)(a[b >> 5] >> (b & 31) & 1); %sreturn r; }" % _x,)
 for _n, _i in (("iand", "_InterlockedAnd"), ("ior", "_InterlockedOr"), ("ixor", "_InterlockedXor")):
     CXX[_n] = (["long volatile*", "long"], "long", _i + "({0}, {1})", 14,
                "{ __asm { mov ecx, a } __asm { mov eax, [ecx] } __asm { l: } __asm { mov edx, eax } __asm { %s edx, b } "
