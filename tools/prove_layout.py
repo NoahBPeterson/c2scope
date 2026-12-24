@@ -10,12 +10,17 @@
   tools/prove_layout.py 0x1009cbb0 --force KIND:ARGS [--force ...]      force anything in one function, open ones too,
                                            and say how the result compares with the original (kinds: c2force.py's, see
                                            docs/c2/c2force.md "cl 17.00"; blocks:, flowlog: and inlinelog: only list)
+  tools/prove_layout.py 0xVA --with KIND:ARGS [--with ...]    search the order with these lines in every compile (`frame:align=pad`,
+                                           a register); --with lines:PATH takes a directives file of the project, as a
+                                           marker's `lines PATH` does; byte-exact with them alone: proven without an order
   options: --repo DIR (default ../MSVC-2012-Decomp), --jobs N (3), --json FILE, --keep DIR
 
 The order is read off the original: the project's own comparison walks both versions from the entry and pairs their
 instructions, so each of our blocks has a place there. It is forced in c2 (`layout FUNC ORDER`, docs/c2/c2force.md
 "cl 17.00"), nothing else is changed, and the result has to be byte-exact by the project's own check. A block that is only
 a jump has no place of its own: every place for it is tried (at most --tries compiles, 200).
+A block that is one jump may also have come out as a copy of the block it goes to. Jump tables are read as data, and past
+their holes (the 0 of a case that cannot happen, `default: __assume(0)`).
 A block whose conditional jump the original has the other way round (`je 8; jmp 4` where ours would be `jne 4; jmp 8`:
 neither successor follows it, and c2 decides which one gets the jcc) is written `B~` in the order (c2force.md "cl 17.00",
 "Layout"): the pairing says which of our jcc the original inverts.
@@ -132,18 +137,44 @@ def compile_ltcg(repo, path, lines, keep):
     return text, image
 
 
+def code_rows(code):
+    """Our code's instructions as the block counts see them: [(offset, mnemonic, the offset a plain jump goes to or None)].
+    Left out, because no block of c2's list holds them: padding, the jump tables of its switches and their case
+    numbers, and a `jmp` over nothing but padding (how a loop's head is aligned when the pad is long)."""
+    import capstone
+    m, rows = compare.Mine(code, compare.Names(None)), []
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    rel = {a: sym.name for a, (_t, sym) in code.rel.items()}
+    relto = {a: m.local(t, sym, int.from_bytes(code.bytes[a:a + 4], "little", signed=True))
+             for a, (t, sym) in code.rel.items() if t == compare.DIR32}
+    for _sec, _val, base, n in getattr(code, "pieces", None) or [(0, 0, 0, len(code.bytes))]:
+        for off, text in c2force17.sweep(md, code.bytes[base:base + n], base, rel, relto):
+            i = m.insn(base + off)
+            if i is None or text.startswith(("dd ", "db ")) or i[2] in compare.NOPS or i[2] == b"\xcc":
+                continue
+            to = int(i[4], 0) if i[3].startswith("j") and re.fullmatch(r"\d|0x[0-9a-f]+", i[4]) and \
+                not m.rels(i[0], i[1]) else None           # (capstone writes an address below 10 without 0x)
+            if i[3] == "jmp" and to is not None and to > i[0] + i[1] and padding(m, i[0] + i[1], to):
+                continue
+            rows.append((i[0], i[3], to))
+    return rows
+
+
+def padding(m, a, hi):
+    """Whether our code from a up to hi is only padding."""
+    while a < hi:
+        i = m.insn(a)
+        if i is None or i[2] not in compare.NOPS:
+            return False
+        a += i[1]
+    return a == hi
+
+
 def lineups(code, rows, short=0):
     """Every way our blocks can line up with our code: [start offset or None per block]. rows: (instructions, how it
     ends) in our order. A jump c2 no longer needs is gone, and so may be a block of one instruction. short: at most this
     many other blocks may also be one instruction short (an instruction c2 dropped late: missing)."""
-    m, ins, a = compare.Mine(code, compare.Names(None)), [], 0
-    while a < len(code.bytes):
-        i = m.insn(a)
-        if i is None:
-            break
-        if i[2] not in compare.NOPS and i[2] != b"\xcc":
-            ins.append((a, i[3]))
-        a += i[1]
+    ins = code_rows(code)
 
     def walk(k, at, left):
         if k == len(rows):
@@ -168,36 +199,34 @@ def lineups(code, rows, short=0):
 
 def lineups_by_jumps(code, rows, tg):
     """lineups() when the counts do not add up: c2 counts a tuple where the code may have two instructions (`mov eax, 1`
-    is `xor eax, eax; inc eax` at /O1), and a jump to the return block may come out as a copy of that block (`pop esi;
-    ret`). Here a block ends at its own kind of jump (jcc; jmp, or a ret: the copied return; ends: ret) and a block that
+    is `xor eax, eax; inc eax` at /O1), and a jump may come out as a copy of the small block it goes to: a return block
+    (`pop esi; ret`), or one that jumps on (`mov [ecx], 0; jmp 46`). Here a block ends at its own kind of jump (jcc; jmp, or a ret: the copied return; ends: ret) and a block that
     falls through ends near its count; every jump must reach the start of the block c2 says it does (a jcc: or have it next). tg: {block: the
     block its jump goes to}."""
-    m, ins, a = compare.Mine(code, compare.Names(None)), [], 0
-    while a < len(code.bytes):
-        i = m.insn(a)
-        if i is None:
-            break
-        if i[2] not in compare.NOPS and i[2] != b"\xcc":
-            to = None
-            if i[3].startswith("j") and not code.rel.get(a + 1) and not m.rels(a, i[1]):
-                try:
-                    to = int(i[4], 16)
-                except ValueError:
-                    pass
-            ins.append((a, i[3], to))
-        a += i[1]
+    ins = code_rows(code)
     kind = ["jcc" if x[1].startswith("j") and x[1] != "jmp" else x[1] if x[1] in ("jmp", "ret") else "" for x in ins]
     at = {x[0]: k for k, x in enumerate(ins)}
     start, out = [None] * len(rows), []
 
-    def reach(k, e):                   # block k's jump at index e goes where c2 says, as far as that is known yet
-        t = tg.get(k)
+    def aims(k, e):                    # the blocks block k's jump at index e may go to: c2's, or that block's own
+        t = tg.get(k)                  # target, when what stands here is long enough to be a copy of it
         if t is None or t < 0 or ins[e][2] is None or kind[e] == "ret":
-            return True
-        if t >= len(rows) or start[t] is None and t > k:
-            return True
+            return []
+        if rows[k][1] == kind[e] == "jmp" and t < len(rows) and rows[t][1] == "jmp" and tg.get(t, -1) >= 0 and \
+                abs(e + 1 - start[k] - (rows[k][0] - 1 + rows[t][0])) <= 2:
+            return [t, tg[t]]
+        return [t]
+
+    def hits(e, i):                    # the jump at index e goes to the block that starts at index i
         # (a jcc c2 inverted later: its target follows it, and it goes where the block after it went)
-        return start[t] is not None and (ins[start[t]][0] == ins[e][2] or kind[e] == "jcc" and start[t] == e + 1)
+        return i < len(ins) and ins[i][0] == ins[e][2] or kind[e] == "jcc" and i == e + 1
+
+    def reach(k, e, now=None, i=None):
+        """Block k's jump at index e goes where c2 says, as far as that is known yet (now: a block about to start at i)."""
+        ts = aims(k, e)
+        last = k if now is None else now
+        return not ts or any(hits(e, i) if t == now else t >= len(rows) or (
+            t > last if start[t] is None else hits(e, start[t])) for t in ts)
 
     def walk(k, i):
         if len(out) >= 50:
@@ -206,8 +235,7 @@ def lineups_by_jumps(code, rows, tg):
             if i == len(ins) and all(reach(b, e) for b, e in ends.items()):
                 out.append([ins[x][0] if x is not None else None for x in start])
             return
-        if any(tg.get(b) == k and ins[e][2] is not None and kind[e] != "ret" and (i >= len(ins) or ins[i][0] != ins[e][2])
-               and not (kind[e] == "jcc" and i == e + 1) for b, e in ends.items()):
+        if not all(reach(b, e, k, i) for b, e in ends.items() if k in aims(b, e)):
             return
         n, end = rows[k]
         br = next((j for j in range(i, len(ins)) if kind[j]), None)
@@ -281,21 +309,52 @@ def copies(image, f, code, lo, hi):
 
 def pairing(image, f, code, over=(), extra=()):
     """The project's layout comparison (compare.layout) with our instructions at `over` and the original's at `extra`
-    passed over: (its problems, the pairs it walked: (ours?, address) after each skip, two per step)."""
-    pairs, real = [], compare._skip
+    passed over: (its problems, the pairs it walked: (ours?, address) after each skip, two per step). A jump table with
+    holes is read to its end (whole_table) unless the two then do not pair."""
+    def walk(table):
+        pairs, real, plain = [], compare._skip, compare._table
 
-    def spy(side, x):
-        r = real(side, x)
-        mine = isinstance(side, compare.Mine)
-        while r in (over if mine else extra) and side.insn(r):
-            r = real(side, r + side.insn(r)[1])
-        pairs.append((mine, r))
-        return r
-    compare._skip = spy
-    try:
-        return compare.layout(image, f, code), pairs
-    finally:
-        compare._skip = real
+        def spy(side, x):
+            r = real(side, x)
+            mine = isinstance(side, compare.Mine)
+            while r in (over if mine else extra) and side.insn(r):
+                r = real(side, r + side.insn(r)[1])
+            pairs.append((mine, r))
+            return r
+        compare._skip = spy
+        if table:
+            compare._table = table
+        try:
+            return compare.layout(image, f, code), pairs
+        finally:
+            compare._skip, compare._table = real, plain
+    got = walk(whole_table)
+    return walk(None) if got[0] else got
+
+
+def whole_table(side, a, _own=None):
+    """A jump table's targets, past its holes: a case that cannot happen (`default: __assume(0)`) has a 0 without a
+    relocation, where the project's reader stops, so that the blocks after it would never be paired. A hole is given as
+    the function's entry: two holes at one index are a pair already walked, a hole against a target is a difference."""
+    out, holes = [], 0
+    while side.inside(a) and side.inside(a + 3):
+        if isinstance(side, compare.Mine):
+            r = side.c.rel.get(a)
+            t = side.local(r[0], r[1], int.from_bytes(side.b[a:a + 4], "little", signed=True)) \
+                if r and r[0] == compare.DIR32 else None
+            hole = not r and side.b[a:a + 4] == b"\0" * 4
+        else:
+            t = side.im.dword(a) if a in side.im.rel else None
+            hole = a not in side.im.rel and side.im.dword(a) == 0
+        if hole and out:
+            holes += 1
+        elif t is None or not side.inside(t):
+            break
+        else:
+            out += [side.start] * holes + [t]
+            holes = 0
+        a += 4
+    return out
 
 
 def missing(image, f, code, over=(), most=2):
@@ -458,7 +517,12 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
         code = check.pick(image, o, f)
         if not code:
             return dict(r, result="no such function without /LTCG")
-        pre = [c2force17.line_of(x, code.name) for x in withs]
+        pre, marks = [], []
+        for x in withs:                       # lines:PATH: a directives file in the project, as a marker names one
+            file = x.startswith("lines:")
+            got = given_lines(repo, code.name, ["lines " + x[6:]]) if file else [c2force17.line_of(x, code.name)]
+            pre += got
+            marks += ["lines " + x[6:]] if file else [marker_text(got[0])]
         if pre:
             _, o = compile_(repo, path, pre, os.path.join(keep, "with"))
             code = check.pick(image, o, f) or code
@@ -469,6 +533,10 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
             return dict(r, result="NOT TRUE: the project's markers.py cannot read this marker (%s)" % given)
         order, extra = parts
         lack = 0
+        if state == "exact" and not given:        # no order to look for
+            if not pre:
+                return dict(r, result="byte-exact already, no order needed")
+            return dict(r, result="proven", line="; ".join(pre), order="; ".join(marks), compiles=0)
         if state != "layout" and not extra and not given:  # a given marker: only its forced build is judged (an
             # order can also restore an instruction c2 drops in ours, e.g. a second `xor eax, eax` after the
             # test that proved eax zero falls through to it; the forced build must still be byte-exact)
@@ -540,8 +608,7 @@ def prove(image, repo, va, path, keep, tries, given, withs=()):
             if len(seen) == 1:
                 r.update(first_order=order, first=e[:2])
             if not e:
-                more = [marker_text(x) for x in pre]
-                return dict(r, result="proven", line="; ".join(pre + [line]), order="; ".join([order] + more),
+                return dict(r, result="proven", line="; ".join(pre + [line]), order="; ".join([order] + marks),
                             compiles=len(seen))
         return dict(r, result="not proven in %d orders" % len(seen))
     except (Exception, SystemExit) as e:
