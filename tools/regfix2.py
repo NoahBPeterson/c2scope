@@ -1165,6 +1165,7 @@ def closest(tried, va, comp, data, budget=15.0, width=4, rounds=4):
     how many were compiled). tried: [(score, name, text)]; comp(text) -> score or None."""
     import time
     import second
+    ahead, has = getattr(comp, "ahead", lambda items, *_a: items), getattr(comp, "has", lambda _t: False)
     t0, n = time.time(), 0
     no = evidence(data, va) if data else set()
     seen, done = {t.strip() for _s, _n, t in tried}, set()
@@ -1174,23 +1175,23 @@ def closest(tried, va, comp, data, budget=15.0, width=4, rounds=4):
         todo = second._distinct(pool, done, width)
         if not todo:
             break
-        for sc, name, text in todo:
-            done.add(text.strip())
-            for tag, x in forms(text, no):
-                if x.strip() in seen:
-                    continue
-                if time.time() - t0 > budget:
-                    return None, n
-                seen.add(x.strip())
-                got = comp(x)
-                n += 1
-                if not got:
-                    continue
-                y = (got, "%s>rf-%s" % (name, tag), x)
-                if got.get("status") == "MATCH":
-                    return y, n
-                if got.get("status") == "DIFF" and (got.get("ins") or 0) >= (sc.get("ins") or 0) - 3:
-                    pool.append(y)
+        done |= {text.strip() for _sc, _name, text in todo}
+        for sc, name, tag, x in ahead(((sc, name, tag, x) for sc, name, text in todo for tag, x in forms(text, no)),
+                                      t0 + budget, seen):
+            if x.strip() in seen:
+                continue
+            if time.time() - t0 > budget and not has(x):
+                return None, n
+            seen.add(x.strip())
+            got = comp(x)
+            n += 1
+            if not got:
+                continue
+            y = (got, "%s>rf-%s" % (name, tag), x)
+            if got.get("status") == "MATCH":
+                return y, n
+            if got.get("status") == "DIFF" and (got.get("ins") or 0) >= (sc.get("ins") or 0) - 3:
+                pool.append(y)
     return None, n
 
 

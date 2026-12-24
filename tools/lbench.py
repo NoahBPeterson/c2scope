@@ -12,7 +12,8 @@ CORPUS is a corpus file (tools/corpus.py; work/corpus/<name>.jsonl) or its name 
 narrow them, --sample N takes N of them); --c2 BUILD keeps only that compiler build's rows. --task src compiles each
 row's own source instead of the lifter's unit (checks the corpus; rows without a symbol get one from the corpus's
 resolver, its rule in the result's "how"). --search N tries up to N rewrites of each near miss after the run
-(tools/nearmiss.py; the steps taken are the result's "search", the compiles its "search_n"). For each sampled function the lifter
+(tools/nearmiss.py; the steps taken are the result's "search", the compiles its "search_n"). A function's versions are
+compiled up to 60 in one cl process (tools/clbatch.py; CLBATCH=N in the environment: at most N, 1 = one by one). For each sampled function the lifter
 (w8_emit.emit_one) writes a self-contained unit from the original's machine code; it is compiled with the
 function's own compiler build (C2_BUILD) and flags and scored under spore-decomp's CI rule, with the corpus's mask
 and fixups (tools/ci/fingerprint.py::check):
@@ -28,7 +29,7 @@ The sample is stratified by status and deterministic (seed); --same-as reuses an
 two lifter versions are compared on the same set. Output: work/lbench/<corpus>/<tag>/{results.jsonl,summary.json,
 src/<va>.cpp}. Nothing of the image is written beyond addresses and counts.
 """
-import argparse, collections, hashlib, json, os, random, re, subprocess, sys, time, seqmatch
+import argparse, collections, copy, hashlib, json, os, random, re, subprocess, sys, time, seqmatch
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -120,6 +121,23 @@ def score(obj, row, img, sym=None):
     except RuntimeError:
         return dict(status="NO-SYMBOL")
     mine = w8_diff.unpad(bytes(mine))          # fingerprint.py drops our trailing int3 whatever path found the bytes
+    # many versions of a function have the same code: scored once (the last function's codes are kept)
+    key = (id(img), va, size, mine, tuple(rels), tuple(secrel), span)
+    if _SCORES.get("va") != key[:3]:
+        _SCORES.clear()
+        _SCORES["va"] = key[:3]
+    if key not in _SCORES:
+        _SCORES[key] = _score(mine, rels, secrel, span, row, img)
+    return copy.deepcopy(_SCORES[key])
+
+
+_SCORES = {}
+
+
+def _score(mine, rels, secrel, span, row, img):
+    """score's comparison: our code, its relocations and thread-local offsets against the row's function."""
+    import w8_diff
+    va, size = int(row["va"], 16), row["size"]
     theirs = bytes(img.bytes_at(va, size))
     mask = corpusmod.unpack(row["mask"]) | {o + k for o in secrel for k in range(4)}
     n = min(len(mine), size)
@@ -431,7 +449,43 @@ def _build_row(w):
         return w[0]["va"], dict(status="EMIT-ERROR", err="scoring: %s: %s" % (type(e).__name__, str(e)[:100])), None
 
 
+class _Versions:
+    """A row's versions, compiled in groups ahead of the loops that ask for them (clbatch.Texts) and scored: v(text) ->
+    lbench's score or None. The objects are removed once scored (the compile cache has them)."""
+
+    def __init__(self, w, img):
+        import clbatch
+        r, (p, fl, _tag), _gv, name = w
+        self.row, self.img = r, img
+        # (the process in the tag: two runs over the same rows removed each other's objects)
+        self.texts = clbatch.Texts(p[:-4], fl, lambda t: "lb%d_%s" % (os.getpid(), hashlib.md5(
+            (name + r["va"] + fl + r["c2"] + t).encode()).hexdigest()[:12]))
+        self.has, self.ahead, self.close = self.texts.has, self.texts.ahead, self.texts.close
+
+    def build(self, text):
+        """(score or None, cl's output)"""
+        import clbatch
+        obj, log = self.texts.build(text)
+        if not obj:
+            return None, log
+        try:
+            return score(obj, self.row, self.img), log
+        finally:
+            clbatch.drop(obj)
+
+    def __call__(self, text):
+        return self.build(text)[0]
+
+
 def _build_row1(w):
+    vers = _Versions(w, _BUILD["img"])
+    try:
+        return _build_row2(w, vers)
+    finally:
+        vers.close()
+
+
+def _build_row2(w, vers):
     """Compile and score one lifted row: (va, result, the text kept when it is a variant's, else None). A lift with
     variants (goto-free rewrites, alternative readings: lift2il.md "No goto") is compiled in their order until one
     matches, else the closest is kept; a lift with gotos and no match is UNSUPPORTED unless L2C_ALLOWGOTO=1."""
@@ -445,6 +499,7 @@ def _build_row1(w):
         first = dict(status="CL-ERROR", err=err[:160])
     else:
         first = score(obj, r, img)
+        os.remove(obj)
     if gv is None:
         if os.environ.get("L2C_MATRIX") == "1":
             _matrix(w, first, [("plain", open(p).read().rstrip("\n"))])
@@ -460,21 +515,15 @@ def _build_row1(w):
     early = float(os.environ.get("L2C_EARLY_INS", "0"))   # first form this far off (% of instructions aligned): stop
     if os.environ.get("L2C_MATRIX") != "1" and first.get("status") != "MATCH" and \
             not (first.get("status") == "DIFF" and (first.get("ins") or 0) < early):
-        for vname, text in _ranked(vs[1:]):
-            if time.time() - t0 > VARIANT_BUDGET:
+        for vname, text in vers.ahead(_ranked(vs[1:]), t0 + VARIANT_BUDGET):
+            if time.time() - t0 > VARIANT_BUDGET and not vers.has(text):
                 break                             # (0070aed0: 30 s a variant, each an internal error of cl's)
-            vt = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
-            pv = p[:-4] + ".%s.cpp" % vname
-            with open(pv, "w") as f:
-                f.write(text + "\n")
-            obj, _log = w8_score.compile_one((pv, fl, vt))
-            os.remove(pv)
+            sc, _log = vers.build(text)
             ntried += 1
-            if obj is None:                       # (which forms cl refuses, and why: a rewrite's bug shows nowhere else)
+            if sc is None:                        # (which forms cl refuses, and why: a rewrite's bug shows nowhere else)
                 clerr.append([vname, next((l.split(": ", 1)[-1].strip()[:140] for l in (_log or "").splitlines()
                                            if " error " in l), "cl failed")])
                 continue
-            sc = score(obj, r, img)
             if sc["status"] == "DIFF":
                 tried.append((sc, vname, text))
             if sc["status"] == "MATCH" or best[0].get("status") != "DIFF" or \
@@ -485,26 +534,17 @@ def _build_row1(w):
     if best[0].get("status") != "MATCH" and tried and float(os.environ.get("L2C_SECOND", "40")) > 0 and \
             "/Od" not in fl.split() and r["size"] <= 4000:
         import second                             # the readings on the closest versions (second.py)
-
-        def comp(text):
-            vt = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
-            pv = p[:-4] + ".second.cpp"
-            with open(pv, "w") as f:
-                f.write(text + "\n")
-            obj, _log = w8_score.compile_one((pv, fl, vt))
-            os.remove(pv)
-            return score(obj, r, img) if obj else None
         got, n2, extra = None, 0, None
         if os.environ.get("L2C_REGFIX2", "1") == "1":
             import regfix2                        # forms for a register or a slot that is another one, on the closest
             va_ = int(r["va"], 16)
-            got, n2 = regfix2.closest(tried, va_, comp, img.bytes_at(va_, r["size"]))
+            got, n2 = regfix2.closest(tried, va_, vers, img.bytes_at(va_, r["size"]))
         if not got and os.environ.get("L2C_SCHED2", "1") == "1":
             import schedfix2
             ins = schedfix2.disasm(bytes(img.bytes_at(int(r["va"], 16), r["size"])), int(r["va"], 16))
             extra = lambda t: schedfix2.forms(t, ins)
         if not got:
-            got, n3, _pool = second.climb(tried, int(r["va"], 16), comp, float(os.environ.get("L2C_SECOND", "40")), extra=extra)
+            got, n3, _pool = second.climb(tried, int(r["va"], 16), vers, float(os.environ.get("L2C_SECOND", "40")), extra=extra)
             n2 += n3
         ntried += n2
         if got:
@@ -524,7 +564,7 @@ def _matrix(w, first, vs):
     """L2C_MATRIX=1: every variant of a row and the nested (l2c_nest) / folded (foldtmp) forms of its first ones
     compiled, none stopping at a match -> OUT/matrix/VA.json.gz [[name, status, bytes that differ, text], ..]: what each
     form would score as the lift's own text, for choosing the default."""
-    import gzip, foldtmp, l2c_nest, w8_score
+    import gzip, foldtmp, l2c_nest
     r, (p, fl, _tag), _gv, name = w
     img, va = _BUILD["img"], int(r["va"], 16)
     todo, extra = list(vs), []
@@ -539,23 +579,20 @@ def _matrix(w, first, vs):
             if x:
                 extra.append((n_ + ">" + how, x))
     out, seen, t0 = [[vs[0][0], first.get("status"), first.get("bdiff"), vs[0][1]]], {vs[0][1].strip(): 0}, time.time()
-    for vname, text in todo[1:] + extra:
+    vers = _Versions(w, img)
+    until = t0 + float(os.environ.get("L2C_MATRIX_S", "120"))
+    for vname, text in vers.ahead(todo[1:] + extra, until, seen):
         if text.strip() in seen:
             k = seen[text.strip()]
             out.append([vname, "=", k, None])
             continue
-        if time.time() - t0 > float(os.environ.get("L2C_MATRIX_S", "120")):
+        if time.time() > until and not vers.has(text):
             out.append([vname, "LATE", None, None])
             continue
         seen[text.strip()] = len(out)
-        pv = p[:-4] + ".mx%d.cpp" % len(out)
-        with open(pv, "w") as f:
-            f.write(text + "\n")
-        vt = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
-        obj, _log = w8_score.compile_one((pv, fl, vt))
-        os.remove(pv)
-        sc = score(obj, r, img) if obj else dict(status="CL-ERROR")
+        sc = vers(text) or dict(status="CL-ERROR")
         out.append([vname, sc["status"], sc.get("bdiff"), text])
+    vers.close()
     d = os.path.join(os.path.dirname(os.path.dirname(p)), "matrix")
     os.makedirs(d, exist_ok=True)
     with gzip.open(os.path.join(d, r["va"] + ".json.gz"), "wt") as f:
@@ -564,28 +601,22 @@ def _matrix(w, first, vs):
 
 def _search_row(w, va_, x, text):
     """_build_row's result taken further (--search N): a near miss's text through nearmiss.improve."""
-    import nearmiss, w8_score
-    r, (p, fl, _tag), gv, name = w
+    import nearmiss
+    r, (p, fl, _tag), gv, _name = w
     if x.get("status") not in ("DIFF", "UNSUPPORTED") or "bdiff" not in x:
         return va_, x, text
     img, va = _BUILD["img"], int(r["va"], 16)
-
-    def comp(t):
-        tag = "lb_" + hashlib.md5((name + r["va"] + fl + r["c2"] + t).encode()).hexdigest()[:12]
-        pv = p[:-4] + ".nm_%s.cpp" % tag[3:]
-        with open(pv, "w") as f:
-            f.write(t + "\n")
-        obj, _log = w8_score.compile_one((pv, fl, tag))
-        os.remove(pv)
-        return obj
+    vers = _Versions(w, img)
     try:
         t, sc, steps, n = nearmiss.improve(text if text is not None else open(p).read().rstrip("\n"), va, r["size"],
-                                           bytes(img.bytes_at(va, r["size"])), corpusmod.unpack(r["mask"]), comp,
+                                           bytes(img.bytes_at(va, r["size"])), corpusmod.unpack(r["mask"]), vers.texts,
                                            lambda o: score(o, r, img), int(os.environ["L2C_SEARCH"]),
                                            max_dist=int(os.environ.get("L2C_SEARCH_DIST", "24")),
                                            starts=[t_ for _n, t_ in gv[1]] if gv else (), fast="/fp:fast" in fl)
     except Exception as ex:                       # the search's own failure leaves the row as it was
         return va_, dict(x, search_err="%s: %s" % (type(ex).__name__, str(ex)[:120])), text
+    finally:
+        vers.close()
     if not steps or not sc:
         return va_, dict(x, search_n=n), text
     keep = {k: x[k] for k in ("goto", "variant", "nvariants", "err", "ntried", "vsecs", "first_ins", "first_bdiff") if k in x}
@@ -677,7 +708,7 @@ def run_group(a, corp, rows, outdir):
         with open(p, "w") as f:
             f.write(text + "\n")
         fl = r["flags"] + (" /Z7" if lift2il else "")
-        tag = "lb_" + hashlib.md5((corp.name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12]
+        tag = "lb%d_%s" % (os.getpid(), hashlib.md5((corp.name + r["va"] + fl + r["c2"] + text).encode()).hexdigest()[:12])
         tasks.append((r, (p, fl, tag)))
     t0 = time.time()
     # one process per job compiles a row's variants and scores them: scoring is Python (disassembly, alignment), and
