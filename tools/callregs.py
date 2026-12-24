@@ -411,7 +411,8 @@ def edx_wanted(img, va, most=40):
                     break
                 seen.add(i.address)
                 if m[0] == "j":
-                    if i.operands and i.operands[0].type == 2:
+                    # (not back to a loop's head, where edx is what the loop left there or nothing: `or edi, -1; or edx, edi`)
+                    if i.operands and i.operands[0].type == 2 and (i.operands[0].imm & 0xFFFFFFFF) > i.address:
                         todo.append(i.operands[0].imm & 0xFFFFFFFF)
                     if m == "jmp":
                         break
