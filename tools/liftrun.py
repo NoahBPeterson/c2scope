@@ -32,7 +32,8 @@ Verdicts: agrees; agrees in part (more of the runs could not be judged than coul
 the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
 the original ran. `rounding`: differing runs left out because the original differs from itself there when its floating
 instructions round another way. `wild`: differing runs left out because a made-up pointer hit code, the null page or our
-object. `soft`: runs that differ only in what a callee is taken to store into a frame object.
+object. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
+given away that ours has elsewhere, where the original may read the word itself: a local of its own, or a member).
 
 What it cannot see: code no run reached; a store both to and from the frame that no callee gets; the order of independent
 stores and what another thread or a trap handler would see of it; the unwind side of an EH frame (states, funclets,
@@ -99,7 +100,9 @@ def _make(v):
         return dict(base, refused="%s: %s" % (type(e).__name__, str(e)[:120]))
     finally:
         signal.alarm(0)
-    o["cpp"] = []
+    o["cpp"], live = [], set()
+    il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
+    o["live"] = sorted(int(a, 16) for a in live)                       # stores to a frame slot that some path reads again
     o["objs"] = sorted({x["off"] for x in (getattr(lf, "eh", None) or {}).get("states", ()) if x["kind"] == "local" and x["off"] < 0})
     for k, (name, t) in enumerate(vs):
         p = os.path.join(_G["dir"], "%s.%d.cpp" % (v, k))
@@ -278,7 +281,7 @@ def _side(image):
         def __init__(s, img):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
-            s.tsc, s.vtables = set(), set()
+            s.tsc, s.vtables, s.live, s.weak = set(), set(), set(), 0
             s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
         def data(s, a, n):
@@ -342,7 +345,7 @@ def _side(image):
 
         def known(s, n):
             """the original's address of an outside symbol of the unit"""
-            if re.match(r"\?\?[01][A-Z]\d+_[0-9a-f]{8}@@", n):     # a stand-in class's constructor: named after the unit
+            if re.match(r"\?\?[01][A-Z]\d*_[0-9a-f]{8}@@", n):     # a stand-in class's constructor: named after the unit
                 return None
             m = re.search(r"(?:FUN\w*?|g|ga)_([0-9a-f]{8})(?![0-9a-f])", n) or re.search(r"_([0-9a-f]{8})(?![0-9a-f])", n)
             if m:
@@ -459,6 +462,8 @@ def _side(image):
                     s.fpvals.setdefault(b[4:8], set()).add(b)
             if frame(a):
                 s.nw += 1
+                if s.cur in s.live:
+                    s.plain.add(s.nw)
                 for k in range(n):
                     s.wid[a + k] = s.nw
             wild, keep = s.m.wild, s.kind.get(s.cur) == "fs"
@@ -479,7 +484,7 @@ def _side(image):
             ev, s.pend, s.native, s.last, s.cur, s.skip = [], None, None, None, start, None
             s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.fsw = ev, {}, set(), 0, [], {}, [], [], getattr(s, "fsw", {})
             s.len = getattr(s, "len", {})
-            s.pairs, s.ticks, s.seed = [], 0, seed
+            s.pairs, s.ticks, s.seed, s.plain = [], 0, seed, set()
             for a, n in s.dirty:
                 uc.mem_write(a, bytes(s.orig.mem[a - s.orig.base:a - s.orig.base + n]))
             s.dirty = []
@@ -816,6 +821,9 @@ def _side(image):
                 A.told.add(w)
                 y = ys[j][1].get(o)
                 if y is None or not same(int.from_bytes(v, "little"), int.from_bytes(y, "little"), A, B):
+                    if w in A.plain:                          # (read again on another path: it may be a local of its own)
+                        A.weak += 1
+                        continue
                     raise K.Wrong("pointee", "argument %d of the call at %x points to an object whose word +%d is %s, the C++'s %s" % (
                         j, a[6], o, v[::-1].hex(), y[::-1].hex() if y else "not set"))
     O_D = [False]
@@ -938,7 +946,7 @@ def _side(image):
             FILL.clear()
             A.starts = {K.ESP0 + x for x in o.get("objs", ())}     # (what the unwind code destroys: objects of their own)
             A.kind, A.fsw, A.len, A.cmps, A.edges = {}, {}, {}, {}, set()
-            A.tsc, B.tsc = set(), set()
+            A.tsc, B.tsc, A.live, A.weak = set(), set(), set(o.get("live", ())), 0
             B.fsw, B.len = {}, {}
             targets = {i[3] for i in o["ins"] if len(i) > 4}
             stubs = {a for a, n in B.names_at.items() if (B.known(n) in targets or n == start) and obj_code(obj, n)}
@@ -1124,6 +1132,8 @@ def _side(image):
             r = dict(runs=good, bad=len(wrong), tried=n, ins_run=len(seen & set(O.ins)), nins=len(o["ins"]), secs=round(time.time() - t0, 1))
             if nj:
                 r["nj"] = dict(nj)
+            if A.weak:
+                soft["member"] = A.weak
             if soft:
                 r["soft"] = dict(soft)
             r.update({k: res[k] for k in ("wild", "rounding") if res[k]})
