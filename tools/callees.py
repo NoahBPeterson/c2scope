@@ -177,6 +177,9 @@ def import_name(img, addr):
 def import_pop(img, addr):
     """The bytes the imported function whose slot is at addr pops, or None"""
     n = import_name(img, addr)
+    if n and (img._iat_dll.get(addr, "").startswith("msvcr") and n[0] != "?" and n != "_CxxThrowException" or
+              n in ("wsprintfA", "wsprintfW")):
+        return 0                                           # the C runtime's DLL: every C function of it is __cdecl
     return api_pops().get(n) if n else None
 
 

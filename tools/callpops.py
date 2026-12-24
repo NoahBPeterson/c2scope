@@ -26,16 +26,17 @@ def _add(e, c, sign=1):
 
 
 def equations(lf):
-    """([expression that is 0, the address it comes from], {block: (esp, ebp)}); None when the depth cannot be followed"""
+    """([expression that is 0, the address it comes from], {block: (esp, ebp)}, [expression that is never above 0: esp
+    against the frame's bottom, behind what takes arguments off]); None when the depth cannot be followed"""
     ins, eqs, at0 = lf.ins, [], {None: 0}
     if any(i.op_str.startswith("esp, ") and i.mnemonic in ("xchg",) or i.mnemonic in ("enter", "pushal", "popal") for i in ins):
         return None
-    IN, todo, pops, slot = {0: (at0, None)}, [0], {}, {}
+    IN, todo, pops, slot, bottom, under = {0: (at0, None)}, [0], {}, {}, {0: 0}, []
     while todo:
         b = todo.pop()
-        esp, ebp = IN[b]
+        (esp, ebp), low = IN[b], bottom[b]
         for k in lf.bl[b]:
-            i = ins[k]
+            i, was = ins[k], esp
             m, o = i.mnemonic, i.op_str
             if lf.chkstk and k == lf.chkstk[0]:
                 esp = _add(esp, {None: -lf.chkstk[1]})
@@ -93,11 +94,16 @@ def equations(lf):
                 return None
             elif ebp is not None and "ebp" in lf.regs(i)[1]:
                 ebp = None
+            if k in lf.pro:
+                d = _add(esp, was, -1)
+                low = low + d.get(None, 0) if low is not None and set(d) <= {None} else None
+            elif low is not None and m in ("call", "add", "pop"):
+                under.append(_add(esp, {None: -low}))
         if esp is None:
             continue
         for s in lf.succ.get(b, ()):
             if s not in IN:
-                IN[s] = (esp, ebp)
+                IN[s], bottom[s] = (esp, ebp), low
                 todo.append(s)
             else:
                 e = _add(esp, IN[s][0], -1)
@@ -107,7 +113,7 @@ def equations(lf):
                     if IN[s][1] is not None and (ebp is None or not any(k for k in _add(ebp, IN[s][1], -1) if k is not None)):
                         if ebp is None:
                             IN[s] = (IN[s][0], None)
-    return eqs, IN
+    return eqs, IN, under
 
 
 def _near(lf, k):
@@ -160,7 +166,7 @@ def solve(lf):
     eqs = equations(lf)
     if eqs is None:
         return {}, None, {}
-    eqs, IN = eqs
+    eqs, IN, under = eqs
     rows = []
     for e, a in eqs:
         rows, over = _reduce(rows, e)
@@ -169,13 +175,22 @@ def solve(lf):
     got = _known(rows)
     if got is None:
         return {}, "a call that pops no number of dwords", {}
+
+    def holds(got):                                                  # no more taken off than was pushed (an unknown
+        return all(any(v < 0 for k, v in e.items() if k is not None and k not in got) or             # one: at least 0)
+                   e.get(None, 0) + sum(v * got[k] for k, v in e.items() if k in got) <= 0 for e in under)
+    if not holds(got):
+        under = []
     calls = sorted({k for _p, r in rows for k in r if k is not None})
     for k in calls:                                                  # sums of several calls: each what is pushed for it,
         if k not in got:                                             # as long as the sums allow it
-            more, over = _reduce(rows, {k: 1, None: -_near(lf, k)})
-            now = _known(more) if not over else None
-            if now is not None:
-                rows, got = more, now
+            n = _near(lf, k)
+            for x in [*range(n, -1, -4), *range(n + 4, n + 36, 4)]:
+                more, over = _reduce(rows, {k: 1, None: -x})
+                now = _known(more) if not over else None
+                if now is not None and holds(now):
+                    rows, got = more, now
+                    break
     at = {}
     for b, (e, _ebp) in IN.items():
         if all(k is None or k in got for k in e):

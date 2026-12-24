@@ -91,13 +91,14 @@ def imports(img):
         return {}
     if not hasattr(img, "_iat"):
         import pefile
-        img._iat = {}
+        img._iat, img._iat_dll = {}, {}
         try:
             pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
             for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
                 for imp in e.imports:
                     if imp.name:
                         img._iat[imp.address] = imp.name.decode()
+                        img._iat_dll[imp.address] = e.dll.decode().lower()
         except Exception:
             pass
     return img._iat
