@@ -157,7 +157,7 @@ def _ecx_passed(code, va):
 def _effects(img, i, popped):
     """(units read, units written) by one instruction, but for what a call's or jump's target does. (Kept with the
     instruction: not to be changed.)"""
-    if i.mnemonic == "push" and (i.op_str in popped or i.op_str == "ecx"):
+    if i.mnemonic == "push" and (i.op_str in popped or i.op_str == "ecx") or i.mnemonic in ("pushal", "popal"):
         return frozenset(), frozenset()
     got = i.__dict__.get("_callregs_effects")
     if got is None:
@@ -284,11 +284,21 @@ def _entry_walk(img, va, r):
     return cache[va, r]
 
 
+def bounded(img, name, most):
+    """The memo `name` of img for what keeps a function's code: emptied at `most` functions. A run over 6,000 functions held
+    3 GB of decoded instructions."""
+    cache = img.__dict__.setdefault(name, {})
+    if len(cache) >= most:
+        cache.clear()
+    return cache
+
+
 def _entry_own(img, va):
     """(the code, {address: (reads, writes, the function called there)})"""
     cache = img.__dict__.setdefault("_entry_own", {})
     if va in cache:
         return cache[va]
+    cache = bounded(img, "_entry_own", 200)
     try:
         code, _whole = body(img, va)
     except Exception:
@@ -322,7 +332,9 @@ def _ends(img, va):
             code, whole = body(img, va)
         except Exception:
             code, whole = {}, False
-        cache[va] = _ends_of(img, va, code) if whole and code else None
+        got = _ends_of(img, va, code) if whole and code else None
+        bounded(img, "_ends", 200)[va] = got
+        return got
     return cache[va]
 
 

@@ -721,7 +721,7 @@ liftcalls.py list                       # the groups
 In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
 So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
 
-808 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+868 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
 of cl's own choice, xmm registers too; argument areas; function pointers and tables; thunks, adjustors and tail calls;
 calls after a branch; registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. All
 the pairs are right but 5, which are known not to pass; the list `KNOWN` in the tool gives the reason for each:
@@ -825,6 +825,14 @@ When no way agrees with itself the function is refused; `L2C_FLOWBAD=1` gives th
 leaves open (`push b; push a; call [m1]; push eax; call [m2]`: 8 and 4 bytes, or 4 and 8) stay a guess: the last
 pushes go to the first call that can take them.
 
+**An argument is what its slot held at the call.** A slot written after the push is followed: through esp, through a copy of
+esp (`mov eax, esp; mov byte [eax], 1`), and a push kept over one call and written over for the next. An argument that is
+read from a frame place written before the call goes into a temporary first. A push of a register that holds nothing (ecx
+behind a call) is room for an object, when the slot's address is taken right after it.
+
+**A jump out of the function while its frame still stands** is a call that never comes back (`noreturn=1`), if the target
+pops nothing and reads no argument. Any other one is refused.
+
 A refusal that starts with "hand-written assembly" names what no compiler writes: `pushal`, `popfd`, `cld`, a
 conditional jump into another function, a call of the next instruction, values taken from the caller on the x87 stack.
 
@@ -851,11 +859,15 @@ read left a value when the code after it takes more than was there. Where the tw
 - Whether a callee returns a float is read from its code, through as many functions as hand the result on, and whatever
   stands between the call and the `ret`. A function whose callers read eax returns none.
 - A float that the original rounds by storing it stays rounded in the C++.
+- An x87 value still in memory (`fld [m]`, not used yet) is read before a store that may change it: any store through a
+  pointer or to a writable global can (`L2C_X87PIN=2`: only a store of a float type).
+- A status word or `lahf` that stands in eax at a `ret` is no result.
+- 80-bit values in memory (`fld xword ptr`) are refused: no type of cl's holds one.
 - `float` or `double`: without `/fp:fast`, cl 14.00 and later round what a float function returns (`fstp dword; fld
   dword`). A function that returns a calculation without that is a `double` one, and so is the result in its callers.
   With `/fp:fast`, and on 13.10, the code does not tell.
 
-`liftx87.py` tests this: 321 cases, C++ compiled by cl at `/O2`, `/O1` and `/O2 /fp:fast`, and shapes written in assembly.
+`liftx87.py` tests this: 326 cases, C++ compiled by cl at `/O2`, `/O1` and `/O2 /fp:fast`, and shapes written in assembly.
 Its commands are those of `liftcalls.py`. All are right as IL and as recompiled C++. The cases of an `(int)` out of an int's range are left
 out of `--cpp`: C++ gives no answer for them, and cl has two (`_ftol` and `cvttsd2si`).
 

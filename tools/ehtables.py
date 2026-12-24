@@ -408,7 +408,7 @@ def extent(img, va, size=0):
     for h, k in x.heads.items():
         if k == "catch" and h not in x.code:
             x.why = "a handler at %x that does not decode" % h
-    cache[(va, size)] = x
+    callregs.bounded(img, "_eh_extents", 400)[(va, size)] = x
     return x
 
 

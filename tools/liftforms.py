@@ -296,6 +296,7 @@ def build_cases():
     for op in "fldz fld1 fldpi fldl2e fldl2t fldlg2 fldln2".split():
         case(op, op, "mov edx, [esp+4]", g1)
     case("fld m32", "fld dword ptr [edx]", "mov edx, [esp+4]", g1)
+    case("fnstsw m16", "push ecx|mov dword ptr [esp], 0|fnstsw word ptr [esp]|pop ecx|and ecx, 3800h", GPR, "mov [edx+32], ecx")
     case("fld m64", "fld qword ptr [edx]", "mov edx, [esp+4]", "fstp dword ptr [edx+32]")
     case("fld st0", "fld st(0)", f1, g2)
     case("fld sti", "fld st(1)", f2, g2 + "|fstp qword ptr [edx+48]")
