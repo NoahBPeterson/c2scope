@@ -121,13 +121,71 @@ def parse(l):
     f=l.split(None,5); rest=f[5].split('|',1)[1] if len(f)>5 and '|' in f[5] else ''
     rest,_,nt=rest.partition(' ; '); d,_,s=rest.partition('<-')
     return dict(a=int(f[1],16),op=f[2],d=split_ops(d.strip()),s=split_ops(s.strip()),n=dict(x.split('=',1) for x in nt.split() if '=' in x),t=l)
+# ------------------------------------------------------------------------------------------------ exceptions
+EHRET=RET+0x40                                  # where a handler or a funclet returns to
+class EH:
+    """What the C++ runtime does with an exception (__CxxFrameHandler), the same rules for both sides: each has its own
+    reading of the tables (the code's from the image's FuncInfo, the IL's from its OPEH lines) and of the state."""
+    def __init__(s,states,tries): s.states,s.tries=states,tries       # [(to, funclet or None)], [(low,high,chigh,[(adj,type,obj,handler)])]
+    def find(s,state,ty):
+        """(the try, its handler) that takes a `ty` thrown in `state`, or None"""
+        for t in s.tries:
+            if t[0]<=state<=t[1]:
+                for c in t[3]:
+                    if c[1] is None or c[1]==ty: return t,c
+        return None
+    def left(s,act,hit):
+        """the handlers still running when an exception thrown in them goes to `hit`: those its try block is written in"""
+        return [] if not hit else [x for x in act if x[0][1]<hit[0][0] and hit[0][1]<=x[0][2]]
+    def unwind(s,state,to):
+        """the funclets that run, and the state each runs in"""
+        out=[]; n=0
+        while state!=to:
+            if not 0<=state<len(s.states) or n>1000: raise NotJudged('an unwind map that does not lead to the try')
+            nx,f=s.states[state]; n+=1
+            if f: out.append((f,nx))
+            state=nx
+        return out
+def ehtables(img,h):
+    """the EH of the handler stub at h, read from the image"""
+    d=lambda a:img.dword(a)[0]; g=lambda a:img.mem[a-img.base]
+    def s32(v): return v-(1<<32) if v>>31 else v
+    k=next((q for q in range(h,h+64) if g(q)==0xb8 and g(q+5)==0xe9 and img.dword(d(q+1)) and d(d(q+1)) in(0x19930520,0x19930521,0x19930522)),None)
+    if k is None: raise NotJudged('an exception handler of another kind')
+    f=d(k+1); um,nt,tm=d(f+8),d(f+12),d(f+16)
+    def nm(a):
+        if not a: return None
+        a+=8; b=bytearray()
+        while g(a): b.append(g(a)); a+=1
+        return b.decode('latin-1')
+    return EH([(s32(d(um+8*n)),d(um+8*n+4)) for n in range(d(f+4))],
+        [(d(q),d(q+4),d(q+8),[(d(e),nm(d(e+4)),s32(d(e+8)),d(e+12)) for e in (d(q+16)+16*c for c in range(d(q+12)))]) for q in (tm+20*n for n in range(nt))])
+def caught(mem,seed,g,at,adj,size):
+    """the caught object, or its address, made up where the handler expects it"""
+    v=0x34000000+(mix(seed,g,21)%0x100000&~3)
+    if adj&8: mem.wr(at&M32,struct.pack('<I',v)); return
+    for k in range(0,size,4): mem.wr((at+k)&M32,struct.pack('<I',v if size==4 and k==0 and mix(seed,g,22)&1 else val(seed,g,23,k))[:min(4,size-k)])
 class IL:
     def __init__(s,o):
         s.L=[]; s.lab={}
         for l in o['il']:
             if l.startswith('L '): s.lab[int(l.split()[1],16)]=len(s.L)
             elif l.startswith('I '): s.L.append(parse(l))
-        s.calls=collections.defaultdict(list); s.br={}; s.sw={}
+        s.calls=collections.defaultdict(list); s.br={}; s.sw={}; s.eh=None; s.ehesp={}; s.ehtypes=['-']; s.ehobj={}; s.ehsize=o.get('ehsize',{})
+        fr=next((x for x in s.L if x['op']=='OPEHFRAME'),None)
+        if fr:
+            to=[int(q) for q in fr['n']['to'].split(',') if q!='-']; fu={}; tr=collections.OrderedDict()
+            for x in s.L:
+                n=x['n']
+                if x['op'] in('OPEHUNWIND','OPEHCATCH'): s.ehesp[x['a']]=int(n['esp'])
+                if x['op']=='OPEHUNWIND': fu.update({int(q):x['a'] for q in n['state'].split(',')})
+                if x['op']=='OPEHCATCH':
+                    ty=None if n['type']=='...' else n['type']
+                    tr.setdefault(int(n['try']),(int(n['low']),int(n['high']),int(n['chigh']),[]))[3].append((int(n['adj'],16),ty,int(n['obj']) if 'obj' in n else None,x['a']))
+            s.eh=EH([(t,fu.get(k)) for k,t in enumerate(to)],[tr[k] for k in sorted(tr)])
+            ty=[]
+            for t in s.eh.tries: ty+=[c[1] for c in t[3] if c[1] and c[1] not in ty]
+            s.ehtypes+=ty+['.?AVother@@']             # what a call may throw; '-': it returns
         # the copy constructors by-value arguments imply (bc / bw notes): the IL has no line for those calls
         s.bc={int(q.split('.')[1],16) for x in s.L if x['op']=='OPCALL' for k,q in x['n'].items() if re.match(r'b[cw]\d+$',k)}
         h=set(o.get('helpers',())); s.ftol={x['a'] for x in s.L if x['op']=='OPASSIGN' and x['a'] in h and x['d'][0].rsplit(':',1)[1]!='1008'}
@@ -156,9 +214,9 @@ class IL:
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
         return 'thiscall' in n,w
 class Run:
-    throws=()
+    throws=noret=()
     link=None
-    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.cw=False; s.taken=0; s.at=0
+    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.state=-1; s.todo=[]; s.act=[]; s.hd=None; s.fun=False; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.cw=False; s.taken=0; s.at=0
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
         m=re.match(r'^_a(e..)$',n)
@@ -436,6 +494,23 @@ class Run:
         t=[q.rsplit(':',1)[1] for q in x['s'][:2]]; sz=[TY[y][1] for q,y in zip(x['s'],t) if not re.match(r'^-?\d+:',q) and y in TY]
         n=min(sz) if sz else 4
         return {1:'2001',2:'2002',8:'1008'}.get(n,'1004')
+    def raised(s,ty):
+        """an exception of type ty (None: the one being handled, again) leaves a call: the line to go on at, or None"""
+        e=s.il.eh; s.ty=ty=ty or (s.act[-1][1] if s.act else '.?AVother@@')
+        hit=e.find(s.state,ty)
+        s.todo=[(f,n) for f,n in e.unwind(s.state,hit[0][0] if hit else -1)]+([(hit[1][3],hit[0][1]+1)] if hit else [])
+        s.act=e.left(s.act,hit); s.hd=hit; s.fun=True; return s.next()
+    def next(s):
+        s.v={}; s.nar={}                             # (no register keeps a value)
+        if not s.todo: s.ev.append(('exit',s.m.segment())); return None
+        a,s.state=s.todo.pop(0)
+        if not s.todo and s.hd:
+            c=s.hd[1]; s.act.append((s.hd[0],s.ty)); s.fun=False
+            if c[2] is not None: caught(s.m,s.seed,s.m.g,ESP0+c[2],c[0],s.il.ehsize.get(c[1],4))
+            s.ev.append(('eh',a,s.m.segment()))
+        k=s.il.lab.get(a)
+        if k is None: raise Wrong('flow','no code for the handler at %x'%a)
+        return k
     def go(s):
         pc=0; st=0; L=s.il.L; flags={}; ncall=0
         while True:
@@ -485,6 +560,7 @@ class Run:
                 if c: nx=s.lab.get(tg,s.il.lab.get(tg)) if hasattr(s,'lab') else s.il.lab.get(tg)
                 if nx is None: raise NotJudged('no label')
             elif op=='OPGOTO':
+                if n.get('eh')=='resume': s.v={}; s.nar={}; s.act.pop()
                 nx=s.il.lab.get(int(n['s0'][1:],16))
                 if nx is None: raise NotJudged('no label')
             elif op=='OPSWITCH':
@@ -499,10 +575,14 @@ class Run:
                 c=int(s.cmp(n['cc'],s.src(x['s'][0],x),s.src(x['s'][1],x),s.ty0(x))); s.put(x['d'][0],-c if 'neg' in n else c)
             elif op=='OPSELECT':
                 c=s.cmp(n['cc'],s.src(x['s'][0],x),s.src(x['s'][1],x),s.ty0(x)); s.put(x['d'][0],s.src(x['s'][2 if c else 3],x))
-            elif op=='OPEHSTATE': pass
+            elif op=='OPEHSTATE': s.state=int(s.src(x['s'][0],x)); s.state=sx(s.state,1) if n.get('byte') else sx(s.state,4)
+            elif op=='OPEHRESUME': pass
             elif op=='OPASM':
                 if x['d']: s.put(x['d'][0],0x27f)
                 else: s.cw=True
+            elif op=='OPRET' and s.fun:                      # a funclet's end
+                nx=s.next()
+                if nx is None: return
             elif op=='OPRET':
                 r=None
                 if x['s']:
@@ -528,7 +608,17 @@ class Run:
                     ncall+=1
                     if ncall>MAXCALL: raise Stop()
                     s.ev.append(('call',x['a'],tg,args,s.m.segment(),s.m.g,dict(s.m.w) if 0 else None)); s.m.g+=1
-                    if x['a'] in s.throws: raise Stop()                # (_CxxThrowException does not come back)
+                    if s.il.eh:
+                        th=x['a'] in s.throws or x['a'] in s.noret; ty=s.plan(~x['a'],s.il.ehtypes[1:] if th else s.il.ehtypes)
+                        if x['a'] in s.throws and args and not args[-1][1]: ty=None; th=True      # (`throw;`)
+                        elif ty is None and th: ty=s.il.ehtypes[-1]
+                        if th or ty not in(None,'-'):
+                            for (y,w,_) in args:
+                                if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
+                            pc=s.raised(ty)
+                            if pc is None: return
+                            continue
+                    if x['a'] in s.throws or x['a'] in s.noret: raise Stop()                # (_CxxThrowException does not come back)
                     for (y,w,_) in args:
                         if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
                     a,d,fl=result(s.seed,s.m.g)
@@ -563,29 +653,66 @@ class Asm:
         return True
     def on_read(s,uc,acc,a,n,v,u):
         if s.quiet or s.m is None: return
+        if a==0 and n==4 and s.fs(): uc.mem_write(0,struct.pack('<I',s.fs0)); return
         if n<=16:
             o=a-s.img.base                       # (the runtime library's own variables: as the image has them)
             lib=s.native is not None and 0<=o<=s.img.size-n and not any(a+j in s.m.w for j in range(n))
             try: uc.mem_write(a,bytes(s.img.mem[o:o+n]) if lib else s.m.rd(a,n))
             except UcError: pass
+    def fs(s):
+        """Does the instruction running now go through fs: (fs:[0], the list of exception registrations)?"""
+        q=s.cur-s.img.base; return 0<=q<s.img.size-1 and (s.img.mem[q]==0x64 or s.img.mem[q]==0x66 and s.img.mem[q+1]==0x64)
     def writable(s,a):
         for lo,hi,w in s.img.secs:
             if lo<=a<hi: return w
         return False
     def on_write(s,uc,acc,a,n,v,u):
         if not s.quiet and s.m is not None:
+            if a==0 and n==4 and s.fs(): s.fs0=v&M32; return
             s.m.wr(a,(v&((1<<8*n)-1)).to_bytes(n,'little')); s.asmw.add(a)
     def on_code(s,uc,a,n,u):
         if s.quiet: return
-        s.steps+=1
+        s.steps+=1; s.cur=a
         if s.pend: q,s.pend=s.pend,None; s.m.wr(q,bytes(uc.mem_read(q,4)))
         if s.lo<=a<s.hi: s.seen.add(a); s.last2=s.last; s.last=a
         if s.steps>MAXSTEP: s.why='steps'; uc.emu_stop(); return
         if s.native is not None:
             if a==s.native: uc.emu_stop()       # (code translated by an earlier run does not stop at emu_start's end)
             return
-        if a in s.stops or not(s.lo<=a<s.hi): s.why='stop'; s.pc=a; uc.emu_stop()
+        if a in s.xt: s.last=a; s.seen.add(a)
+        if a in s.stops or not(s.lo<=a<s.hi or a in s.xt): s.why='stop'; s.pc=a; uc.emu_stop()
+    def raised(s,ty,seed,il):
+        """an exception of type ty (None: the one being handled) leaves a call: the address to go on at, or None"""
+        rd=lambda a:struct.unpack('<I',s.m.rd(a&M32,4))[0]
+        s.ty=ty=ty or (s.act[-1][1] if s.act else '.?AVother@@'); node=s.fs0; s.fun=True
+        if node==M32 or not FLO<=node<FHI: s.hd=None; s.todo=[]; return s.next(seed,il)
+        s.node=node; e=ehtables(s.img,rd(node+4)); st=sx(rd(node+8),4); hit=e.find(st,ty); s.hd=hit; s.act=e.left(s.act,hit)
+        s.todo=[(f,n) for f,n in e.unwind(st,hit[0][0] if hit else -1)]+([(hit[1][3],hit[0][1]+1)] if hit else [])
+        return s.next(seed,il)
+    def next(s,seed,il):
+        """the next funclet, the handler, or the end"""
+        uc=s.uc
+        if not s.todo: s.ev.append(('exit',s.m.segment())); return None
+        a,st=s.todo.pop(0); s.m.wr(s.node+8,struct.pack('<i',st)); bp=s.node+12; s.sp=(ESP0+il.ehesp.get(a,-0x4004))&M32
+        if not s.todo and s.hd:
+            c=s.hd[1]; s.act.append((s.hd[0],s.ty,s.sp)); s.fun=False
+            if c[2]: caught(s.m,seed,s.m.g,bp+c[2],c[0],il.ehsize.get(c[1],4))
+            s.ev.append(('eh',a,s.m.segment()))
+        for k,v in regs0(seed*31+s.m.g).items(): uc.reg_write(REGS[k],mix(v,5)&M32)
+        uc.reg_write(UC_X86_REG_EBP,bp&M32); uc.reg_write(UC_X86_REG_ESP,s.sp)
+        uc.reg_write(UC_X86_REG_FPTAG,0xffff); uc.reg_write(UC_X86_REG_FPSW,0)
+        s.m.wr(s.sp,struct.pack('<I',EHRET)); uc.mem_write(s.sp,struct.pack('<I',EHRET))
+        return a
+    def back(s,seed,il):
+        """a handler or a funclet has returned"""
+        uc=s.uc; sp=uc.reg_read(UC_X86_REG_ESP)
+        if sp!=((s.sp if s.fun else s.act[-1][2])+4)&M32: raise NotJudged('the stack is off at a handler\'s end')
+        if s.fun: return s.next(seed,il)
+        a=uc.reg_read(UC_X86_REG_EAX); bp=s.node+12; s.act.pop()
+        for k,v in regs0(seed*37+s.m.g).items(): uc.reg_write(REGS[k],mix(v,6)&M32)
+        uc.reg_write(UC_X86_REG_EBP,bp&M32); uc.reg_write(UC_X86_REG_ESP,struct.unpack('<I',s.m.rd(bp-16,4))[0]); return a
     def run(s,o,il,seed,plan,mem):
+        s.xt=frozenset(i[0] for i in o['ins'] if not int(o['va'],16)<=i[0]<int(o['va'],16)+o['size']); s.todo=[]; s.act=[]; s.hd=None; s.fun=False; s.fs0=M32; s.cur=0
         uc=s.uc; s.m=mem; s.seen=set(); s.steps=0; s.asmw=set(); ev=s.ev=[]
         s.lo=int(o['va'],16); s.hi=s.lo+o['size']; ins={i[0]:i for i in o['ins']}; s.regs0=R0=regs0(seed)
         s.locks={i[0] for i in o['ins'] if i[2].startswith('lock') or i[2] in('xadd','cmpxchg') or (i[2]=='xchg' and s.img.mem[i[0]-s.img.base]==0x87 and s.img.mem[i[0]+1-s.img.base]<0xc0)}; s.pend=None
@@ -619,6 +746,10 @@ class Asm:
                     want=ESP0+4+s.retpop(o)
                     if esp!=want: raise NotJudged('stack off by %d at the ret'%(esp-want))
                     ev.append(('ret',mem.segment(),s.state())); return
+                if a==EHRET:
+                    pc=s.back(seed,il)
+                    if pc is None: return
+                    continue
                 if s.pend: q,s.pend=s.pend,None; mem.wr(q,bytes(uc.mem_read(q,4)))
                 if a in SYS:
                     s.seen.add(a); g=mem.segment(); s.system(SYS[a][2]); ev.append(('sys',a,s.dev.log[-1],g)); pc=a+SYS[a][1]; continue
@@ -642,7 +773,7 @@ class Asm:
                     ev.append(('br',a,c!=inv)); 
                     if f is not None: c=f!=inv
                     pc=tg if c else r+ins[r][1]; continue_at=pc
-                    if not(s.lo<=pc<s.hi) : pass
+                    if not(s.lo<=pc<s.hi or pc in s.xt) : pass
                     else: continue
                     s.last=a; a=pc; tail=True
                 elif a in il.sw and a in ins:
@@ -654,7 +785,7 @@ class Asm:
                     if not f: f=nat
                     if f not in il.swc[a]: raise NotJudged('switch by itself')
                     ev.append(('sw',a,nat)); pc=f; continue
-                else: tail=not(s.lo<=a<s.hi)
+                else: tail=not(s.lo<=a<s.hi or a in s.xt)
                 # a call (or a tail jump out of the function: the return address is on the stack)
                 if tail:
                     key=s.last; i=ins.get(key)
@@ -689,7 +820,19 @@ class Asm:
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
                 ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in il.regargs.get(key,())]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)],{q-sp:z for q,z in mem.built.items() if sp<=q<sp+4*w})); mem.built={}
                 ncall+=1
-                if ncall>MAXCALL or key in o.get('throws',()): raise Stop()
+                if ncall>MAXCALL: raise Stop()
+                if il.eh:
+                    th=key in o.get('throws',()) or key in o.get('noret',()); ty=plan(~key,il.ehtypes[1:] if th else il.ehtypes)
+                    if key in o.get('throws',()) and stack and not stack[-1]: ty=None
+                    elif ty is None and th: ty=il.ehtypes[-1]
+                    if th or ty not in(None,'-'):
+                        mem.g+=1
+                        for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if z is not None]+stack:
+                            if FLO<=q<FHI: mem.poke(q)
+                        pc=s.raised(ty,seed,il)
+                        if pc is None: return
+                        continue
+                if key in o.get('throws',()) or key in o.get('noret',()): raise Stop()
                 mem.g+=1
                 for q in ([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if z is not None]+stack:
                     if FLO<=q<FHI: mem.poke(q)
@@ -718,8 +861,8 @@ class Asm:
         for i in o['ins']:
             if i[2]=='ret':
                 q=i[0]-s.img.base
-                return s.img.mem[q+1]|s.img.mem[q+2]<<8 if s.img.mem[q]==0xc2 else 0
-        return 0
+                if s.img.mem[q]==0xc2: return s.img.mem[q+1]|s.img.mem[q+2]<<8
+        return 0          # (a handler's own ret pops nothing)
     def tail_at(s,o,il,a):
         """the jump that left the function for a"""
         for i in o['ins']:
@@ -905,6 +1048,10 @@ def compare(ea,ei,mem,done):
                     u,v=(struct.unpack('<f',struct.pack('<I',z&M32))[0] for z in(x,w))
                     if near(u,v) and abs(u)>1e-9: continue
                     raise Wrong('argument','argument %d of the call at %x'%(j,a[1]))
+        elif a[0]=='eh':
+            if a[1]!=b[1]: raise Wrong('flow','the exception goes to the handler at %x, in the IL to %x'%(a[1],b[1]))
+            seg(a[2],b[2],mem,0)
+        elif a[0]=='exit': seg(a[1],b[1],mem,0)
         elif a[0]=='ret':
             seg(a[1],b[1],mem,0)
             if b[2]:
@@ -945,7 +1092,7 @@ def check(o,asm,seeds=SEEDS):
     o['pop']=0; res=dict(va=o['va'],size=o['size'],nins=len(o['ins']),nil=len(il.L)); seen=set(); hit=set(); nj=collections.Counter(); ok=0; cov={}
     SWT.clear(); SWT.update(il.swc)
     o['pop']=o.get('retpop',0); wrong=None; nfp=0; dry=0; wild=0
-    for seed in range(1,seeds+1):
+    for seed in range(1,seeds+1 if not(il.eh and il.eh.tries) else 4*seeds+1):
         rng=random.Random(seed*7919); tab={}
         natural=seed<=3 and not il.sw; 
         def mk():
@@ -972,7 +1119,7 @@ def check(o,asm,seeds=SEEDS):
             try: asm.run(o,il,seed,wrap(mk(),True),m1); da=True
             except Stop: pass
             ea=asm.ev
-            r=Run(il,seed,mk(),m2); r.throws=o.get('throws',()); r.regs0=regs0(seed); m2.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))})
+            r=Run(il,seed,mk(),m2); r.throws=o.get('throws',()); r.noret=o.get('noret',()); r.regs0=regs0(seed); m2.w.update({ESP0+k:(x,0) for k,x in enumerate(struct.pack('<I',RET))})
             err=None
             try: r.go(); di=True
             except Stop: pass
@@ -989,7 +1136,7 @@ def check(o,asm,seeds=SEEDS):
             import traceback
             tb=traceback.extract_tb(e.__traceback__)[-1]; nj['checker: %s line %d %s'%(type(e).__name__,tb.lineno,str(e)[:40])]+=1
         n0=len(cov); cov.update({u:1 for u in used}); dry=dry+1 if len(cov)==n0 else 0
-        if dry>=7 and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])): break
+        if dry>=(20 if il.eh and il.eh.tries else 7) and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])): break
     res.update(runs=ok,wild=wild,ins_run=len(seen),il_run=len(hit),hits=sorted(hit),fpbr=nfp)
     if nj: res['nj']=dict(nj)
     if wrong: res.update(verdict='wrong',kind=wrong[0],msg=wrong[1],seed=wrong[2])

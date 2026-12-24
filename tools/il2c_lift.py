@@ -6406,6 +6406,10 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    if getattr(lf, "eh", None) and not partial:       # (the handlers and funclets: ehwrite.py; here the body alone)
+        import ehlift
+        lf.eh_il, il = il, ehlift.plain(il)
+        lf.lines = ehlift.plain(lf.lines)
     il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise

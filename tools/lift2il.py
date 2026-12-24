@@ -177,13 +177,15 @@ class Lifter:
             return ins
         return ins
 
-    def __init__(self, img, va, size, mask=None, partial=False):
+    def __init__(self, img, va, size, mask=None, partial=False, ins=None):
         self.img, self.va, self.size = img, va, size
         self.partial = partial              # an unsupported instruction becomes an OPUNSUP marker, not an error
-        self.ins = img.insns(va, size)
+        self.given = ins is not None        # the instructions chosen by the caller (ehlift.py)
+        self.ins = list(ins) if self.given else img.insns(va, size)
         if not self.ins:
             raise Unsupported("no code")
-        self.ins = self._cut_padding(self.ins)
+        if not self.given:
+            self.ins = self._cut_padding(self.ins)
         late = os.environ.get("L2C_OWNENTRY", "1") != "0"
         if not late and any(i.mnemonic.startswith("j") and i.operands and i.operands[0].type == X.X86_OP_IMM and
                (i.operands[0].imm & 0xFFFFFFFF) == va for i in self.ins):
@@ -193,10 +195,11 @@ class Lifter:
         self.indexed = {}                  # frame offset of a register-indexed local array -> its scale
         self.switches = {}                 # jmp address -> dict(idx=reg, cases=[(value, target)], default, skip)
         self.find_switches()
-        self.read_past_data()
-        self.cut_tail()
+        if not self.given:
+            self.read_past_data()
+            self.cut_tail()
         e = self.ins[-1]
-        if e.mnemonic not in ("ret", "jmp", "call", "int3", "ud2", "hlt", "nop", "leave") and e.address + e.size < va + size and \
+        if not self.given and e.mnemonic not in ("ret", "jmp", "call", "int3", "ud2", "hlt", "nop", "leave") and e.address + e.size < va + size and \
                 e.mnemonic[0] != "j" and not img.insns(e.address + e.size, min(15, va + size - e.address - e.size)):
             # the code runs into bytes that do not decode (`lock mov cr0, eax`, __writecr8): the rest is not seen
             raise Unsupported("an instruction the disassembler does not know at %x" % (e.address + e.size))
@@ -231,6 +234,10 @@ class Lifter:
         # starts the catch block's own code (`catch (...) { return false; }`)
         self.resumes = set()
         self.try_esp = None                # esp at the first state store (a catch resumes with that frame)
+        self.start = (0, None)             # esp and ebp at the first instruction (ehlift.py: a handler has the frame's)
+        self.flow_end = set()              # instructions nothing runs after (a throw, a handler's end)
+        self.eh_into = set()               # those of them that go into another handler's code instead
+        self.eh_goto = {}                  # instruction index -> where a handler's `mov eax, L; ret` goes on
         self.eh_unsupported = None
         try:
             self.find_eh()
@@ -238,7 +245,7 @@ class Lifter:
             if not partial:
                 raise
             self.eh, self.eh_ins, self.eh_unsupported = None, set(), str(ex)   # lifted without its EH frame
-        if self.eh:
+        if self.eh and not self.given:
             for k, i in enumerate(self.ins):
                 if any(lo <= i.address < hi for lo, hi in getattr(self, "handler_spans", [])):
                     self.skip.add(k)
@@ -1318,8 +1325,11 @@ class Lifter:
             cats = []
             for c in range(self.dword(b + 12)):
                 e = self.dword(b + 16) + 16 * c       # HandlerType: adjectives, pType, dispCatchObj, handler
-                cats.append(dict(adj=self.dword(e), type=self.dword(e + 4), disp=self.dword(e + 8),
-                                 handler=self.catch_body(self.dword(e + 12), node + 12)))
+                try:
+                    hb = self.catch_body(self.dword(e + 12), node + 12)
+                except Unsupported:                   # (ehlift.py reads the handler's code; this is a summary)
+                    hb = dict(kind="code", reads=[])
+                cats.append(dict(adj=self.dword(e), type=self.dword(e + 4), disp=self.dword(e + 8), handler=hb))
             tries.append(dict(low=self.dword(b), high=self.dword(b + 4), catch_high=self.dword(b + 8), catches=cats))
         if tries:                                     # `mov [ebp-0x10], esp`: the esp a catch resumes with
             for k in range(kreg + 1, min(kreg + 10, len(ins))):
@@ -1333,7 +1343,11 @@ class Lifter:
         for st in range(maxs):
             to, a = self.dword(um + 8 * st), self.dword(um + 8 * st + 4)
             to = to - (1 << 32) if to & 0x80000000 else to
-            states.append(dict(to=to, **self.funclet(a, node + 12)))
+            try:
+                f_ = self.funclet(a, node + 12)
+            except Unsupported:
+                f_ = dict(kind="code", off=None)
+            states.append(dict(to=to, at=a or None, **f_))
         self.eh = dict(node=node, state=node + 8, states=states, ins=eh, tries=tries)
         self.eh_ins = eh
 
@@ -1449,6 +1463,8 @@ class Lifter:
                 if m == "jmp":
                     at = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == X.X86_OP_IMM else None
                     break
+                if m == "call" and i.operands[0].type == X.X86_OP_IMM and self.sets_ebp(i.operands[0].imm & 0xFFFFFFFF):
+                    break
                 if m == "push":
                     depth = depth + 4 if depth is not None else None
                 elif m == "pop":
@@ -1460,6 +1476,11 @@ class Lifter:
                     depth = depth - p if depth is not None and p is not None else None
         cache[va] = got
         return got
+
+    def sets_ebp(self, va):
+        """Is the function at va one of the runtime's prologs (__SEH_prolog, __EH_prolog), which make the caller's frame?"""
+        import ehtables
+        return ehtables.seh_prolog(self.img, va) or ehtables.eh_prolog(self.img, va) is not None
 
     def cut_out(self):
         """Why the row is no whole function, or None: it starts in the frame of the code before it, or a jump out of it
@@ -2416,9 +2437,9 @@ class Lifter:
     # ---- the CFG
     def blocks(self):
         addrs = [i.address for i in self.ins]
-        lead = {addrs[0]}
+        lead = {addrs[0]} | self.resumes
         for k, i in enumerate(self.ins):
-            if i.mnemonic.startswith("j") or i.mnemonic == "ret":
+            if i.mnemonic.startswith("j") or i.mnemonic == "ret" or k in self.flow_end:
                 if k + 1 < len(self.ins):
                     lead.add(addrs[k + 1])
                 op = i.operands[0] if i.operands else None
@@ -2440,7 +2461,7 @@ class Lifter:
             last = self.ins[b[-1]]
             m = last.mnemonic
             tgt = last.operands[0].imm if last.operands and last.operands[0].type == X.X86_OP_IMM else None
-            if m == "ret":
+            if m == "ret" or b[-1] in self.flow_end:
                 continue
             if last.address in self.switches:
                 sw = self.switches[last.address]
@@ -2625,6 +2646,8 @@ class Lifter:
             changed = False
             for bn in range(n):
                 inn = dict(IN[0]) if bn == 0 else {}
+                if bn and self.given and self.ins[self.bl[bn][0]].address in self.resumes:
+                    inn = {r: {("undef", r)} for r in IN[0]}      # (no register has a value where a handler goes on)
                 if bn != 0:
                     for p in preds[bn]:
                         for r, ds in (OUT[p] or {}).items():
@@ -3303,10 +3326,12 @@ class Lifter:
             here = [st["kind"] for st in self.eh["states"] if m and st.get("off") == -int(m.group(1))]
             if here and "local" not in here and any(x in ("slot", "delete", "pdelete") for x in here):
                 self.eh_slot_vals.setdefault(-int(m.group(1)), []).append(srcs[0])
+                self.lines.append("I %x OPASSIGN 0 0 | %s <- %s ; %seh=home" % (a, dsts[0], srcs[0], notes and notes + " "))
                 return
             ma = re.match(r"^_a(\d+):", dsts[0])
             if ma and any(st.get("off2") == int(ma.group(1)) or (st["kind"] == "pdelete" and st["off"] == int(
                     ma.group(1)) and srcs[0].startswith("t")) for st in self.eh["states"]):
+                self.lines.append("I %x OPASSIGN 0 0 | %s <- %s ; %seh=home" % (a, dsts[0], srcs[0], notes and notes + " "))
                 return                                # the placement address saved for the funclet
         if self.strict and op == "OPASSIGN" and self.dead_top is not None and dsts and srcs:
             m = re.match(r"^_l(\d+):([0-9a-f]+)$", dsts[0])
@@ -3601,18 +3626,18 @@ class Lifter:
                 self.fn_value = False
         if self.ret64:
             self.fn_value = True                       # edx:eax returned as one __int64 (find_i64)
-        esp, ebp = 0, None
-        fbp = None                                     # the frame's ebp (its delta from the entry esp)
+        esp, ebp = self.start
+        fbp = ebp                                      # the frame's ebp (its delta from the entry esp)
         pushes = []
         flags = None                                   # (operand a, operand b) of the last flag-setting instruction
         self.carry = None                              # what CF means now: (a, b, cc), `cmp a, b` -> a <u b
         self.bform = {}                                # name -> ("mask", c) for 0 / -1, ("bool", c) for 0 / 1
         ecx_set = False
         labels = {self.ins[b[0]].address for n, b in enumerate(self.bl) if n and
-                  any(n in s for s in self.succ.values())}
+                  any(n in s for s in self.succ.values())} | (self.resumes if self.given else set())
         out_at_ = {}                                   # block start -> the arguments pushed before the branch to it
         depth = {}                                     # block start -> esp delta on entry (propagated along edges)
-        depth[self.ins[0].address] = 0
+        depth[self.ins[0].address] = esp
         phi = self.phi_pushes()
         self.phi = phi
         self.flow_bad = []                             # what contradicts the stack depths / argument counts (lift2il.md)
@@ -3644,15 +3669,15 @@ class Lifter:
             a0 = self.ins[b[0]].address
             if bn:
                 pv = self.ins[self.bl[bn - 1][-1]]
-                if pv.mnemonic not in ("ret", "jmp"):
+                if pv.mnemonic not in ("ret", "jmp") and self.bl[bn - 1][-1] not in self.flow_end:
                     edge(a0, esp, b[0])
                 elif self.strict:                      # nothing falls in here: the arguments of the edge that jumps
                     _o, oa_, self.out_top, self.dead_top = pend_at.get(a0, (None, {}, None, None))
                     self.out_args = dict(oa_)
                 elif a0 in pend_at and pend_at[a0][0] != {o: v[0] for o, v in self.out_args.items()}:
                     self.flow_bad.append("arguments after a jump at %x" % a0)
-            if a0 in self.resumes and a0 not in depth:
-                esp = self.try_esp if self.try_esp is not None else esp
+            if a0 in self.resumes and (not any(bn in s_ for s_ in self.succ.values()) if self.given else a0 not in depth):
+                esp = self.try_esp if self.try_esp is not None and not self.given else esp
                 self.lines.append("I %x OPEHRESUME 0 0 | <-" % a0)
             # an argument pushed before a branch whose two sides each make the call (007106d0): the side the branch
             # jumps to has it too
@@ -3699,6 +3724,14 @@ class Lifter:
                     if k not in pro:                       # what ebp is here: the frame's, or a value of its own
                         ebp = fbp if fbp is None or self.frame_ebp(k) else None
                     self.at[k] = (esp, ebp)
+                    if k in self.eh_goto:              # a handler's end: the function goes on there, with its own esp
+                        self.lines.append("I %x OPGOTO 0 0 | <- s0:0 -> ; s0=L%x eh=%s" % (
+                            i.address, self.eh_goto[k], "into" if k in self.eh_into else "resume"))
+                        self.out_args, self.out_top = {}, None
+                        continue
+                    if self.given and k in self.eh_ins and i.op_str.endswith(", esp") and m == "mov" and "fs:" not in i.op_str:
+                        for r_ in self.resumes:        # `mov [ebp-0x10], esp`: the esp a handler goes on with
+                            depth.setdefault(r_, esp)
                     if k == b[0] or self.dead0 is not None and esp >= self.dead0:
                         self.dead0 = None
                     if self.regions:
@@ -5059,7 +5092,7 @@ class Lifter:
                 self.flow_bad.append("esp %d at the ret %x" % (esp, last.address))
             if last.mnemonic == "ret" and self.out_args:
                 self.flow_bad.append("arguments left at the ret %x" % last.address)
-            if last.mnemonic not in ("jmp", "ret") and bn + 1 < len(self.bl):
+            if last.mnemonic not in ("jmp", "ret") and bn + 1 < len(self.bl) and b[-1] not in self.flow_end:
                 depth.setdefault(self.ins[self.bl[bn + 1][0]].address, esp)
         self.lines += self.fpu_far
         # a bool function (Spore 00936380): every value ret writes al except `return f();` ones, which pass a bool
@@ -9338,13 +9371,34 @@ class Lifter:
 
 
 def run_checked(img, va, size, mask=None, partial=False, od=False):
-    """(a Lifter after run(), its IL). The plain walk, unless what it assumed of the stack contradicts itself
-    (flow_bad: two depths at one join, a return with bytes left, a callee that pops another count, an argument slot
-    nothing wrote): then the stricter walks, the first that agrees with itself."""
+    """(a Lifter after run(), its IL) for the function at va: all of it, also where the list's size ends it early, with
+    its exception handlers (ehlift.py). A row that is a part of another function raises ehlift.PartOf."""
+    import ehlift, ehtables
+    if partial or os.environ.get("L2C_EHLIFT", "1") != "1" or not hasattr(img, "is_code"):
+        return checked(lambda: Lifter(img, va, size, mask, partial=partial), od, partial)
+    if va in ehtables.index(img) or not ehtables.called(img, va) and ehtables.in_frame(img, va):
+        p = ehtables.part_of(img, va)
+        if p is not None and p != va:
+            raise ehlift.PartOf(p)
+    try:
+        return ehlift.run(img, va, size, mask, partial, od)
+    except Unsupported as ex:
+        if "a piece of a function" not in str(ex):
+            raise
+        p = ehtables.part_of(img, va)
+        if p is None or p == va:
+            raise
+        raise ehlift.PartOf(p)
+
+
+def checked(make, od=False, partial=False, values=True):
+    """(a Lifter after run(), its IL), the Lifter from make(). The plain walk, unless what it assumed of the stack
+    contradicts itself (flow_bad: two depths at one join, a return with bytes left, a callee that pops another count, an
+    argument slot nothing wrote): then the stricter walks, the first that agrees with itself."""
     region = False
 
     def walk1(strict, rv, force):
-        lf = Lifter(img, va, size, mask, partial=partial)
+        lf = make()
         lf.od_ret, lf.strict, lf.fpu_force = od, strict, force
         lf.od_region = region
         if rv:
@@ -9360,7 +9414,7 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
 
     def walk(strict):
         lf, il = walk1(strict, False, {})
-        if not od and lf.returns_object():
+        if not od and values and lf.returns_object():
             lf, il = walk1(strict, True, {})
         return lf, il
     err = None
@@ -9372,7 +9426,11 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if od and not partial and "of another shape" in str(ex) and os.environ.get("L2C_ODREGION", "1") == "1":
             region = True
             return walk(0)
-        why = None if od or partial else Lifter(img, va, size, mask, partial=True).cut_out()
+        if od or partial or not values:
+            why = None
+        else:
+            q = make()
+            why = Lifter(q.img, q.va, q.size, q.mask, partial=True).cut_out()
         if why:                                 # (what stopped the walk follows from that)
             raise Unsupported(why)
         if "argument slot" not in str(ex):
