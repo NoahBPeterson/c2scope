@@ -106,6 +106,8 @@ def written(case):
          "fld dword ptr [esp+4]|fadd st(0), st(0)|ret")
     case("al of a call read behind a lahf", call2, "push dword ptr [esp+8]|call @f|add esp, 4|movss xmm0, dword ptr @g|xorps xmm1, xmm1|ucomiss xmm0, xmm1|lahf|mov cl, al|test ah, 44h|jnp L1|xor cl, 1|L1:|movzx eax, cl|ret",
          "mov eax, [esp+4]|and eax, 1|ret")
+    case("two float compares through lahf, then al cleared", call2, "movss xmm1, dword ptr [esp+4]|xorps xmm0, xmm0|ucomiss xmm1, xmm0|lahf|test ah, 44h|jnp L1|movss xmm1, dword ptr [esp+8]|ucomiss xmm1, xmm0|lahf|test ah, 44h|"
+         "jnp L1|xor al, al|movzx eax, al|ret|L1:|mov eax, 5|ret")
     case("a float result in xmm0 read behind a branch", P(0) + "call @e|add esp, 4|" + R, "mov ecx, [esp+4]|call @f|test ecx, 1|je L1|cvttss2si eax, xmm0|ret|L1:|cvttss2si eax, xmm0|neg eax|ret",
          "movss xmm0, dword ptr @g|addss xmm0, xmm0|ret")
     case("a byte set, then doubled", "push esi|call @e|add esp, 4", "push esi|mov esi, [esp+8]|call dword ptr @pf|mov eax, [esi+4]|test eax, eax|setl cl|lea ecx, [ecx+ecx+2bh]|mov byte ptr [esi+192], cl|pop esi|ret",

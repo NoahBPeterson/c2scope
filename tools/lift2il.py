@@ -1087,6 +1087,8 @@ class Lifter:
         (`call valid; ..; ucomiss xmm2, xmm3; lahf; mov cl, al; test ah, 0x44`: the call's bool, Spore 005ab7a0)."""
         for i in self.ins[k + 1:k + 40]:
             rd, wr = i.regs_access()
+            if i.op_str == "al, al" and i.mnemonic in ("xor", "sub"):
+                return False
             if any(self.md.reg_name(o.reg) == "al" for o in i.operands if o.type == X.X86_OP_REG) and \
                     any(self.md.reg_name(x) == "al" for x in rd):
                 return True
