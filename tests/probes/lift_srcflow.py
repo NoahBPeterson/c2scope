@@ -77,3 +77,25 @@ check("srcflow.one_store", (_t.count("return"), _t.count("*(int*)((char*)(a4)) =
 _v = _dg.variants("int f(int n, int k)\n{\n    if (n >= k) {\n        if (n != k) goto L9;\n        goto L2;\n    }\n    L1:;\n    n = (int)(h(n));\n"
                   "    if (n < k) goto L1;\n    if (n != k) goto L9;\n    L2:;\n    g(n);\n    L9:;\n    return (int)(n);\n}")
 check("srcflow.same_test", (len(re.findall("n [=!]= k", _v[0][1])), _v[0][1].count("h(n)"), "while (0)" in _v[0][1]), (1, 1, False))
+
+# rejoin.py: jumps sent past tests whose answer c2 knew, back to where the paths met
+_v = _dg.variants("int f(int x)\n{\n    int r;\n    r = (int)(x >> 16);\n    if (r < (int)(-255)) {\n        r = (int)((int)(-255));\n    } else {\n"
+                  "        if (r >= (int)0) goto L1;\n    }\n    g(r);\n    return (int)(r);\n    L1:;\n    h(r);\n    return (int)(r);\n}")
+check("rejoin.hoist: `if (r < -255) r = -255; if (r < 0) ..`", "        r = (int)((int)(-255));\n    }\n    if (r < (int)0) {" in _v[0][1], True)
+_v = _dg.variants("int f(int n)\n{\n    int t1;\n    int t2;\n    t1 = (int)(*(int*)((char*)(g_100)));\n    if (n < (int)5) {\n        t2 = (int)(t1);\n"
+                  "        t1 = (int)(t1 + 4);\n        *(int*)((char*)(g_100)) = (int)(t1);\n        if (t2 == (int)0) goto L1;\n"
+                  "        *(int*)((char*)(t2)) = (int)(n);\n    } else {\n        g(n);\n    }\n    t1 = (int)(*(int*)((char*)(g_100)));\n    L1:;\n"
+                  "    h(t1);\n    return (int)(t1);\n}")
+check("rejoin.rejoin: past a load of what was just stored, no wrapper", (_v[0][0].startswith("src-met-"), "while (0)" in _v[0][1]), (True, False))
+import rejoin as _rj
+def _st(*lines, own=()):
+    s = _rj.State(set(own))
+    for l in lines:
+        s.assume(l[3:], True) if l.startswith("if ") else s.run(l)
+    return s
+check("rejoin.State: what is known and what is not", [
+    _st("if x <= 0").test("x > 0"), _st("if x <= 0").test("(unsigned int)x > (unsigned int)0"),
+    _st("n = 1;", "n = f();").test("n > 0"), _st("*(int*)(p) = 9;").test("*(int*)(p) == 9"),
+    _st("*(int*)(p) = 9;", "f();").test("*(int*)(p) == 9"), _st("*(int*)(p) = 9;", "*(int*)(q) = 8;").test("*(int*)(p) == 9"),
+    _st("v_l4 = 1;", "*(int*)(p) = 9;", own=["v_l4"]).test("v_l4 == 1"), _st("a[0] = 5;", "t = a[0];", "if t == 5", "a[0] = 6;").test("a[0] == 5"),
+    _st("if (float)(x) > (float)(1.0f)").test("!((float)(x) <= (float)(1.0f))")], [False, None, None, True, None, None, None, None, None])
