@@ -218,15 +218,15 @@ class MsvcPortabilityTests(unittest.TestCase):
         self.assertEqual(len(runs), 2)
 
     def _run_with(self, results, answers=True, tool="cl"):
-        """msvc.run with subprocess.run giving `results` ((rc, output) per compile) in turn, and the health check
+        """msvc.run with run_tree giving `results` ((rc, output) per compile) in turn, and the health check
         `answers`. -> (msvc.run's answer, the compiles run, ensure_wine's reset arguments)."""
         resets, runs = [], []
 
-        def fake_run(cmd, **kw):
+        def fake_run(cmd, env_, out, timeout):
             rc, text = results[len(runs)]
             runs.append(cmd)
-            kw["stdout"].write(text)
-            return mock.Mock(returncode=rc)
+            out.write(text)
+            return rc
 
         with mock.patch.object(msvc, "NATIVE", False), \
              mock.patch.object(msvc, "run_remote", return_value=None), \
@@ -235,7 +235,7 @@ class MsvcPortabilityTests(unittest.TestCase):
              mock.patch.object(msvc, "server_answers", return_value=answers) as health, \
              mock.patch.object(msvc, "tc", return_value=Path("cl.exe")), \
              mock.patch.object(msvc, "convert", side_effect=lambda a: a), \
-             mock.patch.object(subprocess, "run", side_effect=fake_run):
+             mock.patch.object(msvc, "run_tree", side_effect=fake_run):
             r = msvc.run(tool, ["/c", "x.c"], capture=True)
         self.health = health.call_count
         return r, len(runs), resets
