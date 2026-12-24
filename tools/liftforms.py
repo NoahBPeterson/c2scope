@@ -955,6 +955,8 @@ def why(r):
     m = r.get("refused") or r.get("error") or r.get("msg") or "; ".join(r.get("nj") or ())
     if v == "agrees" and r["ins_run"] < r["nins"]:
         return "agrees", "only %d of %d instructions ran" % (r["ins_run"], r["nins"])
+    if v == "agrees" and r.get("fpbr"):
+        return "agrees", "%d float branches not judged (operands a rounding apart)" % r["fpbr"]
     return v, re.sub(r"\b1000[0-9a-f]{4}\b", "X", m or "")
 
 

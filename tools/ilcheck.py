@@ -10,7 +10,7 @@ Verdicts: agrees, agrees in part (some runs could not be judged), wrong (kind, m
 refused (no IL). `ins_run` of `nins` instructions ran. What it cannot see: an argument missing from a call whose caller
 cleans the stack; code no run reached; anything the made-up states do not bring out. It is a test, not a proof.
 """
-import sys, json, re, struct, math, random, collections
+import sys, json, re, struct, math, random, collections, itertools
 from unicorn import *
 from unicorn.x86_const import *
 import os
@@ -37,10 +37,11 @@ def nan2(a,b):
     if a==a or b==b: return a if a!=a else b
     u,v=(struct.unpack('<Q',struct.pack('<d',z))[0] for z in(a,b)); m=(1<<52)-1
     return a if (u&m,-(u>>63))>=(v&m,-(v>>63)) else b
+TAME=1000      # states from this seed on: nearly every value a pointer, so that few accesses are wild
 def val(seed,*a):
     """a plausible dword: zero, small, a pointer, a float, noise"""
-    h=mix(seed,*a); k=h%100; r=h>>8; p=seed%4
-    t=((25,45,77,97),(8,20,87,98),(45,60,82,97),(15,30,52,96))[p]
+    h=mix(seed,*a); k=h%100; r=h>>8; p=seed%4 if seed<TAME else 4
+    t=((25,45,77,97),(8,20,87,98),(45,60,82,97),(15,30,52,96),(3,8,97,99))[p]
     if k<t[0]: return 0
     if k<t[1]: return (1+(r%6)) if r%3 else (-1-(r//3%200))&M32
     if k<t[2]: return 0x30000000+((r%0x4000000)&~3)
@@ -96,9 +97,9 @@ class Mem:
         if a>=0xffff0000 or ((a&0xfff)+len(b)>0x1000 and not FLO<=a<FHI): s.wild=True
         for k,x in enumerate(b):
             t=(a+k)&M32
-            if t<0x1000 or t>=0xfffff000: s.wild=True; continue       # (a store to the null page is dropped: a read back differs)
+            if t<0x1000 or t>=0xfffff000: s.wild=True
             s.w[t]=(x,s.g); s.dead.discard(t)
-            if not(FLO<=t<FHI) and t>=0x1000: s.log[t]=x
+            if not(FLO<=t<FHI): s.log[t]=x
         for k in range(len(b)):
             t=(a+k)&M32
             if flt: s.fl[t]=s.log.fl[t]=(a,len(b))
@@ -134,6 +135,7 @@ class IL:
             if l.startswith('L '): s.lab[int(l.split()[1],16)]=len(s.L)
             elif l.startswith('I '): s.L.append(parse(l))
         s.calls=collections.defaultdict(list); s.br={}; s.sw={}
+        s.locals={int(q) for l in o['il'] for q in re.findall(r'\b_l(\d+):',l)}
         # the copy constructors by-value arguments imply (bc / bw notes): the IL has no line for those calls
         s.bc={int(q.split('.')[1],16) for x in s.L if x['op']=='OPCALL' for k,q in x['n'].items() if re.match(r'b[cw]\d+$',k)}
         h=set(o.get('helpers',())); s.ftol={x['a'] for x in s.L if x['op']=='OPASSIGN' and x['a'] in h and x['d'][0].rsplit(':',1)[1]!='1008'}
@@ -164,7 +166,7 @@ class IL:
 class Run:
     throws=()
     link=None
-    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.inexact=False; s.cw=False; s.taken=0; s.at=0
+    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.dev=sysins.Model(seed); s.ev=[]; s.hit=set(); s.nar={}; s.inexact=False; s.stray=set(); s.cw=False; s.taken=0; s.at=0
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
         m=re.match(r'^_a(e..)$',n)
@@ -218,7 +220,10 @@ class Run:
         if a is None: raise NotJudged('place '+t)
         return a
     def src(s,t,x):
-        if t.startswith('['): return s.load(s.addr(t),t.rsplit(':',1)[1])
+        if t.startswith('['):
+            a=s.addr(t)
+            if FLO<=a<FHI and a not in s.m.w and ESP0-a not in s.il.locals: s.stray.add(a)
+            return s.load(a,t.rsplit(':',1)[1])
         n,ty=t.rsplit(':',1)
         if n=='fconst':
             for q in x['n'].values():
@@ -282,6 +287,7 @@ class Run:
         if f in F: return F[f](*map(float,a))
         if f=='iabs': return abs(sx(a[0],4))
         if f in('log','log10','atan','sinh','cosh','tanh','pow','fmod'):
+            if f=='fmod': SLACK[0]=max(SLACK[0],abs(a[0])*2.0**-50)
             try: r=getattr(math,f)(*map(float,a)); return r if f!='fmod' else r or 0.0      # (the emulator's fprem leaves +0 also of a negative value; a processor -0)
             except (ValueError,OverflowError): raise Stop()
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
@@ -376,6 +382,7 @@ class Run:
         if f in X:
             try: r=X[f](*map(float,a))
             except (ValueError,OverflowError): raise Stop()
+            if f in('fprem','fprem1'): SLACK[0]=max(SLACK[0],abs(a[0])*2.0**-50)
             if r!=r or f in('fprem','fprem1') and (a[1]==0 or abs(a[0]/a[1])>2.0**60): raise Stop()
             return r
         if f.startswith('mm_'):
@@ -557,7 +564,7 @@ def cleanups(o,img):
         b=img.mem[i[0]-img.base:i[0]-img.base+6]
         n=b[2] if b[:2]==b'\x83\xc4' and b[2]<0x80 else int.from_bytes(b[2:6],'little') if b[:2]==b'\x81\xc4' else \
           4 if b[0]==0x59 and k and I[k-1][2]=='call' else 0
-        if not n: continue
+        if not n or any(j[2]=='and' and img.mem[j[0]-img.base:j[0]-img.base+2]==b'\x83\xe4' for j in I[max(0,k-3):k]): continue      # (`and esp, -16; add esp, 4`: a prolog)
         for j in I[k+1:k+12]:
             if j[2] in('call','push') or j[2][0]=='j' and j[2]!='jmp': out[i[0]]=n; break
             if j[2] in('ret','jmp'): break
@@ -605,8 +612,8 @@ class Asm:
             b=(v&((1<<8*n)-1)).to_bytes(n,'little'); f=s.native is None and s.last in s.fpst
             if f: s.fpv.update(b[k:k+4] for k in range(0,n&~3,4))
             elif n==4 and b in s.fpv: f=True               # (a float the function computed, moved on by an integer mov)
-            w=s.m.wild; s.m.wr(a,b,f); s.asmw.add(a)
-            if s.img.mem[(s.last or s.lo)-s.img.base]==0x64: s.m.wild=w        # (fs:[0], the frame list: at 0 here, not a null pointer)
+            if s.native is None and s.img.mem[(s.last or s.lo)-s.img.base]==0x64: return      # (fs:[0], the frame list: the IL has states instead)
+            s.m.wr(a,b,f); s.asmw.add(a)
             if s.claimed: s.claimed.difference_update(range(a,a+n))
     def on_code(s,uc,a,n,u):
         if s.quiet: return
@@ -783,7 +790,7 @@ class Asm:
     def system(s,d):
         """a system instruction, by sysins.Model"""
         R=dict(REGS,esp=UC_X86_REG_ESP); u=s.uc
-        def wr(a,b): s.m.wr(a&M32,b); u.mem_write(a&M32,b)
+        def wr(a,b): s.m.wr(a&M32,b); s.fill(a&M32,b)
         for r in d['args']+d['outs']:
             if r[0] in('ea','m'):
                 for p in ((u.reg_read(R[r[1]]) if r[1] else 0)+(u.reg_read(R[r[2]])*r[3] if r[2] else 0)+r[4],): s.unmapped(u,0,p&M32,512,0,None)
@@ -892,13 +899,15 @@ def regs0(seed):
     d={k:mix(seed,n,77)&M32 for n,k in enumerate(REGS)}
     d['ecx']=0x38000000+(mix(seed,78)%0x100000&~3); return d
 # ------------------------------------------------------------------------------------------------ comparing
-TOL=float(os.environ.get('ILCHECK_FTOL','1e-4'))
+TOL=1e-5           # what is computed in one step here and in two there (a sine, then a float): more is another value
 NEAR=collections.Counter()
+SLACK=[0.0]        # an absolute error, of a run with a remainder: the emulator's fprem is x - trunc(x/y)*y in doubles, not exact
 def near(a,b):
+    """two floats a rounding apart, or two NaNs. Never for an integer or a pointer"""
     if a==b or (a!=a and b!=b): return True
     if a!=a or b!=b or math.isinf(a) or math.isinf(b): return False
     if os.environ.get('ILCHECK_NEAR'): NEAR['%s 1e%d'%(sys._getframe(1).f_code.co_name,math.ceil(math.log10(abs(a-b)/max(abs(a),abs(b)))))]+=1
-    return abs(a-b)<=TOL*max(abs(a),abs(b))
+    return abs(a-b)<=max(TOL*max(abs(a),abs(b)),SLACK[0])
 def close(a,b,inexact):
     """may two floats compare the other way for a rounding? Not when they are equal, or apart"""
     return a!=b and near(a,b) or a==b and inexact
@@ -909,9 +918,9 @@ def seg(A,B,mem,at):
     for a in sorted(bad):
         if a in A and a in B and a in A.fl:
             p,n=A.fl[a]
-            if n in(4,8) or n==10:
+            if n in(4,8):
                 x=[A.get(p+q) for q in range(n)]; y=[B.get(p+q) for q in range(n)]
-                if None not in x and None not in y and n!=10:
+                if None not in x and None not in y:
                     u,v=(struct.unpack('<f' if n==4 else '<d',bytes(z))[0] for z in (x,y))
                     if near(u,v): continue
         raise Wrong('store','at %x: %s'%(a,'the IL stores and the code does not' if a not in A else 'the code stores and the IL does not' if a not in B else 'another value'))
@@ -1005,7 +1014,8 @@ def check(o,asm,seeds=SEEDS):
     o['pop']=0; res=dict(va=o['va'],size=o['size'],nins=len(o['ins']),nil=len(il.L)); seen=set(); hit=set(); nj=collections.Counter(); ok=0; cov={}
     SWT.clear(); SWT.update(il.swc)
     o['pop']=o.get('retpop',0); wrong=None; nfp=0; dry=0; wild=0
-    for seed in range(1,seeds+1):
+    for seed in itertools.chain(range(1,seeds+1),range(TAME,TAME+8)):
+        if seed>=TAME and (wild<ok or not ok): break
         rng=random.Random(seed*7919); tab={}
         natural=seed<=3 and not il.sw; 
         def mk():
@@ -1027,7 +1037,7 @@ def check(o,asm,seeds=SEEDS):
                 if rec and f is not None: used.add((a,f))
                 return f
             return q
-        m1=Mem(asm.img,seed); m2=Mem(asm.img,seed); ea=ei=None; da=di=False; FP.clear()
+        m1=Mem(asm.img,seed); m2=Mem(asm.img,seed); ea=ei=r=None; da=di=False; SLACK[0]=0.0; FP.clear()
         try:
             try: asm.run(o,il,seed,wrap(mk(),True),m1); da=True
             except Stop: pass
@@ -1043,18 +1053,21 @@ def check(o,asm,seeds=SEEDS):
             if err and (len(r.ev)<len(ea) or da): raise err
             hit|=r.hit; seen|=asm.seen; ok+=1; nfp+=len(FP); wild+=m1.wild or m2.wild
         except Wrong as e:
-            wrong=(e.kind,e.msg+(' WILD' if m1.wild or m2.wild else ''),seed); break
+            if r and not natural and any(a in m1.w for a in r.stray):
+                # a branch the plan forced took a loop off the end of a local array, into a variable the IL has in a temporary
+                nj['a local array read outside its bounds']+=1; continue
+            wrong=(e.kind,e.msg+(' (wild)' if m1.wild or m2.wild else ''),seed); break
         except NotJudged as e: nj[re.sub(r'[0-9a-f]{6,8}','X',str(e))]+=1
         except (RecursionError,struct.error,OverflowError,KeyError,TypeError,ValueError,ZeroDivisionError,UcError) as e:
             import traceback
             tb=traceback.extract_tb(e.__traceback__)[-1]; nj['checker: %s line %d %s'%(type(e).__name__,tb.lineno,str(e)[:40])]+=1
         n0=len(cov); cov.update({u:1 for u in used}); dry=dry+1 if len(cov)==n0 else 0
-        if dry>=7 and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])): break
+        if dry>=7 and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])) and wild<ok: break
     res.update(runs=ok,wild=wild,ins_run=len(seen),il_run=len(hit),hits=sorted(hit),fpbr=nfp)
     if nj: res['nj']=dict(nj)
     if NEAR: res['near']=dict(NEAR); NEAR.clear()
     if wrong: res.update(verdict='wrong',kind=wrong[0],msg=wrong[1],seed=wrong[2])
-    elif ok and ok>=sum(nj.values()): res['verdict']='agrees'
+    elif ok and ok>=sum(nj.values()): res['verdict']='agrees' if wild<ok else 'agrees, wild only'
     elif ok: res['verdict']='agrees in part'
     else: res['verdict']='not judged'
     return res

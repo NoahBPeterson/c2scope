@@ -25,11 +25,12 @@ FPOP = {"fstp", "fistp", "fisttp", "faddp", "fmulp", "fsubp", "fsubrp", "fdivp",
 FPUSH = {"fld", "fld1", "fldz", "fldpi", "fldl2e", "fldl2t", "fldlg2", "fldln2", "fild", "fbld", "fptan", "fxtract", "fsincos"}
 LOST = "lost"                                               # esp was moved by something not known (__chkstk, _alloca)
 MOST = 6000                                                 # instructions of one function
+ASM = {"fxam", "stmxcsr", "fnstenv", "fldenv", "fnsave", "frstor"}      # the runtime library's hand-written math
 UNKNOWN = {"pop": None, "mod": frozenset(("eax", "ecx", "edx")), "words": frozenset(), "regs": frozenset(), "fp": None}
 
 
 def plus(esp, n):
-    return esp + n if type(esp) is int else esp
+    return esp + ((n + 0x80000000 & 0xFFFFFFFF) - 0x80000000) if type(esp) is int else esp
 
 
 def jump_table(img, i, lo, hi):
@@ -131,6 +132,8 @@ class Facts:
                 if q != o:
                     at[t] = q
                     todo.append(t)
+        if any(self.code[a].mnemonic in ASM for a in at if a in self.code):
+            words, regs = set(), set()                       # (its helpers serve one and two operands: which is data)
         if len(dump) > 4:                                    # (__report_gsfailure writes every register down: no arguments)
             regs -= dump
         if bad or not pops:
@@ -161,10 +164,12 @@ class Facts:
 
         def slot(o):
             """a memory operand's offset from the entry's esp"""
+            if o.type != X.X86_OP_MEM:
+                return None
             if o.mem.index or o.mem.segment and name(o.mem.segment) == "fs":
                 return None
             b = {"esp": esp, "ebp": ebp}.get(name(o.mem.base)) if o.mem.base else None
-            return b + o.mem.disp if type(b) is int else None
+            return plus(b, o.mem.disp) if type(b) is int else None
         # what it reads and writes
         rd, wt = ({WIDE.get(name(x)) for x in z} - {None} for z in i.regs_access())
         if m in ("test", "cmp"):
@@ -185,6 +190,8 @@ class Facts:
                 rd, wt = set(), set()
         if m == "push" and reg(ops[0]):
             rd = set()
+        if m == "mov" and reg(ops[1]) in ("ebx", "esi", "edi") and slot(ops[0]) is not None:
+            rd -= {reg(ops[1])}                              # (saved by a mov into the frame)
         if m not in ("call",):
             regs |= {r for r in rd if r not in mod and r != "ebp"}
         for o in ops:
@@ -193,7 +200,8 @@ class Facts:
             q, size = slot(o), max(o.size, 1)
             if q is None or q < 4:
                 continue
-            ws = set(range((q - 4) // 4, (q - 4 + size - 1) // 4 + 1))
+            ws = set(range((q - 4) // 4, (q - 4 + size - 1) // 4 + 1)) if q % 4 == 0 else {(q - 4) // 4}
+            #    (the runtime library takes a double's top 16 bits with `mov eax, [ebp+0xe]`: two bytes too many)
             if o.access & 1 or m in ("fld", "fild", "push", "call", "jmp", "cmp", "test") or m[0] == "f" and m not in ("fst", "fstp", "fist", "fistp", "fisttp", "fnstcw", "fnstsw"):
                 words |= ws - wr
             elif size >= 4:
