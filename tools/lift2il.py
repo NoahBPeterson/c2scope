@@ -18,7 +18,8 @@ The pipeline (docs/c2/lift2il.md):
 Globals and callees are named by address (`?g_<va>@@3HA`, `?FUN_<va>@@YAXXZ`): token class F, as real IL's named
 globals are. Types: 1004 for registers; memory by operand size (1 -> 2001, 2 -> 2002, 4 -> 1004, 8 -> 1008).
 """
-import argparse, collections, json, os, re, sys
+import argparse, collections, json, os, sys
+import textre as re
 from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))

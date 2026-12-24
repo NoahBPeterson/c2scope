@@ -14,7 +14,7 @@ one (work/ilcheck issues.py, "lifted IL has an extra copy", "MSVC IL has a copy 
              the copy and the second test are the source's, cl drops the test only after the IL we compare
 Each only where nothing between can change what is read again (inplace._blocks).
 """
-import re
+import textre as re
 
 import inplace
 
@@ -27,12 +27,13 @@ PURE = re.compile(r"^[\w\s()+\-*|^<>~]*$")
 
 def _assigns(ls, name):
     """Lines that write variable `name` (its definitions, compound assignments, increments)."""
-    return [q for q, x in enumerate(ls) if re.match(r"^\s+%s\s*(?:[-+*/|&^%%]|<<|>>)?= (?!=)" % re.escape(name), x)
-            or re.search(r"(?:\+\+|--)\s*%s\b|\b%s\s*(?:\+\+|--)" % (name, name), x)]
+    return [q for q, x in enumerate(ls) if name in x and (
+        re.match(r"^\s+%s\s*(?:[-+*/|&^%%]|<<|>>)?= (?!=)" % re.escape(name), x)
+        or re.search(r"(?:\+\+|--)\s*%s\b|\b%s\s*(?:\+\+|--)" % (name, name), x))]
 
 
 def _taken(ls, name):
-    return any(re.search(r"&\s*\(*\s*%s\b" % re.escape(name), x) and not re.search(r"&&\s*\(*\s*%s\b" % name, x)
+    return any(name in x and re.search(r"&\s*\(*\s*%s\b" % re.escape(name), x) and not re.search(r"&&\s*\(*\s*%s\b" % name, x)
                for x in ls)
 
 
@@ -59,7 +60,7 @@ def recompute(text, diff=False):
         bare = re.sub(r"\((?:unsigned |signed )?(?:int|char|short)\)", "", e)
         if not _pure(e) or not re.search(r"[-+*|^]|<<|>>", bare) or (diff and not re.search(r"\w\s*\)*\s-\s", bare)):
             continue
-        dl = [q for q, x in enumerate(ls) if DECL.match(x) and DECL.match(x).group(1) == t]
+        dl = [q for q, x in enumerate(ls) if t in x and DECL.match(x) and DECL.match(x).group(1) == t]
         if len(dl) != 1 or not re.match(r"^\s+int %s;$" % t, ls[dl[0]]):
             continue
         if _assigns(ls, t) != [k] or _taken(ls, t):
@@ -240,7 +241,7 @@ def nestcall(text):
             if occ.get(t) != 3 or not foldtmp.calls(e) or not re.match(r"^\((?:unsigned )?int\)", e) or \
                     re.search(r"\b(?:float|double)\b", e):
                 continue
-            dl = [q for q, x in enumerate(ls) if DECL.match(x) and DECL.match(x).group(1) == t]
+            dl = [q for q, x in enumerate(ls) if t in x and DECL.match(x) and DECL.match(x).group(1) == t]
             if len(dl) != 1 or not re.match(r"^\s+int %s;$" % t, ls[dl[0]]):
                 continue
             j = k + 1

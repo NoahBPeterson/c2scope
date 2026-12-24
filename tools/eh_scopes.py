@@ -12,7 +12,7 @@ is not recovered: only code, order and scope.
     scopes(lf, em, va, params, typed, head, body) -> the C++ unit (raises Unsupported)
 """
 import os
-import re
+import textre as re
 
 TOK = re.compile(r"\bt\d+\b")
 DECL = re.compile(r"^    ((?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128)\*?) "

@@ -13,13 +13,15 @@ il2c.Emitter writes the body; this module supplies what il2c otherwise reads fro
     `__stdcall` with `ret N`, else `__cdecl`; int when some ret returns eax, else void.
 il2c.py itself is not changed.
 """
-import collections, json, os, re, struct, sys, time
+import collections, json, os, struct, sys, time
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import il2c
 import lift2il
+import textmemo
 import degoto
 import nullout
 import foldtmp
@@ -3613,6 +3615,7 @@ def _od_unit(img, va, size, mask, flags, partial, od):
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit0, then (an /O2 unit) every reading again with its single-use temporaries written at
     their use (foldtmp), as variants a caller that compiles them (lbench) tries after the plain ones."""
+    textmemo.begin(va)
     if _FOLDING[0] or partial or od or (flags and "/Od" in flags.split()):
         if not _FOLDING[0]:
             _T0[0] = 0.0

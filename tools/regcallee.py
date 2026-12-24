@@ -6,7 +6,7 @@ the callee itself, lifted, into the unit as a static function, so cl makes the s
 same registers (Spore 00805290: `mov edi, [esp+8]; push K; call 8051b0`, 8051b0(p, K) with p in edi). Without this the
 argument was dropped. L2C_REGCALLEE=0 turns it off."""
 import os
-import re
+import textre as re
 
 REGS = ("eax", "ebx", "esi", "edi")
 _TAKES, _SRC = {}, {}

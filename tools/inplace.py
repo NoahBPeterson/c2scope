@@ -11,7 +11,7 @@ variable vs read in place", "MSVC IL has a copy the lifted IL lacks"):
 Both only where nothing between can change the location: no call, no store through a pointer, no write of a variable
 the address is made from.
 """
-import re
+import textre as re
 
 DEF = re.compile(r"^(\s+)(t\d+) = (.+);$")
 DECL = re.compile(r"^\s+(?:unsigned |signed )?(?:int|char|short|bool) (t\d+);$")
@@ -105,7 +105,7 @@ def _in_place1(text, nested=False):
         a = _load(e)
         if a is None or t in a:
             continue
-        decl = [q for q, x in enumerate(ls) if DECL.match(x) and DECL.match(x).group(1) == t]
+        decl = [q for q, x in enumerate(ls) if t in x and DECL.match(x) and DECL.match(x).group(1) == t]
         if len(decl) != 1:
             continue
         names = set(TOK.findall(a))

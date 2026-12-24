@@ -11,7 +11,8 @@ reads it, when that statement follows in the same block and nothing between them
   what = "call"  only a call's result, into an `if` / `switch` / `return` / `while` right after it
   what = "all"   loads and arithmetic too (no floats: a named float has its own rounding)
 """
-import collections, re
+import collections
+import textre as re
 
 TOK = re.compile(r"\b(?:t\d+|v_l\w+|a\d+|self|this)\b")
 DECL = re.compile(r"^(\s+)(int|unsigned int|unsigned char|unsigned short|char|short|bool|float|double|__int64) (t\d+);$")
@@ -140,14 +141,10 @@ def _pass(lines, what):
         lines = ternary(lines)
     lines = sink(lines)
     decl = {}
-    scopes = {}
     for k, l in enumerate(lines):
         m = DECL.match(l)
         if m:
             decl.setdefault(m.group(3), []).append((k, m.group(2)))
-    for t, ks in decl.items():
-        if len(ks) == 1:
-            scopes[t] = _scope(lines, ks[0][0])
     occ = collections.Counter()
     for l in lines:
         occ.update(re.findall(r"\bt\d+\b", l))
@@ -157,9 +154,9 @@ def _pass(lines, what):
         if not m or k in dead:
             continue
         ind, t, e = m.groups()
-        if t not in scopes or occ[t] != 3:          # declaration, definition, one use
+        if occ[t] != 3 or len(decl.get(t, ())) != 1:         # declaration, definition, one use
             continue
-        a, b = scopes[t]
+        a, b = _scope(lines, decl[t][0][0])
         if not a < k < b or ("%s" % t) in re.findall(r"\bt\d+\b", e):
             continue
         ty = decl[t][0][1]
@@ -259,8 +256,6 @@ def _pass(lines, what):
         dead.add(k)
         dead.add(decl[t][0][0])
         changed = True
-        for x in re.findall(r"\bt\d+\b", e):
-            pass
     if not changed:
         return None
     return [re.sub(r"\(\((\([^()]*\))\)\)", r"(\1)", l) for k, l in enumerate(lines) if k not in dead]

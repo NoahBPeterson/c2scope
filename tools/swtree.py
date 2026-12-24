@@ -5,7 +5,8 @@ jg RIGHT; je CASE_P`, a leaf an ascending chain of `cmp x, K; je` or of `sub x, 
 way out is the one default. An if chain compares x with each value (no sub, no jg), so a tree or a sub chain is a switch.
 run(il, lf, chains=True) also takes a plain ascending chain of three or more `cmp x, K; je`, which an `||` gives too.
 """
-import collections, os, re
+import collections, os
+import textre as re
 
 import lift2il
 

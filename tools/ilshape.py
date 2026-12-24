@@ -14,7 +14,7 @@ Variants that can lose, added last (shapes): guards (`if (c) {S} return k;` as `
 boolret (an int function whose returns are bytes and 0 / 1 values as bool), ifelse (`t = a; if (c) t = b;` as two
 arms), retswap (`if (c) return a; return b;` the other way round).
 """
-import re
+import textre as re
 
 _DECL = re.compile(r"^\s+float (t\d+|v_\w+|x\d+);$", re.M)
 _PARAM = re.compile(r"\bfloat (a\d+|p\d+)\b")

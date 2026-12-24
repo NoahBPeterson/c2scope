@@ -11,7 +11,7 @@ JSON line per function: the rules that fired and the first version before and af
 """
 import json
 import os
-import re
+import textre as re
 
 
 # off unless asked for (L2C_FP_<NAME>=1): nest lost 9 first matches on the small benchmark for 1; framepad moved no

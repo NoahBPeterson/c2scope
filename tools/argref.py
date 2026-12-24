@@ -9,7 +9,7 @@ definition back into the call. The object of a direct member call likewise: `mov
 push edx; call`, where written in the call it is `mov ecx, [esi+0x40]; push ecx; lea ecx, ..` (00b0bb50).
 
 sites(lf) reads the calls that show it from the machine code; rewrite(text, lf) writes those calls so."""
-import re
+import textre as re
 import capstone.x86 as X
 from unsched import _kept
 

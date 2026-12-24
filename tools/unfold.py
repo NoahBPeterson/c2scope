@@ -3,7 +3,7 @@
 `T* p = &v[i]; p->a .. p->b` gives `[base + i*S + a]` for the uses c2 folds the sum into and `lea r, [base + i*S]` for
 the rest; a lift of that computes the pointer late and the first accesses without it. Here the pointer is computed first
 and every access goes through it (Spore 006ffbd0, 009941e0)."""
-import re
+import textre as re
 
 _SCALED = re.compile(r"^( +)(t\d+) = \(int\)\((\w+) \* \(int\)([248])\);$")
 _SUM = re.compile(r"^( +)(t\d+) = \(int\)\((?:(.+) \+ (t\d+)|(t\d+) \+ (.+))\);$")

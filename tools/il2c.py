@@ -17,7 +17,8 @@ to the parameter's type, member calls qualified (`((C*)p)->C::m(..)`: a direct c
 Not yet written (the function is reported `unsupported`): indirect calls, intrinsics, struct copies, EH state,
 address-taken locals of unknown type, string literals, x87 parity branches.
 """
-import argparse, collections, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, collections, json, os, shutil, subprocess, sys, tempfile
+import textre as re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 UNDNAME = next((p for p in ("/opt/homebrew/opt/llvm/bin/llvm-undname", shutil.which("llvm-undname") or "")

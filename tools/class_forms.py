@@ -14,7 +14,7 @@ swaps the two registers, written as an inline member function on the subobject i
 
     methods(text, va) -> the unit with those statements as __forceinline members of stand-in classes, or None
 """
-import re
+import textre as re
 
 from eh_scopes import ind, segments, units
 

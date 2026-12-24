@@ -13,7 +13,8 @@ od_variants: /Od. cl keeps every jump and every temporary there, so the machine 
   foldt      a temporary the code has no slot for              its expression where it is used (004f7a70)
   fieldrun   neighbours copied one after another               one structure copied (004f7a70)
 """
-import os, re
+import os
+import textre as re
 import degoto
 from degoto import N, negate, walk_nodes, children
 from branchform import Unit

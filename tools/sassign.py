@@ -1,5 +1,5 @@
 """sassign.py: structure assignments, where the code reads a field a second time or fills a local from a pointer."""
-import re
+import textre as re
 E_=r'\(char\*\)(\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))(?: \+ (\d+))?'
 ST=re.compile(r'^( +)\*\((int|float)\*\)\(%s\) = \((?:int|float)\)\((.*)\);$'%E_)
 LD=re.compile(r'^\(*(?:\((?:int|float)\)\(?)*\*\((volatile )?(int|float)\*\)\(%s\)\)*$'%E_)

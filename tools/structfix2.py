@@ -26,7 +26,7 @@ of solved Spore functions (2026-12-17, cl 15.00 /O2); each rule names the functi
   ones64    `and esi, edx; cmp esi, -1` on two words side by side: a 64-bit value that is not ~0     00a85090
 """
 import os
-import re
+import textre as re
 
 import callfold
 from structfix import DEF, _drop_decl, _fn, _ind

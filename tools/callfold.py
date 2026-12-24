@@ -11,7 +11,7 @@ rightmost argument, and `t = f(..); t->m()` and `f(..)->m()` when m has no stack
 assigned once and read once, in the statement right after (same block), as the operand of that statement's outer
 call. (`g(f(), x)` with x pushed before f is lift2il's nested call: il2c_lift.nest_calls.)
 """
-import re
+import textre as re
 
 DECL = re.compile(r"^\s+(?:int|unsigned int|short|unsigned short|char|unsigned char|bool) (t\d+);$")
 DEF = re.compile(r"^(\s+)(t\d+) = (.+);$")

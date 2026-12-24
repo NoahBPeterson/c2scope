@@ -39,18 +39,22 @@ Each rule below undoes one of these on the goto-free text, as a tree of statemen
 
 Every function takes the unit's text and returns a new text, or None when it changes nothing.
 """
-import copy, os, re
+import copy, os
+import textre as re
 
 import degoto
+import textmemo
 from degoto import N, children, walk_nodes, falls, negate
 from whileloop import _norm
 
 CALL = re.compile(r"\bFUN_[0-9a-f]{8}\(|->s\d+\(|->f\d*\(|\b_Interlocked|\bmem(?:cpy|set|move)\(|\)\)\(|__asm|\bnew\b|\bdelete\b")
 ASG = re.compile(r"^(t\d+) = (.*);$")
 VAR = re.compile(r"\bt\d+\b")
+_DECLT = re.compile(r"^\s+[\w ]+ (t\d+);$")
 CAST = r"(?:unsigned int|unsigned char|unsigned short|int|char|short|bool)"
 
 
+@textmemo.memo
 def core(e):
     """e without its outer casts and parentheses."""
     e = e.strip()
@@ -67,10 +71,27 @@ def core(e):
         e = x
 
 
+_READ = textmemo.table()          # text -> what Unit reads of it, or its Fail
+
+
 class Unit:
     """The lifted function's body as a tree, its declarations apart."""
 
     def __init__(self, text):
+        got = _READ.get(text)
+        if got is None:
+            try:
+                self._read(text)
+                got = (self.head, self.sig, self.tail, self.decls, self.body)
+            except degoto.Fail as ex:
+                got = ex
+            _READ[text] = got
+        if isinstance(got, degoto.Fail):
+            raise got.with_traceback(None)
+        self.head, self.sig, self.tail = got[:3]           # (every rule changes a tree of its own)
+        self.decls, self.body = list(got[3]), degoto.clone_list(got[4])
+
+    def _read(self, text):
         m = None
         for m in re.finditer(r"(?m)^(?P<sig>[^\n;]*\bFUN_[0-9a-f]{8}\([^;\n]*\))\n\{\n", text):
             pass
@@ -88,8 +109,7 @@ class Unit:
     def text(self):
         out = "\n".join(degoto.emit(self.body))
         used = set(VAR.findall(out))
-        decls = [d for d in self.decls if not re.match(r"^\s+[\w ]+ (t\d+);$", d) or
-                 re.match(r"^\s+[\w ]+ (t\d+);$", d).group(1) in used]
+        decls = [d for d in self.decls if not (m := _DECLT.match(d)) or m.group(1) in used]
         return self.head + self.sig + "\n{\n" + "\n".join(decls + [out]) + self.tail
 
     def type(self, t):
@@ -1727,6 +1747,8 @@ RULES = [("+zsplit", _tree(zerosplit)), ("+keepadd", _tree(keepadd)), ("+postinc
          ("+unreduce+sparam", lambda t: sparam(_tree(unreduce)(t) or t)), ("+join", joinslots),
          ("+sentinel-flip", _tree(lambda u: sentinel(u, True), retarm)), ("+u64", u64),
          ("+u64+slotblock", lambda t: _tree(slotblock)(u64(t)))]
+# (a text goes through a rule once: ALL and ALLE below start with the same rules, and so do the single ones)
+RULES = [(tag, textmemo.memo(fn)) for tag, fn in RULES]
 # rules that go together: each applied to what the one before left
 ALL = ["+u64", "+flagchar", "+paramslot", "+partint", "+accum", "+altaddr", "+bytelocal", "+bytes", "+signbit", "+bitfield",
        "+callargs", "+zsplit", "+postinc", "+keepadd", "+nullarm", "+headdup", "+calldup", "+unwrap", "+cmpcalls",
