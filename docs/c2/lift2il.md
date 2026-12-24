@@ -1301,7 +1301,7 @@ read left a value when the code after it takes more than was there. Where the tw
 - An x87 value still in memory (`fld [m]`, not used yet) is read before a store that may change it: any store through a
   pointer or to a writable global can (`L2C_X87PIN=2`: only a store of a float type).
 - A status word or `lahf` that stands in eax at a `ret` is no result.
-- 80-bit values in memory (`fld xword ptr`) are refused: no type of cl's holds one.
+- 80-bit values in memory: a load (`fld xword ptr`) is a helper call on its three words; a store is refused, as no type of cl's holds one.
 - `float` or `double`: without `/fp:fast`, cl 14.00 and later round what a float function returns (`fstp dword; fld
   dword`). A function that returns a calculation without that is a `double` one, and so is the result in its callers.
   With `/fp:fast`, and on 13.10, the code does not tell.
