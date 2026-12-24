@@ -1861,8 +1861,11 @@ class Lifter:
 
     @staticmethod
     def room_push(ins, n):
-        """Is the push at n only room for a float argument (`push ecx; fstp dword ptr [esp]`)?"""
+        """Is the push at n only room for a float argument (`push ecx; fstp dword ptr [esp]`), or for an object built
+        through a pointer to it (`push ecx; mov [ebp-8], esp`)?"""
         for x in ins[n + 1:n + 4]:
+            if x.mnemonic == "mov" and x.op_str.endswith(", esp"):
+                return True
             if x.mnemonic in ("fstp", "movss") and x.op_str.split(", ")[0] == "dword ptr [esp]":
                 return True
             if x.mnemonic in ("push", "pop", "call", "ret") or x.mnemonic[0] == "j" or "ecx" in x.op_str:
