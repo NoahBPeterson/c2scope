@@ -68,7 +68,9 @@ class Facts:
 
     def _of(self, va, deep):
         """-> (facts, the depth of the outermost function being read that they depend on). A cycle of calls is read again
-        from its outermost function until nothing changes; what its members are is kept only then."""
+        from its outermost function until nothing changes; what its members are is kept only then. Which registers a call
+        in the cycle reads counts once it is settled which ones it changes: a register read behind the call (`call self;
+        inc eax`) looks like an argument as long as the call seems to leave it alone."""
         if va in self.done:
             return self.done[va], deep
         if va in self.busy:
@@ -84,7 +86,8 @@ class Facts:
             got, low = self.walk(va, deep)
             if low < deep or va not in self.met or got == self.guess.get(va):
                 break
-            self.guess[va] = got
+            same = got["mod"] == self.guess.get(va, {}).get("mod")
+            self.guess[va] = got if same else dict(got, regs=frozenset())
             for q in self.open[first:]:
                 del self.part[q]
             del self.open[first:]
