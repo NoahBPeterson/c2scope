@@ -3879,6 +3879,16 @@ def reg_words(img, lf, va):
     return tuple(x for x in REG_ORDER if x in r)
 
 
+def still_there(lf, at, r):
+    """What register r holds at the call at `at` when the IL does not say: the value the function was entered with, where
+    nothing before changes it (the callee takes over an argument of its caller's), else nobody knows"""
+    for i in lf.ins:
+        if i.address < at and (i.mnemonic == "call" and r in ("eax", "ecx", "edx") or i.mnemonic not in ("push", "pop", "call") and
+                               any(lift2il.full(i.reg_name(x)) == r for x in i.regs_access()[1])):
+            return "0:1004"
+    return "_this:1004" if r == "ecx" else "_a%s:1004" % r
+
+
 def own_calls(lf, img, il):
     """(the IL with each call of such a function in that order, {callee: its registers})"""
     out, own = [], {}
@@ -3892,7 +3902,7 @@ def own_calls(lf, img, il):
             if any(x and x not in REG_ORDER for x in at):
                 raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(x for x in at if x)))
             has = {x: a for x, a in zip(at, args) if x}
-            new = [has.get(x, "0:1004") for x in regs] + [a for x, a in zip(at, args) if not x]
+            new = [has.get(x) or still_there(lf, int(m[1], 16), x) for x in regs] + [a for x, a in zip(at, args) if not x]
             by, notes = len(regs) - len(has), []
             for n in m[5].replace(";", " ").split():
                 b = re.match(r"^(b[a-z])(\d+)=(.*)$", n)
@@ -4061,7 +4071,9 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
     mine = reg_words(img, lf, va)
     used = {rs[0] for t, rs in lf.entry_web_regs.items() if len(rs) == 1 and rs[0] in REG_ORDER and any(
         re.search(r"\b(%s|_a%s):" % (t, rs[0]), l) for l in lf.eh_il)}
-    if used - set(mine):                             # (`push ebx; call f`: an argument callregs takes for a saved register)
+    used |= {x for x in REG_ORDER if x not in ("ecx", "edx") and any(re.search(r"\b_a%s:" % x, l) for l in lf.eh_il)}
+    if used - set(mine) or mine and "ecx" not in mine and any(re.search(r"\b_this:", l) for l in lf.eh_il):
+        # (`push ebx; call f`: an argument callregs takes for a saved register)
         mine = tuple(x for x in REG_ORDER if x in used or x in mine or x in ("ecx", "edx") and any(
             ("_this:" if x == "ecx" else "_aedx:") in l for l in lf.eh_il))
     w = ehwrite.Writer(lf, img, va, params, emitter)
@@ -4584,7 +4596,19 @@ def taken(img, va, sure=True):
         return frozenset(), frozenset(), None
     r = callregs.entry_reads(img, va)
     if not sure:
-        return r if f.get("lost") else r & (f["regs"] | {"eax", "ebx", "esi", "edi"}), f["words"], f["pop"]
+        if f.get("lost"):
+            return r, f["words"], f["pop"]
+        have = f["regs"] | {"eax", "ebx", "esi", "edi"}
+        cache = img.__dict__.setdefault("_taken_on", {})
+        if r - have and va not in cache:                 # (ecx, edx: handed on to a callee that takes them)
+            cache[va] = set()
+            for i in img.insns(va, 0x400):
+                t = callregs._target(i) if i.mnemonic in ("call", "jmp") else None
+                if t is not None and t != va:
+                    cache[va] |= taken(img, t, False)[0]
+                if i.mnemonic in ("call", "ret", "int3") or i.mnemonic == "jmp":
+                    break                                # (the first call: a later one's ecx is not this function's)
+        return r & (have | cache.get(va, set())), f["words"], f["pop"]
     return r & f["regs"], f["words"], f["pop"]
 
 
