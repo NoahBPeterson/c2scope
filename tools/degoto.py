@@ -1523,6 +1523,9 @@ def r_loopexit(t, opts):
         if n.kind == "do" and any(x.kind == "continue" and not any(q[0].kind in ("while", "for", "do") for q in pp)
                                   for _l, _i, x, pp in walk_nodes(n.body)):
             continue
+        if any(x.kind == "break" and not any(q[0].kind in ("while", "for", "do", "switch") for q in pp)
+               for _l, _i, x, pp in walk_nodes(n.body)):
+            continue                                   # (M runs behind that way out too)
         ex = N("if", cond=negate(n.cond), then=M + [N("break")], els=None)
         body = n.body + [ex] if n.kind == "do" else [ex] + n.body
         lst[i:j] = [N("for", text=";;", body=body)]

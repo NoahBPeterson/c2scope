@@ -32,7 +32,11 @@ def slots(t, v, refs=True, garb=True):
         if not isst:
             if not refs or not before: continue
             s=adr.sub('',lines[C]); both=bool(use.search(s))
-            later=[k for k in range(C+1,end) if use.search(adr.sub('',lines[k]))]
+            if both and re.search(r"\(t\d+ = ",lines[C]) and adr.search(lines[C]).start()<min(u.start() for u in use.finditer(lines[C]) if lines[C][:u.start()].rstrip('(')[-1:]!='&'):
+                both=seq=True                                 # (`c || (t = f(&a), !(a->x))`: read after the call that fills it)
+            else: seq=False
+            if seq: both=False
+            later=[C] if seq else [k for k in range(C+1,end) if use.search(adr.sub('',lines[k]))]
             prev=re.match(r"^\s+(t\d+) = \(int\)\(\(int\)\(%s\)\);$"%a,lines[C-1]) if C else None
             if both or prev and re.search(r"\b%s\b"%prev.group(1),lines[C]) and len(before)>1:
                 if not garb: continue

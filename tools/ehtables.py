@@ -459,7 +459,7 @@ def no_return(img, t, deep=4):
     if L.throws(t):
         c[t, deep] = True
         return True
-    seen, todo, thrown = set(), [t], False
+    seen, todo = set(), [t]
     while todo:
         a = todo.pop()
         going = a not in seen
@@ -480,11 +480,11 @@ def no_return(img, t, deep=4):
                     todo.append(to)
                     going = m != "jmp"
                 elif m == "call" and to is not None and deep and no_return(img, to, deep - 1):
-                    going, thrown = False, True
+                    going = False
                 if not going:
                     break
-    c[t, deep] = thrown
-    return thrown
+    c[t, deep] = True                                     # (no way out at all: throws, and loops without an end)
+    return True
 
 
 # ---- the function list ------------------------------------------------------------------------------------------------

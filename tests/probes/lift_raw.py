@@ -48,7 +48,8 @@ _t = _raw(10, _1000="57 8b7c2408 e9f6000000", _1100="8b4c240c 5f c3")
 check("lift2il: .. a target that takes the frame over is the function's own code", _t, ["OPASSIGN t1001:1004 <- _a4:1004", "OPGOTO  <- s0:0 -> ; s0=L1100",
                                                                                    "OPASSIGN t1002:1004 <- _a8:1004", "OPRET  <- "])
 # fld xword [esp+4]; ret
-check("lift2il: an 80-bit x87 value in memory is refused", _raw(5, _1000="db6c2404 c3"), "refused: an 80-bit x87 value in memory (fld)")
+check("lift2il: an 80-bit x87 value in memory is read through a helper, its three words", _raw(5, _1000="db6c2404 c3"),
+      ["OPCALL t1:5008 <- ?__lift_x87load80@@YAXXZ:1004 _a4:2004 _a8:2004 _a12:2002 ; s0=?__lift_x87load80@@YAXXZ", "OPRET  <- t1:5008"])
 # fild dword [esp+4]; fmul dword [esp+8]; jmp __ftol2 (push ebp; mov ebp, esp; sub esp, 0x20; and esp, -16; fld st0; fst [esp+18]; fistp qword [esp+10]; ..)
 _t = _raw(13, _1000="db442404 d84c2408 e9f3000000", _1100="55 8bec 83ec20 83e4f0 d9c0 d9542418 df7c2410 df6c2410 8b542418 8b442410 85c0 743c dee9 85d2 791e c9 c3")
 check("lift2il: a tail jump to _ftol returns the int", _t[-1] if isinstance(_t, list) else _t, "OPRET  <- t3:1004")
@@ -76,3 +77,9 @@ import ehtables as _et
 _im = _Raw(**{"_%x" % (0x1100 + 0x20 * n): "e81b000000 cc" for n in range(7)}, _11e0="be00190000 cc", _1900="63736de0")
 check("ehtables: whether a function comes back does not depend on what was asked before",
       [_et.no_return(_im, 0x1100), _et.no_return(_im, 0x11c0), _et.no_return(_im, 0x1140)], [False, True, True])
+# push esi; push 1; push 2; call 1100; push eax; call [1800]; push 1; push 2; push 3; call [1804]; pop esi; ret: 24 bytes in two calls
+# 1100: mov eax, 9; ret: what is pushed ahead of it is the next call's
+_lf = _l2.Lifter(_Raw(_1000="56 6a01 6a02 e8f6000000 50 ff1500180000 6a01 6a02 6a03 ff1504180000 5e c3", _1100="b809000000 c3"), 0x1000, 0x1f)
+_lf.od_ret, _lf.strict, _lf.balanced = False, 1, True
+_lf.run()
+check("callpops: arguments pushed ahead of a call that takes none are the next call's", [_lf.balance[k] for k in sorted(_lf.balance)], [12, 12])

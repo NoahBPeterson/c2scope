@@ -28,22 +28,6 @@ def table_first(rhs, t):
     return any(m.end() <= at for m in re.finditer(r"->s\d+\(|->\*", rhs))
 
 
-_DECLARES = re.compile(r"^\s*\w+ (\w+);$")
-
-
-def _words(lines):
-    """{word: how often it stands in the lines, those that declare it (`int t5;`) apart}."""
-    out = collections.Counter()
-    for l in lines:
-        ws = _WORDS.findall(l)
-        d = _DECLARES.match(l)
-        out.update(ws if d is None else [w for w in ws if w != d.group(1)])
-    return out
-
-
-_WORDS = re.compile(r"\w+")
-
-
 @textmemo.memo
 def sink(text, most=3, only=None, plain=False, calls=False):
     """only: fold just that temp; plain: also adjacent folds with nothing between (foldtmp's own case); calls: only

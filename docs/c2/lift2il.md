@@ -1093,6 +1093,49 @@ Known limits: a class caught by value is moved to its place in the frame as byte
 one that keeps its own address is wrong there; a caught template class has no C++ (its IL is right); `_set_se_translator`
 and exceptions of the processor are not run.
 
+## C++ that behaves the same, for any function (`il2c_lift.runnable`, `tools/liftrun.py`)
+
+`il2c_lift.unit` looks for the source's shape and refuses what it finds none for. `il2c_lift.runnable` refuses only what
+C++ cannot say. It gives one of two forms, and the text's first line says which:
+
+- **source**: `unit`'s text.
+- **general**: the IL written down as it is by `ehwrite.py`. It has `goto`s, the frame is one array of bytes at the
+  original's offsets (`fr` stands for the frame's base), and x87 temporaries are doubles. It matches nothing, but it is
+  more often right than the source form.
+
+The general form comes first for a function with handlers and for one whose own or whose callees' arguments are in
+registers no C++ convention uses; the source form comes first for all others.
+
+```
+il2c_lift.py run CORPUS.jsonl VA [--form general]
+il2c_lift.py lift GAME.exe VA --size N --c2 15.00 --runs [--form general]     # no corpus needed
+```
+
+**Registers no declaration can name** (cl gives a `static` its own convention). The function is written `FUNr_<va>`, with
+those registers as its first parameters in the order eax, ecx, edx, ebx, esi, edi, ebp, then its stack words. Every lifted
+caller calls it so: the lifted sides agree with each other, not with the binary's code.
+
+**Arguments built through esp** (`push ecx; mov ecx, esp; call copy_constructor; call f`): the slot below the frame has a
+name of its own in the array, the constructor gets its address, and the call passes what is in it by then.
+
+**The test.** `liftrun.py CORPUS.jsonl --va VA,.. | --vas FILE [--form source|general|both] [--jobs N] [--out DIR]` lifts,
+compiles with the row's own flags (several files in one cl process, `clbatch.py`) and runs both codes in unicorn from the
+same made-up states. It compares calls, arguments, what pointers to locals point to, stores and results. Without `--form` it judges the first form,
+and the other one for the functions where the first does not agree. DIR/out.jsonl has one verdict a function; each version's
+source is beside it. Needs a Python with unicorn (`uv sync --extra liftcheck`, or `LIFTCHECK_PYTHON`).
+
+| verdict | meaning |
+|---|---|
+| agrees | no run differs; `ins_run` of `nins` instructions were run |
+| agrees in part | the same, but the runs that got to something the judge does not run were left out |
+| wrong | a run differs: `kind`, `msg`, and the state (`seed`, `ov`) that shows it |
+| wrong after null | only after both sides read through a null pointer |
+| not judged | the reason is in `nj`: a `static`, whose registers cl chooses, or something the judge cannot run |
+| refused / cl error | no C++, or cl rejects it: `msg` |
+
+A difference is put down to rounding only where the original differs from itself, at that place or before it, when its
+floating instructions round another way.
+
 ## Every way of passing values (`tools/liftcalls.py`)
 
 A caller and its callee, both small, for each way cl passes values between functions. Most are written with cl's inline
@@ -1111,7 +1154,7 @@ liftcalls.py list                       # the groups
 In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
 So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
 
-877 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+897 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
 of cl's own choice, xmm registers too; argument areas; function pointers and tables; thunks, adjustors and tail calls;
 calls after a branch; registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. All
 the pairs are right but 5, which are known not to pass; the list `KNOWN` in the tool gives the reason for each:
@@ -1127,7 +1170,7 @@ choice, switches that read an argument in some cases only, results through wrapp
 the default flags, with `/fp:fast`, and on 13.10 and 15.00; at `/O1` one is refused (known, in `liftcalls_cl.py`). `--flags` compiles
 them otherwise.
 
-Through C++, 1,738 of the 1,817 functions are right, 73 have no C++ and 6 are known (`KNOWN_CPP`: the refused cases above,
+Through C++, 1,965 of the 2,050 functions are right, 77 have no C++ and 8 are known (`KNOWN_CPP`: the refused cases above,
 and an `__int64` shifted by 64 or more, for which C++ has no answer). "No C++" is the writer's answer when
 
 - the function takes values in registers no declaration can name. Where it is static in the original, cl chooses the same
@@ -1213,12 +1256,18 @@ What it refuses, on purpose:
 
 When no way agrees with itself the function is refused; `L2C_FLOWBAD=1` gives the best IL anyway. Pops that the code
 leaves open (`push b; push a; call [m1]; push eax; call [m2]`: 8 and 4 bytes, or 4 and 8) stay a guess: the last
-pushes go to the first call that can take them.
+pushes go to the first call that can take them. What is pushed ahead of a call that takes none of it is the next call's
+(`push b; push a; call getter; push eax; call [m]`: 12 bytes).
 
 **An argument is what its slot held at the call.** A slot written after the push is followed: through esp, through a copy of
 esp (`mov eax, esp; mov byte [eax], 1`), and a push kept over one call and written over for the next. An argument that is
 read from a frame place written before the call goes into a temporary first. A push of a register that holds nothing (ecx
-behind a call) is room for an object, when the slot's address is taken right after it.
+behind a call) is room for an object, when the slot's address is taken right after it. A `push ecx` of the caller's value is
+room only in a function that gives the room back in front of a `ret`; elsewhere it is an argument.
+
+**A value that nothing sets.** IL that reads a temporary no line writes, or passes an argument slot no line stores to, is
+refused with `a value that nothing sets (tN at ADDR)`. It is a misread, or assembly. A value that only some of the paths
+set is not found this way.
 
 **A jump out of the function while its frame still stands** is a call that never comes back (`noreturn=1`), if the target
 pops nothing and reads no argument. Any other one is refused.
@@ -1252,7 +1301,7 @@ read left a value when the code after it takes more than was there. Where the tw
 - An x87 value still in memory (`fld [m]`, not used yet) is read before a store that may change it: any store through a
   pointer or to a writable global can (`L2C_X87PIN=2`: only a store of a float type).
 - A status word or `lahf` that stands in eax at a `ret` is no result.
-- 80-bit values in memory (`fld xword ptr`) are refused: no type of cl's holds one.
+- 80-bit values in memory: a load (`fld xword ptr`) is a helper call on its three words; a store is refused, as no type of cl's holds one.
 - `float` or `double`: without `/fp:fast`, cl 14.00 and later round what a float function returns (`fstp dword; fld
   dword`). A function that returns a calculation without that is a `double` one, and so is the result in its callers.
   With `/fp:fast`, and on 13.10, the code does not tell.
@@ -1319,6 +1368,8 @@ Not supported: vector arguments, 3DNow!, SSE3 and SSSE3.
   integer, as the helper gives it.
 - A NaN made from a NaN keeps its bits, as the processor has it. The remainder 0 of `fprem` is +0, as the emulator leaves
   it; a processor gives -0 for a negative dividend.
+- An integer cut from a float so large or so close to a whole number that rounding decides it is not judged. Nor are the
+  bits of a NaN that one side has quieted, or a switch reached past its range check in a run that forces branches.
 - A 64-bit shift by 64 or more gives what the CRT's helpers give.
 - The CRT's math helpers are computed and not run. A domain error ends that run.
 - `ILCHECK_SEEDS=N`: how many made-up states are tried.

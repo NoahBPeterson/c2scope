@@ -152,15 +152,36 @@ def _room_back(code):
     return not rets
 
 
+def _reaches_call(code, a):
+    """Can the dword pushed at a still lie there at a call? Not when a pop takes it first (`push ecx; ..; cpuid; ..; pop ecx`
+    around inline assembly), nor in a function that saves ecx itself and calls nothing (__chkstk)."""
+    seen, todo = set(), [(n, 0) for n in code[a][1]]
+    while todo:
+        n, d = todo.pop()
+        if (n, d) in seen or n not in code or len(seen) > 4000:
+            continue
+        seen.add((n, d))
+        i, nx, _far = code[n]
+        if i.mnemonic == "call" or i.mnemonic == "jmp" and not nx:
+            return True
+        if i.mnemonic == "pop":
+            if not d:
+                continue
+            d -= 1
+        d += i.mnemonic == "push"
+        todo += [(x, d) for x in nx]
+    return False
+
+
 def _ecx_passed(code, va):
     """The places of `push ecx` that push ecx's value: behind the function's first branch or call (in front of it one makes
     room for a local, unless nothing gives that back: `mov eax, [edi]; push 2; push ecx; mov ecx, edi; call [eax+48]; ret`,
-    Spore 00e4efb0), with nothing stored to that dword before the next call (`push ecx; fstp dword ptr [esp]`)."""
+    Spore 00e4efb0; not behind a `sub esp`, which made all of it), with nothing stored to that dword before the next call (`push ecx; fstp dword ptr [esp]`)."""
     first, a = set(), va
     while a in code and a not in first:
         first.add(a)
         i, nx, _far = code[a]
-        a = nx[0] if len(nx) == 1 and i.mnemonic != "call" else None
+        a = nx[0] if len(nx) == 1 and i.mnemonic != "call" and not (i.mnemonic == "sub" and i.op_str.startswith("esp, ")) else None
     out = set()
     if any(code[a][0].mnemonic == "push" and code[a][0].op_str == "ecx" for a in first) and not _room_back(code):
         first = set()
@@ -173,7 +194,7 @@ def _ecx_passed(code, va):
                     break
                 room = room or j[0].op_str.endswith(", esp") or bool(re.match(r"\w+ ptr \[esp\]", j[0].op_str)) and j[0].mnemonic not in ("cmp", "test", "fld")
                 n = j[1][0] if j[1] else None
-            if not room:
+            if not room and _reaches_call(code, a):
                 out.add(a)
     return out
 
@@ -284,6 +305,35 @@ def _entry_read(img, va, r):
     return False
 
 
+def entry_to_pointer(img, va, r):
+    """Does r as the caller left it reach a call or a tail jump through a register or a field, in the function at va or in one
+    it calls: a function that may read it (`mov eax, [esp+4]; call eax`)? A switch's jump is none, nor `call [import]`."""
+    seen, level = {va}, [va]
+    for _n in range(16):
+        below = []
+        for a in level:
+            code, own = _entry_own(img, a)
+            done, todo = set(), [a]
+            while todo:
+                x = todo.pop()
+                if x in done or x not in own:
+                    continue
+                done.add(x)
+                i, nx = code[x][0], code[x][1]
+                if (i.mnemonic == "call" or i.mnemonic == "jmp" and not nx) and i.operands and (
+                        i.operands[0].type == 1 or i.operands[0].type == 3 and i.operands[0].mem.base):
+                    return True
+                if own[x][2] is not None:
+                    below.append(own[x][2])
+                if (r, "l") not in own[x][1]:
+                    todo += nx
+        level = [t for t in dict.fromkeys(below) if t not in seen]
+        seen.update(level)
+        if not level or len(seen) > 400:
+            break
+    return bool(level)
+
+
 def _entry_walk(img, va, r):
     """(is r read in the function's own code before it is written, the functions called with it still there)"""
     cache = img.__dict__.setdefault("_entry_walk", {})
@@ -342,6 +392,10 @@ def _entry_own(img, va):
         if i.mnemonic == "call":
             W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
             t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
+            if t is not None and hasattr(img, "is_code"):
+                import ehtables
+                if ehtables.runtime_prolog(img, t):           # (__SEH_prolog and its like change eax alone)
+                    W, t = W - {(r, h) for r in ("ecx", "edx") for h in "lh"}, None
         own[a] = R, W, t if t != va else None                 # (a recursive call adds nothing)
     for a in _kept_at_entry(code, own, va):
         own[a] = frozenset(), own[a][1], own[a][2]
