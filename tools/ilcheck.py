@@ -437,7 +437,7 @@ class Run:
         if f in F: return F[f](*map(float,a))
         if f=='iabs': return abs(sx(a[0],4))
         if f in('log','log10','atan','sinh','cosh','tanh','pow','fmod'):
-            if f=='fmod': SLACK[0]=max(SLACK[0],abs(a[0])*2.0**-50)
+            if f=='fmod': remainder(a)
             try: r=getattr(math,f)(*map(float,a)); return r if f!='fmod' else r or 0.0      # (the emulator's fprem leaves +0 also of a negative value; a processor -0)
             except (ValueError,OverflowError): raise Stop()
         if f in('memcpy',): apart(a[0],a[1],s.lim(a[2])); m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
@@ -537,8 +537,8 @@ class Run:
         if f in X:
             try: r=X[f](*map(float,a))
             except (ValueError,OverflowError): raise Stop()
-            if f in('fprem','fprem1'): SLACK[0]=max(SLACK[0],abs(a[0])*2.0**-50)
-            if r!=r or f in('fprem','fprem1') and (a[1]==0 or abs(a[0]/a[1])>2.0**60): raise Stop()
+            if f in('fprem','fprem1'): remainder(a)
+            if r!=r: raise Stop()
             return r
         if f.startswith('mm_'):
             U=lambda b:struct.unpack('<4f',b); P=lambda z:struct.pack('<4f',*[f32(q) for q in z])
@@ -1085,6 +1085,8 @@ class Asm:
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
                 rg=il.regargs.get(key,()); fk=[mem.fl.get(sp+4*k) if sp+4*k in mem.fl else None for k in range(w)]
                 ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(XREG[q]).to_bytes(16,'little') if q[:3]=='xmm' else '-' if q in('ecx','edx') and i and len(i)>4 and i[4] and len(i[4])>5 and q not in i[4][5] else uc.reg_read(REGS[q]) if q else None) for q in rg]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)],{q-sp:z for q,z in mem.built.items() if sp<=q<sp+4*w},[f is not None and f[1]>=4 for f in fk]))
+                for q,z in zip(sorted(q for q in mem.built if sp<=q<sp+4*w),sorted((y for y in x['n'] if re.match(r'b[cw]\d+$',y)),key=lambda y:int(y[2:]))):
+                    mem.dead.update(range(q,q+int(x['n'][z].split('.')[0])))      # (what its constructor made up: no old frame address in it)
                 for q in [q for q in mem.built if q<sp+4*w]:
                     z=mem.built.pop(q)
                     if q<sp or not any(y.startswith(('bc','bw')) for y in x['n']): raise Wrong('call','the IL has no call at %x (to %x)'%(z[2],z[0]))
@@ -1297,6 +1299,12 @@ def apart(d,s,n):
     """a copy between made-up pointers that overlap: `rep movs` and a struct assignment (or memcpy) then differ, and no
     program does it. The run says nothing"""
     if 0<(d-s&M32)<n or 0<(s-d&M32)<n: raise Stop()
+def remainder(a):
+    """x mod y by the emulator is off by up to x * 2^-50. Where that is no longer small beside y, the remainder is noise (and
+    more so divided by y again, a value brought into a range): the run says nothing"""
+    x,y=abs(float(a[0])),abs(float(a[1]))
+    if not y or x*2.0**-50>TOL*y: raise Stop()
+    SLACK[0]=max(SLACK[0],x*2.0**-50)
 def near(a,b):
     """two floats a rounding apart, or two NaNs. Never for an integer or a pointer"""
     if a==b or (a!=a and b!=b): return True

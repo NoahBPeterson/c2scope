@@ -2481,7 +2481,9 @@ class Lifter:
                     return min(over, P)
                 if whole and not reads:
                     return 0
-                if N is None and this:                   # a method pops its own: the cleanup is a later cdecl call's
+                if N is None and this and not (op.type == X.X86_OP_IMM and reads and
+                                               self.callee_ecx(op.imm & 0xFFFFFFFF) is False):
+                    # a method pops its own: the cleanup is a later cdecl call's
                     return max(0, P - over)
                 return P
             elif m == "call":
@@ -2965,6 +2967,14 @@ class Lifter:
             elif self.od_ret and self.ins[d[0]].mnemonic in ("and", "or", "xor", "sub", "shr", "shl", "sar") and \
                     d[0] + 2 < k and self.ins[d[0] + 1].mnemonic.startswith("j"):
                 return False                 # `and ecx, 1; je L` (a bit test at /Od): ecx is the test's value, no `this`
+        op = self.ins[k].operands[0] if self.ins[k].operands else None
+        if not self.od_ret and op is not None and op.type == X.X86_OP_IMM and hasattr(self.img, "insns") and \
+                all(isinstance(d[0], int) and any(q != k for q in self.readers((d[0], "ecx"))) for d in defs):
+            # `mov ecx, 400h; cmp eax, ecx; ..; call _errno`: read for something else, and nothing the callee calls reads it
+            t = op.imm & 0xFFFFFFFF
+            import callregs
+            if self.callee_ecx(t) is None and not callregs._entry_read(self.img, t, "ecx"):
+                return False
         return True
 
     def pop_cleans(self, q):
@@ -6461,6 +6471,9 @@ class Lifter:
                 return tok
             for q in range(j - 1, blk[0] - 1, -1):
                 x = self.ins[q]
+                if x.mnemonic[0] == "f" and x.operands and x.operands[-1].type == X.X86_OP_MEM and \
+                        x.mnemonic.startswith(("fst", "fist")):
+                    break                                       # (capstone gives `fstp m` one operand: any x87 store ends it)
                 if x.mnemonic == "movss" and x.operands[0].type == X.X86_OP_MEM and x.operands[1].type == X.X86_OP_REG \
                         and q in self.at and self.opnd(q, x.operands[0], *self.at[q]) == tok:
                     return self.opnd(q, x.operands[1], *self.at[q])
@@ -10801,12 +10814,52 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if bad and not partial and os.environ.get("L2C_FLOWBAD") != "1":
             raise Unsupported("the stack does not add up (%s)" % bad[0] if "flags" not in bad[0]
                               else bad[0])
+        if not partial:
+            no = unset(got[1])
+            if no:
+                raise Unsupported("a value that nothing sets (%s at %s)" % no)
+            i = frame_moved(got[0].ins)
+            if i is not None:
+                raise Unsupported("hand-written assembly (another function's frame pointer is loaded at %x)" % i.address)
         return got
     except Unsupported as ex:
         why = None if partial or str(ex).startswith(("EH", "part of", "a piece", "hand-written")) else assembly(img, va, size)
         if why:
             raise Unsupported("hand-written assembly (%s): %s" % (why, ex))
         raise
+
+
+TEMP = re.compile(r"\bt\d+(?=:)")
+
+
+def unset(il):
+    """(a temporary the IL reads and no line writes, the address of the first read), or None. `push ebp` of the frame
+    pointer as an argument reads one: assembly that hands its frame to another function (_global_unwind2)."""
+    if isinstance(il, str):
+        il = il.splitlines()
+    read, wrote = {}, set()
+    for x in il:
+        if not x.startswith("I ") or "<-" not in x:
+            continue
+        head, _, body = x.partition(" |")
+        d, _, u = body.partition(" ; ")[0].partition("<-")
+        for t in TEMP.findall(d):
+            if "[" in d:
+                read.setdefault(t, head.split()[1])         # (a store's address; the value of `t1:1004` is a write)
+            else:
+                wrote.add(t)
+        for t in TEMP.findall(u):
+            read.setdefault(t, head.split()[1])
+    return next(((t, a) for t, a in read.items() if t not in wrote), None)
+
+
+def frame_moved(ins):
+    """The instruction that loads ebp from the frame ebp itself stands for (`push ebp; mov ebp, esp; ..; mov ebp, [ebp-4]`:
+    the runtime calling a handler in another function's frame), or None. In an aligned frame ebp is free for values."""
+    if len(ins) < 3 or ins[0].op_str != "ebp" or ins[1].op_str != "ebp, esp" or \
+            any(i.mnemonic == "and" and i.op_str.startswith("esp, ") for i in ins[2:12]):
+        return None
+    return next((i for i in ins[2:] if i.mnemonic == "mov" and i.op_str.startswith("ebp, dword ptr [ebp")), None)
 
 
 def checked_whole(img, va, size, mask=None, partial=False, od=False):

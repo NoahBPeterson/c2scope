@@ -445,17 +445,19 @@ def _returned(code, a):
     return sorted(set(out))
 
 
-def no_return(img, t, depth=0):
-    """Does the function at t never come back: every way through it ends in a throw (std::vector's _Xlen)?"""
+def no_return(img, t, deep=4):
+    """Does the function at t never come back: every way through it ends in a throw (std::vector's _Xlen)? Calls are
+    followed `deep` levels down; an answer is kept with its level, so that it is not the answer to another question
+    (a function first met four calls down was taken to return, and so for every function lifted after that one)."""
     c = img.__dict__.setdefault("_eh_noret", {})
-    if t in c:
-        return c[t]
-    c[t] = False                                          # (recursion: it may)
+    if (t, deep) in c:
+        return c[t, deep]
+    c[t, deep] = False
     if not img.is_code(t):
         return False
     L = _tools(img)
     if L.throws(t):
-        c[t] = True
+        c[t, deep] = True
         return True
     seen, todo, thrown = set(), [t], False
     while todo:
@@ -477,11 +479,11 @@ def no_return(img, t, depth=0):
                 if m[0] == "j":
                     todo.append(to)
                     going = m != "jmp"
-                elif m == "call" and to is not None and depth < 4 and no_return(img, to, depth + 1):
+                elif m == "call" and to is not None and deep and no_return(img, to, deep - 1):
                     going, thrown = False, True
                 if not going:
                     break
-    c[t] = thrown
+    c[t, deep] = thrown
     return thrown
 
 

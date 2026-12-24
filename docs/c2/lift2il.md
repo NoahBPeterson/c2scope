@@ -721,7 +721,7 @@ liftcalls.py list                       # the groups
 In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
 So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
 
-876 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+877 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
 of cl's own choice, xmm registers too; argument areas; function pointers and tables; thunks, adjustors and tail calls;
 calls after a branch; registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. All
 the pairs are right but 5, which are known not to pass; the list `KNOWN` in the tool gives the reason for each:

@@ -58,3 +58,21 @@ check("lift2il: a tail jump to _ftol returns the int", _t[-1] if isinstance(_t, 
 _t = _raw(0x26, _1000="83ec10 c7042407000000 8b442414 6a00 50 50 50 e8e8000000 8bd0 83c410 8b0424 03c2 83c410 c3",
           _1100="56 8b742408 6a05 6a03 ff1500180000 8b4c2418 50 ff1504180000 03c6 5e c3")
 check("lift2il: a callee that may read four or five arguments gets what its caller takes off", len([x for x in _t if x.startswith("OPARG")]), 4)
+# push esi; mov esi, [esp+8]; mov ecx, [esi]; mov eax, [esi+4]; push eax; push ecx; push 77; call 1100; push 5; push 9; call 1200; add esp, 20; ..
+# 1100: mov ecx, [esp+4]; push ecx; call [1800]; int3: never seen to return, so nothing says how much it pops; it does not read ecx
+_lf = _l2.Lifter(_Raw(_1000="56 8b742408 8b0e 8b4604 50 51 6a4d e8ed000000 6a05 6a09 e8e4010000 83c414 5e c3",
+                      _1100="8b4c2404 51 ff1500180000 cc", _1200="8b442404 2b442408 c3"), 0x1000, 0x21)
+_lf.od_ret, _lf.strict = False, 1                       # (the walk that asks each callee; the plain one answers right here)
+check("lift2il: arguments taken off with the next call's belong to the first call, which reads its own",
+      [i for i, x in enumerate(x for x in _lf.run() if " OPARG " in x or " OPCALL " in x) if " OPCALL " in x], [3, 6])
+# push ebp; mov ebp, esp; push ebx; push esi; push edi; push ebp; push 0; push 0; push 1180; push [ebp+8]; call 1100; pop ebp; ..
+check("lift2il: assembly that passes its frame pointer on is refused", _raw(0x20, _1000="55 8bec 53 56 57 55 6a00 6a00 6880110000 ff7508 e8e8000000 5d 5f 5e 5b 8be5 5d c3",
+      _1100="c21000"), "refused: a value that nothing sets (t1001 at 1006)")
+# push ebp; mov ebp, esp; push ecx; mov eax, [ebp+8]; mov [ebp-4], eax; mov ebp, [ebp-4]; mov eax, [ebp]; leave; ret
+_t = _raw(0x12, _1000="55 8bec 51 8b4508 8945fc 8b6dfc 8b4500 c9 c3")
+check("lift2il: assembly that loads another function's frame pointer is refused", isinstance(_t, str), True)
+# eight functions, each the call of the next, the last a throw (it copies a record that begins with 0xE06D7363)
+import ehtables as _et
+_im = _Raw(**{"_%x" % (0x1100 + 0x20 * n): "e81b000000 cc" for n in range(7)}, _11e0="be00190000 cc", _1900="63736de0")
+check("ehtables: whether a function comes back does not depend on what was asked before",
+      [_et.no_return(_im, 0x1100), _et.no_return(_im, 0x11c0), _et.no_return(_im, 0x1140)], [False, True, True])

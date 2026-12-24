@@ -402,6 +402,8 @@ def build_cases():
                 case("%s xmm,m32" % op, "%s xmm0, dword ptr [edx+16]" % op, s, z)
             for op in "minss maxss".split():
                 case("%s xmm,m32 (a parameter)" % op, "%s xmm0, dword ptr [esp+8]" % op, s, z)
+            case("maxss, minss of a parameter an x87 store wrote last", "movss dword ptr [esp+8], xmm0|fld dword ptr [edx+20]|fstp dword ptr [esp+8]|"
+                 "xorps xmm0, xmm0|maxss xmm0, dword ptr [esp+8]|minss xmm0, dword ptr [edx+16]", s, z)
             case("cvtss2si r32,xmm", "cvtss2si eax, xmm1|mov [edx+32], eax", s, "")
             case("cvtss2si r32,m32", "cvtss2si eax, dword ptr [edx+16]|mov [edx+32], eax", s, "")
             case("cvtss2si r32,m32 (a parameter)", "cvtss2si eax, dword ptr [esp+8]|mov [edx+32], eax", s, "")

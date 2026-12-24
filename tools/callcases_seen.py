@@ -46,6 +46,9 @@ def written(case):
     case("eax saved and given back at the entry, then a call", call2, "push ebp|mov ebp, esp|sub esp, 8|push ebx|push esi|push eax|push ebx|push ecx|push edx|xor eax, eax|mov ecx, 7|lea eax, [eax+ecx*2]|mov [ebp-4], eax|pop edx|pop ecx|pop ebx|pop eax|"
          "mov eax, [ebp+8]|xor bl, bl|test eax, 1|je L1|lea eax, [ebp-4]|push eax|mov ecx, [ebp+12]|push ecx|mov edx, [ebp+8]|push edx|call @f|add esp, 12|jmp L2|L1:|movzx eax, bl|L2:|pop esi|pop ebx|mov esp, ebp|pop ebp|ret", 
          "push ebp|mov ebp, esp|mov eax, dword ptr @ph|call eax|add eax, [ebp+8]|sub eax, [ebp+12]|mov ecx, [ebp+16]|xor eax, [ecx]|mov esp, ebp|pop ebp|ret", "mov eax, 9|ret", passed=2)
+    # a register that holds something else at a call of a function that does not read it, though what it calls is not known
+    case("ecx compared, then a call of a function that calls through a pointer", call2, "push esi|mov eax, [esp+8]|mov esi, [esp+12]|mov ecx, 1024|cmp eax, ecx|jg L1|test esi, 1|je L1|not eax|mov ecx, eax|and ecx, esi|test cl, cl|js L1|inc esi|L1:|call @f|add eax, esi|pop esi|ret",
+         "call dword ptr @ph|add eax, 8|ret", "mov eax, 7|ret", passed=2)
     # a float result in xmm0 of a function that computes with vectors
     case("result xmm0, summed from a vector", "push esi|call @e|add esp, 4|movss dword ptr %s, xmm0" % RES(), "mov eax, [esp+4]|push ebp|mov ebp, esp|and esp, 0fffffff0h|sub esp, 32|movups xmm1, [eax+64]|"
          "addps xmm1, xmm1|movaps [esp], xmm1|movss xmm0, dword ptr [esp]|addss xmm0, dword ptr [esp+4]|mov esp, ebp|pop ebp|ret")
