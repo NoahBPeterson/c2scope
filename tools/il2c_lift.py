@@ -4552,9 +4552,12 @@ def taken(img, va, sure=True):
         have = f["regs"] | {"eax", "ebx", "esi", "edi"}
         cache = img.__dict__.setdefault("_taken_on", {})
         if r - have and va not in cache:                 # (ecx, edx: handed on to a callee that takes them)
-            cache[va] = set()
+            cache[va], was = set(), None
             for i in img.insns(va, 0x400):
                 t = callregs._target(i) if i.mnemonic in ("call", "jmp") else None
+                if t is not None and i.mnemonic == "call" and was and was.mnemonic == "mov" and was.op_str.startswith("eax, 0x"):
+                    break                                # (`mov eax, N; call __chkstk`, which keeps ecx)
+                was = i
                 if t is not None and t != va:
                     cache[va] |= taken(img, t, False)[0]
                 if i.mnemonic in ("call", "ret", "int3") or i.mnemonic == "jmp":
@@ -4660,7 +4663,34 @@ def runnable(img, va, size, mask=None, flags=None, od=None, form=None):
             why = "%s: %s" % (type(ex).__name__, ex)
             continue
         lf.form, lf.form_why = f, why
-        return text, lf
+        return one_object(text), lf
+
+
+_BLOCK = re.compile(r"\bmem(?:cpy|set|move)\(\((?:const )?void\*\)\((\w+|\(int\)g_\w+)\), "
+                    r"(?:\((?:const )?void\*\)\((\w+|\(int\)g_\w+)\)|[^;]*?), \(unsigned int\)\(\(int\)(\d+)\)\)")
+_GDECL = 'extern "C" unsigned char %s[];\n'
+
+
+def one_object(text):
+    """Globals inside a block the function copies or clears whole (memcpy(g_005aa138, p, 64); .. g_005aa148 ..) are parts of
+    that one object: written so, (g_005aa138 + 16). As objects of their own cl takes them for untouched by the copy, and
+    reads them before it."""
+    if "mem" not in text:
+        return text
+    at = {}
+    for m in re.finditer(r"^\s*(\w+) = \(int\)\(\(int\)(g_[0-9a-f]{8})\);", text, re.M):
+        at.setdefault(m.group(1), set()).add(m.group(2))
+    spans = []
+    for m in _BLOCK.finditer(text):
+        for p in m.group(1, 2):
+            g = {p[5:]} if p and p.startswith("(int)g_") else at.get(p, ())
+            spans += [(int(x[2:], 16), int(m.group(3)), x) for x in g if re.fullmatch(r"g_[0-9a-f]{8}", x) and _GDECL % x in text]
+    for lo, n, x in sorted(spans, key=lambda z: (z[0], -z[1])):
+        for y in sorted(set(re.findall(r"\bg_[0-9a-f]{8}\b", text))):
+            d = int(y[2:], 16) - lo
+            if 0 < d < n and _GDECL % y in text and _GDECL % x in text:
+                text = re.sub(r"\b%s\b" % y, "(%s + %d)" % (x, d), text.replace(_GDECL % y, ""))
+    return text
 
 
 def with_form(text, lf):

@@ -81,7 +81,7 @@ def _texts(v, r, forms):
             break
         n0, _G["n"] = _G["n"], _G["n"] if f != "general" else 1
         il2c_lift._SOFAR[0], il2c_lift.FIRST[0] = None, _G["n"] == 1
-        signal.alarm(_G["seconds"])
+        signal.setitimer(signal.ITIMER_VIRTUAL, _G["seconds"])
         try:
             text, lf = il2c_lift.runnable(E.img, va, r["size"], corpus.unpack(r["mask"]), r["flags"], form=f)
             out += [(name, lf.form, t) for name, t in _versions(lf, text, _G["n"])]
@@ -97,7 +97,7 @@ def _texts(v, r, forms):
                 raise
             why = e if why is None else why
         finally:
-            signal.alarm(0)
+            signal.setitimer(signal.ITIMER_VIRTUAL, 0)
             _G["n"] = n0
     if not out:
         raise why
@@ -117,14 +117,14 @@ def _lifted(v):
             vs = [("given", "given", _G["texts"][v])]
         else:
             vs, lf, why, own = _texts(v, r, _G["forms"] or il2c_lift.forms(E.img, int(v, 16), r["size"])[_G["second"]:])
-        signal.alarm(_G["seconds"])
+        signal.setitimer(signal.ITIMER_VIRTUAL, _G["seconds"])
         o = dict(base, **E.one(v))
     except Late:
         return dict(base, error="lifting takes over %d s" % _G["seconds"])
     except Exception as e:
         return dict(base, refused="%s: %s" % (type(e).__name__, str(e)[:120]))
     finally:
-        signal.alarm(0)
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
     if why is not None:
         o["form_why"] = str(why)[:200]
     o["own_words"] = {str(a): list(x) for a, x in own.items()}
@@ -148,7 +148,7 @@ def _make(vs):
 
     def late(*_a):
         raise Late()
-    signal.signal(signal.SIGALRM, late)
+    signal.signal(signal.SIGVTALRM, late)
     out = [_lifted(v) for v in vs]
     todo = [(o, x) for o in out for x in o.get("cpp", ())]
     done = clbatch.compile_many([(x["src"], flags_alone(o["flags"]), "lr_%s_%s" % (_G["tag"], os.path.basename(x["src"])[:-4])) for o, x in todo])
@@ -218,7 +218,7 @@ def _side(image):
     import capstone, pefile
     import ilcheck as K
     from coff import Object
-    from unicorn import UcError, UC_ERR_FETCH_UNMAPPED
+    from unicorn import UcError, UC_ERR_FETCH_PROT, UC_ERR_FETCH_UNMAPPED
     import unicorn.x86_const as U
     M32 = K.M32
     UNSET4 = struct.pack("<I", 0x2BADF00C)
@@ -525,12 +525,22 @@ def _side(image):
                         s.rid.add(w)
             if not OBJ <= a < OBJ + OBJN and n <= 16:
                 u0 = len(s.m.uninit)
+                o = a - s.orig.base                             # (the runtime library's own variables: as the image has them)
+                lib = s.native is not None and 0 <= o <= s.orig.size - n and not any(a + j in s.m.w for j in range(n))
                 try:
-                    uc.mem_write(a, s.m.rd(a, n))
+                    uc.mem_write(a, bytes(s.orig.mem[o:o + n]) if lib else s.m.rd(a, n))
                 except UcError:
                     pass
                 if a + n > OBJ and len(s.m.uninit) > u0:
-                    s.unread += [(q, len(s.ev)) for q in s.m.uninit[u0:]]
+                    s.unread += [(q, len(s.ev), s.below(q)) for q in s.m.uninit[u0:]]
+
+        def below(s, q):
+            """{address: calls made} of the dwords right under q this function itself stored"""
+            r = {}
+            while len(r) < 16 and q - 4 in s.m.w and s.wid.get(q - 4):
+                q -= 4
+                r[q] = s.m.w[q][1]
+            return r
 
         def on_write(s, uc, acc, a, n, v, u):
             if s.quiet or s.m is None or OBJ <= a < OBJ + OBJN:
@@ -605,7 +615,7 @@ def _side(image):
                     try:
                         uc.emu_start(pc, 0xFFFFFFF0)
                     except UcError as e:
-                        if e.errno == UC_ERR_FETCH_UNMAPPED:
+                        if e.errno in (UC_ERR_FETCH_UNMAPPED, UC_ERR_FETCH_PROT):
                             s.pc, s.why = reg(U.UC_X86_REG_EIP), "stop"
                         else:
                             ev.append(("trap", mem.segment(), str(e)))
@@ -667,7 +677,10 @@ def _side(image):
                     for j, q, _w in ptr:                      # what the callee stores through a frame address
                         s.esc.append((q, (c["key"], j), len(ev)))
                         for o in FILL.get((c["key"], j), {0}):
-                            for z, x in enumerate(struct.pack("<I", mem.left(mem.g, j, o))):
+                            if o and (q & 3 or any(q < p <= q + o for p, _k, _n in s.esc)):
+                                continue                      # (another object begins before it: not this one's any more)
+                            # (up to the next dword: at an odd address stands a char or a short, and its neighbour is another's)
+                            for z, x in enumerate(struct.pack("<I", mem.left(mem.g, j, o))[:4 - (q + o & 3)]):
                                 mem.w[q + o + z] = (x, mem.g)
                                 s.wid.pop(q + o + z, None)
                     ra, rd, rf = mem.result(mem.g)
@@ -1205,11 +1218,14 @@ def _side(image):
                     # a word of a frame object read after a call got the object's address, and nothing here wrote it: the
                     # callee does. Both sides again with that (one of them may have found an old value there)
                     more = {}
-                    for X in (A, B):
-                        for q, n in X.unread:
-                            c = [(p, k) for p, k, at in X.esc if p <= q < p + WINDOW and at <= n]
-                            if c:
-                                p, k = max(c, key=lambda z: z[0])
+                    for X in (A,):                             # (a field only the C++ looks for is no field: two variables side by side)
+                        for q, n, set_ in X.unread:
+                            c = [(p, k, at) for p, k, at in X.esc if p <= q < p + WINDOW and at <= n]
+                            if c and (not max(z[0] for z in c) & 3 or q <= max(z[0] for z in c) | 3):
+                                p, k, at = max(c, key=lambda z: (z[0], z[2]))
+                                if (q & ~3) - 8 > p and all(set_.get((q & ~3) - r, -1) >= at for r in (4, 8)):
+                                    continue                  # (the two fields below it are set here after the call: a vector
+                                    #                           whose last nobody sets, near what the callee fills)
                                 if (q - p) & ~3 not in FILL.get(k, {0}):
                                     more.setdefault(k, {0}).add((q - p) & ~3)
                     if not more:

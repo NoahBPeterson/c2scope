@@ -80,6 +80,12 @@ __declspec(noinline) int h_dbl(int k, double* d) { *d = k * 1.5; return k & 1; }
 void f0021(float* o, int k) { double d; if (h_dbl(k, &d)) o[0] = (float)d; if (h_dbl(k + 1, &d)) o[1] = (float)d; }
 /* 22: a list of arguments */
 int f0022(int n, ...) { int s = 0; int* p = &n; while (n-- > 0) s = s * 3 + *++p; return s; }
+/* 23: a block copied to a global object whose fields are read right after */
+struct Big { int m[16]; }; __declspec(dllexport) Big g_big; __declspec(noinline) void h_sum(int a, int b) { g_n += a * b; }
+void f0023(Big* a, int k) { Big b = *a; b.m[1] += k; g_big = b; h_sum(g_big.m[4] + g_big.m[5], g_big.m[9]); }
+/* 24: a char a callee fills, next to an int; a vector whose last field nobody sets */
+struct V4 { float x, y, z, w; }; __declspec(noinline) void h_chr(char* c, float* f) { *c = 7; *f = 2.0f; }
+int f0024(V4* o, int k) { char c; float s; V4 v; h_chr(&c, &s); v.x = 0; v.y = s; v.z = 0.5f; *o = v; return c + k; }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -277,7 +283,7 @@ check("il2c_lift: a register that is an int here and half of 64 bits there is tw
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(23)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(25)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -289,13 +295,13 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
                                  "a parameter read by halves", "a vector a callee fills", "a buffer and what follows the copy",
                                  "an array of structures", "a member set with xchg", "an object built as an argument", "x87 over a call",
                                  "64-bit results and halves", "a call that never returns", "a loop with two entries", "floats through a function pointer",
-                                 "a double a callee fills", "a list of arguments")):
+                                 "a double a callee fills", "a list of arguments", "a global block copied, then read", "what a callee fills has an end")):
             _r = _v.get(_vas[_k], {})
             check("liftrun: the lifted C++ does the same: " + _n, (_r.get("verdict"), _r.get("msg")), ("agrees", None))
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(23)])
+              [(k, "agrees", "general", "") for k in range(25)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -319,4 +325,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (37 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (41 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")

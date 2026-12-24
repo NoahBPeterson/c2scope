@@ -3810,6 +3810,8 @@ class Lifter:
 
     def temp(self, ty="1004"):
         self.ntemp += 1
+        if self.ntemp == 1000:                                  # (t1000 and up are the webs' names)
+            self.ntemp += 1 + max([int(n[1:]) - 1000 for n in self.names.values() if re.fullmatch(r"t1\d{3,}", n)] or [0])
         return "t%d:%s" % (self.ntemp, ty)
 
     def x87_pin(self, k, op, dsts, srcs):

@@ -754,7 +754,8 @@ class Asm:
     def __init__(s,img):
         s.img=img; uc=s.uc=Uc(UC_ARCH_X86,UC_MODE_32)
         uc.mem_map(img.base,img.size); uc.mem_write(img.base,bytes(img.mem))
-        for a,n in((FLO,FHI-FLO),(RET,0x1000),(TR,0x1000),(0,0x1000)): uc.mem_map(a,n)
+        for a,n in((FLO,FHI-FLO),(RET,0x1000),(TR,0x1000)): uc.mem_map(a,n)
+        uc.mem_map(0,0x1000,3)                      # (data: a call through a made-up small pointer runs nothing)
         uc.mem_write(0,b'\xff'*4096)
         s.mapped=set(); s.m=None; s.native=None; s.pend=None
         uc.hook_add(UC_HOOK_MEM_READ,s.on_read); uc.hook_add(UC_HOOK_MEM_WRITE,s.on_write)
@@ -764,7 +765,7 @@ class Asm:
     def unmapped(s,uc,acc,a,n,v,u):
         for p in {a&~0xfff,(a+n-1)&0xfffff000}:
             if p not in s.mapped:
-                try: uc.mem_map(p,0x1000)
+                try: uc.mem_map(p,0x1000,3)
                 except UcError: pass                     # (one of those mapped from the start)
                 s.mapped.add(p)
         if acc==UC_MEM_READ_UNMAPPED: s.fill(a,s.m.rd(a,n))
@@ -899,7 +900,7 @@ class Asm:
                 s.why=None; s.pc=None
                 try: uc.emu_start(pc,0xFFFFFFF0)
                 except UcError as e:
-                    if e.errno==UC_ERR_FETCH_UNMAPPED: s.pc=uc.reg_read(UC_X86_REG_EIP); s.why='stop'
+                    if e.errno in(UC_ERR_FETCH_UNMAPPED,UC_ERR_FETCH_PROT): s.pc=uc.reg_read(UC_X86_REG_EIP); s.why='stop'
                     else: raise NotJudged('emulator: %s at %x'%(e,uc.reg_read(UC_X86_REG_EIP)))
                 if s.why=='steps': raise Stop()
                 a=s.pc; s.at=a; guard+=1
