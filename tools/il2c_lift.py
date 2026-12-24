@@ -1632,6 +1632,11 @@ def static_conv(text, va, regs, first=True):
         old = [p for p in old if not p.endswith(" edx_unused")]
         conv = "__cdecl"
     body = text[m.end():]
+    for n, p in enumerate(old):                   # (an entry register declared a second time, as a local: that type)
+        d = re.search(r"(?m)^    ([\w ]+\*?) (v_a[a-z]+);\n", body)
+        if d and re.fullmatch(r"[\w ]+\*? \*?%s" % d.group(2), p):
+            old[n] = "%s %s" % (d.group(1).strip(), d.group(2))
+            body = body[:d.start()] + body[d.end():]
     new = []
     for t in regs:
         d = re.search(r"(?m)^    ([\w ]+\*?) %s;\n" % t, body)
@@ -1639,6 +1644,9 @@ def static_conv(text, va, regs, first=True):
             return None
         new.append("%s %s" % (d.group(1).strip(), t))
         body = body[:d.start()] + body[d.end():]
+    for d in re.findall(r"(?m)^    [\w ]+\*? v_a(?:e[abcd]x|esi|edi|ebp);\n", body):   # (edx beside them: given, too)
+        new.append(d.strip().rstrip(";"))
+        body = body.replace(d, "", 1)
     params = new + old if first else old + new
     names = [p.rsplit(" ", 1)[1].lstrip("*") for p in params]
     sig = "static %s %sFUN_%08x(%s)" % (ret, "__stdcall " if conv == "__stdcall" else "", va, ", ".join(params))
@@ -3832,7 +3840,62 @@ def _first_form_first(vs, lf, va, flags):
     return _as_c(vs) if flags and "/TC" in flags.split() and os.environ.get("L2C_C89", "1") == "1" else vs
 
 
+OWN_REGS = "a register convention the C++ writer has no declaration for: "
+
+
+def own_regs(img, lf, va):
+    """The registers the function at va takes arguments in that no declaration of the writer's passes (sorted), or ():
+    eax, ebx, esi, edi, ebp; edx without ecx; ecx or edx beside stack arguments the caller cleans."""
+    r, words, pop = taken(img, va)
+    if r - {"ecx", "edx"} or r == {"edx"} or r and words and pop == 0:
+        return tuple(sorted(r))
+    return ()
+
+
+def taken(img, va):
+    """(registers, stack argument words, bytes popped) of the function at va, as two readings of its code agree on them
+    (callregs, calleefacts); nothing for an address no function starts at (a call the linker's image leaves open)."""
+    import callregs, calleefacts
+    try:
+        f = calleefacts.facts(img, va)
+    except Exception:
+        return frozenset(), frozenset(), None
+    return callregs.entry_reads(img, va) & f["regs"], f["words"], f["pop"]
+
+
+def check_regs(img, va, lf, text):
+    """Raise Unsupported when the text loses a register argument: a local that stands for a register the function is given
+    a value in (nothing sets it), or a call of such a function declared with a convention that passes it elsewhere. A
+    callee defined in the unit as a static function is all right: cl gives that one the registers itself."""
+    if not hasattr(img, "insns") or not getattr(lf, "ins", None):
+        return
+    if re.search(r"(?m)^static [^\n;]*\bFUN_%08x\(" % va, text):
+        return                                    # (a static function and a caller for it: cl's choice again)
+    m = re.search(r"(?m)^\s+[\w ]+[ *]v_a(e[abcd]x|esi|edi|ebp);$", text)
+    if m:
+        raise Unsupported(OWN_REGS + "it is given a value in %s" % m[1])
+    r, words, pop = taken(img, va)
+    if r and r <= {"ecx", "edx"} and words and pop == 0 and re.search(
+            r"(?m)^(?:extern \"C\" )?[^\n;]*(__fastcall|__thiscall) FUN_%08x\(char\* self, int \w+, \w[^\n;]*\)$" % va, text):
+        raise Unsupported(OWN_REGS + "it is given a value in %s and leaves its stack arguments to the caller" % " and ".join(sorted(r)))
+    for t in sorted({int(x, 16) for x in re.findall(r"\bFUN(?:r[0-9a-f]{6})?_([0-9a-f]{8})\(", text)} - {va}):
+        if lf.inside(t) or \
+                re.search(r"(?m)^(?:__declspec\(noinline\) )?static [^\n;]*\bFUN(?:r[0-9a-f]{6})?_%08x\([^\n;]*\)(?: \{.*)?$" % t, text):
+            continue
+        r = own_regs(img, lf, t)
+        if r:
+            raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(r)))
+
+
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
+    """(C++ text, lifter): _unit1's, refused when it loses an argument in a register (check_regs; `partial`: kept)"""
+    text, lf = _unit1(img, va, size, mask, flags, partial, od)
+    if not partial and not _FOLDING[0]:
+        check_regs(img, va, lf, text)
+    return text, lf
+
+
+def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit0, then (an /O2 unit) every reading again with its single-use temporaries written at
     their use (foldtmp), as variants a caller that compiles them (lbench) tries after the plain ones."""
     textmemo.begin(va)
@@ -6542,7 +6605,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                     re.search(r"\b_a%d:" % (o_ + 4), l) for l in il):
                 params.remove("a%d" % (o_ + 4))
     ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
-        "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
+        "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret or any(
+        re.search(r" OPRET .*<- \S+:[12]\d{3}\b", l) for l in il) else "void"        # (a tail call's result, returned)
     lang_c = bool(flags) and "/TC" in flags.split()
     this_alias = set()
     if lf.eh:

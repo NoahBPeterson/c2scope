@@ -679,6 +679,7 @@ assembler as naked functions, so the convention is the one in the code and not o
 ```
 liftcalls.py run [--only REGEX]         # lift both sides, run each beside its code, then the two ILs as one program
 liftcalls.py run --cpp [--only REGEX]   # the C++ of each side, compiled, with the original other side
+liftcalls.py run --cl [--flags "/O1"]   # callers and callees in C++ (tools/liftcalls_cl.py), each as cl compiles it
 liftcalls.py show NAME                  # one case: both functions, their IL, the verdicts
 liftcalls.py list                       # the groups
 ```
@@ -686,19 +687,26 @@ liftcalls.py list                       # the groups
 In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
 So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
 
-554 pairs: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+566 pairs: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
 of cl's own choice; argument areas; function pointers and tables; thunks, adjustors and tail calls; calls after a branch;
-registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. 544 are right and 10
-are known not to pass; the list `KNOWN` in the tool gives the reason for each:
+registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. 552 are right and 14
+are known not to pass; the list `KNOWN` in the tool gives the reason for each, and the failure it is known for (another
+failure of the same case counts as wrong):
 
 - a jump through a pointer (4 cases): only the function's own callers show how many arguments go along;
 - a tail call in a function that nothing calls: nothing says that there is a result;
 - a result in xmm0, a second result in ecx beside eax, a vector argument in xmm0: not supported;
 - `o->get()->m(x)` with x pushed before the virtual `get()`: the same code as `o->get(x)->m()`;
-- a conditional jump out of the function: refused, the function list has cut one function in two.
+- a conditional jump out of the function: refused, the function list has cut one function in two;
+- edx beside ecx in a call through a pointer, and registers pushed in both arms of a branch and then changed (3 cases).
 
-Through C++, 1,040 of the 1,205 functions are right and 158 have no C++: the registers are ones that no C++ declaration
-can name. The other 7 belong to the known cases above.
+`--cl` has 107 cases, most of them from a review that proved faults with them: static functions with registers of cl's
+choice, switches that read an argument in some cases only, results through wrappers. 82 are right with the default
+flags, 25 are known, by cause, in `liftcalls_cl.py`. `--flags` compiles them otherwise.
+
+Through C++, 1,184 of the 1,230 functions are right and 34 have no C++. The writer refuses a function that takes values in
+registers no C++ declaration can name (`refused: ... registers`); where the function is static in the original, cl
+chooses the same registers again when the caller is compiled with it, so the test does that. The other 12 are the known cases.
 
 What the lifter reads from the code:
 
@@ -788,8 +796,17 @@ Not supported: vector arguments, 3DNow!, SSE3 and SSSE3.
 
 `ilcheck.py` runs the IL beside the code. Its docstring describes the method. For reading its verdicts:
 
-- Register arguments are compared with the registers. An argument the lifter leaves out is seen only where the callee pops
-  its arguments, or in a pair of `liftcalls.py`.
+- Integers and pointers are compared exactly, floats that x87 or SSE computed up to 1e-5 of their value.
+- `agrees, wild only`: every judged run touched the null page. Such an agreement is weak; count it apart.
+- An argument the IL leaves out is wrong when the callee's own code reads it or pops it (`tools/calleefacts.py` reads both
+  from the code), or when the caller takes more bytes off the stack than its calls were given. Of a callee reached through a
+  pointer only the stack's height is known: a `ret` with the stack off says one of these calls has the wrong count or the
+  wrong convention.
+- A call the IL does not have is wrong, a copy constructor that builds an argument included.
+- A float branch that goes the other way is judged when the operands are equal or really differ. A rounding apart, it is
+  counted (`fpbr`), and `liftforms.py`, `liftx87.py` and `ilcheck.py` print the count. Few made-up states have equal
+  operands where they are computed, so `<` for `<=` can pass there.
+- Register arguments are compared with the registers.
 - An object passed by value whose copy constructor ran in place is checked by the constructor and its source, not by the
   bytes.
 - The bytes above a `setcc` or another narrow copy, and stack bytes that an earlier call may have written over, are not
@@ -801,6 +818,25 @@ Not supported: vector arguments, 3DNow!, SSE3 and SSSE3.
 - A 64-bit shift by 64 or more gives what the CRT's helpers give.
 - The CRT's math helpers are computed and not run. A domain error ends that run.
 - `ILCHECK_SEEDS=N`: how many made-up states are tried.
+
+**Is the checker strict?** `liftmut.py run` changes one line at a time in the ILs of a few C++ functions, and each change must
+be noticed. `liftmut.py sample EXPORT.jsonl --image IMG` does so with a program's functions and counts (`--checker` for
+another `ilcheck.py`). On 1,571 functions of two programs, up to 400 changes of a kind, only lines that ran:
+
+| change | changed | noticed before 2026-12-24 | noticed now |
+|---|---|---|---|
+| call left out | 400 | 362 | 393 |
+| copy constructor left out | 13 | 0 | 13 |
+| store left out | 400 | 327 | 388 |
+| load 4 bytes on | 400 | 289 | 342 |
+| constant + 1 | 400 | 276 | 320 |
+| pointer argument + 4 | 400 | 264 | 395 |
+| last argument left out | 400 | 148 | 375 |
+| the local beside | 400 | 166 | 387 |
+| float condition | 350 | 7 | 70 |
+
+What still passes mostly makes no difference in a run: the start of a counter nothing else reads, an offset where both
+places hold the same value, a `memcpy` of no bytes.
 
 ## What a match is, and what it is not
 

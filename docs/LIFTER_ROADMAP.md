@@ -382,7 +382,7 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
 
 - 2026-12-23: calling conventions, x87 values across jumps and calls, system instructions, MMX and SSE2. Three tests, each
   lifts small functions and runs the IL, and the C++ compiled from it, beside the code: `tools/liftforms.py` (5,860
-  instruction forms, all right), `tools/liftcalls.py` (554 callers with their callees, 544 right, the other 10 listed with
+  instruction forms, all right), `tools/liftcalls.py` (566 callers with their callees, 552 right, the other 14 listed with
   the reason) and `tools/liftx87.py` (321, all right). On real functions (lifted IL run beside the code), after the first
   instruction test and now:
 
@@ -394,6 +394,9 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
   | Spore, kept aside until the last round | 400 | 368 | 392 | 0 | 3 |
 
   The rest could not be judged or ran too long. The last two rows were kept aside; the last few fixes come from
-  their failures (before those: 354 and 389 agreed). "Agree" is for the made-up inputs tried, not a proof. Next of the same kind: a second result in ecx, a
+  their failures (before those: 354 and 389 agreed). "Agree" is for the made-up inputs tried, not a proof.
+  These counts are the first checker's. The strict one of 2026-12-24 (lost arguments, exact pointers, runs with wild accesses
+  judged) finds 299, 522, 362 and 387 that agree and 3, 13, 9 and 6 wrong with the same lifter: mostly arguments an IL
+  leaves out and a stdcall taken for a cdecl. Next of the same kind: a second result in ecx, a
   result or a vector argument in xmm0, how many arguments a jump through a pointer passes on.
 - 2026-12-10: lift-alone measured for the first time; held-out set chosen; every function Spore had not matched was run.

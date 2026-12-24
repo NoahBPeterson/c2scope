@@ -3,6 +3,7 @@
 CORPUS=corpus file (default work/corpus/spore_hand.jsonl). A function that does not lift is listed with the reason."""
 import sys,os,json,re
 os.environ['MSVC_REMOTE']='0'; sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+import calleefacts
 from concurrent.futures import ProcessPoolExecutor
 CORPUS=os.environ.get('CORPUS','work/corpus/spore_hand.jsonl')
 def own_sweep(img):
@@ -18,32 +19,12 @@ def init(build):
     from capstone import x86 as X
     c=cm.Corpus(CORPUS); img=w8_emit.Image(c.head['image']); rows={r['va']:r for r in c.rows}
     if os.environ.get('EXPORT_TEMP')=='1': own_sweep(img)
-_C={}
-def callee(t,depth=0):
-    """(bytes its ret pops or None, it may write ecx, edx, eax)"""
-    if t in _C: return _C[t]
-    _C[t]=(None,True,True,True)
-    pop=None; wc=wd=wa=False; seen=set(); todo=[t]; n=0
-    while todo and n<3000:
-        a=todo.pop()
-        if a in seen: continue
-        for i in img.insns(a,16*40):
-            if i.address in seen: break
-            seen.add(i.address); n+=1
-            rs=[i.reg_name(x) for x in i.regs_access()[1]] if i.mnemonic!='nop' else []
-            wc|=any(x in('ecx','cx','cl','ch') for x in rs); wd|=any(x in('edx','dx','dl','dh') for x in rs); wa|=any(x in('eax','ax','al','ah') for x in rs)
-            if i.mnemonic=='call':
-                wc=wd=wa=True; r=rows.get('%08x'%t)
-                if r and i.address+i.size>=t+r['size']: break      # its last instruction: a call that does not return (a throw)
-            if i.mnemonic.startswith('ret'): pop=i.operands[0].imm if i.operands else 0; break
-            if i.mnemonic=='jmp':
-                if i.operands[0].type==X.X86_OP_IMM: todo.append(i.operands[0].imm)
-                else: wc=wd=wa=True
-                break
-            if i.mnemonic[0]=='j' and i.operands and i.operands[0].type==X.X86_OP_IMM: todo.append(i.operands[0].imm)
-            if i.mnemonic=='int3': break
-        else: todo.append(i.address+i.size) if a in seen and n else None
-    _C[t]=(pop,wc,wd,wa); return _C[t]
+def callee(t):
+    """[bytes its ret pops or None, it may write ecx, edx, eax, the stack arguments it reads (0 = the first), the
+    registers it reads before it writes them, does it leave a value in st0 (None: not known)]: calleefacts.py, which
+    follows the calls it makes"""
+    f=calleefacts.facts(img,t,lambda a:(rows.get('%08x'%a) or {}).get('size'))
+    return [f['pop'],'ecx' in f['mod'],'edx' in f['mod'],'eax' in f['mod'],sorted(f['words']),sorted(f['regs']),f['fp']]
 def one(v):
     r=rows[v]; va=int(v,16); m=cm.unpack(r['mask']); w8_emit.MASKS={va:m}; o=dict(va=v,size=r['size'],status=r['status'],c2=r['c2'],od='/Od' in r['flags'].split())
     ins=img.insns(va,r['size']); o['nins']=len(ins)
@@ -82,7 +63,7 @@ def system(lf,il):
         d=sysins.decode(i,i.reg_name)
         if d is None: continue
         if (d['name']=='debugbreak' or 'fs' in d['name'][:7] and d['name'][:4] in('read','writ')) and '%x'%i.address not in own: continue
-        if d['name']=='cpuid': d['leaf']=not any(l.startswith('I %x '%i.address) and '__lift_cpuidex' in l for l in il)
+        if d['name']=='cpuid': d['leaf']=not calleefacts.only_for(lf.ins,i,'ecx',img.md.reg_name)
         out.append([i.address,i.size,d])
     return out
 def helpers(lf,il):
