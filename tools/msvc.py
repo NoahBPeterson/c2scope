@@ -340,15 +340,19 @@ def silent_failure(tool, rc, text):
     return tool == "cl" and rc > 0 and not text.strip()
 
 
+def remote_on():
+    """Whether cl compiles go to the c2s server first (run_remote: one source a call)."""
+    return os.environ.get("MSVC_REMOTE") != "0" and os.environ.get("C2TRACE_REMOTE") != "0" and \
+        (ROOT / "tools" / "remote" / "c2s_client.py").is_file()
+
+
 def run_remote(args):
     """A plain (untraced) cl compile on the c2s server, with this build's -trace compiler directory there and no
     trace config, so its c2trace.dll stays idle (docs/c2/remote.md: the patched c2.dll's code is the stock one's).
     -> (rc, text), or None to compile here (MSVC_REMOTE=0 or C2TRACE_REMOTE=0, no client, declined, server down)."""
-    if os.environ.get("MSVC_REMOTE") == "0" or os.environ.get("C2TRACE_REMOTE") == "0":
+    if not remote_on():
         return None
     client = ROOT / "tools" / "remote" / "c2s_client.py"
-    if not client.is_file():
-        return None
     import time
     wp = lambda q: "Z:" + os.path.abspath(q).replace("/", "\\")
     w = []
@@ -383,6 +387,30 @@ def run_remote(args):
     return p.returncode, p.stdout + p.stderr
 
 
+def run_tree(cmd, env_, out, timeout):
+    """cmd's exit code. A `wine` that is a script has cl as its child: killing the script alone left cl running (13.10 under
+    wine loops for ever on a missing #include), so at the time limit everything below cmd is killed, then TimeoutExpired."""
+    p = subprocess.Popen(cmd, env=env_, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        return p.wait(timeout)
+    except BaseException:
+        try:
+            rows = [tuple(map(int, l.split())) for l in subprocess.run(
+                ["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout.splitlines()]
+        except (OSError, ValueError):
+            rows = []
+        tree = [p.pid]
+        for q in tree:
+            tree += [a for a, b in rows if b == q and a not in tree]
+        for q in tree:
+            try:
+                os.kill(q, 9)
+            except OSError:
+                pass
+        p.wait()
+        raise
+
+
 def run(tool, args, capture=False, timeout=None):
     """timeout (seconds): a compile still running then is killed and fails with rc -9 (2026-11-25: one cl.exe under
     wine ran 2 hours and held a 19,000-function run)"""
@@ -401,8 +429,7 @@ def run(tool, args, capture=False, timeout=None):
                 if NATIVE:
                     rc = run_no_uac_virt(cmd, env=e, stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
                 else:
-                    rc = subprocess.run(cmd, env=e, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                        timeout=timeout).returncode
+                    rc = run_tree(cmd, e, out, timeout)
             except subprocess.TimeoutExpired:
                 rc = -9
                 out.write(b"\nTIMEOUT: %s ran over %d s\n" % (tool.encode(), timeout))

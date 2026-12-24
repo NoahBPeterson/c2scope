@@ -22,6 +22,8 @@ instruction back to its source line (/Z7 line numbers) and tries the rewrites th
 Every rewrite keeps what the function computes: statements move only past statements that neither write what they read
 nor read what they write (no call is crossed by a memory access; two memory accesses, one a store, only at disjoint
 offsets of the same base), and a load is repeated or delayed only over code that stores nothing.
+The rewrites are compiled in groups of up to 60 in one cl process, ahead of the search (tools/clbatch.py; CLBATCH=1 in the
+environment compiles them one by one); --budget counts the ones the search looked at.
 """
 import argparse, collections, itertools, json, os, struct, sys, seqmatch
 import textre as re
@@ -2038,12 +2040,14 @@ FAR_BUDGET = 4
 def improve(text, va, size, theirs, mask, compile_, *args, **kw):
     """_improve, its objects deleted at the end (a search makes hundreds a row; ccache has them if they are wanted)."""
     made = set()
+    build = getattr(compile_, "build", None)       # clbatch.Texts: the texts are compiled in groups, ahead
 
     def comp(t):
-        obj = compile_(t)
+        obj = build(t)[0] if build else compile_(t)
         if obj:
             made.add(obj)
         return obj
+    comp.ahead = getattr(compile_, "ahead", None)
     try:
         return _improve(text, va, size, theirs, mask, comp, *args, **kw)
     finally:
@@ -2094,8 +2098,10 @@ def _improve(text, va, size, theirs, mask, compile_, score_, budget=12, max_dist
         return text, best[2], [], 0
     if best is None:
         return text, None, [], 0
+    ahead = getattr(compile_, "ahead", None)
     if budget >= 40:                               # (a small budget goes to rewrites of the one text)
-        for t in starts:
+        first = ahead(((t,) for t in dict.fromkeys(starts)), None, seen) if ahead else ((t,) for t in starts)
+        for t, in first:
             if t not in seen and visit(t, ["start"]):
                 return best[1], best[2], best[3], n
     while heap and n < budget:
@@ -2111,8 +2117,13 @@ def _improve(text, va, size, theirs, mask, compile_, score_, budget=12, max_dist
                 continue
             u.fast = fast
             gen = candidates(u, d, families, budget >= 40)
+            if far:
+                gen = (x for x in gen if x[0].startswith(SHAPE_TAGS))
+            if ahead:
+                gen = ahead((x for x in gen if x[1] not in seen), None, (), lambda f=far: (
+                    min(budget, 40 if budget >= 40 else FAR_BUDGET) if f else budget) - n)
         for tag, t2 in gen:
-            if t2 in seen or far and not tag.startswith(SHAPE_TAGS):
+            if t2 in seen:
                 continue
             had = best[0]
             if visit(t2, steps + [tag]):
@@ -2142,7 +2153,7 @@ def _init(a):
 
 def _one(va):
     """One row (a worker process): lift or read its unit, search, -> a result dict."""
-    import corpus as cm, flagfix, hashlib, lbench, w8_score
+    import clbatch, corpus as cm, flagfix, hashlib, lbench
     a, c, img, r = _W["a"], _W["c"], _W["img"], _W["rows"][va]
     v0 = int(va, 16)
     theirs = bytes(img.bytes_at(v0, r["size"]))
@@ -2163,15 +2174,8 @@ def _one(va):
     except Exception as ex:
         return dict(va=va, status="UNSUPPORTED", n=0, steps=[], log=[], err=str(ex)[:120])
 
-    def comp(t):
-        h = hashlib.md5((va + flags + t).encode()).hexdigest()[:12]
-        p = os.path.join(_W["dir"], "%s_%s.cpp" % (va, h))
-        with open(p, "w") as f:
-            f.write(t + "\n")
-        try:
-            return w8_score.compile_one((p, flags + " /Z7", "nm_" + h))[0]
-        finally:
-            os.remove(p)
+    comp = clbatch.Texts(os.path.join(_W["dir"], va), flags + " /Z7",
+                         lambda t: "nm%d_%s" % (os.getpid(), hashlib.md5((va + flags + t).encode()).hexdigest()[:12]))
     log = []
     try:
         t, sc, steps, n = improve(text, v0, r["size"], theirs, mask, comp, lambda o: lbench.score(o, r, img), a.budget,
@@ -2179,6 +2183,8 @@ def _one(va):
     except Exception:
         import traceback
         return dict(va=va, status="ERROR", n=0, steps=[], log=log, err=traceback.format_exc()[-400:])
+    finally:
+        comp.close()
     if a.save and steps:
         os.makedirs(a.save, exist_ok=True)
         with open(os.path.join(a.save, va + ".cpp"), "w") as f:
