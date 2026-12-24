@@ -924,6 +924,8 @@ def _side(image):
         if A.regs0 and all((x ^ y) >> k & 255 == 0 or (y ^ UNSET) >> k & 255 == 0 and (x ^ A.regs0["ecx"]) >> k & 255 == 0
                            for k in range(0, 8 * size, 8)):    # (`push ecx` for room, one byte set: the others are nobody's)
             return True
+        if x >> 8 == UNSET >> 8 and not (x ^ y) & 255:         # (one byte set, the others the original's own leftovers)
+            return True
         if size < 4:
             return False
         if frame(x) and frame(y):

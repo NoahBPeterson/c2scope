@@ -107,6 +107,17 @@ __declspec(noinline) void h_three(int a, int b, int c) { g_n += a * b + c; }
 int f0031(int k) { h_three(k, k + 1, 7); h_three(7, k, k * 3); return h_rm(Rm(k), 5) + 1; }
 /* 32: an 80-bit value read */
 __declspec(naked) double f0032(const void* p) { __asm { mov eax, [esp + 4] } __asm { fld tbyte ptr [eax] } __asm { ret } }
+// the word past `mov dx, [m]` keeps edx's upper half: nothing was given in edx
+__declspec(naked) int f0033(const short* p) { __asm { mov ecx, [esp + 4] } __asm { mov dx, [ecx + 2] } __asm { test dx, dx } __asm { jbe L } __asm { movzx edx, dx } __asm { lea eax, [edx + 3] } __asm { ret } __asm { L: } __asm { xor eax, eax } __asm { ret } }
+// a static callee that leaves eax as it was, and the caller knows (zlib's putShortMSB)
+__declspec(naked) void h_msb() { __asm { mov edx, [eax] } __asm { mov [edx], cl } __asm { inc dword ptr [eax] } __asm { ret } }
+__declspec(naked) int f0034(char** p, int a, int b) { __asm { mov eax, [esp + 4] } __asm { mov ecx, [esp + 8] } __asm { call h_msb } __asm { mov ecx, [esp + 12] } __asm { call h_msb } __asm { mov eax, 1 } __asm { ret } }
+// room for an object right behind the frame's own room
+struct Cc { int a, b, c, d; __declspec(noinline) Cc(const Cc& o) : a(o.a), b(o.b), c(o.c), d(o.d + 1) {} };
+__declspec(noinline) int __cdecl h_cc(int k, Cc x) { return x.a + x.d * k; }
+__declspec(naked) int f0035(int k, Cc* p) { __asm { push ebp } __asm { mov ebp, esp } __asm { sub esp, 0x4c } __asm { sub esp, 16 } __asm { mov ecx, esp } __asm { mov eax, [ebp + 12] } __asm { push eax } __asm { call Cc::Cc } __asm { mov ecx, [ebp + 8] } __asm { push ecx } __asm { call h_cc } __asm { add esp, 20 } __asm { mov esp, ebp } __asm { pop ebp } __asm { ret } }
+// the control word kept in a word of the frame
+__declspec(naked) int f0036(float x) { __asm { sub esp, 8 } __asm { fnstcw word ptr [esp] } __asm { movzx eax, word ptr [esp] } __asm { or eax, 0xc00 } __asm { mov [esp + 4], eax } __asm { fldcw word ptr [esp + 4] } __asm { fld dword ptr [esp + 12] } __asm { fistp dword ptr [esp + 4] } __asm { fldcw word ptr [esp] } __asm { mov eax, [esp + 4] } __asm { add esp, 8 } __asm { ret } }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -301,10 +312,13 @@ check("il2c_lift: a register that is an int here and half of 64 bits there is tw
     "I 1 OPCALL 0 0 | t5:1004 <- f:1004", "I 1 OPASSIGN 0 0 | t58888:1008 <- t5:1004", "I 2 OPCALL 0 0 | t58888:1008 <- g:1004",
     "I 2 OPASSIGN 0 0 | t5:1004 <- t58888:1008", "I 3 OPCMP 0 0 | t6:9000 <- t58888:1008 t7:1008"])
 
+check("il2c_lift: no initialised declaration stands between cases", _l2.case_decls(
+    "  switch (a) {\n    case 0:\n    char* op1 = b;\n    if (x) {\n      char* op2 = b;\n    }\n    case 1:\n  }\n  char* op3 = c;"),
+    "  switch (a) {\n    case 0:\n    char* op1;\n    op1 = b;\n    if (x) {\n      char* op2 = b;\n    }\n    case 1:\n  }\n  char* op3 = c;")
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(33)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(37)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -319,13 +333,14 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
                                  "a double a callee fills", "a list of arguments", "a global block copied, then read", "what a callee fills has an end",
                                  "a register read as a byte first", "a byte spread over a dword", "an unbounded index",
                                  "64 bits divided by 32", "a push and a pop as a move", "quotient and rest", "an argument with parts nobody set",
-                                 "an 80-bit value")):
+                                 "an 80-bit value", "a short read into a register", "a callee that leaves eax", "room behind the frame's own",
+                                 "the control word in the frame")):
             _r = _v.get(_vas[_k], {})
             check("liftrun: the lifted C++ does the same: " + _n, (_r.get("verdict"), _r.get("msg")), ("agrees", None))
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(33)])
+              [(k, "agrees", "general", "") for k in range(37)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -349,4 +364,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (57 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (61 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
