@@ -186,8 +186,8 @@ def import_pop(img, addr):
     if n in api_pops():
         return api_pops()[n]
     import crtfp
-    if CRT_DLL.match(crtfp.import_dll(img, addr)) and n[0] != "?" or CDECL.match(n):
-        return 0                                       # the C runtime's own functions, a C++ name that says __cdecl
+    if CRT_DLL.match(crtfp.import_dll(img, addr)) and n[0] != "?" or CDECL.match(n) or n in ("wsprintfA", "wsprintfW"):
+        return 0                                       # the C runtime's own functions, a C++ name that says __cdecl, `...`
     return None
 
 

@@ -9,6 +9,8 @@
                                  callee, and the callee's called by the original caller. `no C++` counts the functions
                                  of a register convention no C++ declaration has
   liftcalls.py run --cpp --form general [..]    the same with the general form (il2c_lift.runnable), which has every convention
+  liftcalls.py seeds [--only ..] is the lift the same under every hash seed of Python: the IL and the C++ of each function
+                                 under PYTHONHASHSEED 1, 2 and 3 (a set of strings that numbers or picks something)
   liftcalls.py run --cl [--flags "/O1 /fp:fast"]
                                  the cases of liftcalls_cl.py instead: both sides in C++, compiled by cl itself (C2_BUILD's;
                                  --flags after /O2, default /arch:SSE2)
@@ -30,7 +32,7 @@ import argparse, collections, json, os, re, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import callcases, callcases_callee, liftforms                                                            # noqa: check_python, FLOATS
+import callcases, callcases_callee, callcases_frame, liftforms                                                            # noqa: check_python, FLOATS
 
 # ---- the cases ------------------------------------------------------------------------------------------------------
 # A case: name -> {role: [instructions]}. Role c is the caller, `void __cdecl c(char* p, int a, int b)`; e and f are what it
@@ -40,7 +42,7 @@ FLT = lambda n: "[esi+%d]" % (64 + 4 * n)             # +64  8 floats
 DBL = lambda n: "[esi+%d]" % (96 + 8 * n)             # +96  4 doubles
 OBJ, PE, PF = "[esi+128]", "[esi+132]", "[esi+136]"    # an object (its first dword a table: e f e f ..), &e, &f
 RES = lambda n=0: "[esi+%d]" % (192 + 4 * n)          # results go here; an object's members are its dwords 1..15
-CASES, GROUP, RETS = collections.OrderedDict(), {}, {}
+CASES, GROUP, RETS, PASSED = collections.OrderedDict(), {}, {}, {}
 KNOWN = {                       # a case that does not pass yet -> (why, what it fails with now: a regular expression over "verdict: message")
     "second result in ecx": ("refused: a result in ecx beside eax (cl makes none; assembly does)", "refused: "),
     "tail call of the caller itself": ("nothing calls the caller, so nothing says that what the jump comes back with is a result",
@@ -77,9 +79,10 @@ def lines(s):
     return [x.strip() for x in s.split("|") if x.strip()]
 
 
-def case(name, c, e="ret", f=None, h=None, frame=True, ret=None):
+def case(name, c, e="ret", f=None, h=None, frame=True, ret=None, passed=None):
     """c, e, f, h: the functions' code; frame: c gets the standard entry (esi = p) and exit; ret: what the caller itself
-    returns ("i1", "i2", "i4", "i8", "f8"), compared as well"""
+    returns ("i1", "i2", "i4", "i8", "f8"), compared as well; passed: how many arguments c's IL passes
+    in all (one too many does no harm when the two run)"""
     assert name not in CASES, name
     CASES[name] = {"c": lines(IN + "|" + c + "|" + UP) if frame else lines(c), "e": lines(e)}
     if f:
@@ -87,6 +90,8 @@ def case(name, c, e="ret", f=None, h=None, frame=True, ret=None):
     if h:
         CASES[name]["h"] = lines(h)
     GROUP[name], RETS[name] = _G[0], ret
+    if passed is not None:
+        PASSED[name] = passed
 
 
 def mix(srcs, ld="mov"):
@@ -661,7 +666,10 @@ def unit(group, name, text, roles="ce", flags="/O2", ret=None):
 
 for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs, seen, crossings, programs):
     _f()
+_G[0] = "stack and flags"
+callcases_frame.written(case)
 callcases.fill(unit)
+callcases_frame.fill(unit)
 callcases_callee.fill(unit)
 
 
@@ -1145,6 +1153,9 @@ def run(names, jobs, d):
     subprocess.run([py, os.path.abspath(__file__), "_pairs", tf, "--keep", rf, "--image", img] + ["--cl"] * bool(CL), check=True)
     for k, v in json.load(open(rf)).items():
         out[k]["pair"] = tuple(v)
+        n = sum(l.split()[2] == "OPARG" for l in out[k]["il"]["c"]["il"] if l[0] == "I") if k in PASSED else None
+        if v[0] == "right" and n != PASSED.get(k):
+            out[k]["pair"] = "wrong", "c passes %d arguments, not %d" % (n, PASSED[k])
     for k in names:
         out[k]["unit"] = k in UNITS
     for k in names if len(names) == 1 and names[0] in UNITS else ():
@@ -1327,7 +1338,7 @@ def cpp_runs(img, todo):
 def cpp(names, jobs, d, form="source"):
     """The cases through the whole lifter. -> {"case / role": (verdict, why)}: right / wrong / refused (no C++) / cl error"""
     from concurrent.futures import ProcessPoolExecutor
-    import il2c_lift
+    import il2c_lift, regcallee
     py = liftforms.check_python()
     if not py:
         sys.exit("liftcalls: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
@@ -1348,6 +1359,9 @@ def cpp(names, jobs, d, form="source"):
                 q = err.find(il2c_lift.OWN_REGS)             # (the writer's own word that it cannot say the convention)
                 out[sym] = ("no C++", err[q:]) if q >= 0 else ("refused", err)
                 continue
+            q = text.find(regcallee.STANDIN[:20])
+            if q >= 0:                                       # (a static callee's stand-in that says itself what it lacks)
+                own.setdefault(sym, text[q:text.index("*/", q) + 2])
             at["u%04d" % n] = sym
             files.append(os.path.join(d, "u%04d.cpp" % n))
             open(files[-1], "w").write(text)
@@ -1393,9 +1407,37 @@ def report_cpp(C, every):
     return 1 if bad else 0
 
 
+def seed_texts(corp, out):
+    """{function: [its IL, its C++]} of a corpus file"""
+    _init(corp)
+    img, rows = json.loads(open(corp).readline())["image"], [json.loads(l) for l in open(corp)][1:]
+    got = {}
+    for r in rows:
+        o = _lift(r["va"])
+        got[r["sym"]] = [o.get("il") or o.get("refused") or o.get("error"), _unit((img, r, "source"))[1:]]
+    json.dump(got, open(out, "w"))
+
+
+def seeds(names, d):
+    corp = build(names, d)[1]
+    runs = [(os.path.join(d, "seed%d.json" % n), dict(os.environ, PYTHONHASHSEED=str(n))) for n in (1, 2, 3)]
+    ps = [subprocess.Popen([sys.executable, os.path.abspath(__file__), "_seed", corp, "--keep", f], env=e) for f, e in runs]
+    if any([p.wait() for p in ps]):
+        sys.exit("liftcalls: a run failed")
+    a, *more = [json.load(open(f)) for f, _e in runs]
+    bad = 0
+    for k, v in a.items():
+        what = [w for n, w in enumerate(("IL", "C++")) if any(m[k][n] != v[n] for m in more)]
+        bad += bool(what)
+        if what:
+            print("another %-10s %s" % (" and ".join(what), k))
+    print("%d functions under 3 hash seeds: %d differ" % (len(a), bad))
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser(usage=__doc__, add_help=True)
-    ap.add_argument("cmd", choices=("run", "show", "list", "_pairs", "_cpp"))
+    ap.add_argument("cmd", choices=("run", "seeds", "show", "list", "_pairs", "_cpp", "_seed"))
     ap.add_argument("name", nargs="?")
     ap.add_argument("--cpp", action="store_true")
     ap.add_argument("--form", choices=("source", "general"), default="source", help="--cpp: which of il2c_lift.runnable's two texts")
@@ -1420,6 +1462,8 @@ def main():
     if a.cmd in ("_pairs", "_cpp"):
         json.dump((pair_runs if a.cmd == "_pairs" else cpp_runs)(a.image, json.load(open(a.name))), open(a.keep, "w"))
         return 0
+    if a.cmd == "_seed":
+        return seed_texts(a.name, a.keep)
     if a.cl:
         os.environ.setdefault("ILCHECK_SEEDS", "60")                  # (a switch with a case per seed)
     names = [n for n in CASES if (n == a.name if a.cmd == "show" else not a.only or re.search(a.only, n) or re.search(a.only, GROUP[n]))]
@@ -1428,6 +1472,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="liftcalls-") as t:
         d = a.keep or t
         os.makedirs(d, exist_ok=True)
+        if a.cmd == "seeds":
+            return seeds(names, d)
         if a.cpp:
             return report_cpp(cpp(names, a.jobs, d, a.form), a.all)
         R = run(names, a.jobs, d)

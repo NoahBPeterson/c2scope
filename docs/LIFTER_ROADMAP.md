@@ -380,23 +380,24 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
 
 ## Done
 
-- 2026-12-23: calling conventions, x87 values across jumps and calls, system instructions, MMX and SSE2. Three tests, each
-  lifts small functions and runs the IL, and the C++ compiled from it, beside the code: `tools/liftforms.py` (5,860
-  instruction forms, all right), `tools/liftcalls.py` (665 callers with their callees, 660 right, the other 5 listed with
-  the reason) and `tools/liftx87.py` (321, all right). On real functions (lifted IL run beside the code), after the first
-  instruction test and now:
+- 2026-12-24: calling conventions, x87 values across jumps and calls, system instructions, MMX and SSE2. Three tests, each
+  lifts small functions and runs the IL, and the C++ compiled from it, beside the code: `tools/liftforms.py` (5,913
+  instruction forms, all right), `tools/liftcalls.py` (808 callers with their callees, 803 right, the other 5 listed with
+  the reason; through C++ 1,738 of 1,817 functions right, 73 without C++, 6 listed) and `tools/liftx87.py` (321, all right).
+  On real functions (lifted IL run beside the code):
 
-  | set | functions | agree before | agree now | wrong now | refused now |
-  |---|---|---|---|---|---|
-  | Mount & Blade | 332 | 236 | 301 | 0 | 27 |
-  | Spore | 543 | 458 | 534 | 0 | 1 |
-  | Mount & Blade, kept aside until the last round | 400 | 323 | 363 | 6 | 22 |
-  | Spore, kept aside until the last round | 400 | 368 | 392 | 0 | 3 |
+  | set | functions | first: agree | wrong | on 12-23: agree | wrong | now: agree | wrong | refused | not judged, in part or too long |
+  |---|---|---|---|---|---|---|---|---|---|
+  | Mount & Blade | 332 | 236 | 48 | 299 | 3 | 302 | 0 | 27 | 3 |
+  | Spore | 543 | 458 | 55 | 522 | 13 | 534 | 0 | 1 | 8 |
+  | Mount & Blade, kept aside until the last round | 400 | 323 | 39 | 362 | 9 | 368 | 3 | 22 | 7 |
+  | Spore, kept aside until the last round | 400 | 368 | 18 | 387 | 6 | 394 | 0 | 1 | 5 |
 
-  The rest could not be judged or ran too long. The last two rows were kept aside; the last few fixes come from
-  their failures (before those: 354 and 389 agreed). "Agree" is for the made-up inputs tried, not a proof.
-  These counts are the first checker's. The strict one of 2026-12-24 (lost arguments, exact pointers, runs with wild accesses
-  judged) finds 299, 522, 362 and 387 that agree and 3, 13, 9 and 6 wrong with the same lifter: mostly arguments an IL
-  leaves out and a stdcall taken for a cdecl. Next of the same kind: a second result in ecx, a
-  result or a vector argument in xmm0, how many arguments a jump through a pointer passes on.
+  "First" is the lifter after the first instruction test, judged by the checker of then, which let more pass. The other two
+  are judged by the strict checker of 2026-12-24 (lost arguments, exact pointers, runs with wild accesses).
+  The last fixes come from failures in the kept-aside sets, so these two are no longer unseen. The 3 wrong ones are the
+  checker's limit: an argument word that the function leaves unset and the callee does not read. "Agree" is for the made-up
+  inputs tried, not a proof; what the checker cannot see is listed in docs/c2/lift2il.md. Most Mount & Blade refusals are
+  pieces of functions that the function list has cut; a few of those agreed before.
+  Next of the same kind: a result in ecx, a vector argument in xmm0, how many arguments a jump through a pointer passes on.
 - 2026-12-10: lift-alone measured for the first time; held-out set chosen; every function Spore had not matched was run.

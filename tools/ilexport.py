@@ -56,7 +56,7 @@ def one(v):
         import ehtables; o['ehsize']={t:ehtables.type_size(img,t) for t in {l.split(' type=')[1].split()[0] for l in il if ' OPEHCATCH ' in l}-{'...'}}
     o['size']=max(o['size'],end-va)
     lf.code=code
-    for i in code:
+    for i in (getattr(lf,'cookie',{}).get(i.address,i) for i in code):
         t=i.operands[0].imm&0xffffffff if i.operands and i.operands[0].type==X.X86_OP_IMM and i.mnemonic[0] in 'jc' and i.mnemonic[:3]!='cmp' else None
         e=[i.address,i.size,i.mnemonic,t]
         if t is not None and (i.mnemonic=='call' or not(va<=t<va+r['size'])): e.append(callee(t))
@@ -94,6 +94,7 @@ def helpers(lf,il):
     """The calls the lifter leaves out of the IL on purpose: the stack probe (_alloca's too), _ftol, and what 64-bit
     operators call (_allshl, _alldiv, _aulldvrm: the IL has the operator at the call). ilcheck runs them as they are."""
     h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []
+    h+=[a for a,i in getattr(lf,'cookie',{}).items() if i.mnemonic=='call']                       # (/GS's check)
     h+=[i.address for k,i in enumerate(lf.ins) if i.mnemonic=='call' and lf.alloca_align(k)]
     if hasattr(lf,'asis'):                                 # (the runtime's prologs and epilogs, written out by the lift)
         import ehtables as T

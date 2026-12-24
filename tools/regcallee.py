@@ -1,18 +1,21 @@
 """regcallee.py: direct calls of functions that take arguments in registers no standard convention passes (eax, ebx,
 esi, edi; a static function's own convention, which cl 15.00 makes without /GL when it sees every caller).
 
-lift2il asks takes() at each direct call and passes those registers' values as the first arguments; attach() then puts
-the callee itself, lifted, into the unit as a static function, so cl makes the same convention and the caller loads the
+lift2il asks takes() at each direct call and passes those registers' values as the first arguments: what the callee's own
+code reads (callregs.entry_reads), no C++ needed. attach() then puts the callee itself, lifted to C++ (source(), only
+there: it can take a minute), into the unit as a static function, so cl makes the same convention and the caller loads the
 same registers (Spore 00805290: `mov edi, [esp+8]; push K; call 8051b0`, 8051b0(p, K) with p in edi). Without this the
 argument was dropped. The attached body is a stand-in for cl's choice of registers and not a lift to keep: a call inside
-it (`FUNr<callee>_..`) may lack an argument that its own callee takes in ecx. L2C_REGCALLEE=0 turns it off."""
+it (`FUNr<callee>_..`) may lack a register argument of its own callee, and a comment (STANDIN) says so. L2C_REGCALLEE=0 turns it off."""
 import os
 import textmemo
 import textre as re
 
 REGS = ("eax", "ebx", "esi", "edi")
 _TAKES, _SRC = {}, {}
+_AT = {}                                                  # callee -> (image, size), for source()
 _DEPTH = [0]
+STANDIN = "/* a stand-in, only for the registers of its callers' calls: calls in it lack register arguments (%s) */\n"
 
 
 def on():
@@ -73,11 +76,24 @@ def takes(img, va):
         return ()
     if not got or len(got) > 3:
         return ()
-    s = source(img, va, size)
-    import callregs                                  # (all of them, or the call's own rules pass what the code reads)
-    if s and set(s[1]) == callregs.entry_reads(img, va) & set(REGS):
-        _TAKES[key] = tuple(s[1])
+    import callregs
+    true = callregs.entry_reads(img, va)
+    _TAKES[key] = tuple(r for r in REGS if r in true)
+    _AT[va] = (img, size)
     return _TAKES[key]
+
+
+def takes_this(img, va):
+    """Does a callee takes() knows read ecx at its entry too?"""
+    import callregs
+    return "ecx" in callregs.entry_reads(img, va)
+
+
+def cpp_of(va):
+    """source() of a callee some lift passed register arguments to; None where it has no such C++."""
+    if va not in _SRC and va in _AT and not _DEPTH[0]:
+        source(_AT[va][0], va, _AT[va][1])
+    return _SRC.get(va)
 
 
 def source(img, va, size):
@@ -122,6 +138,10 @@ def source(img, va, size):
     # its own names, apart from the caller's
     text = re.sub(r"\bFUN_(?!%08x\b)(\w+)" % va, r"FUNr%06x_\1" % (va & 0xffffff), text)
     text = re.sub(r"\b(C_|il2c_|g_)(\w+)", lambda q: "r%06x_%s%s" % (va & 0xffffff, q.group(1), q.group(2)), text)
+    lost = sorted({(t, x) for t in (int(a, 16) for a in re.findall(r"\bFUNr[0-9a-f]{6}_([0-9a-f]{8})\(", text))
+                   for x in il2c_lift.own_regs(img, lf, t)})
+    if lost:
+        text = STANDIN % "; ".join("FUN_%08x: %s" % q for q in lost) + text
     _SRC[va] = (text, [x[1] for x in rp], this)
     return _SRC[va]
 
@@ -155,7 +175,7 @@ def attach(text, last=False, c=False):
     if not on():
         return text
     for va in sorted({int(x, 16) for x in re.findall(r"\bFUN_([0-9a-f]{8})\(", text)}):
-        s = _SRC.get(va)
+        s = cpp_of(va)
         if not s or re.search(r"noinline\) [^\n]*FUN_%08x\(" % va, text):
             continue
         d = re.search(r"(?m)^(?:extern \"C\" )?[\w ]+?(?:__cdecl |__stdcall )?FUN_%08x\(([^;\n]*)\);\n" % va, text)
