@@ -189,7 +189,7 @@ def _side(image):
         """ilcheck's made-up memory with some words chosen (`ov`: (address, calls so far) -> value; ("r", call) -> result),
         a frame word nothing wrote the same everywhere, and the object's own sections as they are"""
         def __init__(s, img, seed, ov, side):
-            s.side = side
+            s.side, s.lost = side, set()
             K.Mem.__init__(s, img, seed)
             s.ov, s.side, s.asked, s.uninit, s.old, s.by, s.loose = ov, side, [], [], {}, {}, set()
 
@@ -236,13 +236,35 @@ def _side(image):
                         return (s.pick((d, k)) >> (8 * (a & 3))) & 255
             return K.Mem.byte(s, a)
 
+        def rd(s, a, n):
+            if s.lost and any((a + k) & M32 in s.lost for k in range(n)):
+                s.wild = True
+            if n <= 16:
+                return K.Mem.rd(s, a, n)
+            # (a library function's block, page by page: only one instruction's access over a page's end is astray)
+            return b"".join(K.Mem.rd(s, q & M32, min(a + n, (q | 0xfff) + 1) - q) for q in [a] + list(range((a | 0xfff) + 1, a + n, 0x1000)))
+
         def wr(s, a, b, flt=False):
+            if len(b) > 16:
+                at = 0
+                while at < len(b):
+                    n = min(0x1000 - (a + at & 0xfff), len(b) - at)
+                    s.wr1((a + at) & M32, b[at:at + n], flt)
+                    at += n
+            else:
+                s.wr1(a, b, flt)
+
+        def wr1(s, a, b, flt):
             if not frame(a):
                 for k in range(len(b)):
                     t = (a + k) & M32
                     if t not in s.log and t not in s.old and t >= 0x1000:
                         s.old[t] = s.byte(t)
+            was = s.wild_at
             K.Mem.wr(s, a, b, flt)
+            if a + len(b) <= 0x1000:                           # (dropped, on both sides: astray only once it is read back)
+                s.wild_at = was
+                s.lost.update(range(a, a + len(b)))
             if not frame(a):
                 for k in range(len(b)):
                     s.by[(a + k) & M32] = (a, len(b))
@@ -953,7 +975,7 @@ def _side(image):
             s.A, s.B, s.n = Side(s.img), Side(s.img), 0
             s.B.uc.mem_map(OBJ, OBJN)
 
-        def one(s, o, cpp, runs=400, secs=12.0, only=None):
+        def one(s, o, cpp, runs=1200, secs=12.0, only=None):
             """-> the verdict for one version (a dict). only: one state, (seed, ov) as a wrong verdict gives it"""
             s.n += 1
             if s.n % 200 == 0:
@@ -1104,7 +1126,7 @@ def _side(image):
                 return None
 
             n, good = 0, 0
-            kept, seen = [], set()
+            kept, seen, astray = [], set(), set()
             if only:
                 runs = 1
             while n < runs and time.time() - t0 < secs and len(wrong) < 3:
@@ -1141,7 +1163,7 @@ def _side(image):
                             run(A, O.lo, O.hi, seed, m, ownA, siteA)
                         except K.NotJudged:
                             continue
-                        if not A.edges - cov and rng.random() > 0.05:
+                        if not A.edges - (cov | astray if m.wild else cov) and rng.random() > 0.05:
                             continue
                 try:
                     bad = pair(*state)
@@ -1149,8 +1171,11 @@ def _side(image):
                     nj[re.sub(r"[0-9a-f]{6,8}", "X", str(e))] += 1
                     continue
                 seen |= A.seen
-                if A.edges - cov:
-                    cov |= A.edges
+                if A.edges - (cov | astray if A.m.wild else cov):
+                    if A.m.wild:                               # (a branch only seen after a stray pointer: still wanted)
+                        astray |= A.edges
+                    else:
+                        cov |= A.edges
                     kept.append((state[0], state[1], list(dict.fromkeys(A.m.asked))[:400], list(dict.fromkeys(A.pairs))[:200]))
                 if bad is None:
                     good += 1
@@ -1233,7 +1258,7 @@ def judge(units, image, out, jobs, runs):
     print(dict(c))
 
 
-def run(corp, vas, d, jobs=3, n=1, runs=400, texts=None):
+def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None):
     """lift, compile and judge -> the verdicts"""
     import subprocess
     import liftforms
@@ -1255,7 +1280,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--versions", type=int, default=1, help="judge up to N of the lifter's versions, not only the first")
-    ap.add_argument("--runs", type=int, default=400, help="at most this many states a function")
+    ap.add_argument("--runs", type=int, default=1200, help="at most this many states a function")
     ap.add_argument("--texts", help='{"VA": "C++"}: these texts in place of the lifter\'s')
     a = ap.parse_args()
     vas = ["%08x" % int(v, 16) for v in a.va.replace(",", " ").split() + (open(a.vas).read().split() if a.vas else [])]
