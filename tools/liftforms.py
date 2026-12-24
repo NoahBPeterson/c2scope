@@ -296,6 +296,10 @@ def build_cases():
     for op in "fldz fld1 fldpi fldl2e fldl2t fldlg2 fldln2".split():
         case(op, op, "mov edx, [esp+4]", g1)
     case("fld m32", "fld dword ptr [edx]", "mov edx, [esp+4]", g1)
+    for n, w in (("down", "0f7ffh"), ("up", "0fbffh"), ("to zero", "0ffffh")):          # (int)x by hand
+        case("fistp under fldcw, %s" % n, "fld dword ptr [edx]|sub esp, 8|fnstcw word ptr [esp]|movzx eax, word ptr [esp]|or ah, 0ch|and eax, %s|mov [esp+4], eax|"
+             "fldcw word ptr [esp+4]|fistp dword ptr [edx+36]|fldcw word ptr [esp]|add esp, 8" % w, "mov edx, [esp+4]", "mov eax, 5")
+    case("fnstsw m16", "push ecx|mov dword ptr [esp], 0|fnstsw word ptr [esp]|pop ecx|and ecx, 3800h", GPR, "mov [edx+32], ecx")
     case("fld m64", "fld qword ptr [edx]", "mov edx, [esp+4]", "fstp dword ptr [edx+32]")
     case("fld st0", "fld st(0)", f1, g2)
     case("fld sti", "fld st(1)", f2, g2 + "|fstp qword ptr [edx+48]")
@@ -398,6 +402,8 @@ def build_cases():
                 case("%s xmm,m32" % op, "%s xmm0, dword ptr [edx+16]" % op, s, z)
             for op in "minss maxss".split():
                 case("%s xmm,m32 (a parameter)" % op, "%s xmm0, dword ptr [esp+8]" % op, s, z)
+            case("maxss, minss of a parameter an x87 store wrote last", "movss dword ptr [esp+8], xmm0|fld dword ptr [edx+20]|fstp dword ptr [esp+8]|"
+                 "xorps xmm0, xmm0|maxss xmm0, dword ptr [esp+8]|minss xmm0, dword ptr [edx+16]", s, z)
             case("cvtss2si r32,xmm", "cvtss2si eax, xmm1|mov [edx+32], eax", s, "")
             case("cvtss2si r32,m32", "cvtss2si eax, dword ptr [edx+16]|mov [edx+32], eax", s, "")
             case("cvtss2si r32,m32 (a parameter)", "cvtss2si eax, dword ptr [esp+8]|mov [edx+32], eax", s, "")

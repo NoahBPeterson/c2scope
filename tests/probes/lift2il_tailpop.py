@@ -35,12 +35,12 @@ _im._iat_dll = {1: "MSVCR80.dll", 2: "other.dll", 3: "other.dll", 4: "other.dll"
 check("callees import_pop: 0 for the C runtime's and for a name with __cdecl in it, else what the SDK says, or None",
       [_ce.import_pop(_im, _a) for _a in (1, 2, 3, 4, 5, 6, 7)], [0, None, 0, None, 4, 8, None])
 # a slot an unwind funclet reads: its stores stay where the function reads the slot too (Spore 0071ac50, 007cc7f0)
-_self.lines = ["I 1 OPASSIGN 0 0 | _l16:1004 <- t1:1004 ; eh=home", "I 2 OPASSIGN 0 0 | _l20:1004 <- t1:1004 ; eh=home",
-               "I 3 OPASSIGN 0 0 | _a4:1004 <- t1:1004 ; eh=home", "I 4 OPASSIGN 0 0 | _l24:1004 <- _l20:1004",
+_self.lines = ["I 1 OPASSIGN 0 0 | _l16:1004 <- t1:1004 ;eh=home", "I 2 OPASSIGN 0 0 | _l20:1004 <- t1:1004 ;eh=home",
+               "I 3 OPASSIGN 0 0 | _a4:1004 <- t1:1004 ;x=1 eh=home", "I 4 OPASSIGN 0 0 | _l24:1004 <- _l20:1004",
                "I 5 OPRET 0 0 |  <- [_a4:1004+8]:1004"]
 _self.eh_unread()
-check("lift2il eh_unread: only the stores to a slot nothing in the function reads are the unwind code's",
-      [(_l.split()[1], "eh=home" in _l) for _l in _self.lines], [("1", True), ("2", False), ("3", False), ("4", False), ("5", False)])
+check("lift2il eh_unread: only the stores to a slot nothing in the function reads stay marked as the handler's alone",
+      [_l.split(" ;")[1:] for _l in _self.lines], [["eh=home"], [], ["x=1"], [], []])
 # callee_reads looks at 0x800 bytes: a branch further on goes to the function's own code, whose [esp+24] is a local there,
 # and is no tail call (Spore 00a32550). mov eax, [esp+4]; je 0x1900; nops; .. | 0x1900: mov eax, [esp+0x18]; ret
 _code = bytearray(b"\x90" * 0xA00)

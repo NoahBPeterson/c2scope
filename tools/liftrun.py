@@ -361,7 +361,7 @@ def _side(image):
             s.asked.append((("r", g), a))
             return a, d, f
 
-        def left(s, g, j, o):
+        def remains(s, g, j, o):
             """what the g-th callee stores at +o of the frame object its argument j points to"""
             q = ("w", g, j, o)
             v = s.ov[q] if q in s.ov else val(s.seed, g, j, o, 9)
@@ -754,7 +754,7 @@ def _side(image):
                             if not s.blob:
                                 mine.add(o)
                             # (up to the next dword: at an odd address stands a char or a short, and its neighbour is another's)
-                            for z, x in enumerate(struct.pack("<I", mem.left(mem.g, j, o))[:4 - (odd + o & 3)]):
+                            for z, x in enumerate(struct.pack("<I", mem.remains(mem.g, j, o))[:4 - (odd + o & 3)]):
                                 mem.w[q + o + z] = (x, mem.g)
                                 s.wid.pop(q + o + z, None)
                     ra, rd, rf = mem.result(mem.g)

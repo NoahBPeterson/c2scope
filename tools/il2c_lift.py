@@ -641,12 +641,13 @@ class LiftEmitter(il2c.Emitter):
                     raise Unsupported("a by-value object built in place in a C unit")
                 st = "il2c_bi_%s" % n
                 if not any(("struct %s " % st) in x for x in self.prelude):
-                    mt = ["float" if c_ == "f" else "int" for c_ in n]
+                    mt = [{"f": "float", "c": "char", "h": "short"}.get(c_, "int") for c_ in n]
                     self.prelude.append("struct %s { %s __forceinline %s(%s) { %s } %s(const %s&); };\n" % (
                         st, " ".join("%s m%d;" % (t_, j) for j, t_ in enumerate(mt)), st,
                         ", ".join("%s p%d" % (t_, j) for j, t_ in enumerate(mt)),
                         " ".join("m%d = p%d;" % (j, j) for j in range(k_)), st, st))
-                vals = ["(%s)(%s)" % ("float" if c_ == "f" else "int", a_) for c_, a_ in zip(n, argv[q:q + k_])]
+                vals = ["(%s)(%s)" % ({"f": "float", "c": "char", "h": "short"}.get(c_, "int"), a_)
+                        for c_, a_ in zip(n, argv[q:q + k_])]
                 argv[q:q + k_] = ["%s(%s)" % (st, ", ".join(vals))]
                 tys[q:q + k_] = [st]
         return argv, tys

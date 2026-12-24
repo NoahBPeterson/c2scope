@@ -32,7 +32,7 @@ import argparse, collections, json, os, re, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import callcases, callcases_callee, callcases_frame, liftforms                                                            # noqa: check_python, FLOATS
+import callcases, callcases_callee, callcases_frame, callcases_seen, liftforms                                                            # noqa: check_python, FLOATS
 
 # ---- the cases ------------------------------------------------------------------------------------------------------
 # A case: name -> {role: [instructions]}. Role c is the caller, `void __cdecl c(char* p, int a, int b)`; e and f are what it
@@ -62,6 +62,10 @@ KNOWN_GENERAL["o->get()->m(x): x pushed before the virtual get() / c"] = (KNOWN[
 KNOWN_CPP["second result in ecx / c"] = KNOWN["second result in ecx"]
 KNOWN_CPP["second result in ecx / e"] = ("the callee's own code does not show that ecx is a result; its C++ returns eax alone", r"wrong: at p\+196")
 OWN = "the caller goes on with a value in a register that it knows this callee leaves alone"
+
+
+for _k in ("a dividend of 64 bits", "a signed dividend of 64 bits"):
+    KNOWN_CPP[_k + " / e"] = ("its C++ is an __int64 division, which cl calls the library for: the test links none", r"cl error: the object needs __a(?:u)?lldvrm")
 
 
 def known(table, k, v, m):
@@ -670,9 +674,11 @@ for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, var
     _f()
 _G[0] = "stack and flags"
 callcases_frame.written(case)
+callcases_seen.written(case)
 callcases.fill(unit)
 callcases_frame.fill(unit)
 callcases_callee.fill(unit)
+callcases_seen.fill(unit)
 
 
 # ---- building -------------------------------------------------------------------------------------------------------
@@ -704,7 +710,10 @@ def cl_source(names):
 def source(names):
     if CL:
         return cl_source(names)
-    out = ["// written by tools/liftcalls.py: naked callers and callees, one pair per way of passing values"]
+    out = ["// written by tools/liftcalls.py: naked callers and callees, one pair per way of passing values",
+           'extern "C" __declspec(naked) void _aullshr() { __asm {'] + lines(   # (the library's unsigned __int64 >> cl)
+               "cmp cl, 40h|jae L2|cmp cl, 20h|jae L1|shrd eax, edx, cl|shr edx, cl|ret|L1:|mov eax, edx|xor edx, edx|and cl, 1fh|shr eax, cl|ret|"
+               "L2:|xor eax, eax|xor edx, edx|ret") + ["} }"]
     fn = lambda n, r: "f%04d_%s" % (n, r)
     for n, k in enumerate(names):
         if k in UNITS:
@@ -990,23 +999,26 @@ def pair_runs(img, todo):
             return None if not m else s.sp + (1 if m[1] == "a" else -1) * int(m[2])
 
         def link(s, x, tg, dst):
-            if tg not in s.prog and not CL:
+            if tg not in s.prog and not CL and A.mem[tg - A.base:tg - A.base + 3] != b"\x80\xf9\x40":      # (_aullshr: source())
                 raise K.Wrong("call", "a call of %x" % tg)
             if s.depth > 20:
                 raise K.NotJudged("recursion")
             n, il = x["n"], s.il
-            if any(k.startswith("bc") for k in n):
-                raise K.NotJudged("a class with a copy constructor")
             regs = {r: 0xBAD00000 + 0x1111 * k for k, r in enumerate(R32 + ("ebp",))}
             passed = {k: r for k, r in enumerate(s.prog["regs"].get(str(x["a"]), ())) if r}
             if "thiscall" in n:
                 passed[0] = "ecx"
-            words, sp = b"", s.sp - ROOM - 0x100
+            words, sp, copies = b"", s.sp - ROOM - 0x100, []
             if "sret" in n:
                 words += struct.pack("<I", sp - 0x200)
             for k, q in enumerate(x["s"][1:]):
                 nm = q.split(":")[0]
                 w = s.v[nm] if nm in il.argty and nm in s.v else s.src(q, x)
+                if "bc%d" % k in n:                                   # a class with a copy constructor: it runs on the argument's place
+                    z, c = n["bc%d" % k].split(".")
+                    copies.append((int(c, 16), len(words), w & K.M32))
+                    words += b"\xdb" * int(z)
+                    continue
                 if "bv%d" % k in n or "bs%d" % k in n:
                     z = int(n.get("bv%d" % k) or n["bs%d" % k])
                     words += s.m.rd(w & K.M32, z)
@@ -1038,6 +1050,9 @@ def pair_runs(img, todo):
             s.m.wr(sp, struct.pack("<I", 0) + words + b"\xdb" * (0x200 - len(words)))
             for a in range(sp - ROOM + 0x200, sp + 0x204):
                 s.m.w.pop(a, None)
+            for c, o, w in copies:
+                s.m.wr(sp - 0x80, struct.pack("<II", 0, w))
+                Run(s.prog, c, s.m, sp - 0x80, {**regs, "ecx": sp + 4 + o}, s.depth + 1).go()
             if tg not in s.prog:                                     # (the runtime library's: __allmul, __ftol2)
                 got = A.helper(tg, s.m.r, sp, regs)
                 got = (got[2], "5008") if dst and K.TY[dst.rsplit(":", 1)[1]][0] == "f" else (got[0] | got[1] << 32, "1008")
