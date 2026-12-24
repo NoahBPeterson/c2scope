@@ -143,9 +143,52 @@ def table(img):
     return got
 
 
-def returns(img, va):
-    """What the callers of the function at va say it returns: "value" (one of them reads eax), "byte" (they read only
-    al), "void" (three or more sites, none of which reads it or passes it on), or None (cannot tell)"""
+def owner(img, a):
+    """The start of the function the code at a belongs to: the call target before it whose jumps reach a. None: not seen"""
+    import bisect, callregs
+    starts = img.__dict__.get("_starts")
+    if starts is None:
+        starts = img._starts = sorted(k for k in table(img) if isinstance(k, int))
+    n = bisect.bisect_right(starts, a)
+    for va in reversed(starts[max(0, n - 3):n]):
+        try:
+            if a in callregs.body(img, va)[0]:
+                return va
+        except Exception:
+            pass
+    return None
+
+
+def passed_on(img, va, deep=4, most=12):
+    """Does a function that calls the one at va return with the eax it came back with, and do its own callers read that?
+    -> their answer ("value" / "byte") or None"""
+    import callregs
+    for a in callregs.sites(img, va)[:most] if deep else ():
+        p, n = a + 5, 0
+        while p is not None and n < 24:
+            nx = None
+            for i in img.insns(p, 0x40) or ():
+                n += 1
+                m, o = i.mnemonic, i.op_str
+                if m == "ret":
+                    f = owner(img, a)
+                    got = returns(img, f, deep - 1) if f is not None and f != va else None
+                    if got in ("value", "byte"):
+                        return got
+                    break
+                if m == "jmp" and o.startswith("0x"):
+                    nx = int(o, 16)
+                    break
+                if m in ("call", "int3") or m[0] == "j" or access(m, o) is not None:
+                    break
+            p = nx
+    return None
+
+
+def returns(img, va, deep=4):
+    """What the callers of the function at va say it returns: "value" (one of them reads eax, or returns it to a caller
+    that does), "byte" (they read only al), "void" (three or more sites, none of which reads it or passes it on), or None
+    (cannot tell)"""
     s = table(img).get(va)
     if not s:
         return None
@@ -153,6 +196,12 @@ def returns(img, va):
         return "value"
     if s.get("b"):
         return "byte"
+    if s.get("open") and hasattr(img, "insns"):
+        memo = img.__dict__.setdefault("_passed_on", {})
+        if va not in memo:
+            memo[va] = None                            # (functions that call each other)
+            memo[va] = passed_on(img, va, deep)
+        return memo[va]
     return "void" if s.get("none", 0) >= 3 and not s.get("open") else None
 
 

@@ -623,7 +623,7 @@ def disasm(img, at):
     for r, va in at.items():
         out[r] = []
         for i in im.insns(va, 0x400):
-            if i.mnemonic == "int3":
+            if i.mnemonic == "int3" or i.bytes[:2] == b"\0\0":
                 break
             out[r].append("%x  %s %s" % (i.address, i.mnemonic, i.op_str))
     return out
