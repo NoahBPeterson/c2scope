@@ -3782,6 +3782,19 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
     if (!log) return;
     f = *flocp(&lyloc, r, stk); fg = rd(f + 8);
     head = rd(rd(fg) + 0x1c); last = rd(rd(fg + 4) + 0x20);
+    if (d && d->cold >= 0) {                       /* a `/` in ORDER says which blocks are cold: c2's own switch to the
+                                                    * cold section (PogoOptSeparateDeadCode puts it before the first
+                                                    * block with no count) would move with that block and cut the
+                                                    * function in three. Without a `/` it stays */
+        DWORD tls = tlsblock();
+        for (t = rd(head + LNEXT); t && t != last; t = g) {
+            g = rd(t + LNEXT);
+            if (rb(t + LKIND) != 0x16 || (rd(t + LOP) & 0xffff) != lyop) continue;
+            LYF(6)(t, 0);
+            if (tls && rd(tls + lycnt)) --*(DWORD *)(tls + lycnt);
+            out("# c2force %d layout %s: c2's own switch to the cold section dropped\n", d->n, fn);
+        }
+    }
     for (t = rd(head + LNEXT); t && t != last; t = rd(t + LNEXT)) {
         if (!nb || bl[nb - 1].cnt < 0 || (rb(t + LKIND) == 0x1a && bl[nb - 1].cnt)) {
             if (nb && bl[nb - 1].cnt < 0) bl[nb - 1].cnt = -bl[nb - 1].cnt;
