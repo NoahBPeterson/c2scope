@@ -799,6 +799,11 @@ def fors(u, L):
     if not a or a != b and _key(cond, u, {}) != b and _key(L.guard.cond, u, {}) != _key(cond, u, {}):
         return False
     pre = L.lst[:L.i]
+    if KEEPHALF[0] and c[1] == "!=" and strip(c[2]) == "0" and any(
+            x.kind == "stmt" and SET.match(x.text) and SET.match(x.text).group(1) == strip(c[0]) and
+            re.match(r"^\w+$", strip(SET.match(x.text).group(2))) and count(L.guard.cond, strip(SET.match(x.text).group(2)))
+            for x in pre):
+        return False                               # (`if (n) { k = n; do .. while (--k); }`: the copy is behind the test)
     if any(not (_pure(x) and (SET.match(x.text).group(1) in st)) and not re.match(r"^[\w ]+ \w+(?:\[\d+\])?;$", x.text or "")
            for x in pre):
         return False                               # (values the loop does not change, read ahead of it)
@@ -812,8 +817,10 @@ def fors(u, L):
     if not inc and not WHILES[0]:
         return False
     g = degoto._idx(L.outer, L.guard)
-    L.outer[g:g + 1] = pre + [N("for", text="; %s; %s" % (cond, ", ".join(inc)), body=body) if inc else
-                              N("while", cond=cond, body=body)]
+    new = N("for", text="; %s; %s" % (cond, ", ".join(inc)), body=body) if inc else N("while", cond=cond, body=body)
+    if id(L.n) in u.loops:
+        u.loops[id(new)] = u.loops[id(L.n)][0], new
+    L.outer[g:g + 1] = pre + [new]
     return True
 
 
@@ -846,7 +853,7 @@ def bound(u, node, lst):
         if not m or CALL.search(x.text):
             break
         v, e = m.groups()
-        if count(cond, v) != 1:
+        if count(cond, v) != 1 or KEEPHALF[0] and "volatile" in e:       # (a read of its own, once)
             continue
         kept = [y.text for y in lst[k + 1:i] if y not in gone]
         if not re.match(r"^t\d+$", v) or count(whole, v) != 3 or any(
@@ -905,11 +912,11 @@ def undo(text, steps=STEPS):
     return x if x != text else None
 
 
-def level(u):
+def level(u, keep=()):
     """A loop body that ends in `if (c) { A } else { leave }` where A steps variables: `if (!c) { leave } A`, the steps on
     the loop's own level, where the other steps look for them."""
     for _l, _i, n, _p in list(walk_nodes(u.body)):
-        z = n.body[-1] if n.kind == "do" and n.cond not in ("0", "1") and n.body else None
+        z = n.body[-1] if n.kind == "do" and n.cond not in ("0", "1") and n.body and u.loops[id(n)][0] not in keep else None
         if z is None or z.kind != "if" or not z.els:
             continue
         go, out = degoto.falls(z.then), degoto.falls(z.els)
@@ -920,11 +927,38 @@ def level(u):
             n.body[-1:] = [N("if", cond=degoto.negate(z.cond) if go else z.cond, then=off)] + on
 
 
+KEEPHALF = [os.environ.get("L2C_LOOPHALF", "1") == "1"]
+
+
+def half(n):
+    """Is this `for` one that c2's loop was not taken back to: a counter and, stepped beside it, a pointer that index
+    could not write as the counter's (its start is no plain value)?"""
+    st = [re.match(r"^\s*(\w+) = (.*)$", x) for x in n.text.split(";", 2)[2].split(", ")]
+    if len(st) < 2 or not all(st):
+        return False
+    by = {m.group(1): lin(m.group(2)) for m in st}
+    by = {v: c for v, (t, c) in by.items() if t == {v: 1}}
+    at = "\n".join(degoto.emit(n.body))
+    cond = n.text.split(";", 2)[1]
+    return " < " in cond and any(c == 1 for v, c in by.items() if count(cond, v)) and any(
+        abs(c) > 1 and not count(cond, v) and any(count(m.group(0), v) for m in re.finditer(r"\*\([\w ]+\*\)\(.*", at))
+        for v, c in by.items())
+
+
 def body(text, steps):
-    """undo for the last function of text."""
+    """undo for the last function of text; a loop it leaves half done stays as it was."""
+    x, halves = _body(text, steps, ())
+    if halves:
+        x, _h = _body(text, steps, halves)
+    return x
+
+
+def _body(text, steps, keep):
     u = branchform.Unit(text)
     changed = False
-    level(u)
+    u.loops = {id(n): (k, n) for k, (_l, _i, n, _p) in enumerate(walk_nodes(u.body)) if n.kind == "do"}
+    loop = lambda n: u.loops.get(id(n), (None,))[0]
+    level(u, keep)
     for step in steps:
         if step == "range":
             continue
@@ -935,6 +969,8 @@ def body(text, steps):
             u.consts = _consts(u)
             hit = False
             for lst, i, n, path in list(walk_nodes(u.body)):
+                if keep and loop(n) in keep:
+                    continue
                 if step == "bound":
                     hit = n.kind == "for" and bound(u, n, lst)
                 elif n.kind == "do" and n.cond not in ("0", "1"):
@@ -947,7 +983,9 @@ def body(text, steps):
     x = u.text() if changed else None
     if x and text.endswith("\n") and x.endswith("\n\n"):
         x = x[:-1]
-    return x if x != text else None
+    halves = () if keep or not changed or not KEEPHALF[0] else tuple(
+        loop(n) for _l, _i, n, _p in walk_nodes(u.body) if n.kind == "for" and loop(n) is not None and half(n))
+    return x if x != text else None, halves
 
 
 MORE = (("+loop", STEPS), ("+loopfield", STEPS[:6] + ("fields",) + STEPS[6:]),

@@ -541,6 +541,33 @@ call named (2 / 1), every constant start value moved above the loads (1 / 3), th
 4), inlined members' fields addressed off the outer object by displacement (0 / 4). Naming a constant or moving its
 definition never changed the bytes.
 
+### Loops with two ways out, picks and early returns (`tools/flowform.py`, 2026-12-24)
+
+The first C++ is goto-free, but a loop that c2 rotated keeps its guard and its bottom test apart when it has a second way
+out. `flowform.py` runs last on the version that goes first (`L2C_FLOWFORM=0` turns it off):
+
+- `if (c) { for (;;) { A; if (b) break; S; if (!c) return; } R }` is `while (c) { A; if (b) { R; break; } S }`. The guard
+  and the bottom test are compared with the values the loop starts from; what stands between the guard and the loop goes
+  into the loop when it is arithmetic or a read that the loop does not change (c2 moved it out). With nothing between the
+  two tests it is `while (c && b) S`. 4 of 1,000 hard functions match by it alone.
+- `t = &a; if (c) t = &b;` on two locals is `if (!c) t = &a; else t = &b;`: the address c2 sets ahead of the jump is the
+  arm written first (std::max, std::min).
+
+`joinret.py` joins equal returns into one; it no longer joins `if (c) return e;` (`L2C_GUARDRET=0`: as before). A return
+that the test jumps over stands there in the source: c2 copies returns to jumps that go to them.
+
+`loopform.py` keeps three loops as they stand (`L2C_LOOPHALF=0`: as before), because half of its rewrite is worse than
+none: a counter and a pointer still stepped side by side after all its steps (the pointer's start is a read, so it cannot
+be written as `start + i * K`); a count-down whose variable is copied behind the test of the guard; and a bound that is a
+volatile read is not moved into the test. Without any of `loopform.py` the 1,000 hard functions gained 6 and lost 2, the
+1,198 solved ones lost 11 and gained none: the three conditions keep the 13 and win 4 of the 6 back.
+
+What did not help, measured on 601 misses of the hard list (32,000 texts, up to four rewrites on top of each other, the
+best two kept each time): swapped arms, guards for nested ifs, returns joined or doubled, `&&` split or joined, `?:`,
+loops turned over, one-case switches, tails copied. 9 functions matched, 7 of them by the rules above or by one shape
+each. Jumps in place of the flags `degoto.py` writes (131 of 2,051 functions) changed nothing: c2 threads them. A first
+text whose blocks are the original's misses for its values, not for its ifs.
+
 ## Readings lbench tries (2026-12-10)
 
 The same instructions come from several sources that c2 does not compile alike, so `il2c_lift.unit` gives the plain
@@ -593,6 +620,48 @@ Tried without effect: `__restrict` on every other base pointer (3 of 160), typed
 `__declspec(noalias)` on callees (drops stores), one barrier between every two stores (0 of 1,813).
 Open: the fixed hash_map constructor (32 identical copies): three empty temporaries share one stack slot in the original.
 
+## Small objects as values (`tools/objvals.py`, `calleebody.py`, `condtemp.py`, `insertform.py`, 2026-12-24)
+
+Containers pass, return and copy objects of one to four words. In lifted text each word is an `int` of its own, and cl
+allocates and schedules that otherwise. These rules write the type, its constructor and the copy, in the first answer
+(`+val`; the reading before them is next). Each cause was found by one edit that made a function match; the numbers are
+functions of a 7,239-function learning set that the rule changed / made match / lost. Tests:
+tests/probes/lift_objvals.py. Off: `L2C_OBJVALS=0` (all), or the switch named.
+
+| the machine code | what the source had | rule | measured |
+|---|---|---|---|
+| a byte 0 stored in a frame slot whose dword is pushed | an empty class by value: `false_type()` | `tags`, with a body for the callee (`calleebody`: which parameters it reads, writes, keeps; `L2C_CALLEEBODY`) | with the next: 121 / 26 / 0 |
+| key words copied and zeros stored into an object right before the call that gets its address | `f(value_type(key, mapped_type()))`. One register for all zeros: the value type has no constructor; one each: it has | `pairs` | see above |
+| three or more addresses handed to parameters the callee never looks at | `Hash(), Equal(), Alloc()` by const reference | `empties`; `copied`: an object made by its constructor and copied whole | 32 / 29 / 0 |
+| bytes of the frame nothing names, above an object whose address is taken | the object is that much larger | `widths` (`L2C_OBJWIDTHS`) | 320 / 9 / 0 |
+| `jmp eax` as the last call, with a frame object's address out before | the object it calls is `restrict`, frame objects out of scope | `tail_calls` | 32 / 3 / 0 |
+| the last argument is the home the result goes to, never set, and the callee never reads it | `it = uninitialized_copy(first, last, dest, tag())`: iterators by value, an iterator returned, an empty tag | `spent` | the next two together: 82 / 69 / 0 (`L2C_CONTAINERS`) |
+| three arms that end in the same `end = begin + n` | a vector's `operator=`: the statement stands once, behind the arms | `one_end`, `reread`, `pointers`, `spans`, `scaled` | |
+| a frame word set to 0 at the start and never read; a register tested for bits 2 and 1, a destructor behind each | `String s = n ? widen(n) : String();` | `condtemp` (`L2C_CONDTEMP`) | 42 / 33 / 0 |
+| `add esi, eax` before the address of the returned object is loaded | `return pair<iterator, bool>(iterator(node, bucket), true)` (after it: a plain structure of three words) | `insertform.inserted` (`L2C_INSERTFORM`) | with the next: 28 / 15 / 0 |
+| a search loop left with `jmp` to a second test of its pointer | `for (; p; p = p->next) if (eq) break; if (!p) { .. return made; } return found;` | `insertform.found`, `read_ahead` | |
+
+What cl keeps apart, measured on these:
+
+- **A pointer read and an integer read of one address are two values.** `x.mpEnd - x.mpBegin` and `copy(x.mpBegin,
+  x.mpEnd)` load `mpEnd` twice when the arguments are typed as pointers; with `int` arguments one register or a spill
+  serves both (`pointers`). Everywhere else than in the vector's shape the rule changes 481 functions, makes none
+  match and loses 12, so it stays there.
+- **A copy constructor whose effects c2 cannot see** makes every word of the object memory. The original's stood in the
+  unit; `__declspec(noalias)` on it gives the same code. It must take a pointer: with the address passed as an integer
+  c2 drops the stores into the object as dead (tools/liftrun.py found that; the bytes of the matches were the same).
+- **The flag word of a conditional temporary** is made only for a class with a destructor: no text with a variable of
+  its own keeps the first store of 0.
+- **An iterator inside a pair** is made before the pair's address is loaded, three words of one structure after it.
+- **A by-value argument** through an inline function is evaluated before the call's other arguments are pushed.
+
+Tried and left out: two-word copies as a structure or an `__int64` (89 changed, 1 match), a scalar copied from a
+parameter as a structure (9, 0), one or two empties by reference (loses), a body for every callee (loses), members
+stored in their order outside a container's copy constructor (136 changed, 3 matched, 18 lost).
+
+Open: a hash table's walk with the conditional title (8 functions), the conditional temporary of an empty string kept in
+registers (3), `insert` with a key of three words (6).
+
 ## EH scopes (`tools/eh_scopes.py`, 2026-12-09)
 
 What eh_unit's fixed shapes refuse (several objects, inlined constructors and destructors, objects in nested blocks) is
@@ -642,6 +711,45 @@ A web of xmm values that a packed instruction reads or writes is an `__m128` (`e
 vector `_mm_cvtss_f32`. cl realigns the frame of any function with an `__m128`, so the `#pragma optimize("y", off)` that
 a plain ebp frame gets must not be there (with it cl takes ebx for the frame). `SseMin` and `SseSaturate255ToByte`
 (sse_helpers.h) cover the `minss` shapes. RenderWare's vector code in Spore is /GL: it lifts, and cannot match.
+
+## Library algorithms (`tools/libforms.py`, `tools/vecinsert.py`, `tools/vecone.py`, `tools/vecrange.py`, `tools/hashins.py`, 2026-12-24)
+
+A container's templates are in every program once per element type, and the lift of one was right and far from the
+source: cl's registers follow where the library's inline functions begin and end, which no rewrite of one statement
+restores. So the function is recognised as a whole and written again. `vecinsert.Eval` runs the lifted tree on values
+(a temporary is a sum of parameters, members with the time of their load, call results), so cl's shifts, copies and
+merged tails are gone before anything is compared; an entry finds the algorithm's parts in it and prints the library's
+text with the element's size, members and functions put in. `libforms.py` lists the entries; it is the last step on the
+version that goes first, and the plain reading stays the next one. `L2C_LIBFORMS=0` turns it off.
+
+| entry | what it knows |
+|---|---|
+| `vecinsert` | `insert(position, n, value)` of a vector {begin, end, capacity} |
+| `vecone` | `insert(position, value)`, which is also `push_back`'s slow half |
+| `vecrange` | `insert(position, first, last)` |
+| `hashins` | `insert(value)` of a hash table with chained nodes: any hash that xors words or walks a string, any comparison, node and allocator |
+
+What decided exactness, each found by taking the matching text apart (15.00; 14.00 gives the same):
+
+- A copy or relocation goes through an inline function of its own; the tag it is dispatched on is an empty structure
+  passed by value, the iterator it returns a local with an empty constructor.
+- The number of bytes to allocate is a variable (`nb = n * size`), the new size one variable set by one `?:`.
+- The end in the new storage is one variable: `end = move(..); construct(end); ++end; end = move(.., end);`.
+- An element's copy constructor takes the address it copies from as an operand, called or inlined; a member that counts
+  references is assigned in a function of the two members' addresses.
+- `*(int*)(self + 4)` is only written where the member still has the value the code read (`Text.seen`). liftrun.py found
+  three wrong texts without this rule; with it they matched.
+- A function that returns its object through a pointer lets cl share the object's slot only when its body is in the unit
+  and does not keep the address (`vecinsert.bodies`, where the callee's code is the plain construct loop).
+
+- A comparison called in a loop that only reads: cl knew that and loads members again where it likes. The callee's body,
+  written by the lifter itself, stands in the unit (`tools/leafbody.py`); a declaration cannot say it.
+- `insert`'s result {iterator, bool} built from an iterator object, or from three words: the bucket's place is added up in
+  the object's own register in the first case (`hashins.nested`). A key of 64 bits compared as one integer.
+
+To add an entry: `tools/inlinemine.py` counts, over a project's matched functions with source, which inline functions they
+call and what the lift has in their place; `tools/ruletry.py RUNDIR MODULE:rewrite --corpus C` scores a rewrite over a run
+(fires, gains, loses, closer, further) in seconds per thousand functions; `why(text)` says what an entry did not understand.
 
 ## Flags the code shows (`tools/flagfix.py`, 2026-12-09)
 
@@ -746,6 +854,65 @@ What this pass changed (`sp1208` -> `sp1208i`, each step measured, no MATCH lost
 Left: the structure rows are a long tail (each rule above is worth one to four rows); load reuse is the largest
 single cause and the place for a rule from loadcse.md's table; inline-asm x87 control-word code (`fnstcw`) has no
 C form; the /O2 EH rows needed multi-object inline constructors ("EH scopes").
+
+## Forms read off the instructions (`tools/valform.py`, `lastform.py`, 2026-12-24)
+
+The last steps of the first answer. Each rule looks for one thing in the code that the text as it stands would not compile
+to, and writes the source that does. A result that would not compile (`il2c_lift._compiles`) is dropped.
+
+| Module | What the code shows | What is written |
+|---|---|---|
+| `valform.py` | a constant's width, a byte compared as an int, one unsigned compare for a range, two copies of what follows an `if`, a loop test that is there once, 16-bit moves, a missing sign word | the type or form that gives it; `find` of a sorted vector as the library has it |
+| `iterform.py` | the next element loaded before the step | `*it++`, a deque's and a hash table's iterator, `begin()` |
+| `stepbase.py` | a member's first load through its object, the member's address after it | the load through the object, then the address |
+| `tailscope.py` | a last call that is a jump | locals whose address went out in a block that ends before it |
+| `lastform.py` | a call's float result stored once | `*p = f();`, unless p itself is read from memory (cl may read it before the call: Spore 00ba5e10) |
+
+A recognised library algorithm (`libforms.py`) is final: the object rules do not touch it afterwards. Switches:
+`L2C_VALFORM`, `L2C_LASTFORM`, `L2C_ITERFORM`, `L2C_STEPBASE`, `L2C_TAILSCOPE`, `L2C_FLOATRESULT`, `L2C_LIBFORMS` = 0.
+`L2C_RULERR=1` shows an error inside `libforms` instead of leaving the rule out.
+
+## The search when the first answer misses (`lbench.py`, 2026-12-24)
+
+The lifter writes some 430 versions of an /O2 function (a reading of its control flow, one or more rewrites on top). They
+compile to about 43 different codes. What `lbench.py run .. --task lift2il` does with them, all limits in seconds of CPU
+(`clbatch.now`; the time of day outside Linux), so that a busy machine finds the same matches as an idle one:
+
+1. **The versions in the order of what they are worth** (`tools/vorder.py`): how often a version with that rewrite matched
+   elsewhere (`tools/vorder.json`), and what the rewrite did on this function so far (nothing new: last; closer: first). It
+   stops at a worth of 0.03.
+2. **`nearmiss`** on up to eight versions with different code, those within a cost of 30 (one per instruction that differs, two
+   more per instruction that is another one with the registers left out).
+3. **The right parts of several versions in one text** (`tools/regionjoin.py`). Each version's code is compared with the
+   original instruction by instruction. Where the closest version is wrong and another one is right, the other's text is split
+   into the parts that differ (changed lines, together when they set or declare the same variable); each part is compiled on
+   its own in the closest text, the ones that help are put together, and it goes on from there.
+4. The versions left out in step 1, down to a worth of 0.002, then 2 and 3 again.
+5. The readings on the closest versions (`regfix2.py`, `second.py`), then 2 and 3 again, as long as the code comes closer.
+
+A match is the original's bytes, whatever made it. A joined text that does not match may compute something else (a part can miss
+a line it needs), so a row without a match keeps the closest text that is not a joined one.
+
+After step 3 it ends for a function whose closest text is still further off than 60 (`L2C_FAR`): of 122 functions that
+started that far off, 1 matched later, and that one was closer than 60 after the first join.
+
+400 Spore functions (246 of them without a match at the first answer and compiled with cl 15.00), 60 + 40 s each, nothing
+cached:
+
+| | before | now |
+|---|---|---|
+| matches among the 246 | 81 | 101 |
+| found within 5 / 10 / 20 / 40 s | 68 / 77 / 81 / 81 | 81 / 90 / 98 / 101 |
+| CPU s of search a match | 28.5 | 25.1 |
+
+(The numbers leave out the lifting of the versions, about 4 CPU s a function, the same on both sides.) On 1,500 functions
+nothing was fitted to: 432 match with the first answer, 880 (58.7%) with the search (measured before the early stop, which
+lost none of 358 matches on 813 other functions). Three of the 81 are no longer found.
+
+`L2C_ORDER=0` / `L2C_REGIONJOIN=0`: as before (every version in the lifter's order; steps 2 to 4 left out). `L2C_VARIANT_BUDGET`
+(60): the seconds a row gets. A result's `phases` say where they went. `L2C_VLOG=DIR` writes every version compiled, with its
+code, to DIR/VA.jsonl. After new rewrites were added, `vorder.py learn` makes the table again from a run with `L2C_MATRIX=1`;
+a rewrite the table does not know is tried late.
 
 ## Near misses (`tools/nearmiss.py`, `lbench.py run .. --search N`, 2026-12-10)
 

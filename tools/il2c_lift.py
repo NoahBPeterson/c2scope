@@ -3079,6 +3079,24 @@ def eh_unit(lf, em, va, params, typed, head):
     return "\n".join(hd_ + sub + [cdecl]) + "\n\n" + fn + "\n"
 
 
+def _placement_copies(stmts, off, state):
+    """The statements without cl's stores of a placement address in the home of the parameter at off: the last one in
+    front of a mark that enters the state, no call between. Any other store there is the source's: a variable that
+    shares the home (`end = move(..)` in a vector's insertion; it was dropped with them, and the parameter's old value read)."""
+    store, last = re.compile(r"^\s+\*\(int\*\)&\(a%d\) = \(int\)\(t\d+\);$" % off), None
+    gone = set()
+    for k, l in enumerate(stmts):
+        if store.match(l):
+            last = k
+        elif re.match(r"^\s*__EH\(%d\);$" % state, l):
+            if last is not None:
+                gone.add(last)
+            last = None
+        elif re.search(r"\bFUN_|->|\)\(|__EH\(", l):
+            last = None
+    return [l for k, l in enumerate(stmts) if k not in gone]
+
+
 def eh_scoped(lf, il, this_alias, img, va, params, ret, typed):
     """The general writer of EH states as scopes (eh_scopes.py), for what eh_unit refuses: the C++, or None with the
     reason in lf.eh_scope_why. L2C_EHSCOPES=0: off."""
@@ -3099,9 +3117,9 @@ def eh_scoped(lf, il, this_alias, img, va, params, ret, typed):
     stmts = eh_tidy([l for l in lines[1:-1] if not DECL.match(l)])
     decls = [l for l in lines[1:-1] if DECL.match(l)]
     if any(x["kind"] == "pdelete" for x in lf.eh["states"]):
-        for x in lf.eh["states"]:                        # cl's own copy of the placement address
+        for n_, x in enumerate(lf.eh["states"]):         # cl's own copy of the placement address
             if x.get("off2"):
-                stmts = [l for l in stmts if not re.match(r"^\s+\*\(int\*\)&\(a%d\) = \(int\)\(t\d+\);$" % x["off2"], l)]
+                stmts = _placement_copies(stmts, x["off2"], n_)
         stmts, decls = _params_for_copies(stmts, decls, True)
     body = "\n".join(["{"] + decls + stmts + ["}"])
     if os.environ.get("L2C_EHDEGOTO", "0") != "0" and degoto.HAS_GOTO.search(body):
@@ -4288,6 +4306,20 @@ def _od_unit(img, va, size, mask, flags, partial, od):
     return text, lf
 
 
+def _dressed(text, lf, size):
+    """text through the steps _settled takes with the version that goes first: objects, loops, ways out."""
+    import flowform, loopform
+    for fn in (lambda t: objforms.forms(t, lf) if objforms.ON else t,
+               lambda t: loopform.undo(t) if os.environ.get("L2C_LOOPFORM", "1") == "1" and size <= 4500 else t, flowform.first):
+        try:
+            x = fn(text)
+        except Exception:
+            continue
+        if x and x != text and _compiles(x):
+            text = x
+    return text
+
+
 def _settled(vs, text, lf, va, size, flags):
     """unit's last steps, which see every version: what the instructions leave no doubt about, callees with a register
     convention of their own, and the order the versions are tried in."""
@@ -4296,6 +4328,15 @@ def _settled(vs, text, lf, va, size, flags):
         vs = structfix2.settle(vs, va, lf)
     import regcallee                                # callees with a register convention of their own, into the unit
     asc_ = bool(flags) and "/TC" in flags.split()
+    if _RAW[0] and size <= 4500 and not asc_ and not (flags and "/Od" in flags.split()):
+        import refptr, argobj                    # reference-counted pointers as objects (refptr.py): the version that goes first
+        try:
+            x = refptr.raised(argobj.unslot(_RAW[0], lf) or _RAW[0], lf)
+            x = x and refptr.mend(first_form(x, lf, va, flags))
+        except Exception:
+            x = None
+        if x and _compiles(x):
+            vs = vs + [("refptr", x)]
     if asc_ and regcallee.on():                                        # (a rule after c89 wrote a C++ declaration)
         vs = [(n_, t_.replace('extern "C" ', "")) for n_, t_ in vs]
     at_ = [(n_, regcallee.attach(t_, c=asc_)) for n_, t_ in vs]
@@ -4315,6 +4356,7 @@ def _settled(vs, text, lf, va, size, flags):
     if os.environ.get("L2C_FIRSTPICK", "1") == "1":
         import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
         vs = firstpick.order(vs, lf, va, flags)
+    vs = [v for v in vs if v[0] == "refptr"] + [v for v in vs if v[0] != "refptr"]
     if objforms.ON and not asc_:                  # the version that goes first, once more: later rules wrote stores anew
         try:
             t_ = objforms.forms(vs[0][1], lf)
@@ -4331,8 +4373,47 @@ def _settled(vs, text, lf, va, size, flags):
         k_ = 0
         if x and _compiles(x):
             vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
+        import flowform                          # branches and loops with two ways out (flowform.py)
+        x = flowform.first(vs[0][1])
+        if x and _compiles(x):
+            vs, k_ = [(vs[0][0] + "+flow", x)] + [v for v in vs if v[1] != x], k_ + 1
         if not FIRST[0]:
             vs = vs + loopform.variants(vs[k_:])
+    if not asc_ and not (flags and "/Od" in flags.split()):
+        import libforms                          # a library's algorithm as the library writes it, the reading as it was next
+        whole = None
+        for n_, t_ in vs[:2] if vs[0][0].startswith("refptr") else vs[:1]:
+            try:                                 # (counted pointers made objects hide an algorithm: the reading behind them too)
+                whole = libforms.first(t_ if t_ is vs[0][1] else _dressed(t_, lf, size), getattr(lf, "img", None), va, flags)
+            except Exception:
+                if os.environ.get("L2C_RULERR"):
+                    raise
+            if whole:
+                vs = [(n_ + "+lib", whole)] + vs
+                break
+    if not asc_ and not (flags and "/Od" in flags.split()) and not whole:       # (a whole algorithm is as its library has it)
+        import refptr, iterparam, grouped, argobj
+        for n_, f_ in (("+val", refptr.by_value), ("+arg", lambda t: argobj.rewrite(t, lf)), ("+tail", lambda t: refptr.tail_calls(t, lf)), ("+iter", lambda t: iterparam.rewrite(t, lf, va)),
+                       ("+group", lambda t: grouped.rewrite(t, lf))):
+            x = f_(vs[0][1])
+            if x and x != vs[0][1]:
+                vs = [(vs[0][0] + n_, x)] + vs
+        import objvals                           # small objects as values (objvals.py), the reading as it was next
+        try:
+            x = objvals.first(vs[0][1], lf)
+        except Exception:
+            x = vs[0][1]
+        if x != vs[0][1] and _compiles(x):
+            vs = [(vs[0][0] + "+obv", x)] + vs
+        if "/TC" not in (flags or "").split():
+            import lastform                      # the version that goes first against the instructions (lastform.py)
+            t_ = lastform.forms(vs[0][1], lf, _compiles)
+            if t_ != vs[0][1]:
+                vs = [(vs[0][0] + "+last", t_)] + [x for x in vs if x[1] != t_]
+        import valform                           # which form a value had, read off the code (valform.py): the last word on
+        x = valform.apply(vs[0][1], lf, flags, _compiles)          # the first version, the one without it next
+        if x != vs[0][1]:
+            vs = [(vs[0][0] + "+vf", x)] + [v for v in vs if v[1] != x]
     if objforms.ON and not FIRST[0] and "*)" in vs[0][1] and "il2c_so" in vs[0][1]:
         x = objforms.as_fields(vs[0][1])          # (a copy the source may have written member by member)
         if x not in {t_ for _n, t_ in vs}:
@@ -4497,6 +4578,7 @@ def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit0, then (an /O2 unit) every reading again with its single-use temporaries written at
     their use (foldtmp), as variants a caller that compiles them (lbench) tries after the plain ones."""
     textmemo.begin(va)
+    _RAW[0] = None
     if _FOLDING[0] or partial or od or (flags and "/Od" in flags.split()):
         if not _FOLDING[0]:
             _T0[0] = 0.0
@@ -4994,8 +5076,10 @@ def first_form(text, lf, va, flags=None):
     register says so (rotnames), one return for the ways out that return the same value (joinret), inlined member
     functions as member functions, and what c2 may take to overlap. Each step that fails leaves the text as it was."""
     import class_forms
+    if _RAW[0] is None:
+        _RAW[0] = text                           # (what refptr.py reads: see _settled)
     steps = [lambda t: srcflow.one_store(t) if os.environ.get("L2C_SRCFLOW", "1") == "1" else None, grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
-             lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or (lambda t: joinret.join(t, trivial=not getattr(lf, "src_returns", False))), lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
+             lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or (lambda t: joinret.join(t, trivial=not getattr(lf, "src_returns", False))), lambda t: reloads.params(t, va, reloads.copied_params(getattr(lf, "ins", None) or [])), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
              step_first, lambda t: rot_order(t, lf)]
     objs = objforms.ON and not (flags and {"/Od", "/TC"} & set(flags.split()))
     if objs:
@@ -5009,7 +5093,8 @@ def first_form(text, lf, va, flags=None):
         x = unsched.member_pointers(t, lf)
         if x == t and unsched.hidden(lf):
             x = vt_plain(vt_ptrs(ptr_loads(t)))
-        return x
+        import vtstores
+        return vtstores.plain(x, lf)
     for fn in steps + ([] if old_cl else [lambda t: restrict_calls(t, lf)]) + [pointers, lambda t: by_value(t, va),
                                                              lambda t: unsched.own_pointers(t, lf), lambda t: retforms.returned_compare(t, lf),
                                                              unfold.pointers, lambda t: paramslots.slots(t, va), lambda t: paramslots.copies(t, lf, va), scaled.inline,
@@ -5069,6 +5154,7 @@ def first_form(text, lf, va, flags=None):
     return text
 
 
+_RAW = [None]                                   # the text first_form got first in this unit
 _NAMED = [None, None]                           # versions to try too: the form before exprform, and with all its rules
 _STEPD = re.compile(r"^( +)(t\d+|a\d+) = \(int\)\(\2 - \(int\)(\d+)\);$")
 
@@ -5242,6 +5328,17 @@ def _compiles(t):
         for v in set(re.findall(r"\b[ov][pq]\d+\b", part)):
             if not re.search(r"(?m)^\s*\w[\w ]*\* %s = " % v, part):
                 return False
+            depth = None                       # (the depth of the block it is declared in: a use behind that block is outside)
+            for l in part.split("\n"):
+                if not l.strip():
+                    continue
+                n = len(l) - len(l.lstrip())
+                if depth is not None and n < depth:
+                    depth = None
+                if re.match(r"\s*\w[\w ]*\* %s = " % v, l):
+                    depth = n
+                elif depth is None and re.search(r"\b%s\b" % v, l):
+                    return False
         for v in set(re.findall(r"\bil2c_[ev]\d+\b", part)):
             if not re.search(r"(?m)^\s*char\s*\*\s*(?:__restrict\s+)?%s;|struct %s\b" % (v, v), part) and \
                     not re.search(r"(?m)^struct %s\b" % v, t):

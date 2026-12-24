@@ -973,7 +973,7 @@ def released(text):
         n[0] += 1
         return "%sif (%s != (int)0) {\n%s%s* rl%d = (%s*)(%s);\n%s%s = %s;\n%srl%d->" % (
             ind, x, inner, cls, n[0], cls, x, inner, slot, z, inner, n[0])
-    return re.sub(r"(?m)^( *)if \((t\d+) != \(int\)\(?0\)?\) \{\n( *)([^\n]*v_l\d+\)*) = ([^\n;]*0\)*);\n"
+    return re.sub(r"(?m)^( *)if \((t\d+) != \(int\)\(?0\)?\) \{\n( *)([^\n]*(?:v_l\d+|\brp\d+\.p)\)*) = ([^\n;]*0\)*);\n"
                   r"\3\(\((il2c_vc\d+)\*\)\(\2\)\)->", new, text)
 
 

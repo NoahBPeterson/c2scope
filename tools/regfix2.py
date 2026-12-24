@@ -1164,10 +1164,10 @@ def evidence(data, va):
 def closest(tried, va, comp, data, budget=15.0, width=4, rounds=4):
     """The forms on the versions that came closest, then on what came closer: ((score, name, text) of a match or None,
     how many were compiled). tried: [(score, name, text)]; comp(text) -> score or None."""
-    import time
+    from clbatch import now
     import second
     ahead, has = getattr(comp, "ahead", lambda items, *_a: items), getattr(comp, "has", lambda _t: False)
-    t0, n = time.time(), 0
+    t0, n = now(), 0
     no = evidence(data, va) if data else set()
     seen, done = {t.strip() for _s, _n, t in tried}, set()
     pool = [x for x in tried if (x[0].get("ins") or 0) >= 85]
@@ -1181,7 +1181,7 @@ def closest(tried, va, comp, data, budget=15.0, width=4, rounds=4):
                                       t0 + budget, seen):
             if x.strip() in seen:
                 continue
-            if time.time() - t0 > budget and not has(x):
+            if now() - t0 > budget and not has(x):
                 return None, n
             seen.add(x.strip())
             got = comp(x)

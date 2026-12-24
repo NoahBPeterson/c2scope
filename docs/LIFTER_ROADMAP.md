@@ -44,7 +44,29 @@ match when the set was made: 55 -> **59 of 499**. The held-out set above was not
 - Known left: a joined return (0105bde0), larger objects in the frame (00f2e440, 00896210), a structure copy against
   copies field by field in the same order (00eec3d0, 0058a950), `exprform`'s guesses in the first version.
 
-The second line is what decompiling a binary gets, since the original bytes are there to check against (3 of the 298 hold
+**Fourth round, 2026-12-24** (rules learned from 7,239 functions the lifter missed, and a better search behind the first
+answer). First answer only, before -> after:
+
+| Functions | Before | After |
+|---|---|---|
+| 1,198 with known source | 878 | **894** |
+| 1,000 hard ones (no match in an earlier round) | 288 | **389** |
+| 1,500 more hard ones | 432 | **524** |
+
+| Rules (docs/c2/lift2il.md) | What they write as the source had it | Alone, of the 1,000 |
+|---|---|---|
+| `objvals.py`, `calleebody.py`, `condtemp.py`, `insertform.py` | small objects as values | 320 |
+| `libforms.py`, `vecinsert.py`, `vecone.py`, `vecrange.py`, `hashins.py`, `leafbody.py` | whole library algorithms | 314 |
+| `valform.py` | which form a value had | 309 |
+| `refptr.py`, `argobj.py` | counted pointers | 304 |
+| `flowform.py` | loops and branches with two ways out | 299 |
+| `lastform.py`, `iterform.py`, `stepbase.py`, `tailscope.py` | iterators, member containers, last calls | 297 |
+
+With the search the 1,500 gave 880 (58.7%) before these rules were merged. 1,090 functions the rules changed were run beside
+the original: every exact match among them agrees. The rules' own errors found that way are fixed, except where only the
+bytes of an empty object differ.
+
+The second line of the 2026-12-17 table is what decompiling a binary gets, since the original bytes are there to check against (3 of the 298 hold
 inline assembly, 4 a `goto`). 649 of its misses ran out of time. Measure with `work/passwalk/measure.sh TAG small first all`.
 
 The benchmark number flatters us a little now: many fixes came from reading its near misses. The held-out number does
@@ -199,7 +221,7 @@ rate. Plan:
 | 3. use | the writer picks the spelling the model says gives the original's choice | held-out lift-alone up; compiles per match down toward 1 |
 | 4. repeat | next decision by size | |
 
-Search meanwhile (tools/lbench.py): `L2C_VARIANT_RANK` (order by wins, tools/vrank.py), `L2C_VARIANT_MIN` (drop
+Search meanwhile (since 2026-12-24 docs/c2/lift2il.md "The search when the first answer misses"; before that, tools/lbench.py): `L2C_VARIANT_RANK` (order by wins, tools/vrank.py), `L2C_VARIANT_MIN` (drop
 variants that never win), `L2C_EARLY_INS` (stop when the first form is far off); per-row `ntried`, `vsecs`,
 `first_ins` are recorded to choose these.
 

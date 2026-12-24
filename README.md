@@ -139,7 +139,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `tools/il2c_lift.py lift` | lift one function of a retail x86 binary to C++ that cl should compile back to its bytes (`--partial` drafts, `--outline` per block) | docs/c2/lift2il.md |
 | `tools/l2c_search.py` | a lifted function that compiles close but not exact: compiles every semantics-keeping rewrite (statement swaps, operand order, declarations, signedness, symbol-key aliases) and keeps the closest | docs/c2/lift2il.md |
 | `tools/liftforms.py` | does the x86 lifter know every x86 / x87 / MMX / SSE / SSE2 instruction form? One tiny function per form, lifted and run beside the original instructions; `list` checks c2.dll's own instruction table | docs/c2/lift2il.md |
-| `tools/liftcalls.py` | does the lifter read every way cl passes values between functions? 877 small callers with their callees, both lifted and run as one program | docs/c2/lift2il.md |
+| `tools/liftcalls.py` | does the lifter read every way cl passes values between functions? 894 small callers with their callees, both lifted and run as one program | docs/c2/lift2il.md |
 | `tools/liftx87.py` | does the lifter follow x87 values across jumps and calls? 321 small functions, lifted and run beside the original | docs/c2/lift2il.md |
 | `tools/liftrun.py` | does the lifted C++ do the same as the original? Each function is lifted, compiled, and its new machine code run beside the original from the same made-up states; one verdict a function | docs/c2/lift2il.md |
 | `tools/clbatch.py` | many source files in one cl process, with the objects of single compiles: 3 to 5 times as many compiles a second (`check FILES -- FLAGS` proves it for your files) | docs/c2/lift2il.md |

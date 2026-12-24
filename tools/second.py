@@ -490,8 +490,9 @@ def climb(tried, va, comp, budget, width=5, rounds=5, extra=None):
     """tried: [(score, name, text)] so far; comp(text) -> score or None. -> (score, name, text) of a match or None,
     how many were compiled, and all of them, the closest first. extra(text) -> [(name, text)]: readings that need the
     original's code (schedfix2.forms). comp may have ahead() and has() (clbatch.Texts: the texts are compiled in groups)."""
+    from clbatch import now
     ahead, has = getattr(comp, "ahead", lambda items, *_a: items), getattr(comp, "has", lambda _t: False)
-    t0, n, seen, done = time.time(), 0, {t.strip() for _s, _n, t in tried}, set()
+    t0, n, seen, done = now(), 0, {t.strip() for _s, _n, t in tried}, set()
     pool = sorted(tried, key=lambda x: rank(x[0]))
     only = [x for x in SHAPES if _on(x)]
     for r in range(rounds):
@@ -523,7 +524,7 @@ def climb(tried, va, comp, budget, width=5, rounds=5, extra=None):
         for sc, name, tag, x in ahead(versions(), t0 + budget, seen):
             if x.strip() in seen:
                 continue
-            if time.time() - t0 > budget and not has(x):
+            if now() - t0 > budget and not has(x):
                 return None, n, pool
             seen.add(x.strip())
             got = comp(x)
