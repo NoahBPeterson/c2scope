@@ -451,13 +451,20 @@ def no_return(img, t, depth=0):
     if t in c:
         return c[t]
     c[t] = False                                          # (recursion: it may)
+    r = _no_return(img, t, depth, c)
+    if depth and not r:                                   # (not followed to the end from here: asked for itself, it may be)
+        del c[t]
+    return r
+
+
+def _no_return(img, t, depth, c):
     if not img.is_code(t):
         return False
     L = _tools(img)
     if L.throws(t):
         c[t] = True
         return True
-    seen, todo, thrown = set(), [t], False
+    seen, todo = set(), [t]
     while todo:
         a = todo.pop()
         going = a not in seen
@@ -478,11 +485,11 @@ def no_return(img, t, depth=0):
                     todo.append(to)
                     going = m != "jmp"
                 elif m == "call" and to is not None and depth < 4 and no_return(img, to, depth + 1):
-                    going, thrown = False, True
+                    going = False
                 if not going:
                     break
-    c[t] = thrown
-    return thrown
+    c[t] = True                                           # (no way out at all: throws, and loops without an end)
+    return True
 
 
 # ---- the function list ------------------------------------------------------------------------------------------------

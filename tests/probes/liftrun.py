@@ -55,6 +55,23 @@ int f0013(int* v, int n) { L3 t[16]; int i, k = 0; for (i = 0; i < n; i++) { t[i
 struct Ref { int id; long refs; int x; int y; };
 __declspec(noinline) void h_ref(Ref* q) { g_n += q->id + q->refs + q->x * 3 + q->y; }
 void f0014(int a) { Ref q; q.id = 9; q.y = 4; _InterlockedExchange(&q.refs, 0); q.x = a; h_ref(&q); }
+/* 15: an object with a copy constructor built where the call's argument lies */
+struct Own { int* p; int n; Own(const Own& o); };
+__declspec(noinline) Own::Own(const Own& o) : p(o.p), n(o.n + 1) { g_n++; }
+__declspec(noinline) int h_own(Own o, int k) { return o.n * k + (o.p != 0); }
+int f0015(Own* a, int k) { int r = h_own(*a, k); return r + h_own(*a, g_n); }
+/* 16: a sum kept on the x87 stack over a call, stored as a float at the end */
+__declspec(noinline) void h_two(float* v) { g_f = v[0] + v[1]; }
+float f0016(float* v, float b) { float s = v[0] * b + v[1] * v[2]; h_two(v); s = s * v[1] - b; v[3] = s; return s + v[0]; }
+/* 17: 64-bit results compared, and the low half used alone */
+__declspec(noinline) __int64 h_big(int k) { return (__int64)g_n * k + 1; }
+int f0017(int* p, int k) { if (h_get(k) != 0 && h_big(k) >= *(__int64*)p) h_put((char*)p, 3); return (int)h_big(p[0]) + p[1]; }
+/* 18: a call that never comes back on one path */
+__declspec(noinline) __declspec(noreturn) void h_die(int k) { for (;;) g_n += k; }
+int f0018(int* p, int k) { if (!p) h_die(k); return p[1] + k; }
+/* 19: loops entered in the middle and left from inside: gotos */
+int f0019(int* p, int n) { int s = 0, i = 0; if (n & 1) goto mid; top: s += p[i]; if (s > 90) goto out; mid: i++; if (p[i] & 2) { s ^= i; goto top; }
+    if (i < n) goto mid; s = h_get(s); out: return s - i; }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -229,10 +246,15 @@ check("il2c_lift: a block passed by value that nothing here sets is part of the 
     FUN_00403000((*(il2c_bv16*)(t2)));
 """, (-24, 16)), [(-40, 32)])
 
+check("il2c_lift: a register that is an int here and half of 64 bits there is two variables", _l2.wide_temps([
+    "I 1 OPCALL 0 0 | t5:1004 <- f:1004", "I 2 OPCALL 0 0 | t5:1008 <- g:1004", "I 3 OPCMP 0 0 | t6:9000 <- t5:1008 t7:1008"]), [
+    "I 1 OPCALL 0 0 | t5:1004 <- f:1004", "I 1 OPASSIGN 0 0 | t58888:1008 <- t5:1004", "I 2 OPCALL 0 0 | t58888:1008 <- g:1004",
+    "I 2 OPASSIGN 0 0 | t5:1004 <- t58888:1008", "I 3 OPCMP 0 0 | t6:9000 <- t58888:1008 t7:1008"])
+
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(15)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(20)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -242,9 +264,14 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
                                  "a buffer and the pointer to it", "an array indexed by a variable", "an object filled for three calls",
                                  "a loop", "two ways out", "unsigned arithmetic", "floats",
                                  "a parameter read by halves", "a vector a callee fills", "a buffer and what follows the copy",
-                                 "an array of structures", "a member set with xchg")):
+                                 "an array of structures", "a member set with xchg", "an object built as an argument", "x87 over a call",
+                                 "64-bit results and halves", "a call that never returns", "a loop with two entries")):
             _r = _v.get(_vas[_k], {})
             check("liftrun: the lifted C++ does the same: " + _n, (_r.get("verdict"), _r.get("msg")), ("agrees", None))
+        _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
+        _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
+        check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
+              [(k, "agrees", "general", "") for k in range(20)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -268,4 +295,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (25 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (31 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")

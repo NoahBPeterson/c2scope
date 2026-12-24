@@ -152,7 +152,7 @@ class Facts:
             mod |= {"eax", "ecx", "edx"}
         pop = next(iter(pops)) if len(pops) == 1 else None
         fp = None if bad or len(fps) != 1 or None in fps else fps == {1} if fps <= {0, 1} else None
-        return {"pop": pop, "mod": frozenset(mod), "words": frozenset(words), "regs": frozenset(regs), "fp": fp}, low
+        return {"pop": pop, "mod": frozenset(mod), "words": frozenset(words), "regs": frozenset(regs), "fp": fp, "lost": bad or not pops or None in pops}, low
 
     def before(self, i, most=1, want=None):
         """the instruction in front of i, or the nearest of `most` that `want` accepts"""

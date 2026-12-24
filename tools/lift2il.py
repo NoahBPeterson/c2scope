@@ -2796,7 +2796,8 @@ class Lifter:
                     if not any(self.ins[x].mnemonic not in (("call", "ret", "push") if r == "ecx" else ("call", "ret"))
                                and not self.is_tailjmp(self.ins[x])      # (`push ecx`: room for an argument)
                                for x in at) and not (r == "edx" and self.ret_joins(k)):
-                        if takes and i.operands[0].type == X.X86_OP_IMM and \
+                        if (takes or r == "ecx" and any(self.ins[x].mnemonic == "push" for x in at)) and \
+                                i.operands[0].type == X.X86_OP_IMM and \
                                 self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, r) is False:
                             self.kept.setdefault(k, set()).add(r)      # (`call a; call b`: b's ecx, which a leaves alone)
                             found = True
@@ -4700,7 +4701,7 @@ class Lifter:
                                 args = args if regcallee._SRC[ops[0].imm & 0xFFFFFFFF][2] else args[1:]
                                 thiscall = False
                             args = ["%s:1004" % self.var_read(k, r_) for r_ in ra_] + args
-                        if not ra_ and ops[0].type == X.X86_OP_IMM and not self.od_ret and not thiscall and not self.eh:
+                        if not ra_ and ops[0].type == X.X86_OP_IMM and not self.od_ret and not thiscall:
                             # registers the callee reads: its arguments, when every definition reaching here is this
                             # function's own (what the caller's caller left in esi or edi is none)
                             cr_ = self.custom_regs(ops[0].imm & 0xFFFFFFFF)

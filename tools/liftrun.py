@@ -75,7 +75,7 @@ def _texts(v, r, forms):
     refused is left out; the last reason is raised when none is there."""
     import signal
     import corpus, il2c_lift, ilexport as E
-    va, out, first, why = int(v, 16), [], None, None
+    va, out, first, why, own = int(v, 16), [], None, None, {}
     for f in forms:
         if out and not _G["all"]:                              # (the forms are tried in turn: the first that gives a text)
             break
@@ -86,6 +86,7 @@ def _texts(v, r, forms):
             text, lf = il2c_lift.runnable(E.img, va, r["size"], corpus.unpack(r["mask"]), r["flags"], form=f)
             out += [(name, lf.form, t) for name, t in _versions(lf, text, _G["n"])]
             first, why = first or lf, why or lf.form_why
+            own.update(getattr(lf, "own_words", None) or {})
         except Late as e:
             got = il2c_lift._SOFAR[0]
             if f != "general" and got and got[0] == va and got[1]:
@@ -100,7 +101,7 @@ def _texts(v, r, forms):
             _G["n"] = n0
     if not out:
         raise why
-    return out, first, why
+    return out, first, why, own
 
 
 def _lifted(v):
@@ -109,14 +110,13 @@ def _lifted(v):
     import ilexport as E, w8_emit, il2c_lift
     r = E.rows[v]
     base = dict(va=v, size=r["size"], status=r["status"], c2=r["c2"], flags=r["flags"], nins=0)
-    lf = why = None
+    lf, why, own = None, None, {}
     try:
         w8_emit.MASKS = _G["masks"]
         if v in _G["texts"]:
             vs = [("given", "given", _G["texts"][v])]
         else:
-            forms = ["general", "source"] if il2c_lift.eh_function(E.img, int(v, 16), r["size"]) else ["source", "general"]
-            vs, lf, why = _texts(v, r, _G["forms"] or forms)
+            vs, lf, why, own = _texts(v, r, _G["forms"] or il2c_lift.forms(E.img, int(v, 16), r["size"]))
         signal.alarm(_G["seconds"])
         o = dict(base, **E.one(v))
     except Late:
@@ -127,6 +127,7 @@ def _lifted(v):
         signal.alarm(0)
     if why is not None:
         o["form_why"] = str(why)[:200]
+    o["own_words"] = {str(a): list(x) for a, x in own.items()}
     o["cpp"], live = [], set()
     if "il" in o:
         il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
@@ -150,7 +151,7 @@ def _make(vs):
     signal.signal(signal.SIGALRM, late)
     out = [_lifted(v) for v in vs]
     todo = [(o, x) for o in out for x in o.get("cpp", ())]
-    done = clbatch.compile_many([(x["src"], o["flags"], "lr_%s_%s" % (_G["tag"], os.path.basename(x["src"])[:-4])) for o, x in todo])
+    done = clbatch.compile_many([(x["src"], re.sub(r"(?:^| )[/-]I ?\S+", "", o["flags"]), "lr_%s_%s" % (_G["tag"], os.path.basename(x["src"])[:-4])) for o, x in todo])
     for (o, x), (obj, log) in zip(todo, done):
         if obj:
             x["obj"] = x["src"][:-4] + ".obj"
@@ -190,7 +191,7 @@ def _make_build(job):
     import corpus, ilexport as E
     E.CORPUS = j["corp"]
     E.init(os.environ["C2_BUILD"])
-    _G.update(dir=j["dir"], n=j["n"], seconds=j["seconds"], texts=j["texts"], forms=None if j["forms"] in (None, "both") else [j["forms"]], all=j["forms"] == "both", tag=os.path.basename(j["dir"]),
+    _G.update(dir=j["dir"], n=j["n"], seconds=j["seconds"], texts=j["texts"], forms=None if j["forms"] in (None, "both") else [j["forms"]], all=j["forms"] in (None, "both"), tag=os.path.basename(j["dir"]),
               masks={int(r["va"], 16): corpus.unpack(r["mask"]) for r in E.c.rows})
     with open(j["out"], "w") as f, ProcessPoolExecutor(j["jobs"], mp_context=multiprocessing.get_context("fork")) as ex:
         vs = sorted(j["vas"], key=lambda v: -E.rows[v]["size"])        # (the long ones first and alone)
@@ -543,10 +544,12 @@ def _side(image):
             fp = s.what(s.cur) == "fp"
             if fp:
                 s.fpvals.setdefault(b[:4], set()).add(b)
+                s.inf = s.inf or n == 4 and v & 0x7FFFFFFF == 0x7F800000
                 if n >= 8:
                     s.fpvals.setdefault(b[4:8], set()).add(b)
             if frame(a):
                 s.nw += 1
+                s.wpc[s.nw] = s.cur
                 if s.cur in s.live:
                     s.plain.add(s.nw)
                 for k in range(n):
@@ -569,7 +572,7 @@ def _side(image):
             ev, s.pend, s.native, s.last, s.cur, s.skip = [], None, None, None, start, None
             s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.fsw = ev, {}, set(), 0, [], {}, [], [], getattr(s, "fsw", {})
             s.len = getattr(s, "len", {})
-            s.pairs, s.ticks, s.seed, s.plain, s.fs0 = [], 0, seed, set(), M32
+            s.pairs, s.ticks, s.seed, s.plain, s.fs0, s.wpc, s.inf = [], 0, seed, set(), M32, {}, False
             for a, n in s.dirty:
                 uc.mem_write(a, bytes(s.orig.mem[a - s.orig.base:a - s.orig.base + n]))
             s.dirty = []
@@ -586,6 +589,12 @@ def _side(image):
                 uc.reg_write(r, v)
             mem.w.update({K.ESP0 + k: (x, 0) for k, x in enumerate(struct.pack("<I", K.RET))})
             uc.mem_write(K.ESP0, struct.pack("<I", K.RET))
+            s.top = K.ESP0 - 4 * len(s.regs_in)
+            if s.regs_in:                                     # (its register arguments below the stack's words, the return under them)
+                for k, x in enumerate([K.RET] + [s.regs0[r] for r in s.regs_in]):
+                    mem.w.update({s.top + 4 * k + z: (y, 0) for z, y in enumerate(struct.pack("<I", x & M32))})
+                    uc.mem_write(s.top + 4 * k, struct.pack("<I", x & M32))
+                uc.reg_write(U.UC_X86_REG_ESP, s.top)
             s.arg0 = struct.unpack("<I", bytes(mem.byte(K.ESP0 + 4 + k) for k in range(4)))[0]
             pc, s.quiet, ncall, guard = start, False, 0, 0
             reg = uc.reg_read
@@ -619,7 +628,7 @@ def _side(image):
                         continue
                     esp = reg(U.UC_X86_REG_ESP)
                     if a == K.RET:
-                        ev.append(("ret", mem.segment(), s.state(), esp - K.ESP0 - 4, s.last,
+                        ev.append(("ret", mem.segment(), s.state(), s.popped(esp), s.last,
                                    tuple(reg(K.REGS[r]) == s.regs0[r] for r in ("ebx", "esi", "edi", "ebp"))))
                         return
                     ret = struct.unpack("<I", mem.rd(esp, 4))[0]
@@ -633,12 +642,17 @@ def _side(image):
                         continue
                     if not s.blob and OBJ <= a < OBJ + OBJN:
                         mem.wild = True
-                    this = reg(U.UC_X86_REG_ECX) if c["this"] else None
-                    words = [struct.unpack("<I", mem.rd(esp + 4 + 4 * k, 4))[0] for k in range(c["words"])]
-                    for k in range(4 + 4 * c["words"]):       # (an argument's word is read by the callee)
+                    # (FUNr_..: il2c_lift.reg_words: its registers are the first parameters of the C++ function)
+                    nr = len(c["regs"])
+                    by = nr if s.blob else 0
+                    this = reg(U.UC_X86_REG_ECX) if c["this"] and not nr else None
+                    words = [struct.unpack("<I", mem.rd(esp + 4 + 4 * k, 4))[0] for k in range(c["words"] + by)]
+                    if nr and not by:
+                        words = [reg(K.REGS[x]) for x in c["regs"]] + words
+                    for k in range(4 + 4 * (c["words"] + by)):       # (an argument's word is read by the callee)
                         s.rid.add(s.wid.get(esp + k))
                     ptr = []
-                    for j, q in enumerate(([this] if c["this"] else [None]) + words):
+                    for j, q in enumerate([this] + words):
                         if q is not None and frame(q):
                             ptr.append((j, q, [(o, bytes(mem.w[q + o + z][0] for z in range(4)), s.wid.get(q + o))
                                                for o in range(0, WINDOW, 4) if all(q + o + z in mem.w for z in range(4))]))
@@ -663,23 +677,31 @@ def _side(image):
                         uc.reg_write(U.UC_X86_REG_ECX, K.mix(seed, mem.g, 5) & M32)
                     if c["edx"] or c["wide"] or s.blob:
                         uc.reg_write(U.UC_X86_REG_EDX, rd)
-                    uc.reg_write(U.UC_X86_REG_ESP, esp + 4 + c["pop"])
+                    uc.reg_write(U.UC_X86_REG_ESP, esp + 4 + c["pop"] + 4 * by * bool(c["pop"]))
                     if c["float"]:
                         s.push(rf)
                     pc = ret
                     if pc == K.RET:
                         esp = reg(U.UC_X86_REG_ESP)
-                        ev.append(("ret", mem.segment(), s.state(), esp - K.ESP0 - 4, s.last,
+                        ev.append(("ret", mem.segment(), s.state(), s.popped(esp), s.last,
                                    tuple(reg(K.REGS[r]) == s.regs0[r] for r in ("ebx", "esi", "edi", "ebp"))))
                         return
             finally:
                 s.quiet = True
 
+        def popped(s, esp):
+            """the bytes of stack arguments the return removes"""
+            n = esp - s.top - 4
+            return n - 4 * len(s.regs_in) if n > 0 else n
+
         def tiny(s, code, back=None):
             """a few instructions run on the side; back: a double left at TR+0x100"""
             q, s.quiet = s.quiet, True
             s.uc.mem_write(K.TR, code + b"\x90")
+            cw = s.uc.reg_read(U.UC_X86_REG_FPCW)              # (a `fldcw` of a made-up word: no exception from these)
+            s.uc.reg_write(U.UC_X86_REG_FPCW, cw | 0x3F)
             s.uc.emu_start(K.TR, K.TR + len(code))
+            s.uc.reg_write(U.UC_X86_REG_FPCW, cw)
             s.quiet = q
             return struct.unpack("<d", bytes(s.uc.mem_read(K.TR + 0x100, 8)))[0]
 
@@ -809,7 +831,7 @@ def _side(image):
                     for k in range(0, len(u), 4 if len(u) != 8 else 8):
                         c = "<f" if len(u) != 8 else "<d"
                         p, q = struct.unpack_from(c, u, k)[0], struct.unpack_from(c, v, k)[0]
-                        if (len(u) == 8 or u[k:k + 4] == x and v[k:k + 4] == y) and K.near(p, q):
+                        if (len(u) == 8 or u[k:k + 4] == x and v[k:k + 4] == y) and (K.near(p, q) or p != p and q != q):
                             return True
         return False
 
@@ -820,6 +842,9 @@ def _side(image):
         """one argument, returned or stored dword of the original (x) and of ours (y)"""
         m = (1 << 8 * size) - 1
         if x & m == y & m or x & m == UNSET & m:               # (the original leaves it unset: anything will do)
+            return True
+        if A.regs0 and all((x ^ y) >> k & 255 == 0 or (y ^ UNSET) >> k & 255 == 0 and (x ^ A.regs0["ecx"]) >> k & 255 == 0
+                           for k in range(0, 8 * size, 8)):    # (`push ecx` for room, one byte set: the others are nobody's)
             return True
         if size < 4:
             return False
@@ -889,7 +914,7 @@ def _side(image):
                 for j, (x, y) in enumerate(zip(a[3], b[3])):
                     if not same(x, y, A, B, sz[j]):
                         raise K.Wrong("argument", "argument %d of the call at %x: %x, the C++ %x" % (j, key, x, y))
-                pointed(a, b, A, B, done)
+                pointed(a, b, A, B, O, done)
             elif a[0] == "ret":
                 stores(a[1], b[1], A, B, "before the return")
                 if a[3] != b[3]:
@@ -912,7 +937,7 @@ def _side(image):
         if done and len(ea) != len(eb):
             raise K.Wrong("flow", "one side goes on")
 
-    def pointed(a, b, A, B, done):
+    def pointed(a, b, A, B, O, done):
         """The words the original stored into an object of its frame, whose address this call gets, and never reads
         itself: only the callee can want them, so ours must be there too."""
         if not done or O_D[0]:
@@ -926,6 +951,8 @@ def _side(image):
             for o, v, w in ws:
                 if w is None or q + o >= K.ESP0 or w in A.rid or w in A.told or any(q < p <= q + o for p in ptrs) or \
                         any(e <= q + o < e + 12 for e in A.eh) or o and not A.near_write(q, o, w):
+                    continue
+                if A.wpc.get(w) in O.room:                    # (`push ecx` to make room for the object: no value of it)
                     continue
                 if v == struct.pack("<I", A.regs0["ecx"]) and A.eh:      # (`this`, kept for the unwind code)
                     continue
@@ -962,6 +989,8 @@ def _side(image):
                     s.il.argty[x["d"][0].split(":")[0]] = y if K.TY.get(y, ("i", 4))[0] == "f" else z
                     src[x["d"][0].split(":")[0]] = ("i", 1) if narrow(x["s"][0]) else K.TY.get(y, ("i", 4))
             s.src, s.ins, s.cache = src, {i[0]: i for i in o["ins"]}, {}
+            has = {x["a"] for x in s.il.L}
+            s.room = {i[0] for i in o["ins"] if i[2] == "push" and i[0] not in has} if o["ins"] and len(o["ins"][0]) > 1 else set()
             s.lo = int(o["va"], 16)
             s.hi = s.lo + o["size"]
             s.rets = {x["a"]: x for x in s.il.L if x["op"] == "OPRET"}
@@ -972,10 +1001,18 @@ def _side(image):
             c = s.cache.get(key)
             if c is None:
                 c = s.cache[key] = s.call_(key)
+                if type(c) is dict:
+                    m = re.match(r"\?FUN_([0-9a-f]{8})@@", c["x"]["s"][0])
+                    c["regs"] = s.o.get("own_words", {}).get(str(int(m[1], 16)), ()) if m and s.own else ()
             return c
 
         def call_(s, key):
             lines, i = s.il.calls.get(key) if key in s.il.calls else None, s.ins.get(key)
+            if not lines and i and len(i) > 4 and any(re.match(r"b[a-z]\d+$", k) and v.endswith(".%x" % i[3])
+                                                      for q in s.il.calls.values() for x in q for k, v in x["n"].items()):
+                # (the copy constructor of an object passed by value: the IL has it as a note of the call that gets the object)
+                return dict(key=key, this=True, words=1, pop=4, over=False, ecx=True, edx=True, float=False, wide=False, sizes=[4],
+                            x=dict(a=key, op="OPCALL", d=[], s=["?FUN_%08x@@YAXXZ:1004" % i[3]], n={"thiscall": "1"}))
             if not lines:
                 return "helper" if lines is not None or key in s.o.get("helpers", ()) else "none"
             x = lines[0]
@@ -990,7 +1027,7 @@ def _side(image):
                 w = pop // 4
             t = [K.TY.get(d.rsplit(":", 1)[1], ("i", 4, 0)) for d in x["d"]]
             return dict(key=key, this=this, words=w, over=key in s.o.get("noret", ()) or key in s.o.get("throws", ()), pop=pop if pop is not None else 4 * w if this or "stdcall" in x["n"] else 0,
-                        ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 for q in t), x=x)
+                        ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 and q[0] != "f" for q in t), x=x)
 
         def sizes(s, key, n):
             """how many bytes of each stack word the callee can look at"""
@@ -1004,6 +1041,10 @@ def _side(image):
                             continue
                         if "bv%d" % k in x["n"]:
                             out += [4] * ((int(x["n"]["bv%d" % k]) + 3) // 4)
+                            continue
+                        q = x["n"].get("bc%d" % k) or x["n"].get("bw%d" % k)
+                        if q:                                 # (an object its copy constructor built there: what that call was given is
+                            out += [0] * ((int(q.split(".")[0]) + 3) // 4)     # compared; the rest is what the stack held)
                             continue
                         nm, ty = t.rsplit(":", 1)
                         q = K.TY.get(s.il.argty.get(nm, ty), ("i", 4))
@@ -1021,6 +1062,9 @@ def _side(image):
             if x is None or not x["s"]:
                 return None
             t = K.TY.get(x["s"][0].rsplit(":", 1)[1], ("i", 4, 0))
+            q = x["s"][0].split(":")[0]                          # (`mov al, 0` on one path, a call's result on another: a byte)
+            if any(d.split(":")[0] == q and K.TY.get(d.rsplit(":", 1)[1], ("i", 4))[:2] == ("i", 1) for y in s.il.L for d in y["d"]):
+                t = ("i", 1)
             m = re.search(r"@@(?:Y[AGI]|[A-Z][AB][EAGI])(_N|[DECFG])", s.name)
             z = PARAM[m.group(1)] if m else 4
             # (a byte returned elsewhere: a bool or char function, whose `mov al, 1` leaves the rest of eax as it was)
@@ -1045,7 +1089,7 @@ def _side(image):
             obj = Object(cpp["obj"])
             B.load(obj)
             va = int(o["va"], 16)
-            start = [n for n in B.syms if ("FUN_" + o["va"]) in n and not n.startswith(("__ehhandler", "__unwind", "__catch", "__tryend", "$"))
+            start = [n for n in B.syms if re.search("FUNr?_" + o["va"], n) and not n.startswith(("__ehhandler", "__unwind", "__catch", "__tryend", "$"))
                      and obj_code(obj, n)]
             thunk = open(cpp["obj"], "rb").read().split(b"lbench-thunk ", 1)[1:]
             if thunk:
@@ -1055,9 +1099,13 @@ def _side(image):
                 return dict(verdict="not judged", nj={"no function of its name": 1})
             start = min(start, key=len)
             O = Facts(o, start)
+            A.regs_in, B.regs_in = (), tuple(o.get("own_words", {}).get(str(va), ())) if "FUNr_" + o["va"] in start else ()
             O_D[0] = o["od"]
             with open(cpp["src"], errors="replace") as f:
                 text = f.read()
+            O.own = "FUNr_" in text
+            if re.search(r"(?m)^(?:__declspec\(noinline\) )?static (?:__declspec\(noinline\) )?[^\n;=]*\bFUN_[0-9a-f]{8}\(", text):
+                return dict(verdict="not judged", nj={"a static function: cl chooses the registers it is given values in": 1})
             O.sret = bool(re.search(r"(?m)^il2c_R [^;{}]*\bFUN_%s\(" % o["va"], text))
             # what the constructor of a stand-in class made with `new` is one call of: T's own constructor
             A.makers = B.makers = {int(q, 16) for q in re.findall(
@@ -1102,7 +1150,10 @@ def _side(image):
             def siteB(k, a, last):
                 if k >= len(calls):
                     raise K.Wrong("call", "the C++ calls %s, the original calls nothing more" % B.ext.get(a, "%x" % a)) if doneA[0] else K.Stop()
-                if a in B.ext and B.ext[a].startswith("??"):  # (which function it stands for: the same one each time)
+                if a in B.ext and B.ext[a].startswith("__CxxThrowException") and A.ev[k][6] in o.get("throws", ()):
+                    want[a] = A.ev[k][1]                       # (`throw x`: the description of its type is one of cl's making)
+                    calls[k]["sizes"] = [4, 0]
+                elif a in B.ext and B.ext[a].startswith("??"):  # (which function it stands for: the same one each time)
                     want.setdefault(a, A.ev[k][1])
                 elif a in B.ext and A.ev[k][1] != a:
                     raise K.NotJudged("the outside symbol " + B.ext[a])
@@ -1165,7 +1216,8 @@ def _side(image):
                         break
                     for k, v in more.items():
                         FILL.setdefault(k, {0}).update(v)
-                if bad[-1] and bad[-1].kind == "range":        # (x87's extended range against a float's: not a made-up state's concern)
+                if bad[-1] and (bad[-1].kind == "range" or A.inf != B.inf):    # (x87's extended range against a float's, where one side
+                    # rounds a value to memory and the other keeps it: not a made-up state's concern)
                     res["rounding"] += 1
                     return None
                 # is the state one where the last bit decides (the sine of 1e10)? The original beside itself, its float
@@ -1294,6 +1346,8 @@ def _judge(l):
         _D["duo"] = _side(_D["image"])(None)
     out = []
     for c in o["cpp"]:
+        if out and out[0]["verdict"] == "agrees" and _D["lazy"]:     # (the other form is asked for where the first one fails)
+            break
         if "err" in c:
             x = dict(verdict="cl error", msg=c["err"])
         else:
@@ -1309,18 +1363,20 @@ def _judge(l):
         out.append(dict(x, name=c["name"], form=c.get("form"), src=c["src"]))
     if o.get("form_why"):
         r["form_why"] = o["form_why"]
+    if _D["lazy"]:
+        out.sort(key=lambda x: x["verdict"] != "agrees")
     return dict(r, **dict(out[0], versions=out[1:]))
 
 
-def _judge_init(image, runs):
-    _D.update(image=image, runs=runs)
+def _judge_init(image, runs, lazy):
+    _D.update(image=image, runs=runs, lazy=lazy)
 
 
-def judge(units, image, out, jobs, runs):
+def judge(units, image, out, jobs, runs, lazy):
     """(needs unicorn) units.jsonl -> one verdict a line"""
     from concurrent.futures import ProcessPoolExecutor
     c = collections.Counter()
-    with open(out, "w") as f, ProcessPoolExecutor(jobs, initializer=_judge_init, initargs=(image, runs)) as ex:
+    with open(out, "w") as f, ProcessPoolExecutor(jobs, initializer=_judge_init, initargs=(image, runs, lazy)) as ex:
         for r in ex.map(_judge, open(units).read().splitlines(), chunksize=2):
             f.write(json.dumps(r) + "\n")
             f.flush()
@@ -1337,7 +1393,7 @@ def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None, forms=None):
         sys.exit("liftrun: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
     image = json.loads(open(corp).readline())["image"]
     units, out = make(corp, vas, d, jobs, n, texts=texts, forms=forms), os.path.join(d, "out.jsonl")
-    subprocess.run([py, os.path.abspath(__file__), "_judge", units, image, out, str(jobs), str(runs)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([py, os.path.abspath(__file__), "_judge", units, image, out, str(jobs), str(runs), str(int(forms is None and n == 1))], check=True, stdout=subprocess.DEVNULL)
     return [json.loads(l) for l in open(out)]
 
 
@@ -1352,7 +1408,7 @@ def main():
     ap.add_argument("--versions", type=int, default=1, help="judge up to N of the lifter's versions, not only the first")
     ap.add_argument("--runs", type=int, default=1200, help="at most this many states a function")
     ap.add_argument("--form", choices=("source", "general", "both"), help="which C++ (il2c_lift.runnable): the source's own shape, the IL "
-                    "written down as it is, or both, each judged (default: what runnable gives, the general one where the other is refused)")
+                    "written down as it is, or both, each judged (default: the one runnable gives, and the other where the first does not agree; the row is the one that agrees)")
     ap.add_argument("--texts", help='{"VA": "C++"}: these texts in place of the lifter\'s')
     a = ap.parse_args()
     vas = ["%08x" % int(v, 16) for v in a.va.replace(",", " ").split() + (open(a.vas).read().split() if a.vas else [])]
@@ -1374,7 +1430,7 @@ if __name__ == "__main__":
     if a and a[0] == "_make":
         _make_build(a[1])
     elif a and a[0] == "_judge":
-        judge(a[1], a[2], a[3], int(a[4]), int(a[5]))
+        judge(a[1], a[2], a[3], int(a[4]), int(a[5]), a[6:] == ["1"])
     elif a and a[0] == "make":                       # CORPUS VAS-FILE DIR JOBS [VERSIONS] [TEXTS.json]: without the judging
         make(a[1], open(a[2]).read().split(), a[3], int(a[4]), int(a[5]) if len(a) > 5 else 1, texts=json.load(open(a[6])) if len(a) > 6 else None)
     else:

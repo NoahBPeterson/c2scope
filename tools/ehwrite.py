@@ -136,6 +136,7 @@ class Writer:
     def __init__(self, lf, img, va, params, emitter, tidy=lambda t: t):
         """emitter(lines, params, ret): a LiftEmitter that shares its declarations with the others of this unit"""
         self.lf, self.img, self.va, self.params, self.emitter, self.tidy = lf, img, va, params, emitter, tidy
+        self.entry = []                            # what else is set at the start: values given in registers
         self.body, self.frame, self.parts = parts(lf.eh_il)
         self.seh = self.frame["kind"] == "seh"
         self.to = [max(-1, int(x)) for x in self.frame["to"].split(",") if x != "-"]
@@ -370,9 +371,15 @@ class Writer:
                                                                           "    return 0;", "}"]
         d, s = self.structured(self.body, None, ret, self.params, [(a, lv + 1) for a, lv in excepts])
         b = ["    int eh_to = 0;"] * bool(excepts) + ["    %s = -1;" % self.st]
+        if objects:                                # (a return inside __try .. __finally calls __local_unwind2; the original's code
+            v = ret != "void"                      # runs its __finally blocks itself on the way there)
+            b += ["    %s eh_ret;" % ret] * v + ["    int eh_done = 0;"] * bool(excepts)
+            s = [re.sub(r"\breturn\b([^;]*);", lambda m: "{ %s%s__leave; }" % (
+                "eh_ret =%s; " % (m[1] or " 0") if v else "", "eh_done = 1; " if excepts else ""), l) for l in s]
         core = ["    " + l for l in s]
         if excepts:
             core = ["eh_again:", "    __try {"] + core + ["    } __except (eh_filter(fr, _exception_info(), &eh_to)) { }"]
+            core += ["    if (eh_done) __leave;"] * objects
             core += ["    eh_unwind(fr, eh_to);"] * objects
             core += ["    switch (eh_to) {"] + ["    case %d: %s = %d; break;" % (lv, self.st, self.to[lv]) for _a, lv in excepts] + ["    }", "    eh_to++;", "    goto eh_again;"]
         if objects:
@@ -380,16 +387,20 @@ class Writer:
                 core = [l[4:] for l in core]
             core = ["    __try {"] + ["    " + l if not l.startswith("eh_again") else l for l in core] + ["    } __finally {", "        eh_unwind(fr, -1);", "    }"]
         if ret != "void":
-            core.append("    return 0;")
+            core.append("    return %s;" % ("eh_ret" if objects else "0"))
         return (["#include <excpt.h>"] if excepts else []) + fin + out, sig, d, b + core
 
     def write(self, sig, ret, types):
         """types: the parameters' C types -> (declarations before the function, the function's text)"""
         head, sig, d, b = (self.sehs if self.seh else self.cxx)(sig, ret)
-        low = -min(self.slots + [0]) + 16
+        # (the whole frame: a local reached from another one's address has no slot of its own here: M&B 0054675e)
+        deep = [e for e, _b in getattr(self.lf, "at", {}).values() if isinstance(e, int) and -0x100000 < e < 0]
+        low = -min(self.slots + deep + [0]) + 16
         low += -low % 16
         high = max([o + 16 for o in self.slots] + [8 + 4 * len(self.params) + 16])
-        t = ["    __declspec(align(16)) char eh_frame[%d];" % (low + high), "    int fr = (int)eh_frame + %d;" % low] + d
+        # (aligned only for vectors: cl 13.10 loses the frame register of an aligned function that ends in a tail call)
+        big = any("__m128" in l for l in d + b)
+        t = ["    %schar eh_frame[%d];" % ("__declspec(align(16)) " if big else "", low + high), "    int fr = (int)eh_frame + %d;" % low] + d
         k = next((k for k, l in enumerate(b) if not re.match(r"^    int \w+ = ", l)), 0)
-        homes = ["    *(%s*)(fr + %s) = %s;" % (types[p], p[1:], p) for p in self.params]
+        homes = ["    *(%s*)(fr + %s) = %s;" % (types[p], p[1:], p) for p in self.params] + self.entry
         return head, sig + "{\n" + "\n".join(t + b[:k] + homes + b[k:]) + "\n}\n"
