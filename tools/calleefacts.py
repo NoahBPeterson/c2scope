@@ -296,7 +296,7 @@ class Facts:
                 if m not in ("cmp", "test") and any(name(x) == "esp" for x in i.regs_access()[1]):
                     esp = LOST                               # (`xchg eax, esp`: __chkstk)
             for o in ops:
-                if o.type == X.X86_OP_MEM and (o.access & 2 or m in ("fst", "fstp", "fist", "fistp", "fisttp")) and m != "lea":
+                if o.type == X.X86_OP_MEM and (o.access & 2 or m in ("fst", "fstp", "fist", "fistp", "fisttp", "fnstcw", "fnstsw")) and m != "lea":
                     q = slot(o)
                     if q is not None:
                         for z in list(sav):

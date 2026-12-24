@@ -61,6 +61,9 @@ KNOWN_CPP = {
     "a conditional jump out of the function / e": KNOWN["a conditional jump out of the function"],
     "an int of two paths shifted left as 64 bits / c": ("a count of 64 or more: C++ does not say what such a shift gives", r"wrong: at p\+192: \w+, the C\+\+'s 0{8}"),
 }
+KNOWN_CPP.update({k + " / c": (KNOWN[k][0], r"wrong: at p\+192") for k in (
+    "arg in ecx for a call by pointer, edx too", "both arms push a register, one then changes it",
+    "both arms push a register, one then loads it", "int stored over ecx, then p pushed, no saves")})
 KNOWN_CPP.update({k + " / " + r: (KNOWN[k][0], r"wrong: at p\+%d" % at) for k, at in (
     ("result xmm0 (a private convention)", 192), ("second result in ecx", 196)) for r in "ce"})
 

@@ -387,9 +387,10 @@ class Run:
             return r
         if f.startswith('mm_'):
             U=lambda b:struct.unpack('<4f',b); P=lambda z:struct.pack('<4f',*[f32(q) for q in z])
-            if f in('mm_add_ps','mm_sub_ps','mm_mul_ps'): return ilsimd.ps(f[3:6],a[0],a[1])
+            g=re.match(r'^mm_(add|sub|mul|div|min|max)_([ps]s)$',f)      # (on the bits: a NaN, a -0 or an integer in a lane stays what it is)
+            if g: r=ilsimd.ps(g.group(1),a[0],a[1]); return r if g.group(2)=='ps' else r[:4]+a[0][4:]
             if f=='mm_shuffle_ps':
-                p,q,k=U(a[0]),U(a[1]),a[2]; return P([p[k&3],p[k>>2&3],q[k>>4&3],q[k>>6&3]])
+                p,q,k=a; return b''.join(z[4*(k>>j&3):4*(k>>j&3)+4] for z,j in ((p,0),(p,2),(q,4),(q,6)))
             if f=='mm_setzero_ps': return bytes(16)
             pt=lambda n: s.place(x['s'][n])
             if f in('mm_loadu_ps',): return m.rd(pt(1)&M32,16)
@@ -414,15 +415,9 @@ class Run:
             def sq(p):
                 if p<0 or p!=p: raise Stop()
                 return math.sqrt(p)
-            B={'mm_div_ps':dv,'mm_min_ps':lambda p,q:p if p<q else q,'mm_max_ps':lambda p,q:p if p>q else q}
-            if f in B: return P([B[f](p,q) for p,q in zip(U(a[0]),U(a[1]))])
             if f in('mm_rcp_ps','mm_rsqrt_ps'): return P([dv(1.0,p if f[4]=='c' else f32(sq(p))) for p in U(a[0])])
             if f=='mm_sqrt_ps': return P([sq(p) for p in U(a[0])])
             if f=='mm_sqrt_ss': return P([sq(U(a[0])[0]),0,0,0])[:4]+a[0][4:]
-            g=re.match(r'^mm_(add|sub|mul|div|min|max)_ss$',f)
-            if g:
-                p,q=U(a[0])[0],U(a[1])[0]; r={'add':lambda:p+q,'sub':lambda:p-q,'mul':lambda:p*q,'div':lambda:dv(p,q),'min':lambda:p if p<q else q,'max':lambda:p if p>q else q}[g.group(1)]()
-                return P([r,0,0,0])[:4]+a[0][4:]
             if f in('mm_rcp_ss','mm_rsqrt_ss'): p=U(a[0])[0]; return P([dv(1.0,p if f[4]=='c' else f32(sq(p))),0,0,0])[:4]+a[0][4:]
             g=re.match(r'^mm_cmp(\w+)_ss$',f)
             if g: return (b'\xff'*4 if CMPSS[g.group(1)](U(a[0])[0],U(a[1])[0]) else bytes(4))+a[0][4:]

@@ -52,9 +52,12 @@ def nan2(a, b, m=52):
 
 
 def ps(op, a, b):
-    """addps, subps, mulps on 16 bytes"""
+    """addps, subps, mulps, divps, minps, maxps on 16 bytes"""
     r = []
     for x, y in zip(U(a, 4), U(b, 4)):
+        if op in ("min", "max"):                             # (one of the two, bit for bit)
+            r.append(x if arith(op, widen(x), widen(y)) == widen(x) and widen(x) != widen(y) else y)
+            continue
         if max(x & 0x7FFFFFFF, y & 0x7FFFFFFF) > 0x7F800000:
             r.append(nan2(x, y, 23))
             continue

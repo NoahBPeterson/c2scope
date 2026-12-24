@@ -70,6 +70,7 @@ def system_cases():
     sy("cpuid", "cpuid", R4)
     sy("cpuid (the subleaf set)", "mov ecx, 1|cpuid", R4)
     sy("cpuid (the subleaf 0)", "xor ecx, ecx|cpuid", R4)
+    sy("cpuid (the subleaf set over a jump)", "mov ecx, 1|test eax, eax|jns skip|mov eax, 4|skip:|cpuid", R4)
     sy("cpuid (edx only)", "mov eax, 1|cpuid|mov eax, edx")
     sy("cpuid (into four dwords)", "cpuid|lea esi, [esi+32]|mov [esi], eax|mov [esi+4], ebx|mov [esi+8], ecx|mov [esi+12], edx", E[1:])
     for op in "rdtsc rdmsr rdpmc".split():
@@ -877,6 +878,16 @@ def side_by_side(img, back, todo):
         finally:
             uc.hook_del(h)
 
+    def subleaf(va):
+        """does the original's cpuid take a subleaf: does its code set ecx for it?"""
+        import calleefacts
+        ins = []
+        for i in md.disasm(bytes(A.mem_read(va, 256)), va):
+            ins.append(i)
+            if i.mnemonic == "ret":
+                break
+        return any(i.mnemonic == "cpuid" and calleefacts.only_for(ins, i, "ecx", md.reg_name) for i in ins)
+
     def go(uc, va, args, mem, ret, model=None):
         uc.mem_write(DATA - 0x100, mem)
         uc.mem_write(STK, struct.pack("<I3I", RET, *args))
@@ -938,7 +949,10 @@ def side_by_side(img, back, todo):
             except UcError as e:
                 v = ("wrong", "the C++ fails: %s" % e)
                 break
-            if ma and [x[0::2] if x[0] == "cpuid" else x for x in ma.log] != [x[0::2] if x[0] == "cpuid" else x for x in mb.log]:
+            if ma and seed == 0:
+                leaf = subleaf(va)
+            if ma and [x[0::2] if x[0] == "cpuid" and not leaf else x for x in ma.log] != [
+                    x[0::2] if x[0] == "cpuid" and not leaf else x for x in mb.log]:
                 v = ("wrong", "it does %s, the C++ %s" % (ma.log, mb.log))
                 break
             if not same(want, got):
@@ -948,6 +962,18 @@ def side_by_side(img, back, todo):
                 break
         out[name] = v
     return out
+
+
+KNOWN = {"cpuid (the subleaf set over a jump)": ("the lift looks for the ecx of a cpuid in straight code only", "wrong: (the inputs of cpuid|it does )")}
+#                                          # a form that does not pass yet -> (why, what it fails with), as liftcalls.KNOWN
+
+
+def known(k, v, m):
+    if k not in KNOWN:
+        return v, m
+    if v in ("right", "agrees") and not m:
+        return "passes", "is in KNOWN: take it out"
+    return ("known", KNOWN[k][0]) if re.match(KNOWN[k][1], "%s: %s" % (v, m), re.S) else (v, m + " (known to fail, but with %s)" % KNOWN[k][1])
 
 
 def why(r):
@@ -1012,13 +1038,13 @@ def main():
         d = a.keep or t
         os.makedirs(d, exist_ok=True)
         if a.cpp:
-            C = cpp(names, a.jobs, d)
+            C = {k: known(k, *v) for k, v in cpp(names, a.jobs, d).items()}
             n = collections.Counter(C[k][0] for k in names)
             for k in names:
                 if a.all or C[k][0] != "right":
                     print("%-9s %-46s %s" % (C[k][0], k, C[k][1][:110]))
             print("%d forms through C++ and back: %s" % (len(names), ", ".join("%d %s" % (c, k) for k, c in n.most_common())))
-            return 0 if n["right"] == len(names) else 1
+            return 0 if n["right"] + n["known"] == len(names) else 1
         R = run(names, a.jobs, d)
     if a.cmd == "show":
         r = R[names[0]]
@@ -1026,13 +1052,13 @@ def main():
         return 0
     n = collections.Counter()
     for k in names:
-        v, m = why(R[k])
+        v, m = known(k, *why(R[k]))
         ok = v == "agrees" and not m
-        n["right" if ok else v if v != "agrees" else "not all run"] += 1
+        n["right" if ok else v if v != "agrees" else "not all judged" if "not judged" in m else "not all run"] += 1
         if a.all or not ok:
             print("%-11s %-46s %s" % (v, k, m[:110]))
     print("%d forms: %s" % (len(names), ", ".join("%d %s" % (c, k) for k, c in n.most_common())))
-    return 0 if n["right"] == len(names) else 1
+    return 0 if n["right"] + n["known"] == len(names) else 1
 
 
 if __name__ == "__main__":
