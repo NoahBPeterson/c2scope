@@ -790,7 +790,7 @@ def compare(ea,ei,mem,done):
                 if kind=='f':
                     if sz==8: x=struct.unpack('<d',struct.pack('<II',*st[:2]))[0]; st=st[2:]
                     else: x=struct.unpack('<f',struct.pack('<I',st[0]))[0]; st=st[1:]
-                    if not near(x,float(w)): raise Wrong('argument','float argument %d of the call at %x'%(j,a[1]))
+                    if not near(x,float(w) if sz==8 else f32(float(w))): raise Wrong('argument','float argument %d of the call at %x'%(j,a[1]))
                     continue
                 n=max(sz,4)//4; x=int.from_bytes(b''.join(struct.pack('<I',q) for q in st[:n]),'little'); st=st[n:]
                 if isinstance(w,float): w=struct.unpack('<I',struct.pack('<f',f32(w)))[0]
