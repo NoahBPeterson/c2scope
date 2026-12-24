@@ -457,6 +457,20 @@ class Lifter:
             out["edx"] = (0, 0xFFFF)
         return out
 
+    def argument_room(self, k):
+        """Is the `push ecx` at k room for an argument that is written through a copy of esp right behind it (`push ecx;
+        mov ecx, [esp+0x34]; mov eax, esp; mov [eax], ecx`: Spore 00fff4fc)? Then ecx was given nothing"""
+        if self.od_ret or self.ins[k].mnemonic != "push" or self.ins[k].op_str != "ecx":
+            return False
+        for q in range(k + 1, min(k + 4, len(self.ins) - 1)):
+            i = self.ins[q]
+            if i.mnemonic != "mov":
+                return False
+            if i.op_str in ("eax, esp", "ecx, esp", "edx, esp"):
+                return any(x.mnemonic == "mov" and x.op_str.startswith("dword ptr [%s], " % i.op_str[:3])
+                           for x in self.ins[q + 1:q + 3])
+        return False
+
     def only_part(self, k, r):
         """Does instruction k take register r only for the part it leaves as it is (`mov cl, [edi]`)? Then nothing was given in r"""
         i = self.ins[k]
@@ -886,7 +900,7 @@ class Lifter:
                           self.ins[q + 2].mnemonic == "call"), 0)
                 if j:
                     n = self.ins[j].operands[1].imm
-                    return (j + 2, n) if n >= 0x1000 and self.ins[j + 2].operands[0].type == X.X86_OP_IMM else None
+                    return (j + 2, n, j) if n >= 0x1000 and self.ins[j + 2].operands[0].type == X.X86_OP_IMM else None
         if j + 1 >= len(self.ins):
             return None
         if self.frame_bias(self.ins) or any("fs:[0]" in i.op_str for i in self.ins[:8]):     # cl puts the EH frame's `mov fs:[0], esp` between the two too
@@ -3298,6 +3312,11 @@ class Lifter:
                     # jmp M; L: xor ecx, ecx; M: call`, a member `this` or 0, Spore 00804f80)
                     explicit = all(isinstance(d[0], int) and self.ins[d[0]].mnemonic in ("lea", "xor", "mov", "add",
                                                                                          "sub") for d in ds)
+                    if not explicit and r == "ecx" and len(ds) > 1 and self.ins[k].mnemonic == "call" and not self.od_ret and \
+                            all(isinstance(d[0], int) and self.ins[d[0]].mnemonic != "call" for d in ds) and \
+                            self.ins[k].operands[0].type == X.X86_OP_IMM:
+                        # (`movsx ecx, ax; ..; jl L; inc ecx; L: call f`, and f reads it: Spore 008b2d24)
+                        explicit = self.callee_ecx(self.ins[k].operands[0].imm & 0xFFFFFFFF) is True
                     if not (r == "ecx" and len(ds) > 1 and not explicit and (self.ins[k].mnemonic == "call" or
                                                                              self.is_tailjmp(self.ins[k]))):
                         for d in ds[1:]:
@@ -3323,7 +3342,8 @@ class Lifter:
             if root not in names:
                 ent = entries.get(root, [])
                 if ent and ent[0][1] == "ecx" and any(
-                        ent[0] in ds_ and k_[1] == "ecx" and not self.only_part(k_[0], "ecx") for k_, ds_ in self.reach_defs.items()):
+                        ent[0] in ds_ and k_[1] == "ecx" and not self.only_part(k_[0], "ecx") and not self.argument_room(k_[0])
+                        for k_, ds_ in self.reach_defs.items()):
                     names[root] = "_this"
                 elif ent and ent[0][1] == "edx" and any(
                         ent[0] in ds_ and k_[1] == "edx" and not self.only_part(k_[0], "edx") for k_, ds_ in self.reach_defs.items()):
@@ -10702,11 +10722,20 @@ def checked(make, od=False, partial=False, values=True):
             if "_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l):    # (esp's own value, or a read the webs do not know)
                 lf.flow_bad.append("%s's value at %s" % (l.split("_u_")[1][:3], l.split()[1]))
                 break
+        lf.doubt = None
+        if not od and not partial and not lf.flow_bad and any(i.mnemonic == "call" and lf.pop_of(k) is None for k, i in enumerate(lf.ins)):
+            # `ret 4` and a read of the third argument, or one of the return address: the calls before it took more, or fewer,
+            # than was thought (00765d30)
+            for l in il if isinstance(il, list) else il.split("\n"):
+                n = max((int(x) for x in re.findall(r"\b_a(\d+):", l)), default=0) if lf.ret_pop else 0
+                if n > lf.ret_pop or re.search(r"(<-.*[\s\[]|\[)_l0:", l) and "s0=&" not in l:
+                    lf.doubt = l.split()[1]
+                    break
         return lf, il
     err = None
     try:
         best = walk(0)
-        if not best[0].flow_bad:
+        if not best[0].flow_bad and not best[0].doubt:
             return best
     except Unsupported as ex:
         if od and not partial and "of another shape" in str(ex) and os.environ.get("L2C_ODREGION", "1") == "1":
@@ -10735,7 +10764,7 @@ def checked(make, od=False, partial=False, values=True):
         except Unsupported as ex:
             continue
         short.append(next((x for x in got[0].flow_bad if x.endswith(", 0 written")), None))
-        if not got[0].flow_bad:
+        if not got[0].flow_bad and not got[0].doubt:
             return got
         if best is not None and len(got[0].flow_bad) < len(best[0].flow_bad):
             best = got
@@ -10743,7 +10772,7 @@ def checked(make, od=False, partial=False, values=True):
             err = Unsupported("the stack does not add up (%s)" % got[0].flow_bad[0])
     if best is None:
         raise err
-    if short and all(short):                    # a callee pops arguments no walk finds: wrong for certain
+    if short and all(short) and best[0].flow_bad:                    # a callee pops arguments no walk finds: wrong for certain
         raise Unsupported("the stack does not add up (%s)" % short[0])
     return best
 

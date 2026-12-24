@@ -932,7 +932,7 @@ def _side(image):
             return True
         if near(x.to_bytes(4, "little"), y.to_bytes(4, "little"), A, B):
             return True
-        if 16 < (y - x) & M32 < M32 - 16 and (y - x) & M32 in apart_of(A, B):
+        if 16 < (y - x) & M32 < M32 - 16 and {(y - x) & M32, (x - y) & M32} & apart_of(A, B):  # (or it was taken off)
             return True
         if y in B.vtables and A.orig.base <= x < A.orig.base + A.orig.size:
             return True                                        # (a class of the unit: cl made its table; its slots are not looked at)

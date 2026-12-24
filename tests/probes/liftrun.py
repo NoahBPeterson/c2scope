@@ -118,6 +118,14 @@ __declspec(noinline) int __cdecl h_cc(int k, Cc x) { return x.a + x.d * k; }
 __declspec(naked) int f0035(int k, Cc* p) { __asm { push ebp } __asm { mov ebp, esp } __asm { sub esp, 0x4c } __asm { sub esp, 16 } __asm { mov ecx, esp } __asm { mov eax, [ebp + 12] } __asm { push eax } __asm { call Cc::Cc } __asm { mov ecx, [ebp + 8] } __asm { push ecx } __asm { call h_cc } __asm { add esp, 20 } __asm { mov esp, ebp } __asm { pop ebp } __asm { ret } }
 // the control word kept in a word of the frame
 __declspec(naked) int f0036(float x) { __asm { sub esp, 8 } __asm { fnstcw word ptr [esp] } __asm { movzx eax, word ptr [esp] } __asm { or eax, 0xc00 } __asm { mov [esp + 4], eax } __asm { fldcw word ptr [esp + 4] } __asm { fld dword ptr [esp + 12] } __asm { fistp dword ptr [esp + 4] } __asm { fldcw word ptr [esp] } __asm { mov eax, [esp + 4] } __asm { add esp, 8 } __asm { ret } }
+// ecx set on two ways into a call whose callee reads it
+__declspec(naked) int h_regs() { __asm { lea eax, [ecx + ecx * 2] } __asm { add eax, [esp + 4] } __asm { ret } }
+__declspec(naked) int f0037(short a) { __asm { mov eax, [esp + 4] } __asm { movsx ecx, ax } __asm { test ax, ax } __asm { jl L } __asm { inc ecx } __asm { L: } __asm { push 1 } __asm { call h_regs } __asm { add esp, 4 } __asm { ret } }
+// the arguments of the second call stand while the first is made: what is read through esp between them says so
+__declspec(naked) int f0038(void** t) { __asm { push esi } __asm { sub esp, 4 } __asm { mov esi, [esp + 12] } __asm { mov [esp], esi } __asm { push 1 } __asm { push 2 } __asm { call dword ptr [esi] } __asm { push eax } __asm { mov edx, [esp + 12] } __asm { call dword ptr [edx + 4] } __asm { add esp, 4 } __asm { pop esi } __asm { ret 4 } }
+// room for an argument made with `push ecx`, filled through a copy of esp
+__declspec(noinline) int __cdecl h_one(int k) { static int n; n += k; return n * 3; }
+__declspec(naked) int f0039(int k) { __asm { push ecx } __asm { mov ecx, [esp + 8] } __asm { mov eax, esp } __asm { mov [eax], ecx } __asm { call h_one } __asm { add esp, 4 } __asm { ret } }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -318,7 +326,7 @@ check("il2c_lift: no initialised declaration stands between cases", _l2.case_dec
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(37)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(40)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -334,13 +342,14 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
                                  "a register read as a byte first", "a byte spread over a dword", "an unbounded index",
                                  "64 bits divided by 32", "a push and a pop as a move", "quotient and rest", "an argument with parts nobody set",
                                  "an 80-bit value", "a short read into a register", "a callee that leaves eax", "room behind the frame's own",
-                                 "the control word in the frame")):
+                                 "the control word in the frame", "ecx set on two ways into a call", "arguments standing over a call",
+                                 "room made with push ecx")):
             _r = _v.get(_vas[_k], {})
             check("liftrun: the lifted C++ does the same: " + _n, (_r.get("verdict"), _r.get("msg")), ("agrees", None))
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(37)])
+              [(k, "agrees", "general", "") for k in range(40)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -364,4 +373,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (61 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (64 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")

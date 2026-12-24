@@ -2,7 +2,8 @@
 
 A call through a pointer (or of a function whose code does not say) pops some multiple of 4 bytes. The code around it
 pins the number: two ways into one block have one stack depth, a `ret` finds the depth the function was entered with, and a
-saved register is popped where it was pushed.
+saved register is popped where it was pushed. What the body reads through esp says more: it is none of the return address,
+the saved registers and the constants of the prologue, nor an argument the function's own `ret N` does not take off.
 Each unknown call is one variable; every join and every ret is a linear equation. solve() returns what follows from them.
 
     solve(lf) -> ({index of a call: bytes}, why, {block address: esp there})
@@ -27,17 +28,25 @@ def _add(e, c, sign=1):
 
 def equations(lf):
     """([expression that is 0, the address it comes from], {block: (esp, ebp)}, [expression that is never above 0: esp
-    against the frame's bottom, behind what takes arguments off]); None when the depth cannot be followed"""
+    against the frame's bottom, behind what takes arguments off], [expression of a word that is read], the words no read
+    means); None when the depth cannot be followed"""
     ins, eqs, at0 = lf.ins, [], {None: 0}
     if any(i.op_str.startswith("esp, ") and i.mnemonic in ("xchg",) or i.mnemonic in ("enter", "pushal", "popal") for i in ins):
         return None
     IN, todo, pops, slot, bottom, under = {0: (at0, None)}, [0], {}, {}, {0: 0}, []
+    reads, never = [], {0}
     while todo:
         b = todo.pop()
         (esp, ebp), low = IN[b], bottom[b]
         for k in lf.bl[b]:
             i, was = ins[k], esp
             m, o = i.mnemonic, i.op_str
+            if k in lf.pro:
+                if m == "push" and set(esp) <= {None} and (o in SAVED + ("ebp",) or i.operands[0].type == 2):
+                    never.add(esp.get(None, 0) - 4)
+            elif k not in lf.eh_ins:
+                reads += [_add(esp, {None: x.mem.disp}) for x in i.operands if x.type == 3 and x.mem.base and not x.mem.index and
+                          i.reg_name(x.mem.base) == "esp" and x.access & 1 and m != "lea"]
             if lf.chkstk and k == lf.chkstk[0]:
                 esp = _add(esp, {None: -lf.chkstk[1]})
             elif m == "call":
@@ -97,6 +106,8 @@ def equations(lf):
             if k in lf.pro:
                 d = _add(esp, was, -1)
                 low = low + d.get(None, 0) if low is not None and set(d) <= {None} else None
+            elif low is not None and m == "pop" and o in SAVED + ("ebp",):
+                low = None                                           # (an epilogue spread over the last statements)
             elif low is not None and m in ("call", "add", "pop"):
                 under.append(_add(esp, {None: -low}))
         if esp is None:
@@ -113,7 +124,7 @@ def equations(lf):
                     if IN[s][1] is not None and (ebp is None or not any(k for k in _add(ebp, IN[s][1], -1) if k is not None)):
                         if ebp is None:
                             IN[s] = (IN[s][0], None)
-    return eqs, IN, under
+    return eqs, IN, under, reads, never
 
 
 def _near(lf, k):
@@ -166,7 +177,8 @@ def solve(lf):
     eqs = equations(lf)
     if eqs is None:
         return {}, None, {}
-    eqs, IN, under = eqs
+    eqs, IN, under, reads, never = eqs
+    pop = lf.max_ret_pop
     rows = []
     for e, a in eqs:
         rows, over = _reduce(rows, e)
@@ -179,9 +191,35 @@ def solve(lf):
     def holds(got):                                                  # no more taken off than was pushed (an unknown
         return all(any(v < 0 for k, v in e.items() if k is not None and k not in got) or             # one: at least 0)
                    e.get(None, 0) + sum(v * got[k] for k, v in e.items() if k in got) <= 0 for e in under)
+
+    def means(got):                                                  # no read whose place is known is of what no read means
+        at = [e.get(None, 0) + sum(v * got[k] for k, v in e.items() if k is not None) for e in reads
+              if all(k is None or k in got for k in e)]
+        return not any(x in never or pop and x > pop for x in at)
     if not holds(got):
         under = []
     calls = sorted({k for _p, r in rows for k in r if k is not None})
+    left = [400]
+
+    def search(rows, got):
+        """what each unknown call pops, each time what is pushed for it first; None: no way, or too many"""
+        k = next((k for k in calls if k not in got), None)
+        if k is None:
+            return rows, got
+        n = _near(lf, k)
+        for x in [*range(n, -1, -4), *range(n + 4, n + 36, 4)]:
+            left[0] -= 1
+            if left[0] < 0:
+                return None
+            more, over = _reduce(rows, {k: 1, None: -x})
+            now = _known(more) if not over else None
+            if now is not None and holds(now) and means(now):
+                r = search(more, now)
+                if r is not None:
+                    return r
+        return None
+    if means(got):
+        rows, got = search(rows, got) or (rows, got)
     for k in calls:                                                  # sums of several calls: each what is pushed for it,
         if k not in got:                                             # as long as the sums allow it
             n = _near(lf, k)
