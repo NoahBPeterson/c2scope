@@ -18,7 +18,7 @@ The pipeline (docs/c2/lift2il.md):
 Globals and callees are named by address (`?g_<va>@@3HA`, `?FUN_<va>@@YAXXZ`): token class F, as real IL's named
 globals are. Types: 1004 for registers; memory by operand size (1 -> 2001, 2 -> 2002, 4 -> 1004, 8 -> 1008).
 """
-import argparse, collections, itertools, json, os, re, sys, types
+import argparse, bisect, collections, heapq, itertools, json, os, re, sys, types
 from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -323,8 +323,9 @@ class Lifter:
         if k in memo:
             return memo[k]
         out, seen = set(), set()
-        at = {b[0]: n for n, b in enumerate(self.bl)}
-        home = self.__dict__.setdefault("_blk_of", {q: n for n, b in enumerate(self.bl) for q in b})
+        if "_blk_of" not in self.__dict__:
+            self._blk_of = {q: n for n, b in enumerate(self.bl) for q in b}
+        home = self._blk_of
         todo = [(home.get(k), k + 1, False)] if k in home else []
         while todo:
             n, q, conly = todo.pop()
@@ -2844,19 +2845,29 @@ class Lifter:
         for k in self.bl[0] if preds[0] else ():
             first |= set(acc[k][0]) - done if self.ins[k].mnemonic != "push" else set()
             done |= set(acc[k][1])
-        changed = True
-        while changed:
-            changed = False
-            for bn in range(n):
-                inn = {r: {("entry", r)} for r in IN[0]} if bn == 0 else {}
-                for p in preds[bn]:
-                    for r, ds in (OUT[p] or {}).items():
-                        if bn or r in first:
-                            inn.setdefault(r, set()).update(ds)
-                out = {r: set(ds) for r, ds in inn.items()}
-                out.update({r: set(ds) for r, ds in gen[bn].items()})
-                if inn != IN[bn] or out != OUT[bn]:
-                    IN[bn], OUT[bn], changed = inn, out, True
+        todo, queued = list(range(n)), set(range(n))       # blocks whose way in changed, in address order
+        while todo:
+            bn = heapq.heappop(todo)
+            queued.discard(bn)
+            inn = {r: {("entry", r)} for r in IN[0]} if bn == 0 else {}
+            mine = set(inn)
+            for p in preds[bn]:                            # (a set taken over from one way in is shared, not copied)
+                for r, ds in (OUT[p] or {}).items():
+                    if bn or r in first:
+                        if r not in inn:
+                            inn[r] = ds
+                        elif inn[r] is not ds and not ds <= inn[r]:
+                            if r not in mine:
+                                inn[r] = set(inn[r])
+                                mine.add(r)
+                            inn[r] |= ds
+            out = {**inn, **gen[bn]}
+            IN[bn], old, OUT[bn] = inn, OUT[bn], out
+            if out != old:
+                for t in self.succ.get(bn, ()):
+                    if t not in queued:
+                        queued.add(t)
+                        heapq.heappush(todo, t)
         # walk each block: a use joins every definition reaching it
         self.reach = {}                                    # (insn index, reg) -> web root of the value read
         self.reach_defs = {}                               # (insn index, reg) -> every definition reaching it
@@ -3842,8 +3853,7 @@ class Lifter:
         self.carry = None                              # what CF means now: (a, b, cc), `cmp a, b` -> a <u b
         self.bform = {}                                # name -> ("mask", c) for 0 / -1, ("bool", c) for 0 / 1
         ecx_set = False
-        labels = {self.ins[b[0]].address for n, b in enumerate(self.bl) if
-                  any(n in s for s in self.succ.values())}
+        labels = {self.ins[self.bl[n][0]].address for s in self.succ.values() for n in s}
         out_at_ = {}                                   # block start -> the arguments pushed before the branch to it
         depth = dict(self.depth_known)                 # block start -> esp delta on entry (propagated along edges)
         guessed, sound = set(), {0}                    # blocks only a later jump reaches; those whose esp is no guess
@@ -5428,7 +5438,8 @@ class Lifter:
         `c ? 1 : 0` is in a register, pushed once). What stands between L and the call, and the return after it, goes
         back to each path that jumps there."""
         L = self.lines
-        q = 0
+        sets = lambda: collections.Counter(m.group(1) for l in L for m in [re.search(r"\| (\w+):\w+ <-", l)] if m)
+        q, n_set = 0, sets()
         while q < len(L):
             if not L[q].startswith("L "):
                 q += 1
@@ -5447,7 +5458,7 @@ class Lifter:
                 continue
             at = [k for k, l in enumerate(L) if lab in l and (re.search(r"\bs0=%s\b" % lab, l) or (
                 " OPSWITCH " in l and re.search(r"\b%s\b" % lab, l)))]
-            cells = {c for c in used & self.arg_cells if sum(bool(re.search(r"\| %s:\w+ <-" % c, l)) for l in L) > 1}
+            cells = {c for c in used & self.arg_cells if n_set[c] > 1}
             ok = body and " OPCALL " in body[-1] and cells and 0 < len(at) <= 4 and len(body) <= 40 and \
                 all(" OPGOTO " in L[k] for k in at) and not any(q < k < r for k in at) and \
                 all(self._cell_set(L, k, cells) for k in at)
@@ -5456,7 +5467,8 @@ class Lifter:
                 continue
             rest = L[r:]
             own = {t for l in body for t in re.findall(r"\| (t\d+):", l)}
-            out = {t for t in own if any(re.search(r"\b%s:" % t, l) for k, l in enumerate(L) if not q < k < r)}
+            text = "\n".join(L[:q + 1] + L[r:]) if own else ""
+            out = {t for t in own if t + ":" in text and re.search(r"\b%s:" % t, text)}
             if rest and " OPRET " in rest[0]:
                 tail, after = [rest[0]], []
             elif rest and rest[0].startswith("L "):
@@ -5473,6 +5485,7 @@ class Lifter:
             L[r:r] = after
             del L[q]                                    # (the label: nothing comes to it but the path above)
             q += len(body)
+            n_set = sets()
 
     def _cell_set(self, L, k, cells):
         """Does the straight line before the jump at L[k] set every one of cells (or the run above it, through
@@ -8987,7 +9000,9 @@ class Lifter:
     def pending_below(self, k, top):
         """Bytes of earlier calls' arguments still on the stack below the call at k's (a deferred cdecl cleanup):
         the esp where k's block starts (after the prologue's pushes in it) minus the top of k's outgoing area."""
-        b = self.bl[next(n for n, b_ in enumerate(self.bl) if b_[0] <= k <= b_[-1])]
+        if getattr(self, "_starts", (None,))[0] is not self.bl:
+            self._starts = self.bl, [b_[0] for b_ in self.bl]
+        b = self.bl[bisect.bisect_right(self._starts[1], k) - 1]
         if b[0] not in self.at:
             return None
         base = self.at[b[0]][0]

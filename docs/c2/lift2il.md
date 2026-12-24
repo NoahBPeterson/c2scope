@@ -733,6 +733,32 @@ What it refuses, on purpose:
 - a callee that pops arguments the IL does not have;
 - an exception handler's part of a function (a funclet: it uses its parent's ebp).
 
+### How deep the stack is, and whose arguments the pushes are
+
+`Lifter.run()` follows esp block by block. What a call through a pointer pops is not in the code of the call, so
+`run_walks()` lifts the function in up to eight ways and takes the first whose picture does not contradict itself
+(`flow_bad`: two depths at one join, bytes left at a `ret`, a callee that reads more than was pushed ..):
+
+1. the plain walk, then three stricter ones that trust only what a callee's `ret N`, its reads of `[esp+N]` and the
+   caller's `add esp, N` say;
+2. the same with the stack's balance solved over the whole function (`tools/callpops.py`): each unknown call is one
+   variable, each join and each `ret` one linear equation, and esp is never above the frame's bottom;
+3. with the outgoing arguments as memory of the frame: a push stores to its slot and the call reads its slots. It
+   lifts arguments two paths push, and an object that code builds on the stack through a pointer.
+
+When no way agrees with itself the function is refused; `L2C_FLOWBAD=1` gives the best IL anyway. Pops that the code
+leaves open (`push b; push a; call [m1]; push eax; call [m2]`: 8 and 4 bytes, or 4 and 8) stay a guess: the last
+pushes go to the first call that can take them.
+
+A refusal that starts with "hand-written assembly" names what no compiler writes: `pushal`, `popfd`, `cld`, a
+conditional jump into another function, a call of the next instruction, values taken from the caller on the x87 stack.
+
+A jump that several compares reach gets its condition from each of them: every writer stores the condition each reader
+asks for in a variable (`fsave`), the reader tests it.
+
+`liftcalls.py seeds` lifts all its cases under three hash seeds of Python. A loop over a `set` of names or tuples runs in
+another order in the next process; what numbers or picks something sorts first.
+
 ## x87 values across jumps and calls (`tools/x87flow.py`, `tools/liftx87.py`)
 
 The x87 registers are a stack. To name a value the lifter has to know how deep the stack is, also after a jump and after

@@ -8,6 +8,8 @@
   liftcalls.py run --cpp [..]    the C++ of each function from the lifter, compiled: the caller's calling the original
                                  callee, and the callee's called by the original caller. `no C++` counts the functions
                                  of a register convention no C++ declaration has
+  liftcalls.py seeds [--only ..] is the lift the same under every hash seed of Python: the IL and the C++ of each function
+                                 under PYTHONHASHSEED 1, 2 and 3 (a set of strings that numbers or picks something)
   liftcalls.py show NAME         one case: its code, its IL and the verdicts
   liftcalls.py list              the groups of cases, with how many of each
 
@@ -1151,9 +1153,37 @@ def report_cpp(C, every):
     return 1 if bad else 0
 
 
+def seed_texts(corp, out):
+    """{function: [its IL, its C++]} of a corpus file"""
+    _init(corp)
+    img, rows = json.loads(open(corp).readline())["image"], [json.loads(l) for l in open(corp)][1:]
+    got = {}
+    for r in rows:
+        o = _lift(r["va"])
+        got[r["sym"]] = [o.get("il") or o.get("refused") or o.get("error"), _unit((img, r))[1:]]
+    json.dump(got, open(out, "w"))
+
+
+def seeds(names, d):
+    corp = build(names, d)[1]
+    runs = [(os.path.join(d, "seed%d.json" % n), dict(os.environ, PYTHONHASHSEED=str(n))) for n in (1, 2, 3)]
+    ps = [subprocess.Popen([sys.executable, os.path.abspath(__file__), "_seed", corp, "--keep", f], env=e) for f, e in runs]
+    if any([p.wait() for p in ps]):
+        sys.exit("liftcalls: a run failed")
+    a, *more = [json.load(open(f)) for f, _e in runs]
+    bad = 0
+    for k, v in a.items():
+        what = [w for n, w in enumerate(("IL", "C++")) if any(m[k][n] != v[n] for m in more)]
+        bad += bool(what)
+        if what:
+            print("another %-10s %s" % (" and ".join(what), k))
+    print("%d functions under 3 hash seeds: %d differ" % (len(a), bad))
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser(usage=__doc__, add_help=True)
-    ap.add_argument("cmd", choices=("run", "show", "list", "_pairs", "_cpp"))
+    ap.add_argument("cmd", choices=("run", "seeds", "show", "list", "_pairs", "_cpp", "_seed"))
     ap.add_argument("name", nargs="?")
     ap.add_argument("--cpp", action="store_true")
     ap.add_argument("--only")
@@ -1170,12 +1200,16 @@ def main():
     if a.cmd in ("_pairs", "_cpp"):
         json.dump((pair_runs if a.cmd == "_pairs" else cpp_runs)(a.image, json.load(open(a.name))), open(a.keep, "w"))
         return 0
+    if a.cmd == "_seed":
+        return seed_texts(a.name, a.keep)
     names = [n for n in CASES if (n == a.name if a.cmd == "show" else not a.only or re.search(a.only, n) or re.search(a.only, GROUP[n]))]
     if not names:
         sys.exit("liftcalls: no such case")
     with tempfile.TemporaryDirectory(prefix="liftcalls-") as t:
         d = a.keep or t
         os.makedirs(d, exist_ok=True)
+        if a.cmd == "seeds":
+            return seeds(names, d)
         if a.cpp:
             return report_cpp(cpp(names, a.jobs, d), a.all)
         R = run(names, a.jobs, d)
