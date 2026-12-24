@@ -116,7 +116,11 @@ def written(case):
     case("64 bits or'd in two dwords, one done with before the other", "push esi|call @e|add esp, 4", "mov eax, [esp+4]|mov ecx, [eax]|or ecx, [eax+8]|mov [eax+192], ecx|mov ecx, [eax+4]|or ecx, [eax+12]|mov [eax+196], ecx|ret")
     # an int beside a 64-bit value: widened by its sign
     case("64 bits compared with a widened int", "push esi|call @e|add esp, 4|" + R, "push esi|mov ecx, [esp+8]|mov eax, [ecx]|mov esi, [ecx+4]|cdq|cmp edx, [ecx+20]|mov eax, 1|jl L1|jg L2|mov esi, [ecx]|cmp esi, [ecx+16]|jb L1|L2:|xor eax, eax|L1:|pop esi|ret")
-    # the values of a method's register arguments
+    case("a copy of n bytes with a load between its halves", "push esi|call @e|add esp, 4|" + R, "push esi|push edi|mov eax, [esp+12]|push eax|lea esi, [eax+16]|lea edi, [eax+192]|mov eax, [eax]|and eax, 15|mov ecx, eax|shr ecx, 2|rep movsd|"
+         "mov ecx, eax|mov eax, [esp]|and ecx, 3|rep movsb|mov ecx, [esp]|mov ecx, [ecx+4]|add eax, ecx|pop ecx|sub eax, ecx|pop edi|pop esi|ret")
+    case("room pushed behind a 64-bit result, filled on both sides of a jump", P(0) + "call @e|add esp, 4|" + R, "push esi|mov esi, [esp+8]|push 5|test esi, 1|je L3|cmp esi, 9|jl L4|push 7|jmp L5|L4:|push 8|jmp L5|L3:|push esi|L5:|call @h|add esp, 8|add esi, eax|call @f|add eax, edx|mov edx, eax|push ecx|movss xmm0, dword ptr @g|comiss xmm0, dword ptr @g|"
+         "jbe L1|movss dword ptr [esp], xmm0|push edx|call @h|mov dword ptr [esp+4], 9|add esp, 4|add esi, eax|push esi|call @h|add esp, 8|add eax, esi|pop esi|ret|L1:|mov dword ptr [esp], 3|push edx|call @h|add esp, 8|add eax, esi|pop esi|ret",
+         "mov ecx, 7|mov eax, dword ptr @g|mul ecx|add eax, 5|adc edx, 1|ret", "mov eax, [esp+4]|lea eax, [eax+eax*2]|sub eax, [esp+8]|ret")
     case("a store kept as it was over a write between compare and jump", call2, "mov eax, dword ptr @g|mov ecx, [esp+4]|and ecx, 3|mov edx, [esp+8]|and edx, 3|mov [esp+4], ecx|cmp [esp+4], edx|mov dword ptr [esp+4], 9|mov eax, [esp+4]|jge L1|inc eax|L1:|ret")
 
 def fill(unit):

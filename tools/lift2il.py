@@ -2810,7 +2810,7 @@ class Lifter:
         if self.od_ret or r not in ("ecx", "edx"):
             return False
         ds = self.reach_defs.get((k, r), ())
-        return bool(ds) and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "call" and d[0] not in self.edx_ret and
+        return bool(ds) and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "call" and (r == "ecx" or d[0] not in self.edx_ret) and
                                 not self.dvrm.get(d[0]) for d in ds)
 
     def object_room(self, k):
@@ -7525,7 +7525,7 @@ class Lifter:
                        "edi" in self.regs(self.ins[x])[1]
                        for x in range(k + 1, j)):
                     return None
-                self.skip.update(range(k + 1, j + 2))
+                self.skip.update(x for x in range(k + 1, j + 2) if x >= j or "ecx" in self.regs(self.ins[x])[1])
                 return "%s:1004" % self.var_read(ds, "ecx")
             if i.mnemonic != "mov" or i.operands[0].type != X.X86_OP_REG:
                 return None
