@@ -994,7 +994,7 @@ def pair_runs(img, todo):
             if got is None:                                          # (cl's own IL may name a result nobody reads)
                 return -777.25 if kind == "f" else 0xDBDBDBDBDBDBDBDB & ((1 << 8 * sz) - 1)
             v, ty = got
-            if s.prog[tg][1].get("xret", 0) != int(n.get("xret", 0)):
+            if tg in s.prog and s.prog[tg][1].get("xret", 0) != int(n.get("xret", 0)):
                 raise K.Wrong("result", "in xmm0 for one side only")
             ty = ty.split(":")[-1]
             fk = K.TY.get(ty, ("i", 4, 0))
