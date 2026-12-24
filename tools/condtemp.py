@@ -214,7 +214,8 @@ def _one(L, a, b, k, ind, cond, defs):
     decl = ["struct %s {" % name, "    int w[4];",
             "    %s() { %s%s }" % (name, " ".join("w[%d] = (int)(%s);" % (i, init[i]) for i in (0, 1, 2)),
                                    " FUN_%s(%s);" % (meth[0], ", ".join(meth[1])) if meth else ""),
-            "    __declspec(noalias) %s(const %s&);          // FUN_%s" % (name, name, c.group(1)),
+            "    __forceinline %s(const %s& o) { FUN_%s((unsigned int)&o); }" % (name, name, c.group(1)),
+            "    __declspec(noalias) void FUN_%s(unsigned int);" % c.group(1),
             "    ~%s() { if (%s > %d) if (w[0] != 0) %s((unsigned int)(w[0])); }" % (name, d, n, free)] + \
         (["    void FUN_%s(%s);" % (meth[0], ", ".join("unsigned int" for _ in meth[1]))] if meth else []) + ["};",
          "%s __cdecl %s(%s);" % (name, call[0], ", ".join("unsigned int" for _ in call[3][1:]))]
