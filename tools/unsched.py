@@ -13,7 +13,8 @@ and the rule: issue the ready instruction with the highest priority, the earlier
     violations                 b issued ahead of a ready instruction of higher priority: an edge that is not in the code
                                (two pointers c2 could not tell apart, a volatile): the source had something there
 """
-import collections, re
+import collections
+import textre as re
 import capstone.x86 as X
 
 GPR = {}

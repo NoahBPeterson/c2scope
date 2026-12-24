@@ -9,7 +9,7 @@ moved the loads afterwards. nest(text) puts each temporary that is computed once
 of statements, into its reader, so that cl evaluates it in the order a nested expression has. A value read from memory
 moves only past statements that neither store nor call.
 """
-import re
+import textre as re
 
 DEF = re.compile(r"^(\s+)(t\d+) = (.*);$")
 CALL = re.compile(r"\bFUN_[0-9a-f]{8}\(|->s\d+\(|\bmem(?:cpy|set|cmp|move)\(|\bil2c_\w+\(|\)\)\(|__asm|\b_?[A-Za-z]\w*_?\(\(")

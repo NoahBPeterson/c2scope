@@ -19,7 +19,9 @@ usage: w8_emit.py VA [VA..] [--out DIR]
 Transcription-grade C++: real statements, types, control flow and callees. Not byte-exact — a
 compiling, checkable starting point.
 """
-import argparse, collections, json, os, re, sys
+import argparse, collections, json, os, sys
+import textmemo
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -68,6 +70,10 @@ def base_relocs(pe, rva, size, base):
     return sorted(out)
 
 
+_INSNS = textmemo.table()
+_KEPT = [0]                        # .. how many instructions; no more than 50,000 (some 3 KB each)
+
+
 class Image:
     def __init__(self, path=IMAGE):
         self.pe = pefile.PE(path, fast_load=True)
@@ -102,6 +108,17 @@ class Image:
         return None
 
     def insns(self, va, n):
+        got = _INSNS.get((id(self), va, n))       # (a callee's code is read again by many questions of one lift)
+        if got is None:
+            got = self._insns(va, n)
+            if not _INSNS or _KEPT[0] > 50000:
+                _INSNS.clear()
+                _KEPT[0] = 0
+            _KEPT[0] += len(got)
+            _INSNS[id(self), va, n] = got
+        return list(got)
+
+    def _insns(self, va, n):
         """The instructions of the n bytes at va, up to one that does not decode or does not fit. Each is decoded once (a
         lift reads the same callees again and again)."""
         o = self.off(va)

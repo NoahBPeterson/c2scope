@@ -14,7 +14,9 @@ swaps the two registers, written as an inline member function on the subobject i
 
     methods(text, va) -> the unit with those statements as __forceinline members of stand-in classes, or None
 """
-import re
+import collections
+import textmemo
+import textre as re
 
 from eh_scopes import ind, segments, units
 
@@ -28,6 +30,12 @@ WINDOW = 32                       # how far apart the members of one small objec
 
 def _pure(e):
     return not re.search(r"->\w+\(|\b(?:FUN_[0-9a-f]{8}|_\w+|sqrt|acos|Sse\w+)\(", e)
+
+
+@textmemo.memo(keep=64)
+def _names(text):
+    """How often each name stands in the text (not as a member: `.x`)."""
+    return collections.Counter(re.findall(r"(?<![.\w])\w+", text))
 
 
 class Unit:
@@ -61,7 +69,7 @@ class Unit:
             "\n".join(keep + self.body) + "\n" + self.tail
 
     def count(self, name, lines=None):
-        return len(re.findall(r"(?<![.\w])%s\b" % name, "\n".join(self.body if lines is None else lines)))
+        return _names("\n".join(self.body if lines is None else lines)).get(name, 0)
 
     def defs(self, name):
         return re.findall(r"(?m)^\s+%s = (.*);$" % name, "\n".join(self.body))
@@ -138,7 +146,10 @@ class Unit:
         bt = re.escape(base)
         for n in outs:
             # assigned on every path, or also set before: its value comes in too
-            if not any(re.match(r"^\s+%s = " % n, u[0]) and len(u) == 1 for u in us[i:j + 1]):
+            # (or read before that: `*(char*)t = *(char*)u; t = u;`)
+            first = next(l for l in reg if re.search(r"\b%s\b" % n, l))
+            read = not re.match(r"^\s+%s = " % n, first) or re.search(r"\b%s\b" % n, first.split(" = ", 1)[1])
+            if read or not any(re.match(r"^\s+%s = " % n, u[0]) and len(u) == 1 for u in us[i:j + 1]):
                 before = allt.split(reg[0], 1)[0]
                 if not re.search(r"(?m)^\s+%s = " % n, before):
                     return False
@@ -334,6 +345,11 @@ def voided(text, va):
 
 def methods(text, va, which="sd", only=None):
     """only: the numbers (from 1, in the order they are found) of the regions to write as members, None for all."""
+    return _methods(text, va, which, None if only is None else frozenset(only))
+
+
+@textmemo.memo
+def _methods(text, va, which, only):
     if which == "v":
         text, which = voided(text, va), "sd"
         if text is None:

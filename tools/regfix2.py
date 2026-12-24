@@ -4,7 +4,8 @@ c2 gives registers by reference counts and in turn (docs/c2/regalloc.md 3, 6), f
 variable too many, one expression read twice or a cast that left no code moves them. Each rule here was read from the
 real source of a Spore function whose lift was 1 to 20 bytes off (2026-12-17); the comment names it.
 """
-import os, re
+import os
+import textre as re
 
 
 # ---- /Od: the named block of the frame ----

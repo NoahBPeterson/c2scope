@@ -721,7 +721,8 @@ Each was read from `c2trace.py regs` of the real source beside the lifted one, a
 - **`xor ecx, ecx; test al, al; sete cl; mov al, cl`**: `return !f();` as it is worked out. Through a bool variable it is
   `sete al` (0059cc40).
 - **A function whose eax at `ret` is whatever the last call left is void**; declared int, the one web of eax holds every
-  call's result (00c60850). `sub eax, 1; jne` on a parameter there is `switch (a) { case 1:`.
+  call's result (00c60850). The same for a leftover address or load that means something else at each `ret`
+  (`add eax, ebx` of a folded address; M&B 0x51d7c0). `neartriage --image` reads it off the callers (rettype.py). `sub eax, 1; jne` on a parameter there is `switch (a) { case 1:`.
 - **A base-class pointer at an offset** (`(Base*)(p + 8)` from a cast) moves the scratch rotation by one (00f06660).
 - **A global loaded first, the call's arguments after it**: `fmt = g; _ReadWriteBarrier(); f(a, b, fmt)` (00881ed0).
 - **Under `/fp:fast` parentheses count**: c2 orders the terms of `a + b + c` itself but keeps `a + b + (c)` apart, and so

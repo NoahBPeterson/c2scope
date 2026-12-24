@@ -25,8 +25,9 @@ of solved Spore functions (2026-12-17, cl 15.00 /O2); each rule names the functi
             only that its address is not 0                                                           01041bc0
   ones64    `and esi, edx; cmp esi, -1` on two words side by side: a 64-bit value that is not ~0     00a85090
 """
+import collections
 import os
-import re
+import textre as re
 
 import callfold
 from structfix import DEF, _drop_decl, _fn, _ind
@@ -1391,8 +1392,9 @@ def _squares(text, down):
     """Each sum of three squares of one vector's members (in place or through temporaries) in member order, or the
     other way round; None when nothing changes."""
     import degoto
+    sets = collections.Counter(re.findall(r"(?m)^ +(\w+) = ", text))
     defs = {m.group(1): (m.group(2), m.group(0)) for m in re.finditer(r"(?m)^ +(\w+) = ([^;\n]*);\n", text)
-            if len(re.findall(r"(?m)^ +%s = " % m.group(1), text)) == 1}
+            if sets[m.group(1)] == 1}
 
     def bare(e):
         e = e.strip()

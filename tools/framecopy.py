@@ -6,7 +6,8 @@ The lift of those moves is a bit cast per dword (`t = *(int*)&v_l12; *(int*)(p +
 three separate locals: another frame, other code.  Here the slots become the fields of one local structure and the moves one
 assignment: `v_g12.f0 = x; ..; *(il2c_fs3*)(p + 12) = v_g12;`.  (Spore: 1,172 of 5,000 benchmark lifts have such a slot.)
 """
-import collections, re
+import collections
+import textre as re
 
 READ = re.compile(r"^(\s*)(t\d+) = \(int\)\(\(\*\(int\*\)&v_l(\d+)\)\);$")
 STORE = re.compile(r"^(\s*)\*\(int\*\)\((.*)\) = \(int\)\((t\d+)\);$")

@@ -13,7 +13,8 @@ A fingerprint is the stub's first 6 instructions and the first 14 of each routin
 one stub (`cmp [__sse2_available], 0; je ..`), and asin / acos differ only by an fxch: `x87` is what tells them apart
 (the x87 routine behind the stub). A helper that two entries fit is named by neither.
 """
-import json, os, re, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -98,10 +99,16 @@ def imports(img):
                 for imp in e.imports:
                     if imp.name:
                         img._iat[imp.address] = imp.name.decode()
-                        img._iat_dll[imp.address] = e.dll.decode().lower()
+                        img._iat_dll[imp.address] = (e.dll or b"").decode()
         except Exception:
             pass
     return img._iat
+
+
+def import_dll(img, addr):
+    """The name of the DLL the import slot at addr is filled from, "" when it is none"""
+    imports(img)
+    return getattr(img, "_iat_dll", {}).get(addr, "")
 
 
 def import_thunk(img, va):

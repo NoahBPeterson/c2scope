@@ -13,13 +13,15 @@ il2c.Emitter writes the body; this module supplies what il2c otherwise reads fro
     `__stdcall` with `ret N`, else `__cdecl`; int when some ret returns eax, else void.
 il2c.py itself is not changed.
 """
-import collections, json, os, re, struct, sys, time
+import collections, json, os, struct, sys
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import il2c
 import lift2il
+import textmemo
 import degoto
 import nullout
 import foldtmp
@@ -787,7 +789,9 @@ class LiftEmitter(il2c.Emitter):
             self.gl.add(g)
             argv = [self.rvalue(a, L) for a in srcs[1:]]
             rty = self.ctype_of(d[0]) if d else "void"
-            e = "((%s (__cdecl*)(...))(*(int*)g_%08x))(%s)" % (rty, g, ", ".join(argv))
+            fast = L["notes"].get("fastcall") == "1"
+            e = "((%s (__%s*)(%s))(*(int*)g_%08x))(%s)" % (rty, "fastcall" if fast else "cdecl", ", ".join(
+                self.arg_ctype(a) for a in srcs[1:]) if fast else "...", g, ", ".join(argv))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         mv = re.match(r"^\?__lift_(mm_\w+)@@YAXXZ$", tgt)
         if mv:                                   # a vector instruction: its intrinsic (lift2il vec)
@@ -959,7 +963,8 @@ class LiftEmitter(il2c.Emitter):
                 if tgt.startswith("_l"):
                     self.decl.setdefault(self.name_of(tgt), "int")
             else:
-                e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
+                e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__fastcall" if L["notes"].get("fastcall") == "1" else
+                                                         "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
                                                  ", ".join(tys) or "void", fv, ", ".join(
                                                      "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
@@ -1044,11 +1049,11 @@ class LiftEmitter(il2c.Emitter):
             c.setdefault("fast_sigs", set()).update([tuple(tys)] * fast_)
             c["sigs"].update([tuple(tys)] * (not fast_))
             e = "FUN_%08x(%s)" % (va, ", ".join("(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
-            if va == getattr(self, "self_va", None) and len(argv) != len(self.params):
-                # a recursive call with another argument count than the definition reads: through a cast (cl
-                # still calls it directly)
-                e = "((%s (__cdecl*)(%s))&FUN_%08x)(%s)" % (CTYPE.get(self.ty(d[0]), "int") if d else "void",
-                                                          ", ".join(tys), va, ", ".join(
+            if va == getattr(self, "self_va", None) and (fast_ or len(argv) != len(self.params)):
+                # a recursive call with another argument count than the definition reads (or whose first parameter it
+                # writes char* self): through a cast (cl still calls it directly)
+                e = "((%s (__%s*)(%s))&FUN_%08x)(%s)" % (CTYPE.get(self.ty(d[0]), "int") if d else "void",
+                                                         "fastcall" if fast_ else "cdecl", ", ".join(tys), va, ", ".join(
                     "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
         for st in set(t for t in tys if t.startswith(("il2c_bv", "FUN_", "il2c_bw_"))):
             e = e.replace("(%s)(*(%s*)(" % (st, st), "(*(%s*)(" % st)   # the object itself, no functional cast
@@ -1639,13 +1644,27 @@ def static_conv(text, va, regs, first=True):
         old = [p for p in old if not p.endswith(" edx_unused")]
         conv = "__cdecl"
     body = text[m.end():]
+    for n, p in enumerate(old):                   # (an entry register declared a second time, as a local: that type)
+        d = re.search(r"(?m)^    ([\w ]+\*?) (v_a[a-z]+);\n", body)
+        if d and re.fullmatch(r"[\w ]+\*? \*?%s" % d.group(2), p):
+            old[n] = "%s %s" % (d.group(1).strip(), d.group(2))
+            body = body[:d.start()] + body[d.end():]
     new = []
     for t in regs:
         d = re.search(r"(?m)^    ([\w ]+\*?) %s;\n" % t, body)
         if not d:
             return None
+        if re.search(r"(?m)^\s*%s = " % t, body):
+            # set again later: a parameter copied to the variable first (what follows counts a temporary's assignments)
+            new.append("%s t9%s" % (d.group(1).strip(), t[1:]))
+            at = re.match(r"\s*\{\n(?:    (?!return\b|goto\b)[\w ]+\*? \w+(?:\[\d+\])*;\n)*", body).end()
+            body = body[:at] + "    %s = (%s)(t9%s);\n" % (t, d.group(1).strip(), t[1:]) + body[at:]
+            continue
         new.append("%s %s" % (d.group(1).strip(), t))
         body = body[:d.start()] + body[d.end():]
+    for d in re.findall(r"(?m)^    [\w ]+\*? v_a(?:e[abcd]x|esi|edi|ebp);\n", body):   # (edx beside them: given, too)
+        new.append(d.strip().rstrip(";"))
+        body = body.replace(d, "", 1)
     params = new + old if first else old + new
     names = [p.rsplit(" ", 1)[1].lstrip("*") for p in params]
     sig = "static %s %sFUN_%08x(%s)" % (ret, "__stdcall " if conv == "__stdcall" else "", va, ", ".join(params))
@@ -3712,8 +3731,9 @@ _SOFAR = [None]                  # (va, the versions finished so far, goto shape
 
 
 def _late(limit=15):
-    """Did this function's first lifts already take long? Then no further readings: lbench gives a lift 60 seconds."""
-    return bool(_T0[0]) and time.time() - _T0[0] > limit
+    """Did this function already take much work (textmemo.spent: seconds, but counted, not measured)? Then no further
+    readings: lbench gives a lift 60 seconds."""
+    return bool(_T0[0]) and textmemo.spent() - _T0[0] > limit
 
 
 def _wider(bases, done, fold_, skip):
@@ -3729,7 +3749,7 @@ def _wider(bases, done, fold_, skip):
             have.add(t)
             out.append((n, t))
     for name, t in bases[skip:skip + int(os.environ.get("L2C_WIDE", "24"))]:
-        if time.time() - _T0[0] > 25:             # (lbench gives a lift 60 seconds)
+        if _late(25):                             # (lbench gives a lift 60 seconds)
             break
         for tag, fn in (("+sink", sinkstep.sink), ("+callin", lambda t_: sinkstep.sink_all(t_, plain=True, calls=True)),
                         ("+gread", callfold.globals_read), ("+inplace", inplace.in_place), ("+reread", inplace.reread),
@@ -3764,9 +3784,151 @@ def _od_unit(img, va, size, mask, flags, partial, od):
     return text, lf
 
 
+def _settled(vs, text, lf, va, size, flags):
+    """unit's last steps, which see every version: what the instructions leave no doubt about, callees with a register
+    convention of their own, and the order the versions are tried in."""
+    if os.environ.get("L2C_STRUCTFIX2", os.environ.get("L2C_W2STRUCT", "1")) == "1" and size <= 4000:
+        import structfix2
+        vs = structfix2.settle(vs, va, lf)
+    import regcallee                                # callees with a register convention of their own, into the unit
+    asc_ = bool(flags) and "/TC" in flags.split()
+    if asc_ and regcallee.on():                                        # (a rule after c89 wrote a C++ declaration)
+        vs = [(n_, t_.replace('extern "C" ', "")) for n_, t_ in vs]
+    at_ = [(n_, regcallee.attach(t_, c=asc_)) for n_, t_ in vs]
+    if any(a_ != b_ for (_n, a_), (_m, b_) in zip(at_, vs)):
+        vs = [x for (n_, t_), (_n, a_) in zip(vs, at_) for x in (
+            [(n_, a_)] + ([(n_ + "+reglast", regcallee.attach(t_, True, asc_))] if a_ != t_ and regcallee.attach(t_, True, asc_) != a_ else []))]
+    for f_, rs_ in getattr(lf, "reg_callees", {}).items():
+        if regcallee.on() and not regcallee.cpp_of(f_):
+            lf.custom_calls.setdefault(f_, rs_)     # (no C++ for it: a stand-in, as for any other)
+    if getattr(lf, "custom_calls", None):
+        import copyfix2                         # callees with registers of their own: static stand-ins
+        vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
+    if os.environ.get("L2C_FIRSTPICK", "1") == "1":
+        import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
+        vs = firstpick.order(vs, lf, va, flags)
+    if len(vs) > 1 or vs[0][1] != text:
+        setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
+    return vs[0][1], lf
+
+
+def _as_c(vs):
+    """The readings' C++ spellings as C (a version cl refuses is never tried)."""
+    import c89
+    have, out = set(), []
+    for n_, t_ in vs:
+        t_ = c89.unit(t_) or t_
+        if t_ not in have:
+            have.add(t_)
+            out.append((n_, t_))
+    return out
+
+
+def _no_default_cases(vs):
+    """Without the cases that are a jump table's filled gaps."""
+    import copyfix2
+    have, out = set(), []
+    for n_, t_ in vs:
+        t_ = copyfix2.default_cases(t_)
+        if t_ not in have:
+            have.add(t_)
+            out.append((n_, t_))
+    return out
+
+
+FIRST = [False]                   # unit: only the version that is tried first is wanted (lbench without variants)
+
+
+def _known(vs, text, lf, va, size, flags, still, bases=None):
+    """FIRST: unit's answer when the versions still to come cannot be the first one, else None. They only come after
+    those in vs, so the first one is vs[0] or one firstpick moves there; still: the steps the coming stages write into
+    the names it looks for; bases: the readings _wider has yet to go through (None: it is counted in `still`). vs has
+    been through every step that changes the versions there are, but those of the end."""
+    import firstpick
+    if not FIRST[0]:
+        return None
+    want = firstpick.wanted(lf) if os.environ.get("L2C_FIRSTPICK", "1") == "1" else set()
+    if want is None or want & still:
+        return None
+    if os.environ.get("L2C_COPYO2", "1") == "1" and os.environ.get("L2C_DFLCASE", "1") == "1" and "default:" in text:
+        vs = _no_default_cases(vs)
+    if bases and want & firstpick.WIDER and (len(vs) < 3 or any(
+            n in {"plain", "regs"} | {m for m, _t in vs[:3]} for n, _t in bases)):
+        return None                               # (_with: the steps count on the first readings only)
+    return _settled(list(vs), text, lf, va, size, flags)
+
+
+def _first_form_first(vs, lf, va, flags):
+    """vs (at least the first) as the stages up to structfix leave its first version."""
+    t = _EMPTY_LABEL.sub(r"\1;\2", vs[0][1])
+    x = first_form(t, lf, va, flags) if os.environ.get("L2C_ROTNAMES", "1") == "1" else t
+    vs = ilshape.variants([(vs[0][0], t) if x == t else ("regs", x)])[:1]
+    return _as_c(vs) if flags and "/TC" in flags.split() and os.environ.get("L2C_C89", "1") == "1" else vs
+
+
+OWN_REGS = "a register convention the C++ writer has no declaration for: "
+
+
+def own_regs(img, lf, va):
+    """The registers the function at va takes arguments in that no declaration of the writer's passes (sorted), or ():
+    eax, ebx, esi, edi, ebp; edx without ecx; ecx or edx beside stack arguments the caller cleans."""
+    r, words, pop = taken(img, va)
+    if r - {"ecx", "edx"} or r == {"edx"} or r and words and pop == 0:
+        return tuple(sorted(r))
+    return ()
+
+
+def taken(img, va):
+    """(registers, stack argument words, bytes popped) of the function at va, as two readings of its code agree on them
+    (callregs, calleefacts); nothing for an address no function starts at (a call the linker's image leaves open)."""
+    import callregs, calleefacts
+    try:
+        f = calleefacts.facts(img, va)
+    except Exception:
+        return frozenset(), frozenset(), None
+    return callregs.entry_reads(img, va) & f["regs"], f["words"], f["pop"]
+
+
+def check_regs(img, va, lf, text):
+    """Raise Unsupported when the text loses a register argument: a local that stands for a register the function is given
+    a value in (nothing sets it), or a call of such a function declared with a convention that passes it elsewhere. A
+    callee defined in the unit as a static function is all right: cl gives that one the registers itself."""
+    if not hasattr(img, "insns") or not getattr(lf, "ins", None):
+        return
+    # (a static function and a caller for it: cl's choice again)
+    own = not re.search(r"(?m)^static [^\n;]*\bFUN_%08x\(" % va, text)
+    m = own and re.search(r"(?m)^\s+[\w ]+[ *]v_a(e[abcd]x|esi|edi|ebp);$", text)
+    if m:
+        raise Unsupported(OWN_REGS + "it is given a value in %s" % m[1])
+    r, words, pop = taken(img, va) if own else (frozenset(), None, None)
+    if r - {"ecx", "edx"}:
+        raise Unsupported(OWN_REGS + "it is given a value in %s" % " and ".join(sorted(r - {"ecx", "edx"})))
+    if r and r <= {"ecx", "edx"} and words and pop == 0 and re.search(
+            r"(?m)^(?:extern \"C\" )?[^\n;]*(__fastcall|__thiscall) FUN_%08x\(char\* self, int \w+, \w[^\n;]*\)$" % va, text):
+        raise Unsupported(OWN_REGS + "it is given a value in %s and leaves its stack arguments to the caller" % " and ".join(sorted(r)))
+    for t in sorted({int(x, 16) for x in re.findall(r"\bFUN(?:r[0-9a-f]{6})?_([0-9a-f]{8})\(", text)} - {va}):
+        if lf.inside(t) or \
+                re.search(r"(?m)^(?:__declspec\(noinline\) )?static [^\n;]*\bFUN(?:r[0-9a-f]{6})?_%08x\([^\n;]*\)(?: \{.*)?$" % t, text):
+            continue
+        r = own_regs(img, lf, t)
+        if r and not re.search(r"\bFUN_%08x\(" % t, text):
+            continue                                     # (called in a static callee's stand-in alone: see regcallee)
+        if r:
+            raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(r)))
+
+
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
+    """(C++ text, lifter): _unit1's, refused when it loses an argument in a register (check_regs; `partial`: kept)"""
+    text, lf = _unit1(img, va, size, mask, flags, partial, od)
+    if not partial and not _FOLDING[0]:
+        check_regs(img, va, lf, text)
+    return text, lf
+
+
+def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit0, then (an /O2 unit) every reading again with its single-use temporaries written at
     their use (foldtmp), as variants a caller that compiles them (lbench) tries after the plain ones."""
+    textmemo.begin(va)
     if _FOLDING[0] or partial or od or (flags and "/Od" in flags.split()):
         if not _FOLDING[0]:
             _T0[0] = 0.0
@@ -3802,7 +3964,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             import firstpick                     # (an /Od unit's versions: the same ordering, firstpick.od)
             return firstpick.od(text, lf, va)
         return text, lf
-    _T0[0] = time.time()
+    _T0[0] = textmemo.spent() or 1e-9
     if size > 4500:                              # (the structuring alone takes most of lbench's 60 seconds)
         _FOLDING[0], keep = True, lift2il.VOID_RET
         lift2il.VOID_RET = "0"
@@ -3871,6 +4033,11 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             add(name + "+reload", t)
         else:
             add(name, t)
+    if FIRST[0]:
+        import firstpick
+        got_ = firstpick.wanted(lf) == set() and _known(_first_form_first(vs, lf, va, flags), text, lf, va, size, flags, set())
+        if got_:
+            return got_
     fold_ = os.environ.get("L2C_FOLDTMP", "1") == "1"
     if os.environ.get("L2C_STRUCTCOPY", "1") == "1":
         for name, t in list(vs)[:3]:
@@ -4124,19 +4291,19 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if getattr(lf, "goto_shapes", None) and os.environ.get("L2C_ADDRORD", "1") == "1" and size <= 4000 and not _late(20):
         vs += addr_forms(lambda: read(*lift(reload=on)), post, lf, va, flags, {t_ for _n, t_ in vs})
     if flags and "/TC" in flags.split() and os.environ.get("L2C_C89", "1") == "1":
-        import c89                               # the readings' C++ spellings as C (a version cl refuses is never tried)
-        have, vs_ = set(), []
-        for n_, t_ in vs:
-            t_ = c89.unit(t_) or t_
-            if t_ not in have:
-                have.add(t_)
-                vs_.append((n_, t_))
-        vs = vs_
+        vs = _as_c(vs)
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    import firstpick
+    got_ = _known(vs, text, lf, va, size, flags, firstpick.STRUCTFIX, bases[3:])
+    if got_:
+        return got_
     if os.environ.get("L2C_STRUCTFIX", "1") == "1" and size <= 4000:
         import structfix                         # source structures behind machine-code shapes (structfix.py): last
         vs = vs + structfix.variants(vs, va, img, {t_ for _n, t_ in vs}, lf, lambda t_: first_form(t_, lf, va, flags))
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
+    got_ = _known(vs, text, lf, va, size, flags, set(), bases[3:])
+    if got_:
+        return got_
     if os.environ.get("L2C_BRANCHFORM", "1") == "1" and not _late(25) and size <= 4000:
         import branchform                       # branches and joins as c2 found them (branchform.py): last
         vs = vs + branchform.variants(vs, late=lambda: _late(42))
@@ -4166,13 +4333,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                 vs.append((name, x))
     if os.environ.get("L2C_COPYO2", "1") == "1" and os.environ.get("L2C_DFLCASE", "1") == "1" and "default:" in text:
         import copyfix2                         # the jump table's filled gaps are no cases
-        seen_, vs_ = set(), []
-        for n_, t_ in vs:
-            t_ = copyfix2.default_cases(t_)
-            if t_ not in seen_:
-                seen_.add(t_)
-                vs_.append((n_, t_))
-        vs, text = vs_, copyfix2.default_cases(text)
+        vs, text = _no_default_cases(vs), copyfix2.default_cases(text)
     if os.environ.get("L2C_COPYO2", "1") == "1" and not _late(40):
         import copyfix2                         # register copies the source's own variables explain (copyfix2.py)
         try:
@@ -4197,29 +4358,7 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
     if os.environ.get("L2C_WIDE", "24") != "0" and size <= 4000 and not _late(10):
         vs = vs + _wider(bases, {t_ for _n, t_ in vs}, fold_, 3)
-    if os.environ.get("L2C_STRUCTFIX2", os.environ.get("L2C_W2STRUCT", "1")) == "1" and size <= 4000:
-        import structfix2
-        vs = structfix2.settle(vs, va, lf)
-    import regcallee                                # callees with a register convention of their own, into the unit
-    asc_ = bool(flags) and "/TC" in flags.split()
-    if asc_ and regcallee.on():                                        # (a rule after c89 wrote a C++ declaration)
-        vs = [(n_, t_.replace('extern "C" ', "")) for n_, t_ in vs]
-    at_ = [(n_, regcallee.attach(t_, c=asc_)) for n_, t_ in vs]
-    if any(a_ != b_ for (_n, a_), (_m, b_) in zip(at_, vs)):
-        vs = [x for (n_, t_), (_n, a_) in zip(vs, at_) for x in (
-            [(n_, a_)] + ([(n_ + "+reglast", regcallee.attach(t_, True, asc_))] if a_ != t_ and regcallee.attach(t_, True, asc_) != a_ else []))]
-    for f_, rs_ in getattr(lf, "reg_callees", {}).items():
-        if regcallee.on() and not regcallee.cpp_of(f_):
-            lf.custom_calls.setdefault(f_, rs_)     # (no C++ for it: a stand-in, as for any other)
-    if getattr(lf, "custom_calls", None):
-        import copyfix2                         # callees with registers of their own: static stand-ins
-        vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
-    if os.environ.get("L2C_FIRSTPICK", "1") == "1":
-        import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
-        vs = firstpick.order(vs, lf, va, flags)
-    if len(vs) > 1 or vs[0][1] != text:
-        setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
-    return vs[0][1], lf
+    return _settled(vs, text, lf, va, size, flags)
 
 
 def addr_forms(lift, post, lf, va, flags, have):
@@ -4758,8 +4897,13 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         set_ = set(re.findall(r"(?m)(?:^\s*|; )(t\d+) = ", text)) | set(re.findall(r"&\(?(t\d+)\b", text))
         dec_ = re.findall(r"(?m)^    [\w ]+\*? (t\d+);$", text)
         ndec_ = collections.Counter(dec_)
-        undef = [t for t in dec_ if occ_[t] > ndec_[t] and t not in set_ and t in getattr(lf, "entry_webs", ())]
         regs_ = getattr(lf, "entry_web_regs", {})
+        given = frozenset()
+        if any(t in set_ for t in regs_) and hasattr(img, "insns"):
+            import callregs                           # (`mov esi, eax; ..; call f; ret`: eax is an argument and set later)
+            given = callregs.entry_reads(img, va) - {"ecx", "edx"}
+        undef = [t for t in dec_ if occ_[t] > ndec_[t] and t in getattr(lf, "entry_webs", ()) and (
+            t not in set_ or set(regs_.get(t, ())) & given)]
         if undef and os.environ.get("L2C_STATICCONV", "1") == "1" and \
                 not any("ebp" in regs_.get(t, ()) for t in undef) and len(undef) <= 3:
             # an LTCG-style register convention: the static form, every parameter order tried by the caller
@@ -4775,6 +4919,8 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
             if alts:
                 text = alts[0][1]
                 lf.alt_variants = alts
+                for t in undef:                          # (the parameter static_conv copies a variable from)
+                    regs_["t9" + t[1:]] = regs_[t]
                 if getattr(lf, "goto_variants", None):   # goto rewrites: each takes the first order
                     lf.goto_variants = [(n_, static_conv(t_, va, list(undef), True) or t_)
                                         for n_, t_ in lf.goto_variants]
@@ -6418,6 +6564,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)):
+        raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")
     il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
@@ -6497,7 +6645,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                     re.search(r"\b_a%d:" % (o_ + 4), l) for l in il):
                 params.remove("a%d" % (o_ + 4))
     ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else _x87_ret(lf) if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
-        "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
+        "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret or any(
+        re.search(r" OPRET .*<- \S+:[12]\d{3}\b", l) for l in il) else "void"        # (a tail call's result, returned)
     lang_c = bool(flags) and "/TC" in flags.split()
     this_alias = set()
     if lf.eh:

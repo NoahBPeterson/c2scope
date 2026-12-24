@@ -9,7 +9,8 @@ writes what it sees: one return per copy. cl given those copies lays the arms ou
 Two returns are the same when their values are, with the temporaries of the straight run ahead of each written in.
 Other returns stay where they are; a shape the arms cannot be joined in without a flag is left alone (None).
 """
-import collections, re
+import collections
+import textre as re
 import degoto
 from degoto import N
 

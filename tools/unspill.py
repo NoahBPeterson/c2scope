@@ -11,7 +11,8 @@ other, so the copies that were one variable's reload stay: c2 does not propagate
 
 Of 419 benchmark lifts, 46 had a variable defined both by a slot's reload and otherwise, 73 one by a parameter's.
 """
-import collections, re
+import collections
+import textre as re
 
 from reloads import _blocks, _split
 

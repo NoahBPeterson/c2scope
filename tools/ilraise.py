@@ -4,7 +4,8 @@ notation(f)  both ILs: the same thing written one way. Nothing here hides a real
              0 for 0.0, the signedness of a plain copy (the machine code does not hold it), a void return.
 raise_(f)    lifted IL only: a value a register merely carries is read where it is used.
 Works on liftkey.Func (blocks of statements)."""
-import collections, os, re
+import collections, os
+import textre as re
 import liftkey as K
 
 PLAIN = {"=", "arg", "call", "OPRET", "add", "sub", "and", "or", "xor", "shl", "neg", "not", "br", "cvt", "OPCMP", "OPARG"}

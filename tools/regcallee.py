@@ -5,14 +5,17 @@ lift2il asks takes() at each direct call and passes those registers' values as t
 code reads (callregs.entry_reads), no C++ needed. attach() then puts the callee itself, lifted to C++ (source(), only
 there: it can take a minute), into the unit as a static function, so cl makes the same convention and the caller loads the
 same registers (Spore 00805290: `mov edi, [esp+8]; push K; call 8051b0`, 8051b0(p, K) with p in edi). Without this the
-argument was dropped. L2C_REGCALLEE=0 turns it off."""
+argument was dropped. The attached body is a stand-in for cl's choice of registers and not a lift to keep: a call inside
+it (`FUNr<callee>_..`) may lack a register argument of its own callee, and a comment (STANDIN) says so. L2C_REGCALLEE=0 turns it off."""
 import os
-import re
+import textmemo
+import textre as re
 
 REGS = ("eax", "ebx", "esi", "edi")
 _TAKES, _SRC = {}, {}
 _AT = {}                                                  # callee -> (image, size), for source()
 _DEPTH = [0]
+STANDIN = "/* a stand-in, only for the registers of its callers' calls: calls in it lack register arguments (%s) */\n"
 
 
 def on():
@@ -102,7 +105,8 @@ def source(img, va, size):
     keep = (il2c_lift._LAST_EM, list(il2c_lift._T0))
     _DEPTH[0] += 1
     try:
-        text, lf = il2c_lift.unit0(img, va, size, None, None)
+        with textmemo.apart():
+            text, lf = il2c_lift.unit0(img, va, size, None, None)
     except Exception:
         return None
     finally:
@@ -134,6 +138,10 @@ def source(img, va, size):
     # its own names, apart from the caller's
     text = re.sub(r"\bFUN_(?!%08x\b)(\w+)" % va, r"FUNr%06x_\1" % (va & 0xffffff), text)
     text = re.sub(r"\b(C_|il2c_|g_)(\w+)", lambda q: "r%06x_%s%s" % (va & 0xffffff, q.group(1), q.group(2)), text)
+    lost = sorted({(t, x) for t in (int(a, 16) for a in re.findall(r"\bFUNr[0-9a-f]{6}_([0-9a-f]{8})\(", text))
+                   for x in il2c_lift.own_regs(img, lf, t)})
+    if lost:
+        text = STANDIN % "; ".join("FUN_%08x: %s" % q for q in lost) + text
     _SRC[va] = (text, [x[1] for x in rp], this)
     return _SRC[va]
 
