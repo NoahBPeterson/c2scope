@@ -764,20 +764,22 @@ def spent(text, path):
             if len(out) != 1:
                 continue
             h = vs[out[0]][1:]
-            tag = [i for i, v in enumerate(vs) if v in (h, "y" + h[1:])]
+            tag = [i for i, v in enumerate(vs) if v in (h, "y" + h[1:], "a" + h[1:])]
             if len(tag) != 1 or tag[0] != len(args) - 1 or sum(c[0] == name for z in L for c in calls(z)) != 1:
                 continue
             d = calleebody.declared(text).get(int(m.group(4), 16))
             sm = calleebody.summary(path, int(m.group(4), 16), d[3].strip("_"), len(args)) if d and d[0] == "free" else None
             if not sm or len(sm[0]) < len(args) or sm[0][tag[0]] != ("no", "no", False, False) or tag[0] in sm[4]:
                 continue
-            put = None
+            put, ret = None, bool(count(h, "\n".join(L[k + 1:b])))
             if h[0] == "x":                              # (the home held the last iterator meanwhile: a register's spill)
                 ps = [q for q in range(a, k) if re.match(r"^ +\*\(int\*\)&\(%s\) = " % h, L[q])]
                 if len(ps) > 1 or ps and count(h, "\n".join(L[a:b])) > 6:
                     continue
                 put = ps[0] if ps else None
-            elif count(h, "\n".join(L[k + 1:b])):
+            elif ret:
+                continue
+            if ret and put is not None:
                 continue
             if out[0] or m.group(2) or "%s(" % name.replace("FUN_", "il2c_uc_") in text:
                 continue
@@ -788,7 +790,7 @@ def spent(text, path):
                 else:
                     new.append(args[i])
             uc, n = name.replace("FUN_", "il2c_uc_"), range(len(new))
-            put_, line = L[put] if put is not None else None, "%s%s(%s);" % (m.group(1), uc, ", ".join("(int)(%s)" % e for e in new))
+            put_, line = L[put] if put is not None else None, "%s%s%s(%s);" % (m.group(1), "*(int*)&(%s) = " % h if ret else "", uc, ", ".join("(int)(%s)" % e for e in new))
             body = [l for q, l in enumerate(L[a:k], a) if q != put] + [line] + L[k + 1:b]
             j = "\n".join(body)
             for t in {bare(args[-1]), bare(args[0]), *[bare(args[i]) for i in range(len(args)) if "volatile" in vs[i]]}:
@@ -808,8 +810,8 @@ def spent(text, path):
                 "struct il2c_it { int p; explicit il2c_it(int q) : p(q) {} };",
                 *([] if "struct il2c_et " in text else ["struct il2c_et { il2c_et() {} };"]),
                 "il2c_it __cdecl %s(%s, il2c_et);" % (name, ", ".join("il2c_it" for _ in n)),
-                "static __forceinline void %s(%s)" % (uc, ", ".join("int a%d" % q for q in n)), "{",
-                "    const il2c_it i(%s(%s, il2c_et()));" % (name, ", ".join("il2c_it(a%d)" % q for q in n)), "}"])
+                "static __forceinline %s %s(%s)" % ("int" if ret else "void", uc, ", ".join("int a%d" % q for q in n)), "{",
+                "    const il2c_it i(%s(%s, il2c_et()));" % (name, ", ".join("il2c_it(a%d)" % q for q in n)), *(["    return i.p;"] if ret else []), "}"])
             return "\n".join(Z)
     return was
 
@@ -824,9 +826,9 @@ def reread(text):
         if not bl:
             continue
         for t, (k, e) in _defs(L, a, b).items():
-            m = re.match(r"^\*\(int\*\)\(\(char\*\)\((\w+)\)(?: \+ \d+)?\)$", bare(e))
+            m = re.match(r"^\*\(int\*\)\(\(char\*\)\((?:\(int\)\((?=\w+\)\)))?(\w+)\)?\)(?: \+ \d+)?\)$", bare(e))
             us = [q for q in range(a, b) if q != k and re.search(r"\b%s\b(?!;)" % t, L[q])]
-            if not m or len(us) < 2 or us[0] < k or len(re.findall(r"(?m)^ +%s = " % m.group(1), text)) > 1:
+            if not m or not us or us[0] < k or len(re.findall(r"(?m)^ +%s = " % m.group(1), text)) > 1:
                 continue
 
             def clean(u):
@@ -840,7 +842,7 @@ def reread(text):
                         q = o - 1
                         if L[q].strip().startswith("} else"):
                             continue
-                    if calls(L[q]) or "->" in L[q] or "il2c_uc" in L[q] or re.match(r"^\*.* [-+|&^]?= ", l) or l.endswith(":") or \
+                    if calls(L[q]) or "->" in L[q] or "il2c_uc" in L[q] or re.match(r"^(?:mem|str)\w+\(", l) or re.match(r"^\*.* [-+|&^]?= ", l) or l.endswith(":") or \
                             re.match(r"^(?:for|while|do)\b", l):
                         return False
                     q -= 1
