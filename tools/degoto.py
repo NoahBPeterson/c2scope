@@ -1765,7 +1765,13 @@ def _outer_first(t):
 RULES = dict(backjoin=r_backjoin, casetail=r_casetail, flagexit=r_flagexit, dupblock=r_dupblock, flag=r_flag, merge=r_merge, loopexit=r_loopexit, rotate=r_rotate, retarget=r_retarget, elsepush=r_else_push, cleanup=r_cleanup, switch=r_switch, swstub=r_switch_stub, jump=r_jump, tail=r_tail, ifneg=r_ifneg, sc=r_shortcircuit,
              whilel=r_while, dowhile=r_dowhile, move=r_move, wrap=r_wrap, loopwrap=r_loopwrap,
              unthread=lambda t, o: _srcflow().unthread(t, o), splitexit=lambda t, o: _srcflow().split_exit(t, o),
-             sametest=lambda t, o: _srcflow().same_test(t, o), andelse=lambda t, o: _srcflow().and_else(t, o), retest=lambda t, o: _srcflow().retest(t, o), backret=lambda t, o: _srcflow().back_return(t, o))
+             sametest=lambda t, o: _srcflow().same_test(t, o), andelse=lambda t, o: _srcflow().and_else(t, o), retest=lambda t, o: _srcflow().retest(t, o), backret=lambda t, o: _srcflow().back_return(t, o),
+             rejoin=lambda t, o: _rejoin().rejoin(t, o), hoist=lambda t, o: _rejoin().hoist(t, o))
+
+
+def _rejoin():
+    import rejoin
+    return rejoin
 
 
 def _srcflow():
@@ -1813,21 +1819,31 @@ JOINED = [("join-" + n, ["cleanup", "switch", "jump", "casetail", "backjoin"] + 
 
 
 # the source's own flow, where the jumps show it (srcflow.py): tests c2 threaded put back, a switch's body to its default
-def _src(rules):
+MET = os.environ.get("L2C_REJOIN", "hoist@unthread rejoin@move").split()      # rule@the rule it comes before
+
+
+def _src(rules, met=()):
     out = ["cleanup", "unthread", "retest", "sametest", "backret", "swstub"]
     for x in rules:
         if x not in ("cleanup", "switch"):
             out += [x, "splitexit", "andelse"] if x == "sc" else [x]
+    for w in met:
+        r, at = w.split("@")
+        if at in out:
+            out.insert(out.index(at), r)
     return out
 
 
-SRC = [("src-" + tag, _src(r), dict(o, tidy=True, gather=True, cases=True, **more)) for tag, base, more in (
+# (met-: with the paths rejoin.py brings back to where they met; the plain ones come behind, for where that ends in flags)
+SRC = [("src-" + met + tag, _src(r, MET if met else ()), dict(o, tidy=True, gather=True, cases=True, **more))
+       for met in (("met-", "") if MET else ("",)) for tag, base, more in (
     ("swapped", "natural", dict(swap=True)), ("natural", "natural", {}), ("structured", "structured", {}),
     ("ends", "natural", dict(addr=True, ends=True))) for n, r, o in STRATEGIES if n == base]
 
 # a switch whose cases share a tail among themselves (each case's own end in the source), when the above have no form
-SRC += [("src-joined", _src(["casetail", "backjoin"] + [x for x in r if x not in ("cleanup", "switch")]),
-         dict(o, tidy=True, gather=True, cases=True, tail=12)) for n, r, o in STRATEGIES if n == "natural"]
+SRC += [("src-" + met + "joined", _src(["casetail", "backjoin"] + [x for x in r if x not in ("cleanup", "switch")], MET if met else ()),
+         dict(o, tidy=True, gather=True, cases=True, tail=12)) for met in (("met-", "") if MET else ("",))
+        for n, r, o in STRATEGIES if n == "natural"]
 
 
 def _made_up(text):
@@ -2144,7 +2160,8 @@ def variants(text, strategies=None):
             seen.add(tx)
             out.append((name, tx))
     n = sum(1 for name, _t in out if name.startswith("src-"))
-    out[:n] = sorted((v for v in out[:n] if v[0] != "src-joined" or n == 1 and not _made_up(v[1])), key=lambda v: _made_up(v[1]))
+    joined = sum(name.endswith("joined") for name, _t in out[:n])
+    out[:n] = sorted((v for v in out[:n] if not v[0].endswith("joined") or n == joined and not _made_up(v[1])), key=lambda v: _made_up(v[1]))
     if not out:
         sh = sorted(set(shapes(text)))
         raise Fail("goto shapes %s: no structured form (%s)" % (", ".join(sh), "; ".join(why[:2])))

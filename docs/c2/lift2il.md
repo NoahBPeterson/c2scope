@@ -395,6 +395,18 @@ invented constructs (flags, `while (0)`, `for (;;)`) comes first. `L2C_SRCFLOW=0
 | `own_ends` | a case that runs into another case which only returns or breaks | the case gets its own `return` / `break` |
 | `one_store` | arms that store v to M and return v, and a tail that stores to M and returns M | one variable, one store, one return |
 
+`tools/rejoin.py` generalises `unthread` and `retest` (the `src-met-` forms, tried before the plain `src-` ones; the
+fewest invented constructs still decide). It follows what is known at a place: the values variables and memory were
+given since paths last met, and the conditions passed. A call or a store through a pointer forgets memory and every
+local whose address is taken.
+
+| rule | what the code shows | what is written |
+|---|---|---|
+| `rejoin` | a goto whose target is also reached from an earlier place through nothing but tests with a known answer, reads of what a variable already holds, and values nobody reads later | the goto ends at that earlier place, mostly the end of the if it is in: `if (end < cap) { *end++ = v; } else grow(); end = this->end;` |
+| `hoist` | `if (c) { A; T } else { B }` where T does nothing after B | T behind the if: `if (r < -255) r = -255; if (r < 0) ..`, `p = x ? f() : 0; if (p) ..` |
+
+`L2C_REJOIN=` (empty) turns both off; `L2C_REJOIN="rule@before .."` sets where in the order of rules they stand.
+
 `src-joined` (each case gets its own copy of a tail that cases share) is used only when no other `src-` form exists
 and it needs no invented construct.
 
