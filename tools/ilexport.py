@@ -71,6 +71,9 @@ def one(v):
     import ehtables
     end_={q.ins[k].address for q in [lf]+parts for k in q.flow_end if q.ins[k].mnemonic=='call'} if getattr(lf,'eh',None) else set()
     o['noret']=sorted({i.address for i in code if (i.address in end_ or i.mnemonic=='call' and i.operands[0].type==2 and ehtables.no_return(img,i.operands[0].imm&0xffffffff))}-set(o['throws']))
+    # (`jmp terminate` with the frame still standing: it does not come back either)
+    o['noret']=sorted({*o['noret'],*(i.address for q in [lf]+parts for k,i in enumerate(q.ins) if i.mnemonic=='jmp' and i.operands[0].type==2 and not va<=i.operands[0].imm&0xffffffff<end
+                       and type((q.at.get(k) or (0,))[0]) is int and (q.at.get(k) or (0,))[0]<0 and i.address in {x.address for x in code})} if not o['od'] else o['noret'])
     if code and code[-1].mnemonic=='call' and code[-1].address not in o['throws']: o['noret']=sorted({code[-1].address,*o['noret']})   # (nothing behind it to come back to)
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
     if getattr(lf,'xmm_ret',False): o['xret']=1

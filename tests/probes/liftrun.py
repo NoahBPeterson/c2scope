@@ -93,6 +93,20 @@ int f0026(const unsigned char* p, int c, int n) { unsigned x = (unsigned char)c;
 /* 27: an index into a buffer that nothing bounds */
 __declspec(noinline) void h_buf(char* s, int* n) { *n = 3; s[2] = '7'; }
 int f0027(int k) { int b[16]; int n; char* s = (char*)b; h_buf(s, &n); return (s[(n << 16) + 65536] - '0') * k; }
+/* 28: 64 bits by 32, the second division with the first one's rest in edx */
+__declspec(naked) unsigned f0028(unsigned lo, unsigned hi, unsigned d) { __asm { mov ecx, [esp + 12] } __asm { or ecx, 1 } __asm { mov eax, [esp + 8] } __asm { xor edx, edx } __asm { div ecx } __asm { mov eax, [esp + 4] } __asm { div ecx } __asm { add eax, edx } __asm { ret } }
+/* 29: a small constant pushed and popped into a register */
+__declspec(naked) int f0029(int k) { __asm { push 9 } __asm { pop ecx } __asm { mov eax, [esp + 4] } __asm { imul eax, ecx } __asm { ret } }
+/* 30: quotient and rest of one division, the quotient in the dividend's place */
+int f0030(unsigned v, char* s) { int n = 0; do { unsigned r = v % 10; v /= 10; s[n++] = (char)(r > 9 ? r + 87 : r + 48); } while (v); s[n] = 0; return n; }
+/* 31: an object made in the room for an argument, some of it never set */
+struct Rm { int a, pad[9]; Rm(int k); };
+__declspec(noinline) Rm::Rm(int k) { a = k; pad[8] = 1; }
+__declspec(noinline) int h_rm(Rm r, int k) { return r.a * k; }
+__declspec(noinline) void h_three(int a, int b, int c) { g_n += a * b + c; }
+int f0031(int k) { h_three(k, k + 1, 7); h_three(7, k, k * 3); return h_rm(Rm(k), 5) + 1; }
+/* 32: an 80-bit value read */
+__declspec(naked) double f0032(const void* p) { __asm { mov eax, [esp + 4] } __asm { fld tbyte ptr [eax] } __asm { ret } }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -290,7 +304,7 @@ check("il2c_lift: a register that is an int here and half of 64 bits there is tw
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(28)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(33)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -303,13 +317,15 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
                                  "an array of structures", "a member set with xchg", "an object built as an argument", "x87 over a call",
                                  "64-bit results and halves", "a call that never returns", "a loop with two entries", "floats through a function pointer",
                                  "a double a callee fills", "a list of arguments", "a global block copied, then read", "what a callee fills has an end",
-                                 "a register read as a byte first", "a byte spread over a dword", "an unbounded index")):
+                                 "a register read as a byte first", "a byte spread over a dword", "an unbounded index",
+                                 "64 bits divided by 32", "a push and a pop as a move", "quotient and rest", "an argument with parts nobody set",
+                                 "an 80-bit value")):
             _r = _v.get(_vas[_k], {})
             check("liftrun: the lifted C++ does the same: " + _n, (_r.get("verdict"), _r.get("msg")), ("agrees", None))
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(28)])
+              [(k, "agrees", "general", "") for k in range(33)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -333,4 +349,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (47 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (57 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")

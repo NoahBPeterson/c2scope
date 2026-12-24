@@ -1409,6 +1409,15 @@ class Lifter:
         """Bytes that do not decode end the instruction list; when a jump goes to code behind them, they are data (as in
         cut_data) and the list goes on there."""
         end = self.va + self.size
+        k = 0
+        while k < len(self.ins):                             # (`jmp T` over a few bytes of data, which decode past T)
+            i, k = self.ins[k], k + 1
+            t = i.operands[0].imm & 0xFFFFFFFF if i.mnemonic == "jmp" and i.operands[0].type == X.X86_OP_IMM else 0
+            if i.address + i.size < t < min(end, i.address + 0x40) and not any(j.address == t for j in self.ins[k:k + 0x40]) and \
+                    self.ins[-1].address > t:
+                more = self.img.insns(t, end - t)
+                if more and more[-1].address + more[-1].size == self.ins[-1].address + self.ins[-1].size:
+                    self.ins = self.ins[:k] + more
         while self.ins and not any(i.address in self.switches for i in self.ins):
             e = self.ins[-1]
             to = [t for i in self.ins if i.mnemonic[0] == "j" and i.operands and i.operands[0].type == X.X86_OP_IMM

@@ -390,7 +390,7 @@ def _side(image):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
             s.tsc, s.vtables, s.live, s.weak = set(), set(), set(), 0
-            s.level, s.probe, s.none, s.framed, s.espst, s.gone, s.wpc = 0, False, set(), set(), set(), set(), getattr(s, "wpc", {})
+            s.room, s.level, s.probe, s.none, s.framed, s.espst, s.gone, s.wpc = {}, 0, False, set(), set(), set(), set(), getattr(s, "wpc", {})
             s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
         def data(s, a, n):
@@ -484,6 +484,8 @@ def _side(image):
                               q.mem.scale, q.mem.disp) for q in i.operands])
                 if k == "fs":
                     s.fsw[a] = m.startswith("mov") and o.startswith("dword ptr fs:")
+                if m == "sub" and o.startswith("esp, ") and i.operands[1].type == capstone.x86.X86_OP_IMM:
+                    s.room[a] = i.operands[1].imm
                 if m == "mov" and o.endswith("], esp"):
                     s.espst.add(a)
                 if "[esp + e" in o or " + esp" in o:                            # (an index into a frame array)
@@ -522,6 +524,9 @@ def _side(image):
                 e = uc.reg_read(U.UC_X86_REG_ESP)
                 if e not in s.eh:
                     s.eh.append(e)
+            elif a in s.room:                                  # (room on the stack: what was there before is nobody's)
+                e = uc.reg_read(U.UC_X86_REG_ESP)
+                s.gone.update(s.wid[k] for k in range(e - min(s.room[a], 0x1000), e, 4) if s.wid.get(k))
             elif s.kind[a] == "cmp" and s.runs.get(a, 0) < 4:
                 s.compared(a)
 
@@ -984,7 +989,7 @@ def _side(image):
                     raise K.Wrong("argument", "this of the call at %x" % key)
                 sz = O.sizes(key, len(a[3]))
                 for j, (x, y) in enumerate(zip(a[3], b[3])):
-                    if j in a[7] and y & (1 << 8 * sz[j]) - 1 == UNSET & (1 << 8 * sz[j]) - 1:
+                    if j in a[7] and (j in b[7] or y & (1 << 8 * sz[j]) - 1 == UNSET & (1 << 8 * sz[j]) - 1 or A.own(x) and sz[j] == 4):
                         continue                              # (what an earlier call left on the stack: `sub esp, N` for an object)
                     if not same(x, y, A, B, sz[j]):
                         raise K.Wrong("argument", "argument %d of the call at %x: %x, the C++ %x" % (j, key, x, y))
