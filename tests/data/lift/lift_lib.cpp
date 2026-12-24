@@ -1,4 +1,4 @@
-// a small vector of our own (tests/probes/lift_lib.py): its three insertions, for three kinds of element. Compiled a second
+// a small vector of our own (tests/probes/lift_lib.py): its three insertions, for three kinds of element, and a hash table's for two kinds of key. Compiled a second
 // time with FAR defined for what the first calls.
 #include <string.h>
 #include <new>
@@ -36,7 +36,73 @@ template <class T> T* __cdecl move_up(T* a, T* b, T* end);
 template <class T> void __cdecl fill(T* a, T* b, const T* v);
 template <class T> void __cdecl copy_to(const T* a, const T* b, T* to);
 
+// a hash table of chained nodes, and its insertion
+struct Answer { bool grow; unsigned to; };
+struct Policy { float load; Answer __thiscall ask(unsigned buckets, unsigned used, unsigned more); };
+template <class T> struct Cell { T value; Cell* next; };
+template <class T> struct Placed { Cell<T>* cell; Cell<T>** at; bool made; __forceinline Placed(Cell<T>* c, Cell<T>** a, bool m) : cell(c), at(a), made(m) {} };
+struct Pair_key {
+    static __forceinline unsigned hash(const Pair& p) { return p.a ^ p.b; }
+    static __forceinline bool same(const Pair& p, const Pair& q) { return p.a == q.a && p.b == q.b; }
+};
+struct Word { const char* text; int count; };
+struct Word_same {
+    static __forceinline bool same(const Word& p, const Word& q) { return p.text == q.text; }
+    static __forceinline unsigned hash(const Word& w)
+    {
+        const unsigned char* s = (const unsigned char*)w.text;
+        unsigned c, h = 5381;
+        while ((c = *s++) != 0)
+            h = (h * 33) ^ c;
+        return h;
+    }
+};
+template <class T, class Key> struct Table {
+    int unused;
+    Cell<T>** buckets;
+    unsigned count, used;
+    Policy policy;
+    void grow(unsigned to);
+    __forceinline Cell<T>* find(Cell<T>* c, const T& v)
+    {
+        for (; c; c = c->next)
+            if (Key::same(v, c->value))
+                return c;
+        return 0;
+    }
+    __forceinline Cell<T>* cell(const T& v)
+    {
+        Cell<T>* const c = (Cell<T>*)take(sizeof(Cell<T>), who, 0, 0, file, 209);
+        ::new ((void*)&c->value) T(v);
+        c->next = 0;
+        return c;
+    }
+    __forceinline Placed<T> put(const T& v)
+    {
+        const unsigned h = Key::hash(v);
+        unsigned n = h % count;
+        Cell<T>* const old = find(buckets[n], v);
+        if (old == 0) {
+            const Answer a = policy.ask(count, used, 1);
+            Cell<T>* const c = cell(v);
+            if (a.grow) {
+                n = h % a.to;
+                grow(a.to);
+            }
+            c->next = buckets[n];
+            buckets[n] = c;
+            ++used;
+            return Placed<T>(c, buckets + n, true);
+        }
+        return Placed<T>(old, buckets + n, false);
+    }
+};
+
 #ifdef FAR
+Answer Policy::ask(unsigned b, unsigned u, unsigned m) { Answer a; a.to = b * 2 + 1; a.grow = u + m > b; return a; }
+template <class T, class Key> void Table<T, Key>::grow(unsigned to) { count = to; }
+template void Table<Pair, Pair_key>::grow(unsigned);
+template void Table<Word, Word_same>::grow(unsigned);
 const char who[] = "who";
 const char file[] = "file";
 static char pool[4096];
@@ -175,6 +241,11 @@ struct Pair_array : Array<Pair> { void one(Pair* at, const Pair& v); void many(P
     void range(Pair* at, const Pair* a, const Pair* b, Plain); };
 struct Large_array : Array<Large> { void one(Large* at, const Large& v); void many(Large* at, unsigned n, const Large& v);
     void range(Large* at, const Large* a, const Large* b, Plain); };
+
+struct Pair_table : Table<Pair, Pair_key> { Placed<Pair> put(const Pair& v, Plain); };
+struct Word_table : Table<Word, Word_same> { Placed<Word> put(const Word& v, Plain); };
+Placed<Pair> Pair_table::put(const Pair& v, Plain) { return Table<Pair, Pair_key>::put(v); }
+Placed<Word> Word_table::put(const Word& v, Plain) { return Table<Word, Word_same>::put(v); }
 
 void Named_array::one(Named* at, const Named& v) { put_one(at, v); }
 void Named_array::many(Named* at, unsigned n, const Named& v) { put_many(at, n, v); }

@@ -27,7 +27,7 @@ def main(d):
             at.setdefault(int(m.group(2), 16), m.group(1))
     img, im, vas, out = w8_emit.Image(dll), corpus.Image(dll), sorted(at), {}
     for va, nx in zip(vas, vas[1:]):
-        m = re.match(r"\?(one|many|range)@(\w+)_array@@", at[va])
+        m = re.match(r"\?(one|many|range|put)@(\w+)_(?:array|table)@@", at[va])
         if not m or only not in m.group(2):
             continue
         b = bytes(im.bytes_at(va, nx - va)).rstrip(b"\xcc")

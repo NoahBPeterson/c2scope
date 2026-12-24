@@ -477,7 +477,7 @@ vector `_mm_cvtss_f32`. cl realigns the frame of any function with an `__m128`, 
 a plain ebp frame gets must not be there (with it cl takes ebx for the frame). `SseMin` and `SseSaturate255ToByte`
 (sse_helpers.h) cover the `minss` shapes. RenderWare's vector code in Spore is /GL: it lifts, and cannot match.
 
-## Library algorithms (`tools/libforms.py`, `tools/vecinsert.py`, `tools/vecone.py`, `tools/vecrange.py`, 2026-12-24)
+## Library algorithms (`tools/libforms.py`, `tools/vecinsert.py`, `tools/vecone.py`, `tools/vecrange.py`, `tools/hashins.py`, 2026-12-24)
 
 A container's templates are in every program once per element type, and the lift of one was right and far from the
 source: cl's registers follow where the library's inline functions begin and end, which no rewrite of one statement
@@ -492,6 +492,7 @@ version that goes first, and the plain reading stays the next one. `L2C_LIBFORMS
 | `vecinsert` | `insert(position, n, value)` of a vector {begin, end, capacity} |
 | `vecone` | `insert(position, value)`, which is also `push_back`'s slow half |
 | `vecrange` | `insert(position, first, last)` |
+| `hashins` | `insert(value)` of a hash table with chained nodes: any hash that xors words or walks a string, any comparison, node and allocator |
 
 What decided exactness, each found by taking the matching text apart (15.00; 14.00 gives the same):
 
@@ -505,6 +506,11 @@ What decided exactness, each found by taking the matching text apart (15.00; 14.
   three wrong texts without this rule; with it they matched.
 - A function that returns its object through a pointer lets cl share the object's slot only when its body is in the unit
   and does not keep the address (`vecinsert.bodies`, where the callee's code is the plain construct loop).
+
+- A comparison called in a loop that only reads: cl knew that and loads members again where it likes. The callee's body,
+  written by the lifter itself, stands in the unit (`tools/leafbody.py`); a declaration cannot say it.
+- `insert`'s result {iterator, bool} built from an iterator object, or from three words: the bucket's place is added up in
+  the object's own register in the first case (`hashins.nested`). A key of 64 bits compared as one integer.
 
 To add an entry: `tools/inlinemine.py` counts, over a project's matched functions with source, which inline functions they
 call and what the lift has in their place; `tools/ruletry.py RUNDIR MODULE:rewrite --corpus C` scores a rewrite over a run

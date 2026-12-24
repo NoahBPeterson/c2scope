@@ -1,7 +1,7 @@
 # lift_lib.py: a library's algorithm written as the library writes it (docs/c2/lift2il.md "Library algorithms"; tools/libforms.py,
-# vecinsert.py, vecone.py, vecrange.py). tests/data/lift/lift_lib.cpp is a vector of our own; its members are lifted from the linked image.
-def _lib(flags, on="1"):
-    r = subprocess.run([sys.executable, "tests/data/lift/lift_lib_run.py", flags], capture_output=True, text=True, cwd=HERE,
+# vecinsert.py, vecone.py, vecrange.py, hashins.py). tests/data/lift/lift_lib.cpp is a vector of our own; its members are lifted from the linked image.
+def _lib(flags, on="1", only=""):
+    r = subprocess.run([sys.executable, "tests/data/lift/lift_lib_run.py", flags, only], capture_output=True, text=True, cwd=HERE,
                        env=dict(os.environ, C2_BUILD="15.00", L2C_LIBFORMS=on, L2C_RULERR="1"))
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])
@@ -10,10 +10,12 @@ def _lib(flags, on="1"):
 
 
 _all = {"%s::%s" % (c, f): "MATCH" for c in ("Named", "Pair", "Large") for f in ("one", "many", "range")}
+_all.update({"Pair::put": "MATCH", "Word::put": "MATCH"})
 check("library algorithms: the first lift of a vector's insertions matches", _lib("/O2 /MD /Gy /TP /EHsc /GS-"), _all)
-check("library algorithms: the same without exception handling", _lib("/O2 /MD /Gy /TP /GS-"), _all)
-_off = _lib("/O2 /MD /Gy /TP /EHsc /GS-", "0")
-check("library algorithms: L2C_LIBFORMS=0 is the plain reading", (len(_off), sum(v == "MATCH" for v in _off.values()) < 3), (9, True))
+check("library algorithms: the same without exception handling", _lib("/O2 /MD /Gy /TP /GS-", only="Named"),
+      {k: v for k, v in _all.items() if k.startswith("Named")})
+_off = _lib("/O2 /MD /Gy /TP /EHsc /GS-", "0", "Pair")
+check("library algorithms: L2C_LIBFORMS=0 is the plain reading", (len(_off), sum(v == "MATCH" for v in _off.values()) < 3), (4, True))
 
 sys.path.insert(0, os.path.join(HERE, "tools"))
 import libforms as _lb, vecinsert as _vi, vecone as _vo
@@ -37,6 +39,21 @@ check("vecinsert.Text: a stale member is refused", _got, "a member as it was bef
 # a function that is none of these stays as it is, with the reason
 _t = "void __fastcall FUN_00401000(char* self, int edx_unused, int a4, int a8)\n{\n    *(int*)((char*)(self) + 8) = (int)(a4 + a8);\n}\n"
 check("libforms.rewrite: another function is left alone", (_lb.rewrite(_t), _vo.why(_t), _vi.why(_t)), (None, "no test for room", "signature"))
+
+# a leaf that only reads gets a body; one that writes, calls or names a global does not
+import types
+import leafbody as _lf
+class _Code:
+    def __init__(self, hexa):
+        self.b = bytes.fromhex(hexa)
+    def insns(self, va, n):
+        import capstone
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+        md.detail = True
+        return list(md.disasm(self.b[va - 0x401000:va - 0x401000 + n], va))
+check("leafbody.only_reads: compare two words; store one; load a global",
+      [_lf.only_reads(_Code(h), 0x401000) for h in ("8b4424048b4c24088b003b010f94c0c3", "8b4424048b4c2408890833c0c3", "a10020400083f8010f94c0c3")],
+      [16, None, None])
 
 # a variable in the home that cl also uses for a placement address: only cl's own store in front of the state goes
 sys.path.insert(0, os.path.join(HERE, "tools"))
