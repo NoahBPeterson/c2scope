@@ -658,6 +658,13 @@ What c2 (`/O2`, 15.00) did to a branch, and the source that gives it back. Read 
   `int r = 0;`, set in the arm, returned once. `return 99; .. return 0;` gives a late `xor eax, eax`.
 - **`jmp eax` at the end of a function with a stack frame**: each local passed by address was declared in the block that
   uses it. Declared at the top, the last call stays a `call`, and the slots come in another order.
+  For a virtual call the object also has to be a `__restrict` pointer, or cl fears that its vtable is that local (the
+  lifter: refptr.tail_calls).
+- **`pop edi; mov [esi], vt1; mov [esi+8], vt2`** at the end of a destructor: both vtable stores are plain. With a pointer of
+  its own for the second base the first store goes ahead of the `pop` (the lifter: vtstores).
+- **A parameter stepped in its stack slot** (`mov eax, [first]; add eax, 8; mov [first], eax; cmp eax, [last]`) while a
+  callee-saved register is free: an iterator class of one pointer passed by value, not a plain pointer. `*r = dest` at the
+  start and `return r` at the end is such a class returned (the lifter: iterparam).
 - **`mov eax, [p]; and al, 3`**: a bit field. A masked int loads only the byte.
 - **`mov ecx, [esp+12]; movzx eax, cl; movzx ecx, ch`**: `buf[0]`, `buf[1]` of a char array, not shifts of an int. A byte
   load of the slot where the int was read whole is also a char array.

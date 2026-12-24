@@ -1,0 +1,61 @@
+// Self-made source for tests/probes/lift_refptr.py: reference counts, iterators passed by value and last calls that are
+// jumps (tools/refptr.py, tools/iterparam.py). The only calls are virtual ones: selfcheck reads an unlinked object.
+struct Counted { virtual void grab() throw(); virtual void drop() throw(); int n; };
+struct Ref {
+    Counted* p;
+    Ref() : p(0) {}
+    Ref(Counted* q) : p(q) { if (p) p->grab(); }
+    Ref(const Ref& o) : p(o.p) { if (p) p->grab(); }
+    ~Ref() { if (p) p->drop(); }
+    Ref& operator=(const Ref& o) { if (o.p != p) { Counted* old = p; Counted* q = o.p; if (q) q->grab(); p = q; if (old) old->drop(); } return *this; }
+};
+
+// the smallest first, moved up by one each time
+void rp_front(Ref* first, Ref* last)
+{
+    Ref v(*last);
+    while (last != first) {
+        *last = *(last - 1);
+        --last;
+    }
+    *first = v;
+}
+
+// what is asked for goes into a counted local
+struct Maker { virtual void other() throw(); virtual void make(int kind, Counted** out) throw(); };
+int rp_made(Maker* m, int kind)
+{
+    Ref r;
+    m->make(kind, &r.p);
+    if (r.p != 0) return r.p->n;
+    return -1;
+}
+
+// iterators by value, one returned
+struct Item { int a; float b; short c, d; };
+template <class T> struct Iter { T* p; Iter(T* q) : p(q) {} };
+struct ConstIter { const Item* p; };
+struct ConstRefIter { const Ref* p; };
+Iter<Item> it_copy(ConstIter first, ConstIter last, Item* dest)
+{
+    Iter<Item> cur(dest);
+    for (; first.p != last.p; ++first.p, ++cur.p)
+        if (cur.p) { const Item* s = first.p; cur.p->a = s->a; cur.p->b = s->b; cur.p->c = s->c; cur.p->d = s->d; }
+    return cur;
+}
+
+// the last call is a jump though a local's address went elsewhere
+void tc_made(Maker* m, int* n)
+{
+    if (*n > 0) {
+        *n = 0;
+        return;
+    }
+    Counted* __restrict e;
+    {
+        Counted* got = 0;
+        m->make(1, &got);
+        e = got;
+    }
+    if (e) e->drop();
+}
