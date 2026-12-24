@@ -382,7 +382,7 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
 
 - 2026-12-23: calling conventions, x87 values across jumps and calls, system instructions, MMX and SSE2. Three tests, each
   lifts small functions and runs the IL, and the C++ compiled from it, beside the code: `tools/liftforms.py` (5,860
-  instruction forms, all right), `tools/liftcalls.py` (554 callers with their callees, 544 right, the other 10 listed with
+  instruction forms, all right), `tools/liftcalls.py` (665 callers with their callees, 660 right, the other 5 listed with
   the reason) and `tools/liftx87.py` (321, all right). On real functions (lifted IL run beside the code), after the first
   instruction test and now:
 
