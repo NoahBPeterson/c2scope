@@ -36,7 +36,7 @@ look at one before calling it a bug; `null` counts them); wrong (kind, msg, and 
 the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
 the original ran. a piece: the row is no function (an exception handler, a funclet: part of another). `stub`: {callee: registers}, a
 callee's body in our unit that leaves registers alone the original's changes (stubregs.py). `rounding`: differing runs left out because the original differs from itself there when its floating
-instructions round another way. `unread`: stack arguments that differ where the callee's own code
+instructions round another way; `place`: the same, with its frame at another address. `unread`: stack arguments that differ where the callee's own code
 never looks (an empty object passed by value; past the byte it reads): not compared; every other argument is, also where
 the callee's code does not tell. `wild`: differing runs left out because a made-up pointer had hit code or our object
 before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
@@ -305,7 +305,9 @@ def _side(image):
                 return UNSET
             if s.orig and frame(a) and a >= s.side.above:       # (a made-up count led far past the frame and the arguments: its
                 s.wild = True                                     # callers' words, which lie elsewhere under the C++'s frame)
-            if not frame(a):
+            if frame(a):
+                a -= s.side.moved                              # (the arguments are the same words wherever the frame lies)
+            else:
                 for k in range(g, 0, -1):
                     if K.mix(s.seed, a, k, 7) % 3 == 0:
                         return s.pick((a, k))
@@ -413,7 +415,7 @@ def _side(image):
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
             s.tsc, s.vtables, s.live, s.weak, s.dead = set(), set(), set(), 0, set()
             s.room, s.level, s.probe, s.none, s.framed, s.espst, s.gone, s.wpc = {}, 0, False, set(), set(), set(), set(), getattr(s, "wpc", {})
-            s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
+            s.edges, s.cmps, s.pairs, s.dirty, s.coarse, s.moved = None, {}, [], [], 0, 0       # (edges: the original's side only)
 
         def data(s, a, n):
             o = a - OBJ
@@ -1419,18 +1421,25 @@ def _side(image):
                     return None
                 # is the state one where the last bit decides (the sine of 1e10)? The original beside itself, its float
                 # instructions rounding to single precision, upwards, and both, up and down
-                for A.coarse in (1, 2, 3, 4) if bad[-1] and floats else ():
+                # Or one where the place of the frame decides (a pointer into it, which a callee is taken to have left in an
+                # object, against a made-up number)? The original again, its frame elsewhere
+                for A.coarse, A.moved in ([(k, 0) for k in (1, 2, 3, 4)] if floats else []) + [(0, 0x40), (0, -0x1C0)] if bad[-1] else ():
                     A.told = set()
+                    at0, A.starts = A.starts, {x + A.moved for x in A.starts}
+                    K.ESP0, A.above, how = K.ESP0 + A.moved, O.above + A.moved, "rounding" if A.coarse else "place"
                     ev, vals, ours = A.ev, A.fpvals, (B.ev, B.fpvals)
                     calls.clear()
                     try:
-                        again = run(A, O.lo, O.hi, seed, Mem(s.img, seed, ov, A), ownA, siteA)
+                        try:
+                            again = run(A, O.lo, O.hi, seed, Mem(s.img, seed, ov, A), ownA, siteA)
+                        finally:
+                            K.ESP0, A.moved, A.above, A.starts = K.ESP0 - A.moved, 0, O.above, at0
                         B.ev, B.fpvals, A.ev, A.fpvals = A.ev, A.fpvals, ev, vals
                         compare(A, B, O, again and doneA[0])
                     except K.Wrong as e:                       # (where the C++ differs or before it: no later place explains that)
                         if O.at < bad[-1].at[0] or O.at == bad[-1].at[0] and (
                                 bad[-1].kind != "argument" or str(e).split(":")[0] == bad[-1].at[1]):
-                            res["rounding"] += 1
+                            res[how] += 1
                             return None
                     finally:
                         A.coarse, A.ev, A.fpvals, (B.ev, B.fpvals) = 0, ev, vals, ours
@@ -1514,7 +1523,7 @@ def _side(image):
                 soft["member"] = A.weak
             if soft:
                 r["soft"] = dict(soft)
-            r.update({k: res[k] for k in ("wild", "rounding", "null") if res[k]})
+            r.update({k: res[k] for k in ("wild", "rounding", "place", "null") if res[k]})
             if A.dead:                                        # (arguments that differ and no code of the callee reads)
                 r["unread"] = len(A.dead)
             if wrong:
@@ -1667,7 +1676,7 @@ def main():
         print("%s %6d bytes  %-14s %s" % (r["va"], r["size"], r["verdict"], (
             "%s: %s (seed %d)" % (r["kind"], r["msg"], r["seed"])) if r["verdict"] == "wrong" else r.get("msg") or (
             "%d runs, %d of %d instructions%s" % (r["runs"], r["ins_run"], r["nins"], "".join(
-                ", %d %s" % (r[k], k) for k in ("rounding", "wild", "null", "unread") if r.get(k))) if "runs" in r else "")))
+                ", %d %s" % (r[k], k) for k in ("rounding", "place", "wild", "null", "unread") if r.get(k))) if "runs" in r else "")))
         for x in r.get("versions", ()):
             print("    %-22s %s %s" % (x["name"], x["verdict"], x.get("msg", "")))
     print(", ".join("%d %s" % (n, k) for k, n in c.most_common()))
