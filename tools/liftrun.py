@@ -626,7 +626,7 @@ def _side(image):
             helper that runs as it is). Events: ("call", target, this, words, stores, pointers), ("ret", ..), ("trap",)"""
             uc, s.m, s.own, s.seen, s.steps, s.runs = s.uc, mem, own, set(), 0, {}
             ev, s.pend, s.native, s.last, s.cur, s.skip = [], None, None, None, start, None
-            s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.fsw = ev, {}, set(), 0, [], {}, [], [], getattr(s, "fsw", {})
+            s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.odd, s.fsw = ev, {}, set(), 0, [], {}, [], [], {}, getattr(s, "fsw", {})
             s.len = getattr(s, "len", {})
             s.pairs, s.ticks, s.seed, s.plain, s.fs0, s.wpc, s.inf, s.gone = [], 0, seed, set(), M32, {}, False, set()
             for a, n in s.dirty:
@@ -726,11 +726,13 @@ def _side(image):
                     mem.g += 1
                     for j, q, _w in ptr:                      # what the callee stores through a frame address
                         s.esc.append((q, (c["key"], j), len(ev)))
+                        # (where the object lies in the original's frame: the C++ may have it at a better address)
+                        odd = s.odd_of.get((len(ev), j), q & 3) if s.blob else s.odd.setdefault((len(ev), j), q & 3)
                         for o in FILL.get((c["key"], j), {0}):
-                            if o and (q & 3 or any(q < p <= q + o for p, _k, _n in s.esc)):
+                            if o and (odd or any(q < p <= q + o for p, _k, _n in s.esc)):
                                 continue                      # (another object begins before it: not this one's any more)
                             # (up to the next dword: at an odd address stands a char or a short, and its neighbour is another's)
-                            for z, x in enumerate(struct.pack("<I", mem.left(mem.g, j, o))[:4 - (q + o & 3)]):
+                            for z, x in enumerate(struct.pack("<I", mem.left(mem.g, j, o))[:4 - (odd + o & 3)]):
                                 mem.w[q + o + z] = (x, mem.g)
                                 s.wid.pop(q + o + z, None)
                     ra, rd, rf = mem.result(mem.g)
@@ -1232,12 +1234,15 @@ def _side(image):
             # (an import: the same function done here, as the C++'s call of it is)
             back = {a: n for n, a in IMPORTS.items()}
             A.ext = {}
-            for t in targets - set(B.names.values()):
+            for t in targets:
                 o_ = t - s.img.base
                 if 0 <= o_ < s.img.size - 6 and s.img.mem[o_] == 0xFF and s.img.mem[o_ + 1] == 0x25:
                     n = back.get(struct.unpack_from("<I", s.img.mem, o_ + 2)[0])
-                    if n in CDECL and any(q.lstrip("_") == n for q in B.ext.values()):
+                    if n and (n in CDECL or n.startswith("_CI") and hasattr(math, n[3:])) and any(
+                            q.lstrip("_") == n.lstrip("_") for q in B.ext.values()):
                         A.ext[t] = n
+                        if t in B.names.values():             # (the project's names have it: the C++'s call goes to the same place)
+                            B.ext[t] = n
             named = targets - set(B.names.values()) if any(n.lstrip("_") in CDECL for n in B.ext.values()) else set()
             t0, cov, res = time.time(), set(), collections.Counter()
             calls, wrong, nj, soft = [], [], collections.Counter(), collections.Counter()
@@ -1294,6 +1299,7 @@ def _side(image):
                     doneA[0] = False
                     A.told = set()
                     doneA[0] = run(A, O.lo, O.hi, seed, mA, ownA, siteA)
+                    B.odd_of = A.odd
                     err, dB, O.at = None, False, 1 << 30
                     try:
                         dB = run(B, B.syms[start], None, seed, mB, ownB, siteB)

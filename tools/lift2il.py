@@ -180,7 +180,7 @@ VOID_RET = os.environ.get("L2C_VOIDRET", "")         # Lifter.leftover_eax ("0":
 
 class Lifter:
     # what is known of the functions this one calls, by address
-    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_callee_named", "_no_stack_args", "_callee_this",
+    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_callee_named", "_callee_sure", "_no_stack_args", "_callee_this",
                   "_callee_reads_arg", "_custom_regs", "_is_ftol", "_dvrm_kind")
 
     @staticmethod
@@ -215,6 +215,7 @@ class Lifter:
             self.ins = self._cut_padding(self.ins)
         self.md = img.md
         self.chkstk = None                 # (index of the __chkstk call, frame size): run() fills it
+        self._callee_sure = {}             # the same -> the bytes it is seen to read itself
         self._callee_named = {}            # callee with `...` -> the bytes of its named arguments (callee_reads)
         self.memargs, self.mem_base = False, 0    # outgoing arguments as the frame's memory (mem_push, mem_args)
         self.balance, self.balanced = {}, False   # call -> bytes its callee pops, by the stack's balance (callpops.py)
@@ -2244,7 +2245,7 @@ class Lifter:
         if va in cache:
             return cache[va]
         cache[va] = (0, False)
-        hi, whole, loose = 0, True, False
+        hi, whole, loose, read = 0, True, False, 0
         ins = self.img.insns(va, limit) if hasattr(self.img, "insns") else []
         idx, seen, todo = {i.address: n for n, i in enumerate(ins)}, set(), [(va, 0, None)]
         while todo and (whole or todo[-1][2] is not None):       # every path, each with its own depth
@@ -2266,7 +2267,8 @@ class Lifter:
                         if 4 < off < 0x100 and m == "lea" and not self.is_param(va, off):
                             hi, loose = max(hi, off - 4), True
                         elif 4 <= off < 0x100:
-                            hi = max(hi, off + max(0, (o.size + 3 & ~3) - 4 if o.size in (8, 10) and m != "lea" else 0))
+                            end = off + max(0, (o.size + 3 & ~3) - 4 if o.size in (8, 10) and m != "lea" else 0)
+                            hi, read = max(hi, end), max(read, end if m != "lea" else 0)
                 if m in ("push", "pushfd", "pushal"):
                     esp -= 32 if m == "pushal" else 4
                 elif m in ("pop", "popfd", "popal"):
@@ -2323,6 +2325,8 @@ class Lifter:
             else:
                 whole = False
         cache[va] = (hi // 4 * 4, whole and not loose)
+        if read < hi:                                    # (beyond it only an address is taken: a `...` that may be empty)
+            self._callee_sure[va] = read // 4 * 4
         if loose and whole:                              # `lea eax, [esp+0xC]` of a slot nobody is seen to pass: `...`
             self._callee_named[va] = hi // 4 * 4         # starts there, and a call may pass nothing for it
         return cache[va]
@@ -3873,7 +3877,7 @@ class Lifter:
     def x87_pin(self, k, op, dsts, srcs):
         """An x87 load is read where its value is used; what the instruction about to be emitted changes of it (its
         pointer stepped, its memory stored to, a call made) pins it in a temporary first (Spore 00cd6760)."""
-        how = os.environ.get("L2C_X87PIN", "2")
+        how = os.environ.get("L2C_X87PIN", "3")
         live = [x for bit, w in ((1, self.fcmp), (2, self.fax), (4, self.ftest)) if w and self.xlive[k] & bit for x in w]
         if how == "0" or not (self.fpu or live) or getattr(self, "pinning", False):
             return
@@ -5156,6 +5160,7 @@ class Lifter:
                         if not self.od_ret and ops[0].type == X.X86_OP_IMM and self.callee_pop(ops[0].imm & 0xFFFFFFFF) == 0:
                             # (`push y; push x; call f; mov [esp], eax; call g`: the slots of f's arguments are g's)
                             rd_ = self.callee_reads(ops[0].imm & 0xFFFFFFFF)[0]
+                            rd_ = self._callee_sure.get(ops[0].imm & 0xFFFFFFFF, rd_)      # (`...` may get nothing)
                             if rd_ > (top - esp if top is not None else 0):
                                 self.flow_bad.append("%x reads %d bytes of arguments" % (i.address, rd_))
                         toks = []
@@ -9905,6 +9910,19 @@ class Lifter:
             self.ins[flow].mnemonic.startswith("j") and self.ins[flow].mnemonic != "jmp" and \
             not any(i.mnemonic.startswith("fst") or i.mnemonic == "movss" for i in self.ins[k + 1:flow])
 
+    def written_since(self, toks, src):
+        """Was one of the words src (base, displacement) that the temporaries toks were loaded from stored to after its
+        load (`T t = *i; *i = *first; f(t)`: Spore 008d4320)? Then the object passed is not the one that stands there now"""
+        for x, (b, disp) in zip(toks, src):
+            for l in reversed(self.lines):
+                d = l.split(" | ", 1)[-1].split(" <- ")[0]
+                if d == x:
+                    break
+                m = re.match(r"\[([^\]+:]+):1004(?:\+(-?\d+))?\]:", d)
+                if m and m[1] == b.split(":")[0] and int(m[2] or 0) == disp:
+                    return True
+        return False
+
     def take_args(self, esp):
         """The call's stack arguments: the slots from esp up to where argument setup began, in address order,
         each written by a push or by a store (`fstp [esp+4]`; an 8-byte store is one argument)."""
@@ -10003,7 +10021,7 @@ class Lifter:
             if j - i >= 2:
                 src = [self.load_src.get(args[q].rsplit(":", 1)[0]) for q in range(i, j)]
                 if all(src) and len({b for b, _ in src}) == 1 and \
-                        all(src[q][1] == src[0][1] + 4 * q for q in range(len(src))):
+                        all(src[q][1] == src[0][1] + 4 * q for q in range(len(src))) and not self.written_since(args[i:j], src):
                     self.byval.append((i, src[0][0], src[0][1], 4 * (j - i)))
                     i = j
                     continue

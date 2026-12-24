@@ -126,6 +126,15 @@ __declspec(naked) int f0038(void** t) { __asm { push esi } __asm { sub esp, 4 } 
 // room for an argument made with `push ecx`, filled through a copy of esp
 __declspec(noinline) int __cdecl h_one(int k) { static int n; n += k; return n * 3; }
 __declspec(naked) int f0039(int k) { __asm { push ecx } __asm { mov ecx, [esp + 8] } __asm { mov eax, esp } __asm { mov [eax], ecx } __asm { call h_one } __asm { add esp, 4 } __asm { ret } }
+// a float read before a store to the same place under another name, and stored after it
+__declspec(naked) void f0040(float* p, int i, int v) { __asm { mov eax, [esp + 4] } __asm { mov ecx, [esp + 8] } __asm { shl ecx, 4 } __asm { fld dword ptr [ecx + eax] } __asm { lea edx, [ecx + eax] } __asm { mov ecx, [esp + 12] } __asm { mov [edx], ecx } __asm { fstp dword ptr [eax + 4] } __asm { ret } }
+// a block read, changed where it lies, then the old one passed by value
+struct Pr { int a, b; };
+__declspec(noinline) int __cdecl h_pr(Pr x) { return x.a * 3 + x.b; }
+__declspec(naked) int f0041(Pr* p) { __asm { mov eax, [esp + 4] } __asm { mov ecx, [eax] } __asm { mov edx, [eax + 4] } __asm { mov dword ptr [eax], 0 } __asm { mov dword ptr [eax + 4], 9 } __asm { sub esp, 8 } __asm { mov eax, esp } __asm { mov [eax], ecx } __asm { mov [eax + 4], edx } __asm { call h_pr } __asm { add esp, 8 } __asm { ret } }
+// a function that takes the address of what may follow its two arguments, given none
+__declspec(naked) int __cdecl h_dots(int a, int b, ...) { __asm { lea ecx, [esp + 12] } __asm { mov g_n, ecx } __asm { mov eax, [esp + 4] } __asm { sub eax, [esp + 8] } __asm { mov g_n, 0 } __asm { ret } }
+__declspec(naked) int f0042(int a, int b) { __asm { push esi } __asm { mov esi, [esp + 8] } __asm { mov eax, [esp + 12] } __asm { push eax } __asm { push esi } __asm { call h_dots } __asm { add esp, 8 } __asm { add eax, esi } __asm { pop esi } __asm { ret } }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -320,13 +329,15 @@ check("il2c_lift: a register that is an int here and half of 64 bits there is tw
     "I 1 OPCALL 0 0 | t5:1004 <- f:1004", "I 1 OPASSIGN 0 0 | t58888:1008 <- t5:1004", "I 2 OPCALL 0 0 | t58888:1008 <- g:1004",
     "I 2 OPASSIGN 0 0 | t5:1004 <- t58888:1008", "I 3 OPCMP 0 0 | t6:9000 <- t58888:1008 t7:1008"])
 
+check("il2c_lift: a C unit has no declaration in a for", _l2.c_loops("{ for (unsigned int il2c_n = (a); il2c_n; --il2c_n) x; }", "/O2 /TC"),
+      "{ unsigned int il2c_n = (a); for (; il2c_n; --il2c_n) x; }")
 check("il2c_lift: no initialised declaration stands between cases", _l2.case_decls(
     "  switch (a) {\n    case 0:\n    char* op1 = b;\n    if (x) {\n      char* op2 = b;\n    }\n    case 1:\n  }\n  char* op3 = c;"),
     "  switch (a) {\n    case 0:\n    char* op1;\n    op1 = b;\n    if (x) {\n      char* op2 = b;\n    }\n    case 1:\n  }\n  char* op3 = c;")
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(40)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(43)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -349,7 +360,7 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(40)])
+              [(k, "agrees", "general", "") for k in range(43)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -373,4 +384,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (64 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (67 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
