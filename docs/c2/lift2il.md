@@ -741,9 +741,13 @@ What the lifter reads from the code:
   `L2C_XMMREGS=0`: off.
 - **A jump through a pointer** passes on what the function's own callers push. A cdecl function that jumps to a method
   passes no stack arguments.
-- **Results.** edx:eax is one `__int64` when every return sets both and a caller reads edx. A byte or word result whose
+- **Results.** edx:eax is one `__int64` when every return sets both and either a caller reads edx or the function's own
+  code says so: it writes an edx nothing in it reads (`cdq`, `adc edx, 0`, `mov edx, [m+4]`), or hands on both halves of a
+  callee's. An edx that a callee left over, or one beside a bool, is no result (`callregs.returns64`). A byte or word result whose
   whole eax a caller reads is an int. eax stays live over a call to a function that never writes it. A function that saves
   and restores eax returns nothing. A tail jump passes on the target's arguments and returns its result, st0 included.
+- **What a call leaves alone** (`callregs.writes`). All of the callee's code is read, jump tables and the functions it
+  calls included. Where that is not possible and the code after the call reads edx, the function is refused.
 - **Which call a push belongs to.** A callee says how many bytes it pops: the walk follows its jumps to the first `ret`,
   through thunks and import thunks. That count is compared with the bytes written for the call. One `add esp` can clean
   up after several calls. A push can stand before a branch and its call in both arms, or in both arms and its call after
@@ -774,7 +778,12 @@ read left a value when the code after it takes more than was there. Where the tw
 - A function that takes values on the x87 stack is refused, except the CRT's own (`_ftol`, `_CIsqrt`, `_CIpow` ..).
 - The CRT's math helpers are recognised by their code (`tools/crtfp.py`). Two helpers can start alike (asin and acos); then
   the routine behind the stub decides, and if that does not either, the call stays without a name.
+- Whether a callee returns a float is read from its code, through as many functions as hand the result on, and whatever
+  stands between the call and the `ret`. A function whose callers read eax returns none.
 - A float that the original rounds by storing it stays rounded in the C++.
+- `float` or `double`: without `/fp:fast`, cl 14.00 and later round what a float function returns (`fstp dword; fld
+  dword`). A function that returns a calculation without that is a `double` one, and so is the result in its callers.
+  With `/fp:fast`, and on 13.10, the code does not tell.
 
 `liftx87.py` tests this: 321 cases, C++ compiled by cl at `/O2`, `/O1` and `/O2 /fp:fast`, and shapes written in assembly.
 Its commands are those of `liftcalls.py`. All are right as IL and as recompiled C++. The cases of an `(int)` out of an int's range are left

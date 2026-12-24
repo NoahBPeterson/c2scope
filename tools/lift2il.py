@@ -62,6 +62,7 @@ ARITH = {"add": "add", "sub": "sub", "and": "and", "or": "or", "xor": "xor", "sh
 MTY = {1: "2001", 2: "2002", 4: "1004", 8: "1008"}
 # x87 at Lower's entry is plain IL with float types: 5004/5008 on 14.00 and 15.00, 4004/4008 on 12.x/13.x (canon_il)
 F4, F8 = ("4004", "4008") if os.environ.get("C2_BUILD", "").startswith(("12", "13", "8966", "vc6stock")) else ("5004", "5008")
+PRECISE = [False]                          # il2c_lift.unit: the code is cl 14.00's or later without /fp:fast
 FOPS = {"fadd": "add", "fsub": "sub", "fmul": "OPMUL", "fdiv": "OPDIV", "fsubr": "subr", "fdivr": "divr"}
 # fcom* + fnstsw ax + test ah, MASK + jcc: (mask, jcc) -> the IL condition of `st0 cmp operand`
 # (C0 = st0 < x, C3 = st0 == x; C2 = unordered)
@@ -528,11 +529,13 @@ class Lifter:
                 if v != D[d]:
                     D[d], change = v, True
         Z = {}
+        import callregs                                         # (eax and edx only where they bring an argument)
+        given = callregs.entry_reads(self.img, self.va) if hasattr(self.img, "insns") else ()
 
         def zero(d):
             k, r = d[0], d[1]
             if not isinstance(k, int):
-                return 0 if r in ("ecx", "esi", "edi", "ebx", "ebp") and k == "entry" else ALL
+                return 0 if k == "entry" and (r in ("ecx", "esi", "edi", "ebx", "ebp") or r in given) else ALL
             i = self.ins[k]
             m, o = i.mnemonic, i.operands
             if m in ("fnstsw", "lahf"):
@@ -955,25 +958,58 @@ class Lifter:
         return {4: "e004", 8: "e008"}.get(xmmregs.gives(self.img, op.imm & 0xFFFFFFFF))
 
     def only_for(self, i, r):
-        """Is register r set just before instruction i for i alone (`mov eax, -1; bsf eax, ecx`, `xor ecx, ecx; cpuid`:
-        in the straight line above it, and nothing reads the value in between)? Then i takes it: a compiler does not
-        keep a value nothing reads. What r is left with from other work is not i's."""
+        """Does a value that some instruction puts in register r for instruction i alone reach i (`mov eax, -1; bsf eax,
+        ecx`, `xor ecx, ecx; cpuid`; over jumps too: `mov ecx, 1; test eax, eax; jns L; mov eax, 4; L: cpuid`)? Then i
+        takes it: a compiler does not compute a value nothing reads. What r is left with from other work is not i's."""
         memo = self.__dict__.setdefault("_only_for", {})
         if (i.address, r) not in memo:
-            k = next((q for q, x in enumerate(self.ins) if x.address == i.address), 0)
-            got = False
-            while k:
-                k -= 1
-                x = self.ins[k]
-                if x.mnemonic[0] == "j" or x.mnemonic in ("call", "ret"):
-                    break
-                rd, wr = ({full(self.md.reg_name(q)) for q in z} for z in x.regs_access())
-                if r in wr:
-                    got = x.mnemonic in ("movaps", "movups") if r[0] == "x" else x.mnemonic in ("mov", "xor", "or", "movzx", "movsx", "lea", "sub", "and", "pop")
-                    break
-                if r in rd:
-                    break
-            memo[(i.address, r)] = got
+            at = {x.address: q for q, x in enumerate(self.ins)}
+            nx = [[] if x.mnemonic in ("ret", "jmp", "int3") else [q + 1] if q + 1 < len(self.ins) else []
+                  for q, x in enumerate(self.ins)]
+            for q, x in enumerate(self.ins):
+                if x.mnemonic[0] == "j" and x.operands and x.operands[0].type == X.X86_OP_IMM and x.operands[0].imm in at:
+                    nx[q].append(at[x.operands[0].imm])
+            pre = collections.defaultdict(list)
+            for q, ss in enumerate(nx):
+                for t in ss:
+                    pre[t].append(q)
+
+            def acc(q):
+                x = self.ins[q]
+                rd, wr = ({full(self.md.reg_name(z)) for z in zz} for zz in x.regs_access())
+                if x.mnemonic in ("test", "cmp"):
+                    rd |= {full(self.md.reg_name(o.reg)) for o in x.operands if o.type == X.X86_OP_REG}
+                    wr = set()
+                if x.mnemonic in ("xor", "sub") and len(x.operands) == 2 and x.op_str == "%s, %s" % (r, r):
+                    rd = rd - {r}
+                return r in rd, r in wr or x.mnemonic == "call"
+            goal = at.get(i.address)
+            seen, todo, defs = set(), list(pre[goal]) if goal is not None else [], []
+            while todo:                                          # the writes that reach i
+                q = todo.pop()
+                if q not in seen:
+                    seen.add(q)
+                    if acc(q)[1]:
+                        defs.append(q)
+                    else:
+                        todo += pre[q]
+
+            def alone(d):
+                if self.ins[d].mnemonic not in (("movaps", "movups") if r[0] == "x" else (
+                        "mov", "xor", "or", "movzx", "movsx", "lea", "sub", "and", "pop")):
+                    return False
+                seen, todo = set(), list(nx[d])
+                while todo:
+                    q = todo.pop()
+                    if q not in seen and q != goal:
+                        seen.add(q)
+                        rd, wr = acc(q)
+                        if rd:
+                            return False
+                        if not wr:
+                            todo += nx[q]
+                return True
+            memo[(i.address, r)] = any(alone(d) for d in defs)
         return memo[(i.address, r)]
 
     def byte_webs(self):
@@ -1005,10 +1041,12 @@ class Lifter:
                 if d[0] in W and W[d[0]] == r:
                     uses[d[0]].append((k, r, ds))
 
-        import callers                                  # (`xor eax, eax; cmp ..; setg al; ret` whose caller reads eax: an int)
+        import callers, callregs                        # (`xor eax, eax; cmp ..; setg al; ret` whose caller reads eax: an int)
         rets = {k for k, i in enumerate(self.ins) if i.mnemonic == "ret"}
 
         def full_(d, n=0):                                # does d leave all of eax written by this function?
+            if d[0] == "entry":                           # (or given to it: `or al, 7` of a static's argument in eax)
+                return d[1] == "eax" and hasattr(self.img, "insns") and "eax" in callregs.entry_reads(self.img, self.va)
             if not isinstance(d[0], int) or self.ins[d[0]].mnemonic == "call":
                 return False
             o = self.ins[d[0]].operands
@@ -1718,8 +1756,11 @@ class Lifter:
                         unknown = True
                     break                                # (a call clobbers ecx)
                 if m == "jmp":
-                    if tgt is None:
-                        unknown = True                   # (a switch, a pointer tail call)
+                    if tgt is None:                      # a switch: its cases; a pointer tail call tells nothing
+                        import callregs
+                        cases = callregs.table(self.img, i, va) if i.operands[0].type == X.X86_OP_MEM else []
+                        todo += [at[a] for a in cases if a in at]
+                        unknown = unknown or not cases or not all(a in at for a in cases)
                         break
                     if tgt in at:
                         n = at[tgt]
@@ -2591,13 +2632,18 @@ class Lifter:
                     if r in self.kept.get(k, ()) or not any(
                             self.ins[x].mnemonic not in (("call", "ret", "push") if r == "ecx" else ("call", "ret"))
                             and not self.is_tailjmp(self.ins[x])      # (`push ecx`: room for an argument)
-                            for x in self.readers((k, r))):
+                            for x in self.readers((k, r))) and not (r == "edx" and self.ret_joins(k)):
                         continue
+                    wr = True
                     if i.operands[0].type == X.X86_OP_IMM and hasattr(self.img, "insns") and \
-                            not self.va <= i.operands[0].imm < self.va + self.size and \
-                            self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, r) is False:
+                            not self.va <= i.operands[0].imm < self.va + self.size:
+                        wr = self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, r)
+                    if wr is False:
                         self.kept.setdefault(k, set()).add(r)
                         found = True
+                    elif r == "edx" and wr is None and not self.partial and not self.inside(i.operands[0].imm & 0xFFFFFFFF):
+                        raise Unsupported("edx is read after a call of %x, whose code does not say whether it changes it" % (
+                            i.operands[0].imm & 0xFFFFFFFF))
                     elif r == "edx":
                         self.edx_ret.add(k)
             if not found:
@@ -2637,6 +2683,11 @@ class Lifter:
             if r in self.acc[q][1]:
                 return {(q, r)}
         return set(self.block_in[bn].get(r, ()))
+
+    def ret_joins(self, k):
+        """Is the edx:eax of the call at k one of several values a ret of this function gives back as 8 bytes?"""
+        return getattr(self, "ret8", False) and any(
+            self.ins[x].mnemonic == "ret" and len(self.reach_defs.get((x, "edx"), ())) > 1 for x in self.readers((k, "edx")))
 
     def entry_ecx_arg(self, k):
         """Is the `push ecx` at k, before anything wrote ecx, the one argument of the next call? Its `add esp, 4` follows
@@ -2712,54 +2763,10 @@ class Lifter:
                                                            if r in true and r not in got])
         return cache[va]
 
-    def callee_writes(self, va, r, limit=0x2000, deep=8):
-        """Does the function at va change register r? None when that is not seen (a call through a pointer)."""
-        if self.inside(va):
-            return None
-        cache = self.__dict__.setdefault("_callee_writes", {})
-        if (va, r) in cache:
-            return cache[(va, r)]
-        cache[(va, r)] = False                          # (a recursive call adds nothing)
-        got, ends, last, seen, saved = False, False, None, 0, False
-        for n, i in enumerate(self.img.insns(va, limit)):
-            m = i.mnemonic
-            if n == 0 and m == "push" and i.op_str == r:
-                saved = True                            # (`push ecx; ..; pop ecx`: __chkstk)
-            if saved and m == "pop" and i.op_str == r:
-                got = False
-                ends = True
-                break
-            if last in ("ret", "jmp") and i.address > seen:
-                ends = True                             # past the last branch target: the function's end
-                break
-            last = m
-            if m == "int3":
-                break
-            ops = i.operands
-            if m == "call" or (m == "jmp" and (ops[0].type != X.X86_OP_IMM or
-                                               not va <= ops[0].imm < va + limit)):
-                sub = self.callee_writes(ops[0].imm & 0xFFFFFFFF, r, limit, deep - 1) \
-                    if ops[0].type == X.X86_OP_IMM and deep else None
-                if sub:
-                    got = True
-                    break
-                if sub is None:
-                    got = None
-                continue
-            if m.startswith("j") and ops[0].type == X.X86_OP_IMM:
-                seen = max(seen, ops[0].imm)
-            elif m != "push" and any(full(self.md.reg_name(x)) == r for x in i.regs_access()[1]):
-                got = True
-                if saved:
-                    continue
-                break
-            ends = m == "ret" and i.address >= seen
-            if ends:
-                break
-        if got is False and not ends and last not in ("ret", "jmp"):
-            got = None
-        cache[(va, r)] = got
-        return got
+    def callee_writes(self, va, r):
+        """Does the function at va change register r (callregs.writes)? None when that is not seen."""
+        import callregs
+        return None if self.inside(va) else callregs.writes(self.img, va, r)
 
     def _webs(self):
         parent = {}
@@ -3351,6 +3358,8 @@ class Lifter:
 
     def is_sse(self, i):
         m = i.mnemonic
+        if m in ("movsd", "cmpsd") and all(o.type == X.X86_OP_MEM for o in i.operands[:2]):
+            return False                               # the string instructions of the same names
         return m in SSE_OPS or m in SSE_MOVES or m in ("comiss", "ucomiss", "comisd", "ucomisd", "xorps", "xorpd",
                                                        "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd",
                                                        "cvtsd2ss", "cvtss2si", "maxss", "minss") or \
@@ -3696,8 +3705,8 @@ class Lifter:
         self.blocks()
         self.cut_data()
         self.chkstk = self.find_chkstk()
-        import callregs                                # edx:eax returned: every ret has both set, a caller reads edx
-        self.ret8 = not self.od_ret and callregs.sets_edx(self.img, self.va) and callregs.edx_wanted(self.img, self.va)
+        import callregs
+        self.ret8 = not self.od_ret and callregs.returns64(self.img, self.va)          # edx:eax returned
         if not self.od_ret and self.xmm_on():
             import xmmregs                             # (a static function's float result in xmm0)
             z = xmmregs.gives(self.img, self.va)
@@ -3742,6 +3751,9 @@ class Lifter:
             for k, i in enumerate(self.ins):
                 if i.mnemonic == "ret":
                     self.ret64.setdefault(k, None)
+                    a = self.one_def(k, "eax")
+                    if a is not None and a == self.one_def(k, "edx") and self.ins[a].mnemonic == "call":
+                        self.call64.add(a)             # `call f; add esp, 8; ret`: f's 8 bytes are this function's
         self.find_cdq()
         self.find_system()
         # (a prologue `push ecx` only reserves a slot: no read of this)
@@ -4587,10 +4599,10 @@ class Lifter:
                         d = ["%s:1004" % self.var_written(k, "eax")] if used else []
                         if k in self.call64:                # its edx:eax is one __int64 an add / sub reads
                             d = ["%s:1008" % self.var_written(k, "eax")]
-                        if k in self.edx_ret and k not in self.call64 and any(
+                        if k in self.edx_ret and k not in self.call64 and (self.ret_joins(k) or any(
                                 x not in self.skip and x not in self.pair_pieces and x not in self.pairs and
                                 x not in self.st64 and self.ins[x].mnemonic not in ("call", "ret")
-                                for x in self.readers((k, "edx"))):
+                                for x in self.readers((k, "edx")))):
                             # edx:eax read apart: one __int64, its halves split (cl: a mov each)
                             t64, t2 = self.temp("1008"), self.temp("1008")
                             self.emit(k, "OPCALL", [t64], [callee] + toks, note)
@@ -4771,8 +4783,10 @@ class Lifter:
                                 r = self.temp(F8)
                                 self.emit(k, "OPCALL", [r], [fn] + toks, note)
                                 self.emit(k, "OPRET", [], [r])
-                            elif self.fn_value:            # a value function: the tail call's result is the return
-                                r = self.temp()
+                            elif self.fn_value or self.ret8:   # a value function: the tail call's result is the return
+                                r = self.temp("1008" if self.ret8 else "1004")
+                                if self.ret8:
+                                    self.value_ret = self.i64_ret = True
                                 self.emit(k, "OPCALL", [r], [fn] + toks, note)
                                 self.emit(k, "OPRET", [], [r])
                             else:
@@ -5113,6 +5127,7 @@ class Lifter:
                         x = self.opnd(k, ops[0], esp, ebp).rsplit(":", 1)[0] + ":" + ty
                         t = self.temp(t8)
                         self.emit(k, "OPMUL", [t], ["%s:%s" % (self.var_read(k, "eax"), ty), x])
+                        self.mul64[k] = t
                         if self.readers((k, "edx")):
                             h = self.temp(t8)
                             self.emit(k, "sar" if m == "imul" else "shr", [h], [t, "32:1004"])
@@ -6163,7 +6178,8 @@ class Lifter:
         for r in rs:
             if any(q not in self.skip and self.ins[q].mnemonic not in ("ret", "call", "pop") for q in self.readers((k, r))):
                 self.step(k, r, nb)
-        if any(q not in self.skip and self.ins[q].mnemonic not in ("ret", "call", "pop") for q in self.readers((k, "ecx"))):
+        if (k, "ecx") in self.merge_old or any(                  # (`rep movsd; mov cl, 3; rep movsb`: ecx = 3)
+                q not in self.skip and self.ins[q].mnemonic not in ("ret", "call", "pop") for q in self.readers((k, "ecx"))):
             self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(k, "ecx")], ["0:1004"])
 
     def mask_const(self, k, op, w):
@@ -6330,7 +6346,7 @@ class Lifter:
                 t_ = self.temp()
                 self.emit(k, "shl", [t_], [n_, "%d:1004" % (1 if w16 else 2)])
                 self.emit(k, "add", ["%s:1004" % self.var_written(ke, "edi")], [p_, t_])
-            if self.readers((ke, "ecx")):
+            if self.readers((ke, "ecx")) or (ke, "ecx") in self.merge_old:
                 self.emit(k, "OPASSIGN", ["%s:1004" % self.var_written(ke, "ecx")], ["0:1004"])
             return
         if v is None and i.mnemonic != "rep stosb":
@@ -6531,6 +6547,9 @@ class Lifter:
             if id_.mnemonic == "cdq" and self.reach_defs.get((d, "eax")) == self.reach_defs.get((k, "eax")):
                 self.emit(k, "OPASSIGN", [t], ["%s:1004" % self.var_read(k, "eax")])
                 return t
+            if a == d and a in self.mul64:
+                self.emit(k, "OPASSIGN", [t], [self.mul64[a]])
+                return t
             if ia.mnemonic == id_.mnemonic == "mov" and self.mem_pair(a, ia.operands[1], d, id_.operands[1]) and not any(
                     x.mnemonic == "call" or x.operands and x.operands[0].type == X.X86_OP_MEM and x.mnemonic not in (
                         "cmp", "test", "push") or x.mnemonic[0] == "j" for x in self.ins[min(a, d):k]):
@@ -6595,8 +6614,7 @@ class Lifter:
             if got[0]:
                 self.x87_takes.add(k)
             return got
-        self.x87f = x87flow.depths(eff, succ, ask, lambda k: x87flow.EPILOGUE.match(
-            "%s %s" % (self.ins[k].mnemonic, self.ins[k].op_str)) is not None)
+        self.x87f = x87flow.depths(eff, succ, ask)
         if self.x87f is None or self.x87f.clash and not self.partial:
             if not self.partial:
                 raise Unsupported("the x87 stack does not add up%s" % (
@@ -6871,8 +6889,11 @@ class Lifter:
     def call_ftype(self, k):
         """The type of the x87 result of the call at k: float when the first x87 memory operand after it, up to a
         branch or call, is a dword (a float callee compared with `0.75f`, Spore 009932c0: typed double, its constant
-        is widened to a qword one), else double. L2C_CALLFLOAT=0: always double."""
-        if os.environ.get("L2C_CALLFLOAT", "1") != "1":
+        is widened to a qword one), else double; double also when the code is not /fp:fast and the callee does not round
+        what it returns. L2C_CALLFLOAT=0: always double."""
+        op = self.ins[k].operands[0]
+        if os.environ.get("L2C_CALLFLOAT", "1") != "1" or PRECISE[0] and op.type == X.X86_OP_IMM and not \
+                self.inside(op.imm & 0xFFFFFFFF) and x87flow.wide_result(self.img, op.imm & 0xFFFFFFFF):
             return F8
         for x in self.ins[k + 1:k + 16]:
             if x.mnemonic.startswith("j") or x.mnemonic in ("call", "ret"):
@@ -8464,6 +8485,7 @@ class Lifter:
         self.preg = {}
         self.st64 = {}
         self.ret64 = {}
+        self.mul64 = {}                                # a one-operand mul / imul -> its 8-byte product
         self.push64 = {}
         items = []
         self.dvrm = self.find_dvrm()

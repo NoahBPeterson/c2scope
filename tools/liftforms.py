@@ -70,7 +70,9 @@ def system_cases():
     sy("cpuid", "cpuid", R4)
     sy("cpuid (the subleaf set)", "mov ecx, 1|cpuid", R4)
     sy("cpuid (the subleaf 0)", "xor ecx, ecx|cpuid", R4)
-    sy("cpuid (the subleaf set over a jump)", "mov ecx, 1|test eax, eax|jns skip|mov eax, 4|skip:|cpuid", R4)
+    sy("cpuid (the subleaf set before a jump)", "mov ecx, 1|test eax, eax|jns skip|mov eax, 4|skip:|cpuid", R4)
+    sy("cpuid (the subleaf set in one arm)", "xor ecx, ecx|test eax, eax|jns skip|mov ecx, 2|skip:|cpuid", R4)
+    sy("cpuid (the subleaf set, eax by a loop)", "mov edx, eax|and edx, 3|mov ecx, 1|again:|inc eax|dec edx|jns again|cpuid", R4)
     sy("cpuid (edx only)", "mov eax, 1|cpuid|mov eax, edx")
     sy("cpuid (into four dwords)", "cpuid|lea esi, [esi+32]|mov [esi], eax|mov [esi+4], ebx|mov [esi+8], ecx|mov [esi+12], edx", E[1:])
     for op in "rdtsc rdmsr rdpmc".split():
@@ -256,6 +258,19 @@ def build_cases():
         case("cmps%s" % x, "cmps%s|sete al|movzx eax, al|mov [edi+16], eax" % x, s_, r_)
         case("scas%s" % x, "mov eax, [esp+20]|scas%s|sete al|movzx eax, al|mov [edi+16], eax" % x, s_, r_)
         case("repe cmps%s" % x, "mov ecx, 5|xor edx, edx|repe cmps%s|sete dl|mov eax, [esp+16]|mov [eax], edx" % x, s_, r_)
+    # several in a row, each from where the one before left the pointers (a small struct copied or cleared at /O1)
+    for t in ("movsd|movsd|movsd", "movsd|movsw|movsb", "movsb|movsb|movsd", "movsw|movsd|movsd", "mov ecx, 3|rep movsd|movsd|movsw",
+              "mov ecx, 3|rep movsd|movsb", "mov ecx, 3|rep movsd|movsw|movsb", "mov ecx, 5|rep movsb|movsd|movsd",
+              "mov ecx, 3|rep movsw|movsd", "mov ecx, 2|rep movsd|mov cl, 3|rep movsb", "mov ecx, 2|rep movsd|mov ecx, 2|rep movsd|movsd",
+              "mov eax, [esp+20]|and eax, 7|mov ecx, eax|rep movsd|movsd|movsw", "movsd|add esi, 4|movsd|sub edi, 2|movsd",
+              "lodsd|stosd|lodsd|add eax, 5|stosd|movsd", "lodsb|stosb|lodsw|stosw|movsb", "scasb|movsd|scasd|movsd"):
+        case(t.replace("|", "; "), t, s_, r_)
+    for t in ("stosd|stosd|stosd", "stosd|stosw|stosb", "stosb|stosd|stosw", "mov ecx, 3|rep stosd|stosw", "mov ecx, 3|rep stosd|stosb",
+              "mov ecx, 3|rep stosd|stosw|stosb", "mov ecx, 3|rep stosd|stosd", "mov ecx, 5|rep stosb|stosd", "mov ecx, 3|rep stosw|stosd",
+              "stosd|movsd|stosd|movsw|stosb", "mov ecx, 3|rep stosd|movsd|movsd"):
+        for v, z in (("0", "xor eax, eax"), ("a", "mov eax, [esp+20]"), ("-1", "or eax, -1")):
+            case("%s (eax = %s)" % (t.replace("|", "; "), v), z + "|" + t, s_, r_)
+    case("movsd three times; the pointers after them", "movsd|movsd|movsd|mov eax, esi|sub eax, [esp+16]|mov [edi], eax|mov eax, edi|sub eax, [esp+12]|mov [edi+4], eax", s_, r_)
     case("repne scasb", "xor eax, eax|mov ecx, 5|repne scasb|mov eax, [esp+16]|mov [eax], ecx", s_, r_)
     # x87: st0 = x, st1 = y (doubles at p, p+8); results stored as doubles
     f1 = "mov edx, [esp+4]|fld qword ptr [edx]"
@@ -750,9 +765,9 @@ def _unit(job):
 def _compile(job):
     """(worker) a batch of units in one cl process. -> {source file's stem: its first error}"""
     import msvc
-    d, files = job
+    d, files, *flags = job
     fo = d + os.sep if os.name == "nt" else "Z:" + d.replace("/", "\\") + "\\"      # (msvc.convert drops a final slash)
-    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-", "/arch:SSE2", "/Fo" + fo] + files, capture=True)
+    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-", "/arch:SSE2"] + flags + ["/Fo" + fo] + files, capture=True)
     bad = {}
     for l in txt.splitlines():
         m = re.search(r"(u\d{4})\.cpp.*?(?:fatal )?error (C\d+: .*)", l)
@@ -964,8 +979,7 @@ def side_by_side(img, back, todo):
     return out
 
 
-KNOWN = {"cpuid (the subleaf set over a jump)": ("the lift looks for the ecx of a cpuid in straight code only", "wrong: (the inputs of cpuid|it does )")}
-#                                          # a form that does not pass yet -> (why, what it fails with), as liftcalls.KNOWN
+KNOWN = {}                                 # a form that does not pass yet -> (why, what it fails with), as liftcalls.KNOWN
 
 
 def known(k, v, m):

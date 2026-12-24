@@ -29,7 +29,7 @@ import argparse, collections, json, os, re, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import callcases, liftforms                                                            # noqa: check_python, FLOATS
+import callcases, callcases_callee, liftforms                                                            # noqa: check_python, FLOATS
 
 # ---- the cases ------------------------------------------------------------------------------------------------------
 # A case: name -> {role: [instructions]}. Role c is the caller, `void __cdecl c(char* p, int a, int b)`; e and f are what it
@@ -519,6 +519,8 @@ def seen():
          "push ecx|fld dword ptr [esp+8]|fstp dword ptr [esp]|call @f|add esp, 4|ret", "fld dword ptr [esp+4]|fadd st(0), st(0)|ret")
     case("three registers of its own", "push ebx|mov eax, %s|mov ebx, %s|push esi|mov esi, %s|call @e|pop esi|pop ebx|" % (INT(0), INT(1), INT(2)) + R, "add eax, esi|add eax, ebx|ret")
     case("a callee that saves every register it uses", P(0) + "call @e|add esp, 4", "push eax|push ebx|push edx|mov eax, [esp+16]|mov edx, 3|mov ebx, eax|imul ebx, edx|mov dword ptr @g, ebx|pop edx|pop ebx|pop eax|ret")
+    get = "xor eax, eax|cmp dword ptr @g, eax|je L1|ret|L1:|mov eax, [ecx+8]|ret"
+    case("f(o->get(), y): get reads ecx on its second way only", P(0) + TH + "call @e|push eax|call @f|add esp, 8|" + R, get, two)
     case("eax lives over a call that never writes it", "mov eax, %s|call @e|" % INT(0) + R, "mov dword ptr @g, 5|ret")
     # aligned frames
     case("this in ebp, the frame aligned", P(0) + TH + "call @e|" + R, "push ebp|mov ebp, esp|and esp, -8|sub esp, 8|mov eax, [ebp+8]|push ebp|mov ebp, ecx|mov [esp+4], eax|"
@@ -614,6 +616,7 @@ def unit(group, name, text, roles="ce", flags="/O2", ret=None):
 for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs, seen, crossings):
     _f()
 callcases.fill(unit)
+callcases_callee.fill(unit)
 
 
 # ---- building -------------------------------------------------------------------------------------------------------
@@ -1093,6 +1096,8 @@ def run(names, jobs, d):
     subprocess.run([py, os.path.abspath(__file__), "_pairs", tf, "--keep", rf, "--image", img] + ["--cl"] * bool(CL), check=True)
     for k, v in json.load(open(rf)).items():
         out[k]["pair"] = tuple(v)
+    for k in names:
+        out[k]["unit"] = k in UNITS
     for k in names if len(names) == 1 and names[0] in UNITS else ():
         out[k]["code"] = code
     return out
@@ -1100,6 +1105,11 @@ def run(names, jobs, d):
 
 # ---- the way back: IL -> C++ -> cl -> run ------------------------------------------------------------------------------
 _IMG = [None]
+
+
+def fast(sym):
+    """the flag beside /O2 a case's C++ is lifted and compiled with"""
+    return " /fp:fast" if "/fp:fast" in UNITS.get(sym.rsplit(" / ", 1)[0], ("", ""))[1] else ""
 
 
 def _unit(job):
@@ -1111,7 +1121,8 @@ def _unit(job):
         import ilexport
         ilexport.own_sweep(_IMG[0])
     try:
-        t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
+        t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]),
+                              flags="/O2 /TP" + fast(row["sym"]))
         kept = [lf.ins[k].operands[0].imm & 0xFFFFFFFF for k in getattr(lf, "kept_calls", ())]
         # (a callee the lift put a stand-in for: what the unit calls is not the original's, by the lifter's own word)
         stand = [va for va in getattr(lf, "custom_calls", None) or () if re.search(r"static [^\n]*FUN_%08x\([^\n]*il2c_y\(" % va, t)]
@@ -1251,7 +1262,8 @@ def cpp(names, jobs, d):
             at["u%04d" % n] = sym
             files.append(os.path.join(d, "u%04d.cpp" % n))
             open(files[-1], "w").write(text)
-        for bad in ex.map(liftforms._compile, [(d, files[q:q + 60]) for q in range(0, len(files), 60)]):
+        sets = {f: [x for x in files if fast(at[os.path.basename(x)[:-4]]) == f] for f in ("", " /fp:fast")}
+        for bad in ex.map(liftforms._compile, [(d, x[q:q + 60], *f.split()) for f, x in sets.items() for q in range(0, len(x), 60)]):
             out.update({at[stem]: ("cl error", e) for stem, e in bad.items()})
     todo = []
     for f in files:
@@ -1272,6 +1284,8 @@ def verdict(r):
     if r["pair"][0] != "right":
         return r["pair"]
     for role, (v, m) in sorted(r["funs"].items()):
+        if v == "agrees" and "instructions ran" in m and r.get("unit"):
+            continue                                                 # (a case of a switch the made up arguments do not reach)
         if v != "agrees" or m:
             return ("wrong" if v == "wrong" else "alone: " + v if v != "agrees" else "not all run", "%s: %s" % (role, m))
     return "right", ""
