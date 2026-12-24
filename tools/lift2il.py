@@ -247,6 +247,9 @@ class Lifter:
         self.tls_base = set()
         self.esp_alias = {}                # instruction index of `mov r, esp` -> esp's delta there
         self.kept_out = set()              # the plain walk: slots kept over a call for the next one
+        self.kept_by = None                # .. that call
+        self.took = {}                     # {call: the end of the arguments it had after all}, and what the walk before found
+        self.took_known = {}
         self.narrow_out = {}               # outgoing offset -> the type of the byte or word stored there, else None
         self.alias_written = set()         # outgoing offsets stored through such a copy (a by-value struct)
         self.slot_esp = {}                 # /Od: frame slot holding esp (an inline constructor's this) -> esp there
@@ -4154,7 +4157,9 @@ class Lifter:
                 self.out_top = max(self.out_top, self.dead_top) if self.out_top is not None else self.dead_top
         elif op == "OPASSIGN" and self.dead0 is not None and dsts and "s0=&" not in notes:
             m = re.match(r"^_l(\d+):", dsts[0])
-            if m and self.at.get(k, (0,))[0] <= -int(m.group(1)) < self.dead0:
+            if m and self.at.get(k, (0,))[0] <= -int(m.group(1)) < min(self.dead0, max(self.took_known.values(), default=-1 << 31)):
+                self.out_top = max(self.out_top, self.dead0) if self.out_top is not None else self.dead0      # (found the walk before)
+            elif m and self.at.get(k, (0,))[0] <= -int(m.group(1)) < self.dead0:
                 self.flow_bad.append("an uncleaned call's argument slot written again at %x" % self.ins[k].address)
                 self.dead0 = None                         # (the plain walk makes it a local: the strict ones know)
         if op == "OPASSIGN" and self.out_top is not None and dsts and srcs:
@@ -4169,6 +4174,9 @@ class Lifter:
                     self.lines.append("I %x OPASSIGN 0 0 | %s <- %s" % (a, t, v))   # the argument is a float
                     v = t
                 if -int(m.group(1)) in self.kept_out and not self.strict:
+                    if -int(m.group(1)) in self.out_args and self.kept_by is not None:
+                        # no call has had it: the call that seemed to leave it was given it (checked walks again)
+                        self.took[self.kept_by] = max(4 - int(m.group(1)), self.took.get(self.kept_by, -1 << 31))
                     self.flow_bad.append("an uncleaned call's argument slot written again at %x" % self.ins[k].address)
                 self.out_args[-int(m.group(1))] = (v, 8 if ty in ("1008", F8, "e008") else 4)
                 self.narrow_out[-int(m.group(1))] = ty if ty in ("2001", "2002") else None
@@ -5114,7 +5122,19 @@ class Lifter:
                             keep_ = ({o: v for o, v in self.out_args.items() if o >= cut_}, top)
                             self.out_args = {o: v for o, v in self.out_args.items() if o < cut_}
                             self.out_top = top = cut_
-                        if sret_ is None and keep_ is None and top is not None and top > esp and not self.strict and \
+                        cut_ = self.took_known.get(i.address)
+                        if cut_ is not None and not self.strict and sret_ is None and keep_ is None and top is not None and \
+                                esp < cut_ <= top:
+                            # an argument of this call, though the callee does not read it: the caller writes the next
+                            # call's into its slot (`push 1; call g; fld1; fstp [esp]; call g; add esp, 4`, g empty)
+                            if any(o >= cut_ for o in self.out_args):
+                                keep_ = ({o: v for o, v in self.out_args.items() if o >= cut_}, top)
+                                self.out_args = {o: v for o, v in self.out_args.items() if o < cut_}
+                                self.out_top = top = cut_
+                        else:
+                            cut_ = None
+                        taken_ = cut_ is not None
+                        if not taken_ and sret_ is None and keep_ is None and top is not None and top > esp and not self.strict and \
                                 not self.od_ret and os.environ.get("L2C_LATERARGS", "1") == "1":
                             n_ = self.later_cdecl(k, ops[0], top - esp)
                             if n_ and esp + (top - esp - n_) in self.out_args:
@@ -5124,7 +5144,7 @@ class Lifter:
                                 self.out_top = top = cut_
                                 if cut_ == esp and ops[0].type == X.X86_OP_IMM:
                                     self.pop0_calls.add(ops[0].imm & 0xFFFFFFFF)
-                        if sret_ is None and keep_ is None and top is not None and top > esp and not self.strict and \
+                        if not taken_ and sret_ is None and keep_ is None and top is not None and top > esp and not self.strict and \
                                 ops[0].type == X.X86_OP_IMM and os.environ.get("L2C_POP0", "1") == "1" and \
                                 self.callee_pop(ops[0].imm & 0xFFFFFFFF) == 0 and (
                                     self.no_stack_args(ops[0].imm & 0xFFFFFFFF) or (
@@ -5173,6 +5193,7 @@ class Lifter:
                         args = self.take_args(esp)
                         if keep_ is not None:
                             self.out_args, self.out_top = keep_
+                            self.kept_by = i.address
                             self.kept_out = {o_ for o_, (tok_, _n) in self.out_args.items() if tok_ not in self.room_toks}
                             # a float loaded from memory for a later call (`fld [g]; fstp [esp]; call Get; call m`)
                             # was read before this call, which may change it
@@ -10279,7 +10300,7 @@ class Lifter:
         self.inplace_written, self.slot_esp, self.inplace_at = {}, {}, None
         self.inplace_ats = []
         self.out_args, self.out_top = {}, None
-        self.kept_out = set()
+        self.kept_out, self.kept_by = set(), None
         return args
 
     def written_before(self, k):
@@ -10911,24 +10932,26 @@ def checked(make, od=False, partial=False, values=True):
     region = balanced = memargs = False
     callees = {n: {} for n in Lifter.OF_CALLEES}
 
-    def walk1(strict, rv, force, late={}):
+    def walk1(strict, rv, force, late={}, took={}):
         lf = make()
         lf.__dict__.update(callees)             # (what one walk read of the callees holds for the next)
         lf.od_ret, lf.strict, lf.fpu_force = od, strict, force
         lf.od_region, lf.balanced, lf.memargs = region, balanced, memargs
         if rv:
             lf.returns_value = True
-        lf.depth_known = dict(late)
+        lf.depth_known, lf.took_known = dict(late), dict(took)
         il = lf.run()
         textmemo.work(LIFT * len(lf.ins))
         if lf.depth_late and any(late.get(a) != e for a, e in lf.depth_late.items()):
-            return walk1(strict, rv, force, {**late, **lf.depth_late})
+            return walk1(strict, rv, force, {**late, **lf.depth_late}, took)
+        if any(took.get(a) != o for a, o in lf.took.items()):
+            return walk1(strict, rv, force, late, {**took, **lf.took})
         if lf.fpu_back:                         # an x87 value a jump back changes (fpu_branch): again, a variable
             more = {a: {**force.get(a, {}), **{j: F8 if F8 in (t, force.get(a, {}).get(j)) else t for j, t in s_.items()}}
                     for a, s_ in lf.fpu_back.items()}
             if all(force.get(a) == s_ for a, s_ in more.items()):
                 raise Unsupported("x87 values on a jump back")
-            return walk1(strict, rv, {**force, **more}, late)
+            return walk1(strict, rv, {**force, **more}, late, took)
         if not od and not partial and lf.lost_alias(il):
             raise Unsupported("an argument slot filled through a copy of esp")
         return lf, il
