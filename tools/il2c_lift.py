@@ -50,6 +50,7 @@ import floats
 import swaps
 import atomic
 import sassign
+import objforms
 from il2c import CTYPE, Unsupported, strip_reg
 
 
@@ -1868,6 +1869,8 @@ def frame_objects(body, lf):
     and then the room up to the next slot the code names: cl leaves no gap in a frame."""
     if os.environ.get("L2C_FRAMEOBJ", "1") != "1":
         return escaped_objects(body, lf)
+    if objforms.ON:
+        objforms.frame_joins(body, lf)
     W_ = {"char": 1, "short": 2, "int": 4, "float": 4, "double": 8, "__int64": 8, "bool": 1}
     decl = {int(m.group(2)): m.group(1) for m in re.finditer(r"(?m)^    ([\w ]+?) v_l(\d+);$", body)}
     wid = {N: W_.get(ty.split()[-1], 0) for N, ty in decl.items()}
@@ -2097,6 +2100,8 @@ def frame_objects(body, lf):
         n = (n + 3) // 4 * 4 if n % 4 and N - ((n + 3) // 4 * 4) >= stop else n // 4 * 4
         if n > 4:
             lf.aggregates.add((-N, n))
+    if objforms.ON:
+        objforms.frame_order(body, lf, top)
     return body
 
 
@@ -4080,6 +4085,13 @@ def _settled(vs, text, lf, va, size, flags):
     if os.environ.get("L2C_FIRSTPICK", "1") == "1":
         import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
         vs = firstpick.order(vs, lf, va, flags)
+    if objforms.ON and not asc_:                  # the version that goes first, once more: later rules wrote stores anew
+        try:
+            t_ = objforms.forms(vs[0][1], lf)
+        except Exception:
+            t_ = vs[0][1]
+        if t_ not in {x[1] for x in vs}:
+            vs = [(vs[0][0] + "+obj", t_)] + vs
     if os.environ.get("L2C_LOOPFORM", "1") == "1" and size <= 4500:
         import loopform                          # the loops as the source has them (loopform.py), the reading as it was next
         try:
@@ -4650,8 +4662,11 @@ def first_form(text, lf, va, flags=None):
     steps = [lambda t: srcflow.one_store(t) if os.environ.get("L2C_SRCFLOW", "1") == "1" else None, grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
              lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or (lambda t: joinret.join(t, trivial=not getattr(lf, "src_returns", False))), lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
              step_first, lambda t: rot_order(t, lf)]
+    objs = objforms.ON and not (flags and {"/Od", "/TC"} & set(flags.split()))
+    if objs:
+        steps.append(lambda t: objforms.struct_copies(t, early=True))     # (before methods: a copy it takes into a member function is one there too)
     if not (flags and "/TC" in flags.split()):
-        steps.append(lambda t: class_forms.methods(t, va, "sd") if len(t) < 40000 else None)
+        steps.append(lambda t: objforms.own_methods(class_forms.methods(t, va, "sd"), objs) if len(t) < 40000 else None)
     old_cl = os.environ.get("C2_BUILD", "").startswith(("13", "3052", "9466", "vc70"))     # (no __restrict)
     def pointers(t):
         """The scheduler's own rules (unsched.solve) say which accesses go through a pointer of their own; what they
@@ -4669,7 +4684,7 @@ def first_form(text, lf, va, flags=None):
                                                              retforms.copied_result, layout.common_tail, layout.cases, layout.retried,
                                                              retforms.compared_value,
                                                              lambda t: None if _NOJOIN[0] else layout.arrange(t, lf), lambda t: taken.inside(t, lf),
-                                                             lambda t: rotnames.defined_first(t, lf), lambda t: paramslots.arm_copy(t, va), grown.stored, found.found] + ([] if flags and "/Od" in flags.split() else [found.inner, found.refs, floats.in_place, found.one_ret, found.dblstore, found.slot_first, lambda t: swaps.containers(t, va), grown.copy_back, grown.source, grown.source_block, atomic.steps, lambda t: grown.call_args(t, lf), lambda t: grown.ucopy(t, lf), found.room, sassign.fields, sassign.local, grown.reserve, unfold.member, lambda t: None if old_cl else unfold.early_object(t, lf)]):
+                                                             lambda t: rotnames.defined_first(t, lf), lambda t: paramslots.arm_copy(t, va), grown.stored, found.found] + ([] if flags and "/Od" in flags.split() else [found.inner, found.refs, floats.in_place, found.one_ret, found.dblstore, found.slot_first, lambda t: swaps.containers(t, va), grown.copy_back, grown.source, grown.source_block, atomic.steps, lambda t: grown.call_args(t, lf), lambda t: grown.ucopy(t, lf), found.room, sassign.fields, sassign.local, grown.reserve, unfold.member, lambda t: None if old_cl else unfold.early_object(t, lf)]) + ([lambda t: objforms.forms(t, lf)] if objs else []):
         try:
             new = fn(text)
         except Exception:
@@ -5698,6 +5713,9 @@ def restrict_calls(text, lf=None):
                 break
             q -= 1
         if first is None:
+            continue
+        # (right after a store through a pointer: with __restrict the vtable's load would pass that one too)
+        if objforms.ON and objforms.stored_before(out, q, ind):
             continue
         n += 1
         T = "il2c_vc%s" % m.group(1)
