@@ -1676,12 +1676,29 @@ class Lifter:
 
     @staticmethod
     def room_push(ins, n):
-        """Is the push at n only room for a float argument (`push ecx; fstp dword ptr [esp]`)?"""
-        for x in ins[n + 1:n + 4]:
-            if x.mnemonic in ("fstp", "movss") and x.op_str.split(", ")[0] == "dword ptr [esp]":
-                return True
-            if x.mnemonic in ("push", "pop", "call", "ret") or x.mnemonic[0] == "j" or "ecx" in x.op_str:
-                break
+        """Is the push at n only room: is the dword it makes written over before anything reads it (`push ecx; fstp dword
+        ptr [esp]`, `push ecx; add eax, 40h; fstp dword ptr [esp]`)? In the straight line after it."""
+        at = 0                                           # where the dword is, from esp
+        for x in ins[n + 1:n + 16]:
+            m, o = x.mnemonic, x.op_str
+            if m == "push" and "esp" not in o:
+                at += 4
+                continue
+            if m in ("add", "sub") and re.match(r"esp, (0x)?[0-9a-f]+$", o):
+                at += int(o[5:], 0) * (1 if m == "sub" else -1)
+                if at < 0:
+                    return False
+                continue
+            if m in ("pop", "call", "ret", "leave", "int3") or m[0] == "j":
+                return False
+            if "esp" not in o:
+                continue
+            q = re.match(r"(dword|qword) ptr \[esp(?: \+ (\w+))?\](?:, ([^\[]*))?$", o)
+            if not q or "esp" in (q.group(3) or "") or x.operands[0].mem.index:
+                return False
+            d = int(q.group(2) or "0", 0)
+            if d <= at < d + (4 if q.group(1) == "dword" else 8):
+                return m in ("fstp", "fst", "movss", "movsd", "mov", "movlps", "movq", "movlpd")
         return False
 
     def callee_edx(self, va):
@@ -1786,7 +1803,9 @@ class Lifter:
                 if o.type == X.X86_OP_MEM and o.mem.base:
                     b = self.md.reg_name(o.mem.base)
                     off = esp + o.mem.disp if b == "esp" else ebp + o.mem.disp if b == "ebp" and ebp is not None else 0
-                    if 4 <= off < 0x100:
+                    if 4 < off < 0x100 and m == "lea" and not self.is_param(va, off):
+                        hi, whole = max(hi, off - 4), False
+                    elif 4 <= off < 0x100:
                         hi = max(hi, off + max(0, (o.size + 3 & ~3) - 4 if o.size in (8, 10) and i.mnemonic != "lea" else 0))
             if m == "push":
                 esp -= 4
@@ -1825,6 +1844,14 @@ class Lifter:
             whole = False
         cache[va] = (hi // 4 * 4, whole)
         return cache[va]
+
+    def is_param(self, va, off):
+        """The function at va takes the address of the stack slot at off (4: its first argument): is that a parameter? In a
+        function of variable arguments it is where those begin, and a caller that passes none has nothing there: then some
+        caller cleans up less than that. (What nobody says is not counted as one.)"""
+        import callees
+        s = callees.table(self.img).get(va) if hasattr(self.img, "pe") else None
+        return bool(s and s[3]) and min(s[3]) >= off
 
     def slot_reused(self, k, P):
         """`push y; push x; call f; mov [esp], eax; call g; add esp, 8`: g's first argument goes into f's slot, and g reads
@@ -2591,10 +2618,7 @@ class Lifter:
             # `push ecx; fstp dword ptr [esp]`: room for a float argument, ecx itself is not read (Spore 00a60650: the
             # loop's ecx became the function's `this`)
             for k in range(len(self.ins) - 1):
-                if self.ins[k].mnemonic == "push" and self.ins[k].op_str == "ecx" and \
-                        self.ins[k + 1].mnemonic in ("fstp", "movss") and \
-                        self.ins[k + 1].op_str.split(", ")[0] == "dword ptr [esp]" and \
-                        "ecx" not in self.regs(self.ins[k + 1])[0]:
+                if self.ins[k].mnemonic == "push" and self.ins[k].op_str == "ecx" and self.room_push(self.ins, k):
                     acc[k] = (set(acc[k][0]) - {"ecx"}, acc[k][1])
         for k, rs in self.kept.items():
             acc[k] = (acc[k][0], set(acc[k][1]) - rs)
@@ -9060,23 +9084,60 @@ class Lifter:
         return True
 
     def entry_room(self, k):
-        """`push ecx; fld [esp+8]; fstp [esp]; call f; add esp, 4` at the entry: is the push the room of f's argument, not a
-        local's slot? It is when the dword is stored before the call and f takes exactly one: its `ret 4` pops it, or f
-        reads it and the four bytes are given back right after the call."""
-        stored = False
-        for q in range(k + 1, min(k + 40, len(self.ins))):
-            i = self.ins[q]
-            if i.mnemonic == "call":
-                t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == X.X86_OP_IMM else None
-                if not stored or t is None or self.od_ret or not hasattr(self.img, "insns"):
-                    return False
-                pop, nx = self.callee_pop(t), self.ins[q + 1] if q + 1 < len(self.ins) else None
-                back = nx is not None and (nx.mnemonic, nx.op_str) in (("add", "esp, 4"), ("pop", "ecx"))
-                return not back if pop == 4 else not pop and back and self.callee_reads(t)[0] == 4
-            if i.mnemonic in ("push", "pop", "ret", "leave", "lea") or i.mnemonic[0] == "j" or i.op_str.startswith("esp"):
-                return False
-            if i.op_str.startswith("dword ptr [esp]") and i.mnemonic in ("fstp", "movss", "mov"):
+        """`push ecx; fld [esp+8]; fstp [esp]; call f; add esp, 4` at the entry: is the push the room of a call's argument,
+        not a local's slot? The walk follows the dword down to the calls below which it lies. It is an argument when a
+        callee takes it: its `ret N` pops that far, or its code reads that far. Else, when the function stores it, never
+        reads it nor takes its address, and gives it back with the call's own arguments: a local is not only written."""
+        if self.od_ret or not hasattr(self.img, "insns"):
+            return False
+        ins, at, stored, called, q, n = self.ins, 0, False, False, k + 1, 0      # at: where the dword is, from esp
+        fr = None                                                                # .. and from ebp
+        if any(i.op_str == "ebp, esp" and i.mnemonic == "mov" for i in ins[:k]):
+            fr = 0
+            for i in reversed(ins[:k + 1]):
+                if i.op_str == "ebp, esp":
+                    break
+                fr -= 4 if i.mnemonic == "push" else i.operands[1].imm if i.mnemonic == "sub" and i.op_str.startswith("esp, ") else 0
+        where = {i.address: j for j, i in enumerate(ins)}
+        while q < len(ins) and n < 200:
+            i, m, o = ins[q], ins[q].mnemonic, ins[q].operands
+            n, q = n + 1, q + 1
+            for j, x in enumerate(o):
+                b = self.md.reg_name(x.mem.base) if x.type == X.X86_OP_MEM and x.mem.base else None
+                off = x.mem.disp - at if b == "esp" else x.mem.disp - fr if b == "ebp" and fr is not None else None
+                if off is None or (off or m == "lea") and (off >= 4 or off + x.size <= 0) and not x.mem.index:
+                    continue
+                if m == "lea" and off or x.mem.index and off > 0:
+                    continue
+                if j or m not in ("mov", "fstp", "fst", "movss", "movsd", "movlps", "movq", "movlpd", "movsd"):
+                    return False                           # read, or its address taken: a local
                 stored = True
+            if m == "push":
+                at += 4
+            elif m == "pop":
+                if at == 0:
+                    return False
+                at -= 4
+            elif m in ("add", "sub") and i.op_str.startswith("esp, ") and o[1].type == X.X86_OP_IMM:
+                if m == "add" and o[1].imm > at:
+                    return called and stored
+                at += o[1].imm * (1 if m == "sub" else -1)
+            elif m == "call":
+                t = o[0].imm & 0xFFFFFFFF if o[0].type == X.X86_OP_IMM else None
+                pop = self.pop_of(q - 1)
+                if pop:
+                    if pop > at:
+                        return True
+                    at -= pop
+                elif t is not None and self.callee_reads(t)[0] > at:
+                    return True
+                called = True
+            elif m == "ret" or m == "jmp" and (o[0].type != X.X86_OP_IMM or (o[0].imm & 0xFFFFFFFF) not in where):
+                return False
+            elif m == "jmp":
+                q = where[o[0].imm & 0xFFFFFFFF]
+            elif m in ("mov", "lea", "and") and i.op_str.startswith("esp,") or m == "leave" or i.op_str.endswith(", esp"):
+                return False
         return False
 
     def prologue(self):
