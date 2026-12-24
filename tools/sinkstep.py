@@ -22,6 +22,12 @@ LOAD = re.compile(r"\*\(\s*(?:const\s+)?(?:unsigned\s+)?\w+\s*\*\s*\)")
 CALL = re.compile(r"\b(?!(?:%s)\b)[A-Za-z_]\w*\s*\(" % "|".join(TYPES))
 
 
+def table_first(rhs, t):
+    """t stands in the arguments of a virtual call: a call written there runs after that call's table is read"""
+    at = re.search(r"\b%s\b" % re.escape(t), rhs).start()
+    return any(m.end() <= at for m in re.finditer(r"->s\d+\(|->\*", rhs))
+
+
 _DECLARES = re.compile(r"^\s*\w+ (\w+);$")
 
 
@@ -70,10 +76,13 @@ def sink(text, most=3, only=None, plain=False, calls=False):
             lhs, rhs = m.group(2), m.group(3)
             if word.search(rhs):                  # the use
                 ok = len(word.findall(rhs)) == 1 and lhs != t and lhs not in reads and \
-                    not any(re.search(r"\b%s\b" % re.escape(x), rhs) or x == lhs for x in moved)
+                    not any(re.search(r"\b%s\b" % re.escape(x), rhs) or x == lhs for x in moved) and \
+                    not (CALL.search(expr) and table_first(rhs, t))
                 break
             if "*" in lhs or lhs == t or ("*" in expr and CALL.search(rhs)):
                 break                             # (a call may write what the load reads)
+            if CALL.search(expr) and (LOAD.search(rhs) or CALL.search(rhs)):
+                break                             # (nor may a call move below a load or another call)
             if lhs in reads:                      # a step of what the load reads: goes after the use
                 if not re.fullmatch(r"\(\w+\)\(%s [-+] \(\w+\)\d+\)" % re.escape(lhs), rhs):
                     break

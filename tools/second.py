@@ -489,7 +489,8 @@ def _distinct(pool, done, n):
 def climb(tried, va, comp, budget, width=5, rounds=5, extra=None):
     """tried: [(score, name, text)] so far; comp(text) -> score or None. -> (score, name, text) of a match or None,
     how many were compiled, and all of them, the closest first. extra(text) -> [(name, text)]: readings that need the
-    original's code (schedfix2.forms)."""
+    original's code (schedfix2.forms). comp may have ahead() and has() (clbatch.Texts: the texts are compiled in groups)."""
+    ahead, has = getattr(comp, "ahead", lambda items, *_a: items), getattr(comp, "has", lambda _t: False)
     t0, n, seen, done = time.time(), 0, {t.strip() for _s, _n, t in tried}, set()
     pool = sorted(tried, key=lambda x: rank(x[0]))
     only = [x for x in SHAPES if _on(x)]
@@ -497,38 +498,42 @@ def climb(tried, va, comp, budget, width=5, rounds=5, extra=None):
         todo = _distinct(pool, done, width if r else 20)
         if r and not todo:
             break
-        for sc, name, text in todo:
-            if r:
-                done.add(text.strip())
-            rs = readings(text, va, only if not r else None)
-            if extra:
-                try:
-                    rs = extra(text) + rs
-                except Exception:
-                    pass
-            n_sh = sum(1 for x in rs if x[0] in only)
-            if not r and n_sh > 1:                # every shape that applies, at once
-                x, tags = text, []
-                for tag in only:
-                    got = readings(x, va, (tag,))
-                    if got:
-                        x, tags = got[0][1], tags + [tag]
-                if len(tags) > 1:
-                    rs.append(("+".join(tags), x))
-            for tag, x in rs:
-                if x.strip() in seen:
-                    continue
-                if time.time() - t0 > budget:
-                    return None, n, pool
-                seen.add(x.strip())
-                got = comp(x)
-                n += 1
-                if not got:
-                    continue
-                y = (got, "%s>%s" % (name, tag), x)
-                if got.get("status") == "MATCH":
-                    return y, n, pool
-                if got.get("status") == "DIFF" and (r or rank(got) < rank(sc)):     # a shape that brought nothing
-                    pool.append(y)                                              # takes no place in the next round
+
+        def versions():
+            for sc, name, text in todo:
+                if r:
+                    done.add(text.strip())
+                rs = readings(text, va, only if not r else None)
+                if extra:
+                    try:
+                        rs = extra(text) + rs
+                    except Exception:
+                        pass
+                n_sh = sum(1 for x in rs if x[0] in only)
+                if not r and n_sh > 1:            # every shape that applies, at once
+                    x, tags = text, []
+                    for tag in only:
+                        got = readings(x, va, (tag,))
+                        if got:
+                            x, tags = got[0][1], tags + [tag]
+                    if len(tags) > 1:
+                        rs.append(("+".join(tags), x))
+                for tag, x in rs:
+                    yield sc, name, tag, x
+        for sc, name, tag, x in ahead(versions(), t0 + budget, seen):
+            if x.strip() in seen:
+                continue
+            if time.time() - t0 > budget and not has(x):
+                return None, n, pool
+            seen.add(x.strip())
+            got = comp(x)
+            n += 1
+            if not got:
+                continue
+            y = (got, "%s>%s" % (name, tag), x)
+            if got.get("status") == "MATCH":
+                return y, n, pool
+            if got.get("status") == "DIFF" and (r or rank(got) < rank(sc)):     # a shape that brought nothing
+                pool.append(y)                                              # takes no place in the next round
         pool.sort(key=lambda x: rank(x[0]))
     return None, n, pool

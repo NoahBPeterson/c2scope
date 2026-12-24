@@ -145,9 +145,27 @@ def _flip(lst, k, top, void):
     return True
 
 
+def back_to_return(ins):
+    """The addresses of the conditional jumps back to a straight run that returns. c2 merged that return with a later
+    one, so such a jump's sense is not its if's (`if (b) return -1;` jumps to the first `return -1` when b holds)."""
+    at, out = {i.address: k for k, i in enumerate(ins)}, set()
+    for i in ins:
+        m = re.match(r"^0x([0-9a-f]+)$", i.op_str) if i.mnemonic.startswith("j") and i.mnemonic != "jmp" else None
+        k = at.get(int(m.group(1), 16)) if m else None
+        if k is None or ins[k].address >= i.address:
+            continue
+        while k < len(ins) and not ins[k].mnemonic.startswith(("j", "ret", "call")):
+            k += 1
+        if k < len(ins) and ins[k].mnemonic.startswith("ret"):
+            out.add(i.address)
+    return out
+
+
 def arrange(text, lf):
     """The unit's text with the arms in the original's order, or None."""
-    real = [JCC.get(i.mnemonic, "?") for i in lf.ins if i.mnemonic.startswith("j") and i.mnemonic != "jmp"]
+    back = back_to_return(lf.ins)
+    real = ["?" if i.address in back else JCC.get(i.mnemonic, "?") for i in lf.ins
+            if i.mnemonic.startswith("j") and i.mnemonic != "jmp"]
     if not real:
         return None
     lines = text.split("\n")
@@ -184,8 +202,8 @@ def arrange(text, lf):
                 break
     except degoto.Fail:
         return None
-    if not done:
-        return None
+    if not done or w and getattr(lf, "src_form", False):
+        return None                               # (the source's flow, some jumps still not explained: no better reading)
     lines[a:b] = decl + degoto.emit(lst)
     return "\n".join(lines)
 

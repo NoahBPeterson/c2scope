@@ -53,7 +53,9 @@ class Orig:
         return data, mask
 
 
-def compile_one(args):
+def lookup(args):
+    """A compile's object path, cl arguments and cache key, and its result when the cache has it (else None):
+    (obj, cl, key, (obj, text) or None)."""
     src, flags, tag = args
     import ccache, msvc
     msvc.check_build()          # C2_BUILD set after msvc chose its toolchain: that build is not what compiles here
@@ -69,12 +71,23 @@ def compile_one(args):
     hit = ccache.get(k)
     if hit:
         import shutil
-        shutil.copy(os.path.join(hit, "obj"), obj)
-        rc, text = ccache.meta(hit)["rc"], ccache.meta(hit)["out"]
-    else:
-        rc, text = msvc.run("cl", cl, capture=True, timeout=int(os.environ.get("W8_CL_TIMEOUT", "300")))
-        if not rc and os.path.exists(obj):
-            ccache.put(k, {"obj": obj}, {"rc": rc, "out": text})
+        try:
+            shutil.copy(os.path.join(hit, "obj"), obj)
+            return obj, cl, k, (obj, ccache.meta(hit)["out"])
+        except (OSError, ValueError):       # pruned by another process since: compile it
+            pass
+    return obj, cl, k, None
+
+
+def compile_one(args):
+    """(src, flags, tag) -> (the object's path or None, cl's output). Many at once: clbatch.compile_many."""
+    import ccache, msvc
+    obj, cl, k, hit = lookup(args)
+    if hit:
+        return hit
+    rc, text = msvc.run("cl", cl, capture=True, timeout=int(os.environ.get("W8_CL_TIMEOUT", "300")))
+    if not rc and os.path.exists(obj):
+        ccache.put(k, {"obj": obj}, {"rc": rc, "out": text})
     return obj if (not rc and os.path.exists(obj)) else None, text
 
 
