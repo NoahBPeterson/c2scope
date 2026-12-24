@@ -21,8 +21,9 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00.5") or _os.environ.get
         _m = _re.search(r"(\d+) forms: (\d+) right(.*)", _t)
         check("liftforms run: the IL of every form does what the instructions do",
               (_rc, bool(_m) and _m[1] == _m[2], bool(_m) and int(_m[1]) > 5000), (0, True, True))
-        # a slice of the whole way (IL -> C++ -> cl -> run): an unsigned shift in memory, float selects, NaN compares
-        _rc, _t = _lfrun("run", "--cpp", "--jobs", "3", "--only", r"^(shr|fcmov|minsd|maxsd|fchs|fistp|rcl|xorpd)[^/]*$|^ucomisd xmm,xmm / set|^fcomip? sti / set")
+        # a slice of the whole way (IL -> C++ -> cl -> run): an unsigned shift in memory, float selects, NaN compares, a few
+        # intrinsics
+        _rc, _t = _lfrun("run", "--cpp", "--jobs", "3", "--only", r"^(shr|fcmov|minsd|maxsd|fchs|fistp|rcl|xorpd)[^/]*$|^ucomisd xmm,xmm / set|^cpuid|^rdmsr|^in r8|^pushfd|^lock bt|^cmpltss|^bsf r32,r32|^fcomip? sti / set")
         _m = _re.search(r"(\d+) forms through C\+\+ and back: (\d+) right", _t)
         check("liftforms run --cpp: the recompiled C++ does what the instructions do",
               (_rc, bool(_m) and _m[1] == _m[2], bool(_m) and int(_m[1]) > 30), (0, True, True))

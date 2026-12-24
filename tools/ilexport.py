@@ -62,7 +62,21 @@ def one(v):
     o['regargs']={str(a):x for a,x in lf.call_regs.items() if any(x)}
     o['ins']=L; o['helpers']=helpers(lf)
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
+    o['sys']=system(lf,il)
     return o
+def system(lf,il):
+    """The instructions the emulator cannot judge (sysins.py), as [address, size, description]: ilcheck gives both sides
+    the same made-up results and compares what goes in. An int3 (filler after a call, or __debugbreak) and an fs: access
+    (the EH frame's, a thread variable's) only where the IL has one: the others are not the function's own code."""
+    import sysins
+    own={l.split()[1] for l in il if '__lift_' in l}; out=[]
+    for i in lf.ins:
+        d=sysins.decode(i,i.reg_name)
+        if d is None: continue
+        if (d['name']=='debugbreak' or 'fs' in d['name'][:7] and d['name'][:4] in('read','writ')) and '%x'%i.address not in own: continue
+        if d['name']=='cpuid': d['leaf']=not any(l.startswith('I %x '%i.address) and '__lift_cpuidex' in l for l in il)
+        out.append([i.address,i.size,d])
+    return out
 def helpers(lf):
     """The calls the lifter leaves out of the IL on purpose: the stack probe (_alloca's too), _ftol. ilcheck runs them as they are."""
     h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []

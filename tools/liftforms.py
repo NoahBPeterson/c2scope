@@ -28,6 +28,7 @@ sys.path.insert(0, HERE)
 # ---- the cases ------------------------------------------------------------------------------------------------------
 # A case: name -> (setup, instructions, results). edx = p, eax = a, ecx = b on entry; results are stored at [edx+32..].
 CASES = {}
+SYSTEM = set()                                     # those with an instruction sysins.py's model stands in for
 GPR = "mov edx, [esp+4]|mov eax, [esp+8]|mov ecx, [esp+12]"
 OUT = "mov [edx+32], eax|mov [edx+36], ecx"
 DST = {"r8": "al", "r8h": "ah", "r16": "ax", "r32": "eax", "m8": "byte ptr [edx]", "m16": "word ptr [edx]",
@@ -55,6 +56,90 @@ def flagged(name, body, op, setup=GPR, out=OUT):
         case("%s / j%s" % (name, cc), body + "|j%s skip|mov dword ptr [edx+40], 1|skip:" % cc, setup, out)
         case("%s / set%s" % (name, cc), body + "|set%s cl|movzx ecx, cl|mov [edx+40], ecx" % cc, setup,
              "mov [edx+32], eax")
+
+
+def system_cases():
+    """What has an intrinsic and no operator. sysins.py's instructions are not run by the emulator: a model of the
+    hardware answers both sides, and the C++'s own instruction has to be the same one (listing() says which)"""
+    S, E = "push ebx|push esi|mov esi, [esp+12]|mov eax, [esp+16]|mov ecx, [esp+20]", "|pop esi|pop ebx"
+    R4 = "mov [esi+32], eax|mov [esi+36], ebx|mov [esi+40], ecx|mov [esi+44], edx" + E
+
+    def sy(name, body, out="mov [esi+32], eax" + E, setup=S):
+        case(name, body, setup, out)
+        SYSTEM.add(name)
+    sy("cpuid", "cpuid", R4)
+    sy("cpuid (the subleaf set)", "mov ecx, 1|cpuid", R4)
+    sy("cpuid (the subleaf 0)", "xor ecx, ecx|cpuid", R4)
+    sy("cpuid (edx only)", "mov eax, 1|cpuid|mov eax, edx")
+    sy("cpuid (into four dwords)", "cpuid|lea esi, [esi+32]|mov [esi], eax|mov [esi+4], ebx|mov [esi+8], ecx|mov [esi+12], edx", E[1:])
+    for op in "rdtsc rdmsr rdpmc".split():
+        sy(op, op, "mov [esi+32], eax|mov [esi+36], edx" + E)
+        sy(op + " (low half)", op)
+    sy("wrmsr", "mov edx, [esi]|wrmsr")
+    for w, r in (("8", "al"), ("16", "ax"), ("32", "eax")):
+        sy("in r%s,dx" % w, "mov edx, ecx|in %s, dx" % r)
+        sy("in r%s,i" % w, "in %s, 60h" % r)
+        sy("out dx,r%s" % w, "mov edx, ecx|out dx, %s" % r)
+        sy("out i,r%s" % w, "out 61h, %s" % r)
+    for c in "bwd":
+        s = S + "|push edi|mov edx, ecx|mov ecx, 3"
+        sy("rep ins" + c, "lea edi, [esi+48]|rep ins" + c, "pop edi" + E, s)
+        sy("rep outs" + c, "push esi|rep outs%s|mov eax, esi|pop esi|sub eax, esi" % c, "mov [esi+32], eax|pop edi" + E, s)
+        sy("ins" + c, "lea edi, [esi+48]|ins" + c, "pop edi" + E, s)
+        sy("outs" + c, "outs" + c, "pop edi" + E, s)
+    for op in "hlt wbinvd cli sti pause sfence lfence mfence int~2ch".replace("~", "_").split():
+        op = op.replace("_", " ")
+        sy(op, op)
+    sy("int 3", "int 3|add eax, ecx")
+    for op in "invlpg lidt sidt clflush prefetcht0 prefetcht1 prefetcht2 prefetchnta".split():
+        sy(op, "%s [esi+48]" % op)
+        sy(op + " (register)", "%s [esi]" % op)
+    sy("fxsave / fxrstor", "fxsave [esi-256]|fxrstor [esi-256]")
+    sy("movnti m32,r32", "movnti [esi+48], eax")
+    sy("ldmxcsr", "ldmxcsr dword ptr [esi+16]")
+    sy("stmxcsr", "stmxcsr dword ptr [esi+48]")
+    sy("stmxcsr / ldmxcsr (a local)", "push ecx|stmxcsr dword ptr [esp]|mov eax, [esp]|or eax, 8040h|mov [esp], eax|ldmxcsr dword ptr [esp]|pop ecx")
+    sy("lsl r32,r32", "lsl eax, ecx")
+    sy("pushfd / pop", "pushfd|pop eax")
+    sy("push / popfd", "push ecx|popfd")
+    sy("pushfd / popfd", "pushfd|pop eax|mov ecx, eax|xor eax, 200000h|push eax|popfd|pushfd|pop eax|xor eax, ecx")
+    for r in ("cr0", "cr2", "cr3", "dr0", "dr3", "dr6", "dr7"):
+        sy("mov r32,%s" % r, "mov eax, " + r)
+        sy("mov %s,r32" % r, "mov %s, ecx" % r)
+    for op, b, s in (("mov r32,cr4", "0f 20 e0", ""), ("mov cr4,r32", "0f 22 e1", ""), ("ud2", "0f 0b", ""), ("vmxoff", "0f 01 c4", ""),
+                     ("clgi", "0f 01 dd", ""), ("stgi", "0f 01 dc", ""), ("skinit", "0f 01 de", ""), ("vmload", "0f 01 da", ""),
+                     ("vmrun", "0f 01 d8", ""), ("vmsave", "0f 01 db", ""), ("invlpga", "0f 01 df", ""), ("vmptrst", "0f c7 7e 30", ""),
+                     ("monitor", "0f 01 c8", "mov edx, 5"), ("mwait", "0f 01 c9", "")):       # (names cl's assembler lacks)
+        sy(op, (s + "|" if s else "") + "|".join("_emit 0%sh" % x for x in b.split()))
+    for w, r, r2 in (("byte", "al", "cl"), ("word", "ax", "cx"), ("dword", "eax", "ecx")):
+        sy("mov r,fs:[i] (%s)" % w, "mov %s, %s ptr fs:[24h]" % (r, w))
+        sy("mov r,fs:[r] (%s)" % w, "mov %s, %s ptr fs:[ecx]" % (r, w))
+        if w != "dword":
+            sy("movzx r32,fs:[i] (%s)" % w, "movzx eax, %s ptr fs:[24h]" % w)
+            sy("movsx r32,fs:[i] (%s)" % w, "movsx eax, %s ptr fs:[24h]" % w)
+        sy("mov fs:[i],r (%s)" % w, "mov %s ptr fs:[24h], %s|mov %s, %s ptr fs:[24h]" % (w, r2, r, w))
+        sy("mov fs:[r],i (%s)" % w, "mov %s ptr fs:[ecx], 5" % w)
+    # these the emulator does run
+    for op in "bt bts btr btc".split():
+        for k in ("", "lock ") if op in ("bts", "btr") else ("",):
+            case("%s%s m32,r32 / setb" % (k, op), "and ecx, 7fh|%s%s dword ptr [edx], ecx|setb al|movzx eax, al" % (k, op))
+            case("%s%s m32,r32 / jb" % (k, op), "and ecx, 7fh|%s%s dword ptr [edx+4], ecx|mov eax, 1|jb skip|mov eax, 2|skip:" % (k, op))
+        for k in ("", "lock ") if op in ("bts", "btr") else ("",):
+            case("%s%s m32,i / setb" % (k, op), "%s%s dword ptr [edx+4], 5|setb al|movzx eax, al" % (k, op))
+    for op in "and or xor".split():
+        case("lock %s m32,r32" % op, "lock %s dword ptr [edx], ecx" % op)
+        case("lock %s m32,i" % op, "lock %s dword ptr [edx+8], 1234h" % op)
+        case("lock %s m32,r32 / sete" % op, "lock %s dword ptr [edx], ecx|sete al|movzx eax, al" % op)
+    case("lock cmpxchg m16,r16", "mov ax, word ptr [edx+8]|lock cmpxchg word ptr [edx+8], cx|movsx eax, ax")
+    case("lock cmpxchg m32,r32 (an offset)", "lock cmpxchg dword ptr [edx+8], ecx")
+    case("lock cmpxchg m32,r32 / sete", "mov eax, [edx+8]|lock cmpxchg dword ptr [edx+8], ecx|sete al|movzx eax, al")
+    q = S + "|mov ebx, eax"
+    case("lock cmpxchg8b m64", "mov eax, [esi+8]|mov edx, [esi+12]|lock cmpxchg8b qword ptr [esi+8]", q, "mov [esi+32], eax|mov [esi+36], edx" + E)
+    case("lock cmpxchg8b m64 (not equal)", "mov eax, [esi]|mov edx, [esi+12]|lock cmpxchg8b qword ptr [esi+8]", q, "mov [esi+32], eax|mov [esi+36], edx" + E)
+    case("lock cmpxchg8b m64 / sete", "mov eax, [esi]|mov edx, [esi+4]|lock cmpxchg8b qword ptr [esi]|sete al|movzx eax, al", q, "mov [esi+32], eax" + E)
+    for op in "bsf bsr".split():
+        case("%s r32,r32 (0 keeps the destination)" % op, "mov eax, -1|%s eax, ecx" % op)
+        case("%s r32,m32 (0 keeps the destination)" % op, "mov eax, 32|%s eax, dword ptr [edx+8]" % op)
 
 
 def build_cases():
@@ -284,6 +369,22 @@ def build_cases():
     case("movlpd xmm,m64", "xorps xmm0, xmm0|movlpd xmm0, qword ptr [edx+16]", s1, "movsd qword ptr [edx+32], xmm0")
     case("cvtdq2ps xmm,xmm", "movd xmm0, dword ptr [edx]|cvtdq2ps xmm0, xmm0", s1, "movss dword ptr [edx+32], xmm0")
     case("cvtdq2pd xmm,xmm", "movd xmm0, dword ptr [edx]|cvtdq2pd xmm0, xmm0", s1, "movsd qword ptr [edx+32], xmm0")
+    # scalar SSE that only an intrinsic writes
+    for x, n, m in (("ss", 32, "dword"), ("sd", 64, "qword")):
+        s, z = ("mov edx, [esp+4]|mov%s xmm0, %s ptr [edx]|mov%s xmm1, %s ptr [edx+8]" % (x, m, x, m)), \
+            "mov%s %s ptr [edx+32], xmm0" % (x, m)
+        for op in "eq lt le neq nlt nle ord unord".split():
+            case("cmp%s%s xmm,xmm" % (op, x), "cmp%s%s xmm0, xmm1" % (op, x), s, z)
+            case("cmp%s%s xmm,m%d" % (op, x, n), "cmp%s%s xmm0, %s ptr [edx+16]" % (op, x, m), s, z)
+        if x == "ss":
+            for op in "rcpss rsqrtss".split():
+                case("%s xmm,xmm" % op, "%s xmm0, xmm1" % op, s, z)
+                case("%s xmm,m32" % op, "%s xmm0, dword ptr [edx+16]" % op, s, z)
+            for op in "minss maxss".split():
+                case("%s xmm,m32 (a parameter)" % op, "%s xmm0, dword ptr [esp+8]" % op, s, z)
+            case("cvtss2si r32,xmm", "cvtss2si eax, xmm1|mov [edx+32], eax", s, "")
+            case("cvtss2si r32,m32", "cvtss2si eax, dword ptr [edx+16]|mov [edx+32], eax", s, "")
+            case("cvtss2si r32,m32 (a parameter)", "cvtss2si eax, dword ptr [esp+8]|mov [edx+32], eax", s, "")
     # packed
     p1 = "mov edx, [esp+4]|movups xmm0, [edx]|movups xmm1, [edx+16]"
     pz = "movups [edx+32], xmm0"
@@ -301,6 +402,13 @@ def build_cases():
     for op in "movlps movhps".split():
         case("%s xmm,m64" % op, "%s xmm0, qword ptr [edx+24]" % op, p1, pz)
         case("%s m64,xmm" % op, "%s qword ptr [edx+48], xmm0" % op, p1, "")
+    for op in "eq lt le neq nlt nle ord unord".split():
+        case("cmp%sss xmm,xmm (packed)" % op, "cmp%sss xmm0, xmm1" % op, p1, pz)
+    for op in "rcpss rsqrtss sqrtss".split():
+        case("%s xmm,xmm (packed)" % op, "%s xmm0, xmm1" % op, p1, pz)
+        case("%s xmm,xmm (itself, packed)" % op, "%s xmm0, xmm0" % op, p1, pz)
+    case("movntps m128,xmm", "movntps [edx+32], xmm0", p1, "")
+    system_cases()
 
 
 build_cases()
@@ -382,12 +490,11 @@ def run(names, jobs, d):
 LEFT_OUT = [
     ("control flow and the frame: every lifted function has them; no single-instruction case",
      "int ret call jmp push pop leave nop npad retf enter"),
-    ("inline assembly only: system, segment, BCD and flag instructions",
-     "arpl bound esc in out lds les lar lsl lgdt lidt sgdt sidt lldt lmsw ltr sldt smsw str verr verw aaa aad aam aas clc cld cli "
-     "clts cmc daa das hlt into iret popa popf pusha pushf stc std sti wait lss lfs lgs invd wbinvd invlpg cpuid rdmsr wrmsr "
-     "rdtsc rdpmc ud2 fxrstor fxsave monitor mwait clgi skinit stgi vmload vmrun vmsave vmxoff vmptrst invlpga ins outs xlat "
-     "jcxz loop loopnz loopz cmpxchg8b clflush ldmxcsr stmxcsr rep repnz repz"),
-    ("inline assembly only: rep lods / ins / outs", "rep_lods rep_ins rep_outs"),
+    ("inline assembly only: no intrinsic in any cl from 13.00 to 17.00",
+     "arpl bound esc les lar lgdt sgdt lldt lmsw ltr sldt smsw str verr verw aaa aad aam aas clc cld cmc daa das lds iret into "
+     "popa pusha stc std wait lss lfs lgs invd clts xlat jcxz loop loopnz loopz rep repnz repz"),
+    ("__writeeflags / __readeflags are the 32-bit forms, covered as pushfd and popfd", "popf pushf"),
+    ("inline assembly only: rep lods", "rep_lods"),
     ("inline assembly only: x87 instructions no C++ makes",
      "fldenv frstor fsave fstenv fnsave fnstenv fninit fnclex fndisi fneni fclex fdecstp fdisi feni fincstp finit ffree "
      "ffreep fnop fsetpm fxam fxtract fbld fbstp fcmovu fcmovnu cmovo cmovno cmovp cmovnp seto setno"),
@@ -409,10 +516,6 @@ LEFT_OUT = [
     ("NOT DONE: SSE3 and SSSE3 (their intrinsics)",
      "addsubps addsubpd haddps haddpd hsubps hsubpd fisttp lddqu movddup movshdup movsldup phaddw phaddd phaddsw phsubw "
      "phsubd phsubsw pmaddubsw pmulhrsw pshufb psignb psignw psignd palignr pabsb pabsw pabsd"),
-    ("NOT DONE: scalar and streaming SSE intrinsics cl writes only when asked",
-     "cmpeqss cmpltss cmpless cmpunordss cmpneqss cmpnltss cmpnless cmpordss cmpeqsd cmpltsd cmplesd cmpunordsd cmpneqsd "
-     "cmpnltsd cmpnlesd cmpordsd rcpss rsqrtss cvtss2si movntps movnti prefetcht0 prefetcht1 prefetcht2 prefetchnta sfence "
-     "lfence mfence pause"),
 ]
 PSEUDO = re.compile(r"^(_.*|LD[A-Z0-9]+|wbassign|cmov16|cmov|fcmov)$")      # groups whose members the table lists too, and c2's own
 
@@ -446,12 +549,17 @@ def listing(path):
                 done.add("%s %s" % (w[0], w[1][:-1]))
             for x in w[:2]:                              # the table has cmps, not cmpsb
                 done.update([x[:-1]] if x[:4] in ("cmps", "scas", "movs", "stos", "lods") and len(x) == 5 else [])
+    done.update(x.split()[0] for x in SYSTEM)                # (some are written as their bytes)
+    done.update({"ins", "outs"})                             # the table's name; the cases have insb ..
     why = {n: w for w, ns in LEFT_OUT for n in ns.split()}
     why.update({k.replace("_", " "): w for k, w in why.items() if k.startswith("rep_")})
     groups = collections.OrderedDict((k, []) for k in ["covered", "MISSING"] + [w for w, _ in LEFT_OUT] + ["not an instruction"])
     for n in names:
         groups["covered" if n in done else why[n] if n in why else "not an instruction" if PSEUDO.match(n) else
                "MISSING"].append(n)
+    model = sorted({n.split(" (")[0] if n.startswith("mov ") else n.split()[0 if n[:3] != "rep" else 1] for n in SYSTEM} - {"push"})
+    print("of these, not run by the emulator (sysins.py's model answers in their place, and the C++'s own instruction is "
+          "decoded and compared):\n      " + " ".join(model))
     for g, ns in groups.items():
         if ns or g == "MISSING":
             print("%4d  %s" % (len(ns), g))
@@ -572,14 +680,52 @@ def side_by_side(img, back, todo):
     A, B = machine(img), machine(back)
     DATA, STK, RET = 0x30000800, 0x20001800, 0x40000000
 
-    def go(uc, va, args, mem):
+    import sysins
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    import unicorn.x86_const as ux
+    md, known = Cs(CS_ARCH_X86, CS_MODE_32), {}
+    md.detail = True
+    GP = {r: getattr(ux, "UC_X86_REG_" + r.upper()) for r in ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp")}
+
+    def system(uc, va, model):
+        """run the function at va, sysins.Model doing the instructions it knows"""
+        at = []
+
+        def code(uc_, a, size, _):
+            if (uc, a) not in known:
+                i = next(md.disasm(bytes(uc.mem_read(a, 16)), a, 1), None)
+                known[(uc, a)] = i and (sysins.decode(i, i.reg_name), i.size)
+            if known[(uc, a)] and known[(uc, a)][0]:
+                at.append(a)
+                uc.emu_stop()
+        h = uc.hook_add(ux.UC_HOOK_CODE if hasattr(ux, "UC_HOOK_CODE") else 4, code)
+        try:
+            while va != RET:
+                del at[:]
+                uc.emu_start(va, RET, count=20000)
+                va = uc.reg_read(UC_X86_REG_EIP)
+                if at:
+                    d, size = known[(uc, at[0])]
+                    va = at[0] + size
+                    sysins.execute(d, model, lambda r: uc.reg_read(GP[r]), lambda r, v: uc.reg_write(GP[r], v),
+                                   lambda a, n: bytes(uc.mem_read(a, n)), lambda a, b: uc.mem_write(a, b))
+                    uc.reg_write(UC_X86_REG_EIP, va)
+                elif va != RET:
+                    raise UcError(0)
+        finally:
+            uc.hook_del(h)
+
+    def go(uc, va, args, mem, model=None):
         uc.mem_write(DATA - 0x100, mem)
         uc.mem_write(STK, struct.pack("<I3I", RET, *args))
         for r, v in ((UC_X86_REG_ESP, STK), (UC_X86_REG_EFLAGS, 0x202), (UC_X86_REG_FPCW, 0x27F), (UC_X86_REG_FPTAG, 0xFFFF),
                      (UC_X86_REG_FPSW, 0), (UC_X86_REG_MXCSR, 0x1F80), (UC_X86_REG_EAX, 0x5A5A5A5A),
                      (UC_X86_REG_ECX, 0x6B6B6B6B), (UC_X86_REG_EDX, 0x7C7C7C7C)):
             uc.reg_write(r, v)
-        uc.emu_start(va, RET, count=20000)
+        if model:
+            system(uc, va, model)
+        else:
+            uc.emu_start(va, RET, count=20000)
         if uc.reg_read(UC_X86_REG_EIP) != RET:                   # (a division by zero can end a run without an error)
             raise UcError(0)
         return bytes(uc.mem_read(DATA - 0x100, 0x300))
@@ -618,13 +764,17 @@ def side_by_side(img, back, todo):
                     struct.pack_into("<i", mem, 0x110, rn.randint(-50, 50))
             args = (DATA, DATA + 0x80 if two else word(), word())
             try:
-                want = go(A, va, args, bytes(mem))
+                ma, mb = (sysins.Model(seed), sysins.Model(seed)) if name in SYSTEM else (None, None)
+                want = go(A, va, args, bytes(mem), ma)
             except UcError:
                 continue                                         # (a division that overflows)
             try:
-                got = go(B, vb, args, bytes(mem))
+                got = go(B, vb, args, bytes(mem), mb)
             except UcError as e:
                 v = ("wrong", "the C++ fails: %s" % e)
+                break
+            if ma and [x[0::2] if x[0] == "cpuid" else x for x in ma.log] != [x[0::2] if x[0] == "cpuid" else x for x in mb.log]:
+                v = ("wrong", "it does %s, the C++ %s" % (ma.log, mb.log))
                 break
             if not same(want, got):
                 k = next(q for q in range(0, len(want), 4) if want[q:q + 4] != got[q:q + 4])

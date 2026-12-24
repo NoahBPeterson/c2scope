@@ -16,7 +16,7 @@ FIXED = {"fldz": (0, 1), "fld1": (0, 1), "fldpi": (0, 1), "fldl2e": (0, 1), "fld
          "ftst": (1, 0), "fxam": (1, 0), "ficom": (1, 0), "ficomp": (1, -1), "fsincos": (1, 1), "fptan": (1, 1),
          "fxtract": (1, 1), "fpatan": (2, -1), "fyl2x": (2, -1), "fyl2xp1": (2, -1), "fprem": (2, 0), "fprem1": (2, 0),
          "fscale": (2, 0), "fcompp": (2, -2), "fucompp": (2, -2)}
-NONE = {"fnstsw", "fstsw", "fwait", "wait", "fnstcw", "fstcw", "fldcw", "fnclex", "fclex", "fnop"}
+NONE = {"fnstsw", "fstsw", "fwait", "wait", "fnstcw", "fstcw", "fldcw", "fnclex", "fclex", "fnop", "fxsave", "fxrstor"}
 # imported functions that return a double or a float
 FLOATFN = set("acos asin atan atan2 atof ceil cos cosh difftime exp fabs floor fmod frexp _hypot hypot ldexp log log10 modf "
               "pow sin sinh sqrt strtod tan tanh wcstod _wtof _copysign _logb _nextafter _scalb _y0 _j0".split())
