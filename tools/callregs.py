@@ -88,8 +88,9 @@ def table(img, i, va, limit=0x1800):
     m = i.operands[0].mem
     if m.base or m.scale != 4 or not getattr(img, "off", None):
         return []
-    out, a = [], m.disp & 0xFFFFFFFF
-    while len(out) < 1024:
+    import calleefacts
+    out, a, most = [], m.disp & 0xFFFFFFFF, calleefacts.cases(img, i)
+    while len(out) < most:
         o = img.off(a)
         t = int.from_bytes(img.data[o:o + 4], "little") if o is not None else 0
         if va + limit <= t < va + 0x40000:                     # (a function longer than what is read here)
@@ -131,15 +132,38 @@ def _saves(img, code):
     return out
 
 
+def _room_back(code):
+    """Does the function give room on the stack back in front of a ret (`add esp, 8`, `pop ecx`, `mov esp, ebp`, `leave`), or
+    has it no ret to tell by? If not, each dword it pushed and no pop of a saved register takes went to a call."""
+    pre = {}
+    for a, (_i, nx, _far) in code.items():
+        for n in nx:
+            pre.setdefault(n, a)
+    rets = [a for a, (i, _nx, _far) in code.items() if i.mnemonic == "ret"]
+    for a in rets:
+        a = pre.get(a)
+        while a is not None:
+            i = code[a][0]
+            if i.mnemonic == "leave" or i.op_str.startswith("esp, ") or i.mnemonic == "pop" and i.op_str in ("eax", "ecx", "edx"):
+                return True
+            if i.mnemonic in ("push", "call") or i.mnemonic[0] == "j" and i.mnemonic != "jmp":
+                break
+            a = pre.get(a)
+    return not rets
+
+
 def _ecx_passed(code, va):
     """The places of `push ecx` that push ecx's value: behind the function's first branch or call (in front of it one makes
-    room for a local), with nothing stored to that dword before the next call (`push ecx; fstp dword ptr [esp]`)."""
+    room for a local, unless nothing gives that back: `mov eax, [edi]; push 2; push ecx; mov ecx, edi; call [eax+48]; ret`,
+    Spore 00e4efb0), with nothing stored to that dword before the next call (`push ecx; fstp dword ptr [esp]`)."""
     first, a = set(), va
     while a in code and a not in first:
         first.add(a)
         i, nx, _far = code[a]
         a = nx[0] if len(nx) == 1 and i.mnemonic != "call" else None
     out = set()
+    if any(code[a][0].mnemonic == "push" and code[a][0].op_str == "ecx" for a in first) and not _room_back(code):
+        first = set()
     for a, (i, nx, _far) in code.items():
         if i.mnemonic == "push" and i.op_str == "ecx" and a not in first:
             n, room = nx[0] if nx else None, False
@@ -147,7 +171,7 @@ def _ecx_passed(code, va):
                 j = code.get(n)
                 if j is None or j[0].mnemonic in ("push", "pop", "call", "ret") or j[0].mnemonic[0] == "j":
                     break
-                room = room or bool(re.match(r"\w+ ptr \[esp\]", j[0].op_str)) and j[0].mnemonic not in ("cmp", "test", "fld")
+                room = room or j[0].op_str.endswith(", esp") or bool(re.match(r"\w+ ptr \[esp\]", j[0].op_str)) and j[0].mnemonic not in ("cmp", "test", "fld")
                 n = j[1][0] if j[1] else None
             if not room:
                 out.add(a)
@@ -182,14 +206,15 @@ def _effects_of(img, i):
         d = unit(img.md.reg_name(ops[0].reg))
         if m in ("xor", "sub", "sbb") and ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg:
             R -= {d}
-        if m in ("or", "and") and ops[1].type == X.X86_OP_IMM and ops[0].size == 4 and \
-                ops[1].imm & 0xFFFFFFFF == (0xFFFFFFFF if m == "or" else 0):
+        if m in ("or", "and") and ops[1].type == X.X86_OP_IMM and (ops[1].imm + (m == "or")) % (1 << 8 * ops[0].size) == 0:
             R -= {d}
         if m.startswith("cmov") and d:
             R.add(d)
             W -= {d}
     if m == "cdq":
         W -= {("eax", "l")}
+    if m == "cpuid":
+        R -= {("ecx", "l"), ("ecx", "h")}                     # (the subleaf, where the function sets it: no argument)
     if m == "lock cmpxchg":
         R.add(("eax", "l"))
     byte = {unit(img.md.reg_name(o.reg)) for o in ops if o.type == X.X86_OP_REG and o.size == 1}

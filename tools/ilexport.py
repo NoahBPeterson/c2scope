@@ -70,7 +70,7 @@ def one(v):
     o['throws']=[i.address for i in lf.code if i.mnemonic=='call' and i.operands[0].type==2 and lf.throws(i.operands[0].imm&0xffffffff)]
     import ehtables
     end_={q.ins[k].address for q in [lf]+parts for k in q.flow_end if q.ins[k].mnemonic=='call'} if getattr(lf,'eh',None) else set()
-    o['noret']=sorted({i.address for i in code if (i.address in end_ or i.mnemonic=='call' and i.operands[0].type==2 and ehtables.no_return(img,i.operands[0].imm&0xffffffff))}|{int(l.split()[1],16) for l in il if ' OPCALL ' in l and ' noreturn=1' in l}-set(o['throws']))
+    o['noret']=sorted({i.address for i in code if (i.address in end_ or i.mnemonic=='call' and i.operands[0].type==2 and ehtables.no_return(img,i.operands[0].imm&0xffffffff))}|{int(l.split()[1],16) for l in il if ' OPCALL ' in l and ' noreturn=1' in l}|{q.ins[k].address for q in [lf]+parts for k,i in enumerate(q.ins) if i.mnemonic=='call' and i.operands and i.operands[0].type!=2 and q.no_return(k)}-set(o['throws']))
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
     if getattr(lf,'xmm_ret',False): o['xret']=1
     x=xmmregs.takes(img,va) if lf.xmm_on() and not o['od'] else {}
