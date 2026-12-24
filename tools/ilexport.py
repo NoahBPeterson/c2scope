@@ -64,8 +64,9 @@ def one(v):
     o['entry_regs']=getattr(lf,'entry_web_regs',{})
     return o
 def helpers(lf):
-    """The calls the lifter leaves out of the IL on purpose: the stack probe, _ftol. ilcheck runs them as they are."""
+    """The calls the lifter leaves out of the IL on purpose: the stack probe (_alloca's too), _ftol. ilcheck runs them as they are."""
     h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []
+    h+=[i.address for k,i in enumerate(lf.ins) if i.mnemonic=='call' and lf.alloca_align(k)]
     return h+[i.address for i in lf.ins if i.mnemonic=='call' and i.operands[0].type==X.X86_OP_IMM and lf.is_ftol(i.operands[0].imm&0xffffffff)]
 if __name__=='__main__':
     V=open(sys.argv[1]).read().split(); J=int(sys.argv[3]) if len(sys.argv)>3 else 3

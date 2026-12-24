@@ -56,7 +56,7 @@ class Img:
             return v,True
         return None
 class Mem:
-    def __init__(s,img,seed): s.img,s.seed,s.g,s.w=img,seed,0,{}; s.wild=False; s.fr={}; s.flt=set(); s.log={}; s.c={}
+    def __init__(s,img,seed): s.img,s.seed,s.g,s.w=img,seed,0,{}; s.wild=False; s.fr={}; s.flt=set(); s.log={}; s.c={}; s.dead=set(); s.built={}   # dead: frame bytes a call wrote over (the code's side)
     def base(s,a,g):
         if a<0x1000: return 0x31000000+(mix(s.seed,a)%0x100000&~3)
         ro=s.img.dword(a)
@@ -86,12 +86,12 @@ class Mem:
         for k,x in enumerate(b):
             t=(a+k)&M32
             if t<0x1000 or t>=0xfffff000: s.wild=True; continue       # (a store to the null page is dropped: a read back differs)
-            s.w[t]=(x,s.g)
+            s.w[t]=(x,s.g); s.dead.discard(t)
             if not(FLO<=t<FHI) and t>=0x1000: s.log[t]=x
         if flt: s.flt.add((a,len(b)))
     def segment(s): x=s.log; s.log={}; return x
     def poke(s,a):  # what a callee given a frame address stores there
-        for k,x in enumerate(struct.pack('<I',val(s.seed,a,s.g,9))): s.w[(a+k)&M32]=(x,s.g)
+        for k,x in enumerate(struct.pack('<I',val(s.seed,a,s.g,9))): s.w[(a+k)&M32]=(x,s.g); s.dead.discard((a+k)&M32)
 IMGO=None
 def result(seed,g): return val(seed,g,1),val(seed,g,2),((mix(seed,g,3)%4001)-2000)/16.0
 # ------------------------------------------------------------------------------------------------ the IL
@@ -119,7 +119,8 @@ class IL:
             if l.startswith('L '): s.lab[int(l.split()[1],16)]=len(s.L)
             elif l.startswith('I '): s.L.append(parse(l))
         s.calls=collections.defaultdict(list); s.br={}; s.sw={}
-        s.bc=any(k.startswith('bc') for x in s.L if x['op']=='OPCALL' for k in x['n'])
+        # the copy constructors by-value arguments imply (bc / bw notes): the IL has no line for those calls
+        s.bc={int(q.split('.')[1],16) for x in s.L if x['op']=='OPCALL' for k,q in x['n'].items() if re.match(r'b[cw]\d+$',k)}
         for x in s.L:
             if x['op']=='OPCALL' and '__lift_' not in x['s'][0]: s.calls[x['a']].append(x)
             elif x['op']=='OPCALL' : s.calls.setdefault(x['a'],[])
@@ -130,18 +131,19 @@ class IL:
     def words(s,x):
         """(has this, stack words or None) of a call line"""
         n=x['n']; a=x['s'][1:]; rg=s.regargs.get(x['a'],())
-        if any(k.startswith(('bc','sret')) for k in n): return 'thiscall' in n,None
+        if any(k.startswith('sret') for k in n): return 'thiscall' in n,None
         w=0
         ty=s.argty
         for k,t in enumerate(a):
             if k==0 and 'thiscall' in n or k<len(rg) and rg[k]: continue
             b=n.get('bv%d'%k)
+            if not b: b=(n.get('bc%d'%k) or n.get('bw%d'%k) or '').split('.')[0]
             if b: w+=(int(b)+3)//4; continue
             y=ty.get(t.split(':')[0],t.rsplit(':',1)[1]); w+=TY.get(y,('i',4))[1]//4 or 1
         return 'thiscall' in n,w
 class Run:
     link=None
-    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.ev=[]; s.hit=set(); s.nar={}; s.cw=False
+    def __init__(s,il,seed,plan,mem): s.il,s.seed,s.plan,s.m=il,seed,plan,mem; s.v={}; s.ev=[]; s.hit=set(); s.nar={}; s.cw=False; s.taken=0; s.at=0
     def name(s,n):
         if n=='_this': return M32&s.regs0['ecx']
         m=re.match(r'^_a(e..)$',n)
@@ -172,6 +174,8 @@ class Run:
             w=s.name(n); return sx(w,sz) if sg else w&((1<<8*sz)-1)
         raise Wrong('unset','%s is read and nothing sets it'%n)
     def toint(s,x):
+        if s.at in s.il.ftol64:             # the runtime's _ftol: eax is the low half of a 64-bit integer (fistp qword)
+            return sx(int(x),4) if x==x and abs(x)<2**63 else 0
         if x!=x or abs(x)>=2**31: return -2**31
         return int(x)
     def load(s,a,ty):
@@ -230,7 +234,7 @@ class Run:
                 m=re.match(r'^\?g_([0-9a-f]{8})@',n)
                 if not m: raise NotJudged('store '+n)
                 a=int(m.group(1),16)
-            if a is None: s.v[n]=v; return
+            if a is None: s.v[n]=v; s.nar[n]=min(sz,4); return
         if k=='f':
             b=struct.pack('<f',f32(v)) if sz==4 else struct.pack('<d',v)
         elif k=='v': b=v
@@ -240,6 +244,10 @@ class Run:
         a=[s.src(t,x) for t in x['s'][1:]]; m=s.m
         F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else math.nan,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
         if f in F: return F[f](*map(float,a))
+        if f in('pow','fmod'):
+            try: r=math.pow(float(a[0]),float(a[1])) if f=='pow' else math.fmod(float(a[0]),float(a[1]))
+            except (ValueError,OverflowError): raise Stop()      # out of the domain: the library's own answer
+            return r
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
         if f=='fill32': m.wr(a[0]&M32,struct.pack('<I',a[1]&M32)*s.lim(a[2])); return a[0]
@@ -285,6 +293,9 @@ class Run:
             return mn(mx(z,a[1]),a[2])
         if f=='SseTruncToInt': return s.toint(a[0])
         if f in('rotl','rotr'): n=a[1]&31; z=a[0]&M32; n=n if f=='rotl' else -n&31; return (z<<n|z>>(32-n))&M32
+        if f=='alloca':                         # the block the probe takes off the stack: esp behind it
+            if a[0]&M32>0x40000: raise Stop()
+            top=ESP0+int(x['n']['at'])-s.taken; p=(top-(a[0]&M32))&-int(x['n']['align']); s.taken+=top-p; return p
         if f=='bswap': return int.from_bytes((a[0]&M32).to_bytes(4,'little'),'big')
         if f in('bsf','bsr'):
             z=a[0]&M32
@@ -394,8 +405,12 @@ class Run:
             if op=='OPARG':
                 q=x['d'][0].rsplit(':',1); s.nar[q[0]]=s.narrow(x['s'][0]) if x['s'][0][0]!='[' and not re.match(r'-?\d+:',x['s'][0]) and x['n'].get('s0')!='&' else 4; v=s.src(x['s'][0],x); s.v[q[0]]=v if isinstance(v,(float,bytes)) else s.conv(v,q[1] if TY[q[1]][1]>=4 else '1004')
             elif op=='OPASSIGN':
-                if x['d'][0][0]=='t' and x['n'].get('s0')!='&': s.nar[x['d'][0].split(':')[0]]=s.narrow(x['s'][0]) if x['s'][0][0]!='[' and not re.match(r'-?\d+:',x['s'][0]) else TY.get(x['d'][0].rsplit(':',1)[1],('i',4))[1] if x['d'][0].rsplit(':',1)[1] in('2001','1001','2002','1002','b001') else 4
+                dn,dt=x['d'][0].rsplit(':',1); by=None
+                if dn[0]=='t' and n.get('s0')!='&':          # the bytes of dn that are known (above them: what the register held)
+                    q=x['s'][0]; sy=q.rsplit(':',1)[1]; dz=TY.get(dt,('i',4))[1]
+                    by=dz if dz<4 else 4 if q[0]=='[' or re.match(r'-?\d+:',q) or TY.get(sy,('i',4))[1]<4 else s.narrow(q)
                 s.put(x['d'][0],s.src(x['s'][0],x))
+                if by: s.nar[dn]=by
             elif op in('add','sub','and','or','xor','shl','shr','sar','OPMUL','OPDIV','OPMOD'):
                 a,b=s.src(x['s'][0],x),s.src(x['s'][1],x); ty=x['d'][0].rsplit(':',1)[1]; k,sz,sg=TY[ty]
                 if isinstance(a,float) or isinstance(b,float):
@@ -462,13 +477,15 @@ class Run:
                         pc=nx; continue
                     for k,q in enumerate(x['s'][1:]):
                         w=s.v[q.split(':')[0]] if q.split(':')[0] in s.il.argty and q.split(':')[0] in s.v else s.src(q,x); y=s.il.argty.get(q.split(':')[0],q.rsplit(':',1)[1])
+                        o=n.get('bc%d'%k) or n.get('bw%d'%k)
+                        if o: args.append(('obj',w&M32,(int(o.split('.')[0]),int(o.split('.')[1],16)))); continue
                         if 'bv%d'%k in n: z=int(n['bv%d'%k]); args.append(('mem',w&M32,(s.m.rd(w&M32,z),[((w+j)&M32) in s.m.w or not(FLO<=((w+j)&M32)<FHI) for j in range(z)]))); continue
                         args.append((y,w,s.nar.get(q.split(':')[0],4)))
                     ncall+=1
                     if ncall>MAXCALL: raise Stop()
                     s.ev.append(('call',x['a'],tg,args,s.m.segment(),s.m.g,dict(s.m.w) if 0 else None)); s.m.g+=1
                     for (y,w,_) in args:
-                        if y!='mem' and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
+                        if y not in('mem','obj') and isinstance(w,int) and FLO<=(w&M32)<FHI: s.m.poke(w&M32)
                     a,d,fl=result(s.seed,s.m.g)
                     if x['d']:
                         dt=x['d'][0].rsplit(':',1)[1]; k,sz,_=TY[dt]
@@ -596,7 +613,10 @@ class Asm:
                 lines=il.calls.get(key)
                 if not lines and not tail and tg is not None and s.img.base<=tg<s.img.base+s.img.size and s.img.mem[tg-s.img.base] not in (0xff,):
                     HELP[tg]+=1
-                    if lines is None and il.bc: raise NotJudged('by-value object')
+                    if lines is None and tg in il.bc and i[4][0]==4:      # copy-constructs an argument: judged at its call
+                        cx=uc.reg_read(UC_X86_REG_ECX); mem.built[cx]=(tg,struct.unpack('<I',mem.rd(esp,4))[0])
+                        for q,z in enumerate((UC_X86_REG_EAX,UC_X86_REG_ECX,UC_X86_REG_EDX)): uc.reg_write(z,cx if not q else mix(seed,mem.g,q,a)&M32)
+                        uc.reg_write(UC_X86_REG_ESP,esp+4); pc=a+i[1]; continue
                     if lines is None and key not in o.get('helpers',()) and tg<HELPLO: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
                     nx=a+i[1]; uc.reg_write(UC_X86_REG_ESP,esp-4); mem.wr(esp-4,struct.pack('<I',nx)); uc.mem_write(esp-4,struct.pack('<I',nx))
                     s.native=nx
@@ -610,7 +630,7 @@ class Asm:
                 x=lines[0]; this,w=il.words(x)
                 if w is None: raise NotJudged('by-value object')
                 stack=[struct.unpack('<I',mem.rd(sp+4*k,4))[0] for k in range(w)]
-                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in il.regargs.get(key,())]),mem.segment(),stack))
+                ev.append(('call',key,tg,(uc.reg_read(UC_X86_REG_ECX) if this else None,[(uc.reg_read(REGS[q]) if q else None) for q in il.regargs.get(key,())]),mem.segment(),stack,[sp+k not in mem.dead for k in range(4*w)],{q-sp:z for q,z in mem.built.items() if sp<=q<sp+4*w})); mem.built={}
                 ncall+=1
                 if ncall>MAXCALL: raise Stop()
                 mem.g+=1
@@ -619,6 +639,9 @@ class Asm:
                 ra,rd,rf=result(seed,mem.g); info=i[4] if i and len(i)>4 else None
                 if info and info[0] and info[0]!=4*w: raise Wrong('argument count' if not tail else 'thunk argument','the callee at %x takes %d stack bytes, the IL passes %d (call at %x)'%(tg,info[0],4*w,a if not tail else key))
                 pop=info[0] if info and info[0] is not None else (4*w if this or 'stdcall' in x['n'] else 0)
+                # what lies below the arguments' end is the callee's: its frame, and arguments it may change. Nobody can
+                # know those bytes afterwards (an object built there later and not filled whole)
+                mem.dead.update(q for q in mem.w if FLO<=q<sp+pop)
                 old_c,old_d=uc.reg_read(UC_X86_REG_ECX),uc.reg_read(UC_X86_REG_EDX)
                 if not info or len(info)<4 or info[3]: uc.reg_write(UC_X86_REG_EAX,ra)      # (a callee that never writes eax leaves it)
                 if not info or info[1]: uc.reg_write(UC_X86_REG_ECX,mix(seed,mem.g,5)&M32)
@@ -763,16 +786,20 @@ def compare(ea,ei,mem,done):
                 if j==0 and this is not None:
                     if (w&M32)!=this: raise Wrong('argument','this of the call at %x'%a[1])
                     continue
+                if y=='obj':
+                    q=4*(len(a[5])-len(st)); st=st[(by[0]+3)//4:]
+                    if a[7].get(q)!=(by[1],w): raise Wrong('argument','the by-value object copied for the call at %x'%a[1])
+                    continue
                 if y=='mem':
-                    by,kn=by; n=(len(by)+3)//4; x=b''.join(struct.pack('<I',q) for q in st[:n])[:len(by)]; st=st[n:]
-                    if any(p!=q and h for p,q,h in zip(x,by,kn)): raise Wrong('argument','by-value struct at %x'%a[1])
+                    by,kn=by; n=(len(by)+3)//4; ck=a[6][4*(len(a[5])-len(st)):]; x=b''.join(struct.pack('<I',q) for q in st[:n])[:len(by)]; st=st[n:]
+                    if any(p!=q and h and c for p,q,h,c in zip(x,by,kn,ck)): raise Wrong('argument','by-value struct at %x'%a[1])
                     continue
                 kind,sz,_=TY.get(y,('i',4,0))
                 if j<len(rg) and rg[j] is not None: st.insert(0,rg[j])      # its value is the register's
                 if kind=='f':
                     if sz==8: x=struct.unpack('<d',struct.pack('<II',*st[:2]))[0]; st=st[2:]
                     else: x=struct.unpack('<f',struct.pack('<I',st[0]))[0]; st=st[1:]
-                    if not near(x,float(w)): raise Wrong('argument','float argument %d of the call at %x'%(j,a[1]))
+                    if not near(x,float(w) if sz==8 else f32(float(w))): raise Wrong('argument','float argument %d of the call at %x'%(j,a[1]))
                     continue
                 n=max(sz,4)//4; x=int.from_bytes(b''.join(struct.pack('<I',q) for q in st[:n]),'little'); st=st[n:]
                 if isinstance(w,float): w=struct.unpack('<I',struct.pack('<f',f32(w)))[0]
@@ -780,6 +807,7 @@ def compare(ea,ei,mem,done):
                 if x&mask!=w&mask:
                     u,v=(struct.unpack('<f',struct.pack('<I',z&M32))[0] for z in(x,w))
                     if near(u,v) and abs(u)>1e-9: continue
+                    if u!=u and w&0x7fffffff==0x7fc00000: continue       # a NaN made here: its payload is this machine's
                     raise Wrong('argument','argument %d of the call at %x'%(j,a[1]))
         elif a[0]=='ret':
             seg(a[1],b[1],mem,0)
@@ -794,7 +822,11 @@ def compare(ea,ei,mem,done):
 FP=[]; SWT={}; HELP=collections.Counter()
 HELPLO=0x11e0000 if 'SporeApp' in IMG else 1<<32       # Spore's runtime library lies above this; elsewhere only the export's `helpers`
 def check(o,asm,seeds=24):
-    il=IL(o); il.argty={}
+    il=IL(o); il.argty={}; il.ftol64=set(); img=asm.img
+    for i in o['ins']:
+        if i[0] in o.get('helpers',()) and i[3] is not None and img.base<=i[3]<img.base+img.size:
+            b=bytes(img.mem[i[3]-img.base:i[3]-img.base+0x40]).split(b'\xf2\x0f\x2c')[0]
+            if re.search(b'\xdf[\x7c\xbc\x7d]',b): il.ftol64.add(i[0])
     for x in il.L:
         if x['op']=='OPARG':
             y=x['s'][0].rsplit(':',1)[1]; z=x['d'][0].rsplit(':',1)[1]
