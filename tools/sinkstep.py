@@ -87,8 +87,9 @@ def sink(text, most=3, only=None, plain=False, calls=False):
         stay = [l for l in mid if ASSIGN.match(l).group(2) not in moved]
         go = [l for l in mid if ASSIGN.match(l).group(2) in moved]
         folded = ind + "%s = %s;" % (use.group(2), word.sub("(" + expr + ")", use.group(3)))
+        seen.subtract(_words(lines[i:j + 1]))
         lines[i:j + 1] = stay + [folded] + go
-        seen = None
+        seen.update(_words(stay + [folded] + go))
         changed = True
     i = 0
     if not changed:

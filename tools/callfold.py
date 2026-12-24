@@ -138,18 +138,26 @@ def _jumps(lines):
                for x in lines)
 
 
-def _dead_later(lines, j, t, jumps=None):
+def _indents(lines):
+    """Each line's indentation, None for an empty one."""
+    return [_indent(x) if x and x.strip() else None for x in lines]
+
+
+def _dead_later(lines, j, t, jumps=None, inds=None):
     """Structured code, no loop around statement j and no goto: control after j only moves down the text, so t's value
-    is dead after j when each later read of t has a write of t above it in its own block, after j. jumps: _jumps(lines), where the caller has it."""
+    is dead after j when each later read of t has a write of t above it in its own block, after j. jumps: _jumps(lines),
+    inds: _indents(lines) (a line gone since may still have its number), where the caller has them."""
     if _jumps(lines) if jumps is None else jumps:
         return False
-    lvl = _indent(lines[j])
+    inds = inds or _indents(lines)
+    lvl = inds[j]
     for q in range(j - 1, -1, -1):              # the blocks around j: none a loop
-        x = lines[q]
-        if x is None or not x.strip():
+        n = inds[q]
+        if n is None or n >= lvl:
             continue
-        if _indent(x) < lvl:
-            lvl = _indent(x)
+        x = lines[q]
+        if x is not None:
+            lvl = n
             if re.match(r"^\s*(?:do \{|while \(|for \(|\} while)", x):
                 return False
             if lvl <= 4 and re.match(r"^\S", x):  # the function's own brace
@@ -161,14 +169,15 @@ def _dead_later(lines, j, t, jumps=None):
         m = re.match(r"^\s*%s = (.*)$" % t, x)
         if m and not re.search(r"\b%s\b" % t, m.group(1)):
             continue
-        ind, ok = _indent(x), False             # a read: a write above it in its block, below j
+        ind, ok = inds[r], False             # a read: a write above it in its block, below j
         for q in range(r - 1, j, -1):
-            y = lines[q]
-            if y is None or not y.strip():
+            n = inds[q]
+            if n is None or n > ind or lines[q] is None:
                 continue
-            if _indent(y) < ind or (_indent(y) == ind and y.strip().startswith("}")):
+            y = lines[q]
+            if n < ind or y.strip().startswith("}"):
                 break
-            if _indent(y) == ind:
+            if t in y:
                 m = re.match(r"^\s*%s = (.*)$" % t, y)
                 if m and not re.search(r"\b%s\b" % t, m.group(1)):
                     ok = True
@@ -229,7 +238,7 @@ def fold(text):
         m = DECL.match(l)
         if m:
             decl[m.group(1)] = decl.get(m.group(1), []) + [k]
-    changed, jumps = True, None                   # (folding moves no goto)
+    changed, jumps = True, None                   # (folding moves no goto and no line)
     while changed:
         changed = False
         occ = collections.Counter(re.findall(r"\bt\d+\b", "\n".join(l or "" for l in lines)))
@@ -266,8 +275,8 @@ def fold(text):
                 continue
             only = occ.get(t) == 3 and not re.match(r"^%s%s = " % (ind, t), lines[j])
             if not only and jumps is None:
-                jumps = _jumps(lines)
-            if not only and not _dead_after(lines, j, ind, t) and not _dead_later(lines, j, t, jumps):
+                jumps, inds = _jumps(lines), _indents(lines)
+            if not only and not _dead_after(lines, j, ind, t) and not _dead_later(lines, j, t, jumps, inds):
                 continue
             cp = re.match(r"^%s(t\d+) = \(int\)\(%s\);$" % (ind, t), lines[j])
             if cp and len(decl.get(cp.group(1), [])) == 1:

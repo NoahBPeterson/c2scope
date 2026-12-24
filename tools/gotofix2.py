@@ -2628,7 +2628,8 @@ def cmp64(u, code):
             sets.setdefault(e[0], []).append(e[1])
     half = {}
     flat = lambda v: re.sub(r"\((?:unsigned )?int\)|[()\s]", "", v)
-    wide = {v for v in sets if len(sets[v]) == 1 and any(re.search(r"__int64 %s;" % v, d) for d in u.decls)}
+    long_ = [d for d in u.decls if "__int64 " in d]
+    wide = {v for v in sets if len(sets[v]) == 1 and any(re.search(r"__int64 %s;" % v, d) for d in long_)}
     for _k in range(4):
         for v, es in sets.items():
             if len(es) != 1 or v in half:
