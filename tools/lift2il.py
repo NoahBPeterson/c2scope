@@ -5681,7 +5681,8 @@ class Lifter:
                             elif thiscall:
                                 note = (note + " thiscall=1").strip()
                             elif args and not self.od_ret and (self.callee_pop(tgt.imm & 0xFFFFFFFF) == 4 * len(args)
-                                                               if tgt.type == X.X86_OP_IMM else bool(self.ret_pop)):
+                                                               if tgt.type == X.X86_OP_IMM else bool(self.ret_pop) or
+                                                               self.pop_of(k) == 4 * len(args)):      # (.. or as the import is known to)
                                 note = (note + " stdcall=1").strip()   # (it pops them, as this function's own ret does)
                             toks = []
                             for x in args:
