@@ -36,7 +36,7 @@ _t = ('struct il2c_vc0 { virtual void s0(); virtual void s1(); };\n\nint f(int a
       '    t2 = (int)(v_l4);\n    if (t2 != (int)0) {\n        ((il2c_vc0*)(t2))->s1();\n    }\n    return;\n}')
 _x = _rp.raised(_t, _ty.SimpleNamespace(ins=[])) or ""
 check("lift refptr: a pointer cleared before its object is released keeps the value it had",
-      ["il2c_rp0 rp1;" in _x, "t1 = (int)(rp1.p);" in _x, _x.count("->s1();")], [True, True, 3])
+      ["il2c_rp0 rp1;" in _x, "t1 = (int)(rp1.p);" in _x, _x.split("int f(")[-1].count("->s1();")], [True, True, 1])
 _t = ('int f(int a4)\n{\n    int v_l4;\n    int t1;\n    v_l4 = (int)((int)7);\n    ((il2c_vc0*)(a4))->s0((int)((int)&v_l4));\n'
       '    t1 = (int)((int)(a4));\n    ((il2c_vc1*)(t1))->s1();\n    return;\n}\n')
 _x = _rp.tail_calls(_t, _ty.SimpleNamespace(ins=_I("lea ecx, [esp + 4]", "mov eax, dword ptr [edx + 4]", "add esp, 8", "jmp eax")))

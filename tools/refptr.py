@@ -591,6 +591,14 @@ class Unit:
         return sorted({s - PAIRS for s in self.slots if type(s) is int and s >= PAIRS and s not in self.jumped}) + \
             sorted(k for k in self.rel if type(k) is str)
 
+    @staticmethod
+    def far(c, t):
+        """A copy of an object whose address is itself loaded or indexed: cl reads that object once and forgets the address.
+        One at a displacement from a variable is read by the copy itself, which lets the object assigned to go first in
+        the choice of registers."""
+        once = lambda v: v and len(re.findall(r"\b%s\b" % v.group(1), t)) == 3 and re.search(r"(?m)^ *%s = .*\*\(int\*\)" % v.group(1), t)
+        return any("*(int*)" in s or ")*" in s or once(re.match(r"\((t\d+)\)", s)) for s in re.findall(r"(?m) = \*\(%s\*\)\(\(char\*\)(.*);$" % c, t))
+
     def text(self):
         t = "\n".join(self.ls)
         for v in set(re.findall(r"(?m)^    (?:int|bool|float|unsigned char) (t\d+|v_l\d+|x\d+)(?:\[\d+\])?;$", t)):
@@ -619,8 +627,10 @@ class Unit:
                   "    __forceinline ~%s() { if (p) %s }\n"
                   "    __forceinline %s& operator=(int q) { if (q != p) { int old = p; if (q) %s p = q; "
                   "if (old) %s } return *this; }\n"
-                  "    __forceinline %s& operator=(const %s& o) { return *this = o.p; }\n"
-                  "};\n") % (c, c, c, call(k, "p"), c, c, call(k, "p"), c, call(l, "p"), c, call(k, "q"), call(l, "old"), c, c)
+                  "    __forceinline %s& operator=(const %s& o) { %s }\n"
+                  "};\n") % (c, c, c, call(k, "p"), c, c, call(k, "p"), c, call(l, "p"), c, call(k, "q"), call(l, "old"), c, c,
+                             "return *this = o.p;" if self.far(c, t) else
+                             "if (o.p != p) { int old = p; int q = o.p; if (q) %s p = q; if (old) %s } return *this;" % (call(k, "q"), call(l, "old")))
         if thr and self.n:
             t = nothrow(t)
         return d + t
