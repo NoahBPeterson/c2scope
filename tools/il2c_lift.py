@@ -89,6 +89,7 @@ SLOT_BITS = {(a, b) for a in ("__int64", "unsigned __int64", "double", "float") 
 
 
 class LiftEmitter(il2c.Emitter):
+    many = None
     signed_cc = os.environ.get("L2C_SIGNEDCC", "1") == "1"
 
     def __init__(self, il, params, ret, glob=None, calls=None):
@@ -619,6 +620,10 @@ class LiftEmitter(il2c.Emitter):
         srcs = [t for t in L["srcs"] if not re.match(r"^pas\d+", t)]
         tgt = strip_reg(srcs[0]).rsplit(":", 1)[0]
         mmem = re.match(r"^\[(t\d+|_this):1004(?:\+(\d+))?\]$", tgt)
+        if self.many is None:
+            self.many = _targets(getattr(self, "raw", None) or ())
+        for x in self.many:                                    # (loaded from more than one slot: the variable)
+            self.loads.pop(x, None)
         if mmem and L["notes"].get("thiscall") == "1" and mmem.group(1) in self.loads and not self.lang_c:
             # `call [eax+D]` with eax = [this]: a virtual call in real IL's form once the load reads `+0`
             vp = mmem.group(1)
@@ -1305,6 +1310,74 @@ def dup_calls(il, lf):
             out = out[:n] + [head] + copy + [out[n + 1].replace("s0=L" + lab.group(1), "s0=L" + new)] + \
                 out[n + 2:e + 1] + ["L " + new] + out[e + 1:]
     return out
+
+
+def _targets(il):
+    """{a callee's temporary: its definitions' lines} for those loaded from different slots on different ways to the call"""
+    called = {m.group(1) for l in il if " OPCALL " in l for m in [re.search(r"<- (t\d+):1004", l)] if m}
+    defs = collections.defaultdict(list)
+    for k, l in enumerate(il):
+        m = re.match(r"^I \S+ \S+ \S+ \S+ \| (t\d+):", l)
+        if m and m.group(1) in called:
+            defs[m.group(1)].append(k)
+    slot = lambda l: (re.search(r"<- \[[^\]+]+(?:\+(-?\d+))?\]:1004\s*$", l) or [None, l])[1]
+    return {t: ks for t, ks in defs.items() if len(ks) > 1 and len({slot(il[k]) for k in ks}) > 1}
+
+
+def split_calls(il):
+    """Two virtual calls whose ends c2 merged (`mov edx, [eax+52]; jmp L; .. mov edx, [eax+4]; L: call edx`): one call on
+    each way again. As one it is a call through a pointer, or taken for a call of the last slot loaded."""
+    if os.environ.get("L2C_SPLITCALLS", "1") != "1":
+        return il
+    for _ in range(8):
+        many = _targets(il)
+        hit = None
+        for c, l in enumerate(il):
+            m = re.search(r" OPCALL .*<- (t\d+):1004", l)
+            if not m or m.group(1) not in many:
+                continue
+            t, a = m.group(1), c - 1
+            while a >= 0 and il[a].startswith("I ") and not re.search(r" OP(?:GOTO|BRANCH|CALL|RET|SWITCH|EH\w*) ", il[a]):
+                a -= 1
+            if a < 1 or not il[a].startswith("L ") or c - a > 12 or c + 1 >= len(il):
+                continue
+            lab = "L" + il[a].split()[1]
+            refs = [k for k, x in enumerate(il) if re.search(r"\b%s\b" % lab, x)]
+            falls = not re.search(r" OP(?:GOTO|RET|SWITCH) ", il[a - 1])
+            if not refs or len(refs) > 3 or not all(re.match(r"^I \S+ OPGOTO .*; s0=%s\s*$" % lab, il[k]) for k in refs):
+                continue
+
+            def sets(k):                                       # the way's own block loads the slot
+                while k >= 0 and il[k].startswith("I ") and not re.search(r" OP(?:GOTO|BRANCH|RET|SWITCH) ", il[k]):
+                    if k in many[t]:
+                        return k + 1
+                    k -= 1
+                return 0
+            if all(sets(k - 1) for k in refs) and (not falls or sets(a - 1)):
+                hit = a, c, refs, falls, t, {k: sets(k - 1) - 1 for k in refs}
+                break
+        if not hit:
+            return il
+        a, c, refs, falls, t, at = hit
+        seg, out = il[a + 1:c + 1], list(il)
+        nxt = il[c + 1].split()[1]
+        have = {x.split()[1] for x in il if x.startswith("L ")}
+        if not il[c + 1].startswith("L ") and nxt in have:
+            return il
+        inside = {m.group(1) for x in seg for m in re.finditer(r"\b(t\d+):", x.split("<-")[0])}
+        own = {x for x in inside if not any(re.search(r"\b%s\b" % x, l) for k, l in enumerate(il) if not a < k <= c)}
+        top = max(int(x) for l in il for x in re.findall(r"\bt(\d+)\b", l))
+        if not il[c + 1].startswith("L "):
+            out[c] += "\0L " + nxt
+        for q, k in enumerate(refs if falls else refs[1:]):
+            names = {x: "t%d" % (top + 1 + j + q * len(own)) for j, x in enumerate(sorted(own))}
+            if len([1 for l in il if re.search(r"\b%s\b" % t, l)]) == len(many[t]) + 1:     # (a target of its own)
+                names[t] = "t%d" % (top + 1 + len(refs) * len(own) + q)
+                out[at[k]] = re.sub(r"\b%s\b" % t, names[t], out[at[k]])
+            copy = [re.sub(r"\bt\d+\b", lambda m: names.get(m.group(0), m.group(0)), x) for x in seg]
+            out[k] = "\0".join(copy + [re.sub(r"s0=L\w+", "s0=L" + nxt, il[k])])
+        il = [y for x in out for y in x.split("\0")]
+    return il
 
 
 def zero_blocks(il, lf):
@@ -6610,6 +6683,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         il = select_add(il)
         if os.environ.get("L2C_ZEROBLOCK", "1") == "1":
             il = zero_blocks(il, lf)
+        il = split_calls(il)
     this = any(re.search(r"\b_this:", l) for l in il)
     nargs = max([(o - 4) // 4 + 1 for o in lf.args_read] + [lf.ret_pop // 4])
     params = ["a%d" % (4 + 4 * k) for k in range(nargs)]
