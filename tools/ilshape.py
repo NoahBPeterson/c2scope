@@ -182,9 +182,9 @@ def floatparens(text, fl, dl=()):
     00c88870, `x * x + y * y + z * z` against `((((x * x)) + ((y * y))))`), so only the pairs the order of operations
     needs stay, as a source has them."""
     out, fl, dl = [], frozenset(fl), frozenset(dl)
-    names = fl | dl
+    named = re.compile("|".join(sorted(re.escape(v) for v in fl | dl)) or r"(?!)").search
     for line in text.split("\n"):
-        if "(" in line and ("float" in line or "double" in line or "." in line or any(v in line for v in names)):
+        if "(" in line and ("float" in line or "double" in line or "." in line or named(line)):
             try:
                 line = _parens_line(line, fl, dl)
             except Exception:

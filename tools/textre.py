@@ -18,11 +18,11 @@ try:
 except ImportError:                                # (Python 3.10 and older)
     import sre_parse as _sp
 
-KEEP = 40000                                       # patterns kept per function before the table starts again
+KEEP = 10000                                       # patterns kept per function before the table starts again
 _SEARCH, _MATCH, _FULL, _FINDALL, _FINDITER, _SUB, _SUBN, _ESC = [{} for _ in range(8)]
 _WORD = _re.compile(r"\\b([A-Za-z_]\w*)\\b", _re.A)
-if getattr(_re, "_MAXCACHE", KEEP) < 20000:        # (for re.compile, and the modules that use re itself)
-    _re._MAXCACHE = 20000
+if getattr(_re, "_MAXCACHE", KEEP) < 10000:        # (for re.compile, and the modules that use re itself)
+    _re._MAXCACHE = 10000
 
 M = MULTILINE = _re.M
 S = DOTALL = _re.S

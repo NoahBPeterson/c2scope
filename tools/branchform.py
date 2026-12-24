@@ -533,9 +533,36 @@ _NAME = re.compile(r"\b(?:t\d+|a\d+)\b")
 _DEF = re.compile(r"^(t\d+|a\d+) = (.*);$")
 
 
+class _Bits(dict):
+    """name -> its bit in a set of names."""
+    def __missing__(self, name):
+        b = self[name] = 1 << len(self)
+        return b
+
+
+class _After(dict):
+    """{id(node): the names live after it, as bits}: `v in after[id(n)]` as with sets."""
+    def __init__(self, bits):
+        self.bits = bits
+
+    def __getitem__(self, k):
+        return _Names(self.bits, dict.__getitem__(self, k))
+
+    def get(self, k, other=None):
+        return self[k] if k in self else other
+
+
+class _Names:
+    def __init__(self, bits, n):
+        self.bits, self.n = bits, n
+
+    def __contains__(self, name):
+        return name in self.bits and bool(self.n & self.bits[name])
+
+
 @textmemo.memo
 def _uses(x):
-    return frozenset(_NAME.findall(x or ""))
+    return tuple(set(_NAME.findall(x or "")))
 
 
 @textmemo.memo
@@ -552,7 +579,16 @@ def definitions(u):
 
 def liveness(u):
     """{id(statement or loop or if): variables live after it} and the same before it, over the tree."""
-    after, uses = {}, _uses
+    bits, used, live_ = _Bits(), {}, {}
+
+    def uses(x):
+        n = used.get(x)
+        if n is None:
+            n = 0
+            for v in _uses(x):
+                n |= bits[v]
+            used[x] = n
+        return n
 
     def seq(lst, out, brk, cont):
         k = len(lst)
@@ -564,11 +600,12 @@ def liveness(u):
 
     def node(n, out, brk, cont, lst, k):
         kd = n.kind
-        after[id(n)] = after.get(id(n), frozenset()) | out
+        q = id(n)
+        live_[q] = live_.get(q, 0) | out
         if kd == "stmt":
             d = _def(n.text)
             if d:
-                return (out - {d[0]}) | uses(d[1])
+                return out & ~bits[d[0]] | uses(d[1])
             return out | uses(n.text)
         if kd == "ret":
             return uses(n.text)
@@ -589,7 +626,7 @@ def liveness(u):
                     top = seq(n.body, bottom, out, bottom)
                 else:
                     top = seq(n.body, head, out, head) | out | c
-                if top <= head:
+                if not top & ~head:
                     return top if kd == "do" else head
                 head = head | top
         if kd == "switch":
@@ -604,7 +641,9 @@ def liveness(u):
         for _role, sub in children(n):
             r = r | seq(sub, out | r, brk, cont)
         return r | uses(n.text)
-    seq(u.body, frozenset(), frozenset(), frozenset())
+    seq(u.body, 0, 0, 0)
+    after = _After(bits)
+    after.update(live_)
     return after, definitions(u)
 
 

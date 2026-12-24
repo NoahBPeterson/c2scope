@@ -79,6 +79,8 @@ def has_ctl(lines):
 
 
 class Scopes:
+    _of = _text = _defs = None
+
     def __init__(self, lf, em, va, params, typed, head, body, helpers, force_guard=False):
         self.force_guard = force_guard
         self.lf, self.em, self.va, self.params, self.typed = lf, em, va, list(params), list(typed)
@@ -165,10 +167,18 @@ class Scopes:
 
     # ---- temporaries
     def text(self):
-        return "\n".join(self.lines)
+        if self._of is not self.lines:             # (self.lines is replaced, never changed)
+            self._of, self._text, self._defs = self.lines, "\n".join(self.lines), None
+        return self._text
 
     def defs_of(self, t):
-        return re.findall(r"(?m)^\s+%s = (.*);$" % re.escape(t), self.text())
+        """What t is set to, each time."""
+        tx = self.text()
+        if self._defs is None:
+            self._defs = {}
+            for v, e in re.findall(r"(?m)^\s+(\w+) = (.*);$", tx):
+                self._defs.setdefault(v, []).append(e)
+        return list(self._defs.get(t, ()))
 
     def zero(self, e):
         """Is this expression the constant 0 (a zeroed register)?"""
@@ -363,7 +373,7 @@ class Scopes:
         if depth > 8 or t in seen:
             return None
         tx = self.text()
-        for n in sl:
+        for n in sl if ") = (int)(%s);" % t in tx or " = (int)(%s);" % t in tx else ():
             if re.search(r"(?m)^\s+(?:%s|\(\*\(int\*\)&%s\[0\]\)) = \(int\)\(%s\);$" % (n, n, t), tx):
                 return n if not self.ddim[n] else "(*(int*)&%s[0])" % n
             m = re.search(r"(?m)^\s+(\(\*\(int\*\)&%s\[\d+\]\)) = \(int\)\(%s\);$" % (n, t), tx)
