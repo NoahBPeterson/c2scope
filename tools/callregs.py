@@ -195,21 +195,54 @@ def _effects_of(img, i):
     return R, W
 
 
+def once(name, meanwhile):
+    """f(img, va) asked once per function. A cycle of calls that comes back to a function still being asked gets `meanwhile`,
+    and what rests on that is not kept (it would be the answer of whoever asked first, another one in another order)."""
+    def deco(f):
+        def g(img, va):
+            st = img.__dict__.setdefault(name, {"done": {}, "busy": {}, "low": 99})
+            done, busy = st["done"], st["busy"]
+            if va in done:
+                return done[va]
+            if va in busy or len(busy) > 8:
+                st["low"] = min(st["low"], busy.get(va, -1))
+                return meanwhile
+            busy[va] = at = len(busy)
+            before, st["low"] = st["low"], 99
+            try:
+                got = f(img, va)
+            finally:
+                del busy[va]
+                low, st["low"] = st["low"], min(before, st["low"] if st["low"] < at else 99)
+            if low >= at:
+                done[va] = got
+            return got
+        g.__doc__ = f.__doc__
+        return g
+    return deco
+
+
 def entry_reads(img, va, deep=4):
-    cache = img.__dict__.setdefault("_entry_reads", {})
-    if va in cache:
+    return _entry_reads(img, va, deep)[0]
+
+
+def _entry_reads(img, va, deep):
+    """-> (the registers, how many calls deep that had to look: ALL when it was cut off). An answer is kept for the depths it
+    holds at, so that it does not depend on what was asked before."""
+    cache, ALL = img.__dict__.setdefault("_entry_reads", {}), 99
+    if va in cache and cache[va][1] <= deep:
         return cache[va]
     if (va, deep) in cache:
         return cache[va, deep]
-    cache[va] = frozenset()                                   # (a recursive call adds nothing)
     try:
         code, _whole = body(img, va)
     except Exception:
+        cache[va] = frozenset(), 0
         return cache[va]
     popped = _saves(img, code)
     pushed = _ecx_passed(code, va)
     gen, kill = {}, {}
-    cut = False
+    far_ = 0
     for a, (i, _nx, far) in code.items():
         R, W = _effects(img, i, popped)
         if a in pushed:
@@ -218,11 +251,9 @@ def entry_reads(img, va, deep=4):
         if i.mnemonic == "call":
             W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
             t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
-        if t is not None:
-            if deep:
-                R = R | {(r, "l") for r in entry_reads(img, t, deep - 1)}
-            else:
-                cut = True
+        if t is not None and t != va:                         # (a recursive call adds nothing)
+            sub, n = _entry_reads(img, t, deep - 1) if deep else ((), ALL)
+            R, far_ = R | {(r, "l") for r in sub}, max(far_, min(n + 1, ALL))
         gen[a], kill[a] = R, W
     live = {a: set(g) for a, g in gen.items()}
     order, changed = sorted(code, reverse=True), True
@@ -235,12 +266,9 @@ def entry_reads(img, va, deep=4):
             if new != live[a]:
                 live[a], changed = new, True
     got = frozenset(r for r, _h in live.get(va, ()))
-    if cut and not got:
-        del cache[va]                                         # (asked from nearer it may say more)
-        cache[va, deep] = got
-        return got
-    cache[va] = got
-    return got
+    key = va if far_ < ALL else (va, deep)
+    cache[key] = got, far_
+    return cache[key]
 
 
 def _ends(img, va):
@@ -304,11 +332,8 @@ def _target(i):
     return i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
 
 
+@once("_sets_edx", None)                                      # (a function that calls itself: as its other paths say)
 def sets_edx(img, va):
-    cache = img.__dict__.setdefault("_sets_edx", {})
-    if va in cache:
-        return cache[va]
-    cache[va] = None                                          # (a function that calls itself: as its other paths say)
     E = _ends(img, va)
     least = True
     if not E or not E[0] or any("entry" in s for ends in E[0].values() for s in ends):
@@ -323,7 +348,6 @@ def sets_edx(img, va):
                 least = False if got is False else least if got else None
                 if least is False:
                     break
-    cache[va] = least
     return least
 
 
@@ -366,26 +390,42 @@ def edx_for_return(img, va):
     return "passed" if ends and all(x == d and all(a != "entry" and passed(a) for a in d) for x, d in ends.values()) else None
 
 
+@once("_returns64", False)
 def returns64(img, va):
-    cache = img.__dict__.setdefault("_returns64", {})
-    if va not in cache:
-        cache[va] = False                                     # (recursion)
-        s = sets_edx(img, va)
-        if s is False:
-            return False
-        got = s and edx_for_return(img, va)
-        if got == "passed":                                   # (or it calls a function whose result it does not want)
-            import callers
-            got = callers.returns(img, va) not in ("void", "byte")
-        cache[va] = bool(got) or edx_wanted(img, va)
-    return cache[va]
+    s = sets_edx(img, va)
+    if s is False:
+        return False
+    got = s and edx_for_return(img, va)
+    if got == "passed":                                       # (or it calls a function whose result it does not want)
+        import callers
+        got = callers.returns(img, va) not in ("void", "byte")
+    return bool(got) or edx_wanted(img, va)
 
 
 def writes(img, va, r, deep=12):
+    """Does the function at va, or one it calls, write r? None: cannot tell (a call through a pointer, or too deep)"""
     cache = img.__dict__.setdefault("_writes", {})
+    if (va, r) not in cache:
+        seen, level, got = {va}, [va], False
+        while level and got is not True:
+            here = [_writes(img, a, r) for a in level]
+            got = True if any(g for g, _s in here) else None if any(g is None for g, _s in here) else got
+            level = [t for t in dict.fromkeys(t for _g, s in here for t in s) if t not in seen]
+            seen.update(level)
+            deep -= 1
+            if level and deep < 0 and got is False:
+                got = None
+            if deep < 0:
+                break
+        cache[va, r] = got
+    return cache[va, r]
+
+
+def _writes(img, va, r):
+    """(does the code at va itself write r, the functions it calls)"""
+    cache = img.__dict__.setdefault("_writes_own", {})
     if (va, r) in cache:
         return cache[va, r]
-    cache[va, r] = False                                      # (a recursive call adds nothing)
     try:
         code, whole = body(img, va, 0x2000, 3000)
     except Exception:
@@ -407,15 +447,8 @@ def writes(img, va, r, deep=12):
         elif not kept and i.mnemonic != "push" and any(x == r for x, _h in _effects(img, i, ())[1]):
             got = True
             break
-    if not got:
-        for t in subs:
-            w = writes(img, t, r, deep - 1) if deep else None
-            if w:
-                got = True
-                break
-            got = None if w is None else got
-    cache[va, r] = got
-    return got
+    cache[va, r] = got, subs
+    return cache[va, r]
 
 
 def sites(img, va):

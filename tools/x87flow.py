@@ -301,15 +301,16 @@ def import_result(img, slot):
     return n in FLOATFN
 
 
-def wide_result(img, va, deep=6):
+def wide_result(img, va):
     """Does the function at va return more than a float holds? True when a way to a ret ends in an x87 calculation or a
     double's load: cl 14.00 and later round a float function's result (`fstp dword; fld dword`) unless /fp:fast is given.
     (An int's load is not rounded either way.)"""
+    import callregs
+    return hasattr(img, "insns") and callregs.once("_x87wide", False)(_wide_result)(img, va)
+
+
+def _wide_result(img, va):
     import callregs, crtfp
-    cache = img.__dict__.setdefault("_x87wide", {})
-    if va in cache or not hasattr(img, "insns"):
-        return cache.get(va, False)
-    cache[va] = False                                        # (recursion)
     code, _whole = callregs.body(img, va)
     pre = {}
     for a, (_i, nx, _far) in code.items():
@@ -317,7 +318,7 @@ def wide_result(img, va, deep=6):
             pre.setdefault(n, []).append(a)
 
     def callee(t):
-        return bool(crtfp.match(img, t)) or deep > 0 and wide_result(img, t, deep - 1)
+        return bool(crtfp.match(img, t)) or wide_result(img, t)
     todo, seen, got = [a for a, (i, nx, far) in code.items() if i.mnemonic == "ret" or far is not None], set(), False
     while todo and not got:
         a = todo.pop()
@@ -334,5 +335,4 @@ def wide_result(img, va, deep=6):
                 m in ("fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr", "fsqrt", "fsin", "fcos", "fpatan", "fyl2x")
             continue
         todo += pre.get(a, ())
-    cache[va] = got
     return got
