@@ -13,7 +13,8 @@ A fingerprint is the stub's first 6 instructions and the first 14 of each routin
 one stub (`cmp [__sse2_available], 0; je ..`), and asin / acos differ only by an fxch: `x87` is what tells them apart
 (the x87 routine behind the stub). A helper that two entries fit is named by neither.
 """
-import json, os, re, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)

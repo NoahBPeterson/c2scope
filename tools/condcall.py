@@ -12,7 +12,7 @@ A result kept in a variable and compared is `cmp al, bl` when cl holds 0 in a re
 loads, so the loads still run before every other reader. The writer's text in, the rewritten text out (unchanged when
 nothing applies).
 """
-import re
+import textre as re
 
 ASSIGN = re.compile(r"^(\s+)(t\d+) = (\(int\)|\(unsigned char\)|\(bool\))?(.*);$")
 LOAD = re.compile(r"^(\s+)(t\d+) = \(int\)\(\(int\)\(([^()]*(?:\([^()]*\)[^()]*)*)\)\);$")

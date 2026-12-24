@@ -18,7 +18,9 @@ The pipeline (docs/c2/lift2il.md):
 Globals and callees are named by address (`?g_<va>@@3HA`, `?FUN_<va>@@YAXXZ`): token class F, as real IL's named
 globals are. Types: 1004 for registers; memory by operand size (1 -> 2001, 2 -> 2002, 4 -> 1004, 8 -> 1008).
 """
-import argparse, collections, itertools, json, os, re, sys, types
+import argparse, collections, itertools, json, os, sys, types
+import textmemo
+import textre as re
 from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -9315,6 +9317,9 @@ class Lifter:
         return esp, ebp                             # `and esp, -8`: no change to the offsets
 
 
+LIFT = 1000                       # textmemo.work: a lift, per instruction
+
+
 def run_checked(img, va, size, mask=None, partial=False, od=False):
     """(a Lifter after run(), its IL). The plain walk, unless what it assumed of the stack contradicts itself
     (flow_bad: two depths at one join, a return with bytes left, a callee that pops another count, an argument slot
@@ -9328,6 +9333,7 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if rv:
             lf.returns_value = True
         il = lf.run()
+        textmemo.work(LIFT * len(lf.ins))
         if lf.fpu_back:                         # an x87 value a jump back changes (fpu_branch): again, a variable
             more = {a: {**force.get(a, {}), **{j: F8 if F8 in (t, force.get(a, {}).get(j)) else t for j, t in s_.items()}}
                     for a, s_ in lf.fpu_back.items()}

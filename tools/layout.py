@@ -3,7 +3,7 @@
 cl lays an if out as it is written: `if (c) { A } B` jumps past A when c fails. So a lifted unit's conditions, in order,
 give the original's conditional jumps with the opposite sense; where one has the same sense the arms stand the other
 way round (Spore 0094d3c0: `if (h == -1) { .. return false; } return true;`)."""
-import re
+import textre as re
 import degoto, joinret
 from degoto import N
 

@@ -1,5 +1,5 @@
 """swaps.py: two containers swapped: their fields exchanged through references, their allocators compared."""
-import re
+import textre as re
 
 
 A=re.compile(r'^( +)(t\d+) = \(int\)\((\*\(int\*\)\(\(char\*\)(\(.*?\))(?: \+ \d+)?\))\);$')

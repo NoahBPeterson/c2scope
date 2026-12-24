@@ -23,7 +23,8 @@ Every rewrite keeps what the function computes: statements move only past statem
 nor read what they write (no call is crossed by a memory access; two memory accesses, one a store, only at disjoint
 offsets of the same base), and a load is repeated or delayed only over code that stores nothing.
 """
-import argparse, collections, itertools, json, os, re, struct, sys, seqmatch
+import argparse, collections, itertools, json, os, struct, sys, seqmatch
+import textre as re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)

@@ -6,7 +6,7 @@ run, so a load in the test is one expression until then, and from the rotated fo
 guard's (Spore 00ef7c00). whiles(text) puts the guard back where the two tests are the same, the statements in front
 of the guard that the loop's end repeats (`S; if (c) do { B; S } while (c)`) inside the condition.
 """
-import re
+import textre as re
 
 IF = re.compile(r"^(\s+)if \((.*)\) \{$")
 DEF = re.compile(r"^\s+(t\d+) = (.+);$")

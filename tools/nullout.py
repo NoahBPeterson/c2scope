@@ -11,7 +11,7 @@ block that only one jump reaches is moved. The lift of that code has the use ins
 cl given the first keeps `x = 0` in line (Spore 00ada110, 005c70d0). arms(text, n) makes the change for the arms that
 the code has out of line.
 """
-import re
+import textre as re
 import degoto
 from degoto import N
 

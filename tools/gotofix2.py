@@ -13,7 +13,8 @@ od_variants: /Od. cl keeps every jump and every temporary there, so the machine 
   foldt      a temporary the code has no slot for              its expression where it is used (004f7a70)
   fieldrun   neighbours copied one after another               one structure copied (004f7a70)
 """
-import os, re
+import os
+import textre as re
 import degoto
 from degoto import N, negate, walk_nodes, children
 from branchform import Unit
@@ -175,7 +176,12 @@ def boolfield(text, code):
 
 
 def _reads(lst, t):
-    return sum(len(re.findall(r"\b%s\b" % t, x or "")) for _l, _i, n, _p in walk_nodes(lst) for x in (n.text, n.cond))
+    find, c = re.compile(r"\b%s\b" % t).findall, 0
+    for _l, _i, n, _p in walk_nodes(lst):
+        for x in (n.text, n.cond):
+            if x and t in x:
+                c += len(find(x))
+    return c
 
 
 def _arm_set(lst):
@@ -2622,7 +2628,8 @@ def cmp64(u, code):
             sets.setdefault(e[0], []).append(e[1])
     half = {}
     flat = lambda v: re.sub(r"\((?:unsigned )?int\)|[()\s]", "", v)
-    wide = {v for v in sets if len(sets[v]) == 1 and any(re.search(r"__int64 %s;" % v, d) for d in u.decls)}
+    long_ = [d for d in u.decls if "__int64 " in d]
+    wide = {v for v in sets if len(sets[v]) == 1 and any(re.search(r"__int64 %s;" % v, d) for d in long_)}
     for _k in range(4):
         for v, es in sets.items():
             if len(es) != 1 or v in half:

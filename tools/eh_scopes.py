@@ -12,7 +12,7 @@ is not recovered: only code, order and scope.
     scopes(lf, em, va, params, typed, head, body) -> the C++ unit (raises Unsupported)
 """
 import os
-import re
+import textre as re
 
 TOK = re.compile(r"\bt\d+\b")
 DECL = re.compile(r"^    ((?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128[id]?|__m64)\*?) "
@@ -35,10 +35,11 @@ def units(lines):
     """Statements of one block: each a list of raw lines, the nested ones under the line that opens them."""
     if not lines:
         return []
-    d = min(ind(l) for l in lines)
+    at = [len(l) - len(l.lstrip(" ")) for l in lines]
+    d = min(at)
     out = []
-    for l in lines:
-        if out and (ind(l) > d or l.strip().startswith("}")):
+    for i, l in zip(at, lines):
+        if out and (i > d or l.strip().startswith("}")):
             out[-1].append(l)
         else:
             out.append([l])
@@ -48,8 +49,10 @@ def units(lines):
 def segments(u):
     """A compound statement's own lines and its nested blocks, in order: [("line", l) | ("block", lines)]."""
     d, out = ind(u[0]), []
+    if len(u) == 1:
+        return [("line", u[0])]
     for l in u:
-        if ind(l) == d:
+        if len(l) - len(l.lstrip(" ")) == d:
             out.append(("line", l))
         elif out and out[-1][0] == "block":
             out[-1][1].append(l)
@@ -76,6 +79,8 @@ def has_ctl(lines):
 
 
 class Scopes:
+    _of = _text = _defs = None
+
     def __init__(self, lf, em, va, params, typed, head, body, helpers, force_guard=False):
         self.force_guard = force_guard
         self.lf, self.em, self.va, self.params, self.typed = lf, em, va, list(params), list(typed)
@@ -162,10 +167,18 @@ class Scopes:
 
     # ---- temporaries
     def text(self):
-        return "\n".join(self.lines)
+        if self._of is not self.lines:             # (self.lines is replaced, never changed)
+            self._of, self._text, self._defs = self.lines, "\n".join(self.lines), None
+        return self._text
 
     def defs_of(self, t):
-        return re.findall(r"(?m)^\s+%s = (.*);$" % re.escape(t), self.text())
+        """What t is set to, each time."""
+        tx = self.text()
+        if self._defs is None:
+            self._defs = {}
+            for v, e in re.findall(r"(?m)^\s+(\w+) = (.*);$", tx):
+                self._defs.setdefault(v, []).append(e)
+        return list(self._defs.get(t, ()))
 
     def zero(self, e):
         """Is this expression the constant 0 (a zeroed register)?"""
@@ -360,7 +373,7 @@ class Scopes:
         if depth > 8 or t in seen:
             return None
         tx = self.text()
-        for n in sl:
+        for n in sl if ") = (int)(%s);" % t in tx or " = (int)(%s);" % t in tx else ():
             if re.search(r"(?m)^\s+(?:%s|\(\*\(int\*\)&%s\[0\]\)) = \(int\)\(%s\);$" % (n, n, t), tx):
                 return n if not self.ddim[n] else "(*(int*)&%s[0])" % n
             m = re.search(r"(?m)^\s+(\(\*\(int\*\)&%s\[\d+\]\)) = \(int\)\(%s\);$" % (n, t), tx)

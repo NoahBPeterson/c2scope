@@ -192,6 +192,25 @@ Measured: no line on the 153 stock drafts whose types are right (110 Spore and 4
 on 118 other Fallout 4 near misses (their types are not proven); a line for each of 12 deliberate changes (a cast to char, an unsigned, `signed char` or `unsigned
 short` member; 13.10, 14.00, 17.00 x64). Asked for by the Mount & Blade decompilation.
 
+### 3.2 Return type (`note: return type: ...`, x86, with `--image`)
+
+A draft that returns a value where the original returns nothing (or the reverse) keeps eax busy up to every `ret`: other
+registers, another block order, other slots, and no class names the cause. With `--image` the original's callers do
+(tools/rettype.py, also a command of its own):
+
+- the draft returns a value, some direct call drops eax and none reads it: **try void**. No note when the original writes
+  eax before a `ret` and nothing reads it (`xor al, al`; `mov eax, esi`): the optimizer would have dropped that write in a
+  void function. The `add eax, ebx` left over from an address folded into the accesses beside it does not count.
+- the draft is void and a caller reads eax, or eax is written only to be returned: **does it return a value?**
+
+Constructors, floats and classes returned by value are not judged. Calls through pointers are not seen, and the draft's
+name must be decorated (an object or a /FAsc listing). M&B 0x51d7c0 (`NavData::walk`): 15 instructions off as `int*`,
+byte-exact as `void`. Asked for by the Mount & Blade decompilation, whose voidscan.py it follows.
+
+Measured on byte-exact functions, where every note is a false one: `try void` on 35 of 743 (M&B) and 39 of 1,106 (Spore)
+functions that return a value and have a direct caller; the void note on 9 of 1,452 and 30 of 4,061. Mostly functions
+whose result their few callers ignore. So it is one compile to try, not a verdict.
+
 ## 4. Validation (2026-12-20, again 2026-12-21)
 
 2026-12-21, after the changes from Mount & Blade's report (`before` is the tool of 2026-12-20 on the same rows):

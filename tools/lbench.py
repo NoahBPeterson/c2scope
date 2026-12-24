@@ -351,11 +351,15 @@ def _lift_init(head, rows, lift2il, timeout, corpus_path_):
     def _alarm(_sig, _frm):
         raise EmitTimeout()
     signal.signal(signal.SIGALRM, _alarm)
+    signal.signal(signal.SIGPROF, _alarm)
     w8_emit.MASKS = {int(r["va"], 16): corpusmod.unpack(r["mask"]) for r in rows}
     eimg = w8_emit.Image(head["image"])
     if lift2il and os.environ.get("L2C_INLINE") == "1":   # opt-in: measured no gain (lift2il.md)
         import il2c_lift                          # the project's byte-exact leaf callees, re-inlined where the
         il2c_lift.INLINE_DB = il2c_lift.inline_db_for(corpusmod.Corpus(corpus_path_), eimg)   # original inlined them
+    if lift2il:
+        import il2c_lift
+        il2c_lift.FIRST[0] = os.environ.get("L2C_FIRST") == "1"      # (_staged: nothing after the first answer)
     _LIFT.update(eimg=eimg, lift2il=lift2il, timeout=timeout)
     if lift2il and os.environ.get("L2C_AUDIT"):   # what the lifter hides, recorded per function (liftaudit.py)
         import liftaudit
@@ -370,7 +374,8 @@ def _lift_row(r):
     if _LIFT["lift2il"]:
         import il2c_lift
         il2c_lift._SOFAR[0] = None
-    signal.alarm(_LIFT["timeout"])                # one function's lifting may not stall the run (2026-11-25: a quadratic pass)
+    signal.setitimer(signal.ITIMER_PROF, _LIFT["timeout"])       # (its own CPU time: a busy machine cuts nothing off)
+    signal.alarm(10 * _LIFT["timeout"])           # one function's lifting may not stall the run (2026-11-25: a quadratic pass)
     try:
         if _LIFT["lift2il"]:                      # bytes -> full IL at Lower's entry (lift2il) -> C++ (il2c)
             import il2c_lift
@@ -392,6 +397,7 @@ def _lift_row(r):
             st = "FRAGMENT"                       # an unwind funclet: no function, cl emits it with its parent
         return dict(status=st, err="%s: %s" % (type(e).__name__, str(e)[:120])), None, None
     finally:
+        signal.setitimer(signal.ITIMER_PROF, 0)
         signal.alarm(0)
         if os.environ.get("L2C_AUDIT") and _LIFT["lift2il"]:
             import liftaudit
@@ -401,6 +407,11 @@ def _lift_row(r):
 
 _BUILD = {}
 VARIANT_BUDGET = float(os.environ.get("L2C_VARIANT_BUDGET", "60"))   # seconds of variants per row
+
+
+def _first_only():
+    """Is only the first answer lifted and compiled (L2C_FIRST: _staged)?"""
+    return os.environ.get("L2C_FIRST") == "1"
 
 
 def _ranked(vs):
@@ -424,7 +435,7 @@ def _build_row(w):
     """_build_row1, a failure of which is its row's result and not the run's end."""
     try:
         got = _build_row1(w)
-        return _search_row(w, *got) if os.environ.get("L2C_SEARCH", "0") != "0" else got
+        return _search_row(w, *got) if os.environ.get("L2C_SEARCH", "0") != "0" and not _first_only() else got
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -458,7 +469,7 @@ def _build_row1(w):
     if obj is None:
         clerr.append([vs[0][0], first["err"][-140:]])
     early = float(os.environ.get("L2C_EARLY_INS", "0"))   # first form this far off (% of instructions aligned): stop
-    if os.environ.get("L2C_MATRIX") != "1" and first.get("status") != "MATCH" and \
+    if os.environ.get("L2C_MATRIX") != "1" and first.get("status") != "MATCH" and not _first_only() and \
             not (first.get("status") == "DIFF" and (first.get("ins") or 0) < early):
         for vname, text in _ranked(vs[1:]):
             if time.time() - t0 > VARIANT_BUDGET:
@@ -482,7 +493,7 @@ def _build_row1(w):
                 best = (sc, vname, text)
             if sc["status"] == "MATCH":
                 break
-    if best[0].get("status") != "MATCH" and tried and float(os.environ.get("L2C_SECOND", "40")) > 0 and \
+    if best[0].get("status") != "MATCH" and tried and not _first_only() and float(os.environ.get("L2C_SECOND", "40")) > 0 and \
             "/Od" not in fl.split() and r["size"] <= 4000:
         import second                             # the readings on the closest versions (second.py)
 
@@ -625,6 +636,27 @@ def _watched(it, work, limit=600):
 
 
 def run_group(a, corp, rows, outdir):
+    """_run_group, the lifter's rows in two goes: every row's first answer (il2c_lift.FIRST writes little more than that
+    one), then all versions of the rows it does not match. Only the first go where no more is wanted
+    (L2C_VARIANT_BUDGET=0 L2C_SECOND=0). A row gets the status it gets in one go; a matched one's `nvariants` counts what
+    was written. L2C_STAGED=0: one go."""
+    if getattr(a, "task", "lift") != "lift2il" or os.environ.get("L2C_STAGED", "1") != "1" or any(
+            os.environ.get(x) for x in ("L2C_FIRST", "L2C_MATRIX", "L2C_AUDIT", "L2C_VARIANT_RANK")):
+        return _run_group(a, corp, rows, outdir)
+    search = str(getattr(a, "search", 0) or os.environ.get("L2C_SEARCH", "0")) != "0"
+    os.environ["L2C_FIRST"] = "1"
+    try:
+        out = _run_group(a, corp, rows, outdir)
+    finally:
+        os.environ.pop("L2C_FIRST")
+    if VARIANT_BUDGET == 0 and float(os.environ.get("L2C_SECOND", "40")) == 0 and not search:
+        return out
+    left = [r for r, x in zip(rows, out) if x.get("status") != "MATCH"]
+    more = {x["va"]: x for x in _run_group(a, corp, left, outdir)} if left else {}
+    return [more.get(x["va"], x) for x in out]
+
+
+def _run_group(a, corp, rows, outdir):
     if getattr(a, "task", "lift") == "src":
         return run_src(a, corp, rows, outdir)
     if getattr(a, "task", "lift") == "il2c":
@@ -775,7 +807,7 @@ def emitter_state():
     is not comparable with anything (2026-11-25: band1c measured a rule that was reverted before its commit)."""
     files = ["tools/nearmiss.py", "tools/w8_emit.py", "tools/lift2il.py", "tools/il2c_lift.py", "tools/il2c_od.py", "tools/il2c.py", "tools/w8_diff.py",
              "tools/w8_score.py", "tools/degoto.py", "tools/branchform.py", "tools/structfix.py", "tools/argref.py", "tools/second.py", "tools/regfix2.py", "tools/schedfix2.py", "tools/firstpick.py", "tools/structfix2.py", "tools/regcallee.py",
-             "tools/nullout.py", "tools/c89.py", "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py"]
+             "tools/nullout.py", "tools/c89.py", "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py", "tools/textmemo.py", "tools/textre.py"]
     head = subprocess.run(["git", "log", "-1", "--format=%h", "--"] + files, cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--"] + files, cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip())
@@ -784,7 +816,7 @@ def emitter_state():
 
 LIFTER_FILES = ["nearmiss.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c_od.py", "il2c.py", "w8_diff.py", "w8_score.py", "lift.py",
                 "degoto.py", "branchform.py", "structfix.py", "argref.py", "second.py", "regfix2.py", "nullout.py", "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py",
-                "c89.py", "grown.py", "eh_scopes.py", "flagfix.py", "gotofix2.py", "copyfix2.py"]
+                "c89.py", "grown.py", "eh_scopes.py", "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py"]
 
 
 def lifter_hash():

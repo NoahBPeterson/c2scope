@@ -39,18 +39,22 @@ Each rule below undoes one of these on the goto-free text, as a tree of statemen
 
 Every function takes the unit's text and returns a new text, or None when it changes nothing.
 """
-import copy, os, re
+import collections, copy, os
+import textre as re
 
 import degoto
+import textmemo
 from degoto import N, children, walk_nodes, falls, negate
 from whileloop import _norm
 
 CALL = re.compile(r"\bFUN_[0-9a-f]{8}\(|->s\d+\(|->f\d*\(|\b_Interlocked|\bmem(?:cpy|set|move)\(|\)\)\(|__asm|\bnew\b|\bdelete\b")
 ASG = re.compile(r"^(t\d+) = (.*);$")
 VAR = re.compile(r"\bt\d+\b")
+_DECLT = re.compile(r"^\s+[\w ]+ (t\d+);$")
 CAST = r"(?:unsigned int|unsigned char|unsigned short|int|char|short|bool)"
 
 
+@textmemo.memo
 def core(e):
     """e without its outer casts and parentheses."""
     e = e.strip()
@@ -67,10 +71,35 @@ def core(e):
         e = x
 
 
+_READ = textmemo.table()          # text -> what Unit reads of it, or its Fail
+
+
 class Unit:
     """The lifted function's body as a tree, its declarations apart."""
 
     def __init__(self, text):
+        got = self.read(text)
+        self.head, self.sig, self.tail = got[:3]           # (every rule changes a tree of its own)
+        self.decls, self.body = list(got[3]), degoto.fresh(got[4])
+
+    @classmethod
+    def read(cls, text):
+        """What there is of the text, kept: (head, signature, tail, declarations, body); not to be changed."""
+        got = _READ.get(text)
+        if got is None:
+            try:
+                got = cls._read(text)
+            except degoto.Fail as ex:
+                got = ex
+            if len(_READ) >= 64:                   # (large; a text's rules run one after another)
+                _READ.clear()
+            _READ[text] = got
+        if isinstance(got, degoto.Fail):
+            raise got.with_traceback(None)
+        return got
+
+    @staticmethod
+    def _read(text):
         m = None
         for m in re.finditer(r"(?m)^(?P<sig>[^\n;]*\bFUN_[0-9a-f]{8}\([^;\n]*\))\n\{\n", text):
             pass
@@ -79,17 +108,16 @@ class Unit:
         e = text.find("\n}", m.end() - 1)
         if e < 0:
             raise degoto.Fail("no end")
-        self.head, self.sig, self.tail = text[:m.start()], m.group("sig"), text[e:]
-        self.decls, rest = degoto._decls_split(text[m.end():e].split("\n"))
-        self.body = degoto.parse(rest)
-        if any(n.kind in ("label", "goto", "swgoto") for _l, _i, n, _p in walk_nodes(self.body)):
+        decls, rest = degoto._decls_split(text[m.end():e].split("\n"))
+        body = degoto.parse(rest)
+        if any(n.kind in ("label", "goto", "swgoto") for _l, _i, n, _p in walk_nodes(body)):
             raise degoto.Fail("gotos")
+        return text[:m.start()], m.group("sig"), text[e:], decls, body
 
     def text(self):
         out = "\n".join(degoto.emit(self.body))
         used = set(VAR.findall(out))
-        decls = [d for d in self.decls if not re.match(r"^\s+[\w ]+ (t\d+);$", d) or
-                 re.match(r"^\s+[\w ]+ (t\d+);$", d).group(1) in used]
+        decls = [d for d in self.decls if not (m := _DECLT.match(d)) or m.group(1) in used]
         return self.head + self.sig + "\n{\n" + "\n".join(decls + [out]) + self.tail
 
     def type(self, t):
@@ -135,8 +163,13 @@ def _rename(lst, ren):
 
 
 def _count(lst, t):
-    r = re.compile(r"\b%s\b" % t)
-    return sum(len(r.findall(x or "")) for _l, _i, n, _p in walk_nodes(lst) for x in (n.text, n.cond))
+    r, c = re.compile(r"\b%s\b" % t).findall, 0
+    for _l, _i, n, _p in walk_nodes(lst):
+        if n.text and t in n.text:
+            c += len(r(n.text))
+        if n.cond and t in n.cond:
+            c += len(r(n.cond))
+    return c
 
 
 def _txt(n):
@@ -502,12 +535,62 @@ _NAME = re.compile(r"\b(?:t\d+|a\d+)\b")
 _DEF = re.compile(r"^(t\d+|a\d+) = (.*);$")
 
 
+class _Bits(dict):
+    """name -> its bit in a set of names."""
+    def __missing__(self, name):
+        b = self[name] = 1 << len(self)
+        return b
+
+
+class _After(dict):
+    """{id(node): the names live after it, as bits}: `v in after[id(n)]` as with sets."""
+    def __init__(self, bits):
+        self.bits = bits
+
+    def __getitem__(self, k):
+        return _Names(self.bits, dict.__getitem__(self, k))
+
+    def get(self, k, other=None):
+        return self[k] if k in self else other
+
+
+class _Names:
+    def __init__(self, bits, n):
+        self.bits, self.n = bits, n
+
+    def __contains__(self, name):
+        return name in self.bits and bool(self.n & self.bits[name])
+
+
+@textmemo.memo
+def _uses(x):
+    return tuple(set(_NAME.findall(x or "")))
+
+
+@textmemo.memo
+def _def(x):
+    """(variable, expression) of an assignment to a variable, else None."""
+    m = _DEF.match(x)
+    return m and m.groups()
+
+
+def definitions(u):
+    """[(variable, expression, statement)] in the order of the text (what liveness gives second, without the first)."""
+    return [d + (n,) for _l, _i, n, _p in walk_nodes(u.body) if n.kind == "stmt" and (d := _def(n.text))]
+
+
 def liveness(u):
     """{id(statement or loop or if): variables live after it} and the same before it, over the tree."""
-    after, defs = {}, []
+    bits, used, live_ = _Bits(), {}, {}
 
     def uses(x):
-        return frozenset(_NAME.findall(x or ""))
+        n = used.get(x)
+        if n is None:
+            n = 0
+            for v in _uses(x):
+                n |= bits[v]
+            used[x] = n
+        return n
 
     def seq(lst, out, brk, cont):
         k = len(lst)
@@ -519,11 +602,12 @@ def liveness(u):
 
     def node(n, out, brk, cont, lst, k):
         kd = n.kind
-        after[id(n)] = after.get(id(n), frozenset()) | out
+        q = id(n)
+        live_[q] = live_.get(q, 0) | out
         if kd == "stmt":
-            m = _DEF.match(n.text)
-            if m:
-                return (out - {m.group(1)}) | uses(m.group(2))
+            d = _def(n.text)
+            if d:
+                return out & ~bits[d[0]] | uses(d[1])
             return out | uses(n.text)
         if kd == "ret":
             return uses(n.text)
@@ -544,7 +628,7 @@ def liveness(u):
                     top = seq(n.body, bottom, out, bottom)
                 else:
                     top = seq(n.body, head, out, head) | out | c
-                if top <= head:
+                if not top & ~head:
                     return top if kd == "do" else head
                 head = head | top
         if kd == "switch":
@@ -559,12 +643,10 @@ def liveness(u):
         for _role, sub in children(n):
             r = r | seq(sub, out | r, brk, cont)
         return r | uses(n.text)
-    seq(u.body, frozenset(), frozenset(), frozenset())
-    for _l, _i, n, _p in walk_nodes(u.body):
-        m = n.kind == "stmt" and _DEF.match(n.text)
-        if m:
-            defs.append((m.group(1), m.group(2), n))
-    return after, defs
+    seq(u.body, 0, 0, 0)
+    after = _After(bits)
+    after.update(live_)
+    return after, definitions(u)
 
 
 def _params(u):
@@ -578,15 +660,18 @@ def keepadd(u, params=False):
     ints = {m.group(1) for d in u.decls for m in [re.match(r"^\s+int (t\d+);$", d)] if m}
     pars = _params(u) if params else set()
     for _round in range(16):
-        after, defs = liveness(u)
-        allt = "\n".join(degoto.emit(u.body))
+        after, defs = None, definitions(u)
         hit = None
         for t, e, n in defs:
             d = re.match(r"^\(?(?:\(int\))?\(?(t\d+|a\d+)\)? [+-] (?:\(int\))?\(?-?\d+\)?$", core(e))
             if not d or t not in ints:
                 continue
             q = d.group(1)
-            if q == t or q not in ints and q not in pars or q in after[id(n)]:
+            if q == t or q not in ints and q not in pars:
+                continue
+            if after is None:                      # (only where there is such a step)
+                after, allt = liveness(u)[0], "\n".join(degoto.emit(u.body))
+            if q in after[id(n)]:
                 continue
             if re.search(r"&\(?(?:%s|%s)\b" % (t, q), allt):
                 continue
@@ -609,7 +694,7 @@ def accum(u):
     changed = False
     ints = {m.group(1) for d in u.decls for m in [re.match(r"^\s+int (t\d+);$", d)] if m}
     for _round in range(8):
-        after, defs = liveness(u)
+        after, defs = None, definitions(u)
         hit = None
         for t, e, n in defs:
             x = core(e)
@@ -621,6 +706,7 @@ def accum(u):
             if not d or d.group(1) not in ints or re.search(r"\b%s\b" % d.group(1), d.group(2)) or CALL.search(d.group(2)):
                 continue
             q = d.group(1)
+            after = after or liveness(u)[0]
             if q == t or q in after[id(n)] or any(v == t and q in after[id(z)] or v == q and t in after[id(z)]
                                                   for v, _e, z in defs if z is not n):
                 continue
@@ -883,7 +969,7 @@ def altaddr(u):
     """Two reads of one place side by side (`a = *p; b = *p;`, which c2 left as a copy): the first by p's own
     definition, `*(q + K)` (00a80b80: `first = mList.mNext; node = anchor->mNext`)."""
     changed = False
-    _a, defs = liveness(u)
+    defs = definitions(u)
     for lst, i, n, _p in walk_nodes(u.body):
         m = i and n.kind == "stmt" and lst[i - 1].kind == "stmt" and re.match(
             r"^(t\d+) = (.*\(\(char\*\)\((t\d+)\)(?: \+ (\d+))?\).*);$", n.text)
@@ -912,7 +998,7 @@ def bytesof(u):
     """`w = slot; .. (unsigned char)w .. (unsigned char)(w >> 8)`: the first two bytes of a char buffer, which c2 loads
     as one int (00863f90, a file's magic number)."""
     changed = False
-    _after, defs = liveness(u)
+    defs = definitions(u)
     for lst, _i, n, _p in list(walk_nodes(u.body)):
         m = n.kind == "stmt" and re.match(r"^(t\d+) = \(int\)\(*(?:\(int\)\()*(?:\*\(int\*\)&)?((?:v_\w+|[ax]\d+)(?:\[\d+\])?)\)*;$", n.text)
         if not m or sum(v == m.group(1) for v, _e, _n in defs) != 1:
@@ -925,7 +1011,7 @@ def bytesof(u):
         for _l, _j, z, _q in walk_nodes(u.body):
             for f in ("text", "cond"):
                 y = getattr(z, f)
-                if not y or not isinstance(y, str):
+                if not y or not isinstance(y, str) or "(unsigned char)(" not in y:
                     continue
                 for v, b in [(w, "0")] + [(v, "1") for v, _z in hi]:
                     y = re.sub(r"\(unsigned char\)\(%s\)" % v, lambda _m: at[b], y)
@@ -956,7 +1042,7 @@ def retvar(u):
         d = re.match(r"^%s = (?:\(\w+\))?\(*(?:\(int\))?(t\d+|0|false)\)*;$" % v, b[-2].text)
         if d:
             v, cut = d.group(1), 2
-    _a, defs = liveness(u)
+    defs = definitions(u)
     if v.startswith("t"):
         d = [e for q, e, _n in defs if q == v]
         if len(d) != 1 or not re.match(r"^(?:\(int\))?\(*(?:\(int\))?0\)*$", d[0]):
@@ -1373,7 +1459,12 @@ def partint(text):
 
 
 def _tree(*fns):
+    """The rules on a text's tree, one after another; None where they change nothing."""
     def run(text):
+        need = NEED.get(fns)
+        Unit.read(text)                           # (its Fail first, as without need)
+        if need and not need(text):
+            return None
         u = Unit(text)
         ch = False
         for f in fns:
@@ -1388,6 +1479,8 @@ def flagchar(text):
     `cond = (char)(f() == n)`: sete al, no xor ahead)."""
     ch = False
     for v in re.findall(r"(?m)^    int (t\d+);$", text):
+        if "(unsigned char)(%s)" % v not in text:
+            continue
         rx = r"\b%s\b" % v
         n = len(re.findall(rx, text))
         sets = len(re.findall(r"(?m)^\s*%s = \(int\)" % v, text))
@@ -1547,26 +1640,35 @@ def earlyret(u):
     return True
 
 
+_FIELD = re.compile(r"^\(int\)\(*(?:\(int\))?\(*\*\(int\*\)\(\(char\*\)\((?:t\d+|self|a\d+)\) \+ \d+\)\)*$")
+
+
 def reread(u):
     """A member read once and kept, read again at each use where no call comes between (c2 makes the one load of it)."""
-    after, defs = liveness(u)
+    after, defs, every = None, definitions(u), None
+    sets = collections.Counter(q for q, _e, _n in defs)
     ch = False
     for v, e, n in defs:
         e = _DEF.match(n.text).group(2)          # (as it is now: a member read before it may be written into it)
-        if sum(q == v for q, _e, _n in defs) != 1 or not re.match(
-                r"^\(int\)\(*(?:\(int\))?\(*\*\(int\*\)\(\(char\*\)\((?:t\d+|self|a\d+)\) \+ \d+\)\)*$", e):
+        if sets[v] != 1 or not _FIELD.match(e):
             continue
         base = re.search(r"\(char\*\)\((\w+)\)", e).group(1)
-        if sum(q == base for q, _e, _n in defs) > 1:
+        if sets[base] > 1:
             continue
+        after = after or liveness(u)[0]          # (before the first change)
         rx = re.compile(r"\b%s\b" % v)
-        nodes = [x for _l, _i, x, _p in walk_nodes(u.body) if x is not n]
-        if any(v in after.get(id(x), ()) and CALL.search((x.text if x.kind == "stmt" else x.cond) or "") for x in nodes):
+        if every is None:                        # (as they are since the last change)
+            every = [x for _l, _i, x, _p in walk_nodes(u.body)]
+            calls = [after[id(x)] for x in every if id(x) in after and CALL.search(
+                (x.text if x.kind == "stmt" else x.cond) or "")]
+            stores = [x for x in every if id(x) in after and x.kind == "stmt" and x.text.startswith("*(")]
+        if any(v in a for a in calls):           # (n itself makes no call and is no store)
             continue
         at = re.search(r"\(char\*\)\(\w+\) \+ (\d+)\)", e).group(1)
         st = re.compile(r"^\*\(\w[\w ]*\*\)\(\(char\*\)\(.*?\) \+ %s\) [-+|&^]?= " % at)
-        if any(v in after.get(id(x), ()) and x.kind == "stmt" and st.match(x.text) for x in nodes):
+        if any(st.match(x.text) and v in after[id(x)] for x in stores):
             continue                                 # (written while the old value is still wanted: 00c446d0)
+        nodes = [x for x in every if x is not n and (x.text and v in x.text or x.cond and v in x.cond)]
         if sum(len(rx.findall(getattr(x, f) or "")) for x in nodes for f in ("text", "cond")) < 2:
             continue
         for x in nodes:
@@ -1577,7 +1679,7 @@ def reread(u):
             if x is n:
                 del lst[degoto._idx(lst, n)]
                 break
-        ch = True
+        ch, every = True, None
     return ch
 
 
@@ -1587,20 +1689,29 @@ _LOAD = re.compile(r"^(\s*)(t\d+) = \(\w+\)\(+(?:\(int\)\(?)?\*\((?:unsigned )?(
 def ldswap(text, which=None):
     """Two loads after one another, the other one first (which: only the k-th pair; None: every pair). c2 gives the
     registers in this order (00ba30c0, 00e6a250)."""
+    at = _loadpairs(text)
+    if not at or which is not None and which > len(at):
+        return None
     ls = text.split("\n")
-    n, k, ch = 0, 0, False
+    for k in at if which is None else at[which - 1:which]:
+        ls[k], ls[k + 1] = ls[k + 1], ls[k]
+    return "\n".join(ls)
+
+
+@textmemo.memo
+def _loadpairs(text):
+    """The lines that start such a pair."""
+    ls, k, out = text.split("\n"), 0, []
+    loads = [_LOAD.match(l) for l in ls]
     while k + 1 < len(ls):
-        a, b = _LOAD.match(ls[k]), _LOAD.match(ls[k + 1])
+        a, b = loads[k], loads[k + 1]
         if a and b and a.group(1) == b.group(1) and not CALL.search(ls[k] + ls[k + 1]) and \
                 not re.search(r"\b%s\b" % a.group(2), ls[k + 1]) and not re.search(r"\b%s\b" % b.group(2), ls[k]):
-            n += 1
-            if which is None or which == n:
-                ls[k], ls[k + 1] = ls[k + 1], ls[k]
-                ch = True
+            out.append(k)
             k += 2
         else:
             k += 1
-    return "\n".join(ls) if ch else None
+    return tuple(out)
 
 
 def sparam(text):
@@ -1708,6 +1819,57 @@ def _fold(text):
     return callfold.fold(text)
 
 
+def _twice(text):
+    """Do two lines after one another set variables to the same expression?"""
+    last = None
+    for l in text.split("\n"):
+        k = l.find(" = ")
+        e = l[k:] if k > 0 else None
+        if e is not None and e == last:
+            return True
+        if l.strip():
+            last = e
+    return False
+
+
+def _has(rx):
+    return lambda t, rx=re.compile(rx, re.M): rx.search(t) is not None
+
+
+# Rules -> need(text): False where they cannot change anything, so that no tree is made. Each asks for something every
+# change of the rule starts from, and can only err on the side of True. (A rule without one always gets its tree; two
+# rules that run on one tree are listed together.)
+_ELSE = lambda t: "} else" in t
+_SWITCH = lambda t: "switch (" in t
+_STORES = _has(r"^\s*\*\(\w[\w ]*\*\)\(\(char\*\).*\n\s*\*\(\w[\w ]*\*\)\(\(char\*\)")
+_SLOTS = _has(r"^\s*(?:int|float|unsigned char|char|bool|short|unsigned short|double) (?:v_\w+|x\d+)(?:\[\d+\])?;$")
+_ONCE = _has(r"while \(\s*0\s*\)")
+NEED = {
+    (zerosplit,): lambda t: "= (int)((int)0);" in t,
+    (keepadd,): _has(r"^\s*[ta]\d+ = .* [+-] (?:\(int\))?\(?-?\d+\)*;$"),
+    (accum,): _has(r"^\s*[ta]\d+ = .*\) [+-] \(int\)\d+\)*;$"),
+    (slotscope,): lambda t: "&" in t and _SLOTS(t),
+    (slotblock,): _SLOTS,
+    (altaddr,): _twice,
+    (switchzero,): _SWITCH,
+    (swbreak,): _SWITCH,
+    (storeorder,): _STORES,
+    (swbreak, storeorder): lambda t: _SWITCH(t) or _STORES(t),
+    (retflip,): lambda t: t.count("return") > 1,
+    (retvar,): lambda t: t.count("return") > 1,
+    (retexpr,): lambda t: t.count("return") > 1 or "unsigned char t" in t,
+    (nullsplit,): _ELSE,
+    (nullarm,): _ELSE,
+    (headdup,): _ELSE,
+    (calldup, unwrap): lambda t: _ELSE(t) or _ONCE(t),
+    (unwrap,): _ONCE,
+    (unrotate,): lambda t: "do {" in t or "while (" in t,
+    (bytesof,): lambda t: "(unsigned char)(" in t,
+    (callargs,): _has(r"^\s*t\d+ = \(int\)FUN_[0-9a-f]{8}\("),
+    (reread,): _has(r"^\s*[ta]\d+ = \(int\)\(*(?:\(int\))?\(*\*\(int\*\)\(\(char\*\)\((?:t\d+|self|a\d+)\) \+ \d+\)\)*;$"),
+}
+
+
 RULES = [("+zsplit", _tree(zerosplit)), ("+keepadd", _tree(keepadd)), ("+postinc", postinc), ("+partint", partint),
          ("+slotscope", _tree(slotscope)), ("+slotblock", _tree(slotblock)),
          ("+join+slotblock", lambda t: _tree(slotblock)(joinslots(t) or t)), ("+accum", _tree(accum)),
@@ -1727,6 +1889,8 @@ RULES = [("+zsplit", _tree(zerosplit)), ("+keepadd", _tree(keepadd)), ("+postinc
          ("+unreduce+sparam", lambda t: sparam(_tree(unreduce)(t) or t)), ("+join", joinslots),
          ("+sentinel-flip", _tree(lambda u: sentinel(u, True), retarm)), ("+u64", u64),
          ("+u64+slotblock", lambda t: _tree(slotblock)(u64(t)))]
+# (a text goes through a rule once: ALL and ALLE below start with the same rules, and so do the single ones)
+RULES = [(tag, textmemo.memo(fn)) for tag, fn in RULES]
 # rules that go together: each applied to what the one before left
 ALL = ["+u64", "+flagchar", "+paramslot", "+partint", "+accum", "+altaddr", "+bytelocal", "+bytes", "+signbit", "+bitfield",
        "+callargs", "+zsplit", "+postinc", "+keepadd", "+nullarm", "+headdup", "+calldup", "+unwrap", "+cmpcalls",

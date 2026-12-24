@@ -8,7 +8,7 @@ that calls nothing and stored again after it; the iterators are structures passe
 date (`mov [esp+8], edx` each time round). As ints cl holds all of them in registers (Spore 00b73890; 64 matched rows
 of the project are written so by hand, 70 unmatched ones have the shape).
 """
-import re
+import textre as re
 
 P = r"(?:a%d|\(int\)\(a%d\))"
 MEM = r"\*\(int\*\)\(\(char\*\)\((?:%s|\(int\)\(%s\))\)\)"

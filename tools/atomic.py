@@ -1,5 +1,5 @@
 """atomic.py: InterlockedIncrement / Decrement where the code adds 1 or -1 under lock."""
-import re
+import textre as re
 K=re.compile(r'(?m)^( +)(t\d+) = \(int\)\(\(int\)\(?(-?\d+)\)?\);\n')
 XA=r'_InterlockedExchangeAdd\(\(long volatile\*\)\(((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*)\), \(long\)\(%s\)\)'
 def steps(t, nest=True, inc=True):

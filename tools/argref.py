@@ -9,7 +9,7 @@ definition back into the call. The object of a direct member call likewise: `mov
 push edx; call`, where written in the call it is `mov ecx, [esi+0x40]; push ecx; lea ecx, ..` (00b0bb50).
 
 sites(lf) reads the calls that show it from the machine code; rewrite(text, lf) writes those calls so."""
-import re
+import textre as re
 import capstone.x86 as X
 from unsched import _kept
 
@@ -175,7 +175,7 @@ def across(text):
         if not m:
             continue
         t, ind = m.group(1), len(ls[k]) - len(ls[k].lstrip())
-        use = [q for q, l in enumerate(ls) if re.search(r"\b%s\b" % t, l) and not re.match(r"^ +int %s;$" % t, l)]
+        use = [q for q, l in enumerate(ls) if t in l and re.search(r"\b%s\b" % t, l) and not re.match(r"^ +int %s;$" % t, l)]
         if len(use) != 2 or use[0] != k or len(re.findall(r"\b%s\b" % t, ls[use[1]])) != 1 or not _CALL.search(ls[use[1]]):
             continue
         mid = ls[k + 1:use[1]]

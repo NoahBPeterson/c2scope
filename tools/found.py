@@ -1,5 +1,5 @@
 """found.py: an inlined container find, whose result is one of two iterators (`return p ? iterator(p, bucket) : end()`)."""
-import re
+import textre as re
 
 
 def _set(ind, s, k):

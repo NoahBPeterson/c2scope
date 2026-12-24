@@ -1,6 +1,6 @@
 """paramslots.py: a local that c2 keeps in the stack slot of a parameter whose value lives in a register is a local of its own
 in the source (il2c_lift.param_homes has the plain cases, where the value stored never leaves by address)."""
-import re
+import textre as re
 
 
 def slots(t, v, refs=True, garb=True):

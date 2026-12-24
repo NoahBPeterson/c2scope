@@ -12,7 +12,9 @@ use's left side, and the temp is read nowhere else.
 
     uv run tools/sinkstep.py IN.cpp [OUT.cpp]     (no OUT: print)
 """
-import os, re, sys
+import collections, os, sys
+import textmemo
+import textre as re
 
 ASSIGN = re.compile(r"^(\s*)(\w+) = (.*);\s*$")
 TYPES = {"int", "unsigned", "char", "short", "long", "float", "double", "signed", "void", "bool", "__int64", "volatile"}
@@ -20,13 +22,30 @@ LOAD = re.compile(r"\*\(\s*(?:const\s+)?(?:unsigned\s+)?\w+\s*\*\s*\)")
 CALL = re.compile(r"\b(?!(?:%s)\b)[A-Za-z_]\w*\s*\(" % "|".join(TYPES))
 
 
+_DECLARES = re.compile(r"^\s*\w+ (\w+);$")
+
+
+def _words(lines):
+    """{word: how often it stands in the lines, those that declare it (`int t5;`) apart}."""
+    out = collections.Counter()
+    for l in lines:
+        ws = _WORDS.findall(l)
+        d = _DECLARES.match(l)
+        out.update(ws if d is None else [w for w in ws if w != d.group(1)])
+    return out
+
+
+_WORDS = re.compile(r"\w+")
+
+
+@textmemo.memo
 def sink(text, most=3, only=None, plain=False, calls=False):
     """only: fold just that temp; plain: also adjacent folds with nothing between (foldtmp's own case); calls: only
     temps holding a call's result or plain arithmetic (no load), so a call result is used in place as the original
     did (0072ac10: memcpy's result named held eax, the last `lea` could not take it and rotated to edx)."""
     lines = text.split("\n")
     changed = False
-    i = 0
+    i, seen = 0, None
     while i < len(lines):
         a = ASSIGN.match(lines[i])
         if not a:
@@ -37,10 +56,12 @@ def sink(text, most=3, only=None, plain=False, calls=False):
             i += 1
             continue
         word = re.compile(r"\b%s\b" % re.escape(t))
-        reads = set(re.findall(r"\b[A-Za-z_]\w*\b", expr))
-        if sum(len(word.findall(l)) for l in lines if not re.match(r"^\s*\w+ %s;$" % re.escape(t), l)) != 2:
+        if seen is None:                          # how often each word stands in the lines that do not declare it
+            seen = _words(lines)
+        if seen.get(t) != 2:
             i += 1
             continue
+        reads = set(re.findall(r"\b[A-Za-z_]\w*\b", expr))
         moved, j, ok = [], i + 1, False
         while j < len(lines) and j - i - 1 <= most:
             m = ASSIGN.match(lines[j])
@@ -66,7 +87,9 @@ def sink(text, most=3, only=None, plain=False, calls=False):
         stay = [l for l in mid if ASSIGN.match(l).group(2) not in moved]
         go = [l for l in mid if ASSIGN.match(l).group(2) in moved]
         folded = ind + "%s = %s;" % (use.group(2), word.sub("(" + expr + ")", use.group(3)))
+        seen.subtract(_words(lines[i:j + 1]))
         lines[i:j + 1] = stay + [folded] + go
+        seen.update(_words(stay + [folded] + go))
         changed = True
     i = 0
     if not changed:
@@ -84,6 +107,7 @@ DECL = re.compile(r"^\s*(?!(?:return|goto)\b)\w+ (\w+);$" if os.environ.get("L2C
 COND = re.compile(r"^(\s*)(?:\} )?(?:if|while) \(")
 
 
+@textmemo.memo
 def sink_cond(text, most=3, loads=True):
     """A temp read once, in the condition of an `if` / `while` a few statements below its definition, written in the
     condition (00a587a0: a volatile reload named `t1009` became a Color variable with its own register, so the

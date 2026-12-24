@@ -6,7 +6,7 @@ that code generation splits, so its moves stay together and in order, and it kil
 copies(text) -> the text with each run of two or more such dwords written `*(il2c_scN*)(d) = *(il2c_scN*)(s);`, or the
 text unchanged.
 """
-import re
+import textre as re
 
 _P = r"(?:\(int\)\(self\)|self|t\d+|a\d+|\(int\)\(a\d+\))"
 MEM = r"\*\(int\*\)\(\(char\*\)\((?P<%s>" + _P + r")\)(?: (?P<%s>[+-] \d+))?\)|\*\(int\*\)g_(?P<%s>[0-9a-f]{8})|(?P<%s>a\d+)"

@@ -7,7 +7,7 @@ reload the original does not have.  The original was compiled from source expres
 temporary back into the expression that reads it, when nothing between its definition and its use can change what it
 read (conservatively: a store to a slot it names, any store / call when it reads memory, control flow).
 """
-import re
+import textre as re
 
 TMP = re.compile(r"\bt\d+\b")
 DEFL = re.compile(r"^(\s+)(t\d+) = (.*);$")

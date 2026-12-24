@@ -1,5 +1,5 @@
 """taken.py: `if (p) { q = p; p = 0; q->Release(); }`: the test reads the place, the value is taken inside."""
-import re
+import textre as re
 
 
 LD=re.compile(r'^( +)(t\d+) = \(int\)\((.*)\);$')
