@@ -594,9 +594,11 @@ class Unit:
     @staticmethod
     def far(c, t):
         """A copy of an object whose address is itself loaded or indexed: cl reads that object once and forgets the address.
-        One at a displacement from a variable is read by the copy itself, which lets the object assigned to go first in
+        So it does a local object. One at a displacement from a variable is read by the copy itself, which lets the object assigned to go first in
         the choice of registers."""
         once = lambda v: v and len(re.findall(r"\b%s\b" % v.group(1), t)) == 3 and re.search(r"(?m)^ *%s = .*\*\(int\*\)" % v.group(1), t)
+        if re.search(r"(?m)^ *\*\(%s\*\)\(.*\) = r[po]\d+;$" % c, t):
+            return True
         return any("*(int*)" in s or ")*" in s or once(re.match(r"\((t\d+)\)", s)) for s in re.findall(r"(?m) = \*\(%s\*\)\(\(char\*\)(.*);$" % c, t))
 
     def text(self):
