@@ -27,12 +27,14 @@ What is compared, at every call and at the return:
 Two addresses in the frames always count as equal, floating values may be a rounding apart, a pointer to our own copy of
 a string is the same as one to the original's, and a frame word the original never set matches anything. A narrow
 argument is compared in the bytes its type has.
+A function that returns an object through a hidden pointer is compared in that object only at its return (who fills it
+between two calls is not seen). A constructor called alone by a stand-in class's `new` returns its object, for both.
 
 Verdicts: agrees; agrees in part (more of the runs could not be judged than could); wrong (kind, msg, and `seed` / `ov`,
 the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
 the original ran. `rounding`: differing runs left out because the original differs from itself there when its floating
-instructions round another way. `wild`: differing runs left out because a made-up pointer hit code, the null page or our
-object. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
+instructions round another way. `wild`: differing runs left out because a made-up pointer had hit code, the null page or
+our object before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
 given away that ours has elsewhere, where the original may read the word itself: a local of its own, or a member).
 
 What it cannot see: code no run reached; a store both to and from the frame that no callee gets; the order of independent
@@ -187,8 +189,18 @@ def _side(image):
         """ilcheck's made-up memory with some words chosen (`ov`: (address, calls so far) -> value; ("r", call) -> result),
         a frame word nothing wrote the same everywhere, and the object's own sections as they are"""
         def __init__(s, img, seed, ov, side):
+            s.side = side
             K.Mem.__init__(s, img, seed)
             s.ov, s.side, s.asked, s.uninit, s.old, s.by, s.loose = ov, side, [], [], {}, {}, set()
+
+        @property
+        def wild(s):
+            return s.wild_at is not None
+
+        @wild.setter
+        def wild(s, on):
+            """(wild_at: how many calls had been made when it happened)"""
+            s.wild_at = (s.__dict__.get("wild_at") if s.__dict__.get("wild_at") is not None else len(s.side.ev)) if on else None
 
         def base(s, a, g):
             if a < 0x1000:
@@ -466,10 +478,10 @@ def _side(image):
                     s.plain.add(s.nw)
                 for k in range(n):
                     s.wid[a + k] = s.nw
-            wild, keep = s.m.wild, s.kind.get(s.cur) == "fs"
+            wild, keep = s.m.wild_at, s.kind.get(s.cur) == "fs"
             s.m.wr(a, b, fp)
             if keep:
-                s.m.wild = wild
+                s.m.wild_at = wild
 
         def clock(s):
             s.ticks += 1
@@ -501,6 +513,7 @@ def _side(image):
                 uc.reg_write(r, v)
             mem.w.update({K.ESP0 + k: (x, 0) for k, x in enumerate(struct.pack("<I", K.RET))})
             uc.mem_write(K.ESP0, struct.pack("<I", K.RET))
+            s.arg0 = struct.unpack("<I", bytes(mem.byte(K.ESP0 + 4 + k) for k in range(4)))[0]
             pc, s.quiet, ncall, guard = start, False, 0, 0
             reg = uc.reg_read
             try:
@@ -568,6 +581,8 @@ def _side(image):
                                 mem.w[q + o + z] = (x, mem.g)
                                 s.wid.pop(q + o + z, None)
                     ra, rd, rf = mem.result(mem.g)
+                    if this and a in s.makers:                # a constructor returns its object
+                        ra = this
                     uc.reg_write(U.UC_X86_REG_EAX, ra)
                     if c["ecx"] or s.blob:
                         uc.reg_write(U.UC_X86_REG_ECX, K.mix(seed, mem.g, 5) & M32)
@@ -764,7 +779,21 @@ def _side(image):
     def compare(A, B, O, done):
         """the two runs' events. O: the function's facts (Facts)"""
         ea, eb = A.ev, B.ev
+        if O.sret:                                             # the object it returns: its maker cannot be seen filling it
+            for X in (A, B):
+                late = [{}, {}, {}]
+                for e in X.ev:
+                    seg = next((q for q in e if isinstance(q, tuple) and len(q) == 4 and all(isinstance(z, dict) for z in q[:3])), None)
+                    if seg is None:
+                        continue
+                    for q, z in zip(seg, late):
+                        if e[0] != "call":
+                            for t, v in z.items():
+                                q.setdefault(t, v)
+                        else:
+                            z.update((t, q.pop(t)) for t in [t for t in q if (t - X.arg0) & M32 < 64])
         for k, (a, b) in enumerate(zip(ea, eb)):
+            O.at = k
             if a[0] != b[0]:
                 raise K.Wrong("flow", "the original reaches a %s (after %x), the C++ a %s%s" % (
                     a[0], a[6] if a[0] == "call" else a[4] if a[0] == "ret" else 0, b[0], " to %x" % b[1] if b[0] == "call" else ""))
@@ -798,6 +827,7 @@ def _side(image):
                         raise K.Wrong("return", "%x, the C++ %x%s" % (a[2][0], b[2][0], " (declared void)" if O.void else ""))
             else:
                 stores(a[1], b[1], A, B, "before the trap")
+        O.at = min(len(ea), len(eb))
         if done and len(ea) != len(eb):
             raise K.Wrong("flow", "one side goes on")
 
@@ -943,6 +973,12 @@ def _side(image):
             start = min(start, key=len)
             O = Facts(o, start)
             O_D[0] = o["od"]
+            with open(cpp["src"], errors="replace") as f:
+                text = f.read()
+            O.sret = bool(re.search(r"(?m)^il2c_R [^;{}]*\bFUN_%s\(" % o["va"], text))
+            # what the constructor of a stand-in class made with `new` is one call of: T's own constructor
+            A.makers = B.makers = {int(q, 16) for q in re.findall(
+                r"__forceinline N\d+_[0-9a-f]{8}\([^)]*\) \{\s+\(\(C_\w+\*\)\(+int\)this\)+->FUN_([0-9a-f]{8})\([^;]*\);\s+\}", text)}
             FILL.clear()
             A.starts = {K.ESP0 + x for x in o.get("objs", ())}     # (what the unwind code destroys: objects of their own)
             A.kind, A.fsw, A.len, A.cmps, A.edges = {}, {}, {}, {}, set()
@@ -1014,7 +1050,7 @@ def _side(image):
                     doneA[0] = False
                     A.told = set()
                     doneA[0] = run(A, O.lo, O.hi, seed, mA, ownA, siteA)
-                    err, dB = None, False
+                    err, dB, O.at = None, False, 1 << 30
                     try:
                         dB = run(B, B.syms[start], None, seed, mB, ownB, siteB)
                     except K.Wrong as e:
@@ -1028,7 +1064,7 @@ def _side(image):
                             raise err
                         bad.append(None)
                     except K.Wrong as e:
-                        e.wild = mA.wild or mB.wild
+                        e.wild = any(m.wild_at is not None and m.wild_at <= O.at for m in (mA, mB))
                         bad.append(e)
                     # a word of a frame object read after a call got the object's address, and nothing here wrote it: the
                     # callee does. Both sides again with that (one of them may have found an old value there)
