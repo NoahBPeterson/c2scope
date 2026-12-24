@@ -293,7 +293,8 @@ def drop_decls(text):
 
 def forms(text, lf=None):
     """The rules of this file on a finished first form."""
-    for fn in (struct_copies, constant_members, params_stored):
+    for fn in (struct_copies, constant_members, params_stored, built_values, member_address, in_condition, member_object,
+               released):
         text = drop_decls(fn(text) or text)
     return first_of(wrapped(text, lf))
 
@@ -712,3 +713,148 @@ def params_stored(text):
             done = True
         k = max(q, k + 1)
     return "\n".join(L) if done else text
+
+
+_FSLOT = r"(?:v_l\d+(?:\[\d+\])?|\(\*\(float\*\)&v_l\d+(?:\[\d+\])?\))"
+_FSET = re.compile(r"^( *)(%s) = ([^;=]*);$" % _FSLOT)
+_FGET = re.compile(r"^\(*(?:\(int\)\(*)?\*\(int\*\)&(v_l\d+(?:\[\d+\])?)\)*$")
+_FCONST = re.compile(r"^(?:\(float\))?\(*-?[\d.]+(?:e[-+]?\d+)?f?\)*$")
+
+
+def built_values(text):
+    """Three (or 2, 4) floats put into slots of the frame of their own, then copied as dwords to consecutive members: a
+    small structure made by its constructor and assigned, `p->mPos = V3(0, 0, 0)` (Spore 00a3c5a0, 006f69c0)."""
+    L, k, sizes = text.split("\n"), 0, set()
+
+    arrays = set(re.findall(r"(?m)^ +\w+ (v_l\d+)\[\d+\];$", text))
+
+    def slot(s):
+        return s + "[0]" if s in arrays else s
+
+    def uses(s):
+        n = len(re.findall(r"\b" + re.escape(s) + r"(?![\w\[])", "\n".join(L)))
+        return n + (len(re.findall(r"\b%s(?![\w\[])" % s[:-3], "\n".join(L))) if s.endswith("[0]") else 0)
+    while k < len(L):
+        s = _split(L[k])
+        d = cell(s[1]) if s else None
+        if not d or "&" in d[0]:
+            k += 1
+            continue
+        ind, sets, gets, stores, q = s[0], {}, {}, [], k
+        while q >= 0 and _split(L[q]) and _split(L[q])[0] == ind:       # the straight run around the first store
+            q -= 1
+        lo = q + 1
+        q = k
+        while q < len(L) and _split(L[q]) and _split(L[q])[0] == ind and not _CALLS.search(L[q]):
+            q += 1
+        for j in range(lo, q):
+            m = _FSET.match(L[j])
+            i_, a, b = _split(L[j])
+            c, g = cell(a), _FGET.match(strip(b))
+            if m:
+                sets[slot(re.search(r"v_l\d+(?:\[\d+\])?", m.group(2)).group(0))] = (j, m.group(3))
+            elif re.match(r"^t\d+$", a.strip()) and g:
+                gets[a.strip()] = (j, slot(g.group(1)))
+            elif c and j >= k:
+                v = strip(b)
+                if g:
+                    stores.append((c, j, None, slot(g.group(1))))
+                elif v in gets:
+                    stores.append((c, j, gets[v][0], gets[v][1]))
+        at = {c[1]: x for x in stores for c in [x[0]] if c[0] == d[0] and x[3] in sets}
+        run = []
+        while d[1] + 4 * len(run) in at and len(run) < 4:
+            run.append(at[d[1] + 4 * len(run)])
+        n = len(run)
+        slots = [x[3] for x in run]
+        if n < 2 or len(set(slots)) < n or any(uses(x) != (2 if "[" in x else 3) for x in slots) or any(
+                x[2] is not None and len(re.findall(r"\b%s\b" % _split(L[x[2]])[1].strip(), text)) != 3 for x in run) or \
+                [x[1] for x in run] != sorted(x[1] for x in run):
+            k += 1
+            continue
+        vals = []
+        for x in slots:
+            v = sets[x][1].strip()
+            c = [l for l in L if re.match(r"^ *%s = " % re.escape(v), l)] if re.match(r"^t\d+$", v) else []
+            c = _split(c[0])[2] if len(c) == 1 and _split(c[0]) else ""
+            vals.append(c if _FCONST.match(c) else v)
+        drop = {x[1] for x in run} | {x[2] for x in run} | {sets[x][0] for x in slots}
+        new = "%s*(il2c_fv%d*)%s = il2c_fv%d(%s);" % (ind, n, _addr_text(d[0], d[1]), n, ", ".join(vals))
+        sizes.add(n)
+        L = [new if q == k else l for q, l in enumerate(L) if q == k or q not in drop]
+        k = L.index(new) + 1
+    if not sizes:
+        return text
+    out, i = "\n".join(L), 0
+    for v in set(re.findall(r"(?m)^ +float (v_l\d+);$", out)):
+        if len(re.findall(r"\b%s\b" % v, out)) == 1:
+            out = re.sub(r"(?m)^ +float %s;\n" % v, "", out)
+    for v in set(re.findall(r"(?m)^ +\w+ (v_l\d+)\[\d+\];$", out)):
+        if len(re.findall(r"\b%s\b" % v, out)) == 1:
+            out = re.sub(r"(?m)^ +\w+ %s\[\d+\];\n" % v, "", out)
+    for m in re.finditer(r"(?m)^#include [^\n]*\n", out):
+        i = m.end()
+    xs = "xyzw"
+    return drop_decls(_unused_constants(out[:i] + "".join(
+        "struct il2c_fv%d { float %s; __forceinline il2c_fv%d(%s) { %s } };\n" % (
+            n, ", ".join(xs[:n]), n, ", ".join("float " + c + "_" for c in xs[:n]), " ".join("%s = %s_;" % (c, c) for c in xs[:n]))
+        for n in sorted(sizes)) + out[i:]))
+
+
+def _unused_constants(text):
+    """Without `tN = constant;` nothing reads."""
+    for m in list(re.finditer(r"(?m)^ +(t\d+) = ([^;=]*);\n", text)):
+        if _FCONST.match(m.group(2)) and len(re.findall(r"\b%s\b" % m.group(1), text)) == 2:
+            text = text.replace(m.group(0), "", 1)
+    return text
+
+
+# --- values written where they are used ---
+
+def _count(name, text):
+    return len(re.findall(r"\b%s\b" % name, text))
+
+
+def member_address(text):
+    """The address of a member that is stored to by itself and also handed to a call: `&this->m` at each use, no pointer
+    of its own (c2 makes the common one)."""
+    for m in list(re.finditer(r"(?m)^ *(t\d+) = \(int\)\(\(int\)\((self|this)\) \+ \(int\)(\d+)\);\n", text)):
+        x = m.group(1)
+        if len(re.findall(r"(?m)^ *%s = " % x, text)) != 1 or _count(x, text) < 4 or not re.search(
+                r"(?m)^ *\*\([\w ]+\*\)\(\(char\*\)\(%s\)\) = " % x, text) or not re.search(r"\(int\)\(%s\)[,)]" % x, text):
+            continue
+        text = re.sub(r"\b%s\b" % x, "((int)(%s) + (int)%s)" % m.group(2, 3), re.sub(
+            r"(?m)^ +int %s;\n" % x, "", text.replace(m.group(0), "", 1)))
+    return text
+
+
+def in_condition(text):
+    """x = a->F(); if ((unsigned char)(x) != 0)  ->  if (a->F()): a bool's test is the call's own."""
+    for m in list(re.finditer(r"(?m)^( *)(t\d+) = (\(int\)[^\n]*->[^\n]*);\n"
+                              r"\1if \(\(unsigned char\)\(\2\) != \(unsigned char\)0\) \{\n", text)):
+        if _count(m.group(2), text) == 3:
+            text = text.replace(m.group(0), "%sif ((unsigned char)(%s) != (unsigned char)0) {\n" % m.group(1, 3), 1)
+    return text
+
+
+def member_object(text):
+    """x = this + K; ((C*)(x))->F()  ->  ((C*)(this + K))->F()"""
+    for m in list(re.finditer(r"(?m)^( *)(t\d+) = \(int\)\((\(int\)\(\w+\) \+ \(int\)\d+)\);\n"
+                              r"(\1(?:t\d+ = \(int\))?\(\(C_\w+\*\))\(\2\)\)->", text)):
+        if _count(m.group(2), text) == 3:
+            text = text.replace(m.group(0), "%s(((int)(%s))))->" % m.group(4, 3), 1)
+    return text
+
+
+def released(text):
+    """if (p) { slot = 0; p->Release(); } of a smart pointer: the object through a pointer made before the slot is
+    cleared (`T* old = m; m = 0; old->Release();`)."""
+    n = [0]
+
+    def new(m):
+        ind, x, inner, slot, z, cls = m.groups()
+        n[0] += 1
+        return "%sif (%s != (int)0) {\n%s%s* rl%d = (%s*)(%s);\n%s%s = %s;\n%srl%d->" % (
+            ind, x, inner, cls, n[0], cls, x, inner, slot, z, inner, n[0])
+    return re.sub(r"(?m)^( *)if \((t\d+) != \(int\)\(?0\)?\) \{\n( *)([^\n]*v_l\d+\)*) = ([^\n;]*0\)*);\n"
+                  r"\3\(\((il2c_vc\d+)\*\)\(\2\)\)->", new, text)
