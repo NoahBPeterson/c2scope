@@ -2049,6 +2049,8 @@ class Lifter:
                     if m in ("test", "cmp"):            # (capstone drops the register of `test [m], r`)
                         rd |= {self.md.reg_name(o.reg) for o in i.operands if o.type == X.X86_OP_REG}
                         wr = set()
+                    if m == "cpuid":                    # (its subleaf: never an argument)
+                        rd -= {"ecx"}
                     if m not in ("call", "jmp") or tgt is None:
                         if rd & subs:
                             res = True

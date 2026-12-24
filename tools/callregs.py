@@ -152,6 +152,27 @@ def _room_back(code):
     return not rets
 
 
+def _reaches_call(code, a):
+    """Can the dword pushed at a still lie there at a call? Not when a pop takes it first (`push ecx; ..; cpuid; ..; pop ecx`
+    around inline assembly), nor in a function that saves ecx itself and calls nothing (__chkstk)."""
+    seen, todo = set(), [(n, 0) for n in code[a][1]]
+    while todo:
+        n, d = todo.pop()
+        if (n, d) in seen or n not in code or len(seen) > 4000:
+            continue
+        seen.add((n, d))
+        i, nx, _far = code[n]
+        if i.mnemonic == "call" or i.mnemonic == "jmp" and not nx:
+            return True
+        if i.mnemonic == "pop":
+            if not d:
+                continue
+            d -= 1
+        d += i.mnemonic == "push"
+        todo += [(x, d) for x in nx]
+    return False
+
+
 def _ecx_passed(code, va):
     """The places of `push ecx` that push ecx's value: behind the function's first branch or call (in front of it one makes
     room for a local, unless nothing gives that back: `mov eax, [edi]; push 2; push ecx; mov ecx, edi; call [eax+48]; ret`,
@@ -173,7 +194,7 @@ def _ecx_passed(code, va):
                     break
                 room = room or j[0].op_str.endswith(", esp") or bool(re.match(r"\w+ ptr \[esp\]", j[0].op_str)) and j[0].mnemonic not in ("cmp", "test", "fld")
                 n = j[1][0] if j[1] else None
-            if not room:
+            if not room and _reaches_call(code, a):
                 out.add(a)
     return out
 
