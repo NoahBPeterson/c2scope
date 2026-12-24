@@ -1,0 +1,452 @@
+"""callregs.py: what a function's own code says of its registers: which it is given a value in, and which it returns one in.
+
+  entry_reads(img, va)   the registers among eax ecx edx ebx esi edi that some path reads before it writes them: the
+                         registers it takes arguments in, whatever convention cl gave it. The calls and tail jumps it makes
+                         count: a callee's own such registers are read there, where this function left them alone.
+  returns64(img, va)     does the function return 8 bytes in edx:eax? Its own code first (sets_edx, edx_for_return), then
+                         what its callers read (edx_wanted). True / False.
+  edx_wanted(img, va)    does a call of the function, anywhere in the image, read the edx it comes back with?
+  sets_edx(img, va)      does every path to a `ret` that sets eax set edx after its last call too (`cdq; ret`,
+                         `mov edx, [eax+4]; mov eax, [eax]; ret`)? Then a caller that reads edx reads the high half of an
+                         8-byte result. True / False / None: only if a call whose callee cannot be read sets it.
+  writes(img, va, r)     does a call of the function change register r? True / False / None when that cannot be seen. A call
+                         through a pointer or an import changes eax, ecx and edx: cl knows no better.
+
+What is no read: a save (_saves), `push ecx` (a dword of room: lift2il's callee_ecx
+judges those), `xor r, r`, `or r, -1`, the fillers `mov edi, edi` and `lea ebx, [ebx]`, and the upper bytes a byte write
+leaves in place (`mov al, [p]; push eax` pushes a byte). An indirect call or jump reads nothing here: its target is
+not known."""
+import re
+
+REGS = ("eax", "ecx", "edx", "ebx", "esi", "edi")
+WIDE = {"ax": "eax", "cx": "ecx", "dx": "edx", "bx": "ebx", "si": "esi", "di": "edi"}
+LOW = {"al": "eax", "cl": "ecx", "dl": "edx", "bl": "ebx"}
+HIGH = {"ah": "eax", "ch": "ecx", "dh": "edx", "bh": "ebx"}
+SAVED = ("ebx", "esi", "edi", "ebp")
+_FILL = re.compile(r"^(e\w\w), (?:\1|\[\1(?: \+ (?:0x)?0+)?\])$")
+
+
+def unit(name):
+    """(register, "l" / "h") a register name stands for: the low byte stands for the whole"""
+    if name in HIGH:
+        return HIGH[name], "h"
+    r = LOW.get(name) or WIDE.get(name) or name
+    return (r, "l") if r in REGS else None
+
+
+def body(img, va, limit=0x1800, most=5000):
+    """The function's instructions as its jumps reach them: {address: (instruction, [the next ones], where a jump out of
+    the function goes or None)}. The bool: every path was followed (each jump table read, nothing that does not decode)."""
+    import capstone.x86 as X
+    out, todo, whole = {}, [va], True
+    while todo:
+        a = todo.pop()
+        while a not in out:
+            part = img.insns(a, 0x60)
+            if not part or len(out) > most:
+                whole = False
+                break
+            stop = False
+            for i in part:
+                if i.address in out:
+                    stop = True
+                    break
+                m = i.mnemonic
+                nx, far = [i.address + i.size], None
+                if m == "ret" or m == "int3":
+                    nx = []
+                elif m[0] == "j" and i.operands:
+                    t = i.operands[0]
+                    if t.type == X.X86_OP_IMM:
+                        t = t.imm & 0xFFFFFFFF
+                        inside = va <= t < va + limit and not (m == "jmp" and _apart(img, i, t))
+                        nx = ([] if m == "jmp" else nx) + ([t] if inside else [])
+                        far = None if inside else t
+                        if inside:
+                            todo.append(t)
+                    elif m == "jmp":
+                        nx = []
+                        if t.type == X.X86_OP_MEM and t.mem.index:
+                            nx = table(img, i, va, limit)
+                            todo += nx
+                            whole = whole and bool(nx)
+                out[i.address] = (i, nx, far)
+                if not nx or m == "jmp":
+                    stop = True
+                    break
+                a = i.address + i.size
+            if stop:
+                break
+    return out, whole
+
+
+def table(img, i, va, limit=0x1800):
+    """The places the table jump i (`jmp dword ptr [r*4 + T]`) of the function at va goes to: the dwords from T on that
+    are addresses of the function's code, in either order of code and table. [] when there is no such table."""
+    m = i.operands[0].mem
+    if m.base or m.scale != 4 or not getattr(img, "off", None):
+        return []
+    out, a = [], m.disp & 0xFFFFFFFF
+    while len(out) < 1024:
+        o = img.off(a)
+        t = int.from_bytes(img.data[o:o + 4], "little") if o is not None else 0
+        if va + limit <= t < va + 0x40000:                     # (a function longer than what is read here)
+            return []
+        if not va <= t < va + limit or a in out:               # (the table's end: padding, code, another function's address)
+            break
+        out.append(t)
+        a += 4
+    return sorted(set(out))
+
+
+def _apart(img, i, t):
+    """Does the `jmp t` at i leave its function for one behind it: padding between them (`jmp f; int3 ..`)?"""
+    if t < i.address:
+        return False
+    b = img.insns(i.address + i.size, 1) if t > i.address + i.size else None
+    return bool(b) and b[0].mnemonic == "int3"
+
+
+def _saves(img, code):
+    """The registers whose `push` keeps the caller's value: popped in front of a `ret`, or changed by the function (or kept
+    by a frame set up through fs:[0], whose pops are another function's). A `push esi` of a function that never changes
+    esi passes it on."""
+    out = {i.op_str for i, _n, _f in code.values() if i.mnemonic == "pop" and i.op_str in SAVED}
+    order = sorted(code)
+    for n, a in enumerate(order):
+        i = code[a][0]
+        if "fs:[0]" in i.op_str:
+            return set(REGS) | {"ebp"}
+        if i.mnemonic == "ret":
+            while n and (code[order[n - 1]][0].mnemonic == "pop" or code[order[n - 1]][0].op_str == "esp, ebp" or
+                         code[order[n - 1]][0].mnemonic == "leave"):
+                n -= 1
+                out.add(code[order[n]][0].op_str)
+        elif i.mnemonic not in ("push", "pop", "call"):
+            for r, _h in _effects(img, i, ())[1]:
+                if r in SAVED:
+                    out.add(r)
+    return out
+
+
+def _effects(img, i, popped):
+    """(units read, units written) by one instruction, but for what a call's or jump's target does"""
+    import capstone.x86 as X
+    m, ops = i.mnemonic, i.operands
+    if m.startswith(("pusha", "popa")):
+        return set(), set()
+    if m in ("push", "pop") and ops and ops[0].type == X.X86_OP_REG:
+        r = i.op_str
+        if m == "push" and (r in popped or r == "ecx"):
+            return set(), set()
+    if m in ("mov", "lea") and _FILL.match(i.op_str):
+        return set(), set()
+    rd, wr = i.regs_access()
+    R = {unit(img.md.reg_name(x)) for x in rd} - {None}
+    W = {unit(img.md.reg_name(x)) for x in wr} - {None}
+    if m in ("test", "cmp"):                                  # (capstone misses one of them, and calls the other written)
+        R |= {unit(img.md.reg_name(o.reg)) for o in ops if o.type == X.X86_OP_REG} - {None}
+        W = set()
+    elif len(ops) == 2 and ops[0].type == X.X86_OP_REG:
+        d = unit(img.md.reg_name(ops[0].reg))
+        if m in ("xor", "sub", "sbb") and ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg:
+            R -= {d}
+        if m in ("or", "and") and ops[1].type == X.X86_OP_IMM and ops[0].size == 4 and \
+                ops[1].imm & 0xFFFFFFFF == (0xFFFFFFFF if m == "or" else 0):
+            R -= {d}
+        if m.startswith("cmov") and d:
+            R.add(d)
+            W -= {d}
+    if m == "cdq":
+        W -= {("eax", "l")}
+    if m == "lock cmpxchg":
+        R.add(("eax", "l"))
+    byte = {unit(img.md.reg_name(o.reg)) for o in ops if o.type == X.X86_OP_REG and o.size == 1}
+    W |= {(r, "h") for r, h in W if h == "l" and (r, h) not in byte}          # (a whole register: its second byte too)
+    return R, W
+
+
+def dead_store(code, a):
+    """Is what the mov at a stores in the frame overwritten by the next instruction? (it reads nothing then)"""
+    i, nx, _far = code[a]
+    j = code.get(nx[0], (None,))[0] if len(nx) == 1 else None
+    return i.mnemonic == "mov" and j is not None and j.mnemonic == "mov" and i.operands[0].type == 3 and i.operands[1].type == 1 and \
+        i.op_str.split(", ")[0] == j.op_str.split(", ")[0] and "esp" in i.op_str and j.operands[1].type != 3
+
+
+def entry_reads(img, va, deep=4):
+    cache = img.__dict__.setdefault("_entry_reads", {})
+    if va in cache:
+        return cache[va]
+    cache[va] = frozenset()                                   # (a recursive call adds nothing)
+    try:
+        code, _whole = body(img, va)
+    except Exception:
+        return cache[va]
+    popped = _saves(img, code)
+    gen, kill = {}, {}
+    cut = False
+    for a, (i, _nx, far) in code.items():
+        R, W = _effects(img, i, popped)
+        if dead_store(code, a):
+            R = set()
+        t = far
+        if i.mnemonic == "call":
+            W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
+            t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
+        if t is not None:
+            if deep:
+                R = R | {(r, "l") for r in entry_reads(img, t, deep - 1)}
+            else:
+                cut = True
+        gen[a], kill[a] = R, W
+    live = {a: set(g) for a, g in gen.items()}
+    order, changed = sorted(code, reverse=True), True
+    while changed:
+        changed = False
+        for a in order:
+            new = set(gen[a])
+            for n in code[a][1]:
+                new |= live.get(n, set()) - kill[a]
+            if new != live[a]:
+                live[a], changed = new, True
+    got = frozenset(r for r, _h in live.get(va, ()))
+    if cut and not got:
+        del cache[va]                                         # (asked from nearer it may say more)
+        return got
+    cache[va] = got
+    return got
+
+
+def _ends(img, va):
+    """Where the eax and the edx come from that the function ends with: ({end: (writes of eax, writes of edx)}, a write's
+    address each, "entry" where there is none; the writes of edx something in the function reads; its code). None when a path
+    cannot be followed."""
+    cache = img.__dict__.setdefault("_ends", {})
+    if va not in cache:
+        try:
+            code, whole = body(img, va)
+        except Exception:
+            code, whole = {}, False
+        cache[va] = _ends_of(img, va, code) if whole and code else None
+    return cache[va]
+
+
+def _ends_of(img, va, code):
+    import capstone.x86 as X
+    none = frozenset()
+    state, todo, read, half, ends = {va: (frozenset(["entry"]),) * 2}, [va], set(), set(), {}
+    while todo:
+        a = todo.pop()
+        i, nx, far = code.get(a, (None, (), None))
+        if i is None:
+            return None
+        m, s = i.mnemonic, list(state[a])
+        R, W = _effects(img, i, ())
+        if m == "call" or m == "jmp" and (far is not None or not nx):
+            t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == X.X86_OP_IMM else None
+            if any(d != "entry" and d not in read and code[d][0].mnemonic != "call" for d in s[1]) and (
+                    t is None or "edx" in entry_reads(img, t)):
+                read |= s[1]                                  # (or may: a call through a pointer)
+            s = [frozenset([a])] * 2
+            if m == "jmp":
+                ends[a] = s
+        else:
+            if any(r == "edx" for r, _h in R):
+                read |= s[1]
+            if any(r == "eax" for r, _h in R):
+                half |= s[0]
+            for n, r in enumerate(("eax", "edx")):
+                if (r, "h") in W and not (m == "cdq" and r == "eax"):
+                    s[n] = frozenset([a])
+                elif (r, "l") in W:
+                    s[n] = s[n] | {a}
+        if m == "ret":
+            ends[a] = s
+        for n in nx:
+            old = state.get(n, (none, none))
+            new = (s[0] | old[0], s[1] | old[1])
+            if n not in state or new != old:
+                state[n] = new
+                todo.append(n)
+    # (`rdtsc; mov [m], eax`: the low half was all it was for)
+    read |= {a for a in half if a != "entry" and code[a][0].mnemonic in ("rdtsc", "rdmsr", "rdpmc")}
+    return {a: tuple(s) for a, s in ends.items()}, read, code
+
+
+def _target(i):
+    """the function a call or jump names, None through a pointer"""
+    return i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
+
+
+def sets_edx(img, va):
+    cache = img.__dict__.setdefault("_sets_edx", {})
+    if va in cache:
+        return cache[va]
+    cache[va] = None                                          # (a function that calls itself: as its other paths say)
+    E = _ends(img, va)
+    least = True
+    if not E or not E[0] or any("entry" in s for ends in E[0].values() for s in ends):
+        least = False
+    else:
+        ends, _read, code = E
+        for a in sorted({a for _x, d in ends.values() for a in d}):
+            i = code[a][0]
+            if i.mnemonic in ("call", "jmp"):
+                t = _target(i)
+                got = None if t is None or t == va else sets_edx(img, t)
+                least = False if got is False else least if got else None
+                if least is False:
+                    break
+    cache[va] = least
+    return least
+
+
+def edx_for_return(img, va):
+    """Is the edx that reaches the function's rets there for its caller? "own": some instruction puts a value there that
+    nothing in the function reads, which no compiler does for less than a result (`mov edx, [m+4]`, `cdq`, `adc edx, 0`, a
+    one-operand mul or imul; not the remainder a division leaves). "passed": at every ret edx and eax both are what one
+    callee that returns 8 bytes, or one rdtsc / rdmsr / rdpmc, left there. None: neither."""
+    E = _ends(img, va)
+    if not E:
+        return None
+    ends, read, code = E
+
+    def tested(a):
+        """Is the instruction there for its flags (`dec edx; je`: cl /O1's switch counts its operand down)?"""
+        seen, todo = set(), list(code[a][1]) if code[a][0].mnemonic in ("dec", "inc", "sub", "add", "and", "or", "xor") else []
+        while todo:
+            q = todo.pop()
+            if q in seen or q not in code:
+                continue
+            seen.add(q)
+            m = code[q][0].mnemonic
+            if m[0] == "j" and m != "jmp" or m.startswith(("set", "cmov")) or m in ("adc", "sbb"):
+                return True
+            if m in ("mov", "lea", "push", "pop", "jmp", "movzx", "movsx"):
+                todo += code[q][1]
+        return False
+
+    def own(a):
+        i = code[a][0]
+        m, ops = i.mnemonic, i.operands
+        if a in read:
+            return False
+        if m in ("mul", "imul") and len(ops) == 1:            # (`mul r; seto cl`: operator new[]'s overflow check)
+            return ops[0].size == 4 and not any(x.mnemonic in ("seto", "setno", "jo", "jno") for x in
+                                                img.insns(a + i.size, 0x10)[:4])
+        if tested(a):
+            return False
+        return m == "cdq" or m != "pop" and bool(ops) and ops[0].type == 1 and img.md.reg_name(ops[0].reg) == "edx"
+
+    def passed(a):
+        i = code[a][0]
+        return a not in read and (i.mnemonic in ("rdtsc", "rdmsr", "rdpmc") or i.mnemonic in ("call", "jmp") and
+                                  _target(i) not in (None, va) and returns64(img, _target(i)))
+    def byte(a):
+        """`mov al, 1`, `xor al, al`, `sete al`: a bool"""
+        i = code[a][0]
+        ops = i.operands
+        return (i.mnemonic in ("mov", "xor", "sub") or i.mnemonic.startswith("set")) and bool(ops) and ops[0].type == 1 and \
+            img.md.reg_name(ops[0].reg) == "al" and (i.mnemonic not in ("xor", "sub") or ops[0].reg == ops[1].reg)
+    # (an instruction may be left without a reader, `add edx, 14h`, the high half of a test of flags: what the other ends have
+    # there tells. A callee's leftovers are nobody's result, nor is an edx beside a bool)
+    if any(own(a) for _x, d in ends.values() for a in d if a != "entry") and not any(
+            code[a][0].mnemonic in ("call", "jmp") and not passed(a) for _x, d in ends.values() for a in d if a != "entry") and not any(
+            byte(a) for x, _d in ends.values() for a in x if a != "entry"):
+        return "own"
+    return "passed" if ends and all(x == d and all(a != "entry" and passed(a) for a in d) for x, d in ends.values()) else None
+
+
+def returns64(img, va):
+    cache = img.__dict__.setdefault("_returns64", {})
+    if va not in cache:
+        cache[va] = False                                     # (recursion)
+        s = sets_edx(img, va)
+        if s is False:
+            return False
+        got = s and edx_for_return(img, va)
+        if got == "passed":                                   # (or it calls a function whose result it does not want)
+            import callers
+            got = callers.returns(img, va) not in ("void", "byte")
+        cache[va] = bool(got) or edx_wanted(img, va)
+    return cache[va]
+
+
+def writes(img, va, r, deep=12):
+    cache = img.__dict__.setdefault("_writes", {})
+    if (va, r) in cache:
+        return cache[va, r]
+    cache[va, r] = False                                      # (a recursive call adds nothing)
+    try:
+        code, whole = body(img, va, 0x2000, 3000)
+    except Exception:
+        code, whole = {}, False
+    first = code.get(va, (None,))[0]
+    kept = first is not None and first.mnemonic == "push" and first.op_str == r and any(
+        i.mnemonic == "pop" and i.op_str == r for i, _n, _f in code.values())       # (__chkstk: `push ecx; ..; pop ecx`)
+    subs, got = [], False if whole and code else None
+    for i, nx, far in code.values():
+        if i.mnemonic == "call" or i.mnemonic == "jmp" and (far is not None or not nx):
+            t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
+            if t is None:
+                got = got if r not in ("eax", "ecx", "edx") else None if i.mnemonic == "jmp" and i.operands[0].type == 3 and \
+                    i.operands[0].mem.index else True
+                if got:
+                    break
+            elif t != va:
+                subs.append(t)
+        elif not kept and i.mnemonic != "push" and any(x == r for x, _h in _effects(img, i, ())[1]):
+            got = True
+            break
+    if not got:
+        for t in subs:
+            w = writes(img, t, r, deep - 1) if deep else None
+            if w:
+                got = True
+                break
+            got = None if w is None else got
+    cache[va, r] = got
+    return got
+
+
+def sites(img, va):
+    """The addresses of the image's `call va`"""
+    got = img.__dict__.get("_call_sites")
+    if got is None:
+        import callees
+        secs = list(callees.code_sections(img)) if getattr(img, "pe", None) is not None else []      # (a function's bytes alone)
+        spans = [(a, a + len(c)) for a, c in secs]
+        got = {}
+        for a, c in secs:
+            for x in re.finditer(rb"\xe8(?=(.{4}))", c, re.S):
+                t = (a + x.start() + 5 + int.from_bytes(x.group(1), "little")) & 0xFFFFFFFF
+                if any(lo <= t < hi for lo, hi in spans):
+                    got.setdefault(t, []).append(a + x.start())
+        img._call_sites = got
+    return got.get(va, ())
+
+
+def edx_wanted(img, va, most=40):
+    for a in sites(img, va)[:most]:
+        seen, todo = set(), [a + 5]
+        while todo and len(seen) < 60:
+            a = todo.pop()
+            for i in (img.insns(a, 0x60) or ())[:24]:
+                m = i.mnemonic
+                if i.address in seen or m in ("call", "ret", "int3"):
+                    break
+                seen.add(i.address)
+                if m[0] == "j":
+                    # (not back to a loop's head, where edx is what the loop left there or nothing: `or edi, -1; or edx, edi`)
+                    if i.operands and i.operands[0].type == 2 and (i.operands[0].imm & 0xFFFFFFFF) > i.address:
+                        todo.append(i.operands[0].imm & 0xFFFFFFFF)
+                    if m == "jmp":
+                        break
+                    continue
+                R, W = _effects(img, i, ())
+                if ("edx", "l") in R or ("edx", "h") in R:
+                    return True
+                if ("edx", "l") in W or m == "cdq":
+                    break
+    return False

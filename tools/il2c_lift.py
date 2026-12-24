@@ -49,7 +49,12 @@ import floats
 import swaps
 import atomic
 import sassign
+import sysins
 from il2c import CTYPE, Unsupported, strip_reg
+import simd
+
+CTYPE.update(simd.VEC)                         # __m128i, __m128d, __m64 (__m128 is there)
+VTYPES = set(simd.VEC.values())
 
 
 
@@ -67,8 +72,12 @@ HELPERS.update({
     "x87round16": ("int", ["double"], "short r; __asm { fld qword ptr [a] } __asm { fistp word ptr [r] } return r;"),
     "x87round64": ("__int64", ["double"],
                    "__int64 r; __asm { fld qword ptr [a] } __asm { fistp qword ptr [r] } return r;"),
-    "bsf": ("int", ["int"], "int r; __asm { bsf eax, dword ptr [a] } __asm { mov dword ptr [r], eax } return r;"),
-    "bsr": ("int", ["int"], "int r; __asm { bsr eax, dword ptr [a] } __asm { mov dword ptr [r], eax } return r;"),
+    "bsf": ("int", ["int"], "unsigned long r; _BitScanForward(&r, a); return (int)r;"),
+    "bsr": ("int", ["int"], "unsigned long r; _BitScanReverse(&r, a); return (int)r;"),
+    # b: what the destination held, which a source of 0 leaves in it
+    "bsf2": ("int", ["int", "int"], "unsigned long r; return _BitScanForward(&r, a) ? (int)r : b;"),
+    "bsr2": ("int", ["int", "int"], "unsigned long r; return _BitScanReverse(&r, a) ? (int)r : b;"),
+    "cvtss2si": ("int", ["float"], "return _mm_cvtss_si32(_mm_set_ss(a));"),
     "asfloat": ("float", ["int"], "return *(float*)&a;"),
     "asint": ("int", ["float"], "return *(int*)&a;"),
     "cvtsd2si": ("int", ["double"], "return _mm_cvtsd_si32(_mm_set_sd(a));"),
@@ -83,6 +92,14 @@ for _op in ("and", "andn", "or", "xor"):          # the bits of floats
                              "_mm_set_ss(b))); return r;" % _i)
     HELPERS["f%s8" % _op] = ("double", ["double", "double"], "double r; _mm_store_sd(&r, _mm_%s_pd(_mm_set_sd(a), "
                              "_mm_set_sd(b))); return r;" % _i)
+
+
+for _op, _i in (("min4", "min"), ("max4", "max")) + tuple(("fcmp%s4" % c, "cmp" + c) for c in (
+        "eq", "lt", "le", "neq", "nlt", "nle", "ord", "unord")):      # scalar minss, maxss, cmp??ss, cmp??sd
+    HELPERS[_op] = ("float", ["float", "float"], "float r; _mm_store_ss(&r, _mm_%s_ss(_mm_set_ss(a), _mm_set_ss(b))); return r;" % _i)
+    if _i[0] == "c":
+        HELPERS[_op[:-1] + "8"] = ("double", ["double", "double"], "double r; _mm_store_sd(&r, _mm_%s_sd(_mm_set_sd(a), "
+                                   "_mm_set_sd(b))); return r;" % _i)
 
 
 class LiftEmitter(il2c.Emitter):
@@ -136,7 +153,30 @@ class LiftEmitter(il2c.Emitter):
         m = re.match(r"^\?g_([0-9a-f]{8})@@3HA$", n)
         return int(m.group(1), 16) if m else None
 
+    def vec_as(self, e, have, want):
+        """a vector expression of C type `have` as `want`: the same bits (_mm_cast*; heads() has them for the headers
+        that lack them)"""
+        t = {v: k for k, v in simd.VEC.items()}
+        if have == want:
+            return e
+        if (t.get(have), t.get(want)) not in simd.CASTS:
+            raise Unsupported("a %s as a %s" % (have, want))
+        self.simd_compat = self.sse2 = True
+        return "_mm_%s(%s)" % (simd.CASTS[t[have], t[want]], e)
+
+    def vec_types(self):
+        """The C type of each variable that holds a vector: the one most of its reads and writes have. (A register is
+        one variable whatever kinds of vector the instructions take it for.) A frame slot: the first."""
+        votes = collections.defaultdict(collections.Counter)
+        for l_ in self.raw if hasattr(self, "raw") else ():
+            for n_, t_ in re.findall(r"(?<![\w])(_l\d+|t\d+):(f010|e010|e016|c008)\b", l_):
+                votes[n_][simd.VEC[t_]] += 1
+        for n_, c_ in votes.items():
+            self.decl.setdefault(self.name_of(n_), c_.most_common(1)[0][0])
+
     def var(self, n, ty):
+        if ty in simd.VEC and re.match(r"^t\d+$", n):
+            return self.vec_as(n, self.decl.setdefault(n, CTYPE[ty]), CTYPE[ty])
         mt = re.match(r"^\?gt_([0-9a-f]+)@@3HA$", n)
         if mt:                                   # a __declspec(thread) variable at that TLS offset
             o = int(mt.group(1), 16)
@@ -164,16 +204,16 @@ class LiftEmitter(il2c.Emitter):
             return "(" + self.slot_at(n, ty) + ")"
         nm = self.name_of(n)
         if n.startswith("_l") and ty in CTYPE:
-            if ty == "e016":
-                self.decl.setdefault(nm, "__m128")
-            if nm in self.decl and (self.decl[nm] == "__m128") != (ty == "e016"):
+            if ty in simd.VEC:
+                self.decl.setdefault(nm, CTYPE[ty])
+            if nm in self.decl and (self.decl[nm] in VTYPES or ty in simd.VEC) and self.decl[nm] != CTYPE[ty]:
                 return "(*(%s*)&%s)" % (CTYPE[ty], nm)    # a vector's slot read by its floats, or the reverse
-            if ty == "e016":
+            if ty in simd.VEC:
                 return nm
         if nm == "self":
             return "(%s)(self)" % CTYPE.get(ty, "int")
-        if n.startswith("_a") and ty == "e016" and nm in self.params:
-            return "(*(__m128*)&%s)" % nm
+        if n.startswith("_a") and ty in simd.VEC and nm in self.params:
+            return "(*(%s*)&%s)" % (CTYPE[ty], nm)
         if n.startswith("_a") and ty in ("1004", "2004") and self.ptypes.get(nm) in ("float",):
             return "(%s)(*(%s*)&%s)" % (CTYPE[ty], CTYPE[ty], nm)     # a float argument's bits, copied as a dword
         if n.startswith("_a") and CTYPE.get(ty) in ("float", "double") and nm in self.ptypes and \
@@ -213,10 +253,9 @@ class LiftEmitter(il2c.Emitter):
             if m.group(1) == "_this":                   # `ecx = ecx->next`: this is a cursor (a plain int parameter)
                 self.self_assigned = True
                 return "self"
-            if m.group(1).startswith("_l") and "e016" in (m.group(2),) + (("e016",) if self.decl.get(
-                    self.name_of(m.group(1))) == "__m128" else ()):
+            if m.group(1).startswith("_l") and (m.group(2) in simd.VEC or self.decl.get(self.name_of(m.group(1))) in VTYPES):
                 nm = self.name_of(m.group(1))
-                self.decl.setdefault(nm, "__m128")
+                self.decl.setdefault(nm, CTYPE.get(m.group(2), "int"))
                 if self.decl[nm] != CTYPE.get(m.group(2), "int"):
                     return "*(%s*)&(%s)" % (CTYPE.get(m.group(2), "int"), nm)
                 return nm
@@ -261,6 +300,14 @@ class LiftEmitter(il2c.Emitter):
         return r
 
     def stmt1(self, L):
+        if L["op"] == "OPASSIGN" and L["dsts"] and self.ty(L["dsts"][0]) in simd.VEC:        # a vector moved
+            d, ty = strip_reg(L["dsts"][0]), CTYPE[self.ty(L["dsts"][0])]
+            self.vectors = True
+            e = self.rvalue(L["srcs"][0], L)
+            if re.match(r"^t\d+:", d):
+                n = d.split(":")[0]
+                return "%s = %s;" % (n, self.vec_as(e, ty, self.decl.setdefault(n, ty)))
+            return "%s = %s;" % (self.lvalue(d), e)
         if L["op"] == "OPBRANCH" and L["notes"].get("fneg") == "1":   # jump when !(x cc y) (a float, NaN included)
             r = super().stmt(L)
             if isinstance(r, tuple) and r[0] == "br":
@@ -379,9 +426,11 @@ class LiftEmitter(il2c.Emitter):
             lines = ["switch (%s) {" % idx]
             for lab, vs in byt.items():
                 lines.append("".join("case %d: " % v for v in sorted(vs)) + "goto %s;" % lab)
-            lines.append("default: goto %s;" % L["notes"]["def"])
+            # (no default: every way to the switch has checked the range, so the commonest case may stand for it)
+            d_ = L["notes"].get("def") or max(byt, key=lambda q: len(byt[q]))
+            lines.append("default: goto %s;" % d_)
             lines.append("}")
-            return ("switch", " ".join(lines), sorted(set(byt) | {L["notes"]["def"]}))
+            return ("switch", " ".join(lines), sorted(set(byt) | {d_}))
         return super().stmt(L)
 
     def body(self):
@@ -389,9 +438,7 @@ class LiftEmitter(il2c.Emitter):
         structuring counts those labels as referenced (it reads references only from branches and gotos)."""
         orig = self.stmt
         pending = []
-        for l_ in self.raw if hasattr(self, "raw") else ():        # a vector's frame slot is one whatever reads it first
-            for n_ in re.findall(r"(?<![\w])(_l\d+):e016", l_):
-                self.decl.setdefault(self.name_of(n_), "__m128")
+        self.vec_types()                                           # a vector's frame slot is one whatever reads it first
         self.slot_groups()
 
         def stmt2(L):
@@ -522,6 +569,39 @@ class LiftEmitter(il2c.Emitter):
                 tys[q:q + k_] = [st]
         return argv, tys
 
+    @staticmethod
+    def system_helper(name):
+        """the function around instruction name, for a compiler without its intrinsic"""
+        tys, rty, _call, _since, asm = sysins.CXX[name]
+        return "#pragma warning(disable : 4035)\n__forceinline %s il2c_%s(%s) %s" % (
+            rty or "void", name, ", ".join("%s %s" % (t, "abc"[n]) for n, t in enumerate(tys)) or "void", asm)
+
+    def system(self, name, srcs, d, L):
+        """A system instruction (sysins.py): the call of its intrinsic, or of a small function around the instruction
+        where this compiler has no intrinsic for it"""
+        if name == "cpuidex" and cl_major() >= 15 and srcs[2].startswith("0:"):
+            name, srcs = "cpuid", srcs[:2]       # (this __cpuid clears ecx itself, 14.00's does not)
+        tys, rty, call, since, asm = sysins.CXX[name]
+        argv = ["(%s)(%s)" % (t, self.rvalue(a, L)) for t, a in zip(tys, srcs)]
+        if call and cl_major() >= since:
+            if name in sysins.XMMINTRIN:
+                self.vectors = True
+                self.sse2 = getattr(self, "sse2", False) or name in ("movnti", "clflush", "pause", "lfence", "mfence")
+            else:
+                fn = call.split("(")[0]
+                self.intrin.add(fn)
+                INTRIN.setdefault(fn, 'extern "C" %s __cdecl %s(%s);\n#pragma intrinsic(%s)' % (
+                    rty or "void", fn, ", ".join((["int"] if "(%s" % name[-1] in call and name[1:3] == "dr" else []) + tys) or "void", fn))
+            e = call.format(*argv)
+        elif asm:
+            fn = "il2c_" + name
+            if not any((" %s(" % fn) in x for x in self.prelude_late):
+                self.prelude_late.append(self.system_helper(name))
+            e = "%s(%s)" % (fn, ", ".join(argv))
+        else:
+            raise Unsupported("this compiler has no intrinsic for %s" % name)
+        return ("%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)) if d else e + ";"
+
     def indirect_conv(self, L, d, srcs, tgt):
         """A call through a pointer that is no virtual call, with the callee's convention from the bytes: the callee
         pops its stack arguments (`stdcall=1`: `p->vt->f(p, x)` of a COM-style interface, Spore 011fd6f0) through a
@@ -585,6 +665,44 @@ class LiftEmitter(il2c.Emitter):
                 r = re.sub(r"(\(il2c_vc\d+\*\)\()(\(int\)\(%s\)|%s)\)" % (x, x), lambda m: m.group(1) + e + ")", r,
                            count=1)
         return r
+
+    def simd_call(self, name, d, srcs, L):
+        """An intrinsic of mmintrin.h / xmmintrin.h / emmintrin.h (simd.py): each operand at the type its token has, a
+        place in memory as a pointer to it, an immediate as itself."""
+        fn = "_" + name
+        self.sse2 = True
+        if fn == "_mm_cvtsd_f64":
+            self.simd_compat = True
+        if fn in ("_mm_cvtss_sd", "_mm_cvtsd_ss"):
+            self.simd_low = True
+        ms = re.match(r"^_mm_s(ll|rl|ra)i_(?:epi|pi|si)(16|32|64)$", fn)
+        if ms and int(srcs[1].split(":")[0]) >= int(ms.group(2)):       # (cl takes such a count modulo 32)
+            v = self.ctype_of(srcs[0]) == "__m64"
+            fn = fn.replace("i_", "_", 1)
+            srcs = [srcs[0], "_mm_cvtsi32_%s(%s)" % ("si64" if v else "si128", srcs[1].split(":")[0])]
+        place, pt = simd.PLACE.get(name[3:], (None, None))
+        argv = []
+        for n, a in enumerate(srcs):
+            t = strip_reg(a)
+            if a.startswith("_mm_"):
+                argv.append(a)
+            elif n == place:
+                e = self.lvalue(t)
+                m = re.match(r"^\*\([\w ]+\*\)(.*)$", e, re.S)
+                argv.append("(%s*)%s" % (pt, m.group(1) if m else "&" + e))
+            elif re.match(r"^-?\d+:1004$", t):
+                argv.append(t.split(":")[0])
+            elif self.ty(t) in simd.VEC:
+                argv.append(self.rvalue(t, L))
+            else:
+                argv.append("(%s)(%s)" % (self.ctype_of(t), self.rvalue(t, L)))
+        e = "%s(%s)" % (fn, ", ".join(argv))
+        if not d:
+            return e + ";"
+        dt, n = self.ty(d[0]), strip_reg(d[0]).rsplit(":", 1)[0]
+        if dt not in simd.VEC:
+            return "%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)
+        return "%s = %s;" % (n, self.vec_as(e, CTYPE[dt], self.decl.setdefault(n, CTYPE[dt])))
 
     def call(self, L):
         d = [t for t in L["dsts"] if not re.match(r"^pas\d+", t)]
@@ -671,13 +789,18 @@ class LiftEmitter(il2c.Emitter):
             self.gl.add(g)
             argv = [self.rvalue(a, L) for a in srcs[1:]]
             rty = self.ctype_of(d[0]) if d else "void"
-            e = "((%s (__cdecl*)(...))(*(int*)g_%08x))(%s)" % (rty, g, ", ".join(argv))
+            fast = L["notes"].get("fastcall") == "1"
+            e = "((%s (__%s*)(%s))(*(int*)g_%08x))(%s)" % (rty, "fastcall" if fast else "cdecl", ", ".join(
+                self.arg_ctype(a) for a in srcs[1:]) if fast else "...", g, ", ".join(argv))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         mv = re.match(r"^\?__lift_(mm_\w+)@@YAXXZ$", tgt)
         if mv:                                   # a vector instruction: its intrinsic (lift2il vec)
             self.vectors = True
+            if any(self.ty(x) in (simd.I, simd.D, simd.M) or self.ty(x) == "e008" for x in d + srcs[1:]) or \
+                    mv.group(1)[3:] in simd.PLACE and simd.PLACE[mv.group(1)[3:]][1] != "float" or mv.group(1) == "mm_empty":
+                return self.simd_call(mv.group(1), d, srcs[1:], L)
             fn, argv = "_" + mv.group(1), []
-            if fn in ("_mm_loadu_ps", "_mm_storeu_ps") :
+            if fn in ("_mm_loadu_ps", "_mm_storeu_ps", "_mm_stream_ps"):
                 a0 = self.lvalue(srcs[1])
                 srcs = srcs[:1] + srcs[2:]
                 argv.append("(float*)&%s" % a0 if not a0.startswith("*") else
@@ -694,13 +817,15 @@ class LiftEmitter(il2c.Emitter):
                 fn = "_mm_set_ss"
             for a in srcs[1:]:
                 e = self.rvalue(a, L)
-                argv.append(e if self.ctype_of(a) == "__m128" else re.sub(r"^\(int\)(\d+)$", r"\1", e) if
+                argv.append(e if self.ctype_of(a) in VTYPES else re.sub(r"^\(int\)(\d+)$", r"\1", e) if
                             fn == "_mm_shuffle_ps" else "(float)(%s)" % e)
             e = "%s(%s)" % (fn, ", ".join(argv))
             if not d:
                 return e + ";"
-            return "%s = %s;" % (self.lvalue(d[0]), e if self.ctype_of(d[0]) == "__m128" else "(%s)%s" % (
-                self.ctype_of(d[0]), e))
+            if self.ctype_of(d[0]) in VTYPES:
+                n = strip_reg(d[0]).rsplit(":", 1)[0]
+                return "%s = %s;" % (n, self.vec_as(e, self.ctype_of(d[0]), self.decl.setdefault(n, self.ctype_of(d[0]))))
+            return "%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)
         ms = re.match(r"^\?__lift_(Sse\w+|X87RoundToInt64)@@YAXXZ$", tgt)
         if ms:                                   # Spore's vetted inline-asm helpers (sse_helpers.h)
             self.sse_helpers = True
@@ -719,10 +844,17 @@ class LiftEmitter(il2c.Emitter):
         if tgt == "?__lift_bswap@@YAXXZ":
             self.intrin.add("_byteswap_ulong")
             return "%s = (int)_byteswap_ulong((unsigned long)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
+        if tgt == "?__lift_alloca@@YAXXZ":       # the stack probe called with a size: _alloca
+            self.intrin.add("_alloca")
+            return "%s = (int)_alloca((unsigned int)(%s));" % (self.lvalue(d[0]), self.rvalue(srcs[1], L))
         mh = re.match(r"^\?__lift_(\w+)@@YAXXZ$", tgt)
+        if mh and mh.group(1) in sysins.CXX and mh.group(1) != "rdtsc":     # a system instruction: its intrinsic
+            return self.system(mh.group(1), srcs[1:], d, L)
         if mh and mh.group(1) in HELPERS:        # an instruction C++ has no operator for: a helper of this unit
-            rty, ptys, body = HELPERS[mh.group(1)]
-            fn = "il2c_" + mh.group(1)
+            hn = mh.group(1) + ("2" if mh.group(1) in ("bsf", "bsr") and len(srcs) == 3 else "")
+            rty, ptys, body = HELPERS[hn]
+            fn = "il2c_" + hn
+            self.intrin.update(x for x in ("_BitScanForward", "_BitScanReverse") if x in body)
             if "_mm_" in body:
                 self.vectors = True
             if "_sd(" in body or "_pd(" in body or "_sd32" in body or "sd_si32" in body:
@@ -742,11 +874,17 @@ class LiftEmitter(il2c.Emitter):
             return "%s = (int)_InterlockedCompareExchange((long volatile*)(%s), (long)(%s), (long)(%s));" % ((
                 self.lvalue(d[0]),) + tuple(self.rvalue(a, L) for a in srcs[1:]))
         if tgt == "?__lift_cas64@@YAXXZ":        # lock cmpxchg8b, its zero flag the result
-            self.intrin.add("_InterlockedCompareExchange64")
+            cas = "_InterlockedCompareExchange64"
+            if cl_major() >= 14:
+                self.intrin.add(cas)
+            else:                                # 13.10 has no such intrinsic
+                cas = "il2c_casq"
+                if not any(" il2c_casq(" in x for x in self.prelude_late):
+                    self.prelude_late.append(self.system_helper("casq"))
             if not any("il2c_cas64(" in x for x in self.prelude_late):
                 self.prelude_late.append(
                     "__forceinline int il2c_cas64(int p, int lo, int hi, int nlo, int nhi) { __int64 c = ((__int64)hi << 32)"
-                    " | (unsigned int)lo; return _InterlockedCompareExchange64((__int64 volatile*)p, ((__int64)nhi << 32) | "
+                    " | (unsigned int)lo; return " + cas + "((__int64 volatile*)p, ((__int64)nhi << 32) | "
                     "(unsigned int)nlo, c) == c; }")
             return "%s = il2c_cas64(%s);" % (self.lvalue(d[0]), ", ".join("(int)(%s)" % self.rvalue(a, L) for a in srcs[1:]))
         mz = re.match(r"^\?__lift_newsz(\d+)@@YAXXZ$", tgt)
@@ -778,6 +916,8 @@ class LiftEmitter(il2c.Emitter):
             x, n = [self.rvalue(a, L) for a in srcs[1:3]]
             e = "%s((unsigned int)(%s), (int)(%s))" % (fn, x, n)
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), self.ctype_of(d[0]), e)) if d else e + ";"
+        if tgt == "?__lift_rdtsc@@YAXXZ" and cl_major() < 14:
+            return self.system("rdtsc", [], d, L)
         mi = re.match(r"^\?__lift_(xadd|xchg|rdtsc|inc|dec)@@YAXXZ$", tgt)
         if mi:                                   # lift2il's lock xadd / xchg / rdtsc: the compiler intrinsics
             argv = [self.rvalue(a, L) for a in srcs[1:]]
@@ -814,7 +954,8 @@ class LiftEmitter(il2c.Emitter):
                 if tgt.startswith("_l"):
                     self.decl.setdefault(self.name_of(tgt), "int")
             else:
-                e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
+                e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__fastcall" if L["notes"].get("fastcall") == "1" else
+                                                         "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
                                                  ", ".join(tys) or "void", fv, ", ".join(
                                                      "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
@@ -895,13 +1036,15 @@ class LiftEmitter(il2c.Emitter):
         else:
             if L["notes"].get("stdcall") == "1":
                 c["std"] = True
-            c["sigs"].add(tuple(tys))
+            fast_ = L["notes"].get("fastcall") == "1"   # its first two arguments in ecx and edx
+            c.setdefault("fast_sigs", set()).update([tuple(tys)] * fast_)
+            c["sigs"].update([tuple(tys)] * (not fast_))
             e = "FUN_%08x(%s)" % (va, ", ".join("(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
-            if va == getattr(self, "self_va", None) and len(argv) != len(self.params):
-                # a recursive call with another argument count than the definition reads: through a cast (cl
-                # still calls it directly)
-                e = "((%s (__cdecl*)(%s))&FUN_%08x)(%s)" % (CTYPE.get(self.ty(d[0]), "int") if d else "void",
-                                                          ", ".join(tys), va, ", ".join(
+            if va == getattr(self, "self_va", None) and (fast_ or len(argv) != len(self.params)):
+                # a recursive call with another argument count than the definition reads (or whose first parameter it
+                # writes char* self): through a cast (cl still calls it directly)
+                e = "((%s (__%s*)(%s))&FUN_%08x)(%s)" % (CTYPE.get(self.ty(d[0]), "int") if d else "void",
+                                                         "fastcall" if fast_ else "cdecl", ", ".join(tys), va, ", ".join(
                     "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
         for st in set(t for t in tys if t.startswith(("il2c_bv", "FUN_", "il2c_bw_"))):
             e = e.replace("(%s)(*(%s*)(" % (st, st), "(*(%s*)(" % st)   # the object itself, no functional cast
@@ -1492,13 +1635,27 @@ def static_conv(text, va, regs, first=True):
         old = [p for p in old if not p.endswith(" edx_unused")]
         conv = "__cdecl"
     body = text[m.end():]
+    for n, p in enumerate(old):                   # (an entry register declared a second time, as a local: that type)
+        d = re.search(r"(?m)^    ([\w ]+\*?) (v_a[a-z]+);\n", body)
+        if d and re.fullmatch(r"[\w ]+\*? \*?%s" % d.group(2), p):
+            old[n] = "%s %s" % (d.group(1).strip(), d.group(2))
+            body = body[:d.start()] + body[d.end():]
     new = []
     for t in regs:
         d = re.search(r"(?m)^    ([\w ]+\*?) %s;\n" % t, body)
         if not d:
             return None
+        if re.search(r"(?m)^\s*%s = " % t, body):
+            # set again later: a parameter copied to the variable first (what follows counts a temporary's assignments)
+            new.append("%s t9%s" % (d.group(1).strip(), t[1:]))
+            at = re.match(r"\s*\{\n(?:    (?!return\b|goto\b)[\w ]+\*? \w+(?:\[\d+\])*;\n)*", body).end()
+            body = body[:at] + "    %s = (%s)(t9%s);\n" % (t, d.group(1).strip(), t[1:]) + body[at:]
+            continue
         new.append("%s %s" % (d.group(1).strip(), t))
         body = body[:d.start()] + body[d.end():]
+    for d in re.findall(r"(?m)^    [\w ]+\*? v_a(?:e[abcd]x|esi|edi|ebp);\n", body):   # (edx beside them: given, too)
+        new.append(d.strip().rstrip(";"))
+        body = body.replace(d, "", 1)
     params = new + old if first else old + new
     names = [p.rsplit(" ", 1)[1].lstrip("*") for p in params]
     sig = "static %s %sFUN_%08x(%s)" % (ret, "__stdcall " if conv == "__stdcall" else "", va, ", ".join(params))
@@ -1672,10 +1829,10 @@ def fold_aggregates(body, lf):
         if base not in decl:
             continue
         inner = [M for M in range(N, N - n, -1) if "v_l%d" % M in decl]
-        if any(decl["v_l%d" % M] == "__m128" for M in inner[1:]):
+        if any(decl["v_l%d" % M] in VTYPES for M in inner[1:]):
             inner = [M for M in range(N, N - n, -4) if "v_l%d" % M in decl]
-        if decl[base] == "__m128":               # a vector in the frame: its floats by offset
-            if n != 16 or any(decl["v_l%d" % M] == "__m128" for M in inner[1:]):
+        if decl[base] in VTYPES:                 # a vector in the frame: its floats by offset
+            if n != (8 if decl[base] == "__m64" else 16) or any(decl["v_l%d" % M] in VTYPES for M in inner[1:]):
                 continue
             out = []
             for l in body.split("\n"):
@@ -1861,7 +2018,7 @@ def eh_tidy(stmts):
     return out
 
 
-DECL = re.compile(r"^    (?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128)\*? (t\d+|v_l\d+)(?:\[\d+\])?;$")
+DECL = re.compile(r"^    (?:unsigned |signed )?(?:int|char|short|float|double|bool|__int64|__m128[id]?|__m64)\*? (t\d+|v_l\d+)(?:\[\d+\])?;$")
 
 
 def body_lead(seg, add, em, state):
@@ -3249,9 +3406,14 @@ def param_homes(text, va):
     return text[:m.end()] + "\n".join(lines) if done else None
 
 
+def _x87_ret(lf):
+    """the type of a function that returns st0: a double shows only where cl would round a float (not under /fp:fast)"""
+    return "double" if lift2il.PRECISE[0] and lift2il.x87flow.wide_result(lf.img, lf.va) else "float"
+
+
 def _eh_sig(lf, va, typed):
     """A plain function's signature in an EH unit: C++ linkage (an extern "C" function is nothrow under /EHsc)."""
-    ret = "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
+    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else _x87_ret(lf) if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
         "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
     if any(re.search(r"\b_this:", l) for l in lf.lines):
         return "%s __fastcall FUN_%08x(%s)\n" % (ret, va, ", ".join(["char* self", "int edx_unused"] + typed))
@@ -3692,7 +3854,66 @@ def _first_form_first(vs, lf, va, flags):
     return _as_c(vs) if flags and "/TC" in flags.split() and os.environ.get("L2C_C89", "1") == "1" else vs
 
 
+OWN_REGS = "a register convention the C++ writer has no declaration for: "
+
+
+def own_regs(img, lf, va):
+    """The registers the function at va takes arguments in that no declaration of the writer's passes (sorted), or ():
+    eax, ebx, esi, edi, ebp; edx without ecx; ecx or edx beside stack arguments the caller cleans."""
+    r, words, pop = taken(img, va)
+    if r - {"ecx", "edx"} or r == {"edx"} or r and words and pop == 0:
+        return tuple(sorted(r))
+    return ()
+
+
+def taken(img, va):
+    """(registers, stack argument words, bytes popped) of the function at va, as two readings of its code agree on them
+    (callregs, calleefacts); nothing for an address no function starts at (a call the linker's image leaves open)."""
+    import callregs, calleefacts
+    try:
+        f = calleefacts.facts(img, va)
+    except Exception:
+        return frozenset(), frozenset(), None
+    return callregs.entry_reads(img, va) & f["regs"], f["words"], f["pop"]
+
+
+def check_regs(img, va, lf, text):
+    """Raise Unsupported when the text loses a register argument: a local that stands for a register the function is given
+    a value in (nothing sets it), or a call of such a function declared with a convention that passes it elsewhere. A
+    callee defined in the unit as a static function is all right: cl gives that one the registers itself."""
+    if not hasattr(img, "insns") or not getattr(lf, "ins", None):
+        return
+    # (a static function and a caller for it: cl's choice again)
+    own = not re.search(r"(?m)^static [^\n;]*\bFUN_%08x\(" % va, text)
+    m = own and re.search(r"(?m)^\s+[\w ]+[ *]v_a(e[abcd]x|esi|edi|ebp);$", text)
+    if m:
+        raise Unsupported(OWN_REGS + "it is given a value in %s" % m[1])
+    r, words, pop = taken(img, va) if own else (frozenset(), None, None)
+    if r - {"ecx", "edx"}:
+        raise Unsupported(OWN_REGS + "it is given a value in %s" % " and ".join(sorted(r - {"ecx", "edx"})))
+    if r and r <= {"ecx", "edx"} and words and pop == 0 and re.search(
+            r"(?m)^(?:extern \"C\" )?[^\n;]*(__fastcall|__thiscall) FUN_%08x\(char\* self, int \w+, \w[^\n;]*\)$" % va, text):
+        raise Unsupported(OWN_REGS + "it is given a value in %s and leaves its stack arguments to the caller" % " and ".join(sorted(r)))
+    for t in sorted({int(x, 16) for x in re.findall(r"\bFUN(?:r[0-9a-f]{6})?_([0-9a-f]{8})\(", text)} - {va}):
+        if lf.inside(t) or \
+                re.search(r"(?m)^(?:__declspec\(noinline\) )?static [^\n;]*\bFUN(?:r[0-9a-f]{6})?_%08x\([^\n;]*\)(?: \{.*)?$" % t, text):
+            continue
+        r = own_regs(img, lf, t)
+        if r and not re.search(r"\bFUN_%08x\(" % t, text):
+            continue                                     # (called in a static callee's stand-in alone: see regcallee)
+        if r:
+            raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(r)))
+
+
 def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
+    """(C++ text, lifter): _unit1's, refused when it loses an argument in a register (check_regs; `partial`: kept)"""
+    text, lf = _unit1(img, va, size, mask, flags, partial, od)
+    if not partial and not _FOLDING[0]:
+        check_regs(img, va, lf, text)
+    return text, lf
+
+
+def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): unit0, then (an /O2 unit) every reading again with its single-use temporaries written at
     their use (foldtmp), as variants a caller that compiles them (lbench) tries after the plain ones."""
     textmemo.begin(va)
@@ -4483,6 +4704,13 @@ def byte_locals(text):
     return text
 
 
+def asm_frame(ins, flags):
+    """MMX or packed SSE2 in an ebp frame that aligns nothing: /Od code, or an __asm block at /O2 (cl keeps the frame
+    pointer for a function with __asm; the same work in intrinsics has no frame, or one realigned for its vectors)"""
+    return "/Oy-" not in flags.split() and [i.op_str for i in ins[:2]] == ["ebp", "ebp, esp"] and \
+        not any(i.mnemonic == "and" and i.op_str.startswith("esp,") for i in ins) and any(i.mnemonic in simd.STRONG for i in ins)
+
+
 def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
     """(C++ text, lifter): _unit, then function addresses used as values resolved (`&FUN_<va>`, declared when no call
     declares it; a callee known only as a stand-in member keeps the data form g_<va>)."""
@@ -4493,8 +4721,9 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         left.clear()
     _LAST_EM = None
     try:
-        if not partial and flags and "/Od" in flags.split() and os.environ.get("L2C_ASMBLOCK", "1") == "1" and any(
-                i.mnemonic in lift2il.PONLY for i in img.insns(va, size)):
+        if not partial and flags and os.environ.get("L2C_ASMBLOCK", "1") == "1" and (
+                "/Od" in flags.split() and any(i.mnemonic in lift2il.PONLY for i in img.insns(va, size)) or
+                asm_frame(img.insns(va, size), flags)):
             # packed SSE at /Od: hand-written assembly first (asmlift refuses what cl's own /Od code does: intrinsics
             # through memory), then the intrinsics
             import asmlift
@@ -4656,8 +4885,13 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         set_ = set(re.findall(r"(?m)(?:^\s*|; )(t\d+) = ", text)) | set(re.findall(r"&\(?(t\d+)\b", text))
         dec_ = re.findall(r"(?m)^    [\w ]+\*? (t\d+);$", text)
         ndec_ = collections.Counter(dec_)
-        undef = [t for t in dec_ if occ_[t] > ndec_[t] and t not in set_ and t in getattr(lf, "entry_webs", ())]
         regs_ = getattr(lf, "entry_web_regs", {})
+        given = frozenset()
+        if any(t in set_ for t in regs_) and hasattr(img, "insns"):
+            import callregs                           # (`mov esi, eax; ..; call f; ret`: eax is an argument and set later)
+            given = callregs.entry_reads(img, va) - {"ecx", "edx"}
+        undef = [t for t in dec_ if occ_[t] > ndec_[t] and t in getattr(lf, "entry_webs", ()) and (
+            t not in set_ or set(regs_.get(t, ())) & given)]
         if undef and os.environ.get("L2C_STATICCONV", "1") == "1" and \
                 not any("ebp" in regs_.get(t, ()) for t in undef) and len(undef) <= 3:
             # an LTCG-style register convention: the static form, every parameter order tried by the caller
@@ -4673,6 +4907,8 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
             if alts:
                 text = alts[0][1]
                 lf.alt_variants = alts
+                for t in undef:                          # (the parameter static_conv copies a variable from)
+                    regs_["t9" + t[1:]] = regs_[t]
                 if getattr(lf, "goto_variants", None):   # goto rewrites: each takes the first order
                     lf.goto_variants = [(n_, static_conv(t_, va, list(undef), True) or t_)
                                         for n_, t_ in lf.goto_variants]
@@ -4958,12 +5194,12 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
                 lf.alt_variants = (getattr(lf, "alt_variants", None) or [("lib", v)]) + [("nolib", text)]
             text = v
     def last_(t):
-        # an inline-asm operand that became an array element; C has no extern "C"; 13.10's headers no _mm_cvtss_f32
+        # an inline-asm operand that became an array element; C has no extern "C"; the headers before 15.00 no _mm_cvtss_f32
         t = re.sub(r"(__asm \{ \w+ \w+ ptr )\[\(\*\([\w ]+\*\)&(\w+)\[(\d+)\]\)\]",
                    lambda m_: "%s%s[%d]" % (m_.group(1), m_.group(2), 4 * int(m_.group(3))), t)
         if flags and "/TC" in flags.split():
             t = t.replace('extern "C" ', "")
-        if "_mm_cvtss_f32(" in t and os.environ.get("C2_BUILD", "").startswith("13"):
+        if "_mm_cvtss_f32(" in t and cl_major() < 15:
             t = "#define _mm_cvtss_f32(v) ((v).m128_f32[0])\n" + t
         return t
     if "__asm" in text or (flags and "/TC" in flags.split()) or "_mm_cvtss" in text:
@@ -6314,7 +6550,11 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if od is None:
         od = (bool(flags) and "/Od" in flags.split()) or os.environ.get("L2C_OD") == "1"
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
+    lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
+    if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)):
+        raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")
+    il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
         import ilraise
         st = os.environ["L2C_RAISE"]
@@ -6363,7 +6603,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         if os.environ.get("L2C_ZEROBLOCK", "1") == "1":
             il = zero_blocks(il, lf)
     this = any(re.search(r"\b_this:", l) for l in il)
-    nargs = max([(o - 4) // 4 + 1 for o in lf.args_read] + [lf.ret_pop // 4])
+    nargs = max([(o - 4) // 4 + 1 for o in lf.args_read] + [lf.ret_pop // 4] +       # (the high half of the last one)
+                [int(x) // 4 + 1 for l in il for x in re.findall(r"\b_a(\d+):1008\b", l)])
     params = ["a%d" % (4 + 4 * k) for k in range(nargs)]
     if os.environ.get("L2C_I64PARAM", "1") == "1":
         # a parameter read as 8 bytes (`_a8:1008`: an __int64 compared / divided, Spore 011ecfa0) is one
@@ -6391,8 +6632,9 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             if isinstance(o_, int) and CTYPE.get(lf.arg_types[o_]) == "double" and "a%d" % (o_ + 4) in params and not any(
                     re.search(r"\b_a%d:" % (o_ + 4), l) for l in il):
                 params.remove("a%d" % (o_ + 4))
-    ret = "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
-        "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
+    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else _x87_ret(lf) if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
+        "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret or any(
+        re.search(r" OPRET .*<- \S+:[12]\d{3}\b", l) for l in il) else "void"        # (a tail call's result, returned)
     lang_c = bool(flags) and "/TC" in flags.split()
     this_alias = set()
     if lf.eh:
@@ -6541,7 +6783,10 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                         lf.arg_types.get(int(p[1:]), "1004")[0] in "45e" else "int", p) for p in params]
     if this:
         conv = "__fastcall"
-        plist = ["%s self" % ("int" if getattr(em, "self_assigned", False) else "char*"), "int edx_unused"] + typed
+        dx = "edx_unused"
+        if re.search(r"\bv_aedx\b", body):          # (its edx is read: a __fastcall's second argument)
+            dx, body = "v_aedx", re.sub(r"(?m)^    int v_aedx;\n", "", body)
+        plist = ["%s self" % ("int" if getattr(em, "self_assigned", False) else "char*"), "int " + dx] + typed
     elif lf.ret_pop:
         conv, plist = "__stdcall", typed
     else:
@@ -6674,9 +6919,12 @@ def inline_x87(body):
     the rounding cl adds for one (M&B 00432da0; on 13.10 even a `(float)` cast of the value rounds it).
     One use: inlined past plain temp assignments. Two uses (`m = v < m ? m : v`, a max macro: M&B 0048e5d0):
     the expression at both, which cl merges again, when no call, label or loop falls between and its operands
-    are not redefined."""
+    are not redefined. A float that is a copy of another or of a double (`t5 = (float)(t3);`) is not such a temp: it was a slot of
+    the frame, and the code did store and reload it there, which rounds."""
     lines = body.split("\n")
     idx = None
+    fl_, any_ = (set(re.findall(r"(?m)^    (?:%s) (t\d{1,3});$" % t, body)) for t in ("float", "float|double"))
+    slot = {m[1] for m in re.finditer(r"(?m)^\s*(t\d+) = \(float\)\((t\d+)\);$", body) if m[1] in fl_ and m[2] in any_}
     for x in sorted(set(re.findall(r"(?m)^    (?:float|double) (t\d{1,3});$", body)), key=lambda t: int(t[1:])):
         if idx is None:                              # lines per temporary (rebuilt after an edit)
             idx = collections.defaultdict(list)
@@ -6684,7 +6932,7 @@ def inline_x87(body):
                 for t_ in set(re.findall(r"\bt\d+\b", l_)):
                     idx[t_].append(n_)
         occ = idx.get(x, [])
-        if len(occ) not in (3, 4):
+        if len(occ) not in (3, 4) or x in slot:
             continue
         a, us = occ[1], occ[2:]
         m = re.match(r"^(\s*)%s = \((?:float|double)\)(\(.*\));$" % x, lines[a])
@@ -6850,7 +7098,38 @@ def bool_vars(text):
     return head + body
 
 
+def cl_major():
+    """the major version of the compiler the unit is for (14 = Visual C++ 2005)"""
+    m = re.match(r"\d+", os.environ.get("C2_BUILD", "14"))
+    return int(m.group(0)) if m else 14
+
+
+# min(max(x, ..), ..) and the roundings of sse_helpers.h written with intrinsics, for a checkout without that header: the
+# same values, not the same code
+SSE_FALLBACK = """#include <xmmintrin.h>
+#define IL2C_SS(f, a, b) f##_ss(_mm_set_ss(a), _mm_set_ss(b))
+__forceinline float il2c_ssf(__m128 v) { float r; _mm_store_ss(&r, v); return r; }
+__forceinline float SseMax(float x, float lo) { return il2c_ssf(IL2C_SS(_mm_max, x, lo)); }
+__forceinline float SseMin(float x, float hi) { return il2c_ssf(IL2C_SS(_mm_min, x, hi)); }
+__forceinline float SseClamp(float x, float lo, float hi) { return SseMin(SseMax(x, lo), hi); }
+__forceinline float SseMaxZero(float x) { return SseMax(0.0f, x); }
+__forceinline float SseSaturate(float x, float hi) { return SseMin(SseMaxZero(x), hi); }
+__forceinline float SseClamp01(float x) { return SseMin(SseMaxZero(x), 1.0f); }
+__forceinline int SseRoundToInt(float f) { return _mm_cvtss_si32(_mm_set_ss(f)); }
+__forceinline int SseTruncToInt(float f) { return _mm_cvttss_si32(_mm_set_ss(f)); }
+__forceinline int SseFloorToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomige_ss(_mm_set_ss(f), _mm_cvtsi32_ss(_mm_setzero_ps(), r)) ? r : r - 1; }
+__forceinline int SseCeilToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomige_ss(_mm_cvtsi32_ss(_mm_setzero_ps(), r), _mm_set_ss(f)) ? r : r + 1; }
+__forceinline unsigned char SseSaturate255ToByte(float x) { return (unsigned char)SseRoundToInt(SseMin(SseMaxZero(x) * 255.0f, 255.0f)); }
+#define SseSaturate255ToByteInPlace SseSaturate255ToByte
+__forceinline __int64 X87RoundToInt64(float f) { __int64 r; __asm { fld dword ptr [f] } __asm { fistp qword ptr [r] } return r; }
+"""
+
 INTRIN = {
+    "_alloca": 'extern "C" void* __cdecl _alloca(unsigned int);',
+    "_BitScanForward": 'extern "C" unsigned char __cdecl _BitScanForward(unsigned long*, unsigned long);\n'
+                       "#pragma intrinsic(_BitScanForward)",
+    "_BitScanReverse": 'extern "C" unsigned char __cdecl _BitScanReverse(unsigned long*, unsigned long);\n'
+                       "#pragma intrinsic(_BitScanReverse)",
     "_InterlockedExchangeAdd": 'extern "C" long __cdecl _InterlockedExchangeAdd(long volatile*, long);\n'
                                "#pragma intrinsic(_InterlockedExchangeAdd)",
     "_InterlockedExchange": 'extern "C" long __cdecl _InterlockedExchange(long volatile*, long);\n'
@@ -6881,7 +7160,7 @@ def sse_helpers_text():
             break
         p = os.path.join(d, "spore-decomp", "match", "include", "sse_helpers.h")
     if not os.path.isfile(p):
-        raise Unsupported("an SSE helper (sse_helpers.h not found: L2C_SSE_HELPERS)")
+        return SSE_FALLBACK
     return open(p).read()
 
 
@@ -6889,7 +7168,8 @@ def heads(em, lang_c, cxx=False):
     """The declarations a unit needs: headers, il2c's prelude, the globals, the callees. cxx: callees get C++
     linkage (in an EH unit an extern "C" callee is assumed not to throw, and cl would drop the state stores)."""
     head = (["#include <emmintrin.h>"] if getattr(em, "sse2", False) else ["#include <xmmintrin.h>"] if getattr(em, "vectors", False) or any(
-        v == "__m128" for v in em.decl.values()) else []) + (["#include <string.h>"] if em.needs_string else []) + \
+        v in VTYPES for v in em.decl.values()) else []) + [simd.COMPAT] * bool(getattr(em, "simd_compat", False)) + \
+        [simd.COMPAT_LOW] * bool(getattr(em, "simd_low", False)) + (["#include <string.h>"] if em.needs_string else []) + \
         ["#pragma intrinsic(%s)" % f for f in sorted(getattr(em, "intrin_pragma", ()))] + (["#include <math.h>"] if em.needs_math else []) + \
         ["".join(em.prelude)] * bool(em.prelude) + \
         [INTRIN[f] for f in sorted(em.intrin)] + list(getattr(em, "prelude_late", ())) + \
@@ -6905,7 +7185,13 @@ def heads(em, lang_c, cxx=False):
             nr = "__declspec(noreturn) " if c.get("noreturn") else ""
             mem = " ".join("%s%s FUN_%08x(%s);" % (nr, r, cva, ", ".join(sig)) for sig in sorted(c["this_sigs"]))
             head.append("struct C_%08x { %s };" % (cva, mem))
-        if (c["sigs"] or not c["this_sigs"]) and cva != getattr(em, "self_va", None):
+        for sg in sorted(c.get("fast_sigs", ())):
+            both = c["sigs"] or len(c["fast_sigs"]) > 1  # (overloads then: C++ linkage)
+            if both and lang_c:
+                raise Unsupported("callee FUN_%08x called with two conventions" % cva)
+            head.append("%s%s%s __fastcall FUN_%08x(%s);" % ("" if both else ext, "__declspec(noreturn) " if c.get(
+                "noreturn") else "", r, cva, ", ".join(sg)))
+        if (c["sigs"] or not (c["this_sigs"] or c.get("fast_sigs"))) and cva != getattr(em, "self_va", None):
             sigs = sorted(c["sigs"])
             if len(sigs) > 1 and not lang_c and (c.get("std") or any(t != "unsigned int" for sg in sigs for t in sg)) and \
                     os.environ.get("L2C_OVERLOADS", "1") == "1":

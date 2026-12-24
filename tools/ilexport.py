@@ -3,40 +3,28 @@
 CORPUS=corpus file (default work/corpus/spore_hand.jsonl). A function that does not lift is listed with the reason."""
 import sys,os,json,re
 os.environ['MSVC_REMOTE']='0'; sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+import calleefacts
 from concurrent.futures import ProcessPoolExecutor
 CORPUS=os.environ.get('CORPUS','work/corpus/spore_hand.jsonl')
+def own_sweep(img):
+    """What the image's callers say of each function (callees.py, callers.py), without their files in work/corpus: for a
+    temporary image (the tests'; EXPORT_TEMP=1)."""
+    import callees,callers
+    img._callers={k:dict(s) for k,s in callers.sweep(img).items()}
+    img._callees={k:(s.fresh,s.used,s.stale,dict(s.clean)) for k,s in callees.sweep(img).items()}
 def init(build):
-    global cm,w8_emit,lift2il,c,img,rows,X
+    global cm,w8_emit,lift2il,xmmregs,c,img,rows,X
     os.environ['C2_BUILD']=build
-    import corpus as cm, w8_emit, lift2il
+    import corpus as cm, w8_emit, lift2il, xmmregs
     from capstone import x86 as X
     c=cm.Corpus(CORPUS); img=w8_emit.Image(c.head['image']); rows={r['va']:r for r in c.rows}
-_C={}
-def callee(t,depth=0):
-    """(bytes its ret pops or None, it may write ecx, edx)"""
-    if t in _C: return _C[t]
-    _C[t]=(None,True,True)
-    pop=None; wc=wd=False; seen=set(); todo=[t]; n=0
-    while todo and n<3000:
-        a=todo.pop()
-        if a in seen: continue
-        for i in img.insns(a,16*40):
-            if i.address in seen: break
-            seen.add(i.address); n+=1
-            rs=[i.reg_name(x) for x in i.regs_access()[1]] if i.mnemonic!='nop' else []
-            wc|=any(x in('ecx','cx','cl','ch') for x in rs); wd|=any(x in('edx','dx','dl','dh') for x in rs)
-            if i.mnemonic=='call':
-                wc=wd=True; r=rows.get('%08x'%t)
-                if r and i.address+i.size>=t+r['size']: break      # its last instruction: a call that does not return (a throw)
-            if i.mnemonic.startswith('ret'): pop=i.operands[0].imm if i.operands else 0; break
-            if i.mnemonic=='jmp':
-                if i.operands[0].type==X.X86_OP_IMM: todo.append(i.operands[0].imm)
-                else: wc=wd=True
-                break
-            if i.mnemonic[0]=='j' and i.operands and i.operands[0].type==X.X86_OP_IMM: todo.append(i.operands[0].imm)
-            if i.mnemonic=='int3': break
-        else: todo.append(i.address+i.size) if a in seen and n else None
-    _C[t]=(pop,wc,wd); return _C[t]
+    if os.environ.get('EXPORT_TEMP')=='1': own_sweep(img)
+def callee(t):
+    """[bytes its ret pops or None, it may write ecx, edx, eax, the stack arguments it reads (0 = the first), the
+    registers it reads before it writes them, does it leave a value in st0 (None: not known)]: calleefacts.py, which
+    follows the calls it makes"""
+    f=calleefacts.facts(img,t,lambda a:(rows.get('%08x'%a) or {}).get('size'))
+    return [f['pop'],'ecx' in f['mod'],'edx' in f['mod'],'eax' in f['mod'],sorted(f['words']),sorted(f['regs']),f['fp']]
 def one(v):
     r=rows[v]; va=int(v,16); m=cm.unpack(r['mask']); w8_emit.MASKS={va:m}; o=dict(va=v,size=r['size'],status=r['status'],c2=r['c2'],od='/Od' in r['flags'].split())
     ins=img.insns(va,r['size']); o['nins']=len(ins)
@@ -59,10 +47,36 @@ def one(v):
         e=[i.address,i.size,i.mnemonic,t]
         if t is not None and (i.mnemonic=='call' or not(va<=t<va+r['size'])): e.append(callee(t))
         L.append(e)
-    o['ins']=L; o['helpers']=helpers(lf); return o
-def helpers(lf):
-    """The calls the lifter leaves out of the IL on purpose: the stack probe, _ftol. ilcheck runs them as they are."""
+    o['regargs']={str(a):x for a,x in lf.call_regs.items() if any(x)}
+    o['ins']=L; o['helpers']=helpers(lf,il)
+    o['throws']=[i.address for i in lf.ins if i.mnemonic=='call' and i.operands[0].type==2 and lf.throws(i.operands[0].imm&0xffffffff)]
+    o['entry_regs']=getattr(lf,'entry_web_regs',{})
+    if getattr(lf,'xmm_ret',False): o['xret']=1
+    x=xmmregs.takes(img,va) if lf.xmm_on() and not o['od'] else {}
+    if x: o['entry_xmm']=x                                # the floats it is given in xmm registers: their bytes
+    o['sys']=system(lf,il)
+    return o
+def system(lf,il):
+    """The instructions the emulator cannot judge (sysins.py), as [address, size, description]: ilcheck gives both sides
+    the same made-up results and compares what goes in. An int3 (filler after a call, or __debugbreak) and an fs: access
+    (the EH frame's, a thread variable's) only where the IL has one: the others are not the function's own code."""
+    import sysins
+    own={l.split()[1] for l in il if '__lift_' in l}; out=[]
+    for i in lf.ins:
+        d=sysins.decode(i,i.reg_name)
+        if d is None: continue
+        if (d['name']=='debugbreak' or 'fs' in d['name'][:7] and d['name'][:4] in('read','writ')) and '%x'%i.address not in own: continue
+        if d['name']=='cpuid': d['leaf']=not calleefacts.only_for(lf.ins,i,'ecx',img.md.reg_name)
+        out.append([i.address,i.size,d])
+    return out
+def helpers(lf,il):
+    """The calls the lifter leaves out of the IL on purpose: the stack probe (_alloca's too), _ftol, and what 64-bit
+    operators call (_allshl, _alldiv, _aulldvrm: the IL has the operator at the call). ilcheck runs them as they are."""
     h=[lf.ins[lf.chkstk[0]].address] if getattr(lf,'chkstk',None) else []
+    h+=[i.address for k,i in enumerate(lf.ins) if i.mnemonic=='call' and lf.alloca_align(k)]
+    ops=[l.split(None,3) for l in il if l[:2]=='I ']; calls={x[1] for x in ops if x[2]=='OPCALL'}
+    wide={x[1] for x in ops if x[2] not in('OPCALL','OPARG','OPASSIGN') and re.search(r'\| \S+:[12]008 <-',x[3])}-calls
+    h+=[i.address for i in lf.ins if i.mnemonic=='call' and '%x'%i.address in wide]
     return h+[i.address for i in lf.ins if i.mnemonic=='call' and i.operands[0].type==X.X86_OP_IMM and lf.is_ftol(i.operands[0].imm&0xffffffff)]
 if __name__=='__main__':
     V=open(sys.argv[1]).read().split(); J=int(sys.argv[3]) if len(sys.argv)>3 else 3

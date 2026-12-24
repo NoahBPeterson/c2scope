@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""liftforms.py: does the lifter know every x86 / x87 / SSE instruction cl can write? One tiny function per form.
+"""liftforms.py: does the lifter know every x86 / x87 / MMX / SSE / SSE2 instruction cl can write? One tiny function per form.
 
   liftforms.py run [--only REGEX] [--jobs N] [--all] [--keep DIR]
                                  build the functions (c2's own inline assembler), lift each (lift2il.py) and run the
@@ -9,12 +9,12 @@
   liftforms.py show NAME         one case: its instructions, its IL and the verdict
   liftforms.py list [--c2dll F]  the instruction names in c2.dll's own table, each covered / left out (why) / MISSING
 
-A form is an instruction with the kinds of its operands (r8 r8h r16 r32 m8..m80 i, sti, xmm; r8h: ah bh ch dh). An
+A form is an instruction with the kinds of its operands (r8 r8h r16 r32 m8..m128 i, sti, xmm, mm; r8h: ah bh ch dh). An
 instruction that sets flags is also tried with every condition cl reads after it, as a jump and as a setcc.
 
 The cases are single instructions between plain loads and stores, so they test what the lifter knows about each
-instruction and nothing else: calling conventions, x87 values across jumps and calls, and the shapes cl makes of
-several instructions are other tests' work. A right case is right for the values tried (it is a test, not a proof).
+instruction and nothing else: calling conventions (liftcalls.py), x87 values across jumps and calls (liftx87.py) and the
+shapes cl makes of several instructions are other tests' work. A right case is right for the values tried (it is a test, not a proof).
 
 Needs cl and link (VC/Bin of the default build) and a Python with unicorn (`uv sync --extra liftcheck`, or
 LIFTCHECK_PYTHON=/path/to/python).
@@ -28,6 +28,7 @@ sys.path.insert(0, HERE)
 # ---- the cases ------------------------------------------------------------------------------------------------------
 # A case: name -> (setup, instructions, results). edx = p, eax = a, ecx = b on entry; results are stored at [edx+32..].
 CASES = {}
+SYSTEM = set()                                     # those with an instruction sysins.py's model stands in for
 GPR = "mov edx, [esp+4]|mov eax, [esp+8]|mov ecx, [esp+12]"
 OUT = "mov [edx+32], eax|mov [edx+36], ecx"
 DST = {"r8": "al", "r8h": "ah", "r16": "ax", "r32": "eax", "m8": "byte ptr [edx]", "m16": "word ptr [edx]",
@@ -55,6 +56,93 @@ def flagged(name, body, op, setup=GPR, out=OUT):
         case("%s / j%s" % (name, cc), body + "|j%s skip|mov dword ptr [edx+40], 1|skip:" % cc, setup, out)
         case("%s / set%s" % (name, cc), body + "|set%s cl|movzx ecx, cl|mov [edx+40], ecx" % cc, setup,
              "mov [edx+32], eax")
+
+
+def system_cases():
+    """What has an intrinsic and no operator. sysins.py's instructions are not run by the emulator: a model of the
+    hardware answers both sides, and the C++'s own instruction has to be the same one (listing() says which)"""
+    S, E = "push ebx|push esi|mov esi, [esp+12]|mov eax, [esp+16]|mov ecx, [esp+20]", "|pop esi|pop ebx"
+    R4 = "mov [esi+32], eax|mov [esi+36], ebx|mov [esi+40], ecx|mov [esi+44], edx" + E
+
+    def sy(name, body, out="mov [esi+32], eax" + E, setup=S):
+        case(name, body, setup, out)
+        SYSTEM.add(name)
+    sy("cpuid", "cpuid", R4)
+    sy("cpuid (the subleaf set)", "mov ecx, 1|cpuid", R4)
+    sy("cpuid (the subleaf 0)", "xor ecx, ecx|cpuid", R4)
+    sy("cpuid (the subleaf set before a jump)", "mov ecx, 1|test eax, eax|jns skip|mov eax, 4|skip:|cpuid", R4)
+    sy("cpuid (the subleaf set in one arm)", "xor ecx, ecx|test eax, eax|jns skip|mov ecx, 2|skip:|cpuid", R4)
+    sy("cpuid (the subleaf set, eax by a loop)", "mov edx, eax|and edx, 3|mov ecx, 1|again:|inc eax|dec edx|jns again|cpuid", R4)
+    sy("cpuid (edx only)", "mov eax, 1|cpuid|mov eax, edx")
+    sy("cpuid (into four dwords)", "cpuid|lea esi, [esi+32]|mov [esi], eax|mov [esi+4], ebx|mov [esi+8], ecx|mov [esi+12], edx", E[1:])
+    for op in "rdtsc rdmsr rdpmc".split():
+        sy(op, op, "mov [esi+32], eax|mov [esi+36], edx" + E)
+        sy(op + " (low half)", op)
+    sy("wrmsr", "mov edx, [esi]|wrmsr")
+    for w, r in (("8", "al"), ("16", "ax"), ("32", "eax")):
+        sy("in r%s,dx" % w, "mov edx, ecx|in %s, dx" % r)
+        sy("in r%s,i" % w, "in %s, 60h" % r)
+        sy("out dx,r%s" % w, "mov edx, ecx|out dx, %s" % r)
+        sy("out i,r%s" % w, "out 61h, %s" % r)
+    for c in "bwd":
+        s = S + "|push edi|mov edx, ecx|mov ecx, 3"
+        sy("rep ins" + c, "lea edi, [esi+48]|rep ins" + c, "pop edi" + E, s)
+        sy("rep outs" + c, "push esi|rep outs%s|mov eax, esi|pop esi|sub eax, esi" % c, "mov [esi+32], eax|pop edi" + E, s)
+        sy("ins" + c, "lea edi, [esi+48]|ins" + c, "pop edi" + E, s)
+        sy("outs" + c, "outs" + c, "pop edi" + E, s)
+    for op in "hlt wbinvd cli sti pause sfence lfence mfence int~2ch".replace("~", "_").split():
+        op = op.replace("_", " ")
+        sy(op, op)
+    sy("int 3", "int 3|add eax, ecx")
+    for op in "invlpg lidt sidt clflush prefetcht0 prefetcht1 prefetcht2 prefetchnta".split():
+        sy(op, "%s [esi+48]" % op)
+        sy(op + " (register)", "%s [esi]" % op)
+    sy("fxsave / fxrstor", "fxsave [esi-256]|fxrstor [esi-256]")
+    sy("movnti m32,r32", "movnti [esi+48], eax")
+    sy("ldmxcsr", "ldmxcsr dword ptr [esi+16]")
+    sy("stmxcsr", "stmxcsr dword ptr [esi+48]")
+    sy("stmxcsr / ldmxcsr (a local)", "push ecx|stmxcsr dword ptr [esp]|mov eax, [esp]|or eax, 8040h|mov [esp], eax|ldmxcsr dword ptr [esp]|pop ecx")
+    sy("lsl r32,r32", "lsl eax, ecx")
+    sy("pushfd / pop", "pushfd|pop eax")
+    sy("push / popfd", "push ecx|popfd")
+    sy("pushfd / popfd", "pushfd|pop eax|mov ecx, eax|xor eax, 200000h|push eax|popfd|pushfd|pop eax|xor eax, ecx")
+    for r in ("cr0", "cr2", "cr3", "dr0", "dr3", "dr6", "dr7"):
+        sy("mov r32,%s" % r, "mov eax, " + r)
+        sy("mov %s,r32" % r, "mov %s, ecx" % r)
+    for op, b, s in (("mov r32,cr4", "0f 20 e0", ""), ("mov cr4,r32", "0f 22 e1", ""), ("ud2", "0f 0b", ""), ("vmxoff", "0f 01 c4", ""),
+                     ("clgi", "0f 01 dd", ""), ("stgi", "0f 01 dc", ""), ("skinit", "0f 01 de", ""), ("vmload", "0f 01 da", ""),
+                     ("vmrun", "0f 01 d8", ""), ("vmsave", "0f 01 db", ""), ("invlpga", "0f 01 df", ""), ("vmptrst", "0f c7 7e 30", ""),
+                     ("monitor", "0f 01 c8", "mov edx, 5"), ("mwait", "0f 01 c9", "")):       # (names cl's assembler lacks)
+        sy(op, (s + "|" if s else "") + "|".join("_emit 0%sh" % x for x in b.split()))
+    for w, r, r2 in (("byte", "al", "cl"), ("word", "ax", "cx"), ("dword", "eax", "ecx")):
+        sy("mov r,fs:[i] (%s)" % w, "mov %s, %s ptr fs:[24h]" % (r, w))
+        sy("mov r,fs:[r] (%s)" % w, "mov %s, %s ptr fs:[ecx]" % (r, w))
+        if w != "dword":
+            sy("movzx r32,fs:[i] (%s)" % w, "movzx eax, %s ptr fs:[24h]" % w)
+            sy("movsx r32,fs:[i] (%s)" % w, "movsx eax, %s ptr fs:[24h]" % w)
+        sy("mov fs:[i],r (%s)" % w, "mov %s ptr fs:[24h], %s|mov %s, %s ptr fs:[24h]" % (w, r2, r, w))
+        sy("mov fs:[r],i (%s)" % w, "mov %s ptr fs:[ecx], 5" % w)
+    # these the emulator does run
+    for op in "bt bts btr btc".split():
+        for k in ("", "lock ") if op in ("bts", "btr") else ("",):
+            case("%s%s m32,r32 / setb" % (k, op), "and ecx, 7fh|%s%s dword ptr [edx], ecx|setb al|movzx eax, al" % (k, op))
+            case("%s%s m32,r32 / jb" % (k, op), "and ecx, 7fh|%s%s dword ptr [edx+4], ecx|mov eax, 1|jb skip|mov eax, 2|skip:" % (k, op))
+        for k in ("", "lock ") if op in ("bts", "btr") else ("",):
+            case("%s%s m32,i / setb" % (k, op), "%s%s dword ptr [edx+4], 5|setb al|movzx eax, al" % (k, op))
+    for op in "and or xor".split():
+        case("lock %s m32,r32" % op, "lock %s dword ptr [edx], ecx" % op)
+        case("lock %s m32,i" % op, "lock %s dword ptr [edx+8], 1234h" % op)
+        case("lock %s m32,r32 / sete" % op, "lock %s dword ptr [edx], ecx|sete al|movzx eax, al" % op)
+    case("lock cmpxchg m16,r16", "mov ax, word ptr [edx+8]|lock cmpxchg word ptr [edx+8], cx|movsx eax, ax")
+    case("lock cmpxchg m32,r32 (an offset)", "lock cmpxchg dword ptr [edx+8], ecx")
+    case("lock cmpxchg m32,r32 / sete", "mov eax, [edx+8]|lock cmpxchg dword ptr [edx+8], ecx|sete al|movzx eax, al")
+    q = S + "|mov ebx, eax"
+    case("lock cmpxchg8b m64", "mov eax, [esi+8]|mov edx, [esi+12]|lock cmpxchg8b qword ptr [esi+8]", q, "mov [esi+32], eax|mov [esi+36], edx" + E)
+    case("lock cmpxchg8b m64 (not equal)", "mov eax, [esi]|mov edx, [esi+12]|lock cmpxchg8b qword ptr [esi+8]", q, "mov [esi+32], eax|mov [esi+36], edx" + E)
+    case("lock cmpxchg8b m64 / sete", "mov eax, [esi]|mov edx, [esi+4]|lock cmpxchg8b qword ptr [esi]|sete al|movzx eax, al", q, "mov [esi+32], eax" + E)
+    for op in "bsf bsr".split():
+        case("%s r32,r32 (0 keeps the destination)" % op, "mov eax, -1|%s eax, ecx" % op)
+        case("%s r32,m32 (0 keeps the destination)" % op, "mov eax, 32|%s eax, dword ptr [edx+8]" % op)
 
 
 def build_cases():
@@ -170,6 +258,19 @@ def build_cases():
         case("cmps%s" % x, "cmps%s|sete al|movzx eax, al|mov [edi+16], eax" % x, s_, r_)
         case("scas%s" % x, "mov eax, [esp+20]|scas%s|sete al|movzx eax, al|mov [edi+16], eax" % x, s_, r_)
         case("repe cmps%s" % x, "mov ecx, 5|xor edx, edx|repe cmps%s|sete dl|mov eax, [esp+16]|mov [eax], edx" % x, s_, r_)
+    # several in a row, each from where the one before left the pointers (a small struct copied or cleared at /O1)
+    for t in ("movsd|movsd|movsd", "movsd|movsw|movsb", "movsb|movsb|movsd", "movsw|movsd|movsd", "mov ecx, 3|rep movsd|movsd|movsw",
+              "mov ecx, 3|rep movsd|movsb", "mov ecx, 3|rep movsd|movsw|movsb", "mov ecx, 5|rep movsb|movsd|movsd",
+              "mov ecx, 3|rep movsw|movsd", "mov ecx, 2|rep movsd|mov cl, 3|rep movsb", "mov ecx, 2|rep movsd|mov ecx, 2|rep movsd|movsd",
+              "mov eax, [esp+20]|and eax, 7|mov ecx, eax|rep movsd|movsd|movsw", "movsd|add esi, 4|movsd|sub edi, 2|movsd",
+              "lodsd|stosd|lodsd|add eax, 5|stosd|movsd", "lodsb|stosb|lodsw|stosw|movsb", "xor eax, eax|scasb|movsd|scasd|movsd"):
+        case(t.replace("|", "; "), t, s_, r_)
+    for t in ("stosd|stosd|stosd", "stosd|stosw|stosb", "stosb|stosd|stosw", "mov ecx, 3|rep stosd|stosw", "mov ecx, 3|rep stosd|stosb",
+              "mov ecx, 3|rep stosd|stosw|stosb", "mov ecx, 3|rep stosd|stosd", "mov ecx, 5|rep stosb|stosd", "mov ecx, 3|rep stosw|stosd",
+              "stosd|movsd|stosd|movsw|stosb", "mov ecx, 3|rep stosd|movsd|movsd"):
+        for v, z in (("0", "xor eax, eax"), ("a", "mov eax, [esp+20]"), ("-1", "or eax, -1")):
+            case("%s (eax = %s)" % (t.replace("|", "; "), v), z + "|" + t, s_, r_)
+    case("movsd three times; the pointers after them", "movsd|movsd|movsd|mov eax, esi|sub eax, [esp+16]|mov [edi], eax|mov eax, edi|sub eax, [esp+12]|mov [edi+4], eax", s_, r_)
     case("repne scasb", "xor eax, eax|mov ecx, 5|repne scasb|mov eax, [esp+16]|mov [eax], ecx", s_, r_)
     # x87: st0 = x, st1 = y (doubles at p, p+8); results stored as doubles
     f1 = "mov edx, [esp+4]|fld qword ptr [edx]"
@@ -284,6 +385,22 @@ def build_cases():
     case("movlpd xmm,m64", "xorps xmm0, xmm0|movlpd xmm0, qword ptr [edx+16]", s1, "movsd qword ptr [edx+32], xmm0")
     case("cvtdq2ps xmm,xmm", "movd xmm0, dword ptr [edx]|cvtdq2ps xmm0, xmm0", s1, "movss dword ptr [edx+32], xmm0")
     case("cvtdq2pd xmm,xmm", "movd xmm0, dword ptr [edx]|cvtdq2pd xmm0, xmm0", s1, "movsd qword ptr [edx+32], xmm0")
+    # scalar SSE that only an intrinsic writes
+    for x, n, m in (("ss", 32, "dword"), ("sd", 64, "qword")):
+        s, z = ("mov edx, [esp+4]|mov%s xmm0, %s ptr [edx]|mov%s xmm1, %s ptr [edx+8]" % (x, m, x, m)), \
+            "mov%s %s ptr [edx+32], xmm0" % (x, m)
+        for op in "eq lt le neq nlt nle ord unord".split():
+            case("cmp%s%s xmm,xmm" % (op, x), "cmp%s%s xmm0, xmm1" % (op, x), s, z)
+            case("cmp%s%s xmm,m%d" % (op, x, n), "cmp%s%s xmm0, %s ptr [edx+16]" % (op, x, m), s, z)
+        if x == "ss":
+            for op in "rcpss rsqrtss".split():
+                case("%s xmm,xmm" % op, "%s xmm0, xmm1" % op, s, z)
+                case("%s xmm,m32" % op, "%s xmm0, dword ptr [edx+16]" % op, s, z)
+            for op in "minss maxss".split():
+                case("%s xmm,m32 (a parameter)" % op, "%s xmm0, dword ptr [esp+8]" % op, s, z)
+            case("cvtss2si r32,xmm", "cvtss2si eax, xmm1|mov [edx+32], eax", s, "")
+            case("cvtss2si r32,m32", "cvtss2si eax, dword ptr [edx+16]|mov [edx+32], eax", s, "")
+            case("cvtss2si r32,m32 (a parameter)", "cvtss2si eax, dword ptr [esp+8]|mov [edx+32], eax", s, "")
     # packed
     p1 = "mov edx, [esp+4]|movups xmm0, [edx]|movups xmm1, [edx+16]"
     pz = "movups [edx+32], xmm0"
@@ -301,6 +418,183 @@ def build_cases():
     for op in "movlps movhps".split():
         case("%s xmm,m64" % op, "%s xmm0, qword ptr [edx+24]" % op, p1, pz)
         case("%s m64,xmm" % op, "%s qword ptr [edx+48], xmm0" % op, p1, "")
+    for op in "eq lt le neq nlt nle ord unord".split():
+        case("cmp%sss xmm,xmm (packed)" % op, "cmp%sss xmm0, xmm1" % op, p1, pz)
+    for op in "rcpss rsqrtss sqrtss".split():
+        case("%s xmm,xmm (packed)" % op, "%s xmm0, xmm1" % op, p1, pz)
+        case("%s xmm,xmm (itself, packed)" % op, "%s xmm0, xmm0" % op, p1, pz)
+    case("movntps m128,xmm", "movntps [edx+32], xmm0", p1, "")
+    system_cases()
+    simd_cases()
+
+
+def simd_cases():
+    """MMX, packed double and packed integer SSE2. Every instruction with a register and a memory source."""
+    # 32 bytes at p, 16 more at p+48..63; the result at p+32
+    pi = "mov edx, [esp+4]|movdqu xmm0, [edx]|movdqu xmm1, [edx+16]"
+    zi = "movdqu [edx+32], xmm0"
+    mi = "mov edx, [esp+4]|movq mm0, qword ptr [edx]|movq mm1, qword ptr [edx+8]"
+    qi = "movq qword ptr [edx+32], mm0|emms"
+    pd = "mov edx, [esp+4]|movupd xmm0, [edx]|movupd xmm1, [edx+16]"
+    zd = "movupd [edx+32], xmm0"
+    ps = "mov edx, [esp+4]|movups xmm0, [edx]|movups xmm1, [edx+16]"
+    zs = "movups [edx+32], xmm0"
+
+    def aligned(name, body, setup, out):
+        """the case in a frame cl aligns for a vector, whose 16 bytes are at esp"""
+        case(name, body, "push ebp|mov ebp, esp|and esp, -16|sub esp, 16|" + setup.replace("[esp+4]", "[ebp+8]"),
+             out + "|mov esp, ebp|pop ebp")
+    both = "paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw paddusb paddusw psubsb psubsw psubusb psubusw pand " \
+        "pandn por pxor pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd pmaddwd pmulhw pmullw pmulhuw pmuludq pavgb pavgw " \
+        "psadbw pmaxsw pmaxub pminsw pminub packsswb packssdw packuswb punpckhbw punpckhwd punpckhdq punpcklbw punpcklwd " \
+        "punpckldq".split()
+    shifts = "psllw pslld psllq psraw psrad psrlw psrld psrlq".split()
+    for op in both + shifts + ["punpcklqdq", "punpckhqdq"]:
+        cnt = "|pand xmm1, xmm2" if op in shifts else ""               # (a count above the width as well: 0..31)
+        s_ = pi + ("|mov eax, 31|movd xmm2, eax" if cnt else "")
+        case("%s xmm,xmm" % op, (cnt[1:] + "|" if cnt else "") + "%s xmm0, xmm1" % op, s_, zi)
+        aligned("%s xmm,m128" % op, (cnt[1:] + "|" if cnt else "") + "movdqa [esp], xmm1|%s xmm0, [esp]" % op, s_, zi)
+    for op in both + shifts:
+        cnt = "pand mm1, mm2|" if op in shifts else ""
+        s_ = mi + ("|mov eax, 31|movd mm2, eax" if cnt else "")
+        case("%s mm,mm" % op, cnt + "%s mm0, mm1" % op, s_, qi)
+        case("%s mm,m64" % op, "%s mm0, %s ptr [edx+16]" % (op, "dword" if op.startswith("punpckl") else "qword"), mi, qi)
+    for op in shifts:
+        for n in ("1", "7", "15", "40"):
+            case("%s xmm,%s" % (op, n), "%s xmm0, %s" % (op, n), pi, zi)
+            case("%s mm,%s" % (op, n), "%s mm0, %s" % (op, n), mi, qi)
+    for op in ("pslldq", "psrldq"):
+        for n in ("1", "4", "8", "15", "16"):
+            case("%s xmm,%s" % (op, n), "%s xmm0, %s" % (op, n), pi, zi)
+    for op in "pxor pandn psubd pcmpeqb pcmpeqw pcmpeqd pcmpgtd por pand".split():      # a register with itself
+        case("%s xmm,same" % op, "%s xmm0, xmm0" % op, pi, zi)
+        case("%s mm,same" % op, "%s mm0, mm0" % op, mi, qi)
+    case("pcmpeqd xmm,same (unset)", "pcmpeqd xmm3, xmm3|psrld xmm3, 1|pand xmm0, xmm3", pi, zi)
+    case("pxor mm,same (unset)", "pxor mm3, mm3|punpcklbw mm0, mm3", mi, qi)
+    for i in ("0", "55h", "0e4h", "1bh", "4eh"):
+        for op in "pshufd pshuflw pshufhw".split():
+            case("%s xmm,xmm,%s" % (op, i), "%s xmm0, xmm1, %s" % (op, i), pi, zi)
+        aligned("pshufd xmm,m128,%s" % i, "movdqa [esp], xmm1|pshufd xmm0, [esp], %s" % i, pi, zi)
+        case("pshufw mm,mm,%s" % i, "pshufw mm0, mm1, %s" % i, mi, qi)
+        case("pshufw mm,m64,%s" % i, "pshufw mm0, qword ptr [edx+16], %s" % i, mi, qi)
+    for n in ("0", "1", "3"):
+        case("pextrw r32,xmm,%s" % n, "pextrw eax, xmm0, %s|mov [edx+32], eax" % n, pi, "")
+        case("pextrw r32,mm,%s" % n, "pextrw eax, mm0, %s|mov [edx+32], eax" % n, mi, "emms")
+        case("pinsrw xmm,r32,%s" % n, "mov eax, [esp+8]|pinsrw xmm0, eax, %s" % n, pi, zi)
+        case("pinsrw xmm,m16,%s" % n, "pinsrw xmm0, word ptr [edx+18], %s" % n, pi, zi)
+        case("pinsrw mm,r32,%s" % n, "mov eax, [esp+8]|pinsrw mm0, eax, %s" % n, mi, qi)
+        case("pinsrw mm,m16,%s" % n, "pinsrw mm0, word ptr [edx+18], %s" % n, mi, qi)
+    case("pextrw r32,xmm,7", "pextrw eax, xmm0, 7|mov [edx+32], eax", pi, "")
+    case("pinsrw xmm,r32,7", "mov eax, [esp+8]|pinsrw xmm0, eax, 7", pi, zi)
+    case("pmovmskb r32,xmm", "pmovmskb eax, xmm0|mov [edx+32], eax", pi, "")
+    case("pmovmskb r32,mm", "pmovmskb eax, mm0|mov [edx+32], eax", mi, "emms")
+    m2 = "push edi|mov edi, [esp+8]"
+    case("maskmovdqu xmm,xmm", "movdqu xmm0, [edi]|movdqu xmm1, [edi+16]|add edi, 32|maskmovdqu xmm0, xmm1", m2, "pop edi")
+    case("maskmovq mm,mm", "movq mm0, qword ptr [edi]|movq mm1, qword ptr [edi+8]|add edi, 32|maskmovq mm0, mm1", m2, "emms|pop edi")
+    # moves
+    case("movdqa xmm,xmm", "movdqa xmm2, xmm0|paddd xmm0, xmm1|pxor xmm0, xmm2", pi, zi)
+    aligned("movdqa xmm,m128 / m128,xmm", "movdqa [esp], xmm1|movdqa xmm0, [esp]", pi, zi)
+    case("movdqu xmm,m128 / m128,xmm", "", pi, zi)
+    case("movq xmm,xmm (packed)", "movq xmm0, xmm1", pi, zi)
+    case("movq xmm,m64 (packed)", "movq xmm0, qword ptr [edx+24]|paddd xmm0, xmm1", pi, zi)
+    case("movq m64,xmm (packed)", "paddd xmm0, xmm1|movq qword ptr [edx+48], xmm0", pi, "")
+    case("movd xmm,r32 (packed)", "mov eax, [esp+8]|movd xmm0, eax|paddd xmm0, xmm1", pi, zi)
+    case("movd xmm,m32 (packed)", "movd xmm0, dword ptr [edx+20]|paddd xmm0, xmm1", pi, zi)
+    case("movd r32,xmm (packed)", "paddd xmm0, xmm1|movd eax, xmm0|mov [edx+32], eax", pi, "")
+    case("movd m32,xmm (packed)", "paddd xmm0, xmm1|movd dword ptr [edx+32], xmm0", pi, "")
+    case("movd mm,r32", "mov eax, [esp+8]|movd mm0, eax", mi, qi)
+    case("movd mm,m32", "movd mm0, dword ptr [edx+20]", mi, qi)
+    case("movd r32,mm", "movd eax, mm0|mov [edx+32], eax", mi, "emms")
+    case("movd m32,mm", "movd dword ptr [edx+32], mm0", mi, "emms")
+    case("movq mm,mm", "movq mm2, mm0|paddd mm0, mm1|pxor mm0, mm2", mi, qi)
+    case("movq mm,m64 / m64,mm", "", mi, qi)
+    case("movq2dq xmm,mm", "movq mm0, qword ptr [edx+8]|movq2dq xmm0, mm0|emms", pi, zi)
+    case("movdq2q mm,xmm", "movdq2q mm0, xmm1", pi, qi)
+    # (not to a local: cl 14.00 keeps one in a register and writes `movntdq xmm0, xmm0`, which no processor has)
+    case("movntdq m128,xmm", "lea ecx, [edx+47]|and ecx, -16|movntdq [ecx], xmm1", pi, "")
+    case("movntpd m128,xmm", "lea ecx, [edx+47]|and ecx, -16|movntpd [ecx], xmm1", pd, "")
+    case("movntq m64,mm", "movntq qword ptr [edx+32], mm0", mi, "emms")
+    case("splat movd; pshufd 0", "mov eax, [esp+8]|movd xmm0, eax|pshufd xmm0, xmm0, 0", pi, zi)
+    case("mm stack slot", "sub esp, 8|movq qword ptr [esp], mm0|mov eax, [esp]|mov ecx, [esp+4]|add esp, 8|mov [edx+32], eax|"
+         "mov [edx+36], ecx", mi, "emms")
+    case("mm across a jump", "mov eax, [esp+8]|test eax, eax|je skip|paddw mm0, mm1|skip:", mi, qi)
+    case("xmm across a jump", "mov eax, [esp+8]|test eax, eax|je skip|paddw xmm0, xmm1|skip:", pi, zi)
+    case("mulss xmm,m32; the low float of a vector", "movss xmm2, dword ptr [edx+16]|mulss xmm2, xmm0|movss dword ptr [edx+32], xmm2|"
+         "addps xmm0, xmm1|movups [edx+36], xmm0", ps, "")
+    case("movq xmm,xmm (double)", "movsd xmm0, qword ptr [edx]|movq xmm1, xmm0|addsd xmm0, qword ptr [edx+8]|mulsd xmm1, xmm0|"
+         "movsd qword ptr [edx+32], xmm1", "mov edx, [esp+4]", "")
+    # variables loaded by halves or lanes and never set: what the registers held on entry does not reach the result
+    case("movlps xmm (unset),m64", "movlps xmm2, qword ptr [edx]|mulps xmm2, xmm1|cvtps2pi mm0, xmm2|"
+         "movq qword ptr [edx+32], mm0", ps, "emms")
+    case("cvtpi2ps xmm (unset),mm", "movq mm0, qword ptr [edx]|movq mm1, qword ptr [edx+8]|cvtpi2ps xmm2, mm0|cvtpi2ps xmm3, mm1|"
+         "shufps xmm2, xmm3, 44h|emms|movups [edx+32], xmm2", "mov edx, [esp+4]", "")
+    case("punpckhwd mm (unset),mm; psrad", "punpckhwd mm2, mm0|punpcklwd mm3, mm0|psrad mm2, 16|psrad mm3, 16|packssdw mm2, mm3|"
+         "movq qword ptr [edx+32], mm2", mi, "emms")
+    case("punpcklwd xmm (unset),xmm; psrad", "punpcklwd xmm2, xmm0|punpckhwd xmm3, xmm0|psrad xmm2, 16|psrad xmm3, 20|"
+         "packssdw xmm2, xmm3|movdqa xmm0, xmm2", pi, zi)
+    # MMX, then x87 after emms
+    case("emms; x87", "paddw mm0, mm1|movq qword ptr [edx+40], mm0|emms|fld qword ptr [edx+16]|fadd qword ptr [edx+24]|"
+         "fstp qword ptr [edx+32]", mi, "")
+    # packed double
+    for op in "addpd subpd mulpd divpd minpd maxpd andpd andnpd orpd xorpd unpcklpd unpckhpd sqrtpd".split() + \
+            ["cmp%spd" % c for c in "eq lt le unord neq nlt nle ord".split()]:
+        case("%s xmm,xmm" % op + (" (packed)" if op in ("andpd", "andnpd", "orpd", "xorpd") else ""), "%s xmm0, xmm1" % op, pd, zd)
+        aligned("%s xmm,m128" % op, "movapd [esp], xmm1|%s xmm0, [esp]" % op, pd, zd)
+    case("xorpd xmm,same (packed)", "xorpd xmm0, xmm0|addpd xmm0, xmm1", pd, zd)
+    for i in "0123":
+        case("shufpd xmm,xmm,%s" % i, "shufpd xmm0, xmm1, %s" % i, pd, zd)
+        aligned("shufpd xmm,m128,%s" % i, "movapd [esp], xmm1|shufpd xmm0, [esp], %s" % i, pd, zd)
+    case("movmskpd r32,xmm", "movmskpd eax, xmm0|mov [edx+32], eax", pd, "")
+    case("movapd xmm,xmm (packed)", "movapd xmm2, xmm0|addpd xmm0, xmm1|mulpd xmm0, xmm2", pd, zd)
+    aligned("movapd xmm,m128 / m128,xmm", "movapd [esp], xmm1|movapd xmm0, [esp]", pd, zd)
+    case("movupd xmm,m128 / m128,xmm", "", pd, zd)
+    for op in ("movlpd", "movhpd"):
+        case("%s xmm,m64 (packed)" % op, "%s xmm0, qword ptr [edx+24]" % op, pd, zd)
+        case("%s m64,xmm" % op, "%s qword ptr [edx+48], xmm0" % op, pd, "")
+    for op in "addsd subsd mulsd divsd minsd maxsd sqrtsd cmpltsd cmpneqsd".split():      # the low half of a vector
+        case("%s xmm,xmm (packed)" % op, "%s xmm0, xmm1" % op, pd, zd)
+        case("%s xmm,m64 (packed)" % op, "%s xmm0, qword ptr [edx+24]" % op, pd, zd)
+    case("movsd xmm,xmm (packed)", "movsd xmm0, xmm1", pd, zd)
+    case("movsd xmm,m64 (packed)", "movsd xmm0, qword ptr [edx+24]", pd, zd)
+    case("movsd m64,xmm (packed)", "addpd xmm0, xmm1|movsd qword ptr [edx+32], xmm0", pd, "")
+    case("movss xmm,xmm (packed)", "movss xmm0, xmm1", ps, zs)
+    case("movss xmm (zeroed),xmm (packed)", "xorps xmm2, xmm2|movss xmm2, xmm0|addps xmm2, xmm1|movaps xmm0, xmm2", ps, zs)
+    case("cvtsi2sd xmm,r32 (packed)", "mov eax, [esp+8]|cvtsi2sd xmm0, eax", pd, zd)
+    case("cvtsi2ss xmm,r32 (packed)", "mov eax, [esp+8]|cvtsi2ss xmm0, eax", ps, zs)
+    case("cvtss2sd xmm,m32 (packed)", "cvtss2sd xmm0, dword ptr [edx+16]", pd, zd)
+    case("cvtsd2ss xmm,m64 (packed)", "cvtsd2ss xmm0, qword ptr [edx+16]", ps, zs)
+    case("cvtss2sd xmm,xmm (packed)", "movups xmm2, [edx+16]|cvtss2sd xmm0, xmm2", pd, zd)
+    case("cvtsd2ss xmm,xmm (packed)", "movupd xmm2, [edx+16]|cvtsd2ss xmm0, xmm2", ps, zs)
+    case("cvttsd2si r32,xmm (packed)", "addpd xmm0, xmm1|cvttsd2si eax, xmm0|mov [edx+32], eax", pd, "")
+    case("cvtsd2si r32,xmm (packed)", "addpd xmm0, xmm1|cvtsd2si eax, xmm0|mov [edx+32], eax", pd, "")
+    case("comisd xmm,xmm (packed)", "addpd xmm0, xmm1|comisd xmm0, xmm1|ja skip|mov dword ptr [edx+32], 1|skip:", pd, "")
+    case("return __m128i in xmm0", "paddd xmm0, xmm1", pi, "")
+    case("return __m128d in xmm0", "addpd xmm0, xmm1", pd, "")
+    case("return __m128 in xmm0", "addps xmm0, xmm1", ps, "")
+    case("return __m64 in mm0", "paddd mm0, mm1", mi, "")
+    case("splat movsd; unpcklpd", "movsd xmm0, qword ptr [edx+8]|unpcklpd xmm0, xmm0", pd, zd)
+    # conversions
+    for op, s_, z_ in (("cvtdq2ps", pi, zs), ("cvtps2dq", ps, zi), ("cvttps2dq", ps, zi), ("cvtdq2pd", pi, zd), ("cvtpd2dq", pd, zi),
+                       ("cvttpd2dq", pd, zi), ("cvtps2pd", ps, zd), ("cvtpd2ps", pd, zs)):
+        case("%s xmm,xmm (packed)" % op, "%s xmm0, xmm1" % op, s_, z_)
+        if op in ("cvtdq2pd", "cvtps2pd"):
+            case("%s xmm,m64" % op, "%s xmm0, qword ptr [edx+24]" % op, s_, z_)
+        else:
+            aligned("%s xmm,m128" % op, "movdqa [esp], xmm1|%s xmm0, [esp]" % op, s_, z_)
+    for op, s_ in (("cvtps2pi", ps), ("cvttps2pi", ps), ("cvtpd2pi", pd), ("cvttpd2pi", pd)):
+        case("%s mm,xmm" % op, "%s mm0, xmm1" % op, s_, qi)
+        if op.endswith("ps2pi"):
+            case("%s mm,m64" % op, "%s mm0, qword ptr [edx+24]" % op, s_, qi)
+        else:
+            aligned("%s mm,m128" % op, "movapd [esp], xmm1|%s mm0, [esp]" % op, s_, qi)
+    for op, s_, z_ in (("cvtpi2ps", ps, zs), ("cvtpi2pd", pd, zd)):
+        case("%s xmm,mm" % op, "movq mm0, qword ptr [edx+16]|%s xmm0, mm0|emms" % op, s_, z_)
+        case("%s xmm,m64" % op, "%s xmm0, qword ptr [edx+16]|emms" % op, s_, z_)
+    # one register as two kinds of vector
+    case("int bits as float", "paddd xmm0, xmm1|addps xmm0, xmm1", ps, zs)
+    case("float mask with pand", "cmpltps xmm0, xmm1|pand xmm0, xmm1", ps, zi)
+    case("double mask with andps", "cmpltpd xmm0, xmm1|andps xmm0, xmm1", pd, zs)
+    case("double through pshufd", "addpd xmm0, xmm1|pshufd xmm0, xmm0, 4eh|mulpd xmm0, xmm1", pd, zd)
 
 
 build_cases()
@@ -366,7 +660,7 @@ def run(names, jobs, d):
     vas, ex, res = (os.path.join(d, x) for x in ("vas.txt", "export.jsonl", "result.jsonl"))
     open(vas, "w").write("\n".join(name))
     subprocess.run([sys.executable, os.path.join(HERE, "ilexport.py"), vas, ex, str(jobs)], check=True,
-                   env=dict(os.environ, CORPUS=corp))
+                   env=dict(os.environ, CORPUS=corp, EXPORT_TEMP="1"))
     subprocess.run([py, os.path.join(HERE, "ilcheck.py"), ex, res, str(jobs)], check=True, stdout=subprocess.DEVNULL,
                    env=dict(os.environ, ILCHECK_IMAGE=img))
     out = {}
@@ -382,37 +676,22 @@ def run(names, jobs, d):
 LEFT_OUT = [
     ("control flow and the frame: every lifted function has them; no single-instruction case",
      "int ret call jmp push pop leave nop npad retf enter"),
-    ("inline assembly only: system, segment, BCD and flag instructions",
-     "arpl bound esc in out lds les lar lsl lgdt lidt sgdt sidt lldt lmsw ltr sldt smsw str verr verw aaa aad aam aas clc cld cli "
-     "clts cmc daa das hlt into iret popa popf pusha pushf stc std sti wait lss lfs lgs invd wbinvd invlpg cpuid rdmsr wrmsr "
-     "rdtsc rdpmc ud2 fxrstor fxsave monitor mwait clgi skinit stgi vmload vmrun vmsave vmxoff vmptrst invlpga ins outs xlat "
-     "jcxz loop loopnz loopz cmpxchg8b clflush ldmxcsr stmxcsr rep repnz repz"),
-    ("inline assembly only: rep lods / ins / outs", "rep_lods rep_ins rep_outs"),
+    ("inline assembly only: no intrinsic in any cl from 13.00 to 17.00",
+     "arpl bound esc les lar lgdt sgdt lldt lmsw ltr sldt smsw str verr verw aaa aad aam aas clc cld cmc daa das lds iret into "
+     "popa pusha stc std wait lss lfs lgs invd clts xlat jcxz loop loopnz loopz rep repnz repz"),
+    ("__writeeflags / __readeflags are the 32-bit forms, covered as pushfd and popfd", "popf pushf"),
+    ("inline assembly only: rep lods", "rep_lods"),
     ("inline assembly only: x87 instructions no C++ makes",
      "fldenv frstor fsave fstenv fnsave fnstenv fninit fnclex fndisi fneni fclex fdecstp fdisi feni fincstp finit ffree "
      "ffreep fnop fsetpm fxam fxtract fbld fbstp fcmovu fcmovnu cmovo cmovno cmovp cmovnp seto setno"),
     ("the x87 control word: handled with the conversion around it (find_ftol), not alone",
      "fldcw fstcw fnstcw fstsw fwait"),
-    ("NOT DONE: MMX (__m64 intrinsics)",
-     "emms movq2dq movdq2q packsswb packssdw packuswb paddb paddw paddd paddsb paddsw paddusb paddusw pand pandn pcmpeqb pcmpeqw "
-     "pcmpeqd pcmpgtb pcmpgtw pcmpgtd pmaddwd pmulhw pmullw por psllw pslld psllq psraw psrad psrlw psrld psrlq psubb psubw "
-     "psubd psubsb psubsw psubusb psubusw punpckhbw punpckhwd punpckhdq punpcklbw punpcklwd punpckldq pxor maskmovq movntq "
-     "pextrw pinsrw pmaxsw pmaxub pminsw pminub pmovmskb pmulhuw pshufw pavgb pavgw psadbw cvtpi2ps cvtps2pi cvttps2pi "
-     "cvtpd2pi cvtpi2pd cvttpd2pi"),
     ("NOT DONE: 3DNow! (its intrinsics)",
      "femms prefetchw prefetch pavgusb pf2id pfacc pfadd pfcmpeq pfcmpge pfcmpgt pfmax pfmin pfmul pfrcp pfrcpit1 pfrcpit2 "
      "pfrsqit1 pfrsqrt pfsub pfsubr pi2fd pmulhrw pf2iw pi2fw pswapd pfpnacc pfnacc"),
-    ("NOT DONE: packed double and integer SSE2 (__m128d, __m128i intrinsics)",
-     "cvtpd2dq cvtps2dq cvttpd2dq cvttps2dq maskmovdqu movapd movdqa movdqu movhpd movmskpd movntdq movntpd movupd pmuludq "
-     "pshufd pshufhw pshuflw pslldq psrldq punpckhqdq punpcklqdq shufpd unpckhpd unpcklpd addpd cmpeqpd cmpltpd cmplepd "
-     "cmpunordpd cmpneqpd cmpnltpd cmpnlepd cmpordpd divpd maxpd minpd mulpd paddq psubq sqrtpd subpd"),
     ("NOT DONE: SSE3 and SSSE3 (their intrinsics)",
      "addsubps addsubpd haddps haddpd hsubps hsubpd fisttp lddqu movddup movshdup movsldup phaddw phaddd phaddsw phsubw "
      "phsubd phsubsw pmaddubsw pmulhrsw pshufb psignb psignw psignd palignr pabsb pabsw pabsd"),
-    ("NOT DONE: scalar and streaming SSE intrinsics cl writes only when asked",
-     "cmpeqss cmpltss cmpless cmpunordss cmpneqss cmpnltss cmpnless cmpordss cmpeqsd cmpltsd cmplesd cmpunordsd cmpneqsd "
-     "cmpnltsd cmpnlesd cmpordsd rcpss rsqrtss cvtss2si movntps movnti prefetcht0 prefetcht1 prefetcht2 prefetchnta sfence "
-     "lfence mfence pause"),
 ]
 PSEUDO = re.compile(r"^(_.*|LD[A-Z0-9]+|wbassign|cmov16|cmov|fcmov)$")      # groups whose members the table lists too, and c2's own
 
@@ -446,12 +725,17 @@ def listing(path):
                 done.add("%s %s" % (w[0], w[1][:-1]))
             for x in w[:2]:                              # the table has cmps, not cmpsb
                 done.update([x[:-1]] if x[:4] in ("cmps", "scas", "movs", "stos", "lods") and len(x) == 5 else [])
+    done.update(x.split()[0] for x in SYSTEM)                # (some are written as their bytes)
+    done.update({"ins", "outs"})                             # the table's name; the cases have insb ..
     why = {n: w for w, ns in LEFT_OUT for n in ns.split()}
     why.update({k.replace("_", " "): w for k, w in why.items() if k.startswith("rep_")})
     groups = collections.OrderedDict((k, []) for k in ["covered", "MISSING"] + [w for w, _ in LEFT_OUT] + ["not an instruction"])
     for n in names:
         groups["covered" if n in done else why[n] if n in why else "not an instruction" if PSEUDO.match(n) else
                "MISSING"].append(n)
+    model = sorted({n.split(" (")[0] if n.startswith("mov ") else n.split()[0 if n[:3] != "rep" else 1] for n in SYSTEM} - {"push"})
+    print("of these, not run by the emulator (sysins.py's model answers in their place, and the C++'s own instruction is "
+          "decoded and compared):\n      " + " ".join(model))
     for g, ns in groups.items():
         if ns or g == "MISSING":
             print("%4d  %s" % (len(ns), g))
@@ -468,7 +752,9 @@ def _unit(job):
     img, row = job
     import corpus, il2c_lift, w8_emit
     if _IMG[0] is None:
+        import ilexport
         _IMG[0] = w8_emit.Image(img)
+        ilexport.own_sweep(_IMG[0])
     try:
         t, _ = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
         return row["sym"], t, None
@@ -479,9 +765,9 @@ def _unit(job):
 def _compile(job):
     """(worker) a batch of units in one cl process. -> {source file's stem: its first error}"""
     import msvc
-    d, files = job
+    d, files, *flags = job
     fo = d + os.sep if os.name == "nt" else "Z:" + d.replace("/", "\\") + "\\"      # (msvc.convert drops a final slash)
-    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-", "/arch:SSE2", "/Fo" + fo] + files, capture=True)
+    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-", "/arch:SSE2"] + flags + ["/Fo" + fo] + files, capture=True)
     bad = {}
     for l in txt.splitlines():
         m = re.search(r"(u\d{4})\.cpp.*?(?:fatal )?error (C\d+: .*)", l)
@@ -492,9 +778,10 @@ def _compile(job):
     return bad
 
 
-def cpp(names, jobs, d):
+def cpp(names, jobs, d, script=None, link=None):
     """The cases through the whole lifter: C++ of each, compiled, and run beside the original instructions. -> {case:
-    (verdict, why)}: right / wrong / refused (no C++) / cl error"""
+    (verdict, why)}: right / wrong / refused (no C++) / cl error. For a sibling with cases of its own (liftx87.py):
+    script runs side_by_side with them; link(d, objs, a function that links) gives more linker arguments."""
     import msvc
     from concurrent.futures import ProcessPoolExecutor
     py = check_python()
@@ -522,8 +809,10 @@ def cpp(names, jobs, d):
     lib = os.path.join(d, "back.lib")
     with open(rsp, "w") as f:
         f.write("\n".join('"Z:%s"' % o.replace("/", "\\") if os.name != "nt" else '"%s"' % o for o in objs))
-    rc, txt = msvc.run("link", ["/nologo", "/DLL", "/NOENTRY", "/FORCE:UNRESOLVED", "/OPT:NOREF", "/OPT:NOICF", "/SAFESEH:NO",
-                                "/IMPLIB:" + lib, "/MAP:" + mp, "/OUT:" + dll, "@" + rsp], capture=True)
+    def linked(more):
+        return msvc.run("link", ["/nologo", "/DLL", "/NOENTRY", "/FORCE:UNRESOLVED", "/OPT:NOREF", "/OPT:NOICF", "/SAFESEH:NO",
+                                 "/IMPLIB:" + lib, "/MAP:" + mp, "/OUT:" + dll, "@" + rsp] + list(more), capture=True)[1]
+    txt = linked(link(d, objs, linked) if link else [])
     if not os.path.exists(dll):
         sys.exit("liftforms: linking the recompiled cases fails:\n" + txt[-2000:])
     va = {}
@@ -537,11 +826,12 @@ def cpp(names, jobs, d):
     out.update({x: ("cl error", "no function of its name in the object") for x in lost})
     tf, rf = os.path.join(d, "runs.json"), os.path.join(d, "ran.json")
     json.dump(todo, open(tf, "w"))
-    subprocess.run([py, os.path.abspath(__file__), "_run", tf, "--keep", rf, "--image", img, "--back", dll], check=True)
+    subprocess.run([py, script or os.path.abspath(__file__), "_run", tf, "--keep", rf, "--image", img, "--back", dll], check=True)
     out.update({k: tuple(v) for k, v in json.load(open(rf)).items()})
     return out
 
 
+PLAIN = None                                      # (liftx87.py) cases to run on ordinary floats alone
 FLOATS = re.compile(r"\bf[a-z]|xmm|[sp][sd]\b")
 
 
@@ -555,7 +845,7 @@ def side_by_side(img, back, todo):
     import pefile
     from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UcError
     from unicorn.x86_const import (UC_X86_REG_ESP, UC_X86_REG_EFLAGS, UC_X86_REG_FPCW, UC_X86_REG_FPTAG, UC_X86_REG_FPSW,
-                                   UC_X86_REG_MXCSR, UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EIP)
+                                   UC_X86_REG_MXCSR, UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EIP, UC_X86_REG_XMM0, UC_X86_REG_FP0)
     def machine(path):
         pe = pefile.PE(path, fast_load=True)
         uc, base = Uc(UC_ARCH_X86, UC_MODE_32), pe.OPTIONAL_HEADER.ImageBase
@@ -568,17 +858,67 @@ def side_by_side(img, back, todo):
     A, B = machine(img), machine(back)
     DATA, STK, RET = 0x30000800, 0x20001800, 0x40000000
 
-    def go(uc, va, args, mem):
+    import sysins
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    import unicorn.x86_const as ux
+    md, known = Cs(CS_ARCH_X86, CS_MODE_32), {}
+    md.detail = True
+    GP = {r: getattr(ux, "UC_X86_REG_" + r.upper()) for r in ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp")}
+
+    def system(uc, va, model):
+        """run the function at va, sysins.Model doing the instructions it knows"""
+        at = []
+
+        def code(uc_, a, size, _):
+            if (uc, a) not in known:
+                i = next(md.disasm(bytes(uc.mem_read(a, 16)), a, 1), None)
+                known[(uc, a)] = i and (sysins.decode(i, i.reg_name), i.size)
+            if known[(uc, a)] and known[(uc, a)][0]:
+                at.append(a)
+                uc.emu_stop()
+        h = uc.hook_add(ux.UC_HOOK_CODE if hasattr(ux, "UC_HOOK_CODE") else 4, code)
+        try:
+            while va != RET:
+                del at[:]
+                uc.emu_start(va, RET, count=20000)
+                va = uc.reg_read(UC_X86_REG_EIP)
+                if at:
+                    d, size = known[(uc, at[0])]
+                    va = at[0] + size
+                    sysins.execute(d, model, lambda r: uc.reg_read(GP[r]), lambda r, v: uc.reg_write(GP[r], v),
+                                   lambda a, n: bytes(uc.mem_read(a, n)), lambda a, b: uc.mem_write(a, b))
+                    uc.reg_write(UC_X86_REG_EIP, va)
+                elif va != RET:
+                    raise UcError(0)
+        finally:
+            uc.hook_del(h)
+
+    def subleaf(va):
+        """does the original's cpuid take a subleaf: does its code set ecx for it?"""
+        import calleefacts
+        ins = []
+        for i in md.disasm(bytes(A.mem_read(va, 256)), va):
+            ins.append(i)
+            if i.mnemonic == "ret":
+                break
+        return any(i.mnemonic == "cpuid" and calleefacts.only_for(ins, i, "ecx", md.reg_name) for i in ins)
+
+    def go(uc, va, args, mem, ret, model=None):
         uc.mem_write(DATA - 0x100, mem)
         uc.mem_write(STK, struct.pack("<I3I", RET, *args))
         for r, v in ((UC_X86_REG_ESP, STK), (UC_X86_REG_EFLAGS, 0x202), (UC_X86_REG_FPCW, 0x27F), (UC_X86_REG_FPTAG, 0xFFFF),
                      (UC_X86_REG_FPSW, 0), (UC_X86_REG_MXCSR, 0x1F80), (UC_X86_REG_EAX, 0x5A5A5A5A),
                      (UC_X86_REG_ECX, 0x6B6B6B6B), (UC_X86_REG_EDX, 0x7C7C7C7C)):
             uc.reg_write(r, v)
-        uc.emu_start(va, RET, count=20000)
+        if model:
+            system(uc, va, model)
+        else:
+            uc.emu_start(va, RET, count=20000)
         if uc.reg_read(UC_X86_REG_EIP) != RET:                   # (a division by zero can end a run without an error)
             raise UcError(0)
-        return bytes(uc.mem_read(DATA - 0x100, 0x300))
+        out = bytes(uc.mem_read(DATA - 0x100, 0x300))            # and the vector it returns
+        return out + (uc.reg_read(UC_X86_REG_XMM0).to_bytes(16, "little") if ret == "xmm0" else
+                      uc.reg_read(UC_X86_REG_FP0)[0].to_bytes(8, "little") if ret == "mm0" else b"")
 
     def same(x, y):
         if x == y:
@@ -598,12 +938,15 @@ def side_by_side(img, back, todo):
     out = {}
     for name, va, vb, two in todo:
         v = ("right", "")
+        ret = name.split(" in ")[-1] if name.startswith("return ") else None
         for seed in range(24):
             rn = random.Random(seed)
             word = lambda: rn.choice(ints) if rn.random() < 0.6 else rn.getrandbits(32)
             mem = bytearray(struct.pack("<192I", *(word() for _ in range(192))))
             # what a float instruction makes of an integer's bits (a value past 2^63 in fsin, a denormal) is not asked
             kind = ("int", "double", "float")[1 + seed % 2 if FLOATS.search(" ; ".join(CASES[name])) else seed % 3]
+            if PLAIN and PLAIN.search(name):
+                kind = "float"
             fl = lambda: math.nan if NAN.search(name) and rn.random() < 0.15 else rn.choice((0.0, 1.0, -1.0, 0.5, 2.5, -3.25, 0.75, rn.uniform(-9, 9), rn.uniform(0, 1)))
             if kind != "int":
                 for q in range(0, 64, 8 if kind == "double" else 4):
@@ -612,13 +955,20 @@ def side_by_side(img, back, todo):
                     struct.pack_into("<i", mem, 0x110, rn.randint(-50, 50))
             args = (DATA, DATA + 0x80 if two else word(), word())
             try:
-                want = go(A, va, args, bytes(mem))
+                ma, mb = (sysins.Model(seed), sysins.Model(seed)) if name in SYSTEM else (None, None)
+                want = go(A, va, args, bytes(mem), ret, ma)
             except UcError:
                 continue                                         # (a division that overflows)
             try:
-                got = go(B, vb, args, bytes(mem))
+                got = go(B, vb, args, bytes(mem), ret, mb)
             except UcError as e:
                 v = ("wrong", "the C++ fails: %s" % e)
+                break
+            if ma and seed == 0:
+                leaf = subleaf(va)
+            if ma and [x[0::2] if x[0] == "cpuid" and not leaf else x for x in ma.log] != [
+                    x[0::2] if x[0] == "cpuid" and not leaf else x for x in mb.log]:
+                v = ("wrong", "it does %s, the C++ %s" % (ma.log, mb.log))
                 break
             if not same(want, got):
                 k = next(q for q in range(0, len(want), 4) if want[q:q + 4] != got[q:q + 4])
@@ -629,11 +979,24 @@ def side_by_side(img, back, todo):
     return out
 
 
+KNOWN = {}                                 # a form that does not pass yet -> (why, what it fails with), as liftcalls.KNOWN
+
+
+def known(k, v, m):
+    if k not in KNOWN:
+        return v, m
+    if v in ("right", "agrees") and not m:
+        return "passes", "is in KNOWN: take it out"
+    return ("known", KNOWN[k][0]) if re.match(KNOWN[k][1], "%s: %s" % (v, m), re.S) else (v, m + " (known to fail, but with %s)" % KNOWN[k][1])
+
+
 def why(r):
     v = r["verdict"]
     m = r.get("refused") or r.get("error") or r.get("msg") or "; ".join(r.get("nj") or ())
     if v == "agrees" and r["ins_run"] < r["nins"]:
         return "agrees", "only %d of %d instructions ran" % (r["ins_run"], r["nins"])
+    if v == "agrees" and r.get("fpbr"):
+        return "agrees", "%d float branches not judged (operands a rounding apart)" % r["fpbr"]
     return v, re.sub(r"\b1000[0-9a-f]{4}\b", "X", m or "")
 
 
@@ -689,13 +1052,13 @@ def main():
         d = a.keep or t
         os.makedirs(d, exist_ok=True)
         if a.cpp:
-            C = cpp(names, a.jobs, d)
+            C = {k: known(k, *v) for k, v in cpp(names, a.jobs, d).items()}
             n = collections.Counter(C[k][0] for k in names)
             for k in names:
                 if a.all or C[k][0] != "right":
                     print("%-9s %-46s %s" % (C[k][0], k, C[k][1][:110]))
             print("%d forms through C++ and back: %s" % (len(names), ", ".join("%d %s" % (c, k) for k, c in n.most_common())))
-            return 0 if n["right"] == len(names) else 1
+            return 0 if n["right"] + n["known"] == len(names) else 1
         R = run(names, a.jobs, d)
     if a.cmd == "show":
         r = R[names[0]]
@@ -703,13 +1066,13 @@ def main():
         return 0
     n = collections.Counter()
     for k in names:
-        v, m = why(R[k])
+        v, m = known(k, *why(R[k]))
         ok = v == "agrees" and not m
-        n["right" if ok else v if v != "agrees" else "not all run"] += 1
+        n["right" if ok else v if v != "agrees" else "not all judged" if "not judged" in m else "not all run"] += 1
         if a.all or not ok:
             print("%-11s %-46s %s" % (v, k, m[:110]))
     print("%d forms: %s" % (len(names), ", ".join("%d %s" % (c, k) for k, c in n.most_common())))
-    return 0 if n["right"] == len(names) else 1
+    return 0 if n["right"] + n["known"] == len(names) else 1
 
 
 if __name__ == "__main__":

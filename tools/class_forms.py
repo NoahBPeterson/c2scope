@@ -63,7 +63,9 @@ class Unit:
     def text(self):
         b = "\n".join(self.body)
         keep = [d for d in self.decls if re.search(r"(?<![.\w])%s\b" % DECL.match(d).group(2), b)]
-        return self.head + "\n".join(self.classes) + ("\n\n" if self.classes else "") + self.sig + \
+        me = "FUN_%08x(" % self.va                     # (a function that calls itself from a member: declared before it)
+        own = self.sig.split("\n{")[0] + ";\n" if any(me in c for c in self.classes) and me not in self.head else ""
+        return self.head + own + "\n".join(self.classes) + ("\n\n" if self.classes else "") + self.sig + \
             "\n".join(keep + self.body) + "\n" + self.tail
 
     def count(self, name, lines=None):
@@ -144,7 +146,10 @@ class Unit:
         bt = re.escape(base)
         for n in outs:
             # assigned on every path, or also set before: its value comes in too
-            if not any(re.match(r"^\s+%s = " % n, u[0]) and len(u) == 1 for u in us[i:j + 1]):
+            # (or read before that: `*(char*)t = *(char*)u; t = u;`)
+            first = next(l for l in reg if re.search(r"\b%s\b" % n, l))
+            read = not re.match(r"^\s+%s = " % n, first) or re.search(r"\b%s\b" % n, first.split(" = ", 1)[1])
+            if read or not any(re.match(r"^\s+%s = " % n, u[0]) and len(u) == 1 for u in us[i:j + 1]):
                 before = allt.split(reg[0], 1)[0]
                 if not re.search(r"(?m)^\s+%s = " % n, before):
                     return False

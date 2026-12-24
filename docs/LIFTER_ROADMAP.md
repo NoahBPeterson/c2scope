@@ -380,7 +380,24 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
 
 ## Done
 
-- 2026-12-23: every instruction form cl can write (5,122, `tools/liftforms.py`) lifts to IL and to C++ that does the same
-  thing. On real functions (lifted IL run beside the code): Mount & Blade 229 -> 236 of 332 agree, Spore 446 -> 458 of
-  543. Next of the same kind: arguments and results in other registers, x87 values across jumps and calls.
+- 2026-12-24: calling conventions, x87 values across jumps and calls, system instructions, MMX and SSE2. Three tests, each
+  lifts small functions and runs the IL, and the C++ compiled from it, beside the code: `tools/liftforms.py` (5,913
+  instruction forms, all right), `tools/liftcalls.py` (808 callers with their callees, 803 right, the other 5 listed with
+  the reason; through C++ 1,738 of 1,817 functions right, 73 without C++, 6 listed) and `tools/liftx87.py` (321, all right).
+  On real functions (lifted IL run beside the code):
+
+  | set | functions | first: agree | wrong | on 12-23: agree | wrong | now: agree | wrong | refused | not judged, in part or too long |
+  |---|---|---|---|---|---|---|---|---|---|
+  | Mount & Blade | 332 | 236 | 48 | 299 | 3 | 302 | 0 | 27 | 3 |
+  | Spore | 543 | 458 | 55 | 522 | 13 | 534 | 0 | 1 | 8 |
+  | Mount & Blade, kept aside until the last round | 400 | 323 | 39 | 362 | 9 | 368 | 3 | 22 | 7 |
+  | Spore, kept aside until the last round | 400 | 368 | 18 | 387 | 6 | 394 | 0 | 1 | 5 |
+
+  "First" is the lifter after the first instruction test, judged by the checker of then, which let more pass. The other two
+  are judged by the strict checker of 2026-12-24 (lost arguments, exact pointers, runs with wild accesses).
+  The last fixes come from failures in the kept-aside sets, so these two are no longer unseen. The 3 wrong ones are the
+  checker's limit: an argument word that the function leaves unset and the callee does not read. "Agree" is for the made-up
+  inputs tried, not a proof; what the checker cannot see is listed in docs/c2/lift2il.md. Most Mount & Blade refusals are
+  pieces of functions that the function list has cut; a few of those agreed before.
+  Next of the same kind: a result in ecx, a vector argument in xmm0, how many arguments a jump through a pointer passes on.
 - 2026-12-10: lift-alone measured for the first time; held-out set chosen; every function Spore had not matched was run.

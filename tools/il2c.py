@@ -358,7 +358,7 @@ class Emitter:
         args = srcs[1:]
         rty = self.ctype_of(d[0]) if d else "void"
         m = re.match(r"^\[([ts]\d+):[0-9a-f]+\+(\d+)\]:[0-9a-f]+$", tok)
-        if m and args and m.group(1) in self.loads:
+        if m and args and m.group(1) in self.loads and L["notes"].get("fastcall") != "1":
             src = self.loads[m.group(1)]
             mm = re.match(r"^\[([^+\]]+):[0-9a-f]+\+0\]:", src)
             a0 = strip_reg(args[0]).rsplit(":", 1)[0]
@@ -400,7 +400,8 @@ class Emitter:
                 return e + ";"
         argv = [self.rvalue(a, L) for a in args]
         ps = [self.ctype_of(a) for a in args]
-        fp = "((%s (__%s*)(%s))(%s))" % (rty, "stdcall" if L["notes"].get("stdcall") == "1" else "cdecl", ", ".join(ps) or "void",
+        fp = "((%s (__%s*)(%s))(%s))" % (rty, "fastcall" if L["notes"].get("fastcall") == "1" else
+                                           "stdcall" if L["notes"].get("stdcall") == "1" else "cdecl", ", ".join(ps) or "void",
                                            self.mem(tok) if tok.startswith("[") else self.rvalue(srcs[0], L))
         e = "%s(%s)" % (fp, ", ".join("(%s)(%s)" % (p, a) for p, a in zip(ps, argv)))
         if d:

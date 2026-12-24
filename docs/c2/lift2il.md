@@ -70,8 +70,10 @@ C++ EH needs C++ linkage (an `extern "C"` function is nothrow under /EHsc, so cl
 
 - more than one `try` block, typed catches, EH states changed inside a branch that goes on, or set from a variable;
 - jump tables of other shapes (an index bias, computed jumps);
-- `__int64` values whose halves arrive from unrelated places (a 64-bit local split across registers), `rdtsc`;
-- MMX and integer SSE2, a vector argument in an xmm register;
+- `__int64` values whose halves arrive from unrelated places (a 64-bit local split across registers);
+- 3DNow!, SSE3, SSSE3, a vector argument in an xmm register;
+- a jump through a pointer at the end of a function: how many arguments go along;
+- a part of a function (the function list has cut it: refused);
 - member functions called from a C unit, `this` reassigned.
 
 ## /Od mode (`tools/il2c_od.py`)
@@ -648,13 +650,12 @@ liftforms.py show 'shr m32,3'           # one form: its instructions, its IL, th
 liftforms.py list                       # c2.dll's own instruction table: covered / left out, with the reason / MISSING
 ```
 
-2026-12-23: 5,122 forms, all right as IL and as recompiled C++ (when it was written, 2,492 of 5,039 were right as IL).
+2026-12-24: 5,913 forms, all right as IL and as C++ recompiled with cl 13.10, 14.00 and 15.00 (when it was written, 2,492 of 5,039 were right as IL).
 "Right" means for the values tried, NaN included for float compares; it is a test, not a proof.
-`list` prints what is not done: MMX, 3DNow!, packed double and integer SSE2, SSE3 and a few scalar SSE intrinsics. cl writes
-those only for intrinsics in the source.
+`list` prints what is not done: 3DNow!, SSE3 and SSSE3. cl writes those only for intrinsics in the source.
 
-What it does not test: calling conventions, x87 values across jumps and calls, and the shapes cl makes of several
-instructions together.
+What it does not test: calling conventions (`liftcalls.py`, below), x87 values across jumps and calls (`liftx87.py`,
+below), and most shapes cl makes of several instructions together.
 
 Rules that came out of it:
 
@@ -669,6 +670,228 @@ Rules that came out of it:
   not a candidate for a match under a rule that bars `__asm`.
 - **C++ side** (only `--cpp` finds these): `shr` of an int in memory needs an unsigned lvalue; a select or `setcc` on floats
   compares floats; `-x` of a double is not `-(float)x`.
+
+## Every way of passing values (`tools/liftcalls.py`)
+
+A caller and its callee, both small, for each way cl passes values between functions. Most are written with cl's inline
+assembler as naked functions, so the convention is the one in the code and not one cl chose. 215 more ("/O2: ..", "/O1: ..",
+"/O2 /arch:SSE2: ..") are C++ that cl compiles (`tools/callcases.py`): there the pushes, the cleanup and the registers of
+static functions are cl's own.
+
+```
+liftcalls.py run [--only REGEX]         # lift both sides, run each beside its code, then the two ILs as one program
+liftcalls.py run --cpp [--only REGEX]   # the C++ of each side, compiled, with the original other side
+liftcalls.py run --cl [--flags "/O1"]   # callers and callees in C++ (tools/liftcalls_cl.py), each as cl compiles it
+liftcalls.py show NAME                  # one case: both functions, their IL, the verdicts
+liftcalls.py list                       # the groups
+```
+
+In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
+So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
+
+808 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+of cl's own choice, xmm registers too; argument areas; function pointers and tables; thunks, adjustors and tail calls;
+calls after a branch; registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. All
+the pairs are right but 5, which are known not to pass; the list `KNOWN` in the tool gives the reason for each:
+
+- a tail call in a function that nothing calls: nothing says that there is a result;
+- a second result in ecx beside eax: refused (cl makes none);
+- a vector argument in xmm0: refused;
+- `o->get()->m(x)` with x pushed before the virtual `get()`: the same code as `o->get(x)->m()`;
+- a conditional jump out of the function: refused, the function list has cut one function in two.
+
+`--cl` has 109 cases, most of them from reviews that proved faults with them: static functions with registers of cl's
+choice, switches that read an argument in some cases only, results through wrappers, frames over a page. All are right with
+the default flags, with `/fp:fast`, and on 13.10 and 15.00; at `/O1` one is refused (known, in `liftcalls_cl.py`). `--flags` compiles
+them otherwise.
+
+Through C++, 1,738 of the 1,817 functions are right, 73 have no C++ and 6 are known (`KNOWN_CPP`: the refused cases above,
+and an `__int64` shifted by 64 or more, for which C++ has no answer). "No C++" is the writer's answer when
+
+- the function takes values in registers no declaration can name. Where it is static in the original, cl chooses the same
+  registers again when a caller is compiled with it, so the writer and the test do that. That static function is a
+  stand-in: when a call in it lacks a register argument of its own callee, a comment in front of it says so;
+- a float goes in or out in an xmm register;
+- the caller goes on with a value in eax, ecx or edx that it knows a static callee leaves alone.
+
+A callee called in two places must be called with the same registers and the same number of stack arguments; a pair whose
+IL disagrees on that is wrong even when the values come out right.
+
+What the lifter reads from the code:
+
+- **Which registers a callee takes** (`tools/callregs.py`). A register is an argument when some path of the callee reads it
+  before writing it. A `push` that saves the register, a `push ecx` that makes room, `sbb r, r`, `or r, -1` and fillers
+  such as `lea ecx, [ecx]` do not count as reads. ecx alone is `this` (or the argument of a `__fastcall`), ecx and edx are
+  `__fastcall`; anything else is a convention of the function's own.
+- **Names in the IL.** A register argument is `_this`, `_aedx`, `_aeax`, `_aebx`, `_aesi`, `_aedi` or `_aebp`. A call's
+  register arguments stand before its stack arguments; the export for ilcheck says which register each one is in.
+  `L2C_ENTRYREGS=0` turns the names off. In C++ no declaration can name such a register: the writer tries a static
+  function (cl may choose the same registers for it), and otherwise declares a local.
+- **One signature per callee.** How many stack arguments, which registers and which convention a function has is decided
+  once, from its own code and what it pops, and every call and tail jump to it uses that answer, as does the function's own
+  lift. A function that calls itself is asked like any other.
+- **An entry `push ecx`** is room for a local, a saved value or an argument that is written later (`push ecx` then
+  `fstp [esp]`). The cleanup after the call, the callee's `ret N` and the slots the callee reads decide. One `push ecx` can
+  serve several nested calls with one `add esp` at the end.
+- **The value a push had.** An argument is the register's value at the push, also when the register changes before the call
+  or when each of two arms pushes its own.
+- **`__fastcall` through a pointer.** When a function loads edx just for a call through a pointer, ecx and edx are its
+  arguments (`fastcall=1` on the call; `L2C_FASTPTR=0`: off). A virtual call that has the vtable in edx is not one.
+- **Who cleans up after a call through a pointer.** The stack behind the call decides: when the function only adds up with
+  the arguments popped by the callee, the call is a stdcall one (or a method). A C runtime function reached through an
+  import is cdecl, whatever the SDK's count for its name says (`callees.import_pop`).
+- **How many words a callee reads is the least a call of it can pass** (`callee_reads`). When the plain walk gives a call
+  fewer, or the stack is off at a `ret`, the function is walked again with stricter readings (`run_checked`). If none adds
+  up, it is refused.
+- **Argument slots written again.** When a call pops nothing and every slot it could have read is written anew before the next
+  call, the slots are the next call's arguments (two floats of a method stored over those of two `ceil` calls).
+- **Floats in xmm registers** (`tools/xmmregs.py`). With `/arch:SSE` or `/arch:SSE2` cl passes a static function's floats
+  and doubles in xmm0, xmm1 .. and returns one in xmm0. The arguments are `_axmm0` .. in the IL, and a call whose result
+  comes back in xmm0 has the note `xret=1`. No declaration asks for that, so the C++ writer refuses such functions.
+  `L2C_XMMREGS=0`: off.
+- **A jump through a pointer** passes on what the function's own callers push. A cdecl function that jumps to a method
+  passes no stack arguments.
+- **Results.** edx:eax is one `__int64` when every return sets both and either a caller reads edx or the function's own
+  code says so: it writes an edx nothing in it reads (`cdq`, `adc edx, 0`, `mov edx, [m+4]`), or hands on both halves of a
+  callee's. An edx that a callee left over, or one beside a bool, is no result (`callregs.returns64`). A byte or word result whose
+  whole eax a caller reads is an int. eax stays live over a call to a function that never writes it. A function that saves
+  and restores eax returns nothing. A tail jump passes on the target's arguments and returns its result, st0 included.
+- **What a call leaves alone** (`callregs.writes`). All of the callee's code is read, jump tables and the functions it
+  calls included. Where that is not possible and the code after the call reads edx, the function is refused. A register a
+  call leaves alone is an argument of the next call when that one reads it. Behind a call that throws, a register holds what
+  it held where the code was jumped from.
+- **Which call a push belongs to.** A callee says how many bytes it pops: the walk follows its jumps to the first `ret`,
+  through thunks and import thunks. That count is compared with the bytes written for the call. One `add esp` can clean
+  up after several calls. A push can stand before a branch and its call in both arms, or in both arms and its call after
+  them. A float loaded for a later call is saved before the call in between.
+- **`_alloca`** is a call of `?__lift_alloca` that names where the block starts and how it is aligned.
+- **64-bit helpers of the CRT** (`_allshl`, `_alldvrm`, `_aulldvrm`) are the operator they stand for.
+- **Data in the code.** A jump table or a constant between a `jmp` and its target is stepped over, also when it does not
+  decode (`L2C_CUTDATA=0`: off).
+
+What it refuses, on purpose:
+
+- a function of which part is missing: a conditional jump out of it, a jump into the middle of another, a frame it did not
+  set up. Fix the function list (address and size) and lift again;
+- a callee that pops arguments the IL does not have;
+- an exception handler's part of a function (a funclet: it uses its parent's ebp).
+
+## x87 values across jumps and calls (`tools/x87flow.py`, `tools/liftx87.py`)
+
+The x87 registers are a stack. To name a value the lifter has to know how deep the stack is, also after a jump and after
+a call that may leave a result on it. `x87flow.py` finds the depth at every instruction in two walks. The first goes back
+and finds what the code still takes off the stack. The second goes forward from the entry. A call whose callee cannot be
+read left a value when the code after it takes more than was there. Where the two do not agree, the function is refused
+("the x87 stack does not add up at X").
+
+- A stack slot that has different values on the ways into a block is a variable, set on each way in.
+- The x87 status word is followed to the `test ah, MASK` or `and` that reads it, also in another block and with the mask in
+  a register. A NaN takes the same branch as in the original.
+- A function that takes values on the x87 stack is refused, except the CRT's own (`_ftol`, `_CIsqrt`, `_CIpow` ..).
+- The CRT's math helpers are recognised by their code (`tools/crtfp.py`). Two helpers can start alike (asin and acos); then
+  the routine behind the stub decides, and if that does not either, the call stays without a name.
+- Whether a callee returns a float is read from its code, through as many functions as hand the result on, and whatever
+  stands between the call and the `ret`. A function whose callers read eax returns none.
+- A float that the original rounds by storing it stays rounded in the C++.
+- `float` or `double`: without `/fp:fast`, cl 14.00 and later round what a float function returns (`fstp dword; fld
+  dword`). A function that returns a calculation without that is a `double` one, and so is the result in its callers.
+  With `/fp:fast`, and on 13.10, the code does not tell.
+
+`liftx87.py` tests this: 321 cases, C++ compiled by cl at `/O2`, `/O1` and `/O2 /fp:fast`, and shapes written in assembly.
+Its commands are those of `liftcalls.py`. All are right as IL and as recompiled C++. The cases of an `(int)` out of an int's range are left
+out of `--cpp`: C++ gives no answer for them, and cl has two (`_ftol` and `cvttsd2si`).
+
+## System instructions (`tools/sysins.py`)
+
+One table says for each instruction which intrinsic it is, what it reads and where its results go. The lifter, the C++
+writer, the checker and `liftforms.py` all use it. It covers
+
+- `cpuid`, `rdtsc`, `rdpmc`, `rdmsr`, `wrmsr`, `in`, `out`, `ins`, `outs`, `pushfd` / `popfd`, control and debug registers;
+- `ldmxcsr`, `stmxcsr`, `pause`, the fences, `prefetch..`, `clflush`, `movnti`, `movntps`;
+- `cmpss` / `cmpsd`, `rcpss`, `rsqrtss`, `minss`, `maxss`, `cvtss2si`;
+- `bsf`, `bsr`, `bt`, `bts`, `btr`, `btc`, and the `lock` forms;
+- `hlt`, `cli`, `sti`, `invlpg`, `int 3`, the virtual machine instructions, reads and writes through `fs:`.
+
+cl 13.10 has no intrinsic for most of them, and `fxsave` and `fxrstor` have none in any of these compilers. There the C++
+is a small function with the instruction itself in `__asm`.
+
+An emulator cannot run `in` or `rdmsr`, and `rdtsc` gives another value each time. The checker makes up their results, the
+same for both sides, and compares what each instruction got and in which order they ran.
+
+Refused: `fs:[0]` outside an exception frame, `pushad`, and bytes that do not decode where the code goes.
+
+## MMX and SSE2 vectors (`tools/simd.py`, checker: `tools/ilsimd.py`)
+
+Every MMX instruction and every packed integer or double SSE2 instruction is the intrinsic it comes from. The types are
+the ones c2's own IL has: `f010` for `__m128i`, `e010` for `__m128d`, `c008` for `__m64`; the lifter writes `e016` for
+`__m128`.
+
+- A register that holds one kind of vector here and another there is one variable, read with a cast.
+- `movss`, `movlps` and the like write a part of a register and keep the rest. The lifter keeps the rest only where
+  something reads it.
+- A function can return a vector in xmm0 or mm0.
+- A function whose frame is not aligned and that uses aligned vectors was probably inline assembly. Then the C++ with an
+  `__asm` block is tried first (`L2C_ASMBLOCK=0`: off). Under a rule that bars `__asm` such a match does not count.
+- MMX and x87 use the same registers. Code that mixes them without `emms` is refused.
+
+Not supported: vector arguments, 3DNow!, SSE3 and SSSE3.
+
+## What the checker compares (`tools/ilcheck.py`)
+
+`ilcheck.py` runs the IL beside the code. Its docstring describes the method. For reading its verdicts:
+
+- Integers and pointers are compared exactly, floats that x87 or SSE computed up to 1e-5 of their value.
+- `agrees, wild only`: every judged run touched the null page. Such an agreement is weak; count it apart.
+- An argument the IL leaves out is wrong when the callee's own code reads it or pops it (`tools/calleefacts.py` reads both
+  from the code), or when the caller takes more bytes off the stack than its calls were given. Of a callee reached through a
+  pointer only the stack's height is known: a `ret` with the stack off says one of these calls has the wrong count or the
+  wrong convention.
+- A call the IL does not have is wrong, a copy constructor that builds an argument included.
+- A float branch that goes the other way is judged when the operands are equal or really differ. A rounding apart, it is
+  counted (`fpbr`), and `liftforms.py`, `liftx87.py` and `ilcheck.py` print the count. Few made-up states have equal
+  operands where they are computed, so `<` for `<=` can pass there.
+- Register arguments are compared with the registers.
+- An object passed by value whose copy constructor ran in place is checked by the constructor and its source, not by the
+  bytes.
+- The bytes above a `setcc` or another narrow copy, and stack bytes that an earlier call may have written over, are not
+  compared.
+- A float argument is compared as the slot holds it. A result of `_ftol` out of range is the low half of the 64-bit
+  integer, as the helper gives it.
+- A NaN made from a NaN keeps its bits, as the processor has it. The remainder 0 of `fprem` is +0, as the emulator leaves
+  it; a processor gives -0 for a negative dividend.
+- A 64-bit shift by 64 or more gives what the CRT's helpers give.
+- The CRT's math helpers are computed and not run. A domain error ends that run.
+- `ILCHECK_SEEDS=N`: how many made-up states are tried.
+
+What it cannot see:
+
+- an extra or a missing argument of a callee that neither pops it nor is sure to read it;
+- which convention a call through a pointer has where the stack adds up either way;
+- a room argument the function leaves unset (`push ecx` as a third argument the callee never reads): it is called wrong
+  though the lift is not. 3 of the 400 kept-aside Mount & Blade functions are such (004127b0, 004cb6b0, 004cd4b0: the
+  argument goes to 004727a0, which reads two words);
+- a function that changes the x87 rounding mode, calls a runtime helper the checker does not know or runs off its end: "not
+  judged";
+- whether the C++ is the original's: see "What a match is".
+
+**Is the checker strict?** `liftmut.py run` changes one line at a time in the ILs of a few C++ functions, and each change must
+be noticed. `liftmut.py sample EXPORT.jsonl --image IMG` does so with a program's functions and counts (`--checker` for
+another `ilcheck.py`). On 1,571 functions of two programs, up to 400 changes of a kind, only lines that ran:
+
+| change | changed | noticed before 2026-12-24 | noticed now |
+|---|---|---|---|
+| call left out | 400 | 362 | 393 |
+| copy constructor left out | 13 | 0 | 13 |
+| store left out | 400 | 327 | 388 |
+| load 4 bytes on | 400 | 289 | 342 |
+| constant + 1 | 400 | 276 | 320 |
+| pointer argument + 4 | 400 | 264 | 395 |
+| last argument left out | 400 | 148 | 375 |
+| the local beside | 400 | 166 | 387 |
+| float condition | 350 | 7 | 70 |
+
+What still passes mostly makes no difference in a run: the start of a counter nothing else reads, an offset where both
+places hold the same value, a `memcpy` of no bytes.
 
 ## What a match is, and what it is not
 

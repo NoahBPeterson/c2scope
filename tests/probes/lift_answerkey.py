@@ -133,3 +133,25 @@ _t = _ln.vtable_barrier(_H + "    int t1002;\n    *(int*)((char*)(t1002)) = (int
 check("l2c_nest: vtable stores stay ahead of the loads after them (one barrier after the run)",
       (_t.count("    _ReadWriteBarrier();"), _t.index("g_0141a97c") < _t.index("    _ReadWriteBarrier();") < _t.index("+ 96")),
       (1, True))
+# two floats of a method in the argument slots of the two ceil() calls that made them (Spore 008efde0). fld1; sub esp, 8;
+# fstp qword [esp]; call [ceil]; push ecx; fstp dword [esp+8]; fldz; fstp qword [esp]; call [ceil]; add esp, 4;
+# mov ecx, 0x2000; fstp dword [esp]; call m; ret     (m: fld dword [esp+4]; fsub dword [esp+8]; fstp dword [ecx]; ret 8)
+_was, _cl.import_pop = _cl.import_pop, lambda img, a: 0
+try:
+    _t, _lf = _lift("d9e883ec08dd1c24ff1500300000" "51d95c2408d9eedd1c24ff1500300000" "83c404b900200000d91c24e8d2000000c3",
+                    callee=bytes.fromhex("d9442404d8642408d919c20800"))
+finally:
+    _cl.import_pop = _was
+check("lift: a slot written again after an import's call is the next call's argument, one written before it too",
+      bool(re.search(r"->FUN_00401100\(\(float\)\(\(.*\)\(\(float\)0\)\), \(float\)\(\(.*\)\(\(float\)1\)\)\);", _t)), True)
+# a call that throws never comes back: `this` is still in ecx behind it (Spore 00838020). mov eax, [ecx+4]; test eax, eax;
+# jne L; push 0; push 0; call throw; L: mov eax, [ecx+8]; ret     (throw: mov ecx, 5; ret 8)
+_was, _l2.Lifter.throws = _l2.Lifter.throws, lambda self, va: va == 0x401100
+try:
+    _t, _lf = _lift("8b410485c075096a006a00e8f00000008b4108c3", callee=bytes.fromhex("b905000000c20800"))
+except _l2.Unsupported as _ex:
+    _t = str(_ex)
+finally:
+    _l2.Lifter.throws = _was
+check("lift: behind a call that throws a register holds what it held where the code came from",
+      bool(re.search(r"\(self\)\) \+ 8\)", _t)), True)

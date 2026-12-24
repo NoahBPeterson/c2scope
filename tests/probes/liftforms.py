@@ -18,13 +18,16 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00.5") or _os.environ.get
               (_rc, bool(_re.search(r"(?m)^ *0  MISSING", _t))), (0, True))
     if _lf.check_python():
         _rc, _t = _lfrun("run", "--jobs", "3")
-        _m = _re.search(r"(\d+) forms: (\d+) right(.*)", _t)
+        _m = _re.search(r"(\d+) forms: (\d+) right(?:, (\d+) known)?$", _t.strip())
+        # (known: a fault listed in the tool with what it fails with; nothing else may differ, nor a branch go unjudged)
         check("liftforms run: the IL of every form does what the instructions do",
-              (_rc, bool(_m) and _m[1] == _m[2], bool(_m) and int(_m[1]) > 5000), (0, True, True))
-        # a slice of the whole way (IL -> C++ -> cl -> run): an unsigned shift in memory, float selects, NaN compares
-        _rc, _t = _lfrun("run", "--cpp", "--jobs", "3", "--only", r"^(shr|fcmov|minsd|maxsd|fchs|fistp|rcl|xorpd)[^/]*$|^ucomisd xmm,xmm / set|^fcomip? sti / set")
-        _m = _re.search(r"(\d+) forms through C\+\+ and back: (\d+) right", _t)
+              (_rc, bool(_m) and int(_m[1]) == int(_m[2]) + int(_m[3] or 0), bool(_m) and int(_m[1]) > 5000, bool(_m) and int(_m[3] or 0) < 3), (0, True, True, True))
+        # a slice of the whole way (IL -> C++ -> cl -> run): an unsigned shift in memory, float selects, NaN compares, a few
+        # intrinsics
+        _rc, _t = _lfrun("run", "--cpp", "--jobs", "3", "--only", r"^(shr|fcmov|minsd|maxsd|fchs|fistp|rcl|xorpd)[^/]*$|^ucomisd xmm,xmm / set|^cpuid|^rdmsr|^in r8|^pushfd|^lock bt|^cmpltss|^bsf r32,r32|^fcomip? sti / set"
+                          r"|^(mwait|monitor|wrmsr|invlpga|out |(rep )?(ins|outs)[bwd]?)|fs:")
+        _m = _re.search(r"(\d+) forms through C\+\+ and back: (\d+) right(?:, (\d+) known)?$", _t.strip())
         check("liftforms run --cpp: the recompiled C++ does what the instructions do",
-              (_rc, bool(_m) and _m[1] == _m[2], bool(_m) and int(_m[1]) > 30), (0, True, True))
+              (_rc, bool(_m) and int(_m[1]) == int(_m[2]) + int(_m[3] or 0), bool(_m) and int(_m[1]) > 70), (0, True, True))
     else:
         skip("liftforms run (2 checks)", "no Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")

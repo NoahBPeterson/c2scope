@@ -276,6 +276,8 @@ def emit(lst, depth=1):
             out.append(ind + "continue;")
         elif k == "case":
             out.append("    " * (depth - 1) + "  " + n.text if depth > 1 else ind + n.text)
+            if n is lst[-1] and n.text.rstrip().endswith(":"):
+                out[-1] += ";"                       # (a label needs a statement: `default: }` is no C)
         elif k == "if":
             out += _emit_if(n, depth, ind)
         elif k == "do":

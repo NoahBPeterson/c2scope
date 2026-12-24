@@ -18,7 +18,7 @@ import textre as re
 TOK = re.compile(r"\b(?:t\d+|v_l\w+|a\d+|self|this)\b")
 DECL = re.compile(r"^(\s+)(int|unsigned int|unsigned char|unsigned short|char|short|bool|float|double|__int64) (t\d+);$")
 DEF = re.compile(r"^(\s+)(t\d+) = (.+);$")
-CASTS = re.compile(r"\((?:(?:un)?signed )?(?:int|char|short|float|double|bool|void|__int64|__m128)(?: int)? ?\**\)")
+CASTS = re.compile(r"\((?:(?:un)?signed )?(?:int|char|short|float|double|bool|void|__int64|__m128[id]?|__m64)(?: int)? ?\**\)")
 CTL = re.compile(r"^\s*(?:if|while|for|switch|do|else|case|default|\}|\{|L\w+:|goto|break|continue|return)\b|^\s*[{}]")
 
 

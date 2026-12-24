@@ -131,6 +131,12 @@ _t = _cf.methods('struct C_00402000 { void FUN_00402000(int, int); };\n\nextern 
 check("class_forms: the statements on a pointer to a subobject are one member function on it",
       ("((C_00402000*)((int)this))->FUN_00402000(" in _t, "*(int*)((char*)((int)this) + 4)" in _t,
        "((il2c_m1_00401000*)((int)(t1 + (int)8)))->f();" in _t), (True, True, True))
+_t = _cf.methods('extern "C" int __cdecl FUN_00401000(int a4)\n{\n' + _D +
+                 "    t1 = (int)(a4);\n    if (a4 != (int)0) {\n        t2 = (int)(t1 + (int)1);\n"
+                 "        t3 = (int)(*(int*)((char*)(t2)));\n        *(int*)((char*)(t1)) = (int)(t3);\n"
+                 "        t1 = (int)(t2);\n    }\n    return (int)(t1);\n}\n", 0x401000) or ""
+check("class_forms: a variable the member reads before it sets it comes in as a parameter",
+      ("__forceinline int f(int t1)" in _t, "->f(t1);" in _t), (True, True))
 _t = _cf.releases("struct il2c_vc0 {\n    virtual ~il2c_vc0();\n};\nvoid f()\n{\n    t1 = (int)(*(int*)((char*)(t9)));\n"
                   "    if (t1 != (int)0) {\n        t2 = (int)(t1 + (int)4);\n"
                   "        t3 = (int)_InterlockedDecrement((long volatile*)(t2));\n        if (t3 == (int)0) {\n"
