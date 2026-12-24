@@ -67,6 +67,8 @@ def il2c_lastform_tests():
     res = fn("    t1 = (float)(FUN_00401000());\n    *(float*)((char*)(t2) + 4) = (float)(t1);\n").replace("{\n", "{\n    float t1;\n", 1)
     out = lastform.float_result(res, None)
     ok("lastform.float_result: stored without a temporary", out and "= (float)(((float)(FUN_00401000())));" in out)
+    ok("lastform.float_result: stored in the frame and read back: a variable", lastform.float_result(
+        res, ins("call 0x401000; fstp dword ptr [esp + 8]; movss xmm0, dword ptr [esp + 8]; ret")) == res)
     ok("lastform.float_result: used twice: a temporary", lastform.float_result(res.replace("}\n", "    t3 = (int)(t1);\n}\n"), None) in (
         None, res.replace("}\n", "    t3 = (int)(t1);\n}\n")))
     ok("lastform.forms: a text that does not compile is not taken", lastform.forms(member, stepped, lambda t: False) == member)
