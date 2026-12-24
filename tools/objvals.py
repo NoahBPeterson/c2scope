@@ -1020,6 +1020,11 @@ def first(text, lf):
         x = container(text, path)
         if x != text:
             return x
+    if "& (unsigned char)2)" in text:
+        import condtemp
+        x = condtemp.conditional(text)
+        if x != text:
+            text = condtemp.allok(x)
     x = pairs(tags(found(ends(joined(text)))))
     if WIDTHS and "(int)&v_l" in x:
         seen = touched(lf)
