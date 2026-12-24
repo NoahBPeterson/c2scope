@@ -650,7 +650,7 @@ liftforms.py show 'shr m32,3'           # one form: its instructions, its IL, th
 liftforms.py list                       # c2.dll's own instruction table: covered / left out, with the reason / MISSING
 ```
 
-2026-12-23: 5,860 forms, all right as IL and as C++ recompiled with cl 13.10, 14.00 and 15.00 (when it was written, 2,492 of 5,039 were right as IL).
+2026-12-24: 5,913 forms, all right as IL and as C++ recompiled with cl 13.10, 14.00 and 15.00 (when it was written, 2,492 of 5,039 were right as IL).
 "Right" means for the values tried, NaN included for float compares; it is a test, not a proof.
 `list` prints what is not done: 3DNow!, SSE3 and SSSE3. cl writes those only for intrinsics in the source.
 
@@ -674,7 +674,7 @@ Rules that came out of it:
 ## Every way of passing values (`tools/liftcalls.py`)
 
 A caller and its callee, both small, for each way cl passes values between functions. Most are written with cl's inline
-assembler as naked functions, so the convention is the one in the code and not one cl chose. 95 more ("/O2: ..", "/O1: ..",
+assembler as naked functions, so the convention is the one in the code and not one cl chose. 215 more ("/O2: ..", "/O1: ..",
 "/O2 /arch:SSE2: ..") are C++ that cl compiles (`tools/callcases.py`): there the pushes, the cleanup and the registers of
 static functions are cl's own.
 
@@ -689,7 +689,7 @@ liftcalls.py list                       # the groups
 In the pair run the caller's IL calls the callee's IL. A register or stack word that was not passed holds garbage there.
 So a lost argument, a result nobody returns, or two sides that disagree about a register show as a wrong value.
 
-665 pairs: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
+808 pairs, those 215 included: cdecl, stdcall, fastcall and thiscall with 0 to 6 dwords and with every kind of argument; results; registers
 of cl's own choice, xmm registers too; argument areas; function pointers and tables; thunks, adjustors and tail calls;
 calls after a branch; registers passed on; variable arguments; and shapes that the lifter once read wrong in programs. All
 the pairs are right but 5, which are known not to pass; the list `KNOWN` in the tool gives the reason for each:
@@ -698,22 +698,24 @@ the pairs are right but 5, which are known not to pass; the list `KNOWN` in the 
 - a second result in ecx beside eax: refused (cl makes none);
 - a vector argument in xmm0: refused;
 - `o->get()->m(x)` with x pushed before the virtual `get()`: the same code as `o->get(x)->m()`;
-- a conditional jump out of the function: refused, the function list has cut one function in two;
-- edx beside ecx in a call through a pointer, and registers pushed in both arms of a branch and then changed (3 cases).
+- a conditional jump out of the function: refused, the function list has cut one function in two.
 
-`--cl` has 107 cases, most of them from a review that proved faults with them: static functions with registers of cl's
-choice, switches that read an argument in some cases only, results through wrappers. 82 are right with the default
-flags, 25 are known, by cause, in `liftcalls_cl.py`. `--flags` compiles them otherwise.
+`--cl` has 109 cases, most of them from reviews that proved faults with them: static functions with registers of cl's
+choice, switches that read an argument in some cases only, results through wrappers, frames over a page. All are right with
+the default flags, with `/fp:fast`, and on 13.10 and 15.00; at `/O1` one is refused (known, in `liftcalls_cl.py`). `--flags` compiles
+them otherwise.
 
-Through C++, 1,184 of the 1,230 functions are right and 34 have no C++. The writer refuses a function that takes values in
-registers no C++ declaration can name (`refused: ... registers`); where the function is static in the original, cl
-chooses the same registers again when the caller is compiled with it, so the test does that. The other 12 are the known cases.
+Through C++, 1,738 of the 1,817 functions are right, 73 have no C++ and 6 are known (`KNOWN_CPP`: the refused cases above,
+and an `__int64` shifted by 64 or more, for which C++ has no answer). "No C++" is the writer's answer when
+
+- the function takes values in registers no declaration can name. Where it is static in the original, cl chooses the same
+  registers again when a caller is compiled with it, so the writer and the test do that. That static function is a
+  stand-in: when a call in it lacks a register argument of its own callee, a comment in front of it says so;
+- a float goes in or out in an xmm register;
+- the caller goes on with a value in eax, ecx or edx that it knows a static callee leaves alone.
+
 A callee called in two places must be called with the same registers and the same number of stack arguments; a pair whose
 IL disagrees on that is wrong even when the values come out right.
-
-Through C++, 1,270 of the 1,460 functions are right and 166 have no C++: the registers are ones that no C++ declaration
-can name, or the caller goes on with a value in eax, ecx or edx that it knows a static callee leaves alone. 21 are
-refused, nearly all for a float in an xmm register. The other 3 belong to the known cases above.
 
 What the lifter reads from the code:
 
@@ -735,6 +737,14 @@ What the lifter reads from the code:
   or when each of two arms pushes its own.
 - **`__fastcall` through a pointer.** When a function loads edx just for a call through a pointer, ecx and edx are its
   arguments (`fastcall=1` on the call; `L2C_FASTPTR=0`: off). A virtual call that has the vtable in edx is not one.
+- **Who cleans up after a call through a pointer.** The stack behind the call decides: when the function only adds up with
+  the arguments popped by the callee, the call is a stdcall one (or a method). A C runtime function reached through an
+  import is cdecl, whatever the SDK's count for its name says (`callees.import_pop`).
+- **How many words a callee reads is the least a call of it can pass** (`callee_reads`). When the plain walk gives a call
+  fewer, or the stack is off at a `ret`, the function is walked again with stricter readings (`run_checked`). If none adds
+  up, it is refused.
+- **Argument slots written again.** When a call pops nothing and every slot it could have read is written anew before the next
+  call, the slots are the next call's arguments (two floats of a method stored over those of two `ceil` calls).
 - **Floats in xmm registers** (`tools/xmmregs.py`). With `/arch:SSE` or `/arch:SSE2` cl passes a static function's floats
   and doubles in xmm0, xmm1 .. and returns one in xmm0. The arguments are `_axmm0` .. in the IL, and a call whose result
   comes back in xmm0 has the note `xret=1`. No declaration asks for that, so the C++ writer refuses such functions.
@@ -747,7 +757,9 @@ What the lifter reads from the code:
   whole eax a caller reads is an int. eax stays live over a call to a function that never writes it. A function that saves
   and restores eax returns nothing. A tail jump passes on the target's arguments and returns its result, st0 included.
 - **What a call leaves alone** (`callregs.writes`). All of the callee's code is read, jump tables and the functions it
-  calls included. Where that is not possible and the code after the call reads edx, the function is refused.
+  calls included. Where that is not possible and the code after the call reads edx, the function is refused. A register a
+  call leaves alone is an argument of the next call when that one reads it. Behind a call that throws, a register holds what
+  it held where the code was jumped from.
 - **Which call a push belongs to.** A callee says how many bytes it pops: the walk follows its jumps to the first `ret`,
   through thunks and import thunks. That count is compared with the bytes written for the call. One `add esp` can clean
   up after several calls. A push can stand before a branch and its call in both arms, or in both arms and its call after
@@ -850,6 +862,17 @@ Not supported: vector arguments, 3DNow!, SSE3 and SSSE3.
 - A 64-bit shift by 64 or more gives what the CRT's helpers give.
 - The CRT's math helpers are computed and not run. A domain error ends that run.
 - `ILCHECK_SEEDS=N`: how many made-up states are tried.
+
+What it cannot see:
+
+- an extra or a missing argument of a callee that neither pops it nor is sure to read it;
+- which convention a call through a pointer has where the stack adds up either way;
+- a room argument the function leaves unset (`push ecx` as a third argument the callee never reads): it is called wrong
+  though the lift is not. 3 of the 400 kept-aside Mount & Blade functions are such (004127b0, 004cb6b0, 004cd4b0: the
+  argument goes to 004727a0, which reads two words);
+- a function that changes the x87 rounding mode, calls a runtime helper the checker does not know or runs off its end: "not
+  judged";
+- whether the C++ is the original's: see "What a match is".
 
 **Is the checker strict?** `liftmut.py run` changes one line at a time in the ILs of a few C++ functions, and each change must
 be noticed. `liftmut.py sample EXPORT.jsonl --image IMG` does so with a program's functions and counts (`--checker` for
