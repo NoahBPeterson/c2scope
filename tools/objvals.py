@@ -8,6 +8,7 @@ from calleebody import _split
 ON = os.environ.get("L2C_OBJVALS", "1") == "1"
 WIDTHS = os.environ.get("L2C_OBJWIDTHS", "1") == "1"
 BODIES = os.environ.get("L2C_CALLEEBODY", "1") == "1"
+CONTAINERS = os.environ.get("L2C_CONTAINERS", "1") == "1"
 
 _ZERO = r"\(int\)\(\(?int\)?\)?0\)"
 
@@ -997,15 +998,32 @@ def one_end(text):
     return text
 
 
+def container(text, path):
+    """A vector's operator= and its copy constructor: the whole of the rules spent to fields (each is right there and
+    seldom elsewhere: measured)."""
+    x = spent(text, path)
+    y = one_end(x)
+    if y != x:
+        return pointers(reread(spans(scaled(y))))
+    if x == text:
+        return text
+    y = scaled(x)
+    return pointers(reread(y)) if y != x else fields(x)
+
+
 def first(text, lf):
     """The version that goes first, with the objects of this module (the last step of il2c_lift.unit)."""
     if not ON or "FUN_" not in text:
         return text
+    path = getattr(getattr(lf, "img", None), "path", None)
+    if CONTAINERS:
+        x = container(text, path)
+        if x != text:
+            return x
     x = pairs(tags(found(ends(joined(text)))))
     if WIDTHS and "(int)&v_l" in x:
         seen = touched(lf)
         x = widths(x, seen) if seen is not None else x
-    path = getattr(getattr(lf, "img", None), "path", None)
     if BODIES:
         try:
             x = empties(x, path)
@@ -1148,3 +1166,60 @@ def spans(text):
     i = next((m.start() for m in re.finditer(r"(?m)^(?:struct|extern|static|class)\b", text) if m.start() >= at), at)
     return text[:i] + "".join("static __forceinline char* il2c_span_%s(const char* f, const char* l, char* d)\n{\n    %s(d, f, (unsigned int)(l - f));\n"
                               "    return d;\n}\n" % (n, n) for n in sorted(used)) + text[i:]
+
+
+@textmemo.memo
+def scaled(text):
+    """`n * 28` as cl makes it, `(n * 8 - n) * 4` in steps of one temporary each: the product again."""
+    if not re.search(r"= \(int\)\(t\d+ - t\d+\);", text):
+        return text
+    L, hit = text.split("\n"), False
+    for a, b in _heads(L):
+        defs, env = _defs(L, a, b), {}
+        for t, (q, e) in sorted(defs.items(), key=lambda z: z[1][0]):
+            if "*(int*)" in e or "->" in e or "FUN_" in e or not re.match(r"^\(int\)\([()\w +*<-]*\)$", e):
+                continue
+            v = _term(e, env)
+            d = dict(v) if v is not None else {}
+            if len(d) == 1 and next(iter(d)) and next(iter(d.values())) > 1:
+                env[t] = v
+                (x,), c = next(iter(d.items()))
+                x = x[0] if len(x) == 1 else ""
+                if x and c & (c - 1) and (" - " in e or "* (int)" in e) and bare(e) != "%s * (int)%d" % (x, c) and x != t:
+                    L[q] = "%s%s = (int)(((int)(%s) * %d));" % (re.match(r"^ *", L[q]).group(0), t, x, c)
+                    hit = True
+    if not hit:
+        return text
+    text = "\n".join(L)
+    more = True
+    while more:                                       # (the steps nobody reads now)
+        more = False
+        for m in re.finditer(r"(?m)^ +(t\d+) = \(int\)\([()\w +*<-]*\);\n", text):
+            if len(re.findall(r"\b%s\b" % m.group(1), text)) == 2 and "FUN_" not in m.group(0):
+                text, more = text.replace(m.group(0), "", 1), True
+                break
+    return text
+
+
+_FIELD = re.compile(r"^( +)\*\(int\*\)\(\(char\*\)\((t\d+|(?:\(int\)\()?(?:self|this)\)?)\)(?: \+ (\d+))?\) = \(int\)\((t\d+|\(int\)0)\);$")
+
+
+@textmemo.memo
+def fields(text):
+    """`mpBegin(p), mpEnd(p), mpCapacity(p + n)`: a constructor sets an object's members in their order; the machine code
+    has the stores as the scheduler left them."""
+    t2 = re.sub(r"(?m)^( +)char\* (op\d+) = \(char\*\)\((\w+)\) \+ (\d+);\n\1\*\(int\*\)\(\2\) = ", lambda m: m.group(0) if len(re.findall(r"\b%s\b" % m.group(2), text)) != 2 else
+                "%s*(int*)((char*)(%s) + %s) = " % (m.group(1), m.group(3), m.group(4)), text)
+    L, hit, k = t2.split("\n"), False, 0
+    while k < len(L):
+        m = _FIELD.match(L[k])
+        q = k
+        while m and q < len(L) and (n := _FIELD.match(L[q])) and n.group(2) == m.group(2):
+            q += 1
+        if m and q - k >= 2:
+            ks = [int(_FIELD.match(l).group(3) or 0) for l in L[k:q]]
+            if ks != sorted(ks) and len(set(ks)) == len(ks) and sorted(ks) == list(range(min(ks), min(ks) + 4 * len(ks), 4)):
+                L[k:q] = sorted(L[k:q], key=lambda l: int(_FIELD.match(l).group(3) or 0))
+                hit = True
+        k = max(q, k + 1)
+    return "\n".join(L) if hit else text
