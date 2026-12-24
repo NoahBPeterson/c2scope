@@ -390,10 +390,10 @@ Tested and dropped: giving the lifter the real signatures of the functions a fun
   |---|---|---|---|---|---|
   | Mount & Blade | 332 | 236 | 301 | 0 | 27 |
   | Spore | 543 | 458 | 534 | 0 | 1 |
-  | Mount & Blade, not looked at while fixing | 400 | 323 | 363 | 6 | 22 |
-  | Spore, not looked at while fixing | 400 | 368 | 392 | 0 | 3 |
+  | Mount & Blade, kept aside until the last round | 400 | 323 | 363 | 6 | 22 |
+  | Spore, kept aside until the last round | 400 | 368 | 392 | 0 | 3 |
 
-  The rest could not be judged or ran too long. The last two rows were run after each round, and the last few fixes
-  come from them. "Agree" is for the made-up inputs tried, not a proof. Next of the same kind: a second result in ecx, a
+  The rest could not be judged or ran too long. The last two rows were kept aside; the last few fixes come from
+  their failures (before those: 354 and 389 agreed). "Agree" is for the made-up inputs tried, not a proof. Next of the same kind: a second result in ecx, a
   result or a vector argument in xmm0, how many arguments a jump through a pointer passes on.
 - 2026-12-10: lift-alone measured for the first time; held-out set chosen; every function Spore had not matched was run.
