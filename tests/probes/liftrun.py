@@ -341,6 +341,9 @@ check("il2c_lift: a global and a byte of it under its own name are one object", 
     "*(unsigned char*)g_00500003 = 0; *(int*)g_00500000 |= 9; *(int*)g_00500004 = 1;\n"),
     'extern "C" unsigned char g_00500000[];\nextern "C" unsigned char g_00500004[];\n'
     "*(unsigned char*)(g_00500000 + 3) = 0; *(int*)g_00500000 |= 9; *(int*)g_00500004 = 1;\n")
+check("il2c_lift: a square of a difference keeps its parentheses", _l2.squares_in_place(
+    "    float t1;\n    float t2;\n    t1 = *(float*)(p) - *(float*)(q);\n    t2 = *(float*)(p + 4);\n    return t1 * t1 + t2 * t2;"),
+    "    return (*(float*)(p) - *(float*)(q)) * (*(float*)(p) - *(float*)(q)) + *(float*)(p + 4) * *(float*)(p + 4);")
 check("il2c_lift: a C unit has no declaration in a for", _l2.c_loops("{ for (unsigned int il2c_n = (a); il2c_n; --il2c_n) x; }", "/O2 /TC"),
       "{ unsigned int il2c_n = (a); for (; il2c_n; --il2c_n) x; }")
 check("il2c_lift: no initialised declaration stands between cases", _l2.case_decls(

@@ -4617,7 +4617,7 @@ def taken(img, va, sure=True):
         return frozenset(), frozenset(), None
     r = callregs.entry_reads(img, va)
     if not sure:
-        if f.get("lost"):
+        if f.get("lost") or "ebp" in f["mod"]:           # (then calleefacts names no register at all)
             return r, f["words"], f["pop"]
         have = f["regs"] | {"eax", "ebx", "esi", "edi"}
         cache = img.__dict__.setdefault("_taken_on", {})
@@ -5629,6 +5629,14 @@ def squares_in_place(text):
         if j >= len(lines) or len(re.findall(r"\b%s \* %s\b" % (t, t), lines[j])) != 1 or \
                 len(re.findall(r"\b%s\b" % t, lines[j])) != 2:
             continue
+        depth, end = 0, None                                 # (a difference of two loads is a factor in parentheses)
+        for q, c in enumerate(load[9:]):
+            depth += (c == "(") - (c == ")")
+            if not depth:
+                end = q
+                break
+        if end != len(load) - 10:
+            load = "(%s)" % load
         lines[j] = re.sub(r"\b%s \* %s\b" % (t, t), lambda _m: "%s * %s" % (load, load), lines[j])
         drop.add(i)
         drop.update(k for k, x in enumerate(lines) if re.match(r"^ +float %s;$" % t, x))

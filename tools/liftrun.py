@@ -731,7 +731,11 @@ def _side(image):
                                                for o in range(0, WINDOW, 4) if all(q + o + z in mem.w for z in range(4))] if not s.blob else
                                         [(o, bytes(mem.w.get(q + o + z, (UNSET >> 8 * z & 255,))[0] for z in range(4)), s.wid.get(q + o))
                                          for o in range(0, WINDOW, 4) if any(q + o + z in mem.w for z in range(4))]))
-                    ev.append(("call", a, this, words, mem.segment(), ptr, s.last, past))
+                    # (`push ecx; mov byte ptr [esp], 1`: of that word the call is given what was written, the rest is ecx's)
+                    part = {} if s.blob else {k + (nr if nr and not by else 0): q for k in range(c["words"]) for q in [next(
+                        (z for z in range(1, 4) if s.wpc.get(s.wid.get(esp + 4 + 4 * k + z)) in s.rooms), 0)]
+                        if q and s.wpc.get(s.wid.get(esp + 4 + 4 * k)) not in s.rooms}
+                    ev.append(("call", a, this, words, mem.segment(), ptr, s.last, past, part))
                     if c["over"]:                             # (it throws or ends the program: nothing after it runs)
                         return
                     ncall += 1
@@ -1030,7 +1034,7 @@ def _side(image):
                 for j, (x, y) in enumerate(zip(a[3], b[3])):
                     if j in a[7] and (j in b[7] or not y or y & (1 << 8 * sz[j]) - 1 == UNSET & (1 << 8 * sz[j]) - 1 or A.own(x) and sz[j] == 4):
                         continue                              # (what an earlier call left on the stack: `sub esp, N` for an object)
-                    if not same(x, y, A, B, sz[j]):
+                    if not same(x, y, A, B, min(sz[j], a[8].get(j, 4))):
                         raise K.Wrong("argument", "argument %d of the call at %x: %x, the C++ %x" % (j, key, x, y))
                 pointed(a, b, A, B, O, done)
             elif a[0] == "ret":
@@ -1049,6 +1053,8 @@ def _side(image):
                     if x is None or y is None or not K.near(x, y):
                         raise K.Wrong("return", "the float %s, the C++ %s" % (x, y))
                 elif t:
+                    if (O.bool or a[4] in O.boolret) and t == 1 and a[2][0] & 255 and b[2][0] & 255 == 1:
+                        continue                              # (a bool: `return f(x)` gives the call's al on, here a made-up 5)
                     if not same(a[2][0], b[2][0], A, B, min(t, 4)) or t == 8 and not same(a[2][1], b[2][1], A, B):
                         raise K.Wrong("return", "%x, the C++ %x%s" % (a[2][0], b[2][0], " (declared void)" if O.void else ""))
             else:
@@ -1128,6 +1134,8 @@ def _side(image):
             s.rets = {x["a"]: x for x in s.il.L if x["op"] == "OPRET"}
             s.void = bool(re.search(r"@@(?:Y[AGI]|[A-Z][AB][EAGI])X", name))
             s.name = name
+            bools = {d[:-5] for x in s.il.L for d in x["d"] if d.endswith(":b001")}
+            s.boolret = {a for a, x in s.rets.items() if x["s"] and x["s"][0].split(":")[0] in bools}      # (gives on a callee's bool)
             s.xret = 0
             if o.get("xret"):
                 s.xret = max([K.TY.get(x["s"][0].rsplit(":", 1)[1], ("f", 4))[1] for x in s.rets.values() if x["s"]] or [4])
@@ -1239,11 +1247,13 @@ def _side(image):
             start = min(start, key=len)
             O = Facts(o, start)
             A.regs_in, B.regs_in = (), tuple(o.get("own_words", {}).get(str(va), ())) if "FUNr_" + o["va"] in start else ()
+            A.rooms, B.rooms = O.room, set()
             A.given = B.given = tuple(o.get("own_words", {}).get(str(va), ()))
             O_D[0] = o["od"]
             with open(cpp["src"], errors="replace") as f:
                 text = f.read()
             O.own = "FUNr_" in text
+            O.bool = bool(re.search(r"(?m)^(?:extern \"C\" )?bool (?:__\w+ )?FUNr?_%s\(" % o["va"], text))
             if re.search(r"(?m)^(?:__declspec\(noinline\) )?static (?:__declspec\(noinline\) )?[^\n;=]*\bFUN_[0-9a-f]{8}\(", text):
                 return dict(verdict="not judged", nj={"a static function: cl chooses the registers it is given values in": 1})
             O.sret = bool(re.search(r"(?m)^il2c_R [^;{}]*\bFUN_%s\(" % o["va"], text))
