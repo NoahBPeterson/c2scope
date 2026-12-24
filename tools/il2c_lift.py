@@ -551,6 +551,14 @@ class LiftEmitter(il2c.Emitter):
                 tys[q:q + k_] = [st]
         return argv, tys
 
+    def by_value(self, L, srcs):
+        """(a call's arguments, their types), a block passed by value being one"""
+        return self.bi_collapse(L, [self.rvalue(a, L) for a in srcs[1:]], [self.arg_ctype(a) for a in srcs[1:]])
+
+    @staticmethod
+    def passed(ty, a):
+        return a if ty.startswith("il2c_b") else "(%s)(%s)" % (ty, a)
+
     def indirect_conv(self, L, d, srcs, tgt):
         """A call through a pointer that is no virtual call, with the callee's convention from the bytes: the callee
         pops its stack arguments (`stdcall=1`: `p->vt->f(p, x)` of a COM-style interface, Spore 011fd6f0) through a
@@ -572,18 +580,17 @@ class LiftEmitter(il2c.Emitter):
         if th:
             if len(srcs) < 2:
                 return None
-            argv = [self.rvalue(a, L) for a in srcs[1:]]
-            tys = [self.arg_ctype(a) for a in srcs[2:]]
+            argv, tys = self.by_value(L, srcs)
+            tys = tys[1:]
             n = len(self.prelude)
             self.prelude.append("struct il2c_gm%d { %s m(%s); };\ntypedef %s (il2c_gm%d::*il2c_gp%d)(%s);\n" % (
                 n, rty, ", ".join(tys), rty, n, n, ", ".join(tys)))
             e = "(((il2c_gm%d*)(%s))->*(*(il2c_gp%d*)&(%s)))(%s)" % (n, argv[0], n, loc, ", ".join(
-                "(%s)(%s)" % (t, a) for t, a in zip(tys, argv[1:])))
+                self.passed(t, a) for t, a in zip(tys, argv[1:])))
         else:
-            argv = [self.rvalue(a, L) for a in srcs[1:]]
-            tys = [self.arg_ctype(a) for a in srcs[1:]]
+            argv, tys = self.by_value(L, srcs)
             e = "((%s (__stdcall*)(%s))(%s))(%s)" % (rty, ", ".join(tys) or "void", loc, ", ".join(
-                "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
+                self.passed(t, a) for t, a in zip(tys, argv)))
         return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
 
     def vcall_member(self, vp, a0):
@@ -678,14 +685,14 @@ class LiftEmitter(il2c.Emitter):
             if self.lang_c:
                 raise Unsupported("thiscall through a global pointer in a C unit")
             self.gl.add(g)
-            argv = [self.rvalue(a, L) for a in srcs[1:]]
-            tys = [self.arg_ctype(a) for a in srcs[2:]]
+            argv, tys = self.by_value(L, srcs)
+            tys = tys[1:]
             rty = self.ctype_of(d[0]) if d else "void"
             n = len(self.prelude)
             self.prelude.append("struct il2c_gm%d { %s m(%s); };\ntypedef %s (il2c_gm%d::*il2c_gp%d)(%s);\n" % (
                 n, rty, ", ".join(tys), rty, n, n, ", ".join(tys)))
             e = "(((il2c_gm%d*)(%s))->*(*(il2c_gp%d*)g_%08x))(%s)" % (n, argv[0], n, g, ", ".join(
-                "(%s)(%s)" % (t, a) for t, a in zip(tys, argv[1:])))
+                self.passed(t, a) for t, a in zip(tys, argv[1:])))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         mf = re.match(r"^\?__lift_(sqrt|abs|sin|cos|tan|atan2|exp|log|log10|asin|acos|atan|sinh|cosh|tanh|pow|"
                       r"fmod)@@YAXXZ$", tgt)
@@ -696,15 +703,14 @@ class LiftEmitter(il2c.Emitter):
             return "%s = (%s)%s(%s);" % (self.lvalue(d[0]), self.ctype_of(d[0]), fn, vs)
         if g is not None and L["notes"].get("stdcall") == "1":   # `call [import]`, the callee pops: __stdcall
             self.gl.add(g)
-            argv = [self.rvalue(a, L) for a in srcs[1:]]
-            tys = [self.arg_ctype(a) for a in srcs[1:]]
+            argv, tys = self.by_value(L, srcs)
             rty = self.ctype_of(d[0]) if d else "void"
             e = "((%s (__stdcall*)(%s))(*(int*)g_%08x))(%s)" % (rty, ", ".join(tys), g, ", ".join(
-                "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
+                self.passed(t, a) for t, a in zip(tys, argv)))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         if g is not None:                    # `call [g]`: through a global function pointer (an import, a hook)
             self.gl.add(g)
-            argv = [self.rvalue(a, L) for a in srcs[1:]]
+            argv, _tys = self.by_value(L, srcs)
             rty = self.ctype_of(d[0]) if d else "void"
             e = "((%s (__cdecl*)(...))(*(int*)g_%08x))(%s)" % (rty, g, ", ".join(argv))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
@@ -835,8 +841,7 @@ class LiftEmitter(il2c.Emitter):
         m = re.match(r"^\?FUN_([0-9a-f]{8})@@YAXXZ$", tgt)
         if not m and re.match(r"^_[al]\d+$", tgt) and os.environ.get("L2C_CALLARG", "1") == "1":
             # `call [esp+0x18]`: through a function pointer in an argument or a local
-            argv = [self.rvalue(a, L) for a in srcs[1:]]
-            tys = [self.arg_ctype(a) for a in srcs[1:]]
+            argv, tys = self.by_value(L, srcs)
             rty = self.ctype_of(d[0]) if d else "void"
             fv = self.rvalue(srcs[0], L, "1004")
             if L["notes"].get("thiscall") == "1" and not self.lang_c and argv:
@@ -845,13 +850,13 @@ class LiftEmitter(il2c.Emitter):
                 self.prelude.append("struct il2c_gm%d { %s m(%s); };\ntypedef %s (il2c_gm%d::*il2c_gp%d)(%s);\n" % (
                     n, rty, sig, rty, n, n, sig))
                 e = "(((il2c_gm%d*)(%s))->*(*(il2c_gp%d*)&%s))(%s)" % (n, argv[0], n, self.name_of(tgt), ", ".join(
-                    "(%s)(%s)" % (t, a) for t, a in zip(tys[1:], argv[1:])))
+                    self.passed(t, a) for t, a in zip(tys[1:], argv[1:])))
                 if tgt.startswith("_l"):
                     self.decl.setdefault(self.name_of(tgt), "int")
             else:
                 e = "((%s (%s*)(%s))(%s))(%s)" % (rty, "__stdcall" if L["notes"].get("stdcall") == "1" else "__cdecl",
                                                  ", ".join(tys) or "void", fv, ", ".join(
-                                                     "(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
+                                                     self.passed(t, a) for t, a in zip(tys, argv)))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         if not m and not self.lang_c and self._gva(tgt) is None and (
                 re.match(r"^t\d+$", tgt) or tgt.startswith("[")):
