@@ -7,6 +7,7 @@ reload the original does not have.  The original was compiled from source expres
 temporary back into the expression that reads it, when nothing between its definition and its use can change what it
 read (conservatively: a store to a slot it names, any store / call when it reads memory, control flow).
 """
+import os
 import textre as re
 
 TMP = re.compile(r"\bt\d+\b")
@@ -910,6 +911,68 @@ def _addr(e, i):
     return P, k, j, ty
 
 
+_ASG = re.compile(r"^( +)(t\d+) = \(int\)\((.*)\);$")
+_OUT = re.compile(r"^( +)(?:\*\(int\*\)\(\(char\*\)\((t\d+)\)(?: \+ (\d+))?\)|\(?(?:\*\(int\*\)&)?(v_l(\d+))(?:\[(\d+)\])?\)?) = \(int\)\((t\d+)\);$")
+_IN = re.compile(r"^(?:\*\(int\*\)\(\(char\*\)\((t\d+)\)(?: \+ (\d+))?\)|\(?(?:\*\(int\*\)&)?(v_l(\d+))(?:\[(\d+)\])?\)?)$")
+
+
+def od_shared_copies(body):
+    """Before the temporaries are folded: `t = p; *(t + 76) = a[0]; *(t + 80) = a[1];`, one pointer read for several
+    dwords in a row, is a structure assignment at any offset (separate statements read p again each time: Spore
+    004fde90). The same with the source's pointer shared (`t = p; x = *t; y = *(t + 4)`: 0055cff0)."""
+    L, out, k = body.split("\n"), [], 0
+
+    def place(ptr, off, var, num, idx):
+        return (ptr, int(off or 0)) if ptr else ("&", 4 * int(idx or 0) - int(num))
+    while k < len(L):
+        ds, j, ind = {}, k, None
+        # one pointer, two constants side by side: a 64-bit constant stored (Spore 00546c20)
+        m = _ASG.match(L[k])
+        c = [re.match(r"^ +\*\(int\*\)\(\(char\*\)\(%s\)(?: \+ (\d+))?\) = \(int\)\(\(int\)\(?(-?\d+)\)?\);$" % m.group(2), x) for x in L[k + 1:k + 3]] if m else []
+        if len(c) == 2 and all(c) and int(c[1].group(1) or 0) == int(c[0].group(1) or 0) + 4 and len(re.findall(r"\b%s\b" % m.group(2), body)) == 4:
+            v = (int(c[1].group(2)) & 0xffffffff) << 32 | int(c[0].group(2)) & 0xffffffff
+            out += [L[k], "%s*(__int64*)((char*)(%s)%s) = 0x%xi64;" % (m.group(1), m.group(2), " + " + c[0].group(1) if c[0].group(1) else "", v)]
+            k += 3
+            continue
+        while j < len(L) and _ASG.match(L[j]) and len(ds) < 3 and not _OUT.match(L[j]):
+            m = _ASG.match(L[j])
+            if ind is not None and m.group(1) != ind:
+                break
+            ind = m.group(1)
+            ds[m.group(2)] = (m.group(3), L[j])
+            j += 1
+            q = _OUT.match(L[j]) if j < len(L) else None
+            if q and q.group(7) == m.group(2):
+                break
+        run, first, i = [], None, j - 1
+        while i >= k and i + 1 < len(L):
+            m, q = _ASG.match(L[i]), _OUT.match(L[i + 1])
+            r = _IN.match(m.group(3)) if m else None
+            if not r or not q or q.group(7) != m.group(2) or q.group(1) != m.group(1) or len(re.findall(r"\b%s\b" % m.group(2), body)) != 3:
+                break
+            d, c = place(q.group(2), q.group(3), *q.group(4, 5, 6)), place(r.group(1), r.group(2), *r.group(3, 4, 5))
+            if first is None:
+                first = (d, c, m.group(2), q, r)
+            elif d != (first[0][0], first[0][1] + 4 * len(run)) or c != (first[1][0], first[1][1] + 4 * len(run)):
+                break
+            run.append(i)
+            i += 2
+        shared = first and [t for t in (first[0][0], first[1][0]) if t != "&"]
+        if len(run) < 2 or not shared or first[0][0] == first[1][0] or any(t not in ds for t in shared) or \
+                any(len(re.findall(r"\b%s\b" % t, body)) != 2 + len(run) for t in shared):
+            out.append(L[k])
+            k += 1
+            continue
+        n = len(run)
+        SDECLS.add("i" * n)
+        w = lambda p, v, x: "((char*)(%s)%s)" % (p[0], " + %d" % p[1] if p[1] else "") if p[0] != "&" else "&%s%s" % (v, "[%s]" % x if x else "")
+        out += [ds[t][1] for t in ds if t != first[2]]
+        out.append("%s*(%s*)%s = *(%s*)%s;" % (first[3].group(1), _sname("i" * n), w(first[0], first[3].group(4), first[3].group(6)),
+                                               _sname("i" * n), w(first[1], first[4].group(3), first[4].group(5))))
+        k = run[-1] + 2
+    return "\n".join(out)
+
+
 def od_struct_copies(body):
     """Consecutive dword copies `*(P + 0) = *(Q + 0); *(P + 4) = *(Q + 4); ..` are one structure assignment in the
     source (cl keeps P and Q in registers across it; separate statements would reload them)."""
@@ -952,7 +1015,7 @@ def od_struct_copies(body):
                     break
             a, b = _addr(m.group(2), 0), _addr(rhs, 0)
             if a and a[2] == len(m.group(2)) and not b:
-                ms = re.fullmatch(r"[()]*(v_l(\d+))[()]*", rhs)      # a frame slot: the source is a local structure
+                ms = re.fullmatch(r"[()]*(?:\*\(int\*\)&)?[()]*(v_l(\d+))[()]*", rhs)      # a frame slot: the source is a local structure
                 if ms:
                     b = ("&" + ms.group(1), -int(ms.group(2)), len(rhs), "i")
             if not a or not b or a[2] != len(m.group(2)) or b[2] != len(rhs):
@@ -1445,6 +1508,279 @@ def negate(c):
         i, op = ops[0]
         return "%s %s %s" % (c[:i].strip(), _FLIP[op], c[i + len(op):].strip())
     return "!(%s)" % c
+
+
+def _top(c, op):
+    """The operands of a top-level chain of `op` (`&&` or `||`), or None where the other one stands beside it."""
+    out, d, at = [], 0, 0
+    other = "||" if op == "&&" else "&&"
+    for i, ch in enumerate(c):
+        if ch == "(":
+            d += 1
+        elif ch == ")":
+            d -= 1
+        elif d == 0 and c.startswith(op, i):
+            out.append(c[at:i].strip())
+            at = i + 2
+        elif d == 0 and (c.startswith(other, i) or ch in ",?"):
+            return None
+    return out + [c[at:].strip()] if out else None
+
+
+def od_commas(text):
+    """`A || (t = x, !(B && C))` as a condition is `A || (t = x, !B) || !C`: a comma's right side that is itself a chain of
+    tests is computed as a value, 0 or 1 in a slot of its own; the original jumps from each test (Spore 004c38e0). The
+    same with && inside &&."""
+    L = text.split("\n")
+    for n, l in enumerate(L):
+        m = re.match(r"^(\s*(?:\} else )?(?:if|while) )\((.*)\) \{$", l)
+        if not m or _match(l, len(m.group(1))) != len(l) - 3:
+            continue
+        for op, inner in (("||", "&&"), ("&&", "||")):
+            parts, did = _top(m.group(2), op) or [m.group(2)], False
+            for k, p in enumerate(parts):
+                if not p.startswith("(") or _match(p, 0) != len(p) - 1:
+                    continue
+                d, comma = 0, None
+                for i, ch in enumerate(p[1:-1], 1):
+                    d += (ch == "(") - (ch == ")")
+                    if ch == "," and d == 0:
+                        comma = i
+                if comma is None:
+                    continue
+                r = p[comma + 1:-1].strip()
+                while r.startswith("(") and _match(r, 0) == len(r) - 1:
+                    r = r[1:-1].strip()
+                neg = r.startswith("!(") and _match(r, 1) == len(r) - 1
+                q = _top(r[2:-1], inner) if neg else _top(r, op)
+                if not q:
+                    continue
+                if neg:
+                    q = [negate(x) for x in q]
+                parts[k] = (" %s " % op).join([p[:comma + 1] + " " + q[0] + ")"] + q[1:])
+                did = True
+            if did:
+                L[n] = "%s(%s) {" % (m.group(1), (" %s " % op).join(parts))
+                break
+    return "\n".join(L)
+
+
+_DEC = re.compile(r"(?m)^( +)(t\d+) = ((?:\w+\.)?\w+) ([-+]) 1;\n\1\3 = \2;\n\1if \(\2 (==|!=|<=|>=|<|>) (-?\d+)\) \{$")
+
+
+def od_steps(text):
+    """`t = n - 1; n = t; if (t < 0)` is `if (--n < 0)`; as a loop's first statement, with only a break under it, it is
+    the loop's condition: `while (--n >= 0) {` (Spore 004346b0, an array of members constructed in place)."""
+    def f(m):
+        if len(re.findall(r"\b%s\b" % m.group(2), text)) != 4:               # (the declaration and these three)
+            return m.group(0)
+        gone.append(m.group(2))
+        return "%sif (%s%s %s %s) {" % (m.group(1), m.group(4) * 2, m.group(3), m.group(5), m.group(6))
+    gone = []
+    new = _DEC.sub(f, text)
+    for t in gone:
+        new = re.sub(r"(?m)^    [\w ]+ %s;\n" % t, "", new, count=1)
+    return re.sub(r"(?m)^( +)for \(;;\) \{\n\1    if \(((?:--|\+\+)[\w.]+) (==|!=|<=|>=|<|>) (-?\d+)\) \{\n\1        break;\n\1    \}\n",
+                  lambda m: "%swhile (%s %s %s) {\n" % (m.group(1), m.group(2), _FLIP[m.group(3)], m.group(4)), new)
+
+
+_VPTR = re.compile(r"\(\(il2c_vc(\d+)\*\)(?:\(int\))+\*\(int\*\)\(char\*\)((?:\w+\.)?\w+)\)->(?=s\d+\()")
+_MEMV = re.compile(r"\(\(\(il2c_gm(\d+)\*\)\(\(?(\w+(?:\.\w+)?)\)? \+ (\d+)\)\)->\*\(\*\(il2c_gp\1\*\)&\(\*\(int\*\)\(\(char\*\)\(\(int\)\(\*\(int\*\)"
+                   r"\(\(char\*\)\(?\2\)? \+ \3\)\)\)(?: \+ (\d+))?\)\)\)\)\(")
+
+
+def od_virtual(text):
+    """Virtual calls as cl makes them at /Od: through a pointer kept in memory, `(*(C**)v)->f()` reads v for the vtable and
+    again for `this` (Spore 004346b0: the pointer read as an int is copied from eax); on a member object,
+    `((H*)v)->m.f()` forms `this` = v + N first and reads the vtable from v again (Spore 004c38e0)."""
+    text = _VPTR.sub(r"(*(il2c_vc\1**)\2)->", text)
+    decl = []
+
+    def f(m):
+        d = re.search(r"(?m)^struct il2c_gm%s \{ (.*?) ?m\((.*)\); \};$" % m.group(1), text)
+        if not d or int(m.group(4) or 0) % 4:
+            return m.group(0)
+        k, slot = len(decl), int(m.group(4) or 0) // 4
+        decl.append("struct il2c_ov%d { %svirtual %s s%d(%s); };\nstruct il2c_oh%d { char pad[%s]; il2c_ov%d m; };\n" % (
+            k, "".join("virtual void s%d(); " % q for q in range(slot)), d.group(1), slot, d.group(2), k, m.group(3), k))
+        return "((il2c_oh%d*)%s)->m.s%d(" % (k, m.group(2), slot)
+    new = _MEMV.sub(f, text)
+    if decl:
+        at = new.index("struct il2c_gm")
+        new = new[:at] + "".join(decl) + new[at:]
+    return new
+
+
+_CTOR = re.compile(r"(?m)^( +)if \((v_l\w+|\w+\.v_l\w+) != 0\) \{\n +(\(\(C_([0-9a-f]{8})\*\)\2\)->FUN_\4\(.*\));\n\1\} else \{\n\1\}\n")
+
+
+def od_ctors(text):
+    """`if (p) p->C(..); else ;` with nothing in the else: a `new (p) C(..)` whose value nobody takes. The value is still
+    there at /Od, `p` or 0 stored to a slot of its own (the empty else is what the lift kept of the 0): written as
+    `p != 0 ? p->C(..) : 0;` with the constructor returning its object (Spore 00424cf0)."""
+    did = set()
+
+    def f(m):
+        if not re.search(r"\bvoid FUN_%s\(" % m.group(4), text) and not re.search(r"\bint FUN_%s\(" % m.group(4), text):
+            return m.group(0)
+        did.add(m.group(4))
+        return "%s%s != 0 ? %s : 0;\n" % (m.group(1), m.group(2), m.group(3))
+    text = _CTOR.sub(f, text)
+    for c in did:
+        text = re.sub(r"\bvoid (?=FUN_%s\()" % c, "int ", text)
+    return text
+
+
+def od_bool_loads(text):
+    """A bool function returning a byte local is `return b;` of a bool (`mov al, [b]`), also a member of the frame."""
+    return re.sub(r"(?m)^(\s*)return (?:\(bool\)\()?\(unsigned char\)(\w+\.v_l\w+|v_l\w+)\)?;$",
+                  lambda m: "%sreturn *(bool*)&%s;" % (m.group(1), m.group(2)), text)
+
+
+def od_for_steps(text):
+    """`do { break; S; } while (0); while (C) { .. S }` is `for (; C; S) { .. }`: the jump round the step into the test, as
+    cl lays a for out at /Od (Spore 004fbcc0). A test with a statement of its own ahead of it (an inlined size())
+    keeps it in the condition: `for (; (v = x, C); S)`."""
+    L, k = text.split("\n"), 0
+    while k + 5 < len(L):
+        m = re.match(r"^( *)do \{$", L[k])
+        ind = m.group(1) if m else ""
+        step = re.match(r"^%s    (\S[^{}]*);$" % ind, L[k + 2]) if m else None
+        if not step or L[k + 1] != ind + "    break;" or L[k + 3] != ind + "} while (0);":
+            k += 1
+            continue
+        h, pre = k + 4, []
+        w = re.match(r"^%swhile \((.*)\) \{$" % ind, L[h])
+        end = next((q for q in range(h + 1, len(L)) if L[q].startswith(ind + "}")), None)
+        if end is None or L[end] != ind + "}" or L[end - 1] != ind + "    " + step.group(1) + ";":
+            k += 1
+            continue
+        if w:
+            cond, first = w.group(1), h + 1
+        elif L[h] == ind + "for (;;) {":
+            q = h + 1
+            while q < end and re.match(r"^%s    (?:\w+\.)?v_l\w+ = [^;{}]*;$" % ind, L[q]) and len(pre) < 4:
+                pre.append(L[q].strip()[:-1])
+                q += 1
+            c = re.match(r"^%s    if \((.*)\) \{$" % ind, L[q])
+            if not c or L[q + 1:q + 3] != [ind + "        break;", ind + "    }"]:
+                k += 1
+                continue
+            cond, first = negate(c.group(1)), q + 3
+        else:
+            k += 1
+            continue
+        body = L[first:end - 1]
+        out, q = [], 0
+        while q < len(body):                                     # (S; continue; goes to the step too)
+            if q + 1 < len(body) and body[q].strip() == step.group(1) + ";" and body[q + 1].strip() == "continue;":
+                q += 1
+            out.append(body[q])
+            q += 1
+        L[k:end + 1] = ["%sfor (; %s; %s) {" % (ind, "(%s, %s)" % (", ".join(pre), cond) if pre else cond, step.group(1))] + out + [ind + "}"]
+        k += 1
+    return "\n".join(L)
+
+
+_FT = r"(?:\*\(float\*\)&(?:\w+\.)?v_l\w+|(?:\w+\.)?v_l\w+|\*\(float\*\)\((?:char\*\)[\w.]+|\(char\*\)[\w.]+ \+ \d+)\))"
+_DOT = re.compile(r"^\(*(%s) \* (%s)\)* \+ \(*(%s) \* (%s)\)* \+ \(*(%s) \* (%s)\)*$" % ((_FT,) * 6))
+
+
+def _fplace(e):
+    """(base text, offset) of a float operand: a slot or a member through a pointer."""
+    m = re.match(r"^(?:\*\(float\*\)&)?((?:\w+\.)?)v_l(\d+)\w*$", e)
+    if m:
+        return ("&" + m.group(1), -int(m.group(2)))
+    m = re.match(r"^\*\(float\*\)\(\(?char\*\)([\w.]+)(?: \+ (\d+))?\)$", e)
+    return (m.group(1), int(m.group(2) or 0)) if m else None
+
+
+def od_dots(text, ins):
+    """`x * o.x + y * o.y + z * o.z` returned by an inlined member (a vector's dot) is evaluated from its last product to
+    its first, the sum kept in the third register (`addss xmm2, xmm1; addss xmm2, xmm0`); written in the statement
+    itself, first to last in xmm0 [M: probes, 15.00 /Od /fp:fast]. Which one each sum is stands in the code."""
+    order, last = [], None
+    for a, b in zip(ins, ins[1:]):
+        if a.mnemonic == b.mnemonic == "addss":
+            if (a.op_str, b.op_str) == ("xmm2, xmm1", "xmm2, xmm0"):
+                order.append(True)
+    plain = [k for k, i in enumerate(ins) if i.mnemonic == "addss" and i.op_str == "xmm0, xmm1"]
+    if not order or any(b - a == 3 for a, b in zip(plain, plain[1:])):     # (none, or both kinds: which is which is not told)
+        return text
+    found, k = [], 0
+    while True:
+        k = text.find("(float)(", k)
+        if k < 0:
+            break
+        e = _match(text, k + 7)
+        if e < 0:
+            break
+        x = text[k + 8:e]
+        m = _DOT.match(re.sub(r"\(float\)", "", x)) if x.count(" * ") == 3 and x.count(" + ") >= 2 and len(x) < 600 else None
+        ps = [_fplace(q) for q in m.groups()] if m else [None]
+        if m and all(ps) and all(ps[q + 2][0] == ps[q][0] and ps[q + 2][1] == ps[q][1] + 4 for q in range(4)):
+            found.append((k, e, m.group(1), m.group(2)))
+            k = e
+        else:
+            k += 1
+    if len(found) != len(order):
+        return text
+    for k, e, a, b in reversed(found):
+        ad = lambda q: "&" + q if not q.startswith("*(float*)") else q[len("*(float*)"):]
+        text = "%s((il2c_dv*)%s)->dot(*(il2c_dv*)%s)%s" % (text[:k], ad(a), ad(b), text[e + 1:])
+    return "struct il2c_dv { float x, y, z; float dot(const il2c_dv& o) const { return x * o.x + y * o.y + z * o.z; } };\n" + text
+
+
+_DEL = re.compile(r"(?m)^( +)if \(((?:\w+\.)?v_l\w+) != 0\) \{\n((?:\1    [^\n{}]+;\n)+)\1    (t\d+) = \2;\n\1\}(?: else \{\n(?:\1    \4 = 0;\n)?\1\})?\n")
+
+
+def od_deletes(text):
+    """`if (p != 0) { dtor(p); free(p); t = p; }` with t read nowhere: a `delete p` through the inlined deleting destructor,
+    whose result is p or 0 in a slot (Spore 00508400)."""
+    def f(m):
+        if len(re.findall(r"\b%s\b" % m.group(4), text)) != 2 + (" %s = 0;" % m.group(4) in m.group(0)):
+            return m.group(0)
+        st = [l.strip()[:-1] for l in m.group(3).rstrip("\n").split("\n")]
+        if any(re.match(r"(?:return|break|goto|continue)\b", x) for x in st):
+            return m.group(0)
+        return "%s%s != 0 ? (%s, %s) : 0;\n" % (m.group(1), m.group(2), ", ".join(st), m.group(2))
+    return _DEL.sub(f, text)
+
+
+_FLAG = re.compile(r"(?m)^( +)if \((.*)\) \{\n\1    (t\d+) = (-?\d+);\n\1\} else \{\n\1    \3 = (-?\d+);\n\1\}\n(\1\S[^\n]*)$")
+
+
+def od_flags(text):
+    """`if (c) t = 0; else t = 1;` with t read once, by the next statement, is `(c ? 0 : 1)` there: a compiler's
+    temporary below `this`, where a variable of its own takes a named slot (an inlined isfinite, Spore 004fbcc0)."""
+    def f(m):
+        ind, c, t, x, y, use = m.groups()
+        if len(re.findall(r"\b%s\b" % t, text)) != 4 or len(re.findall(r"\b%s\b" % t, use)) != 1 or re.match(r"\s*(?:for|while)\b", use):
+            return m.group(0)
+        # (evaluated first there: nothing with an effect in front of it)
+        if re.search(r"->|\bFUN_|(?<![=!<>])=(?!=)|&&|\|\||\?", re.sub(r"^\s*(?:\w+\.)?v_l\w+ = ", "", use[:use.index(t)])):
+            return m.group(0)
+        return re.sub(r"\b%s\b" % t, lambda _m: "(%s ? %s : %s)" % (c, x, y), use)
+    return _FLAG.sub(f, text)
+
+
+def od_unused(text):
+    """A declaration of a temporary nobody mentions still takes a slot at /Od."""
+    for t in set(re.findall(r"(?m)^    [\w ]+? (t\d+);$", text)):
+        if len(re.findall(r"\b%s\b" % t, text)) == 1:
+            text = re.sub(r"(?m)^    [\w ]+? %s;\n" % t, "", text)
+    return text
+
+
+def od_forms(text, ins=()):
+    """The unit's last rewrites at /Od (L2C_OD_FORMS=0: none)."""
+    if os.environ.get("L2C_OD_FORMS", "1") != "1":
+        return text
+    if re.search(r"(?m)^bool \w+::FUN_|^extern \"C\" bool \w+ FUN_", text):
+        text = od_bool_loads(text)
+    if ins and "il2c_dv" not in text:
+        text = od_dots(text, ins)
+    return od_unused(od_flags(od_deletes(od_ctors(od_virtual(od_for_steps(od_steps(od_commas(text))))))))
 
 
 def od_short_circuit(body):

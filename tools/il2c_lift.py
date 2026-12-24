@@ -4943,8 +4943,11 @@ def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
             at = "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants"
             vs = getattr(lf, at, None) or [("plain", text)]
             more = gotofix2.od_variants(vs, lf)
-            if more:
-                setattr(lf, at, list(vs) + more)
+            import il2c_od
+            vs, seen_ = list(vs) + list(more or []), set()
+            vs = [(n_, il2c_od.od_forms(t_, lf.ins)) for n_, t_ in vs]    # (the loops and tests come out only here)
+            setattr(lf, at, [(n_, t_) for n_, t_ in vs if not (t_ in seen_ or seen_.add(t_))])
+            text = il2c_od.od_forms(text, lf.ins)
         if not _FOLDING[0] and not partial and os.environ.get("L2C_FIRSTPICK", "1") == "1":
             import firstpick                     # (an /Od unit's versions: the same ordering, firstpick.od)
             return firstpick.od(text, lf, va)
@@ -7849,7 +7852,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
                         body = re.sub(r"\b%s\b" % mv.group(1), deep[-1], body)
             il2c_od.SWONE.clear()
             il2c_od.SWONE.update(kept)
-            b = drop_unused_decls(il2c_od.od_loops(il2c_od.od_goto_else(il2c_od.od_short_circuit(il2c_od.od_return_merge(il2c_od.od_switch(il2c_od.od_unnest_switch((il2c_od.od_inline_calls if inl else (lambda b: b))(il2c_od.od_clean(il2c_od.od_struct_copies(il2c_od.od_fold(body, deep)))), kept)))))))
+            b = drop_unused_decls(il2c_od.od_loops(il2c_od.od_goto_else(il2c_od.od_short_circuit(il2c_od.od_return_merge(il2c_od.od_switch(il2c_od.od_unnest_switch((il2c_od.od_inline_calls if inl else (lambda b: b))(il2c_od.od_clean(il2c_od.od_struct_copies(il2c_od.od_fold(il2c_od.od_shared_copies(body) if os.environ.get("L2C_OD_FORMS", "1") == "1" else body, deep)))), kept)))))))
             il2c_od.SWONE.clear()
             return b, any(re.search(r"\b%s\b" % k, b) for k in kept), bool(kept)
         b1, left, kept = od_pass(body, os.environ.get("L2C_ODSWTEMP", "1") == "1")
@@ -7994,6 +7997,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if not od and not partial and not lang_c and os.environ.get("L2C_ALIGN", "1") == "1" and \
             frame_align(lf) in (8, 16, 32, 64, 128):
         text = aligned(text, va, frame_align(lf))
+    if od and not lang_c:
+        text = il2c_od.od_forms(text, lf.ins)
     return text, lf
 
 

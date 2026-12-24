@@ -124,6 +124,22 @@ a store and a reload per temporary. The /Od emitter writes what a source file wo
 - **Calls.** An entry ecx reaching a call is a leftover (/Od reloads `this` from its home for every call); a float
   call's result that goes straight to the shared epilogue is the return value.
 
+- **The last rewrites** (`od_forms`, 2026-12-24; also over the versions written without a goto; `L2C_OD_FORMS=0`: none).
+  Each is a form cl compiles in one way only at /Od:
+  - `A || (t = x, !(B && C))` as a condition stores the comma's right side as a 0/1 value first; `A || (t = x, !B) || !C` does not.
+  - `t = n - 1; n = t; if (t < 0)` is `--n < 0`; first in a loop, its condition.
+  - `do { break; S; } while (0); while (C) { ..; S }` is `for (; C; S)`: the step stands in front of the body, one jump round it.
+  - A virtual call through a pointer kept in memory reads the variable for the vtable and again for `this`:
+    `(*(C**)v)->f()`; on a member at +N, `((H*)v)->m.f()`.
+  - A `new (p) C(..)` or `delete p` whose value nobody takes still leaves it in a slot: `p != 0 ? p->C(..) : 0;`.
+  - `if (c) t = 0; else t = 1;` read once by the next statement is `(c ? 0 : 1)` there: a compiler's temporary, below `this`.
+  - Consecutive stores through one pointer read (`t = p; *(t + 76) = a; *(t + 80) = b`) are a structure or 64-bit assignment.
+  - `x * o.x + y * o.y + z * o.z` returned by an inlined member is evaluated from the last product to the first
+    (`addss xmm2, xmm1; addss xmm2, xmm0`); the same sum in the statement goes first to last in xmm0 [M: 15.00 /fp:fast].
+  - A bool function returning a byte local returns a bool, not `!= 0`; a declaration nobody uses still takes a slot, so it goes.
+
+  Measured on 832 Spore functions (132 unsolved, the 700 largest solved), first answers: 177 -> 225 MATCH, none lost.
+
 What it does not do yet (Spore's 1,023 non-exact /Od rows <= 1500 B, 2026-11-27: 275 MATCH, 645 DIFF): inlined
 callee bodies whose parameters cl spilled to temporaries (the deep slots below `this`'s home that are not `?:`
 results or dropped postfix results, below: about 110 DIFF rows; an inline helper with the expressions as arguments reproduces the spill only for some

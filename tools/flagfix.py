@@ -34,7 +34,8 @@ def evidence(code, va):
         r = re.match(r"^(e\w\w), dword ptr \[0x[0-9a-f]+\]$", o0)
         if m0 == "mov" and r and m1 == "xor" and o1 in ("%s, esp" % r.group(1), "%s, ebp" % r.group(1)):
             cookie = True
-    return dict(arith=arith, sse=sse, sse2=sse2, eh=eh, cookie=cookie)
+    math = any(m in ("fabs", "fsqrt", "fsin", "fcos") for m, _o in ins)
+    return dict(math=math, arith=arith, sse=sse, sse2=sse2, eh=eh, cookie=cookie)
 
 
 def od_code(code, va):
@@ -65,6 +66,8 @@ def fix(flags, code, va, c2=""):
             fl.append("/arch:SSE2" if e["sse2"] else "/arch:SSE")
         if e["arith"] and not any(f.startswith("/fp:") for f in fl):
             fl.append("/fp:fast")
+        if e["math"] and "/Oi" not in fl:                        # fabs written in place: at /Od only /Oi does that
+            fl.append("/Oi")
         return " ".join(fl)
     if "/Od" in fl or str(c2).startswith("13") or not any(f in ("/O2", "/O1", "/Ox") for f in fl):
         return flags

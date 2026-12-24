@@ -1197,6 +1197,20 @@ def folded(text, va, img=None):
     return "\n".join(L) + body + tail
 
 
+def shared_names(text):
+    """folded() gives every use of an address its own name. A variable that holds one (`t = (int)&FUN_x_icf6;`) may
+    stand for the name of an earlier use: c2 then hoists the two such values of a loop-free stretch in the other order
+    (Spore 0138c850). One version per variable, then all of them."""
+    held = list(dict.fromkeys(re.findall(r"(?m)^\s+t\d+ = \(int\)\(\(int\)&(FUN_[0-9a-f]{8}_icf\d+)\);$", text)))[:6]
+    share = lambda t, n: re.sub(r"&%s\b" % n, "&" + n.split("_icf")[0], t)
+    out = [("icfname%d" % k, share(text, n)) for k, n in enumerate(held)]
+    if len(held) > 1:
+        for n in held:
+            text = share(text, n)
+        out.append(("icfnames", text))
+    return out
+
+
 def nulltwice(text, va, img=None):
     """`xor esi, esi; jmp` at the function's end: `m = mem ? new (mem) T : 0; if (m) m->AddRef();`, the second test
     gone (c2 sends the null arm past it). The lift has the call in the first arm."""

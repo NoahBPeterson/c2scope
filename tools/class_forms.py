@@ -255,8 +255,14 @@ class Unit:
                             break
                         lo -= 1
                         inside = us[lo][0] + "\n" + inside
-                    reg = us[lo:i] + us[i + 1:last + 1]
-                    us2 = us[:lo] + reg + us[last + 1:]
+                    # stores to the outer object ahead of the first use (its vtable pointer) are the caller's own
+                    own = i + 1
+                    while lo == i and own < last and len(us[own]) == 1 and not self.count(p, us[own]) and re.match(
+                            r"^\s+\*\([\w ]+\*?\*\)\(\(char\*\)\(%s\)(?: \+ \d+)?\) = \(\w+\)\(\(int\)g_[0-9a-f]{8}\);$" % re.escape(base), us[own][0]):
+                        own += 1
+                    reg = us[lo:i] + us[own:last + 1]
+                    lo += own - i - 1
+                    us2 = us[:i] + us[i + 1:own] + reg + us[last + 1:] if own > i + 1 else us[:lo] + reg + us[last + 1:]
                     if self.wrap(path, us2, lo, lo + len(reg) - 1, base, K, [p]):
                         done = True
                         break
