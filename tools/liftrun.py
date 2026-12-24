@@ -30,11 +30,13 @@ argument is compared in the bytes its type has.
 A function that returns an object through a hidden pointer is compared in that object only at its return (who fills it
 between two calls is not seen). A constructor called alone by a stand-in class's `new` returns its object, for both.
 
-Verdicts: agrees; agrees in part (more of the runs could not be judged than could); wrong (kind, msg, and `seed` / `ov`,
+Verdicts: agrees; agrees in part (more of the runs could not be judged than could); wrong after null (every difference
+comes after the original read through a null pointer, where it would have crashed: cl leaves out `if (p)` after `*p`, so
+look at one before calling it a bug; `null` counts them); wrong (kind, msg, and `seed` / `ov`,
 the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
 the original ran. `rounding`: differing runs left out because the original differs from itself there when its floating
-instructions round another way. `wild`: differing runs left out because a made-up pointer had hit code or our
-object, or the original had read through a null pointer, before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
+instructions round another way. `wild`: differing runs left out because a made-up pointer had hit code or our object
+before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
 given away that ours has elsewhere, where the original may read the word itself: a local of its own, or a member).
 
 What it cannot see: code no run reached; a store both to and from the frame that no callee gets; the order of independent
@@ -189,7 +191,7 @@ def _side(image):
         """ilcheck's made-up memory with some words chosen (`ov`: (address, calls so far) -> value; ("r", call) -> result),
         a frame word nothing wrote the same everywhere, and the object's own sections as they are"""
         def __init__(s, img, seed, ov, side):
-            s.side, s.lost, s.orig = side, set(), False
+            s.side, s.lost, s.orig, s.null_at = side, set(), False, None
             K.Mem.__init__(s, img, seed)
             s.ov, s.side, s.asked, s.uninit, s.old, s.by, s.loose = ov, side, [], [], {}, {}, set()
 
@@ -239,8 +241,8 @@ def _side(image):
         def rd(s, a, n):
             if s.lost and any((a + k) & M32 in s.lost for k in range(n)):
                 s.wild = True
-            if a < 0x1000 and s.orig:                          # the original would have crashed; cl leaves out a test for null
-                s.wild = True                                  # after such a read (only our read of it alone is a difference)
+            if a < 0x1000 and s.orig and s.null_at is None:    # the original would have crashed; cl leaves out a test for null
+                s.null_at = len(s.side.ev)                     # after such a read
             if n <= 16:
                 return K.Mem.rd(s, a, n)
             # (a library function's block, page by page: only one instruction's access over a page's end is astray)
@@ -1098,6 +1100,7 @@ def _side(image):
                         bad.append(None)
                     except K.Wrong as e:
                         e.wild = any(m.wild_at is not None and m.wild_at <= O.at for m in (mA, mB))
+                        e.null = mA.null_at is not None and mA.null_at <= O.at
                         bad.append(e)
                     # a word of a frame object read after a call got the object's address, and nothing here wrote it: the
                     # callee does. Both sides again with that (one of them may have found an old value there)
@@ -1136,7 +1139,7 @@ def _side(image):
                 soft[bad[-1].kind] += 1                        # (only what the callee is taken to store makes the difference)
                 return None
 
-            n, good = 0, 0
+            n, good, after = 0, 0, None
             kept, seen, astray = [], set(), set()
             if only:
                 runs = 1
@@ -1192,6 +1195,9 @@ def _side(image):
                     good += 1
                 elif bad.wild:
                     res["wild"] += 1
+                elif bad.null and not only:
+                    res["null"] += 1
+                    after = after or dict(kind=bad.kind, msg=bad.msg, seed=state[0], ov=[[list(k), v] for k, v in state[1].items()])
                 else:
                     wrong.append((bad.kind, bad.msg, state[0], [[list(k), v] for k, v in state[1].items()]))
             for w in list(wrong) if not only else ():                   # (with all the runs have shown of the objects)
@@ -1208,9 +1214,11 @@ def _side(image):
                 soft["member"] = A.weak
             if soft:
                 r["soft"] = dict(soft)
-            r.update({k: res[k] for k in ("wild", "rounding") if res[k]})
+            r.update({k: res[k] for k in ("wild", "rounding", "null") if res[k]})
             if wrong:
                 r.update(verdict="wrong", kind=wrong[0][0], msg=wrong[0][1], seed=wrong[0][2], ov=wrong[0][3], kinds=[w[0] for w in wrong])
+            elif after:
+                r.update(after, verdict="wrong after null")
             elif good and good >= sum(nj.values()):
                 r["verdict"] = "agrees"
             elif good:
@@ -1302,7 +1310,7 @@ def main():
         print("%s %6d bytes  %-14s %s" % (r["va"], r["size"], r["verdict"], (
             "%s: %s (seed %d)" % (r["kind"], r["msg"], r["seed"])) if r["verdict"] == "wrong" else r.get("msg") or (
             "%d runs, %d of %d instructions%s" % (r["runs"], r["ins_run"], r["nins"], "".join(
-                ", %d %s" % (r[k], k) for k in ("rounding", "wild") if r.get(k))) if "runs" in r else "")))
+                ", %d %s" % (r[k], k) for k in ("rounding", "wild", "null") if r.get(k))) if "runs" in r else "")))
         for x in r.get("versions", ()):
             print("    %-22s %s %s" % (x["name"], x["verdict"], x.get("msg", "")))
     print(", ".join("%d %s" % (n, k) for k, n in c.most_common()))
