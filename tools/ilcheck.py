@@ -561,13 +561,17 @@ class Asm:
                     else: s.swf[w]=(f,d if nat else None); pc=a+ins[a][1]
                     continue
                 if a in il.br and a in ins:
-                    c=s.cond(ins[a][2]); tg=ins[a][3]
+                    r=a
+                    if ins[a][2]=='jmp':                    # the IL has the branch it jumps to here (two compares, one jcc)
+                        r=ins[a][3]
+                        if r not in ins or ins[r][2][0]!='j' or ins[r][2]=='jmp': raise NotJudged('a branch at a jump')
+                    c=s.cond(ins[r][2]); tg=ins[r][3]
                     f=plan(a,(True,False)); nt=int(il.br[a]['n']['s0'][1:],16)
-                    if tg!=nt and a+ins[a][1]!=nt: raise NotJudged('a branch to another place')
+                    if tg!=nt and r+ins[r][1]!=nt: raise NotJudged('a branch to another place')
                     inv=tg!=nt
                     ev.append(('br',a,c!=inv)); 
                     if f is not None: c=f!=inv
-                    pc=tg if c else a+ins[a][1]; continue_at=pc
+                    pc=tg if c else r+ins[r][1]; continue_at=pc
                     if not(s.lo<=pc<s.hi) : pass
                     else: continue
                     s.last=a; a=pc; tail=True
