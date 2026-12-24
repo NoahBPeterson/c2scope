@@ -4943,8 +4943,11 @@ def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
             at = "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants"
             vs = getattr(lf, at, None) or [("plain", text)]
             more = gotofix2.od_variants(vs, lf)
-            if more:
-                setattr(lf, at, list(vs) + more)
+            import il2c_od
+            vs, seen_ = list(vs) + list(more or []), set()
+            vs = [(n_, il2c_od.od_forms(t_, lf.ins)) for n_, t_ in vs]    # (the loops and tests come out only here)
+            setattr(lf, at, [(n_, t_) for n_, t_ in vs if not (t_ in seen_ or seen_.add(t_))])
+            text = il2c_od.od_forms(text, lf.ins)
         if not _FOLDING[0] and not partial and os.environ.get("L2C_FIRSTPICK", "1") == "1":
             import firstpick                     # (an /Od unit's versions: the same ordering, firstpick.od)
             return firstpick.od(text, lf, va)
@@ -7995,7 +7998,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             frame_align(lf) in (8, 16, 32, 64, 128):
         text = aligned(text, va, frame_align(lf))
     if od and not lang_c:
-        text = il2c_od.od_forms(text)
+        text = il2c_od.od_forms(text, lf.ins)
     return text, lf
 
 

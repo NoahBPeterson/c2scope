@@ -1674,13 +1674,80 @@ def od_for_steps(text):
     return "\n".join(L)
 
 
-def od_forms(text):
+_FT = r"(?:\*\(float\*\)&(?:\w+\.)?v_l\w+|(?:\w+\.)?v_l\w+|\*\(float\*\)\((?:char\*\)[\w.]+|\(char\*\)[\w.]+ \+ \d+)\))"
+_DOT = re.compile(r"^\(*(%s) \* (%s)\)* \+ \(*(%s) \* (%s)\)* \+ \(*(%s) \* (%s)\)*$" % ((_FT,) * 6))
+
+
+def _fplace(e):
+    """(base text, offset) of a float operand: a slot or a member through a pointer."""
+    m = re.match(r"^(?:\*\(float\*\)&)?((?:\w+\.)?)v_l(\d+)\w*$", e)
+    if m:
+        return ("&" + m.group(1), -int(m.group(2)))
+    m = re.match(r"^\*\(float\*\)\(\(?char\*\)([\w.]+)(?: \+ (\d+))?\)$", e)
+    return (m.group(1), int(m.group(2) or 0)) if m else None
+
+
+def od_dots(text, ins):
+    """`x * o.x + y * o.y + z * o.z` returned by an inlined member (a vector's dot) is evaluated from its last product to
+    its first, the sum kept in the third register (`addss xmm2, xmm1; addss xmm2, xmm0`); written in the statement
+    itself, first to last in xmm0 [M: probes, 15.00 /Od /fp:fast]. Which one each sum is stands in the code."""
+    order, last = [], None
+    for a, b in zip(ins, ins[1:]):
+        if a.mnemonic == b.mnemonic == "addss":
+            if (a.op_str, b.op_str) == ("xmm2, xmm1", "xmm2, xmm0"):
+                order.append(True)
+    plain = [k for k, i in enumerate(ins) if i.mnemonic == "addss" and i.op_str == "xmm0, xmm1"]
+    if not order or any(b - a == 3 for a, b in zip(plain, plain[1:])):     # (none, or both kinds: which is which is not told)
+        return text
+    found, k = [], 0
+    while True:
+        k = text.find("(float)(", k)
+        if k < 0:
+            break
+        e = _match(text, k + 7)
+        if e < 0:
+            break
+        x = text[k + 8:e]
+        m = _DOT.match(re.sub(r"\(float\)", "", x)) if x.count(" * ") == 3 and x.count(" + ") >= 2 and len(x) < 600 else None
+        ps = [_fplace(q) for q in m.groups()] if m else [None]
+        if m and all(ps) and all(ps[q + 2][0] == ps[q][0] and ps[q + 2][1] == ps[q][1] + 4 for q in range(4)):
+            found.append((k, e, m.group(1), m.group(2)))
+            k = e
+        else:
+            k += 1
+    if len(found) != len(order):
+        return text
+    for k, e, a, b in reversed(found):
+        ad = lambda q: "&" + q if not q.startswith("*(float*)") else q[len("*(float*)"):]
+        text = "%s((il2c_dv*)%s)->dot(*(il2c_dv*)%s)%s" % (text[:k], ad(a), ad(b), text[e + 1:])
+    return "struct il2c_dv { float x, y, z; float dot(const il2c_dv& o) const { return x * o.x + y * o.y + z * o.z; } };\n" + text
+
+
+_DEL = re.compile(r"(?m)^( +)if \(((?:\w+\.)?v_l\w+) != 0\) \{\n((?:\1    [^\n{}]+;\n)+)\1    (t\d+) = \2;\n\1\}(?: else \{\n(?:\1    \4 = 0;\n)?\1\})?\n")
+
+
+def od_deletes(text):
+    """`if (p != 0) { dtor(p); free(p); t = p; }` with t read nowhere: a `delete p` through the inlined deleting destructor,
+    whose result is p or 0 in a slot (Spore 00508400)."""
+    def f(m):
+        if len(re.findall(r"\b%s\b" % m.group(4), text)) != 2 + (" %s = 0;" % m.group(4) in m.group(0)):
+            return m.group(0)
+        st = [l.strip()[:-1] for l in m.group(3).rstrip("\n").split("\n")]
+        if any(re.match(r"(?:return|break|goto|continue)\b", x) for x in st):
+            return m.group(0)
+        return "%s%s != 0 ? (%s, %s) : 0;\n" % (m.group(1), m.group(2), ", ".join(st), m.group(2))
+    return _DEL.sub(f, text)
+
+
+def od_forms(text, ins=()):
     """The unit's last rewrites at /Od (L2C_OD_FORMS=0: none)."""
     if os.environ.get("L2C_OD_FORMS", "1") != "1":
         return text
     if re.search(r"(?m)^bool \w+::FUN_|^extern \"C\" bool \w+ FUN_", text):
         text = od_bool_loads(text)
-    return od_ctors(od_virtual(od_for_steps(od_steps(od_commas(text)))))
+    if ins and "il2c_dv" not in text:
+        text = od_dots(text, ins)
+    return od_deletes(od_ctors(od_virtual(od_for_steps(od_steps(od_commas(text))))))
 
 
 def od_short_circuit(body):
