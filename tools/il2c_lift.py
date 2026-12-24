@@ -6622,9 +6622,12 @@ def inline_x87(body):
     the rounding cl adds for one (M&B 00432da0; on 13.10 even a `(float)` cast of the value rounds it).
     One use: inlined past plain temp assignments. Two uses (`m = v < m ? m : v`, a max macro: M&B 0048e5d0):
     the expression at both, which cl merges again, when no call, label or loop falls between and its operands
-    are not redefined."""
+    are not redefined. A float that is a copy of another (`t5 = (float)(t3);`) is not such a temp: it was a slot of
+    the frame, and the code did store and reload it there, which rounds."""
     lines = body.split("\n")
     idx = None
+    fl_ = set(re.findall(r"(?m)^    float (t\d{1,3});$", body))
+    slot = {m[1] for m in re.finditer(r"(?m)^\s*(t\d+) = \(float\)\((t\d+)\);$", body) if {m[1], m[2]} <= fl_}
     for x in sorted(set(re.findall(r"(?m)^    (?:float|double) (t\d{1,3});$", body)), key=lambda t: int(t[1:])):
         if idx is None:                              # lines per temporary (rebuilt after an edit)
             idx = collections.defaultdict(list)
@@ -6632,7 +6635,7 @@ def inline_x87(body):
                 for t_ in set(re.findall(r"\bt\d+\b", l_)):
                     idx[t_].append(n_)
         occ = idx.get(x, [])
-        if len(occ) not in (3, 4):
+        if len(occ) not in (3, 4) or x in slot:
             continue
         a, us = occ[1], occ[2:]
         m = re.match(r"^(\s*)%s = \((?:float|double)\)(\(.*\));$" % x, lines[a])

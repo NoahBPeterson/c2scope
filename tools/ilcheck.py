@@ -128,12 +128,17 @@ class IL:
         s.calls=collections.defaultdict(list); s.br={}; s.sw={}
         # the copy constructors by-value arguments imply (bc / bw notes): the IL has no line for those calls
         s.bc={int(q.split('.')[1],16) for x in s.L if x['op']=='OPCALL' for k,q in x['n'].items() if re.match(r'b[cw]\d+$',k)}
+        h=set(o.get('helpers',())); s.ftol={x['a'] for x in s.L if x['op']=='OPASSIGN' and x['a'] in h and x['d'][0].rsplit(':',1)[1]!='1008'}
         for x in s.L:
             if x['op']=='OPCALL' and '__lift_' not in x['s'][0]: s.calls[x['a']].append(x)
             elif x['op']=='OPCALL' : s.calls.setdefault(x['a'],[])
             if x['op']=='OPBRANCH': s.br[x['a']]=x
             if x['op']=='OPSWITCH': s.sw[x['a']]=x
         s.regargs={int(a):v for a,v in o.get('regargs',{}).items()}      # the arguments the lifter says are in registers
+        for x in s.br.values():                       # a branch to a place of its own on the edge (copies, then a jump on): to there
+            k=s.lab.get(int(x['n']['s0'][1:],16),len(s.L)); x['to']=int(x['n']['s0'][1:],16)
+            while k<len(s.L) and s.L[k]['op']=='OPASSIGN' and s.L[k]['a']==x['a']: k+=1
+            if k<len(s.L) and s.L[k]['op']=='OPGOTO' and s.L[k]['a']==x['a']: x['to']=int(s.L[k]['n']['s0'][1:],16)
         s.swc={a:sorted({int(p.split(':')[1][1:],16) for p in x['n']['sw'].split(',')}|({int(x['n']['def'][1:],16)} if 'def' in x['n'] else set())) for a,x in s.sw.items()}
     def words(s,x):
         """(has this, stack words or None) of a call line"""
@@ -181,8 +186,7 @@ class Run:
             w=s.name(n); return sx(w,sz) if sg else w&((1<<8*sz)-1)
         raise Wrong('unset','%s is read and nothing sets it'%n)
     def toint(s,x):
-        if s.at in s.il.ftol64:             # the runtime's _ftol: eax is the low half of a 64-bit integer (fistp qword)
-            return sx(int(x),4) if x==x and abs(x)<2**63 else 0
+        if s.at in s.il.ftol: return sx(int(x),4) if abs(x)<2**63 else 0       # _ftol: the low half of an __int64
         if x!=x or abs(x)>=2**31: return -2**31
         return int(x)
     def load(s,a,ty):
@@ -526,7 +530,9 @@ class Asm:
     def on_read(s,uc,acc,a,n,v,u):
         if s.quiet or s.m is None: return
         if n<=16:
-            try: uc.mem_write(a,s.m.rd(a,n))
+            o=a-s.img.base                       # (the runtime library's own variables: as the image has them)
+            lib=s.native is not None and 0<=o<=s.img.size-n and not any(a+j in s.m.w for j in range(n))
+            try: uc.mem_write(a,bytes(s.img.mem[o:o+n]) if lib else s.m.rd(a,n))
             except UcError: pass
     def writable(s,a):
         for lo,hi,w in s.img.secs:
@@ -541,7 +547,9 @@ class Asm:
         if s.pend: q,s.pend=s.pend,None; s.m.wr(q,bytes(uc.mem_read(q,4)))
         if s.lo<=a<s.hi: s.seen.add(a); s.last2=s.last; s.last=a
         if s.steps>MAXSTEP: s.why='steps'; uc.emu_stop(); return
-        if s.native is not None: return
+        if s.native is not None:
+            if a==s.native: uc.emu_stop()       # (code translated by an earlier run does not stop at emu_start's end)
+            return
         if a in s.stops or not(s.lo<=a<s.hi): s.why='stop'; s.pc=a; uc.emu_stop()
     def run(s,o,il,seed,plan,mem):
         uc=s.uc; s.m=mem; s.seen=set(); s.steps=0; s.asmw=set(); ev=s.ev=[]
@@ -592,7 +600,7 @@ class Asm:
                         r=ins[a][3]
                         if r not in ins or ins[r][2][0]!='j' or ins[r][2]=='jmp': raise NotJudged('a branch at a jump')
                     c=s.cond(ins[r][2]); tg=ins[r][3]
-                    f=plan(a,(True,False)); nt=int(il.br[a]['n']['s0'][1:],16)
+                    f=plan(a,(True,False)); nt=il.br[a]['to']
                     if tg!=nt and r+ins[r][1]!=nt: raise NotJudged('a branch to another place')
                     inv=tg!=nt
                     ev.append(('br',a,c!=inv)); 
@@ -628,11 +636,15 @@ class Asm:
                         uc.reg_write(UC_X86_REG_ESP,esp+4); pc=a+i[1]; continue
                     if lines is None and key not in o.get('helpers',()) and tg<HELPLO: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
                     nx=a+i[1]; uc.reg_write(UC_X86_REG_ESP,esp-4); mem.wr(esp-4,struct.pack('<I',nx)); uc.mem_write(esp-4,struct.pack('<I',nx))
+                    x0=s.state()[2] if key in il.ftol else 0.0; s.quiet=False
                     s.native=nx
                     try: uc.emu_start(tg,nx,count=20000)
                     except UcError as e: raise NotJudged('a runtime helper fails')
                     finally: s.native=None
+                    if s.why=='steps': raise Stop()                      # (the run's own limit, reached inside the helper)
                     if uc.reg_read(UC_X86_REG_EIP)!=nx: raise NotJudged('a runtime helper does not return')
+                    if key in il.ftol and x0 is not None and (x0!=x0 or abs(x0)>=2**31):      # (its SSE2 way answers 0x80000000 there)
+                        uc.reg_write(UC_X86_REG_EAX,int(x0)&M32 if abs(x0)<2**63 else 0)
                     pc=nx; continue
                 if lines is None: raise Wrong('call','the IL has no call at %x'%(key or a))
                 if not lines: raise NotJudged('a runtime helper')
@@ -809,6 +821,7 @@ def compare(ea,ei,mem,done):
                     if sz==8: x=struct.unpack('<d',struct.pack('<II',*st[:2]))[0]; st=st[2:]
                     else: x=struct.unpack('<f',struct.pack('<I',st[0]))[0]; st=st[1:]
                     if not near(x,float(w) if sz==8 else f32(float(w))): raise Wrong('argument','float argument %d of the call at %x'%(j,a[1]))
+                    if not near(x,f32(float(w)) if sz==4 else float(w)): raise Wrong('argument','float argument %d of the call at %x'%(j,a[1]))
                     continue
                 n=max(sz,4)//4; x=int.from_bytes(b''.join(struct.pack('<I',q) for q in st[:n]),'little'); st=st[n:]
                 if isinstance(w,float): w=struct.unpack('<I',struct.pack('<f',f32(w)))[0]
@@ -829,12 +842,9 @@ def compare(ea,ei,mem,done):
     if done and len(ea)!=len(ei): raise Wrong('flow','one side goes on')
 FP=[]; SWT={}; HELP=collections.Counter()
 HELPLO=0x11e0000 if 'SporeApp' in IMG else 1<<32       # Spore's runtime library lies above this; elsewhere only the export's `helpers`
-def check(o,asm,seeds=24):
-    il=IL(o); il.argty={}; il.ftol64=set(); img=asm.img
-    for i in o['ins']:
-        if i[0] in o.get('helpers',()) and i[3] is not None and img.base<=i[3]<img.base+img.size:
-            b=bytes(img.mem[i[3]-img.base:i[3]-img.base+0x40]).split(b'\xf2\x0f\x2c')[0]
-            if re.search(b'\xdf[\x7c\xbc\x7d]',b): il.ftol64.add(i[0])
+SEEDS=int(os.environ.get('ILCHECK_SEEDS','24'))            # more: until all code ran, or so many runs
+def check(o,asm,seeds=SEEDS):
+    il=IL(o); il.argty={}
     for x in il.L:
         if x['op']=='OPARG':
             y=x['s'][0].rsplit(':',1)[1]; z=x['d'][0].rsplit(':',1)[1]
@@ -886,7 +896,7 @@ def check(o,asm,seeds=24):
             import traceback
             tb=traceback.extract_tb(e.__traceback__)[-1]; nj['checker: %s line %d %s'%(type(e).__name__,tb.lineno,str(e)[:40])]+=1
         n0=len(cov); cov.update({u:1 for u in used}); dry=dry+1 if len(cov)==n0 else 0
-        if dry>=7 and seed>=16: break
+        if dry>=7 and seed>=16 and (SEEDS==24 or len(seen)>=len(o['ins'])): break
     res.update(runs=ok,wild=wild,ins_run=len(seen),il_run=len(hit),hits=sorted(hit),fpbr=nfp)
     if nj: res['nj']=dict(nj)
     if wrong: res.update(verdict='wrong',kind=wrong[0],msg=wrong[1],seed=wrong[2])
