@@ -19,6 +19,7 @@ The rewrites change what cl sees, not what the function computes, except where n
            A reference allocates a frame symbol early and shifts every SYM.key after it, which decides register
            ties (docs/c2/symkeys.md). On 442 register / copy / schedule near-misses (2026-11-26) the search matched
            47 (M&B 31 of 231, Spore 16 of 211), about half of them by an alias
+The rewrites are compiled up to 60 in one cl process (tools/clbatch.py; CLBATCH=1 in the environment: one by one).
 Nothing proves a variant equivalent; a MATCH is retail's bytes, so it is the function. A DIFF that only
 the search produced is a lead, not a lift. Prints one line per function; with --json, the winning text too.
 """
@@ -182,17 +183,12 @@ def variants(text, families=("swap", "cmp", "decl", "alias")):
         yield tag, h + sep + "\n".join(vl)
 
 
-def score_text(text, path, head, r, tag):
-    import corpus as corpusmod, lbench, w8_score
-    out = os.path.join(os.path.dirname(HERE), "work", "scratch", "l2c_search")
-    os.makedirs(out, exist_ok=True)
-    src = os.path.join(out, "%s_%s.cpp" % (r["va"], tag))
-    open(src, "w").write(text)
-    obj, log = w8_score.compile_one((src, (r.get("flags") or head["flags"]) + " /Z7", "l2s_%s_%s_%s" % (
-        head["corpus"], r["va"], tag)))
+def score_text(text, vers, img, r):
+    """vers: the function's versions (clbatch.Texts)."""
+    import clbatch, lbench
+    obj, _log = vers.build(text)
     if not obj:
         return dict(status="CL-ERROR", size=r["size"])
-    img = corpusmod.Corpus(path).image()
     res = lbench.score(obj, r, img)
     res["size"] = r["size"]
     try:
@@ -201,31 +197,37 @@ def score_text(text, path, head, r, tag):
         res["exact"] = exact(bytes(img.bytes_at(va, r["size"])), bytes(w8_diff.ours_bytes(obj, va)[0]), va)
     except Exception:
         pass
+    clbatch.drop(obj)
     return res
 
 
 def search(args):
     path, head, r, rounds, budget, families = args
     os.environ["C2_BUILD"] = r.get("c2") or head["c2"]     # a row may name its own build (Spore's 13.10 units)
-    import corpus as corpusmod, il2c_lift
+    import clbatch, hashlib, corpus as corpusmod, il2c_lift
     from w8_emit import Image
     try:
         text, _ = il2c_lift.unit(Image(head["image"]), int(r["va"], 16), r["size"], corpusmod.unpack(r["mask"]),
                                  r.get("flags") or head["flags"])
     except Exception as e:
         return dict(va=r["va"], status="UNSUPPORTED", why=str(e)[:100])
-    best = score_text(text, path, head, r, "base")
+    out = os.path.join(os.path.dirname(HERE), "work", "scratch", "l2c_search")
+    os.makedirs(out, exist_ok=True)
+    img, fl = corpusmod.Corpus(path).image(), (r.get("flags") or head["flags"]) + " /Z7"
+    vers = clbatch.Texts(os.path.join(out, r["va"]), fl, lambda t: "l2s%d_%s_%s_%s" % (
+        os.getpid(), head["corpus"], r["va"], hashlib.md5((fl + t).encode()).hexdigest()[:12]))
+    best = score_text(text, vers, img, r)
     start = dict(best)
     steps, tried = [], 0
     for _ in range(rounds):
         if best.get("status") == "MATCH" or tried >= budget:
             break
         cand = None
-        for k, (tag, vt) in enumerate(variants(text, families)):
+        for tag, vt in vers.ahead(variants(text, families), None, (), lambda: budget - tried):
             if tried >= budget:
                 break
             tried += 1
-            res = score_text(vt, path, head, r, "v%d" % k)
+            res = score_text(vt, vers, img, r)
             if rank(res) > rank(best) and (cand is None or rank(res) > rank(cand[0])):
                 cand = (res, vt, tag)
                 if res.get("status") == "MATCH":
@@ -234,6 +236,7 @@ def search(args):
             break
         best, text = cand[0], cand[1]
         steps.append("%s@%s" % cand[2])
+    vers.close()
     return dict(va=r["va"], size=r["size"], start=start.get("status"), start_ins=start.get("ins"),
                 status=best.get("status"), ins=best.get("ins"), osz=best.get("osz"),
                 start_exact=start.get("exact"), exact=best.get("exact"), steps=steps, tried=tried,
