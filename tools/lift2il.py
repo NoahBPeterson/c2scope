@@ -1700,6 +1700,17 @@ class Lifter:
                                 self.dword(i.operands[1].imm & 0xFFFFFFFF) == 0xE06D7363 for i in ins)
         return cache[va]
 
+    def no_return(self, k):
+        """Does the call at k, the last of its block, not come back: a throw, or longjmp, exit, abort of the C runtime's
+        DLL (cl leaves out the `add esp` after them: Spore 0086aff0)?"""
+        op = self.ins[k].operands[0]
+        if op.type == X.X86_OP_IMM:
+            return self.throws(op.imm & 0xFFFFFFFF)
+        if op.type != X.X86_OP_MEM or op.mem.base or op.mem.index or op.mem.segment:
+            return False
+        import callees
+        return callees.import_name(self.img, op.mem.disp & 0xFFFFFFFF) in ("longjmp", "exit", "_exit", "abort")
+
     def import_slot(self, k):
         """The address of the global pointer the call at k goes through (`call [g]`, `mov esi, [g]; ..; call esi`)"""
         op = self.ins[k].operands[0]
@@ -3908,8 +3919,7 @@ class Lifter:
             a0 = self.ins[b[0]].address
             if bn:
                 pv = self.ins[self.bl[bn - 1][-1]]
-                thrown = pv.mnemonic == "call" and pv.operands[0].type == X.X86_OP_IMM and a0 in depth and \
-                    self.throws(pv.operands[0].imm & 0xFFFFFFFF)       # (nothing comes back from a throw)
+                thrown = pv.mnemonic == "call" and a0 in depth and self.no_return(self.bl[bn - 1][-1])
                 if thrown:
                     self.out_args, self.out_top = {}, None
                     if a0 in pend_at:

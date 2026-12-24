@@ -42,7 +42,7 @@ def equations(lf):
                 esp = _add(esp, {None: -lf.chkstk[1]})
             elif m == "call":
                 op = i.operands[0]
-                if op.type == 2 and lf.throws(op.imm & 0xFFFFFFFF):
+                if lf.no_return(k) and (op.type == 2 or k == lf.bl[b][-1]):
                     esp = None
                     break
                 if lf.alloca_align(k):
