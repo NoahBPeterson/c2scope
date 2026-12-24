@@ -9,6 +9,8 @@ compile differently. Each rule here undoes one kind of step that only the compil
   tests    `t = *p; if (t <= 0 || t > 4)`                     `if (*p <= 0 || *p > 4)`
   again    `if (c) { q = b + n; f(q); } else { q = b + n; .. } g(q);`: `b + n` written at each use
   predicate  a last parameter only passed on as the last argument: an object of one word by value (std::sort's helpers)
+  bound    `n = e - b; if (n > 0) do {..} while (i < n)`      `do {..} while (i < e - b)`
+  loaded   `t = p->a; x = t->b;` / `t = p->f; t(p);`           `x = p->a->b;` / `p->f(p);`
   steps    `n2 = n - 1; v = b << 8; p2 = p + 1; .. w = v + c` one variable stepped: `n = n - 1; v = b << 8; .. v = v + c`
 
 Every rule takes a unit's text and returns the new text, or None when it changes nothing.
@@ -391,7 +393,82 @@ def predicate(t):
     return "struct il2c_dw { int x; };\n" + head + new
 
 
-RULES = (cursor, _tree(again), predicate, _tree(shifts), _tree(maxs), _tree(tests))
+def loaded(t):
+    """A pointer loaded only to be read or called through once: `t = p->a; x = t->b;` is `x = p->a->b;`, and
+    `t = p->f; t(p);` is `p->f(p);`."""
+    import l2c_nest
+    return l2c_nest.nest(t, None, lambda v, e, s, ty: ty == "int" and bool(_load(e)) and bool(re.search(
+        r"\(char\*\)\(%s\)|__(?:cdecl|stdcall) ?\*\)\([^()]*\)\)\(%s\)" % (v, v), s)))
+
+
+def _leaves(lst):
+    return any(n.kind in ("ret", "break") for n in lst)
+
+
+def _kills(lst):
+    """Whether a way through lst that goes on (not one that returns or breaks out) stores or calls."""
+    if _leaves(lst):
+        return False
+    for n in lst:
+        if CALL.search(_txt(n)) or n.kind == "stmt" and not _DEF.match(n.text):
+            return True
+        if n.kind != "stmt" and any(_kills(sub) for _r, sub in degoto.children(n)):
+            return True
+    return False
+
+
+def _source(defs, e, depth=0):
+    """What e's value comes from, through single definitions: "" (nothing in memory), "load", or "call"."""
+    if CALL.search(e) or "->" in e:
+        return "call"
+    if _MEM.search(e):
+        return "load"
+    r = ""
+    for o in set(re.findall(r"\bt\d+\b", e)):
+        ds = [x for w, x, _n in defs if w == o]
+        if len(ds) != 1 or depth > 6:
+            return "call"
+        k = _source(defs, ds[0], depth + 1)
+        r = "call" if "call" in (r, k) else r or k
+    return r
+
+
+def bound(u):
+    """`n = E; i = 0; if (n > 0) do { .. } while (i < n);`: the loop's bound written in its test (`i < v.size()`), which
+    cl takes out of the loop itself. Only where it could: a bound that comes from memory, with a store or a call on a
+    way round the loop, was a variable of the source's (cl would read it again each time)."""
+    ch = False
+    for lst, _i, n, _p in list(walk_nodes(u.body)):
+        if n.kind != "if" or not n.then or n.then[-1].kind != "do" or CALL.search(n.cond):
+            continue
+        lp = n.then[-1]
+        for v in sorted(set(VAR.findall(lp.cond)) & set(VAR.findall(n.cond))):
+            _a, defs = liveness(u)
+            ds = [x for w, _e, x in defs if w == v]
+            if len(ds) != 1 or _count(u, v) != 3 or _taken(u, v):
+                continue
+            d = ds[0]
+            e = _DEF.match(d.text).group(2)
+            i, j = degoto._idx(lst, n), next((j for j in range(len(lst)) if lst[j] is d), None)
+            if j is None or j > i:
+                continue
+            load = bool(_load(e))
+            if not load and not (_pure(e) and re.search(r"[-+*/&]|>>|<<", re.sub(r"\(int\)|\(int\)\(-\d+\)", "", e))):
+                continue
+            dep = _source(defs, e)
+            if dep == "call" or dep and _kills(n.then) or load and _kills(lst[j + 1:i]):
+                continue
+            body = [_txt(x) for _l, _k, x, _q in walk_nodes(lst[j + 1:i] + [n])]
+            if any(re.search(r"\b%s = " % o, b) for o in set(re.findall(r"\b[ta]\d+\b", e)) for b in body):
+                continue
+            for x in (n, lp):
+                x.cond = re.sub(r"\b%s\b" % v, lambda _m: "((int)(%s))" % e, x.cond)
+            lst.pop(j)
+            ch = True
+    return ch
+
+
+RULES = (loaded, cursor, _tree(again), predicate, _tree(shifts), _tree(maxs), _tree(tests), _tree(bound))
 
 
 def source(text):

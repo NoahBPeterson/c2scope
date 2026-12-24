@@ -47,3 +47,21 @@ void ex_max(Img* m, Comp* c)
 
 // x * 8 as an argument (three adds)
 int ex_mul8(int* p, int (*f)(int, int)) { return f(p[2] * p[3], p[5] * 8); }
+
+// a loop's bound in its test: cl takes `v->e - v->b` out of the loop
+struct El { int a, key, pad[116]; };
+struct Els { El* b; El* e; };
+bool ex_bound(Els* v, int x, int y, int z)
+{
+    for (int i = 0; i < v->e - v->b; i++)
+        if (v->b[i].key == x || v->b[i].key == y || v->b[i].key == z)
+            return true;
+    return false;
+}
+int* ex_find(int** v, int x)
+{
+    for (int* p = v[1]; p != v[2]; ++p)
+        if (*p == x)
+            return p;
+    return 0;
+}
