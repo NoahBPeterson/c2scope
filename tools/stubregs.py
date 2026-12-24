@@ -26,7 +26,7 @@ def changed(obj, k, a, b, seen=()):
     for i in md.disasm(bytes(sec["data"][a:b]), a):
         if i.mnemonic in ("int3", "nop") or i.mnemonic == "lea" and re.match(r"(\w+), \[\1( \+ (eiz|0))?\]$", i.op_str):
             continue
-        if i.mnemonic == "call":
+        if i.mnemonic == "call" or i.mnemonic == "jmp" and i.address + 1 in at:      # (a tail call)
             n = obj.names[at[i.address + 1]] if i.address + 1 in at else None
             t = next((x for x in spans(obj) if x[3] == n), None)
             out |= set(VOLATILE) if t is None else changed(obj, *t[:3], seen + (n,)) if n not in seen else set()
