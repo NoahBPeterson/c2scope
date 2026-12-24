@@ -1072,7 +1072,7 @@ def joined(text):
     return _LASTTWO.sub(new, text) if "return" in text else text
 
 
-_LOAD = re.compile(r"^(?:\(int\))?\*\(int\*\)(\(\(char\*\)\([^;]*\))$")
+_READ = re.compile(r"^(?:\(int\))?\*\(int\*\)(\(\(char\*\)\([^;]*\))$")
 
 
 @textmemo.memo
@@ -1093,7 +1093,7 @@ def pointers(text, every=False):
                     v, t = bare(e), None
                     if v in defs and defs[v][0] == k - 1 and len(re.findall(r"\b%s\b" % v, body)) == 3:
                         t, v = v, bare(defs[v][1])       # (read just before the call, for it alone)
-                    m = _LOAD.match(v)
+                    m = _READ.match(v)
                     if not m or _close(v, v.index("((char*)") if v.startswith("*") else v.index("((char*)")) != len(v) - 1:
                         continue
                     if not every:
@@ -1206,7 +1206,7 @@ def scaled(text):
     return text
 
 
-_FIELD = re.compile(r"^( +)\*\(int\*\)\(\(char\*\)\((t\d+|(?:\(int\)\()?(?:self|this)\)?)\)(?: \+ (\d+))?\) = \(int\)\((t\d+|\(int\)0)\);$")
+_MEMBER = re.compile(r"^( +)\*\(int\*\)\(\(char\*\)\((t\d+|(?:\(int\)\()?(?:self|this)\)?)\)(?: \+ (\d+))?\) = \(int\)\((t\d+|\(int\)0)\);$")
 
 
 @textmemo.memo
@@ -1217,14 +1217,14 @@ def fields(text):
                 "%s*(int*)((char*)(%s) + %s) = " % (m.group(1), m.group(3), m.group(4)), text)
     L, hit, k = t2.split("\n"), False, 0
     while k < len(L):
-        m = _FIELD.match(L[k])
+        m = _MEMBER.match(L[k])
         q = k
-        while m and q < len(L) and (n := _FIELD.match(L[q])) and n.group(2) == m.group(2):
+        while m and q < len(L) and (n := _MEMBER.match(L[q])) and n.group(2) == m.group(2):
             q += 1
         if m and q - k >= 2:
-            ks = [int(_FIELD.match(l).group(3) or 0) for l in L[k:q]]
+            ks = [int(_MEMBER.match(l).group(3) or 0) for l in L[k:q]]
             if ks != sorted(ks) and len(set(ks)) == len(ks) and sorted(ks) == list(range(min(ks), min(ks) + 4 * len(ks), 4)):
-                L[k:q] = sorted(L[k:q], key=lambda l: int(_FIELD.match(l).group(3) or 0))
+                L[k:q] = sorted(L[k:q], key=lambda l: int(_MEMBER.match(l).group(3) or 0))
                 hit = True
         k = max(q, k + 1)
     return "\n".join(L) if hit else text
