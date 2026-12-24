@@ -3586,6 +3586,13 @@ class Lifter:
                         args = self.take_args(esp)
                         if keep_ is not None:
                             self.out_args, self.out_top = keep_
+                            # a float loaded from memory for a later call (`fld [g]; fstp [esp]; call Get; call m`)
+                            # was read before this call, which may change it
+                            for o_, (tok_, n_) in sorted(self.out_args.items(), reverse=True):
+                                if tok_.startswith(("[", "?g_")) and os.environ.get("L2C_ARGLOAD", "1") == "1":
+                                    t_ = self.temp(tok_.rsplit(":", 1)[-1])
+                                    self.emit(k, "OPASSIGN", [t_], [tok_])
+                                    self.out_args[o_] = (t_, n_)
                         if sret_ is not None:
                             args = args[1:]                    # the hidden result pointer: the call's own business
                         nxt = self.ins[k + 1] if k + 1 < len(self.ins) else None

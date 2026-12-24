@@ -896,7 +896,9 @@ class LiftEmitter(il2c.Emitter):
         else:
             if L["notes"].get("stdcall") == "1":
                 c["std"] = True
-            c["sigs"].add(tuple(tys))
+            fast_ = L["notes"].get("fastcall") == "1"   # its first two arguments in ecx and edx
+            c.setdefault("fast_sigs", set()).update([tuple(tys)] * fast_)
+            c["sigs"].update([tuple(tys)] * (not fast_))
             e = "FUN_%08x(%s)" % (va, ", ".join("(%s)(%s)" % (t, a) for t, a in zip(tys, argv)))
             if va == getattr(self, "self_va", None) and len(argv) != len(self.params):
                 # a recursive call with another argument count than the definition reads: through a cast (cl
@@ -6846,7 +6848,13 @@ def heads(em, lang_c, cxx=False):
             nr = "__declspec(noreturn) " if c.get("noreturn") else ""
             mem = " ".join("%s%s FUN_%08x(%s);" % (nr, r, cva, ", ".join(sig)) for sig in sorted(c["this_sigs"]))
             head.append("struct C_%08x { %s };" % (cva, mem))
-        if (c["sigs"] or not c["this_sigs"]) and cva != getattr(em, "self_va", None):
+        for sg in sorted(c.get("fast_sigs", ())):
+            both = c["sigs"] or len(c["fast_sigs"]) > 1  # (overloads then: C++ linkage)
+            if both and lang_c:
+                raise Unsupported("callee FUN_%08x called with two conventions" % cva)
+            head.append("%s%s%s __fastcall FUN_%08x(%s);" % ("" if both else ext, "__declspec(noreturn) " if c.get(
+                "noreturn") else "", r, cva, ", ".join(sg)))
+        if (c["sigs"] or not (c["this_sigs"] or c.get("fast_sigs"))) and cva != getattr(em, "self_va", None):
             sigs = sorted(c["sigs"])
             if len(sigs) > 1 and not lang_c and (c.get("std") or any(t != "unsigned int" for sg in sigs for t in sg)) and \
                     os.environ.get("L2C_OVERLOADS", "1") == "1":
