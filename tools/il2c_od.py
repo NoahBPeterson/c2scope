@@ -953,7 +953,7 @@ def od_struct_copies(body):
                     break
             a, b = _addr(m.group(2), 0), _addr(rhs, 0)
             if a and a[2] == len(m.group(2)) and not b:
-                ms = re.fullmatch(r"[()]*(v_l(\d+))[()]*", rhs)      # a frame slot: the source is a local structure
+                ms = re.fullmatch(r"[()]*(?:\*\(int\*\)&)?[()]*(v_l(\d+))[()]*", rhs)      # a frame slot: the source is a local structure
                 if ms:
                     b = ("&" + ms.group(1), -int(ms.group(2)), len(rhs), "i")
             if not a or not b or a[2] != len(m.group(2)) or b[2] != len(rhs):
@@ -1549,11 +1549,39 @@ def od_virtual(text):
     return new
 
 
+_CTOR = re.compile(r"(?m)^( +)if \((v_l\w+|\w+\.v_l\w+) != 0\) \{\n +(\(\(C_([0-9a-f]{8})\*\)\2\)->FUN_\4\(.*\));\n\1\} else \{\n\1\}\n")
+
+
+def od_ctors(text):
+    """`if (p) p->C(..); else ;` with nothing in the else: a `new (p) C(..)` whose value nobody takes. The value is still
+    there at /Od, `p` or 0 stored to a slot of its own (the empty else is what the lift kept of the 0): written as
+    `p != 0 ? p->C(..) : 0;` with the constructor returning its object (Spore 00424cf0)."""
+    did = set()
+
+    def f(m):
+        if not re.search(r"\bvoid FUN_%s\(" % m.group(4), text) and not re.search(r"\bint FUN_%s\(" % m.group(4), text):
+            return m.group(0)
+        did.add(m.group(4))
+        return "%s%s != 0 ? %s : 0;\n" % (m.group(1), m.group(2), m.group(3))
+    text = _CTOR.sub(f, text)
+    for c in did:
+        text = re.sub(r"\bvoid (?=FUN_%s\()" % c, "int ", text)
+    return text
+
+
+def od_bool_loads(text):
+    """A bool function returning a byte local is `return b;` of a bool (`mov al, [b]`), also a member of the frame."""
+    return re.sub(r"(?m)^(\s*)return (?:\(bool\)\()?\(unsigned char\)(\w+\.v_l\w+|v_l\w+)\)?;$",
+                  lambda m: "%sreturn *(bool*)&%s;" % (m.group(1), m.group(2)), text)
+
+
 def od_forms(text):
     """The unit's last rewrites at /Od (L2C_OD_FORMS=0: none)."""
     if os.environ.get("L2C_OD_FORMS", "1") != "1":
         return text
-    return od_virtual(od_steps(od_commas(text)))
+    if re.search(r"(?m)^bool \w+::FUN_|^extern \"C\" bool \w+ FUN_", text):
+        text = od_bool_loads(text)
+    return od_ctors(od_virtual(od_steps(od_commas(text))))
 
 
 def od_short_circuit(body):
