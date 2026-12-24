@@ -285,6 +285,8 @@ def _side(image):
             if K.FLO <= a < K.ESP0:
                 s.uninit.append(a)
                 return UNSET
+            if s.orig and frame(a) and a >= K.ESP0 + 0x104:       # (a made-up count led far past the frame and the arguments: its
+                s.wild = True                                     # callers' words, which lie elsewhere under the C++'s frame)
             if not frame(a):
                 for k in range(g, 0, -1):
                     if K.mix(s.seed, a, k, 7) % 3 == 0:
@@ -835,6 +837,13 @@ def _side(image):
                 if n[2:] in ("atan2", "pow", "fmod"):
                     x.insert(0, s.pop())
                 s.push(fl(getattr(math, n[2:]), *x))
+            elif n.startswith("_libm_sse2_") or n.startswith("libm_sse2_"):      # (/arch:SSE2: cl's exp() and the like: xmm0 in and out)
+                f = n.split("sse2_")[1].rstrip("f")
+                if not hasattr(math, f):
+                    return None
+                v = [struct.unpack("<d", (uc.reg_read(r_) & (1 << 64) - 1).to_bytes(8, "little"))[0] for r_ in (U.UC_X86_REG_XMM0, U.UC_X86_REG_XMM1)]
+                v = float(fl(getattr(math, f), *(v if f in ("atan2", "pow", "fmod") else v[:1])))
+                uc.reg_write(U.UC_X86_REG_XMM0, int.from_bytes(struct.pack("<d", v), "little"))
             elif n in CDECL:
                 def run(z):
                     k = 0
@@ -946,6 +955,7 @@ def _side(image):
         (a, a0, by, loose), (b, b0, byb, _u) = a, b
         diff = sorted(t for t in set(a) | set(b) if a.get(t) != b.get(t))
         apart = apart_of(A, B) if diff else ()
+        apart = {*apart, *(-d & M32 for d in apart)}           # (a frame's address added to a made-up number, or taken off it)
         for t in diff:
             if t in loose or a0.get(t) == b0.get(t):
                 continue
@@ -996,7 +1006,7 @@ def _side(image):
                     raise K.Wrong("argument", "this of the call at %x" % key)
                 sz = O.sizes(key, len(a[3]))
                 for j, (x, y) in enumerate(zip(a[3], b[3])):
-                    if j in a[7] and (j in b[7] or y & (1 << 8 * sz[j]) - 1 == UNSET & (1 << 8 * sz[j]) - 1 or A.own(x) and sz[j] == 4):
+                    if j in a[7] and (j in b[7] or not y or y & (1 << 8 * sz[j]) - 1 == UNSET & (1 << 8 * sz[j]) - 1 or A.own(x) and sz[j] == 4):
                         continue                              # (what an earlier call left on the stack: `sub esp, N` for an object)
                     if not same(x, y, A, B, sz[j]):
                         raise K.Wrong("argument", "argument %d of the call at %x: %x, the C++ %x" % (j, key, x, y))
@@ -1066,18 +1076,26 @@ def _side(image):
             for x in s.il.L:
                 for q in x["d"]:
                     defs.setdefault(q.split(":")[0], []).append((q, x))
-            def narrow(q):
+            def narrow(q, at=None):
                 """a byte pushed as a dword: all that defines it writes one byte, or widens one for this argument alone (the
                 C++ declares such a parameter as a byte: il2c_lift.byte_args)"""
                 n = q.split(":")[0]
                 d = defs.get(n, ())
-                return bool(d) and all(K.TY.get(t.rsplit(":", 1)[1], ("i", 4))[:2] == ("i", 1) or uses[n] == 1 and x["op"] == "OPASSIGN"
-                                       and K.TY.get(x["s"][0].rsplit(":", 1)[1], ("i", 4))[:2] == ("i", 1) for t, x in d)
-            for x in s.il.L:
+                if n.startswith("_l") and at is not None:       # (a word of the argument area: what was last stored there)
+                    d = [z for z in d if s.il.L.index(z[1]) < at][-1:]
+                    if d and d[0][1]["op"] == "OPASSIGN" and d[0][1]["s"][0].startswith("t"):
+                        return narrow(d[0][1]["s"][0])
+
+                def one(t):
+                    return K.TY.get(t.rsplit(":", 1)[1], ("i", 4))[:2] == ("i", 1)
+                byte = [one(t) or uses[n] == 1 and x["op"] == "OPASSIGN" and one(x["s"][0]) for t, x in d]
+                return any(byte) and all(b or x["op"] == "OPASSIGN" and re.match(r"(\d+):", x["s"][0]) and
+                                         int(x["s"][0].split(":")[0]) < 256 for b, (t, x) in zip(byte, d))
+            for n_, x in enumerate(s.il.L):
                 if x["op"] == "OPARG":
                     y, z = x["s"][0].rsplit(":", 1)[1], x["d"][0].rsplit(":", 1)[1]
                     s.il.argty[x["d"][0].split(":")[0]] = y if K.TY.get(y, ("i", 4))[0] == "f" else z
-                    src[x["d"][0].split(":")[0]] = ("i", 1) if narrow(x["s"][0]) else K.TY.get(y, ("i", 4))
+                    src[x["d"][0].split(":")[0]] = ("i", 1) if narrow(x["s"][0], n_) else K.TY.get(y, ("i", 4))
             s.src, s.ins, s.cache = src, {i[0]: i for i in o["ins"]}, {}
             has = {x["a"] for x in s.il.L}
             s.room = {i[0] for i in o["ins"] if i[2] == "push" and i[0] not in has} if o["ins"] and len(o["ins"][0]) > 1 else set()

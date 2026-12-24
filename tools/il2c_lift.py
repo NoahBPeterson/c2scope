@@ -4632,8 +4632,8 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         text, lf = unit_fit(img, va, size, mask, flags, partial, od)
         for at in ("goto_variants", "alt_variants"):
             if getattr(lf, at, None):
-                setattr(lf, at, [(n, case_decls(v)) for n, v in getattr(lf, at)])
-        return case_decls(text), lf
+                setattr(lf, at, [(n, c_loops(case_decls(v), flags)) for n, v in getattr(lf, at)])
+        return c_loops(case_decls(text), flags), lf
     except Exception as ex:
         if type(ex).__name__ != "Unsupported" or partial or _GENERAL[0] or _SECOND[0] or hasattr(ex, "parent") or \
                 os.environ.get("L2C_EHWRITE", "1") != "1" or not eh_function(img, va, size):
@@ -4695,7 +4695,7 @@ def runnable(img, va, size, mask=None, flags=None, od=None, form=None):
             why = "%s: %s" % (type(ex).__name__, ex)
             continue
         lf.form, lf.form_why = f, why
-        return one_object(text), lf
+        return c_loops(one_object(text), flags), lf
 
 
 _BLOCK = re.compile(r"\bmem(?:cpy|set|move)\(\((?:const )?void\*\)\((\w+|\(int\)g_\w+)\), "
@@ -7964,6 +7964,13 @@ def bool_vars(text):
         else:
             head = re.sub(r"(?m)^((?:extern \"C\" )?)int( __\w+ %s\()" % fn, r"\1bool\2", head)
     return head + body
+
+
+def c_loops(t, flags):
+    """A /TC unit: C has no declaration in a for"""
+    if not flags or "/TC" not in flags.split():
+        return t
+    return re.sub(r"for \((unsigned int il2c_n = [^;]*;)", r"\1 for (;", t)
 
 
 def case_decls(t):

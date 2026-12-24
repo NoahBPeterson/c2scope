@@ -5387,6 +5387,11 @@ class Lifter:
                                     self.args_read.update(4 + 4 * j for j in range(n_))
                                 if pops_ and not rets_:
                                     self.ret_pop = max(self.ret_pop, 4 * len(args))
+                                own_ = self.pop_of(k)          # (an import that pops its arguments: LeaveCriticalSection)
+                                if own_ and not pops_ and not rets_ and not thiscall:
+                                    args = ["_a%d:1004" % (4 + 4 * j) for j in range(own_ // 4)]
+                                    self.args_read.update(4 + 4 * j for j in range(own_ // 4))
+                                    self.ret_pop = max(self.ret_pop, own_)
                             if tgt.type == X.X86_OP_IMM and not self.od_ret and type(esp) is int and esp < 0 and \
                                     not self.callee_reads(tgt.imm & 0xFFFFFFFF)[0]:
                                 args = []                      # (`jmp terminate`, the frame standing: it gets nothing)
