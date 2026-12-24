@@ -1452,10 +1452,58 @@ def quiet(text, ctx):
     return re.sub(r"(\b%s\(\))(; \};)" % m.group(1), r"\1 throw()\2", text, count=1)
 
 
+LOOP = re.compile(
+    r"mov (?P<d>\w+), dword ptr \[(?P<it>\w+)\];(?: mov dword ptr \[esp[^;]*;)* test (?P=d), (?P=d); je \w+; push (?P<s>\w+); call 0x(?P<f>\w+); "
+    r"(?:mov (?P=s), dword ptr \[esp[^;]*; )?add dword ptr \[(?P=it)\], (?P<k>\w+); add (?P=s), (?P=k); (?:mov dword ptr \[esp[^;]*; )*"
+    r"cmp (?P=s), dword ptr \[esp[^;]*; jne")
+
+
+def constructs(img, va):
+    """(the constructor, the element's size) of a function `it copy(first, last, place, tag)` that does nothing but construct
+    each element from the one it copies, or None."""
+    import callregs
+    code, whole = callregs.body(img, va)
+    if not whole or len(code) > 60:
+        return None
+    s = "; ".join("%s %s" % (i.mnemonic, i.op_str) for _a, (i, _n, _f) in sorted(code.items()))
+    m = LOOP.search(s)
+    if not m or s.count("call ") != 1:
+        return None
+    for i, _n, _f in code.values():                       # (nothing else is written)
+        if i.mnemonic == "mov" and i.op_str.startswith("dword ptr") and not re.match(r"dword ptr (?:fs:|\[(?:esp|%s)[ \]])" % m.group("it"), i.op_str):
+            return None
+    return int(m.group("f"), 16), int(m.group("k"), 0)
+
+
+def bodies(text, ctx):
+    """The copy that returns its iterator through a pointer with its body, in a function with an exception frame: cl gives
+    the result's slot to other values only where it sees that the copy does not keep the slot's address."""
+    if ctx is None or "~G0_" not in text:
+        return text
+    for f in sorted(set(re.findall(r"il2c_it r; il2c_tag t; FUN_([0-9a-f]{8})\(\(int\)&r", text))):
+        got = constructs(ctx.img, int(f, 16))
+        m = re.search(r"(?m)^(?:extern \"C\" )?void __cdecl FUN_%s\(int, int, int, int, il2c_tag\)[^\n]*;\n" % f, text)
+        if not got or not m:
+            continue
+        c, k = "%08x" % got[0], got[1]
+        decl = "struct C_%s { void FUN_%s(unsigned int); };\n" % (c, c)
+        body = ("__declspec(noinline) void __cdecl FUN_%s(il2c_it* r, int a, int b, int c, il2c_tag) "
+                "{ r->p = c; for (; a != b; a += %d, r->p += %d) if (r->p) ((C_%s*)r->p)->FUN_%s(a); }\n") % (f, k, k, c, c)
+        if re.search(r"\bstruct C_%s \{" % c, text):
+            if not re.search(r"struct C_%s \{ \w+ FUN_%s\(unsigned int\)" % (c, c), text):
+                continue
+            decl = ""
+        text = text[:m.start()] + text[m.end():]
+        at = text.index("static __forceinline")
+        text = text[:at] + decl + body + text[at:]
+        text = text.replace("FUN_%s((int)&r" % f, "FUN_%s(&r" % f)
+    return text
+
+
 def rewrite(text, ctx=None):
     if "+ 8) = " not in text or " self" not in text or not SHAPE.search(text) or len(text) > 60000:
         return None
     try:
-        return quiet(Write(Insert(text)).unit(), ctx)
+        return bodies(quiet(Write(Insert(text)).unit(), ctx), ctx)
     except (No, degoto.Fail):
         return None
