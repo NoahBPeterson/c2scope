@@ -283,6 +283,8 @@ class LiftEmitter(il2c.Emitter):
             return r
         d = [x for x in L["dsts"] if not re.match(r"^pas\d+", x)]
         srcs = [x for x in L["srcs"] if not re.match(r"^pas\d+", x)]
+        if not calls_since(self.raw, vp[0], strip_reg(srcs[1]).rsplit(":", 1)[0]):
+            return r                                           # (the calls before it in the text are on other ways)
         rty, tys, k = self.ctype_of(d[0]) if d else "void", [self.arg_ctype(a) for a in srcs[2:]], len(self.prelude)
         t += "/*vtfirst %d %d %s %s %s|%s*/" % (n, k, vp[0], vp[1], rty.replace(" ", "_"), ", ".join(tys))
         self.prelude.append("struct il2c_gm%d { %s m(%s); };\ntypedef %s (il2c_gm%d::*il2c_gp%d)(%s);\n" % (
@@ -1315,6 +1317,29 @@ def dup_calls(il, lf):
             out = out[:n] + [head] + copy + [out[n + 1].replace("s0=L" + lab.group(1), "s0=L" + new)] + \
                 out[n + 2:e + 1] + ["L " + new] + out[e + 1:]
     return out
+
+
+def calls_since(il, t, arg):
+    """is there a call on a way from where t is loaded to the call that gets the argument temporary arg?"""
+    at = next((k for k, l in enumerate(il) if " OPCALL " in l and re.search(r"\b%s\b" % arg, l)), None)
+    if at is None:
+        return True
+    todo, seen = [at - 1], set()
+    while todo:
+        k = todo.pop()
+        while k >= 0 and k not in seen:
+            seen.add(k)
+            l = il[k]
+            if l.startswith("L "):
+                todo += [j for j, x in enumerate(il) if re.search(r"\bL%s\b" % l.split()[1], x)]
+                if k and re.search(r" OP(?:GOTO|RET|SWITCH) ", il[k - 1]):
+                    break
+            elif " OPCALL " in l:
+                return True
+            elif re.search(r"\| %s:\w+ <-" % t, l):
+                break
+            k -= 1
+    return False
 
 
 def _targets(il):

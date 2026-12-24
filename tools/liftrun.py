@@ -33,8 +33,8 @@ between two calls is not seen). A constructor called alone by a stand-in class's
 Verdicts: agrees; agrees in part (more of the runs could not be judged than could); wrong (kind, msg, and `seed` / `ov`,
 the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
 the original ran. `rounding`: differing runs left out because the original differs from itself there when its floating
-instructions round another way. `wild`: differing runs left out because a made-up pointer had hit code, the null page or
-our object before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
+instructions round another way. `wild`: differing runs left out because a made-up pointer had hit code or our
+object, or the original had read through a null pointer, before the difference. `soft`: runs that differ only in what a callee is taken to store into a frame object ("member": words beside an object
 given away that ours has elsewhere, where the original may read the word itself: a local of its own, or a member).
 
 What it cannot see: code no run reached; a store both to and from the frame that no callee gets; the order of independent
@@ -189,7 +189,7 @@ def _side(image):
         """ilcheck's made-up memory with some words chosen (`ov`: (address, calls so far) -> value; ("r", call) -> result),
         a frame word nothing wrote the same everywhere, and the object's own sections as they are"""
         def __init__(s, img, seed, ov, side):
-            s.side, s.lost = side, set()
+            s.side, s.lost, s.orig = side, set(), False
             K.Mem.__init__(s, img, seed)
             s.ov, s.side, s.asked, s.uninit, s.old, s.by, s.loose = ov, side, [], [], {}, {}, set()
 
@@ -239,6 +239,8 @@ def _side(image):
         def rd(s, a, n):
             if s.lost and any((a + k) & M32 in s.lost for k in range(n)):
                 s.wild = True
+            if a < 0x1000 and s.orig:                          # the original would have crashed; cl leaves out a test for null
+                s.wild = True                                  # after such a read (only our read of it alone is a difference)
             if n <= 16:
                 return K.Mem.rd(s, a, n)
             # (a library function's block, page by page: only one instruction's access over a page's end is astray)
@@ -784,8 +786,14 @@ def _side(image):
 
     def stores(a, b, A, B, where):
         (a, a0, by, loose), (b, b0, byb, _u) = a, b
-        for t in sorted(t for t in set(a) | set(b) if a.get(t) != b.get(t)):
+        diff = sorted(t for t in set(a) | set(b) if a.get(t) != b.get(t))
+        # (an address made of a frame object's, outside the frame through a made-up index: apart as the two objects are)
+        at = {k: q for q, k, _n in A.esc} if diff else {}
+        apart = {(q - at[k]) & M32 for q, k, _n in B.esc if k in at} - {0} if diff else ()
+        for t in diff:
             if t in loose or a0.get(t) == b0.get(t):
+                continue
+            if any(a0.get(t) == b0.get((t + d) & M32) if t in a0 else b0[t] == a0.get((t - d) & M32) for d in apart):
                 continue
             w, n = (by.get(t) or byb[t])
             w += (t - w) % (1 << 32) & ~3                      # the dword of the store the address is in
@@ -1069,6 +1077,7 @@ def _side(image):
                 for attempt in range(6):
                     calls.clear()
                     mA, mB = Mem(s.img, seed, ov, A), Mem(s.img, seed, ov, B)
+                    mA.orig = True
                     doneA[0] = False
                     A.told = set()
                     doneA[0] = run(A, O.lo, O.hi, seed, mA, ownA, siteA)
