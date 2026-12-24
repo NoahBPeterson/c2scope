@@ -86,12 +86,13 @@ def _computed(e):
 
 
 @textmemo.memo
-def fold(text, what="all"):
+def fold(text, what="all", only=None):
+    """only: fold just these temporaries (a frozenset of names; the literal constants are then left alone)."""
     lines = text.split("\n")
-    if what == "all":
+    if what == "all" and only is None:
         lines = consts(lines)
     for _round in range(60):
-        new = _pass(lines, what)
+        new = _pass(lines, what, only)
         if new is None:
             break
         lines = new
@@ -143,7 +144,7 @@ def sink(lines):
     return out
 
 
-def _pass(lines, what):
+def _pass(lines, what, only=None):
     """One sweep, last definition first; None when nothing folds."""
     changed = False
     if what == "all":
@@ -161,7 +162,7 @@ def _pass(lines, what):
         if not m or k in dead:
             continue
         ind, t, e = m.groups()
-        if occ[t] != 3 or len(decl.get(t, ())) != 1:         # declaration, definition, one use
+        if occ[t] != 3 or len(decl.get(t, ())) != 1 or only is not None and t not in only:     # declaration, definition, one use
             continue
         a, b = _scope(lines, decl[t][0][0], ends)
         if not a < k < b or ("%s" % t) in re.findall(r"\bt\d+\b", e):
