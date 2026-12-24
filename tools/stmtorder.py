@@ -25,6 +25,13 @@ the original computed it, when the code itself shows it:
   lastarg   a load used once, as the last argument of the next call, where the others are loads written in place.
   bvcopy    a class passed by value and copied member by member (each load followed by its own store to the end): one
             with a copy constructor; a plain structure's copy loads the last dword before it stores the one before.
+  globinc   a global read, stepped and written back while its old value is used (`p = next; next += 12`): read again
+            where it is used, as `next` in the source is.
+  retest    a load tested in a scratch register and copied to a callee-saved one after the test: two reads in the
+            source (`if (g) { T* p = g; ..`), not one variable, which is coloured callee-saved at once.
+  object    the object of a method call, a load the original issued before the load of an argument: named before the
+            call. In place it is evaluated after the arguments.
+  tableix   `if (v == table[index])` with both globals: the index named first.
 """
 import os
 import re
@@ -289,8 +296,163 @@ def bvcopy(text, lf):
     return structfix.bvctor(text) if own and not block else None
 
 
+_GLD = re.compile(r"(?m)^( +)(t\d+) = \(int\)\((\(int\)\(\*\(int\*\)(g_\w+)\))\);\n")
+
+
+def _defs(text, v):
+    return len(re.findall(r"(?m)^\s+%s = " % v, text))
+
+
+def globinc(text, lf=None):
+    """Spore 00c44940 (a bump allocator)."""
+    did = False
+    for m in list(_GLD.finditer(text)):
+        v, e, g = m.group(2), m.group(3), m.group(4)
+        if m.group(0) not in text or _defs(text, v) != 1:
+            continue
+        i = text.index(m.group(0))
+        rest = text[i + len(m.group(0)):]
+        s = re.search(r"(?m)^ +(t\d+) = \(int\)\(%s [-+] \(int\)\d+\);\n +\*\(int\*\)%s = \(int\)\(\1\);$" % (v, g), rest)
+        if not s or re.search(r"\b%s\b" % v, re.split(r"(?m)^ {0,%d}\}" % len(m.group(1)), rest[s.end():])[0]):
+            continue                                # still used after the store: a variable
+        text = _drop_decl(text[:i] + re.sub(r"\b%s\b" % v, lambda _m: "((int)(%s))" % e, rest), v)
+        did = True
+    return text if did else None
+
+
+_SAVED = ("esi", "edi", "ebx", "ebp")
+
+
+def _ends(i):
+    return i.mnemonic[0] == "j" or i.mnemonic in ("call", "ret")
+
+
+def retest(text, lf):
+    """Spore 00cf9520 (a global object freed), 007f3b70 (a member's address passed on)."""
+    ins, off = lf.ins, set()
+    for k in range(len(ins) - 3):
+        a, b, c = ins[k:k + 3]
+        m = a.mnemonic == "mov" and re.match(r"^(e[acd]x), dword ptr \[(?:(\w+) \+ )?(\w+)\]$", a.op_str)
+        if not m or b.mnemonic not in ("test", "cmp") or b.op_str.split(",")[0] != m.group(1) or c.mnemonic[0] != "j":
+            continue
+        r, z = m.group(1), m.group(3)
+        for i in ins[k + 3:]:
+            if _ends(i):
+                break
+            o = i.op_str.split(", ")
+            if o[0] in _SAVED and i.mnemonic in ("mov", "lea") and len(o) == 2 and \
+                    (o[1] == r or re.match(r"^\[%s \+ \w+\]$" % r, o[1])):
+                off.add(int(z, 0) if z[0].isdigit() else 0)
+                break
+            if o[0] == r:
+                break
+    did = False
+    for m in list(re.finditer(r"(?m)^( *)(t\d+) = \(int\)\((.*)\);\n\1if \(\2 != [^;\n]*\{\n", text)) if off else []:
+        v, e = m.group(2), m.group(3)
+        g = re.match(r"^\(int\)\(\*\(int\*\)g_(\w+)\)$", e)
+        d = re.match(r"^\*\(int\*\)\(\(char\*\)\((?:t\d+|a\d+|\(int\)\(\w+\))\)(?: \+ (\d+))?\)$", e)
+        if (g and int(g.group(1), 16) in off) or (d and int(d.group(1) or 0) in off):
+            if m.group(0) in text and _defs(text, v) == 1:
+                i = text.index(m.group(0))
+                cut = i + m.group(0).index("\n") + 1
+                text = _drop_decl(text[:i] + re.sub(r"\b%s\b" % v, lambda _m: "((int)(%s))" % e, text[cut:]), v)
+                did = True
+    return text if did else None
+
+
+def _close(s, i):
+    """The index of the parenthesis closing the one at i."""
+    d = 0
+    for j in range(i, len(s)):
+        d += (s[j] == "(") - (s[j] == ")")
+        if d == 0:
+            return j
+    return len(s) - 1
+
+
+def _name(text, pick):
+    """Every line's expression pick(line) -> (start, end), an int, assigned to a new variable before the line."""
+    ls, n, k = text.split("\n"), 0, 0
+    if "{" not in ls:
+        return None
+    top = k = ls.index("{")
+    while k < len(ls):
+        l = ls[k]
+        p = l.startswith(" ") and l.endswith((";", "{")) and not re.match(r"^\s*(?:\}|while|else|for|do)\b", l) and pick(l)
+        if p:
+            n += 1
+            ls[k] = "%s(nn%d)%s" % (l[:p[0]], n, l[p[1]:])
+            ls.insert(k, "%snn%d = (int)%s;" % (" " * (len(l) - len(l.lstrip())), n, l[p[0]:p[1]]))
+            k += 1
+        k += 1
+    ls[top + 1:top + 1] = ["    int nn%d;" % (z + 1) for z in range(n)]
+    return "\n".join(ls) if n else None
+
+
+_CALLEE = re.compile(r"->FUN_([0-9a-f]{8})\(")
+
+
+def _object_first(ins, k):
+    """The ecx of the call at k is a load (or a chain of them) that was issued, or begun, before an argument's."""
+    want, later = "ecx", False
+    for i in reversed(ins[:k]):
+        if _ends(i):
+            return False
+        o = i.op_str.split(", ")
+        if o[0] == want and i.mnemonic in ("mov", "lea"):
+            if i.mnemonic != "mov" or "[" not in o[1]:
+                return False
+            if later:
+                return True
+            m = re.match(r"^dword ptr \[(e[acd]x)(?: \+ \w+)?\]$", o[1])
+            if not m:
+                return False
+            want = m.group(1)
+        elif i.mnemonic in ("mov", "lea") and o[0] in ("eax", "ecx", "edx") and "[" in o[1]:
+            later = True
+        elif want in i.op_str:
+            return False
+    return False
+
+
+def object_(text, lf):
+    """Spore 00e1e500 (a member's method), 00f264b0 (through a global)."""
+    at, total, seen = {}, {}, {}
+    for k, i in enumerate(lf.ins):
+        if i.mnemonic == "call" and i.op_str.startswith("0x"):
+            at.setdefault(int(i.op_str, 16), []).append(k)
+    for l in text.split("\n"):
+        if l.startswith(" "):
+            for f in _CALLEE.findall(l):
+                total[f] = total.get(f, 0) + 1
+
+    def pick(l):
+        fs = _CALLEE.findall(l)
+        ks = [None] * len(fs)
+        for q, f in enumerate(fs):
+            n = seen[f] = seen.get(f, 0) + 1
+            w = at.get(int(f, 16), [])
+            ks[q] = w[n - 1] if len(w) == total[f] else None
+        m = re.match(r"^\s*(?:return |t\d+ = )?(?:\((?:int|float|bool|double)\))?\(\((?:C_|il2c_m)\w+\*\)\(", l)
+        if len(fs) != 1 or ks[0] is None or not m:
+            return None
+        s = m.end() - 1
+        e = _close(l, s) + 1
+        return (s, e) if re.match(r"^\(+int\)\(\*\(int\*\)", l[s:e]) and _object_first(lf.ins, ks[0]) else None
+    return _name(text, pick)
+
+
+def tableix(text, lf=None):
+    """Spore 00bd3c30."""
+    def pick(l):
+        q = re.match(r"^\s*if \(t\d+ (?:[<>]=?|[=!]=) .*\*4\)\) \{$", l) and list(re.finditer(r"\(\(int\)\(\(int\)\(\*\(int\*\)g_", l))
+        return (q[-1].start(), _close(l, q[-1].start()) + 1) if q else None
+    return _name(text, pick)
+
+
 def rules():
-    on = lambda n: os.environ.get("L2C_SO_" + n.upper(), "1") == "1"
+    on = lambda n: os.environ.get("L2C_SO_" + n.strip("_").upper(), "1") == "1"
     if os.environ.get("L2C_STMTORDER", "1") != "1":
         return []
-    return [f for f in (zero, step, rmw, argcall, barrier, vtend, atomic, counter, innerarg, lastarg, bvcopy) if on(f.__name__)]
+    return [f for f in (zero, step, rmw, argcall, barrier, vtend, atomic, counter, innerarg, lastarg, bvcopy,
+                        globinc, retest, object_, tableix) if on(f.__name__)]
