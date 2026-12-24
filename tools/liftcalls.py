@@ -26,7 +26,7 @@ import argparse, collections, json, os, re, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import liftforms                                                                      # noqa: check_python, FLOATS
+import callcases, liftforms                                                            # noqa: check_python, FLOATS
 
 # ---- the cases ------------------------------------------------------------------------------------------------------
 # A case: name -> {role: [instructions]}. Role c is the caller, `void __cdecl c(char* p, int a, int b)`; e and f are what it
@@ -526,8 +526,18 @@ def seen():
     case("a vector passed in xmm0", "movups xmm0, [esi]|call @e|movss dword ptr %s, xmm0" % RES(), "addps xmm0, xmm0|movups xmm1, [esp-32]|xorps xmm1, xmm1|addps xmm0, xmm1|ret")
 
 
+UNITS = {}                                             # name -> (C++ text, flags): the cases cl compiles (callcases.py)
+
+
+def unit(group, name, text, roles="ce", flags="/O2", ret=None):
+    assert name not in CASES, name
+    CASES[name], UNITS[name] = {r: [text] for r in roles}, (text, flags)
+    GROUP[name], RETS[name] = group, ret
+
+
 for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs, seen):
     _f()
+callcases.fill(unit)
 
 
 # ---- building -------------------------------------------------------------------------------------------------------
@@ -535,6 +545,8 @@ def source(names):
     out = ["// written by tools/liftcalls.py: naked callers and callees, one pair per way of passing values"]
     fn = lambda n, r: "f%04d_%s" % (n, r)
     for n, k in enumerate(names):
+        if k in UNITS:
+            continue
         out.append("// %s" % k)
         out += ['extern "C" void %s();' % fn(n, r) for r in CASES[k]]
         out.append('extern "C" { int g%04d = 0; void (*pe%04d)() = %s; }' % (n, n, fn(n, "e")))
@@ -550,6 +562,19 @@ def source(names):
     return "\n".join(out) + "\n"
 
 
+def unit_sources(names):
+    """{flags: the C++ cases with them as one source}"""
+    out = {}
+    for n, k in enumerate(names):
+        if k in UNITS:
+            text, flags = UNITS[k]
+            o = out.setdefault(flags, ["// written by tools/liftcalls.py from tools/callcases.py", "#include <stdarg.h>",
+                                       "#define N __declspec(noinline)", "#define S static __declspec(noinline)"])
+            o += ["// %s" % k] + ["#define %s f%04d_%s" % (r.upper(), n, r) for r in CASES[k]]
+            o += ["namespace n%04d { %s }" % (n, text)] + ["#undef %s" % r.upper() for r in CASES[k]]
+    return {f: "\n".join(o) + "\n" for f, o in out.items()}
+
+
 def build(names, d):
     """the pairs as a DLL image and its corpus file. -> (image, corpus file, {case: {role: va}})"""
     import corpus, msvc
@@ -559,13 +584,20 @@ def build(names, d):
     rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/arch:SSE2", "/Fo" + obj, src], capture=True)
     if rc:
         sys.exit("liftcalls: cl refuses the cases:\n" + "\n".join(l for l in txt.splitlines() if "error" in l)[:3000])
+    objs = [obj]
+    for n, (flags, text) in enumerate(sorted(unit_sources(names).items())):
+        objs.append(os.path.join(d, "unit%d.obj" % n))
+        open(objs[-1][:-4] + ".cpp", "w").write(("" if n else 'extern "C" int _fltused = 0;\n') + text)
+        rc, txt = msvc.run("cl", ["/nologo", "/c", "/TP", "/Gy", "/GS-"] + flags.split() + ["/Fo" + objs[-1], objs[-1][:-4] + ".cpp"], capture=True)
+        if rc:
+            sys.exit("liftcalls: cl refuses the cases of callcases.py:\n" + "\n".join(l for l in txt.splitlines() if "error" in l)[:3000])
     rc, txt = msvc.run("link", ["/nologo", "/DLL", "/NOENTRY", "/NODEFAULTLIB", "/OPT:NOREF", "/OPT:NOICF", "/SAFESEH:NO", "/MAP:" + mp,
-                                "/OUT:" + img, obj], capture=True)
+                                "/OUT:" + img] + objs, capture=True)
     if rc:
         sys.exit("liftcalls: link fails:\n" + txt[:2000])
     at = {}
     for l in open(mp, errors="replace"):
-        m = re.match(r"\s*\d{4}:[0-9a-f]{8}\s+_f(\d{4})_(\w)\s+([0-9a-f]{8})\s", l)
+        m = re.match(r"\s*\d{4}:[0-9a-f]{8}\s+[_@?]f(\d{4})_(\w)(?:@\S*)?\s+([0-9a-f]{8})\s", l)
         if m:
             at[int(m.group(3), 16)] = (names[int(m.group(1))], m.group(2))
     im = corpus.Image(img)
@@ -582,6 +614,19 @@ def build(names, d):
             f.write(json.dumps({"va": "%08x" % va, "size": len(b), "status": "matched", "mask": corpus.pack(im.mask(va, len(b))),
                                 "fixups": [], "sym": "%s / %s" % (k, r)}) + "\n")
     return img, path, where
+
+
+def disasm(img, at):
+    """{role: its instructions} of a case cl compiled"""
+    import corpus, w8_emit
+    im, out = w8_emit.Image(img), {}
+    for r, va in at.items():
+        out[r] = []
+        for i in im.insns(va, 0x400):
+            if i.mnemonic == "int3":
+                break
+            out[r].append("%x  %s %s" % (i.address, i.mnemonic, i.op_str))
+    return out
 
 
 def _init(corp):
@@ -861,6 +906,8 @@ def run(names, jobs, d):
     if not py:
         sys.exit("liftcalls: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
     img, corp, where = build(names, d)
+    if len(names) == 1 and names[0] in UNITS:
+        code = disasm(img, where[names[0]])
     who = {"%08x" % va: (k, r) for k, rs in where.items() for r, va in rs.items()}
     ex, res, tf, rf = (os.path.join(d, x) for x in ("export.jsonl", "result.jsonl", "pairs.json", "ran.json"))
     out = {k: {"funs": {}, "il": {}, "pair": None} for k in names}
@@ -887,6 +934,8 @@ def run(names, jobs, d):
     subprocess.run([py, os.path.abspath(__file__), "_pairs", tf, "--keep", rf, "--image", img], check=True)
     for k, v in json.load(open(rf)).items():
         out[k]["pair"] = tuple(v)
+    for k in names if len(names) == 1 and names[0] in UNITS else ():
+        out[k]["code"] = code
     return out
 
 
@@ -1098,7 +1147,7 @@ def main():
         for role, body in CASES[names[0]].items():
             o = r["il"][role]
             print("%s:  %s" % ({"c": "the caller", "e": "@e", "f": "@f"}[role], "%s  %s" % r["funs"][role]))
-            print("\n".join("    " + l for l in body))
+            print("\n".join("    " + l for l in (r["code"][role] if names[0] in UNITS else body)))
             print("\n".join(o.get("il") or ["refused: %s" % (o.get("refused") or o.get("error"))]))
         print("the pair:  %s  %s" % tuple(r["pair"]))
         return 0
