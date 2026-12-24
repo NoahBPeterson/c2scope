@@ -153,14 +153,8 @@ def _one(L, a, b, k, ind, cond, defs):
         m = re.match(r"^%s(t\d+) = \(unsigned char\)\(\(unsigned char\)\(%s\) & \(unsigned char\)%d\);$" % (ind, flag, bit), L[q])
         if not m or L[q + 1] != "%sif (%s != (unsigned char)0) {" % (ind, m.group(1)):
             return None
-        if o == o2:                                     # (its words are the constants, or what the first arm read of them)
-            more = {}
-            for l in L[k + 1:e1]:
-                if z := re.match(r"^ *(t\d+) = \(int\)\((\(\*\(int\*\)&%s\[\d+\]\))\);$" % o2, l):
-                    more[z.group(1)] = (0, "(int)(%s)" % z.group(2))
-            g = _gone(L, q + 2, {**defs, **more}, o)
-        else:
-            g = _gone(L, q + 2, defs, o)
+        # (words kept in registers over the copy do not fit: this class reads them back)
+        g = _gone(L, q + 2, defs, o)
         if not g or L[g[0]] != ind + "}":
             return None
         how.add(g[1])
@@ -214,8 +208,8 @@ def _one(L, a, b, k, ind, cond, defs):
     decl = ["struct %s {" % name, "    int w[4];",
             "    %s() { %s%s }" % (name, " ".join("w[%d] = (int)(%s);" % (i, init[i]) for i in (0, 1, 2)),
                                    " FUN_%s(%s);" % (meth[0], ", ".join(meth[1])) if meth else ""),
-            "    __forceinline %s(const %s& o) { FUN_%s((unsigned int)&o); }" % (name, name, c.group(1)),
-            "    __declspec(noalias) void FUN_%s(unsigned int);" % c.group(1),
+            "    __forceinline %s(const %s& o) { FUN_%s(&o); }" % (name, name, c.group(1)),
+            "    __declspec(noalias) void FUN_%s(const %s*);" % (c.group(1), name),
             "    ~%s() { if (%s > %d) if (w[0] != 0) %s((unsigned int)(w[0])); }" % (name, d, n, free)] + \
         (["    void FUN_%s(%s);" % (meth[0], ", ".join("unsigned int" for _ in meth[1]))] if meth else []) + ["};",
          "%s __cdecl %s(%s);" % (name, call[0], ", ".join("unsigned int" for _ in call[3][1:]))]

@@ -444,7 +444,7 @@ tests/probes/lift_objvals.py. Off: `L2C_OBJVALS=0` (all), or the switch named.
 | `jmp eax` as the last call, with a frame object's address out before | the object it calls is `restrict`, frame objects out of scope | `tail_calls` | 32 / 3 / 0 |
 | the last argument is the home the result goes to, never set, and the callee never reads it | `it = uninitialized_copy(first, last, dest, tag())`: iterators by value, an iterator returned, an empty tag | `spent` | the next two together: 82 / 69 / 0 (`L2C_CONTAINERS`) |
 | three arms that end in the same `end = begin + n` | a vector's `operator=`: the statement stands once, behind the arms | `one_end`, `reread`, `pointers`, `spans`, `scaled` | |
-| a frame word set to 0 at the start and never read; a register tested for bits 2 and 1, a destructor behind each | `String s = n ? widen(n) : String();` | `condtemp` (`L2C_CONDTEMP`) | 45 / 33 / 0 |
+| a frame word set to 0 at the start and never read; a register tested for bits 2 and 1, a destructor behind each | `String s = n ? widen(n) : String();` | `condtemp` (`L2C_CONDTEMP`) | 42 / 33 / 0 |
 | `add esi, eax` before the address of the returned object is loaded | `return pair<iterator, bool>(iterator(node, bucket), true)` (after it: a plain structure of three words) | `insertform.inserted` (`L2C_INSERTFORM`) | with the next: 28 / 15 / 0 |
 | a search loop left with `jmp` to a second test of its pointer | `for (; p; p = p->next) if (eq) break; if (!p) { .. return made; } return found;` | `insertform.found`, `read_ahead` | |
 
@@ -455,7 +455,8 @@ What cl keeps apart, measured on these:
   serves both (`pointers`). Everywhere else than in the vector's shape the rule changes 481 functions, makes none
   match and loses 12, so it stays there.
 - **A copy constructor whose effects c2 cannot see** makes every word of the object memory. The original's stood in the
-  unit; `__declspec(noalias)` on it gives the same code.
+  unit; `__declspec(noalias)` on it gives the same code. It must take a pointer: with the address passed as an integer
+  c2 drops the stores into the object as dead (tools/liftrun.py found that; the bytes of the matches were the same).
 - **The flag word of a conditional temporary** is made only for a class with a destructor: no text with a variable of
   its own keeps the first store of 0.
 - **An iterator inside a pair** is made before the pair's address is loaded, three words of one structure after it.
