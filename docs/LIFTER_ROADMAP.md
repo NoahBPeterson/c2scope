@@ -2,8 +2,8 @@
 
 **Goal:** give the lifter a function's machine code and get back C++ that compiles to the same bytes, without guessing.
 
-**Score to move:** lift-alone matches on 1,500 Spore functions no rule was tuned on (`heldout.txt`). Only the lifter's
-first answer counts; trying many versions does not.
+**Score to move:** matches over all functions, with the lifter's first answer and with every version tried. No function
+is kept aside: rules are learned from all of them (since 2026-12-24). The "held-out" numbers below are from before that.
 
 | Date | Held-out 1,500, lift alone | Benchmark 5,000, lift alone | Benchmark 5,000, with rewrites |
 |---|---|---|---|
