@@ -3918,9 +3918,16 @@ REG_ORDER = ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp")
 def reg_words(img, lf, va):
     """The registers a function takes arguments in where C++ has no such convention (own_regs), in REG_ORDER, or (). The
     general form writes such a function as FUNr_<va>, those registers its first parameters and the stack's words after them,
-    and every call of it the same way: caller and callee agree, whoever writes them."""
-    r = own_regs(img, lf, va, False) if hasattr(img, "insns") else ()
-    return tuple(x for x in REG_ORDER if x in r)
+    and every call of it the same way: caller and callee agree, whoever writes them. A float in xmm0 is "xmm0", a double there
+    "xmm0d" (xmmregs.py); a result in xmm0 is the C++ function's own, in st0."""
+    if not hasattr(img, "insns"):
+        return ()
+    import xmmregs
+    r = own_regs(img, lf, va, False)
+    got = {} if getattr(lf, "od_ret", False) or not lf.xmm_on() else xmmregs.takes(img, va)
+    if 16 in got.values():
+        raise Unsupported(OWN_REGS + "a vector in an xmm register")
+    return tuple(x for x in REG_ORDER if x in r) + tuple(x + "d" * (z == 8) for x, z in got.items())
 
 
 def still_there(lf, at, r):
@@ -3943,10 +3950,12 @@ def own_calls(lf, img, il):
         if regs:
             args, at = m[4].split(), list(lf.call_regs.get(int(m[1], 16), ()))
             at += [""] * (len(args) - len(at))
-            if any(x and x not in REG_ORDER for x in at):
+            if any(x and x not in REG_ORDER and x[:3] != "xmm" for x in at):
                 raise Unsupported(OWN_REGS + "FUN_%08x is given values in %s" % (t, " and ".join(x for x in at if x)))
             has = {x: a for x, a in zip(at, args) if x}
-            new = [has.get(x) or still_there(lf, int(m[1], 16), x) for x in regs] + [a for x, a in zip(at, args) if not x]
+            if any(x[:3] == "xmm" and x[:4] not in has for x in regs):
+                raise Unsupported(OWN_REGS + "FUN_%08x is given a float in an xmm register that nothing here says" % t)
+            new = [has.get(x[:4]) or still_there(lf, int(m[1], 16), x) for x in regs] + [a for x, a in zip(at, args) if not x]
             by, notes = len(regs) - len(has), []
             for n in m[5].replace(";", " ").split():
                 b = re.match(r"^(b[a-z])(\d+)=(.*)$", n)
@@ -4051,7 +4060,7 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
     if used - set(mine) or mine and "ecx" not in mine and any(re.search(r"\b_this:", l) for l in lf.eh_il):
         # (`push ebx; call f`: an argument callregs takes for a saved register)
         mine = tuple(x for x in REG_ORDER if x in used or x in mine or x in ("ecx", "edx") and any(
-            ("_this:" if x == "ecx" else "_aedx:") in l for l in lf.eh_il))
+            ("_this:" if x == "ecx" else "_aedx:") in l for l in lf.eh_il)) + tuple(x for x in mine if x[:3] == "xmm")
     w = ehwrite.Writer(lf, img, va, params, emitter)
     lf.lines = lf.eh_il                              # (`this` may be there for a funclet alone)
     sig = re.sub(r"^\w+ ", ret + " ", _eh_sig(lf, va, typed))              # (ret knows a tail call's result too)
@@ -4063,10 +4072,11 @@ def eh_general(lf, img, va, params, ret, typed, lang_c, od, inl):
         w.entry = ["    %s = v_a%s;" % (t, x) for x, t in webs.items() if any(re.search(r"\b%s:" % t, l) for l in lf.eh_il)]
         this = any(re.search(r"\b_this:", l) for l in lf.lines)
         sig = "%s %s FUN_%08x(%s)\n" % (sig.split(" __")[0], "__stdcall" if lf.ret_pop else "__cdecl", va, ", ".join(
-            ["int self" if x == "ecx" and this else "int v_a" + x for x in mine] + typed))
+            ["int self" if x == "ecx" and this else ("int" if x[:3] != "xmm" else "float" if x[4:] == "" else "double") + " v_a" + x[:4]
+             for x in mine] + typed))
     head, text = w.write(sig.replace("bool ", "unsigned char ", 1), ret, types)
     for x in mine:
-        text = re.sub(r"(?m)^    [\w* ]+ v_a%s;\n" % x, "", text)
+        text = re.sub(r"(?m)^    [\w* ]+ v_a%s;\n" % x[:4], "", text)
     em = _LAST_EM = first[0]
     for q in first[1:]:
         for k, v in q.__dict__.items():
@@ -7406,7 +7416,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
     lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
-    if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)):
+    if not partial and (getattr(lf, "xmm_conv", False) or any("_axmm" in l_ for l_ in il)) and (
+            not (_GENERAL[0] and _ALWAYS[0]) or any(re.search(r"\b_axmm\d:e016", l_) for l_ in il)):
         raise Unsupported(OWN_REGS + "a float in an xmm register of a static function")
     if getattr(lf, "eh", None) and not partial:       # (the handlers and funclets: ehwrite.py; here the body alone)
         import ehlift

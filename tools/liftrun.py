@@ -127,7 +127,8 @@ def _lifted(v):
         signal.setitimer(signal.ITIMER_VIRTUAL, 0)
     if why is not None:
         o["form_why"] = str(why)[:200]
-    o["own_words"] = {str(a): list(x) for a, x in own.items()}
+    # ("xmm0d", a double there: two words)
+    o["own_words"] = {str(a): [w for y in x for w in ([y[:4], y[:4] + "+"] if y[:3] == "xmm" and y[4:] else [y])] for a, x in own.items()}
     o["cpp"], live = [], set()
     if "il" in o:
         il2c_lift.dead_slot_stores(o["il"].split("\n") if isinstance(o["il"], str) else o["il"], live)
@@ -366,6 +367,8 @@ def _side(image):
             v = s.ov[q] if q in s.ov else val(s.seed, g, j, o, 9)
             s.asked.append((q, v))
             return v
+
+    XMM = [getattr(U, "UC_X86_REG_XMM%d" % q) for q in range(8)]
 
     class Code:
         """what one of the two machines runs: the bytes ilcheck's decoders index as img.mem[a - img.base]"""
@@ -648,9 +651,16 @@ def _side(image):
                 uc.reg_write(r, v)
             mem.w.update({K.ESP0 + k: (x, 0) for k, x in enumerate(struct.pack("<I", K.RET))})
             uc.mem_write(K.ESP0, struct.pack("<I", K.RET))
+            # (the floats it is given in xmm registers: the same words on both sides)
+            s.xmm0 = {x[:4]: int.from_bytes(struct.pack("<d" if x[:4] + "+" in s.given else "<f", K.xmm0(seed, x[:4])), "little")
+                      for x in s.given if x[:3] == "xmm"}
+            if not s.blob:
+                for x, v in s.xmm0.items():
+                    uc.reg_write(XMM[int(x[3])], v)
             s.top = K.ESP0 - 4 * len(s.regs_in)
             if s.regs_in:                                     # (its register arguments below the stack's words, the return under them)
-                for k, x in enumerate([K.RET] + [s.regs0[r] for r in s.regs_in]):
+                for k, x in enumerate([K.RET] + [s.regs0[r] if r[:3] != "xmm" else s.xmm0[r[:4]] >> 32 * (r[4:] == "+") & M32
+                                                 for r in s.regs_in]):
                     mem.w.update({s.top + 4 * k + z: (y, 0) for z, y in enumerate(struct.pack("<I", x & M32))})
                     uc.mem_write(s.top + 4 * k, struct.pack("<I", x & M32))
                 uc.reg_write(U.UC_X86_REG_ESP, s.top)
@@ -707,7 +717,8 @@ def _side(image):
                     this = reg(U.UC_X86_REG_ECX) if c["this"] and not nr else None
                     words = [struct.unpack("<I", mem.rd(esp + 4 + 4 * k, 4))[0] for k in range(c["words"] + by)]
                     if nr and not by:
-                        words = [reg(K.REGS[x]) for x in c["regs"]] + words
+                        words = [reg(K.REGS[x]) if x[:3] != "xmm" else reg(XMM[int(x[3])]) >> 32 * (x[4:] == "+") & M32
+                                 for x in c["regs"]] + words
                     zone = [s.wid.get(esp + 4 * k) for k in range(1 + c["words"] + by)]
                     past = {k + (nr if nr and not by else 0) for k, w in enumerate(zone[1:]) if w in s.gone}
                     s.gone.update(w for w in zone if w)       # (once passed, an argument's word is the callee's)
@@ -752,7 +763,9 @@ def _side(image):
                     if c["edx"] or c["wide"] or s.blob:
                         uc.reg_write(U.UC_X86_REG_EDX, rd)
                     uc.reg_write(U.UC_X86_REG_ESP, esp + 4 + c["pop"] + 4 * by * bool(c["pop"]))
-                    if c["float"]:
+                    if c.get("xret") and not s.blob:          # (xmmregs.py: a static function's float comes back in xmm0)
+                        uc.reg_write(XMM[0], int.from_bytes(struct.pack("<f" if c["xret"] == 4 else "<d", rf), "little"))
+                    elif c["float"]:
                         s.push(rf)
                     pc = ret
                     if pc == K.RET:
@@ -1029,6 +1042,8 @@ def _side(image):
                 t = O.returns(a[4])
                 if t == "f":
                     x, y = a[2][2], b[2][2]
+                    if O.xret:                                # (the original's result is in xmm0, the C++'s in st0)
+                        x = struct.unpack("<f" if O.xret == 4 else "<d", (a[2][3] & (1 << 8 * O.xret) - 1).to_bytes(O.xret, "little"))[0]
                     if x is not None and y is not None and abs(x) < 1e39 and not abs(y) < 1e39:
                         raise K.Wrong("range", "the float %s, the C++ %s" % (x, y))
                     if x is None or y is None or not K.near(x, y):
@@ -1113,6 +1128,9 @@ def _side(image):
             s.rets = {x["a"]: x for x in s.il.L if x["op"] == "OPRET"}
             s.void = bool(re.search(r"@@(?:Y[AGI]|[A-Z][AB][EAGI])X", name))
             s.name = name
+            s.xret = 0
+            if o.get("xret"):
+                s.xret = max([K.TY.get(x["s"][0].rsplit(":", 1)[1], ("f", 4))[1] for x in s.rets.values() if x["s"]] or [4])
             # where the words of the function's callers begin: past the arguments it names (further, when it takes their address)
             args = [(int(m[1]), "s0=&" in l) for l in o["il"] for m in re.finditer(r"\b_a(\d+):", l)]
             s.above = K.ESP0 + (0x104 if any(z for _a, z in args) else 12 + max([z for z, _a in args] or [0]))
@@ -1147,7 +1165,8 @@ def _side(image):
                 w = pop // 4
             t = [K.TY.get(d.rsplit(":", 1)[1], ("i", 4, 0)) for d in x["d"]]
             return dict(key=key, this=this, words=w, over=key in s.o.get("noret", ()) or key in s.o.get("throws", ()), pop=pop if pop is not None else 4 * w if this or "stdcall" in x["n"] else 0,
-                        eax=not info or len(info) < 4 or info[3] or bool(x["d"]), ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 and q[0] != "f" for q in t), x=x)
+                        eax=not info or len(info) < 4 or info[3] or bool(x["d"]), ecx=not info or info[1], edx=not info or info[2], float=any(q[0] == "f" for q in t), wide=any(q[1] == 8 and q[0] != "f" for q in t), x=x,
+                        xret=t[0][1] if "xret" in x["n"] else 0)
 
         def sizes(s, key, n):
             """how many bytes of each stack word the callee can look at"""
@@ -1220,6 +1239,7 @@ def _side(image):
             start = min(start, key=len)
             O = Facts(o, start)
             A.regs_in, B.regs_in = (), tuple(o.get("own_words", {}).get(str(va), ())) if "FUNr_" + o["va"] in start else ()
+            A.given = B.given = tuple(o.get("own_words", {}).get(str(va), ()))
             O_D[0] = o["od"]
             with open(cpp["src"], errors="replace") as f:
                 text = f.read()

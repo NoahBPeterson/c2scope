@@ -135,6 +135,10 @@ __declspec(naked) int f0041(Pr* p) { __asm { mov eax, [esp + 4] } __asm { mov ec
 // a function that takes the address of what may follow its two arguments, given none
 __declspec(naked) int __cdecl h_dots(int a, int b, ...) { __asm { lea ecx, [esp + 12] } __asm { mov g_n, ecx } __asm { mov eax, [esp + 4] } __asm { sub eax, [esp + 8] } __asm { mov g_n, 0 } __asm { ret } }
 __declspec(naked) int f0042(int a, int b) { __asm { push esi } __asm { mov esi, [esp + 8] } __asm { mov eax, [esp + 12] } __asm { push eax } __asm { push esi } __asm { call h_dots } __asm { add esp, 8 } __asm { add eax, esi } __asm { pop esi } __asm { ret } }
+// floats a static function takes and gives back in xmm0
+__declspec(naked) void h_xmm() { __asm { mulss xmm0, xmm0 } __asm { addss xmm0, [esp + 4] } __asm { ret } }
+__declspec(naked) void f0043(float a, float b) { __asm { movss xmm0, [esp + 4] } __asm { push dword ptr [esp + 8] } __asm { call h_xmm } __asm { add esp, 4 } __asm { movss g_f, xmm0 } __asm { ret } }
+__declspec(naked) void f0044() { __asm { mulss xmm0, xmm0 } __asm { movss g_f, xmm0 } __asm { ret } }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -340,7 +344,7 @@ check("il2c_lift: no initialised declaration stands between cases", _l2.case_dec
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(43)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(45)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -363,7 +367,7 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(43)])
+              [(k, "agrees", "general", "") for k in range(45)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -387,4 +391,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (67 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (69 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
