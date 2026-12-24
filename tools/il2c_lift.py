@@ -4332,6 +4332,11 @@ def _settled(vs, text, lf, va, size, flags):
             vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
         if not FIRST[0]:
             vs = vs + loopform.variants(vs[k_:])
+    if not (flags and {"/Od", "/TC"} & set(flags.split())):
+        import lastform                          # the version that goes first against the instructions (lastform.py)
+        t_ = lastform.forms(vs[0][1], lf, _compiles)
+        if t_ != vs[0][1]:
+            vs = [(vs[0][0] + "+last", t_)] + [x for x in vs if x[1] != t_]
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf
