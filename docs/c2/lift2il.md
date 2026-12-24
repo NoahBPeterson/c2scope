@@ -62,18 +62,17 @@ constants are addresses.
 | `__int64` (register pairs) | `add/adc`, `sub/sbb`, constant `shld`/`shrd` shifts and `and`/`or`/`xor` on a pair, as one `__int64` operation; the pair's inputs are a call's edx:eax (through `mov` copies), a memory pair (also each half loaded separately), `cdq` / zero, constants, or another such value; its consumers a pair store, the compare chain `cmp hi; jl/jg; cmp lo; jb` as one compare, an `__int64` return in edx:eax, or the halves split back out (`lo = (int)t`, `hi = (int)(t >> 32)`) for other readers. A fold is kept only when every reader of what it drops is accounted for (`find_i64`). Not joined: two halves of unrelated origin (cl compiles `(hi << 32) \| lo` as real code) |
 | SSE | scalar float / double; on Spore, `cvtss2si`, the floor / ceil sequences and the `maxss` / `minss` clamps as the vetted helpers of spore-decomp `match/include/sse_helpers.h` (`SseRoundToInt` ..), and on cl 15.00 `fistp qword` as `X87RoundToInt64` |
 | TLS | `__declspec(thread)` globals |
-| C++ EH (`__CxxFrameHandler3`) | static initialisers, constructors / destructors (incl. polymorphic), RAII locals, `new` with a class `operator delete` (incl. placement), `try { } catch (...) { ..; throw; }` |
+| C++ EH (`__CxxFrameHandler3`) | static initialisers, constructors / destructors (incl. polymorphic), RAII locals, `new` with a class `operator delete` (incl. placement), `try { } catch (...) { ..; throw; }`; every other shape, and `__try`: "Exception handling" below |
 
 C++ EH needs C++ linkage (an `extern "C"` function is nothrow under /EHsc, so cl drops the states).
 
 ## What does not lift yet
 
-- more than one `try` block, typed catches, EH states changed inside a branch that goes on, or set from a variable;
 - jump tables of other shapes (an index bias, computed jumps);
 - `__int64` values whose halves arrive from unrelated places (a 64-bit local split across registers);
 - 3DNow!, SSE3, SSSE3, a vector argument in an xmm register;
 - a jump through a pointer at the end of a function: how many arguments go along;
-- a part of a function (the function list has cut it: refused);
+- hand-written assembly that is entered in the middle or goes on in code other functions run too (C runtime helpers);
 - member functions called from a C unit, `this` reassigned.
 
 ## /Od mode (`tools/il2c_od.py`)
@@ -671,6 +670,39 @@ Rules that came out of it:
 - **C++ side** (only `--cpp` finds these): `shr` of an int in memory needs an unsigned lvalue; a select or `setcc` on floats
   compares floats; `-x` of a double is not `-(float)x`.
 
+## Exception handling (`tools/ehtables.py`, `tools/ehlift.py`, `tools/ehwrite.py`, `tools/lifteh.py`)
+
+**A function's real extent.** A function list made from call targets cuts a function with handlers where its first handler
+starts, and lists the handler as a function. `ehtables.py` reads the extent from the code and the tables: every jump that
+stays in the frame, jump tables, the tables the entry registers (`FuncInfo` of `__CxxFrameHandler`, the scope table of
+`_except_handler3` / `4`), the handlers, and the places where they go on. A row that is cut short is lifted whole. A row that
+is a handler, a funclet or a later part raises `ehlift.PartOf`: `part of 00445ea0`, with the address in `parent`.
+
+```
+ehtables.py extents CORPUS.jsonl [--cut] [VA ..]   # where each function ends, its handlers, the rows it covers, "part of"
+ehtables.py show CORPUS.jsonl VA ..                # the try blocks, handlers, states and scopes of a function
+```
+
+**In the IL** the handlers, the destructors' funclets, the filters and the `__finally` blocks follow the body as parts of
+their own (`OPEHCATCH`, `OPEHUNWIND`, `OPEHFILTER`, `OPEHFINALLY`; the header of `ehlift.py` has them all). They name the
+same frame slots as the body, and `OPEHSTATE` says where the state changes. The runtime's prologs (`__EH_prolog`,
+`__EH_prolog3`, `__SEH_prolog`, `__SEH_prolog4` and the epilogs) are read as the instructions they stand for.
+
+**In C++** there are two writers. `il2c_lift.unit` looks for the source's shape, to match: objects with destructors, one try
+block. `il2c_lift.unit_runs`, and `unit` where it finds no shape, use `ehwrite.py`, which keeps what the function does: real
+`try` / `catch` clauses with the caught types' names, or `__try` / `__except` / `__finally`, round the body, the frame as an
+array of bytes, each handler a function that works in it. It has `goto`s and matches nothing.
+
+**The test** (`lifteh.py run`, `run --cpp`): 81 functions of `ehcases.py` that cl compiles, one per shape. The callees throw an
+int, a class, a derived class, a pointer, a string, a double, or return, as a script says. In `run`, ilcheck finds the
+handler on both sides, each by its own tables, and compares calls, stores and results. In `run --cpp` one program calls the
+original and the recompiled C++ 400 times each and compares their logs: constructors, destructors, calls, results and what
+gets out of the function. All pass on 13.10, 14.00 and 15.00 at /O1, /O2 and /Od. `static` cannot be linked in the second.
+
+Known limits: a class caught by value is moved to its place in the frame as bytes after its copy constructor has run, so
+one that keeps its own address is wrong there; a caught template class has no C++ (its IL is right); `_set_se_translator`
+and exceptions of the processor are not run.
+
 ## Every way of passing values (`tools/liftcalls.py`)
 
 A caller and its callee, both small, for each way cl passes values between functions. Most are written with cl's inline
@@ -775,6 +807,32 @@ What it refuses, on purpose:
   set up. Fix the function list (address and size) and lift again;
 - a callee that pops arguments the IL does not have;
 - an exception handler's part of a function (a funclet: it uses its parent's ebp).
+
+### How deep the stack is, and whose arguments the pushes are
+
+`Lifter.run()` follows esp block by block. What a call through a pointer pops is not in the code of the call, so
+`run_walks()` lifts the function in up to eight ways and takes the first whose picture does not contradict itself
+(`flow_bad`: two depths at one join, bytes left at a `ret`, a callee that reads more than was pushed ..):
+
+1. the plain walk, then three stricter ones that trust only what a callee's `ret N`, its reads of `[esp+N]` and the
+   caller's `add esp, N` say;
+2. the same with the stack's balance solved over the whole function (`tools/callpops.py`): each unknown call is one
+   variable, each join and each `ret` one linear equation, and esp is never above the frame's bottom;
+3. with the outgoing arguments as memory of the frame: a push stores to its slot and the call reads its slots. It
+   lifts arguments two paths push, and an object that code builds on the stack through a pointer.
+
+When no way agrees with itself the function is refused; `L2C_FLOWBAD=1` gives the best IL anyway. Pops that the code
+leaves open (`push b; push a; call [m1]; push eax; call [m2]`: 8 and 4 bytes, or 4 and 8) stay a guess: the last
+pushes go to the first call that can take them.
+
+A refusal that starts with "hand-written assembly" names what no compiler writes: `pushal`, `popfd`, `cld`, a
+conditional jump into another function, a call of the next instruction, values taken from the caller on the x87 stack.
+
+A jump that several compares reach gets its condition from each of them: every writer stores the condition each reader
+asks for in a variable (`fsave`), the reader tests it.
+
+`liftcalls.py seeds` lifts all its cases under three hash seeds of Python. A loop over a `set` of names or tuples runs in
+another order in the next process; what numbers or picks something sorts first.
 
 ## x87 values across jumps and calls (`tools/x87flow.py`, `tools/liftx87.py`)
 

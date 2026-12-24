@@ -58,9 +58,10 @@ class Depths:
         self.d, self.result, self.clash, self.need = [None] * n, {}, [], [0] * n
 
 
-def solve(eff, succ, back=0):
+def solve(eff, succ, back=0, more=()):
     """eff[k]: ("x", entries read, change), ("c", True / False / None: does the call leave a value), ("r",) a return;
-    succ[k]: what follows k. back: 1 when the function returns a value in st0. -> Depths, or None (unbounded)"""
+    succ[k]: what follows k. back: 1 when the function returns a value in st0; more:
+    other places the code is entered at, with nothing on the stack (after an exception). -> Depths, or None (unbounded)"""
     n = len(eff)
     R = Depths(n)
     need = R.need
@@ -78,7 +79,7 @@ def solve(eff, succ, back=0):
                 if v > 8:
                     return None
                 need[k], change = v, True
-    todo = [(0, 0)] if n else []
+    todo = [(0, 0)] + [(k, 0) for k in more] if n else []
     while todo:
         k, d = todo.pop()
         if R.d[k] is not None:
@@ -99,18 +100,18 @@ def solve(eff, succ, back=0):
     return R
 
 
-def depths(eff, succ, ask, ends=None):
+def depths(eff, succ, ask, ends=None, more=()):
     """solve with what the callees say. ask(k) -> (values the callee of the call k takes, does it return one), asked of
     every call from which a return is reached: one that leaves a value the code after it does not take left it for this
     function's own caller, whatever comes between (`float r = f(p); q[40] = 7; return r;`). A function whose returns leave
     a value returns one: solved again so. Where an answer does not fit the code, the answers are left out. ends: these calls
     instead of all from which a return is reached (one made with values on the stack is always asked: a helper takes them)."""
     def run(e_):
-        R = solve(e_, succ)
+        R = solve(e_, succ, 0, more)
         if R and any(e[0] == "r" and R.d[k] for k, e in enumerate(e_)):
-            R = solve(e_, succ, 1)
+            R = solve(e_, succ, 1, more)
         elif R and R.clash:                              # a value on one way to the return, a call that may have left one on
-            R1 = solve(e_, succ, 1)                      # the other: the function returns it, if that adds up
+            R1 = solve(e_, succ, 1, more)                      # the other: the function returns it, if that adds up
             R = R1 if R1 and not R1.clash else R
         return R
     eff, asked, ends = list(eff), set(), returning(eff, succ) if ends is None else ends
@@ -301,15 +302,16 @@ def import_result(img, slot):
     return n in FLOATFN
 
 
-def wide_result(img, va, deep=6):
+def wide_result(img, va):
     """Does the function at va return more than a float holds? True when a way to a ret ends in an x87 calculation or a
     double's load: cl 14.00 and later round a float function's result (`fstp dword; fld dword`) unless /fp:fast is given.
     (An int's load is not rounded either way.)"""
+    import callregs
+    return hasattr(img, "insns") and callregs.once("_x87wide", False)(_wide_result)(img, va)
+
+
+def _wide_result(img, va):
     import callregs, crtfp
-    cache = img.__dict__.setdefault("_x87wide", {})
-    if va in cache or not hasattr(img, "insns"):
-        return cache.get(va, False)
-    cache[va] = False                                        # (recursion)
     code, _whole = callregs.body(img, va)
     pre = {}
     for a, (_i, nx, _far) in code.items():
@@ -317,7 +319,7 @@ def wide_result(img, va, deep=6):
             pre.setdefault(n, []).append(a)
 
     def callee(t):
-        return bool(crtfp.match(img, t)) or deep > 0 and wide_result(img, t, deep - 1)
+        return bool(crtfp.match(img, t)) or wide_result(img, t)
     todo, seen, got = [a for a, (i, nx, far) in code.items() if i.mnemonic == "ret" or far is not None], set(), False
     while todo and not got:
         a = todo.pop()
@@ -334,5 +336,4 @@ def wide_result(img, va, deep=6):
                 m in ("fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr", "fsqrt", "fsin", "fcos", "fpatan", "fyl2x")
             continue
         todo += pre.get(a, ())
-    cache[va] = got
     return got

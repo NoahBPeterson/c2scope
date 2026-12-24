@@ -110,14 +110,38 @@ class Image:
     def insns(self, va, n):
         got = _INSNS.get((id(self), va, n))       # (a callee's code is read again by many questions of one lift)
         if got is None:
-            o = self.off(va)
-            got = list(self.md.disasm(self.data[o:o + n], va)) if o is not None else []
+            got = self._insns(va, n)
             if not _INSNS or _KEPT[0] > 50000:
                 _INSNS.clear()
                 _KEPT[0] = 0
             _KEPT[0] += len(got)
             _INSNS[id(self), va, n] = got
         return list(got)
+
+    def _insns(self, va, n):
+        """The instructions of the n bytes at va, up to one that does not decode or does not fit. Each is decoded once (a
+        lift reads the same callees again and again)."""
+        o = self.off(va)
+        if o is None:
+            return []
+        known = self.__dict__.setdefault("_decoded", {})
+        if len(known) > 40000:
+            known.clear()
+        out, a, end = [], va, min(va + n, va + len(self.data) - o)
+        while a < end:
+            i = known.get(a)
+            if i is None:
+                got = list(self.md.disasm(self.data[o + a - va:o + min(a + 0x60, end) - va], a))
+                if not got:
+                    break
+                for i in got:
+                    known[i.address] = i
+                i = got[0]
+            elif a + i.size > end:
+                break
+            out.append(i)
+            a += i.size
+        return out
 
 
 def g(va):

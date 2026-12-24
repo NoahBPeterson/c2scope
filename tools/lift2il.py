@@ -18,7 +18,7 @@ The pipeline (docs/c2/lift2il.md):
 Globals and callees are named by address (`?g_<va>@@3HA`, `?FUN_<va>@@YAXXZ`): token class F, as real IL's named
 globals are. Types: 1004 for registers; memory by operand size (1 -> 2001, 2 -> 2002, 4 -> 1004, 8 -> 1008).
 """
-import argparse, collections, itertools, json, os, sys, types
+import argparse, bisect, collections, heapq, itertools, json, os, sys, types
 import textmemo
 import textre as re
 from concurrent.futures import ProcessPoolExecutor
@@ -98,7 +98,7 @@ FCC[(0x05, "jne")], FCC[(0x05, "je")] = "!ge", "ge"        # unordered sets C0 a
 X87FN = {"frndint": (1, 1), "f2xm1": (1, 1), "fyl2x": (2, 1), "fyl2xp1": (2, 1), "fprem": (2, 2), "fprem1": (2, 2),
          "fscale": (2, 2), "fldpi": (0, 1), "fldl2e": (0, 1), "fldl2t": (0, 1), "fldlg2": (0, 1), "fldln2": (0, 1)}
 # the instructions Lifter.extra lifts
-EXTRA = {"rol", "ror", "rcl", "rcr", "shld", "shrd", "bt", "bts", "btr", "btc", "bsf", "bsr", "xchg", "cwd", "sahf", "lahf", "jecxz",
+EXTRA = {"rol", "ror", "rcl", "rcr", "shld", "shrd", "bt", "bts", "btr", "btc", "bsf", "bsr", "xchg", "cwd", "sahf", "lahf", "jecxz", "jcxz",
          "lock inc", "lock dec", "lock add", "lock sub", "lodsb", "lodsw", "lodsd", "stosb", "stosw", "stosd", "movsb",
          "movsw", "cmpsb", "cmpsw", "cmpsd", "scasb", "scasw", "scasd", "rep movsw", "rep stosw", "repe cmpsb",
          "repe cmpsw", "repe cmpsd", "repne scasb"}
@@ -179,6 +179,10 @@ VOID_RET = os.environ.get("L2C_VOIDRET", "")         # Lifter.leftover_eax ("0":
 
 
 class Lifter:
+    # what is known of the functions this one calls, by address
+    OF_CALLEES = ("_callee_pop", "_throws", "_callee_ecx", "_callee_edx", "_callee_reads", "_callee_named", "_no_stack_args", "_callee_this",
+                  "_callee_reads_arg", "_custom_regs", "_is_ftol", "_dvrm_kind")
+
     @staticmethod
     def _cut_padding(ins):
         """The instructions up to int3 padding after a ret / jmp that nothing before it branches past or indexes a
@@ -199,33 +203,32 @@ class Lifter:
             return ins
         return ins
 
-    def __init__(self, img, va, size, mask=None, partial=False):
+    def __init__(self, img, va, size, mask=None, partial=False, ins=None, prolog=None):
+        self.prolog = prolog                # the runtime prolog the entry calls, written out in `ins` (ehlift.py)
         self.img, self.va, self.size = img, va, size
         self.partial = partial              # an unsupported instruction becomes an OPUNSUP marker, not an error
-        self.ins = img.insns(va, size)
+        self.given = ins is not None        # the instructions chosen by the caller (ehlift.py)
+        self.ins = list(ins) if self.given else img.insns(va, size)
         if not self.ins:
             raise Unsupported("no code")
-        self.ins = self._cut_padding(self.ins)
-        late = os.environ.get("L2C_OWNENTRY", "1") != "0"
-        if not late and any(i.mnemonic.startswith("j") and i.operands and i.operands[0].type == X.X86_OP_IMM and
-               (i.operands[0].imm & 0xFFFFFFFF) == va for i in self.ins):
-            raise Unsupported("a jump to the function's own entry (tail recursion turned into a loop)")
+        if not self.given:
+            self.ins = self._cut_padding(self.ins)
         self.md = img.md
         self.chkstk = None                 # (index of the __chkstk call, frame size): run() fills it
+        self._callee_named = {}            # callee with `...` -> the bytes of its named arguments (callee_reads)
+        self.memargs, self.mem_base = False, 0    # outgoing arguments as the frame's memory (mem_push, mem_args)
+        self.balance, self.balanced = {}, False   # call -> bytes its callee pops, by the stack's balance (callpops.py)
         self.indexed = {}                  # frame offset of a register-indexed local array -> its scale
         self.switches = {}                 # jmp address -> dict(idx=reg, cases=[(value, target)], default, skip)
         self.find_switches()
-        self.read_past_data()
-        self.cut_tail()
+        if not self.given:
+            self.read_past_data()
+            self.cut_tail()
         e = self.ins[-1]
-        if e.mnemonic not in ("ret", "jmp", "call", "int3", "ud2", "hlt", "nop", "leave") and e.address + e.size < va + size and \
+        if not self.given and e.mnemonic not in ("ret", "jmp", "call", "int3", "ud2", "hlt", "nop", "leave") and e.address + e.size < va + size and \
                 e.mnemonic[0] != "j" and not img.insns(e.address + e.size, min(15, va + size - e.address - e.size)):
             # the code runs into bytes that do not decode (`lock mov cr0, eax`, __writecr8): the rest is not seen
             raise Unsupported("an instruction the disassembler does not know at %x" % (e.address + e.size))
-        # (behind cut_tail: the bytes of a jump table can read as such a jump, 006286a0)
-        if late and any(i.mnemonic.startswith("j") and i.operands and i.operands[0].type == X.X86_OP_IMM and
-               (i.operands[0].imm & 0xFFFFFFFF) == va for i in self.ins):
-            raise Unsupported("a jump to the function's own entry (tail recursion turned into a loop)")
         self.eh = None                     # the C++ EH frame: node offset, state slot, unwind map (find_eh)
         self.eh_ins = set()                # instruction indices of the EH registration / unregistration
         self.eh_slot_vals = {}             # frame offset a funclet reads -> the token the code stored there
@@ -253,14 +256,19 @@ class Lifter:
         # starts the catch block's own code (`catch (...) { return false; }`)
         self.resumes = set()
         self.try_esp = None                # esp at the first state store (a catch resumes with that frame)
+        self.start = (0, None)             # esp and ebp at the first instruction (ehlift.py: a handler has the frame's)
+        self.flow_end = set()              # instructions nothing runs after (a throw, a handler's end)
+        self.eh_into = set()               # those of them that go into another handler's code instead
+        self.eh_goto = {}                  # instruction index -> where a handler's `mov eax, L; ret` goes on
         self.eh_unsupported = None
+        self.bias = self.frame_bias(self.ins)
         try:
             self.find_eh()
         except Unsupported as ex:
             if not partial:
                 raise
             self.eh, self.eh_ins, self.eh_unsupported = None, set(), str(ex)   # lifted without its EH frame
-        if self.eh:
+        if self.eh and not self.given:
             for k, i in enumerate(self.ins):
                 if any(lo <= i.address < hi for lo, hi in getattr(self, "handler_spans", [])):
                     self.skip.add(k)
@@ -272,12 +280,12 @@ class Lifter:
         self.max_ret_pop = max([i.operands[0].imm for i in self.ins if i.mnemonic == "ret" and i.operands] + [0])
         self.this_at_entry = False         # set after webs(): `_this` read somewhere
         self.lines = []
-        self.eh_kept = []                                # stores for an unwind funclet (eh_unread)
         self.ntemp = 0
         self.out_args, self.out_top = {}, None   # outgoing argument area: offset -> (token, bytes); its top
         self.args_read = set()             # incoming argument offsets read (4 = the first)
         self.room_toks = set()             # pushed registers that hold nothing (pushes_room)
         self.custom_calls = {}             # callee with a convention of its own -> the registers it takes
+        self.reg_callees = {}              # the same of regcallee.takes' callees (il2c_lift puts their C++ beside the caller)
         self.call_regs = {}                # call's address -> the register each argument is in ("": the stack)
         self.arg_types = {}                # argument offset -> the type of its first use (a float read: 5004)
         self.fpu = []                      # the x87 stack: operand tokens, top last
@@ -290,6 +298,8 @@ class Lifter:
         self.len_skip = set()              # the loop of an inlined strlen (find_strlens)
         self.arg_cells = set()             # variables an argument pushed on more than one path is in (merged_calls)
         self.returns_value = False         # known to return a value (run_checked, returns_object)
+        self.depth_known = {}              # run_checked: {block address: esp there}, of blocks only later code jumps to
+        self.depth_late = {}               # .. and what this walk found of them
         self.fpu_force = {}                # run_checked: {block address: {x87 slot held in a variable: type}}
         self.byte_rets = self.value_rets = 0     # rets whose eax came from byte writes (al): a bool function
         self.call_rets = []                      # self.lines indexes of OPRETs of a call's eax (`return f();`)
@@ -343,8 +353,9 @@ class Lifter:
         if k in memo:
             return memo[k]
         out, seen = set(), set()
-        at = {b[0]: n for n, b in enumerate(self.bl)}
-        home = self.__dict__.setdefault("_blk_of", {q: n for n, b in enumerate(self.bl) for q in b})
+        if "_blk_of" not in self.__dict__:
+            self._blk_of = {q: n for n, b in enumerate(self.bl) for q in b}
+        home = self._blk_of
         todo = [(home.get(k), k + 1, False)] if k in home else []
         while todo:
             n, q, conly = todo.pop()
@@ -352,7 +363,7 @@ class Lifter:
             while q in home and home[q] == n:
                 i = self.ins[q]
                 m = i.mnemonic
-                c = m[1:] if m[0] == "j" and m not in ("jmp", "jecxz") else m[3:] if m.startswith("set") else \
+                c = m[1:] if m[0] == "j" and m not in ("jmp", "jecxz", "jcxz") else m[3:] if m.startswith("set") else \
                     m[4:] if m.startswith("cmov") else m[5:] if m.startswith("fcmov") else \
                     "b" if m in ("adc", "sbb", "rcl", "rcr") else None
                 if c is not None:
@@ -364,7 +375,7 @@ class Lifter:
                     break
                 if m in ("inc", "dec"):
                     conly = True
-                elif X.X86_REG_EFLAGS in i.regs_access()[1] and not (m in ("shl", "shr", "sar", "rol", "ror") and
+                elif (m == "test" or X.X86_REG_EFLAGS in i.regs_access()[1]) and not (m in ("shl", "shr", "sar", "rol", "ror") and
                                                                      i.op_str.endswith(", cl")):
                     stop = True
                     break
@@ -649,7 +660,8 @@ class Lifter:
                 preds[b].append(a)
 
         def wr(k):
-            return self.ins[k].mnemonic == "call" or X.X86_REG_EFLAGS in self.ins[k].regs_access()[1]
+            return self.ins[k].mnemonic in ("call", "test") or X.X86_REG_EFLAGS in self.ins[k].regs_access()[1]
+            #                                      (capstone says nothing of `test m, r`)
 
         def rd(k):
             m = self.ins[k].mnemonic
@@ -694,7 +706,7 @@ class Lifter:
                 else:
                     more = any(live(x) for x in self.succ.get(n, []))
             m = self.ins[k].mnemonic
-            ok = not more and m not in ("jp", "jnp") and not self.od_ret
+            ok = not more and m not in ("jp", "jnp")
             comi = k == b[0] and ("fcomi", m) in FCC and m not in ("je", "jne")    # (ja, jb ..: what a comiss sets)
             for p_ in preds[n]:
                 e = self.ins[self.bl[p_][-1]]
@@ -709,13 +721,63 @@ class Lifter:
                         (wm == "test" and self.ins[w].op_str.startswith("ah,")) or e.address in self.switches:
                     ok = False
             if not ok:
-                bad.append(self.ins[b[0]].address)
+                bad.append(n)
                 continue
             kind = "any" if self.x87f.d[b[0]] else "setcc" if k == b[0] and m.startswith("set") and ("j" + m[3:]) in CCOF and \
                 self.ins[k].operands[0].type == X.X86_OP_REG else "jcc" if k == b[0] and m in CCOF else "any"
             res[self.ins[b[0]].address] = (kind, k)
-        self.fjoin_bad = bad
+        # the others: every reader that several writers reach takes the condition from a temporary of its own, which each
+        # of them sets right after it set the flags (`jne L; ..; cmp edi, edx; L: jl A; jg B`: Spore 0066aa40)
+        self.fsave, self.fread, self.fjoin_bad = collections.defaultdict(list), {}, []
+        for n, b in enumerate(self.bl) if bad else ():
+            if len(inn[n]) < 2 or self.ins[b[0]].address in res:
+                continue
+            for k in b:
+                if rd(k):
+                    ws = {w for w in inn[n] if self.ins[w].mnemonic != "call"}      # (a call leaves none: no path there)
+                    if self.ins[k].mnemonic in ("jp", "jnp", "jpe", "jpo", "setp", "setnp") and any(
+                            self.ins[w].mnemonic in ("cmp", "sub", "and", "or", "xor") for w in ws) or not ws:
+                        self.fjoin_bad.append(self.ins[b[0]].address)
+                        break
+                    self.fread[k] = "%s:2001" % self.temp().rsplit(":", 1)[0]
+                    for w in ws:
+                        self.fsave[w].append(k)
+                if wr(k):
+                    break
         return res
+
+    def cc_suffix(self, k):
+        """The condition reader k takes the flags for, as a jcc's suffix"""
+        m = self.ins[k].mnemonic
+        c = "b" if m in ("adc", "sbb") else m[1:] if m[0] == "j" else m[3:] if m.startswith("set") else m[4:]
+        return {"z": "e", "nz": "ne", "pe": "p", "po": "np", "nb": "ae", "nbe": "a", "na": "be", "nae": "b", "nl": "ge",
+                "nle": "g", "ng": "le", "nge": "l", "c": "b", "nc": "ae"}.get(c, c)
+
+    def save_conds(self, w, flags):
+        """Behind the writer w: the condition of each reader that other writers reach too (fsave), in its temporary."""
+        for r in self.fsave[w]:
+            c, neg = self.cc_suffix(r), False
+            if self.fmask is not None:                     # a float compare's status
+                a, b = self.ftest
+                cc = FCC.get((self.fmask, "j" + c)) or status_cc(self.fmask, "j" + c)
+                if cc is None:
+                    raise Unsupported("float compare mask %s with %s" % (self.fmask, c))
+                if cc in ("ord", "unord", "lg", "eu") or self.fmask == "fcomi" and cc in ("e", "ne"):
+                    a, b, cc = self.fcond(w, a, b, {"ord": "np", "unord": "p", "lg": "ne", "eu": "e"}.get(cc, cc))
+                neg = cc[0] == "!"
+                cc = cc.lstrip("!")
+            elif self.ins[r].mnemonic in ("adc", "sbb") and self.carry:
+                a, b, cc = self.carry
+            elif flags is None:
+                raise Unsupported("flags joined that nothing known set at %x" % self.ins[r].address)
+            else:
+                a, b, cc = self.cond(w, flags, c)
+            t = self.fread[r]
+            if neg:
+                t = "%s:2001" % self.temp().rsplit(":", 1)[0]
+            self.emit(w, "OPSETCC", [t], [a, b], "cc=%s" % cc)
+            if neg:
+                self.emit(w, "OPSETCC", [self.fread[r]], [t, "0:1004"], "cc=e")
 
     def sign_bit(self, k):
         """Whether the branch k (js / jns) reads a `test r, r` of a whole register: the source tests the sign bit."""
@@ -753,6 +815,9 @@ class Lifter:
         cc = self.join_cc(r)
         use = carry[:2] if self.ins[r].mnemonic in ("adc", "sbb") and carry else flags
         cc_ = carry[2] if self.ins[r].mnemonic in ("adc", "sbb") and carry else cc
+        if use is flags and getattr(flags, "kind", None):
+            a, b, cc_ = self.cond(k, flags, self.cc_suffix(r))
+            use = (a, b)
         if use is None:
             self.flow_bad.append("flags joined at %x" % tgt)
             use = ("0:1004", "0:1004")
@@ -779,6 +844,16 @@ class Lifter:
             self.fjoin_t[tgt] = "%s:2001" % self.temp().rsplit(":", 1)[0]
         return self.fjoin_t[tgt]
 
+    @staticmethod
+    def frame_bias(ins):
+        """N when the function begins `push ebp; lea ebp, [esp - N]`: an ebp frame whose ebp stands N below the saved one
+        (cl /O1, and /O2 of big frames, for shorter displacements); its end is `add ebp, N; mov esp, ebp; pop ebp` or
+        `add ebp, N; leave`. Else None."""
+        if len(ins) < 3 or (ins[0].mnemonic, ins[0].op_str) != ("push", "ebp") or ins[1].mnemonic != "lea":
+            return None
+        g = re.match(r"^ebp, \[esp - (0x[0-9a-f]+|\d+)\]$", ins[1].op_str)
+        return int(g.group(1), 0) if g else None
+
     def find_chkstk(self):
         """A frame over a page: `mov eax, N; call __chkstk` (the stack probe moves esp down by N, keeps the other
         registers) at entry, with `add esp, N` before a ret (M&B Operation::execute 0x49fa10: 0x1ec0). -> (index of
@@ -793,8 +868,23 @@ class Lifter:
         elif any("fs:[0]" in i.op_str for i in self.ins[:8]):
             j = next((q for q in range(3, min(12, len(self.ins) - 1)) if self.ins[q].mnemonic == "mov" and   # after the
                       self.ins[q].op_str.startswith("eax, 0x") and self.ins[q + 1].mnemonic == "call"), 0)  # EH frame's
+            if not j:                               # (the store that registers it between the two)
+                j = next((q for q in range(3, min(12, len(self.ins) - 2)) if self.ins[q].mnemonic == "mov" and
+                          self.ins[q].op_str.startswith("eax, 0x") and self.ins[q + 1].op_str == "dword ptr fs:[0], esp" and
+                          self.ins[q + 2].mnemonic == "call"), 0)
+                if j:
+                    n = self.ins[j].operands[1].imm
+                    return (j + 2, n) if n >= 0x1000 and self.ins[j + 2].operands[0].type == X.X86_OP_IMM else None
         if j + 1 >= len(self.ins):
             return None
+        if self.frame_bias(self.ins) or any("fs:[0]" in i.op_str for i in self.ins[:8]):     # cl puts the EH frame's `mov fs:[0], esp` between the two too
+            c = next((q for q in range(1, min(14, len(self.ins))) if self.ins[q].mnemonic == "call" or
+                      self.ins[q].mnemonic[0] == "j"), None)
+            q = next((q for q in range(c or 0, 0, -1) if self.ins[q - 1].op_str.startswith(("eax, ", "al, ", "ax, ", "ah, "))), 0) - 1
+            if c and q >= 0 and self.ins[q].mnemonic == "mov" and self.ins[q].op_str.startswith("eax, 0x") and \
+                    self.ins[q].operands[1].type == X.X86_OP_IMM and self.ins[q].operands[1].imm >= 0x1000 and \
+                    self.alloca_align(c) == 4:
+                return (c, self.ins[q].operands[1].imm, q)
         a, b = self.ins[j], self.ins[j + 1]
         if not (a.mnemonic == "mov" and a.op_str.startswith("eax, ") and a.operands[1].type == X.X86_OP_IMM and
                 b.mnemonic == "call" and b.operands[0].type == X.X86_OP_IMM):
@@ -802,7 +892,7 @@ class Lifter:
         n = a.operands[1].imm
         if n < 0x1000 or not (j or any(i.mnemonic == "add" and i.op_str == "esp, %s" % hex(n) for i in self.ins)):
             return None
-        return (j + 1, n)
+        return (j + 1, n, j)
 
     def alloca_align(self, k):
         """The alignment of the block the call at k takes off the stack when its callee is the stack probe called with a
@@ -814,6 +904,7 @@ class Lifter:
         return self.probe_align(i.operands[0].imm & 0xFFFFFFFF)
 
     def probe_align(self, va):
+        """alloca_align's answer for the function at va"""
         cache = self.__dict__.setdefault("_alloca_align", {})
         if va not in cache:
             c = [(x.mnemonic, x.op_str, x) for x in self.img.insns(va, 0x60)] if hasattr(self.img, "insns") else []
@@ -1132,8 +1223,8 @@ class Lifter:
                 j -= 1                                 # /Od: the index reloaded from its slot after the ja
             off = 0                                    # `cmp r, N; ja D; dec r; jmp [r*4+T]`: cases from 1 (an
             dj = self.ins[j] if j >= 1 else None       # __int64 switch, M&B Operation::execute 0x4ac2af)
-            if dj is not None and btab is None and full(self.md.reg_name(dj.operands[0].reg)) == full(idxreg) \
-                    if dj.operands and dj.operands[0].type == X.X86_OP_REG else False:
+            if dj is not None and btab is None and dj.operands and dj.operands[0].type == X.X86_OP_REG and \
+                    full(self.md.reg_name(dj.operands[0].reg)) == full(idxreg):
                 if dj.mnemonic == "dec":
                     off, j = 1, j - 1
                 elif dj.mnemonic == "sub" and dj.operands[1].type == X.X86_OP_IMM:
@@ -1198,8 +1289,60 @@ class Lifter:
                                             if btab is not None else None)
             if self.va <= lo < self.va + self.size:
                 cut = lo if cut is None else min(cut, lo)
+        cut = self.open_switches(cut)
         if cut is not None:
             self.ins = [i for i in self.ins if i.address < cut]
+
+    def open_switches(self, cut):
+        """The table jumps no range check was found for (the check is in another block, on a copy of the index, or cl knew
+        the index: `mov esi, 3; jmp [esi*4 + T]`). An index outside the table would jump to no code, so the table itself
+        says the cases: its dwords from T on that are instructions of the function, up to the next table; and for a byte
+        table, the bytes behind the dwords that number one of them."""
+        def table_of(i):
+            m = i.operands[0].mem if i.mnemonic == "jmp" and i.operands and i.operands[0].type == X.X86_OP_MEM else None
+            return m.disp & 0xFFFFFFFF if m is not None and m.index and not m.base and m.scale == 4 and not m.segment and \
+                self.va < (m.disp & 0xFFFFFFFF) < self.va + self.size else None
+        end = min([self.va + self.size] + ([cut] if cut is not None else []))
+        jumps = [(k, table_of(i)) for k, i in enumerate(self.ins) if i.address < end and table_of(i)]
+        if all(self.ins[k].address in self.switches for k, _T in jumps):
+            return cut
+        first = min(T for _k, T in jumps)
+        code = {i.address for i in self.ins if i.address < first}
+        to = {i.operands[0].imm & 0xFFFFFFFF for i in self.ins if i.mnemonic[0] == "j" and i.operands and
+              i.operands[0].type == X.X86_OP_IMM}
+        for k, T in jumps:
+            i = self.ins[k]
+            if i.address in self.switches or i.address >= first:
+                continue
+            r = full(self.md.reg_name(i.operands[0].mem.index))
+            stop = min([t for _q, t in jumps if t > T] + [self.va + self.size])
+            tgts = []
+            while T + 4 * len(tgts) + 4 <= stop and self.dword(T + 4 * len(tgts)) in code:
+                tgts.append(self.dword(T + 4 * len(tgts)))
+            q, btab = k, None
+            while q and self.ins[q].address not in to and self.ins[q - 1].mnemonic[0] != "j" and \
+                    self.ins[q - 1].mnemonic not in ("call", "ret"):
+                q -= 1
+                d = self.ins[q]
+                if r in {full(self.md.reg_name(x)) for x in d.regs_access()[1]}:
+                    m = d.operands[1].mem if d.mnemonic == "movzx" and d.operands[1].type == X.X86_OP_MEM and \
+                        d.operands[1].size == 1 else None
+                    if m is not None and m.base and not m.index and self.va < (m.disp & 0xFFFFFFFF) < self.va + self.size:
+                        btab = (q, full(self.md.reg_name(m.base)), m.disp & 0xFFFFFFFF)
+                    break
+            cases = list(enumerate(tgts))
+            if btab is not None:
+                a, data = max(T + 4 * len(tgts), btab[2]), []
+                while a < stop and self.img.data[self.img.off(a)] < len(tgts):
+                    data.append((a - btab[2], tgts[self.img.data[self.img.off(a)]]))
+                    a += 1
+                cases = data
+            if len(set(tgts)) < 2 or len(cases) < 2:
+                continue
+            self.switches[i.address] = dict(idx=btab[1] if btab else r, cases=cases, default=None, off=0, cmp=None, ja=None,
+                                            movzx=self.ins[btab[0]].address if btab else None)
+            cut = first
+        return cut
 
     def guarded_index(self, k, reg):
         """The number of cases of the table jump at index k when its block does no range check of its own but every way
@@ -1309,6 +1452,10 @@ class Lifter:
         (`mov ecx, G` / `mov ecx, [ebp+d]` (+ `add ecx, K`) / `lea ecx, [ebp+d]`; `jmp dtor`, or `push [ebp+d];
         call delete`). The funclet's ebp is node+12."""
         ins = self.ins
+        if self.prolog:
+            at = {i.address: k for k, i in enumerate(ins)}
+            eh = {at[a] for a in self.prolog["skip"]}
+            return self.eh_frame(self.prolog["stub"], -16, max(at[a] for a in self.prolog["made"]), eh)
         kfs = next((k for k, i in enumerate(ins[:14]) if i.mnemonic == "mov" and "fs:[0]" in i.op_str and
                     i.operands[0].type == X.X86_OP_REG), None)
         if kfs is None:
@@ -1316,7 +1463,8 @@ class Lifter:
         # `push -1; push H` before or after the load of fs:[0] (15.00 schedules the load first)
         near = [k for k in range(max(0, kfs - 3), min(len(ins), kfs + 6)) if ins[k].mnemonic == "push" and
                 ins[k].operands and ins[k].operands[0].type == X.X86_OP_IMM]
-        km1 = next((k for k in near if (ins[k].operands[0].imm & 0xFFFFFFFF) == 0xFFFFFFFF), None)
+        km1 = next((k for k in near if (ins[k].operands[0].imm & 0xFFFFFFFF) == 0xFFFFFFFF or self.given and
+                    (ins[k].operands[0].imm & 0xFFFFFFFF) == 0xFFFFFFFE), None)      # (-2: _except_handler4's)
         kh = next((k for k in near if km1 is not None and k == km1 + 1), None)
         if kh is None and km1 is not None and km1 + 2 == kfs + 1 and kfs + 1 in near:
             kh = kfs + 1                              # `push -1; mov eax, fs:[0]; push H` (scheduled between)
@@ -1333,10 +1481,15 @@ class Lifter:
         if kpush is None:
             raise Unsupported("EH: node push")
         eh.add(kpush)
+        kseh = next((k for k in near if k == kh + 1 and self.given and self.img.is_code(ins[k].operands[0].imm & 0xFFFFFFFF)
+                     and not self.img.is_code(H)), None)
+        if kseh is not None:                          # `push -1; push scope table; push _except_handler3`
+            eh.add(kseh)
+            H = None
         esp = 0
         for i in ins[:kpush + 1]:
             esp, _e = self.stack_effect(i, esp, None)
-        node = esp
+        node = esp if kseh is None else esp + 4       # (the state's slot is node + 8, ebp node + 12)
         kreg = None
         for k in range(kpush + 1, min(kpush + 16, len(ins))):
             i = ins[k]
@@ -1354,11 +1507,22 @@ class Lifter:
         for k in range(kpush + 1, kreg - 1):         # the cookie xor'd with esp, pushed or stored below the node
             i = ins[k]
             if i.mnemonic == "mov" and i.operands[1].type == X.X86_OP_MEM and not i.operands[1].mem.base and \
-                    k + 1 < kreg and ins[k + 1].mnemonic == "xor" and ins[k + 1].op_str.endswith(("esp", "ebp")):
+                    k + 1 < kreg and ins[k + 1].mnemonic == "xor" and (ins[k + 1].op_str.endswith(("esp", "ebp")) or
+                                                               H is None and ins[k + 1].op_str == "dword ptr [ebp - 8], " + i.op_str.split(",")[0]):
                 eh |= {k, k + 1}
+                if ins[k + 1].op_str.startswith("dword ptr [ebp - 8], ") and ins[k + 2].mnemonic == "xor":
+                    k += 1                            # (_except_handler4: the scope table's address xor'd too)
+                    eh.add(k + 1)
                 nx = ins[k + 2]
+                if nx.mnemonic == "mov" and ins[k + 3].mnemonic == "push" and ins[k + 3].op_str == i.op_str.split(",")[0]:
+                    eh.add(k + 3)                     # (/GS: stored in the frame, then pushed)
                 if (nx.mnemonic == "push" or nx.mnemonic == "mov") and nx.op_str.endswith(i.op_str.split(",")[0]):
                     eh.add(k + 2)
+        self.eh_frame(H, node, kreg, eh)
+
+    def eh_frame(self, H, node, kreg, eh):
+        """the rest of find_eh: the registration is node, made by the instructions up to kreg; H its handler's stub"""
+        ins = self.ins
         for k, i in enumerate(ins):                   # unregistration: `mov r, [node]; mov fs:[0], r; pop ecx`
             if k > kreg and i.mnemonic == "mov" and i.op_str.startswith("dword ptr fs:[0], "):
                 r2 = i.op_str.split(", ")[1]
@@ -1373,6 +1537,20 @@ class Lifter:
             if k not in eh and any(o.type == X.X86_OP_MEM and o.mem.segment == X.X86_REG_FS and
                                    (o.mem.disp & 0xFFFFFFFF) == 0 for o in i.operands):
                 raise Unsupported("fs: segment outside the EH frame (TLS?)")
+        if H is None:                                 # SEH: no unwind map (ehlift.py has the scope table)
+            esp = 0
+            for k in range(kreg + 1 if self.prolog else 0):
+                esp = self.stack_effect(ins[k], esp, None)[0]
+            self.seh_esp = esp
+            for k in range(kreg, min(kreg + 40, len(ins))):          # the esp a handler goes on with
+                if ins[k].mnemonic == "mov" and ins[k].op_str == "dword ptr [ebp - 0x18], esp":
+                    eh.add(k)
+                    for q in range(k):
+                        self.seh_esp = self.stack_effect(ins[q], self.seh_esp, None)[0]
+                    break
+            self.eh = dict(node=node, state=node + 8, states=[], ins=eh, tries=[], kind="seh")
+            self.eh_ins = eh
+            return
         hi = self.img.insns(H, 64)
         j = next((q for q in range(len(hi) - 1) if hi[q].mnemonic == "mov" and hi[q].op_str.startswith("eax, 0x")
                   and hi[q + 1].mnemonic == "jmp"), None)
@@ -1386,13 +1564,16 @@ class Lifter:
             cats = []
             for c in range(self.dword(b + 12)):
                 e = self.dword(b + 16) + 16 * c       # HandlerType: adjectives, pType, dispCatchObj, handler
-                cats.append(dict(adj=self.dword(e), type=self.dword(e + 4), disp=self.dword(e + 8),
-                                 handler=self.catch_body(self.dword(e + 12), node + 12)))
+                try:
+                    hb = self.catch_body(self.dword(e + 12), node + 12)
+                except Unsupported:                   # (ehlift.py reads the handler's code; this is a summary)
+                    hb = dict(kind="code", reads=[])
+                cats.append(dict(adj=self.dword(e), type=self.dword(e + 4), disp=self.dword(e + 8), handler=hb))
             tries.append(dict(low=self.dword(b), high=self.dword(b + 4), catch_high=self.dword(b + 8), catches=cats))
-        if tries:                                     # `mov [ebp-0x10], esp`: the esp a catch resumes with
-            for k in range(kreg + 1, min(kreg + 10, len(ins))):
+        if tries and not self.prolog:                 # `mov [ebp-0x10], esp`: the esp a catch resumes with
+            for k in range(kreg - 4, min(kreg + 40, len(ins))):
                 i = ins[k]
-                if i.mnemonic == "mov" and i.op_str.endswith(", esp") and i.operands[0].type == X.X86_OP_MEM:
+                if i.mnemonic == "mov" and i.op_str in ("dword ptr [ebp - 0x10], esp", "dword ptr [ebp - 0x18], esp"):
                     eh.add(k)
                     break
             else:
@@ -1401,7 +1582,11 @@ class Lifter:
         for st in range(maxs):
             to, a = self.dword(um + 8 * st), self.dword(um + 8 * st + 4)
             to = to - (1 << 32) if to & 0x80000000 else to
-            states.append(dict(to=to, **self.funclet(a, node + 12)))
+            try:
+                f_ = self.funclet(a, node + 12)
+            except Unsupported:
+                f_ = dict(kind="code", off=None)
+            states.append(dict(to=to, at=a or None, **f_))
         self.eh = dict(node=node, state=node + 8, states=states, ins=eh, tries=tries)
         self.eh_ins = eh
 
@@ -1517,6 +1702,8 @@ class Lifter:
                 if m == "jmp":
                     at = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == X.X86_OP_IMM else None
                     break
+                if m == "call" and i.operands[0].type == X.X86_OP_IMM and self.sets_ebp(i.operands[0].imm & 0xFFFFFFFF):
+                    break
                 if m == "push":
                     depth = depth + 4 if depth is not None else None
                 elif m == "pop":
@@ -1528,6 +1715,11 @@ class Lifter:
                     depth = depth - p if depth is not None and p is not None else None
         cache[va] = got
         return got
+
+    def sets_ebp(self, va):
+        """Is the function at va one of the runtime's prologs (__SEH_prolog, __EH_prolog), which make the caller's frame?"""
+        import ehtables
+        return ehtables.runtime_prolog(self.img, va) is not None
 
     def cut_out(self):
         """Why the row is no whole function, or None: it starts in the frame of the code before it, or a jump out of it
@@ -1541,7 +1733,7 @@ class Lifter:
         if i:
             return "a piece of a function: the jump at %x goes on in its frame at %x, past the row's end" % (
                 i.address, i.operands[0].imm & 0xFFFFFFFF)
-        if not any(X.X86_REG_EFLAGS in j.regs_access()[1] for j in itertools.takewhile(
+        if not any(j.mnemonic == "test" or X.X86_REG_EFLAGS in j.regs_access()[1] for j in itertools.takewhile(
                 lambda j: j.mnemonic not in CCOF, self.ins)) and self.ins[-1].mnemonic in ("ret", "jmp") and any(
                 j.mnemonic in CCOF for j in self.ins):
             return "a piece of a function: its first branch reads flags set before it"
@@ -1637,6 +1829,22 @@ class Lifter:
                                 self.dword(i.operands[1].imm & 0xFFFFFFFF) == 0xE06D7363 for i in ins)
         return cache[va]
 
+    def no_return(self, k):
+        """Does the call at k, the last of its block, not come back: a throw, or longjmp, exit, abort of the C runtime's
+        DLL (cl leaves out the `add esp` after them: Spore 0086aff0)?"""
+        op = self.ins[k].operands[0]
+        if op.type == X.X86_OP_IMM:
+            return self.throws(op.imm & 0xFFFFFFFF)
+        if op.type != X.X86_OP_MEM or op.mem.base or op.mem.index or op.mem.segment:
+            return False
+        import callees
+        return callees.import_name(self.img, op.mem.disp & 0xFFFFFFFF) in ("longjmp", "exit", "_exit", "abort")
+
+    def never_back(self, va):
+        """Does the function at va throw on every way through it?"""
+        import ehtables
+        return hasattr(self.img, "is_code") and ehtables.no_return(self.img, va)
+
     def import_slot(self, k):
         """The address of the global pointer the call at k goes through (`call [g]`, `mov esi, [g]; ..; call esi`)"""
         op = self.ins[k].operands[0]
@@ -1656,14 +1864,16 @@ class Lifter:
         """The bytes the callee of the call at k pops, where its code or its import says; else None"""
         op = self.ins[k].operands[0]
         if op.type == X.X86_OP_IMM:
-            return self.callee_pop(op.imm & 0xFFFFFFFF)
+            n = self.callee_pop(op.imm & 0xFFFFFFFF)
+            return self.balance.get(k) if n is None else n
         if os.environ.get("L2C_CALLERS", "1") != "1":
             return None
         a = self.import_slot(k)
         if a is None:
-            return None
+            return self.balance.get(k)
         import callees
-        return callees.import_pop(self.img, a)
+        n = callees.import_pop(self.img, a)
+        return self.balance.get(k) if n is None else n
 
     def method_call(self, k):
         """Is the call at k a virtual one (`mov edx, [eax]; mov ecx, eax; call [edx+K]`: the target out of a table the
@@ -1792,10 +2002,13 @@ class Lifter:
     @staticmethod
     def room_push(ins, n):
         """Is the push at n only room: is the dword it makes written over before anything reads it (`push ecx; fstp dword
-        ptr [esp]`, `push ecx; add eax, 40h; fstp dword ptr [esp]`)? In the straight line after it."""
+        ptr [esp]`, `push ecx; add eax, 40h; fstp dword ptr [esp]`)? In the straight line after it.
+        Or for an object built through a pointer to it (`push ecx; mov [ebp-8], esp`)."""
         at = 0                                           # where the dword is, from esp
         for x in ins[n + 1:n + 16]:
             m, o = x.mnemonic, x.op_str
+            if not at and m == "mov" and o.endswith(", esp"):
+                return True
             if m == "push" and "esp" not in o:
                 at += 4
                 continue
@@ -1985,66 +2198,85 @@ class Lifter:
         if va in cache:
             return cache[va]
         cache[va] = (0, False)
-        hi, whole, esp, ebp, at, lost = 0, True, 0, None, {}, False
+        hi, whole, loose = 0, True, False
         ins = self.img.insns(va, limit) if hasattr(self.img, "insns") else []
-        end = va
-        for n, i in enumerate(ins):
-            m = i.mnemonic
-            if m == "int3" or (n and ins[n - 1].mnemonic in ("ret", "jmp") and i.address > end and i.address not in at):
-                break
-            if lost and i.address not in at:
+        idx, seen, todo = {i.address: n for n, i in enumerate(ins)}, set(), [(va, 0, None)]
+        while todo and (whole or todo[-1][2] is not None):       # every path, each with its own depth
+            a, esp, ebp = todo.pop()
+            n = idx.get(a)
+            if n is None:
+                whole = False
                 continue
-            esp, lost = at.get(i.address, esp), False
-            for o in i.operands:
-                if o.type == X.X86_OP_MEM and o.mem.base:
-                    b = self.md.reg_name(o.mem.base)
-                    off = esp + o.mem.disp if b == "esp" else ebp + o.mem.disp if b == "ebp" and ebp is not None else 0
-                    if 4 < off < 0x100 and m == "lea" and not self.is_param(va, off):
-                        hi, whole = max(hi, off - 4), False
-                    elif 4 <= off < 0x100:
-                        hi = max(hi, off + max(0, (o.size + 3 & ~3) - 4 if o.size in (8, 10) and i.mnemonic != "lea" else 0))
-            if m == "push":
-                esp -= 4
-            elif m == "pop":
-                esp += 4
-            elif m in ("sub", "add") and i.op_str.startswith("esp, "):
-                if i.operands[1].type != X.X86_OP_IMM:
-                    whole = False
+            for n in range(n, len(ins)):
+                i = ins[n]
+                m = i.mnemonic
+                if n in seen or m == "int3":
                     break
-                esp += i.operands[1].imm if m == "add" else -i.operands[1].imm
-            elif m == "mov" and i.op_str == "ebp, esp":
-                ebp = esp
-            elif m == "leave" or (m == "mov" and i.op_str == "esp, ebp"):
-                esp = (ebp or 0) + (4 if m == "leave" else 0)
-            elif m == "and" and i.op_str.startswith("esp, "):
-                esp -= 1 << 20                           # (an aligned frame: from here on what esp names is its own)
-            elif m == "call" and n and ins[n - 1].mnemonic == "mov" and ins[n - 1].op_str.startswith("eax, 0x") and \
-                    i.operands[0].type == X.X86_OP_IMM and self.probe_align(i.operands[0].imm & 0xFFFFFFFF):
-                esp -= ins[n - 1].operands[1].imm        # (__chkstk: a frame over a page)
-            elif m == "call":
-                t = i.operands[0]
-                p = self.callee_pop(t.imm & 0xFFFFFFFF) if t.type == X.X86_OP_IMM else None
-                if p is None:
-                    whole = False
-                    lost = ebp is None                   # (esp is not known again before a branch's target)
-                esp += p or 0
-            elif m.startswith("j"):
-                t = i.operands[0]
-                if t.type != X.X86_OP_IMM:
-                    whole = False
+                seen.add(n)
+                for o in i.operands:
+                    if o.type == X.X86_OP_MEM and o.mem.base:
+                        b = self.md.reg_name(o.mem.base)
+                        off = esp + o.mem.disp if b == "esp" else ebp + o.mem.disp if b == "ebp" and ebp is not None else 0
+                        if 4 < off < 0x100 and m == "lea" and not self.is_param(va, off):
+                            hi, loose = max(hi, off - 4), True
+                        elif 4 <= off < 0x100:
+                            hi = max(hi, off + max(0, (o.size + 3 & ~3) - 4 if o.size in (8, 10) and m != "lea" else 0))
+                if m in ("push", "pushfd", "pushal"):
+                    esp -= 32 if m == "pushal" else 4
+                elif m in ("pop", "popfd", "popal"):
+                    esp += 32 if m == "popal" else 4
+                elif m in ("sub", "add") and i.op_str.startswith("esp, "):
+                    if i.operands[1].type != X.X86_OP_IMM:
+                        whole = False
+                        break
+                    esp += i.operands[1].imm if m == "add" else -i.operands[1].imm
+                elif m == "mov" and i.op_str == "ebp, esp" or n == 1 and self.frame_bias(ins):
+                    ebp = esp - (self.frame_bias(ins) or 0 if n == 1 else 0)
+                elif m == "add" and n and self.frame_bias(ins) and re.match(r"ebp, (0x)?[0-9a-f]+$", i.op_str) and ebp is not None:
+                    ebp += i.operands[1].imm
+                elif ebp is not None and m in ("mov", "lea", "movzx", "xor") and i.op_str.startswith("ebp, "):
+                    ebp = None                               # (ebp holds a value of its own from here)
+                elif m == "and" and i.op_str.startswith("esp, "):
+                    esp -= 1 << 20                           # (an aligned frame: from here on what esp names is its own)
+                elif m == "leave" or (m == "mov" and i.op_str == "esp, ebp"):
+                    esp = (ebp or 0) + (4 if m == "leave" else 0)
+                elif m == "call" and n and n < 12 and i.operands[0].type == X.X86_OP_IMM and \
+                        any(x.mnemonic == "mov" and re.match(r"eax, 0x\w+$", x.op_str) for x in ins[max(0, n - 2):n]) and \
+                        self.probe_align(i.operands[0].imm & 0xFFFFFFFF) == 4:
+                    # a frame over a page: the stack probe takes eax bytes off the stack
+                    esp -= next(x for x in reversed(ins[max(0, n - 2):n]) if re.match(r"eax, 0x\w+$", x.op_str)).operands[1].imm
+                elif m == "call":
+                    t = i.operands[0]
+                    if t.type == X.X86_OP_IMM and self.throws(t.imm & 0xFFFFFFFF):
+                        break
+                    p = self.callee_pop(t.imm & 0xFFFFFFFF) if t.type == X.X86_OP_IMM else None
+                    if p is None:
+                        whole = False
+                        if ebp is None:
+                            break
+                    esp += p or 0
+                elif m == "ret":
                     break
-                a = t.imm & 0xFFFFFFFF
-                if va <= a < va + limit:
-                    at.setdefault(a, esp)
-                    end = max(end, a)
-                elif m != "jmp" or i.address - va > 0x100 and 0 < a - i.address < limit:
-                    whole = False                        # (its own code, past what is read here)
-                else:                                    # a tail call reads the arguments it forwards
-                    p = self.callee_reads(a, limit, deep - 1) if deep else (0, False)
-                    hi, whole = max(hi, p[0]), whole and p[1]
-        else:
-            whole = False
-        cache[va] = (hi // 4 * 4, whole)
+                elif m.startswith("j"):
+                    t = i.operands[0]
+                    if t.type != X.X86_OP_IMM:
+                        whole = False
+                        break
+                    a = t.imm & 0xFFFFFFFF
+                    if va <= a < va + limit:
+                        todo.append((a, esp, ebp))
+                    elif m != "jmp" or esp or i.address - va > 0x100 and 0 < a - i.address < limit:
+                        whole = False                        # (its own code, past what is read here: the frame still stands)
+                    else:                                    # a tail call reads the arguments it forwards
+                        p = self.callee_reads(a, limit, deep - 1) if deep else (0, False)
+                        hi, whole = max(hi, p[0]), whole and p[1]
+                    if m == "jmp":
+                        break
+            else:
+                whole = False
+        cache[va] = (hi // 4 * 4, whole and not loose)
+        if loose and whole:                              # `lea eax, [esp+0xC]` of a slot nobody is seen to pass: `...`
+            self._callee_named[va] = hi // 4 * 4         # starts there, and a call may pass nothing for it
         return cache[va]
 
     def is_param(self, va, off):
@@ -2198,7 +2430,7 @@ class Lifter:
             elif o is not None and o.type == X.X86_OP_MEM and o.mem.base and not o.mem.index and \
                     self.md.reg_name(o.mem.base) == "esp" and m not in ("cmp", "test", "fld", "fild"):
                 new.update(range(at + o.mem.disp, at + o.mem.disp + o.size, 4))
-            if at > P:
+            if at >= P > 0:                              # (all taken off: what is pushed from here on is new)
                 break
         return n
 
@@ -2280,15 +2512,85 @@ class Lifter:
                 return True
         return False
 
+    def mem_push(self, k, i, esp, ebp):
+        """With the outgoing arguments as memory (memargs), a push stores to its slot, a pop that is read loads it, and a
+        copy of esp is that slot's address. -> is instruction k one of them (done)"""
+        m, o = i.mnemonic, i.operands
+        if m == "push":
+            if i.op_str == "esp":
+                self.emit(k, "OPASSIGN", [self.frame_name(esp - 4, "1004")], [self.frame_name(esp, "1004")], "s0=&")
+                return True
+            if self.pushes_room(k):
+                return True
+            if i.op_str in ("ecx", "edx") and any(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "call" and
+                                                  d[0] not in self.edx_ret for d in self.reach_defs.get((k, i.op_str), ())):
+                return True                                    # what a call left there: room, a pointer fills it
+            if i.op_str in ("ecx", "edx", "eax"):              # room for a value stored next?
+                for j in self.ins[k + 1:k + 8]:
+                    if j.mnemonic in ("push", "pop", "call", "ret") or j.mnemonic[0] == "j":
+                        break
+                    if re.match(r"\w+ ptr \[esp\]", j.op_str) and j.mnemonic not in ("cmp", "test", "fld", "fild"):
+                        return True
+                    if "esp" in j.op_str and j.mnemonic in ("sub", "add", "lea"):
+                        break
+            v = self.opnd(k, o[0], esp, ebp)
+            self.emit(k, "OPASSIGN", [self.frame_name(esp - 4, "1004")], [v])
+            return True
+        if m == "pop":
+            if o[0].type == X.X86_OP_MEM or self.readers((k, full(self.md.reg_name(o[0].reg)))):
+                self.emit(k, "OPASSIGN", [self.dst(k, o[0], esp, ebp)], [self.frame_name(esp, "1004")])
+            return True
+        if m == "mov" and o[1].type == X.X86_OP_REG and self.md.reg_name(o[1].reg) == "esp" and not self.alloca_tok:
+            t = self.temp() if o[0].type == X.X86_OP_MEM else self.dst(k, o[0], esp, ebp)
+            self.emit(k, "OPASSIGN", [t], [self.frame_name(esp, "1004")], "s0=&")
+            if o[0].type == X.X86_OP_MEM:
+                self.emit(k, "OPASSIGN", [self.opnd(k, o[0], esp, ebp)], [t])
+            return True
+        return False
+
+    def mem_args(self, k, esp):
+        """The dwords the call at k takes, as reads of their slots (memargs): what its `ret N` pops, or what strict_args
+        finds for a callee that pops none."""
+        n = self.pop_of(k)
+        if n == 0 and self.method_call(k):                # (a method pops what it takes)
+            n = None
+        elif not n and self.mem_base > esp:
+            P = self.mem_base - esp
+            n = self.strict_reads(k, self.strict_args(k, esp, self.mem_base), P)
+        op = self.ins[k].operands[0]
+        if op.type == X.X86_OP_IMM and self.pop_of(k) == 0:      # (room taken once and filled again for each call lies
+            va = op.imm & 0xFFFFFFFF                             # in what looks like the frame: 00d1a080)
+            rd, sure = self.callee_reads(va)
+            n = max(n or 0, self._callee_named.get(va, rd if sure else 0))
+        self.out_args = {o: (self.frame_name(o, "1004"), 4) for o in range(esp, esp + (n or 0), 4)}
+        self.out_top = esp + n if n else None
+
     def pushes_room(self, k):
         """`push ecx` (edx) where only a call wrote the register: it leaves nothing there, so the push makes room for an
         argument stored later (`push ecx; mov ecx, [m]; jmp L; .. L: fld x; fstp [esp]`: Spore 00f7caf0)."""
         r = self.ins[k].op_str
+        if r == "ecx" and self.object_room(k):
+            return True
         if self.od_ret or r not in ("ecx", "edx"):
             return False
         ds = self.reach_defs.get((k, r), ())
         return bool(ds) and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "call" and d[0] not in self.edx_ret and
                                 not self.dvrm.get(d[0]) for d in ds)
+
+    def object_room(self, k):
+        """Is the push at k the room of a 4-byte object that a copy constructor builds there (`push ecx; mov ecx, esp;
+        [mov [slot], esp;] push src; call C`), whatever ecx holds?"""
+        for q in range(k + 1, min(k + 5, len(self.ins))):
+            i = self.ins[q]
+            if i.op_str == "ecx, esp" and i.mnemonic == "mov":
+                break
+            if i.mnemonic in ("push", "pop", "call", "ret") or i.mnemonic[0] == "j" or "esp" in self.wr_esp(q):
+                return False
+        else:
+            return False
+        c = next((j for j in range(q + 1, min(q + 6, len(self.ins))) if self.ins[j].mnemonic == "call"), None)
+        return c is not None and self.ins[c].operands[0].type == X.X86_OP_IMM and self.pop_of(c) == 4 and \
+            sum(self.ins[j].mnemonic == "push" for j in range(q + 1, c)) == 1 and self.pushed_object(c, k) == 4
 
     def flush_args(self, k):
         """The pending outgoing arguments as frame variables (`_lN`, their own slots): pushed on one side of a branch,
@@ -2583,7 +2885,8 @@ class Lifter:
                 return None if os.environ.get("L2C_PUSHECX", "1") == "1" and self.callee_ecx(a) and \
                     self.callee_pop(a) else False
             if v and self.callee_ecx(a) is not False and ds and all(
-                    d[0] == "entry" or isinstance(d[0], int) and self.ins[d[0]].mnemonic != "call" for d in ds):
+                    d[0] == "entry" or isinstance(d[0], int) and self.ins[d[0]].mnemonic != "call" and not self.pop_cleans(d[0])
+                    for d in ds):
                 return True
             return None
         a = self.import_slot(k)
@@ -2642,9 +2945,9 @@ class Lifter:
     # ---- the CFG
     def blocks(self):
         addrs = [i.address for i in self.ins]
-        lead = {addrs[0]}
+        lead = {addrs[0]} | self.resumes
         for k, i in enumerate(self.ins):
-            if i.mnemonic.startswith("j") or i.mnemonic == "ret":
+            if i.mnemonic.startswith("j") or i.mnemonic == "ret" or k in self.flow_end:
                 if k + 1 < len(self.ins):
                     lead.add(addrs[k + 1])
                 op = i.operands[0] if i.operands else None
@@ -2654,8 +2957,8 @@ class Lifter:
             lead.update(t for _v, t in sw["cases"])
             if sw["default"] is not None:
                 lead.add(sw["default"])
-        starts = sorted(a for a in lead if a in set(addrs))
         idx = {a: k for k, a in enumerate(addrs)}
+        starts = sorted(a for a in lead if a in idx)
         bl = []
         for n, s in enumerate(starts):
             e = idx[starts[n + 1]] if n + 1 < len(starts) else len(self.ins)
@@ -2666,12 +2969,12 @@ class Lifter:
             last = self.ins[b[-1]]
             m = last.mnemonic
             tgt = last.operands[0].imm if last.operands and last.operands[0].type == X.X86_OP_IMM else None
-            if m == "ret":
+            if m == "ret" or b[-1] in self.flow_end:
                 continue
             if last.address in self.switches:
                 sw = self.switches[last.address]
-                for t in sorted({t for _v, t in sw["cases"]} | {sw["default"]} - {None}):
-                    if t in bstart:
+                for t in sorted({t for _v, t in sw["cases"]} | ({sw["default"]} - {None} if sw["ja"] is None else set())):
+                    if t in bstart:                    # (the default is reached from the range check, not from here)
                         succ[n].append(bstart[t])
                 continue
             if m.startswith("j"):
@@ -2695,7 +2998,16 @@ class Lifter:
         self.fast_ptr = self.fast_pointers()
         if self.fast_ptr:
             self._webs()
-        if os.environ.get("L2C_CALLREGS", "1") != "1" or self.od_ret:
+        if os.environ.get("L2C_CALLREGS", "1") != "1":
+            return
+        if self.od_ret:                                 # /Od: what the callee returns, of the calls whose edx is read
+            import callregs
+            for k, i in enumerate(self.ins):
+                if i.mnemonic == "call" and i.operands[0].type == X.X86_OP_IMM and any(
+                        self.ins[x].mnemonic not in ("call", "ret") for x in self.readers((k, "edx"))) and \
+                        not self.inside(i.operands[0].imm & 0xFFFFFFFF) and \
+                        callregs.returns64(self.img, i.operands[0].imm & 0xFFFFFFFF):
+                    self.edx_ret.add(k)
             return
         for _pass in range(6):
             found = False
@@ -2736,7 +3048,8 @@ class Lifter:
                              not self.dvrm_kind(i.operands[0].imm & 0xFFFFFFFF) and any(
                                  self.ins[x].mnemonic not in ("call", "ret", "push") and not self.is_tailjmp(self.ins[x])
                                  for x in self.readers((k, "ecx"))) and
-                             self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, "ecx")), None)
+                             self.callee_writes(i.operands[0].imm & 0xFFFFFFFF, "ecx") and
+                             not self.never_back(i.operands[0].imm & 0xFFFFFFFF)), None)    # (nothing comes back from vector's _Xlen)
 
     def takes_reg(self, k, r):
         """Is instruction k a call of (or jump to) a function whose own code reads register r before it sets it?"""
@@ -2900,21 +3213,36 @@ class Lifter:
         ends = {bn for bn, b in enumerate(self.bl) if self.ins[b[-1]].mnemonic == "call" and not self.od_ret and
                 self.ins[b[-1]].operands[0].type == X.X86_OP_IMM and
                 self.throws(self.ins[b[-1]].operands[0].imm & 0xFFFFFFFF)}
-        changed = True
-        while changed:
-            changed = False
-            for bn in range(n):
-                inn = dict(IN[0]) if bn == 0 else {}
-                if bn != 0:
-                    for p in preds[bn]:
-                        for r, ds in (OUT[p] or {}).items():
-                            inn.setdefault(r, set()).update(ds)
-                out = {r: set(ds) for r, ds in inn.items()}
-                out.update({r: set(ds) for r, ds in gen[bn].items()})
-                if bn in ends:
-                    out = {}
-                if inn != IN[bn] or out != OUT[bn]:
-                    IN[bn], OUT[bn], changed = inn, out, True
+        # a jump back to the entry brings the registers it reads there changed (a saved one, only pushed there, is not read)
+        first, done = {"eax", "ecx", "edx"}, set()
+        for k in self.bl[0] if preds[0] else ():
+            first |= set(acc[k][0]) - done if self.ins[k].mnemonic != "push" else set()
+            done |= set(acc[k][1])
+        todo, queued = list(range(n)), set(range(n))       # blocks whose way in changed, in address order
+        while todo:
+            bn = heapq.heappop(todo)
+            queued.discard(bn)
+            inn = {r: {("entry", r)} for r in IN[0]} if bn == 0 else {}
+            if bn and self.given and self.ins[self.bl[bn][0]].address in self.resumes:
+                inn = {r: {("undef", r)} for r in IN[0]}          # (no register has a value where a handler goes on)
+            mine = set(inn)
+            for p in preds[bn]:                            # (a set taken over from one way in is shared, not copied)
+                for r, ds in (OUT[p] or {}).items():
+                    if bn or r in first:
+                        if r not in inn:
+                            inn[r] = ds
+                        elif inn[r] is not ds and not ds <= inn[r]:
+                            if r not in mine:
+                                inn[r] = set(inn[r])
+                                mine.add(r)
+                            inn[r] |= ds
+            out = {} if bn in ends else {**inn, **gen[bn]}
+            IN[bn], old, OUT[bn] = inn, OUT[bn], out
+            if out != old:
+                for t in self.succ.get(bn, ()):
+                    if t not in queued:
+                        queued.add(t)
+                        heapq.heappush(todo, t)
         self.block_in = IN
         # walk each block: a use joins every definition reaching it
         self.reach = {}                                    # (insn index, reg) -> web root of the value read
@@ -2948,13 +3276,17 @@ class Lifter:
         names, self.webname = {}, {}
         self.entry_webs = set()
         self.entry_web_regs = {}
+        entries = collections.defaultdict(list)            # web root -> its values from the entry
+        for x in list(parent):
+            if x[0] == "entry":
+                entries[find(x)].append(x)
         seen_ = {d for ds in self.reach_defs.values() for d in ds}
         for key in list(parent):
             root = find(key)
             if root[1] in XMM and isinstance(root[0], int) and root not in seen_ and self.ins[root[0]].mnemonic == "call":
                 continue                                # (a register a call only leaves changed: no variable)
             if root not in names:
-                ent = [x for x in parent if find(x) == root and x[0] == "entry"]
+                ent = entries.get(root, [])
                 if ent and ent[0][1] == "ecx":
                     names[root] = "_this"
                 elif ent and ent[0][1] in ("edx",):
@@ -3586,8 +3918,9 @@ class Lifter:
             if v is None and self.ins[k].mnemonic == "mov":
                 v = self.const_of(k, self.ins[k].operands[1])   # one definition, whatever else the web holds
                 v = v - (1 << 32) if v is not None and v & 0x80000000 else v
-            if v is None:
-                raise Unsupported("EH: a state stored from a non-constant")
+            if v is None:                              # one of several (`try` in both arms of an if, one store)
+                self.lines.append("I %x OPEHSTATE 0 0 | <- %s" % (a, srcs[0]))
+                return
             v = {0xff: -1, 0xffff: -1}.get(v, v) if dsts[0].endswith((":2001", ":2002")) else v
             self.lines.append("I %x OPEHSTATE 0 0 | <- %d:1004" % (a, v))
             return
@@ -3596,15 +3929,13 @@ class Lifter:
             here = [st["kind"] for st in self.eh["states"] if m and st.get("off") == -int(m.group(1))]
             if here and "local" not in here and any(x in ("slot", "delete", "pdelete") for x in here):
                 self.eh_slot_vals.setdefault(-int(m.group(1)), []).append(srcs[0])
-                self.eh_kept.append("I %x OPASSIGN 0 0 | %s <- %s" % (a, dsts[0], srcs[0]) + (" ; " + notes if notes else ""))
-                self.lines.append(self.eh_kept[-1])
+                self.lines.append("I %x OPASSIGN 0 0 | %s <- %s ; %seh=home" % (a, dsts[0], srcs[0], notes and notes + " "))
                 return
             ma = re.match(r"^_a(\d+):", dsts[0])
             if ma and any(st.get("off2") == int(ma.group(1)) or (st["kind"] == "pdelete" and st["off"] == int(
                     ma.group(1)) and srcs[0].startswith("t")) for st in self.eh["states"]):
-                self.eh_kept.append("I %x OPASSIGN 0 0 | %s <- %s" % (a, dsts[0], srcs[0]) + (" ; " + notes if notes else ""))
-                self.lines.append(self.eh_kept[-1])   # the placement address saved for the funclet
-                return
+                self.lines.append("I %x OPASSIGN 0 0 | %s <- %s ; %seh=home" % (a, dsts[0], srcs[0], notes and notes + " "))
+                return                                # the placement address saved for the funclet
         if self.strict and op == "OPASSIGN" and self.dead_top is not None and dsts and srcs:
             m = re.match(r"^_l(\d+):([0-9a-f]+)$", dsts[0])
             if m and -int(m.group(1)) < self.dead_top and "s0=&" not in notes:
@@ -3787,7 +4118,7 @@ class Lifter:
         was read with (M&B 00500ad0, 16 bytes of text in front of an aligned loop)."""
         if self.eh or self.od_ret or os.environ.get("L2C_CUTDATA", "1") != "1":
             return
-        seen, todo = set(), [0]
+        seen, todo = set(), [0] + [n for n, b in enumerate(self.bl) if self.ins[b[0]].address in self.resumes]
         while todo:
             n = todo.pop()
             if n not in seen:
@@ -3796,14 +4127,50 @@ class Lifter:
         dead = [n for n in range(1, len(self.bl)) if n not in seen and set(self.succ.get(n, [])) & seen and
                 n + 1 in seen and self.ins[self.bl[n][-1]].mnemonic not in ("jmp", "ret") and
                 self.ins[self.bl[n - 1][-1]].mnemonic in ("jmp", "ret")]
+        if self.balanced and not self.switches:          # (and a jump nothing reaches behind the epilogue: 00631e50)
+            dead = [n for n in range(1, len(self.bl)) if n not in seen]
         if dead:
             gone = {k for n in dead for k in self.bl[n]}
             self.ins = [i for k, i in enumerate(self.ins) if k not in gone]
             self.blocks()
 
+    def cut_cookie(self):
+        """/GS: `mov r, [G]; xor r, esp; mov [esp+N], r` at the entry and `mov ecx, [esp+N]; ..; xor ecx, esp; call F` before
+        each ret, F being `cmp ecx, [G]; jne ..; ret`. The code generator puts them in around a function with buffers; they
+        are no part of what it does."""
+        ins, gone = self.ins, set()
+        at = next((k for k, i in enumerate(ins[:14]) if k and i.mnemonic == "xor" and i.op_str[3:] in (", esp", ", ebp") and
+                   ins[k - 1].mnemonic == "mov" and ins[k - 1].operands[1].type == X.X86_OP_MEM and
+                   not ins[k - 1].operands[1].mem.base and ins[k - 1].op_str.startswith(i.op_str[:3] + ",")), None)
+        if at is None:
+            return
+        r, frame, g = ins[at].op_str[:3], ins[at].op_str[5:], ins[at - 1].operands[1].mem.disp & 0xFFFFFFFF
+        put = next((k for k in range(at + 1, min(at + 8, len(ins))) if r in ins[k].op_str), None)
+        if put is None or ins[put].mnemonic != "mov" or not re.fullmatch(r"dword ptr \[e[sb]p.*\], " + r, ins[put].op_str):
+            return
+        for k, i in enumerate(ins):
+            if i.mnemonic != "call" or i.operands[0].type != X.X86_OP_IMM:
+                continue
+            f = self.img.insns(i.operands[0].imm & 0xFFFFFFFF, 16)
+            if len(f) < 3 or f[0].mnemonic != "cmp" or not f[0].op_str.startswith("ecx, dword ptr [0x") or \
+                    f[0].operands[1].mem.disp & 0xFFFFFFFF != g or f[1].mnemonic != "jne" or not f[2].mnemonic.endswith("ret"):
+                continue
+            x = next((q for q in range(k - 1, max(k - 8, 0), -1) if ins[q].op_str == "ecx, " + frame), None)
+            m = next((q for q in range((x or 0) - 1, max((x or 0) - 12, 0), -1) if ins[q].op_str.startswith("ecx, ")), None)
+            if x is None or m is None or ins[x].mnemonic != "xor" or ins[m].mnemonic != "mov" or \
+                    not re.fullmatch(r"ecx, dword ptr \[e[sb]p.*\]", ins[m].op_str):
+                return
+            gone |= {k, x, m}
+        if gone:
+            self.cookie = {ins[k].address: ins[k] for k in gone}
+            gone |= {at - 1, at, put}
+            self.ins = [next(self.md.disasm(b"\x90", i.address)) if k in gone else i for k, i in enumerate(ins)]
+            self.blocks()                                     # (a jump to the check still has its place)
+
     def run(self):
         self.blocks()
         self.cut_data()
+        self.cut_cookie()
         self.chkstk = self.find_chkstk()
         import callregs
         self.ret8 = not self.od_ret and callregs.returns64(self.img, self.va)          # edx:eax returned
@@ -3833,6 +4200,10 @@ class Lifter:
         self.find_merges()
         pro = self.prologue()
         self.pro = pro
+        if self.balanced:
+            import callpops
+            self.balance, _why, at_ = callpops.solve(self)
+            self.depth_known = {**self.depth_known, **at_}
         self.find_tls()
         self.divs = self.find_divs()
         self.strlens = self.find_strlens()
@@ -3891,6 +4262,7 @@ class Lifter:
         if self.fn_value and self.cpuid_to and any(i.mnemonic == "ret" and any(
                 d[0] in self.cpuid_to for d in self.reach_defs.get((k, "eax"), ())) for k, i in enumerate(self.ins)):
             self.fn_value = False                       # __cpuid(p, n) stored its results: eax is what it left
+        self.fn_value = self.fn_value or getattr(self, "kind", None) == "filter"
         if self.fn_value and self.keeps_eax():
             self.fn_value = False
         # every ret's eax is only a 16-bit `mov ax, ..`: a short's leftover from storing it (`mov ax, [esp+4];
@@ -3924,26 +4296,27 @@ class Lifter:
                 self.fn_value = False
         if self.ret64:
             self.fn_value = True                       # edx:eax returned as one __int64 (find_i64)
-        esp, ebp = 0, None
-        fbp = None                                     # the frame's ebp (its delta from the entry esp)
+        esp, ebp = self.start
+        fbp = ebp                                      # the frame's ebp (its delta from the entry esp)
         pushes = []
         flags = None                                   # (operand a, operand b) of the last flag-setting instruction
         self.carry = None                              # what CF means now: (a, b, cc), `cmp a, b` -> a <u b
         self.bform = {}                                # name -> ("mask", c) for 0 / -1, ("bool", c) for 0 / 1
         ecx_set = False
-        labels = {self.ins[b[0]].address for n, b in enumerate(self.bl) if n and
-                  any(n in s for s in self.succ.values())}
+        labels = {self.ins[self.bl[n][0]].address for s in self.succ.values() for n in s} | (self.resumes if self.given else set())
         out_at_ = {}                                   # block start -> the arguments pushed before the branch to it
-        depth = {}                                     # block start -> esp delta on entry (propagated along edges)
-        depth[self.ins[0].address] = 0
+        depth = dict(self.depth_known)                 # block start -> esp delta on entry (propagated along edges)
+        guessed, sound = set(), {0}                    # blocks only a later jump reaches; those whose esp is no guess
+        depth[self.ins[0].address] = esp
         phi = self.phi_pushes()
         self.phi = phi
         self.flow_bad = []                             # what contradicts the stack depths / argument counts (lift2il.md)
         pend_at = {}                                   # branch target -> the outgoing arguments on that edge
-        self.fjoin, self.fjoin_t, self.fjoin_bad = {}, {}, []
+        self.fjoin, self.fjoin_t, self.fjoin_bad, self.fsave, self.fread = {}, {}, [], {}, {}
         if os.environ.get("L2C_FLAGJOIN", "1") == "1":
             self.fjoin = self.find_flagjoins()
             self.flow_bad += ["flags joined at %x" % x for x in self.fjoin_bad]
+        mem_at = {}                                    # block -> mem_base there
         args_in = {}                                   # block start -> the pending arguments its code was lifted with
         flags_at = {}                                  # branch target -> the flags (and float compare) on that edge
         self.regions = []                              # strict 3: (bottom, top, alias) of each by-value object's room
@@ -3953,6 +4326,24 @@ class Lifter:
         self.od_region = getattr(self, "od_region", False)   # /Od: by-value objects as locals (run_checked)
         self.dead0 = None                              # the same for the plain walk, inside one block
         self.dead_top = None                           # strict: the top of an uncleaned cdecl call's argument slots
+
+        # blocks nothing reaches (an EH frame's handlers have no edge either: there only a loop's alignment filler counts,
+        # one `lea esp, [esp]` behind a jump): they say nothing of the depth where they run on
+        idle, todo_ = set(), [0] + [n for n, b in enumerate(self.bl) if self.ins[b[0]].address in self.resumes]
+        if self.eh:
+            idle = {n for n, b in enumerate(self.bl) if n and self.ins[self.bl[n - 1][-1]].mnemonic in ("ret", "jmp") and
+                     not any(n in self.succ.get(q, ()) for q in range(len(self.bl))) and all(
+                         self.ins[k].mnemonic == "jmp" or
+                         self.ins[k].mnemonic in ("nop", "lea", "mov") and
+                         re.match(r"^((\w+), (\2|(dword ptr )?\[\2( \+ \w+\*1)?( \+ 0)?\])|)$", self.ins[k].op_str) for k in b)}
+        else:
+            seen_ = set()
+            while todo_:
+                n = todo_.pop()
+                if n not in seen_:
+                    seen_.add(n)
+                    todo_ += self.succ.get(n, [])
+            idle = set(range(len(self.bl))) - seen_
 
         def edge(tgt, e, k_):
             """The stack on the edge to tgt against what another edge (or the fall-through) left there."""
@@ -3967,15 +4358,29 @@ class Lifter:
             a0 = self.ins[b[0]].address
             if bn:
                 pv = self.ins[self.bl[bn - 1][-1]]
-                if pv.mnemonic not in ("ret", "jmp"):
+                ended = self.bl[bn - 1][-1] in self.flow_end
+                thrown = not ended and pv.mnemonic == "call" and a0 in depth and self.no_return(self.bl[bn - 1][-1])
+                if thrown:
+                    self.out_args, self.out_top = {}, None
+                    if a0 in pend_at:
+                        _o, oa_, self.out_top, self.dead_top = pend_at[a0]
+                        self.out_args = dict(oa_)
+                elif bn - 1 in idle and bn not in idle:
+                    self.out_args, self.out_top = {}, None
+                elif pv.mnemonic not in ("ret", "jmp") and not ended:
                     edge(a0, esp, b[0])
                 elif self.strict:                      # nothing falls in here: the arguments of the edge that jumps
                     _o, oa_, self.out_top, self.dead_top = pend_at.get(a0, (None, {}, None, None))
                     self.out_args = dict(oa_)
                 elif a0 in pend_at and pend_at[a0][0] != {o: v[0] for o, v in self.out_args.items()}:
                     self.flow_bad.append("arguments after a jump at %x" % a0)
-            if a0 in self.resumes and a0 not in depth:
-                esp = self.try_esp if self.try_esp is not None else esp
+            if a0 in self.resumes and self.eh and self.eh.get("kind") == "seh":
+                self.lines.append("I %x OPEHRESUME 0 0 | <-" % a0)      # an __except block: at the prolog's esp
+                if not any(bn in s_ for s_ in self.succ.values()):
+                    depth.setdefault(a0, self.seh_esp)
+                    self.out_args, self.out_top, self.dead_top = {}, None, None
+            elif a0 in self.resumes and (not any(bn in s_ for s_ in self.succ.values()) if self.given else a0 not in depth):
+                esp = self.try_esp if self.try_esp is not None and not self.given else esp
                 self.lines.append("I %x OPEHRESUME 0 0 | <-" % a0)
             # an argument pushed before a branch whose two sides each make the call (007106d0): the side the branch
             # jumps to has it too
@@ -3987,6 +4392,8 @@ class Lifter:
                 self.out_args, self.out_top = out_at_[a0]
             if a0 in depth:
                 esp = depth[a0]
+            elif bn and self.ins[self.bl[bn - 1][-1]].mnemonic in ("ret", "jmp"):
+                guessed.add(a0)
             fx_ = self.fpu_enter(bn, a0)
             if a0 in labels:
                 self.lines.append("L %x" % a0)
@@ -4008,6 +4415,7 @@ class Lifter:
                 self.carry = (zero, t_, "b")
                 self.fcmp = self.fmask = None
             args_in[a0] = {o: v[0] for o, v in self.out_args.items()}
+            self.mem_base = mem_at.get(bn, self.mem_base)
             for k in b:
                 if self.part_pend:
                     self.merge_part()
@@ -4022,6 +4430,27 @@ class Lifter:
                     if k not in pro:                       # what ebp is here: the frame's, or a value of its own
                         ebp = fbp if fbp is None or self.frame_ebp(k) else None
                     self.at[k] = (esp, ebp)
+                    if k in self.eh_goto:              # a handler's end: the function goes on there, with its own esp
+                        self.lines.append("I %x OPGOTO 0 0 | <- s0:0 -> ; s0=L%x eh=%s" % (
+                            i.address, self.eh_goto[k], "into" if k in self.eh_into else "resume"))
+                        self.out_args, self.out_top = {}, None
+                        continue
+                    if self.given and k in self.eh_ins and i.op_str.endswith(", esp") and m == "mov" and "fs:" not in i.op_str:
+                        for r_ in self.resumes:        # `mov [ebp-0x10], esp`: the esp a handler goes on with
+                            depth.setdefault(r_, esp)
+                    if self.eh and m == "mov" and i.op_str == "dword ptr [ebp - 0x10], esp" and self.try_esp is None:
+                        self.try_esp = esp                 # (the esp a catch goes back to)
+                    if k - 1 in self.fsave and k != b[0]:
+                        self.save_conds(k - 1, flags)
+                    if k in self.fread:                    # (true: the condition holds)
+                        one, zero, t_ = "1:1004", "0:1004", self.fread[k]
+                        flags = {"e": (t_, one), "ne": (t_, zero), "b": (zero, t_), "l": (zero, t_), "a": (t_, zero),
+                                 "g": (t_, zero), "ae": (t_, one), "ge": (t_, one), "be": (one, t_), "le": (one, t_),
+                                 "s": (zero, t_), "ns": (t_, one)}.get(self.cc_suffix(k), (t_, zero))
+                        self.carry = (zero, t_, "b")
+                        self.fcmp = self.fmask = None
+                        if m in ("jp", "jpe", "jnp", "jpo"):
+                            m = "jne"
                     if k == b[0] or self.dead0 is not None and esp >= self.dead0:
                         self.dead0 = None
                     if self.regions:
@@ -4029,8 +4458,15 @@ class Lifter:
                     if self.strict > 1 and k == b[-1] and self.out_args and m.startswith("j") and \
                             not self.is_tailjmp(i):
                         self.flush_args(k)
+                    if self.memargs:
+                        self.out_args, self.out_top, self.dead_top = {}, None, None
                     if k in pro:
+                        e_ = esp
                         esp, fbp = self.stack_effect(i, esp, fbp)
+                        self.mem_base += esp - e_              # (where the outgoing arguments start: the frame's bottom)
+                        continue
+                    if self.memargs and self.mem_push(k, i, esp, ebp):
+                        esp += {"push": -4, "pop": 4}.get(m, 0)
                         continue
                     if k in self.cdq_at:
                         kind, D, r = self.cdq_at[k]
@@ -4056,7 +4492,16 @@ class Lifter:
                     if k in self.pairs:
                         op, dv, av, bv = self.pairs[k]
                         self.emit(k, op, [self.pair_tok(dv)], [self.pair_tok(av), self.pair_tok(bv)])
-                        flags = self.carry = None
+                        w_ = next((q for q in range(k, b[0] - 1, -1) if self.sets_flags(q)), None)
+                        if w_ is None or w_ == k or w_ in self.pair_pieces or w_ in self.skip:
+                            flags = self.carry = None      # (`sub; sbb; cmp eax, 20; mov [m], ecx; ..; jne`: the cmp's)
+                        s_ = next((q for q in range(b[-1], b[0], -1) if self.sets_flags(q)), None)
+                        if flags is None and self.ins[b[-1]].mnemonic in ("js", "jns") and s_ is not None and s_ <= k and \
+                                self.ins[s_].mnemonic in ("sbb", "adc") and s_ in self.pair_pieces:
+                            half, src = self.temp(), self.temp("1008")   # `if (a - b < 0)`: the difference's sign
+                            self.emit(k, "sar", [src], [self.pair_tok(dv), "32:1004"])
+                            self.emit(k, "OPASSIGN", [half], [src])
+                            flags = Flags(half, "0:1004", "logic")
                         if k in self.split64:          # the halves other code reads (find_i64)
                             tok, kl_, rl_, kh_, rh_, wl, wh = self.split64[k]
                             if wl:
@@ -4211,14 +4656,16 @@ class Lifter:
                             self.div_end = getattr(self, "div_end", {})
                             self.div_end[kend] = "%s:%s" % (self.var_written(kend, dreg), ty)
                         continue
-                    if self.eh and m == "mov" and ops[0].type == X.X86_OP_MEM and ops[1].type == X.X86_OP_IMM:
+                    if self.eh and ops and len(ops) == 2 and ops[0].type == X.X86_OP_MEM and (
+                            m == "mov" and ops[1].type == X.X86_OP_IMM or m == "and" and self.const_of(k, ops[1]) == 0 or
+                            m == "or" and (self.const_of(k, ops[1]) or 0) & 0xFF == 0xFF):
                         mm = ops[0].mem
                         br = self.md.reg_name(mm.base) if mm.base else None
                         fo = esp + mm.disp if br == "esp" else ebp + mm.disp if br == "ebp" and ebp is not None else None
                         if fo == self.eh["state"] and not mm.index:
                             if self.try_esp is None:
                                 self.try_esp = esp
-                            v = ops[1].imm & 0xFFFFFFFF
+                            v = self.const_of(k, ops[1])
                             v = v - (1 << 32) if v & 0x80000000 else v
                             if ops[0].size == 1 and v == 0xff:
                                 v = -1
@@ -4227,9 +4674,15 @@ class Lifter:
                     sw = next((x for x in self.switches.values() if i.address in (x["cmp"], x["ja"], x["movzx"])), None)
                     if sw is not None:                   # the switch's own range check / byte-table load
                         if i.address == sw["ja"]:
+                            if sw["default"] > i.address:     # (registers may be saved between here and the jump)
+                                edge(sw["default"], esp, k)
+                            sw["fpu"] = list(self.fpu)
                             depth.setdefault(sw["default"], esp)
-                        if i.address == (sw["cmp"] or sw["movzx"]):
+                        if i.address in (sw["cmp"], sw["movzx"]) and "idxtok" not in sw and (k, sw["idx"]) in self.reach:
+                            # (/Od compares the variable in memory and loads the register after the jump)
                             sw["idxtok"] = "%s:1004" % self.var_read(k, sw["idx"])
+                            if sw["idxtok"].startswith("_u_"):     # (/Od: loaded after the check)
+                                del sw["idxtok"]
                         continue
                     if i.address in self.switches:
                         sw = self.switches[i.address]
@@ -4240,7 +4693,11 @@ class Lifter:
                         for _v, t in sw["cases"]:
                             depth.setdefault(t, esp)
                         for t in sorted({t for _v, t in sw["cases"]} | {sw["default"]} - {None}):
+                            here = self.fpu
+                            if t == sw["default"] and "fpu" in sw and all(t != x for _v, x in sw["cases"]):
+                                self.fpu = sw["fpu"]
                             self.fpu_branch(t, len(self.lines) - 1)
+                            self.fpu = here
                         continue
                     if m == "push" and k in region_at:         # room for an object, as `sub esp, N` below
                         esp -= 4
@@ -4278,7 +4735,9 @@ class Lifter:
                             continue
                         esp += 4
                     elif m in ("add", "sub") and ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg) == "esp":
-                        if m == "sub" and self.out_top is None:
+                        if m == "sub" and self.memargs:
+                            self.aggregates.add((esp - ops[1].imm, ops[1].imm))
+                        elif m == "sub" and self.out_top is None:
                             self.out_top = esp                 # `sub esp, 8; fstp [esp+4]; movss [esp], x`: arguments
                         esp += (ops[1].imm if m == "add" else -ops[1].imm)
                         if k in region_at:             # room for an object passed by value: its bytes are a local's
@@ -4349,10 +4808,16 @@ class Lifter:
                         self.emit(k, "OPASSIGN", [self.dst(k, ops[0], esp, ebp)], [self.alloca_tok[1]])
                     elif m == "call" and k in self.x87_takes:
                         raise Unsupported("a call that takes x87 values")
-                    elif m == "call" and self.strict < 3 and self.bv_ctor(k, esp):
+                    elif m == "call" and self.strict < 3 and not self.memargs and self.bv_ctor(k, esp):
+                        if self.od_ret and any(d == k for q_ in range(k + 1, min(k + 3, len(self.ins))) for d, *_x in
+                                               self.reach_defs.get((q_, "eax"), ())):      # (/Od keeps what it returned)
+                            self.lines.append("I %x OPASSIGN 0 0 | %s:1004 <- _l%d:1004 ; s0=&" % (
+                                i.address, self.var_written(k, "eax"), -esp - 4))
                         esp += 4                               # the copy constructor popped its source argument
                         continue
                     elif m == "call":
+                        if self.memargs:
+                            self.mem_args(k, esp)
                         top = self.out_top
                         nx_ = None                             # its cleanup: the first `add esp` before the next
                         for q_ in range(k + 1, min(k + 6, len(self.ins))):   # call / push / branch (cl may
@@ -4365,7 +4830,7 @@ class Lifter:
                                 break
                         keep_ = None
                         sret_ = None
-                        if top is not None and nx_ is not None and nx_.mnemonic == "add" and \
+                        if top is not None and nx_ is not None and not self.memargs and nx_.mnemonic == "add" and \
                                 nx_.op_str.startswith("esp, ") and nx_.operands[1].type == X.X86_OP_IMM and \
                                 0 < nx_.operands[1].imm < top - esp and nx_.operands[1].imm % 4 == 0 and \
                                 esp + nx_.operands[1].imm not in self.out_args and \
@@ -4387,7 +4852,7 @@ class Lifter:
                                     keep_ = ({o: v for o, v in self.out_args.items() if o >= a_}, top)
                                     self.out_args = {o: v for o, v in self.out_args.items() if o < a_}
                                     self.out_top = top = a_
-                        if sret_ is None and top is not None and os.environ.get("L2C_SRETPUSH", "1") == "1":
+                        if sret_ is None and top is not None and not self.memargs and os.environ.get("L2C_SRETPUSH", "1") == "1":
                             # `sub esp, 0xc; push esp; mov ecx, p; call F` (no cleanup: F pops the pointer): F returns
                             # 12 bytes by value into the slot above, the argument of the call that follows
                             # (g(*q, p->F()): Spore 0048bdd0)
@@ -4403,7 +4868,7 @@ class Lifter:
                                 keep_ = ({o: v for o, v in self.out_args.items() if o >= a_}, top)
                                 self.out_args = {o: v for o, v in self.out_args.items() if o < a_}
                                 self.out_top = top = a_
-                        if self.strict and sret_ is None and top is not None:
+                        if self.strict and sret_ is None and top is not None and not self.memargs:
                             n_ = self.strict_reads(k, self.strict_args(k, esp, top), top - esp)
                             if n_ < top - esp:                 # the rest waits for a later call
                                 keep_ = ({o: v for o, v in self.out_args.items() if o >= esp + n_}, top)
@@ -4413,7 +4878,7 @@ class Lifter:
                                     self.pop0_calls.add(ops[0].imm & 0xFFFFFFFF)
                             if not keep_ or not keep_[0]:
                                 keep_ = None
-                        elif sret_ is None and top is not None and nx_ is not None and nx_.mnemonic == "add" and \
+                        elif sret_ is None and top is not None and nx_ is not None and not self.memargs and nx_.mnemonic == "add" and \
                                 nx_.op_str.startswith("esp, ") and nx_.operands[1].type == X.X86_OP_IMM and \
                                 0 < nx_.operands[1].imm < top - esp and nx_.operands[1].imm % 4 == 0 and \
                                 esp + nx_.operands[1].imm in self.out_args:
@@ -4584,10 +5049,11 @@ class Lifter:
                         ra_ = self.reg_args(ops[0].imm & 0xFFFFFFFF) if ops[0].type == X.X86_OP_IMM and not self.od_ret else ()
                         ecx_ra_ = 0
                         if ra_:                                # its register arguments first, then ecx's
+                            self.reg_callees[ops[0].imm & 0xFFFFFFFF] = tuple(ra_)
                             if thiscall:
                                 import regcallee
-                                ecx_ra_ = int(bool(regcallee._SRC[ops[0].imm & 0xFFFFFFFF][2]))
-                                args = args if regcallee._SRC[ops[0].imm & 0xFFFFFFFF][2] else args[1:]
+                                ecx_ra_ = int(regcallee.takes_this(self.img, ops[0].imm & 0xFFFFFFFF))
+                                args = args if ecx_ra_ else args[1:]
                                 thiscall = False
                             args = ["%s:1004" % self.var_read(k, r_) for r_ in ra_] + args
                         if not ra_ and ops[0].type == X.X86_OP_IMM and not self.od_ret and not thiscall and not self.eh:
@@ -4663,6 +5129,7 @@ class Lifter:
                             if os.environ.get("L2C_ECXFIRST", "1") == "1" and self.ecx_first(k):
                                 note = (note + " ecxfirst=1").strip()
                         elif args and ((ops[0].type != X.X86_OP_IMM and self.pop_of(k)) or (
+                                pops is None and conv_ is None and ops[0].type != X.X86_OP_IMM and top is not None and esp_after == top > esp) or (
                                 conv_[0] == "pops" if conv_ is not None else ((not self.caller_cleans(k) and not (
                                 tgt.type == X.X86_OP_IMM and self.callee_pop(tgt.imm & 0xFFFFFFFF) == 0) and not (   # (its own `ret` pops nothing)
                                 esp_after == esp and not self.od_ret and self.all_caller_popped(k, 4 * len(args))))
@@ -4753,7 +5220,7 @@ class Lifter:
                             self.value_ret = True
                             self.emit(k, "OPRET", [], [self.fpu[-1]])
                         elif self.fn_value and (self.used_after(None, k=k, reg="eax") or (
-                                not self.od_ret and self.reach_defs.get((k, "eax")) and
+                                (not self.od_ret or getattr(self, "kind", None) == "filter") and self.reach_defs.get((k, "eax")) and
                                 all(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "call"
                                     for d in self.reach_defs[(k, "eax")]))):
                             # (`call f; ret` in a function other paths return a value from: `return f(..);`)
@@ -5392,7 +5859,7 @@ class Lifter:
                         flags = self.locked(k, i, esp, ebp)
                     elif m in EXTRA or m == "movsd":
                         flags = self.extra(k, i, esp, ebp, flags)
-                        if m == "jecxz":
+                        if m in ("jecxz", "jcxz"):
                             depth.setdefault(ops[0].imm, esp)
                             self.fpu_branch(ops[0].imm, len(self.lines) - 2)
                     else:
@@ -5406,16 +5873,30 @@ class Lifter:
                                       re.sub(r"\s+", "_", str(ex))[:80]))
             if self.part_pend:
                 self.merge_part()
+            if self.memargs:
+                self.out_args, self.out_top, self.dead_top = {}, None, None
+            if b[-1] in self.fsave:
+                self.save_conds(b[-1], flags)
             last = self.ins[b[-1]]
             if self.strict > 1 and self.out_args and not last.mnemonic.startswith("j") and last.mnemonic != "ret" and \
                     bn + 1 < len(self.bl):
                 self.flush_args(b[-1])
-            for t_ in self.succ.get(bn, ()):
+            if a0 in self.depth_known:
+                sound.add(bn)
+            if bn in sound:
+                sound.update(t_ for t_ in self.succ.get(bn, ()) if t_ > bn)
+            for t_ in self.succ.get(bn, ()) if bn not in idle else ():
+                mem_at.setdefault(t_, self.mem_base)
                 flags_at.setdefault(self.ins[self.bl[t_][0]].address, (flags, self.carry, self.fmask, self.ftest,
                                                                        getattr(self, "last_comiss", None)))
                 a_ = self.ins[self.bl[t_][0]].address
                 if not (t_ == bn + 1 and last.mnemonic not in ("jmp", "ret") and not (
                         last.operands and last.operands[0].type == X.X86_OP_IMM and last.operands[0].imm == a_)):
+                    if a_ in guessed and bn in sound:
+                        self.depth_late.setdefault(a_, esp)
+                    sw = self.switches.get(last.address)
+                    if sw and sw["ja"] and a_ == sw["default"] and all(t != a_ for _v, t in sw["cases"]):
+                        continue                           # (the range check's edge)
                     if a_ > last.address:
                         edge(a_, esp, b[-1])
                     elif depth.get(a_, esp) != esp:
@@ -5426,7 +5907,7 @@ class Lifter:
                 self.flow_bad.append("esp %d at the ret %x" % (esp, last.address))
             if last.mnemonic == "ret" and self.out_args:
                 self.flow_bad.append("arguments left at the ret %x" % last.address)
-            if last.mnemonic not in ("jmp", "ret") and bn + 1 < len(self.bl):
+            if last.mnemonic not in ("jmp", "ret") and bn + 1 < len(self.bl) and bn not in idle and b[-1] not in self.flow_end:
                 depth.setdefault(self.ins[self.bl[bn + 1][0]].address, esp)
         self.lines += self.fpu_far
         # a bool function (Spore 00936380): every value ret writes al except `return f();` ones, which pass a bool
@@ -5460,17 +5941,16 @@ class Lifter:
 
     def eh_unread(self):
         """What the function stores for an unwind funclet alone (the pointer a `new` gave, the address of a placement)
-        is no statement of its source: those stores go. A slot the function reads as well is a local's (cl gives two that
-        never live together one slot, Spore 0071ac50), and all its stores stay."""
-        if not self.eh_kept:
-            return
-        kept, read = set(self.eh_kept), set()
-        for l in self.lines:
+        is no statement of its source: `eh=home` marks those stores (ehlift.plain leaves them out). A slot the function
+        reads as well is a local's (cl gives two that never live together one slot, Spore 0071ac50): not marked."""
+        kept = {l for l in self.lines if l.endswith("eh=home")}
+        read = set()
+        for l in self.lines if kept else ():
             if l not in kept:
                 for part in l.split(" | ", 1)[-1].split(" <- ")[1:]:
                     read.update(re.findall(r"(?<!\w)_[la]\d+\b", part))
-        gone = {l for l in kept if re.search(r"\| (\w+):", l).group(1) not in read}
-        self.lines = [l for l in self.lines if l not in gone]
+        self.lines = [re.sub(r" ;(.*?) ?eh=home$", lambda m: m[1] and " ;" + m[1], l) if l in kept and re.search(
+            r"\| (\w+):", l)[1] in read else l for l in self.lines]
 
     def name_entry_regs(self):
         """A value the function reads in eax, ebx, esi, edi or ebp before anything wrote the register is an argument of
@@ -5488,7 +5968,8 @@ class Lifter:
         `c ? 1 : 0` is in a register, pushed once). What stands between L and the call, and the return after it, goes
         back to each path that jumps there."""
         L = self.lines
-        q = 0
+        sets = lambda: collections.Counter(m.group(1) for l in L for m in [re.search(r"\| (\w+):\w+ <-", l)] if m)
+        q, n_set = 0, sets()
         while q < len(L):
             if not L[q].startswith("L "):
                 q += 1
@@ -5501,10 +5982,13 @@ class Lifter:
                 r += 1
                 if " OPCALL " in body[-1]:
                     break
-            at = [k for k, l in enumerate(L) if re.search(r"\bs0=%s\b" % lab, l) or (
-                " OPSWITCH " in l and re.search(r"\b%s\b" % lab, l))]
             used = {m.group(1) for l in body if " OPARG " in l for m in [re.search(r"<- (\w+):", l)] if m}
-            cells = {c for c in used & self.arg_cells if sum(bool(re.search(r"\| %s:\w+ <-" % c, l)) for l in L) > 1}
+            if not body or " OPCALL " not in body[-1] or not used & self.arg_cells:
+                q += 1
+                continue
+            at = [k for k, l in enumerate(L) if lab in l and (re.search(r"\bs0=%s\b" % lab, l) or (
+                " OPSWITCH " in l and re.search(r"\b%s\b" % lab, l)))]
+            cells = {c for c in used & self.arg_cells if n_set[c] > 1}
             ok = body and " OPCALL " in body[-1] and cells and 0 < len(at) <= 4 and len(body) <= 40 and \
                 all(" OPGOTO " in L[k] for k in at) and not any(q < k < r for k in at) and \
                 all(self._cell_set(L, k, cells) for k in at)
@@ -5513,7 +5997,8 @@ class Lifter:
                 continue
             rest = L[r:]
             own = {t for l in body for t in re.findall(r"\| (t\d+):", l)}
-            out = {t for t in own if any(re.search(r"\b%s:" % t, l) for k, l in enumerate(L) if not q < k < r)}
+            text = "\n".join(L[:q + 1] + L[r:]) if own else ""
+            out = {t for t in own if t + ":" in text and re.search(r"\b%s:" % t, text)}
             if rest and " OPRET " in rest[0]:
                 tail, after = [rest[0]], []
             elif rest and rest[0].startswith("L "):
@@ -5530,6 +6015,7 @@ class Lifter:
             L[r:r] = after
             del L[q]                                    # (the label: nothing comes to it but the path above)
             q += len(body)
+            n_set = sets()
 
     def _cell_set(self, L, k, cells):
         """Does the straight line before the jump at L[k] set every one of cells (or the run above it, through
@@ -5872,7 +6358,7 @@ class Lifter:
             a = self.out_args.pop(esp, None)
             if a is None or not re.match(r"^(t|-?)\d+:", a[0]) and self.ins[k - 1].mnemonic != "push":     # (memory as
                 #                                                                       it was at the push, not here)
-                raise Unsupported("popfd of a value not pushed in sight")
+                raise Unsupported("inline assembly (popfd of a value not pushed in sight)")
             if not self.out_args:
                 self.out_top = None
             self.lib(k, name, None, [a[0]])
@@ -6107,9 +6593,9 @@ class Lifter:
             if flags is not None and flags is self.last_comiss:
                 self.fcmp = self.fax = flags
             return flags
-        if m == "jecxz":
+        if m in ("jecxz", "jcxz"):
             t = self.temp("9000")
-            self.emit(k, "OPCMP", [t], ["%s:1004" % self.var_read(k, "ecx"), "0:1004"])
+            self.emit(k, "OPCMP", [t], ["%s:%s" % (self.var_read(k, "ecx"), "1004" if m == "jecxz" else "2002"), "0:1004"])
             self.emit(k, "OPBRANCH", [], ["s0:0", t, "->"], "cc=e s0=L%x" % ops[0].imm)
             return flags
         if m == "cwd":
@@ -6193,11 +6679,14 @@ class Lifter:
             self.carry = (b, "0:1004", "ne")
             return Flags(b, "0:1004", "carry")
         if m in ("bsf", "bsr"):
-            if ops[0].size != 4:
-                raise Unsupported("%s of 16 bits" % m)
             x = self.temp()
             self.emit(k, "OPASSIGN", [x], [self.opnd(k, ops[1], esp, ebp)])
             r = full(self.md.reg_name(ops[0].reg))
+            if ops[0].size != 4:                             # (cl's own never; of 0 the register keeps what it has)
+                t = self.temp()
+                self.lib(k, m, t, [x, "%s:1004" % self.var_read(k, r)])
+                self.low16(k, r, t)
+                return Flags(x, "0:1004", "logic")
             old = ["%s:1004" % self.var_read(k, r)] if self.only_for(i, r) else []
             self.lib(k, m, self.dst(k, ops[0], esp, ebp), [x] + old)
             return Flags(x, "0:1004", "logic")
@@ -6555,13 +7044,37 @@ class Lifter:
             n = t
         a = [self.temp(), self.temp(), self.temp()]
         n0 = len(self.lines)
+        over = c and c > 0 and unit == 1 and self.laps(k, c * (4 if "movsd" in (i.mnemonic + " " + i.op_str) else 1))
+        fn = "memcpy" if not over else "movsd" if over > 3 else "movsb"
+        if over:                                           # (__movsd counts dwords)
+            n = "%d:1004" % c
         self.emit(k, "OPARG", [a[0]], ["%s:1004" % self.var_read(k, "edi")])
         self.emit(k, "OPARG", [a[1]], ["%s:1004" % self.var_read(k, "esi")])
         self.emit(k, "OPARG", [a[2]], [n])
-        self.emit(k, "OPCALL", [], ["?__lift_memcpy@@YAXXZ:1004"] + a, "s0=?__lift_memcpy@@YAXXZ")
-        if unit == 1 and len(self.lines) == n0 + 4:
+        self.emit(k, "OPCALL", [], ["?__lift_%s@@YAXXZ:1004" % fn] + a, "s0=?__lift_%s@@YAXXZ" % fn)
+        if unit == 1 and not over and len(self.lines) == n0 + 4:
             self.hoist_copy(n0)
         self.string_end(k, n)
+
+    def laps(self, k, size):
+        """A string copy whose destination starts inside its source, D bytes up: it repeats the first D bytes over the
+        block (`movaps [ebx], xmm0; mov esi, ebx; lea edi, [ebx+16]; rep movsd` clears it), which memcpy does not promise.
+        -> D or 0."""
+        at = []
+        for r in ("esi", "edi"):
+            f = self.frame_addr.get(self.var_read(k, r))
+            d = self.one_def(k, r)
+            i = self.ins[d] if d is not None else None
+            if f is not None:
+                at.append((None, f))
+            elif i is not None and i.mnemonic == "lea" and i.operands[1].mem.base and not i.operands[1].mem.index:
+                at.append((self.var_read(d, self.md.reg_name(i.operands[1].mem.base)), i.operands[1].mem.disp))
+            elif i is not None and i.mnemonic == "mov" and i.operands[1].type == X.X86_OP_REG:
+                at.append((self.var_read(d, self.md.reg_name(i.operands[1].reg)), 0))
+            else:
+                return 0
+        n = at[1][1] - at[0][1]
+        return n if at[0][0] == at[1][0] and 0 < n < size else 0
 
     def copy_root(self, k, r):
         """The value r holds at k, through register copies (`mov eax, ecx`): the first non-copy definition."""
@@ -6742,7 +7255,8 @@ class Lifter:
             if got[0]:
                 self.x87_takes.add(k)
             return got
-        self.x87f = x87flow.depths(eff, succ, ask)
+        self.x87f = x87flow.depths(eff, succ, ask, more=[k for k, i in enumerate(self.ins) if i.address in self.resumes]
+                                   if self.given else ())
         if self.x87f is None or self.x87f.clash and not self.partial:
             if not self.partial:
                 raise Unsupported("the x87 stack does not add up%s" % (
@@ -6780,8 +7294,19 @@ class Lifter:
         i = self.ins[k]
         if i.mnemonic != "sahf" and not (i.mnemonic == "test" and self.status_mask(k) is not None):
             return False
-        ds = self.reach_defs.get((k, "eax"), ())
-        return bool(ds) and all(isinstance(d[0], int) and self.ins[d[0]].mnemonic in ("fnstsw", "fstsw", "lahf") for d in ds)
+        seen, todo = set(), list(self.reach_defs.get((k, "eax"), ()))
+        while todo:
+            d = todo.pop()
+            if d in seen:
+                continue
+            seen.add(d)
+            if not isinstance(d[0], int):
+                return False
+            if self.part_writes(d[0]).get("eax") == (0, 0xFF):
+                todo += self.reach_defs.get((d[0], "eax"), ())       # (`fnstsw ax; mov al, [m]; test ah, 5`: ah is as it was)
+            elif self.ins[d[0]].mnemonic not in ("fnstsw", "fstsw", "lahf"):
+                return False
+        return bool(seen)
 
     def fpu_state(self, bn):
         """The x87 state block bn starts from, as this place leaves it: the stack, then the operands of the compare whose
@@ -6801,6 +7326,8 @@ class Lifter:
         if tgt not in self.bstart:
             return
         st = self.fpu_state(self.bstart[tgt])
+        if self.x87f.d[self.fpu_from] is None and len(st) != (self.x87f.d[self.bl[self.bstart[tgt]][0]] or 0):
+            return                                        # (a jump no path reaches: /Od's `jmp L; jmp L`)
         if tgt not in self.fpu_entry:
             self.fpu_pend.setdefault(tgt, []).append([pos, st])
             return
@@ -6886,7 +7413,7 @@ class Lifter:
         """The x87 state block bn starts with, from every edge into it: a value that is the same on all of them stays what it
         is; one that is not (`if (x > max) x = max;`: st0 is x on one edge, max on the other), or that a jump back
         changes (self.fpu_force), or that no edge known yet brings, is a variable each edge sets."""
-        k = self.bl[bn][0]
+        k = self.fpu_from = self.bl[bn][0]
         prev = self.ins[self.bl[bn - 1][-1]] if bn else None
         fall = self.fpu_state(bn) if prev is not None and prev.mnemonic not in ("ret", "jmp") and not (
             self.x87f.d[self.bl[bn - 1][0]] is None and self.x87f.d[k] is not None) else None
@@ -8899,6 +9426,18 @@ class Lifter:
             else:
                 chains[it["k1"]] = it
                 self.skip.update(it["pieces"] - {it["k1"]})
+        # `sub lo, x; sbb hi, y; js T; jg F; cmp lo, 0; jb T; F:` (a - b >= 0): below 0 is never so, both ways of the jg end
+        # at F, and what it asks of an overflow decides nothing
+        for n in range(len(self.bl) - 3):
+            j1, j2, b3 = ins[self.bl[n][-1]], ins[self.bl[n + 1][0]], self.bl[n + 2]
+            z = ins[b3[-2]] if len(b3) > 1 else None
+            if j1.mnemonic == "js" and len(self.bl[n + 1]) == 1 and j2.mnemonic == "jg" and z is not None and \
+                    ins[b3[-1]].mnemonic == "jb" and tgt(ins[b3[-1]]) == tgt(j1) and tgt(j2) == ins[self.bl[n + 3][0]].address and \
+                    (z.mnemonic == "cmp" and z.operands[1].type == X.X86_OP_IMM and z.operands[1].imm == 0 or
+                     z.mnemonic == "test" and z.operands[0].type == z.operands[1].type == X.X86_OP_REG and
+                     z.operands[0].reg == z.operands[1].reg) and all(ins[q].mnemonic == "mov" for q in b3[:-2]) and \
+                    preds[n + 1] == {n} and preds[n + 2] == {n + 1}:
+                self.skip.update((self.bl[n + 1][0], b3[-1]))
         for k_, d_ in self.dvrm.items():
             self.skip.update(d_["pieces"] - {k_})
             for n_ in "AB":                               # a callee's edx:eax divided: one __int64
@@ -8992,7 +9531,9 @@ class Lifter:
     def pending_below(self, k, top):
         """Bytes of earlier calls' arguments still on the stack below the call at k's (a deferred cdecl cleanup):
         the esp where k's block starts (after the prologue's pushes in it) minus the top of k's outgoing area."""
-        b = self.bl[next(n for n, b_ in enumerate(self.bl) if b_[0] <= k <= b_[-1])]
+        if getattr(self, "_starts", (None,))[0] is not self.bl:
+            self._starts = self.bl, [b_[0] for b_ in self.bl]
+        b = self.bl[bisect.bisect_right(self._starts[1], k) - 1]
         if b[0] not in self.at:
             return None
         base = self.at[b[0]][0]
@@ -9220,8 +9761,9 @@ class Lifter:
             elif i.mnemonic == "call":
                 i = self.ins[j + 1]
                 if self.pop_of(j) or i.mnemonic != "add" or not i.op_str.startswith("esp, "):
-                    return None
-                n += i.operands[1].imm
+                    n = 0
+                else:
+                    n += i.operands[1].imm
                 break
             elif i.mnemonic[0] in "jr" or "esp" in self.wr_esp(j):
                 return None
@@ -9239,7 +9781,9 @@ class Lifter:
             this -= {full(self.md.reg_name(x)) for x in i.regs_access()[1]}
             if i.mnemonic == "call":
                 this -= {"eax", "ecx", "edx"}
-        return n if n >= 4 and n == (top + 3) // 4 * 4 else None
+        if n >= 4 and n == (top + 3) // 4 * 4:
+            return n
+        return 4 if 0 < top <= 4 and any(i.op_str == "ecx, esp" for i in self.ins[q + 1:q + 5]) else None
 
     def sub_is_frame(self, k, flow):
         """`mov eax, [esp+0Ch]; sub esp, 8; test eax, eax; jne`: the frame, though cl merged its release with the last
@@ -9434,13 +9978,21 @@ class Lifter:
                     return False
                 return any(u.mnemonic == "mov" and u.operands[0].type == X.X86_OP_MEM and
                            u.op_str.endswith(", " + reg) for u in self.ins[j + 1:j + 8])
+            def converted(j):                # `call _ftol` whose result no instruction reads: made to be returned
+                i = self.ins[j]
+                return i.mnemonic == "call" and i.operands[0].type == X.X86_OP_IMM and self.is_ftol(i.operands[0].imm & 0xFFFFFFFF) and \
+                    not self.crt_math(i.operands[0].imm & 0xFFFFFFFF) and not any(r == "eax" and self.ins[q].mnemonic != "ret" and any(x[0] == j for x in ds)
+                            for (q, r), ds in self.reach_defs.items())
+            if reg == "eax" and any(x[0] not in ("entry", "undef") and converted(x[0]) for x in defs):
+                return True
             # `fnstsw ax` / `lahf`: a float compare's status word, never a return value (M&B 0048e5d0)
             return any(x[0] not in ("entry", "undef") and self.ins[x[0]].mnemonic not in ("call", "fnstsw", "lahf")
                        and not arg_only(x[0]) and not (self.od_ret and reg == "eax" and not self.od_tail(x[0], k))
                        and not zero_for_stores(x[0]) and x[0] not in self.pair_pieces for x in defs)   # (folded
             #                                                         into an __int64 store: not a return value)
-        root = self.find(d)
-        return any(self.find(v) == root for (kk, rr), v in self.reach.items() if rr == d[1])
+        if self.__dict__.get("_read_of") is not self.reach:
+            self._read_of, self._read_roots = self.reach, {(self.find(v), rr) for (_k, rr), v in self.reach.items()}
+        return (self.find(d), d[1]) in self._read_roots
 
     def pushed_ecx(self, k, flow):
         """`push ebx; push ecx; xor bl, bl; call F; add esp, 4; ..; pop ebx; ret`: the first call's cdecl argument, as no
@@ -9521,6 +10073,75 @@ class Lifter:
                 return False
         return False
 
+    def first_args(self, out):
+        """Of the frame setup `out`, what is room for arguments of a call before the first branch: the callee reads or
+        pops those bytes (`sub esp, 0xc; fstp [esp+8]; ..; call f; add esp, 0xc; ret`: Spore 00624a40; `push ecx; mov
+        ecx, [m]; fstp [esp]; push eax; call f`: 00a03e80; `sub esp, 0x1c; mov ecx, esp; push p; call ctor; push b; push
+        a; call f`, an object by value: 00e2d430)."""
+        if self.od_ret:
+            return set()
+        room, st = set(), []                                    # st: [who made it, bytes, dwords of it written]
+        for k, i in enumerate(self.ins):
+            m = i.mnemonic
+            if m[0] == "j" or m == "ret" or k in self.eh_ins and i.op_str.startswith("esp"):
+                break
+            if m == "push":
+                st.append([k, 4, set()])
+            elif m == "sub" and i.op_str.startswith("esp, "):
+                if i.operands[1].type != X.X86_OP_IMM:
+                    break
+                st.append([k, i.operands[1].imm, set()])
+            elif m == "call" or m == "add" and i.op_str.startswith("esp, "):
+                if self.chkstk and k == self.chkstk[0]:
+                    break
+                n = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == X.X86_OP_IMM else None
+                if m == "add":
+                    if i.operands[1].type != X.X86_OP_IMM:
+                        break
+                    p = i.operands[1].imm
+                elif n is None:
+                    break
+                else:
+                    p = self.callee_pop(n)
+                    rd, sure = self.callee_reads(n)
+                    rd = max(self._callee_named.get(n, rd if sure else 0), p or 0)
+                    at, got, back = 0, set(), 0                   # back: what the caller takes off after a cdecl call
+                    for x in self.ins[k + 1:k + 12] if p == 0 else ():
+                        if x.mnemonic in ("push", "pop", "call", "ret") or x.mnemonic[0] == "j":
+                            break
+                        if x.mnemonic == "add" and x.op_str.startswith("esp, ") and x.operands[1].type == X.X86_OP_IMM:
+                            back = x.operands[1].imm
+                            break
+                    for q, N, w in reversed(st):
+                        if at >= rd or q in out and self.ins[q].mnemonic == "push" and self.ins[q].op_str in CALLEE_SAVED:
+                            break
+                        if q in out:
+                            if not (at + N <= max(rd, back) or N <= 16 and w >= set(range(0, N, 4))):
+                                break
+                            got.add(q)
+                        at += N
+                    if at >= rd:
+                        room |= got
+                    if p is None:
+                        break
+                while p and st:
+                    c = min(p, st[-1][1])
+                    p -= c
+                    st[-1][1] -= c
+                    st[-1][2] = {x - c for x in st[-1][2] if x >= c}
+                    if not st[-1][1]:
+                        st.pop()
+                if p:
+                    break
+            elif i.operands and i.operands[0].type == X.X86_OP_REG and self.md.reg_name(i.operands[0].reg) == "esp" and \
+                    m != "and" or m in ("pop", "pushal", "leave"):
+                break
+            elif i.operands and i.operands[0].type == X.X86_OP_MEM and i.operands[0].mem.base and st and \
+                    self.md.reg_name(i.operands[0].mem.base) == "esp" and not i.operands[0].mem.index and m[0] in "mf":
+                x = i.operands[0].mem.disp
+                st[-1][2] |= {x + q for q in range(0, i.operands[0].size, 4) if x + q < st[-1][1]}
+        return room
+
     def prologue(self):
         """Indices of the frame setup and the callee-saved pushes / pops around it (they leave no tuples)."""
         out = set()
@@ -9529,7 +10150,7 @@ class Lifter:
         # edi`), and an aligned frame has `and esp, -8` (M&B 00403b40), so the setup is not one leading run.
         ck = self.chkstk[0] if self.chkstk else -1      # the stack probe is frame setup, not the first call
         if self.chkstk:
-            out |= {ck - 1, ck}
+            out |= {self.chkstk[2], ck}
         first_flow = next((k for k, i in enumerate(self.ins) if (i.mnemonic == "call" and k != ck) or i.mnemonic.startswith("j")
                            or i.mnemonic == "ret"), len(self.ins))
         restored = set()                            # registers an epilogue pops before a ret
@@ -9543,6 +10164,9 @@ class Lifter:
                         restored.add("ebp")
                     j -= 1
         out |= self.eh_ins
+        if self.prolog:                             # (written out: these are the frame, whatever the epilogue does)
+            made = set(self.prolog["made"])
+            out |= {k for k, i in enumerate(self.ins) if i.address in made}
         # `add esp, N` in an epilogue (before a ret, among the pops): a `sub esp, N` before the first call or branch
         # is the frame, wherever cl scheduled it (`mov ecx, [ecx]; sub esp, 0x200`: M&B 0049ccc0)
         frame_adds = set()
@@ -9559,15 +10183,16 @@ class Lifter:
                             # after `sub esp, 0xc`: Spore 00a681e0)
                             frame_adds.add(hex(o_.imm - 0xc))
                     j -= 1
-        lead, aligned = True, False
+        lead, aligned, again = True, False, False      # again: ebp is saved, or a value of its own, past `and esp`
         saved, written = set(), set()
         for k, i in enumerate(self.ins[:first_flow]):
             m, o = i.mnemonic, i.op_str
             if k in self.eh_ins:
                 continue
             if m == "push" and o in CALLEE_SAVED and o in restored and (
-                    (o not in saved and o not in written) or (o == "ebp" and aligned)):   # an aligned frame saves
+                    (o not in saved and o not in written) or (o == "ebp" and aligned and not again)):   # an aligned frame saves
                 #                                                                         ebp again after `and esp`
+                again = again or o == "ebp" and aligned
                 saved.add(o)
                 out.add(k)                          # saved here (once, before any write), restored before the ret
                 continue
@@ -9584,6 +10209,7 @@ class Lifter:
                     continue
             if i.operands and i.operands[0].type == X.X86_OP_REG and m not in ("push", "cmp", "test"):
                 written.add(full(self.md.reg_name(i.operands[0].reg)))
+                again = again or aligned and full(self.md.reg_name(i.operands[0].reg)) == "ebp"
             if m == "push" and o == "ecx" and not lead and self.room_ecx(k) and not self.entry_room(k):
                 out.add(k)
             elif m == "push" and o == "ecx" and lead and k + 2 < len(self.ins) and \
@@ -9614,7 +10240,7 @@ class Lifter:
                 # `push ecx` at entry: a local slot reserved, not an argument. (`push eax; call f` at the entry is
                 # f's argument, eax a register parameter of a custom convention: Spore 008e2580)
                 out.add(k)
-            elif m == "mov" and o == "ebp, esp":
+            elif m == "mov" and o == "ebp, esp" or k == 1 and self.bias or m == "lea" and self.biased(i):
                 out.add(k)
             elif m == "sub" and o.startswith("esp, ") and (lead or any(
                     self.ins[q].mnemonic == "push" for q in range(k + 1, first_flow)) or o[5:] in frame_adds or
@@ -9633,6 +10259,7 @@ class Lifter:
                 out.add(k)                          # an aligned frame: offsets stay relative to the aligned esp
             else:
                 lead = False
+        out -= self.first_args(out)
         # a shrink-wrapped save: cl pushes a callee-saved register only on the path that needs it (`jp L; ...;
         # ret; L: push esi`). A push past the first branch of a register still holding the caller's value, popped
         # before a ret, is a save, not an argument
@@ -9657,7 +10284,7 @@ class Lifter:
         # the `push ecx` slots the entry reserved come back as `pop ecx` in an esp frame's epilogue (not a cleanup)
         nslots = sum(1 for q in out if q < first_flow and self.ins[q].mnemonic == "push" and
                      self.ins[q].op_str in ("ecx", "eax", "edx"))
-        ebpf = any(self.ins[q].op_str == "ebp, esp" for q in out)
+        ebpf = any(self.ins[q].op_str == "ebp, esp" or self.biased(self.ins[q]) for q in out)
         # an aligned frame that keeps its arguments' address in ebx (cl 14.00 on, 16-byte vectors): `push ebx; mov ebx,
         # esp; sub esp, 8; and esp, -16; add esp, 4; push ebp; mov ebp, [ebx+4]; mov [esp+4], ebp` (the return address
         # copied for a debugger's stack walk); `mov ebp, esp` .. `mov esp, ebp; pop ebp; mov esp, ebx; pop ebx; ret`
@@ -9677,9 +10304,13 @@ class Lifter:
                 out.add(j)                          # `pop edi; pop esi; pop ecx; ret`: the slot (Spore 00c8f470)
                 slots -= 1
                 j -= 1
-            while j >= 0 and (j in self.eh_ins or (self.ins[j].mnemonic == "pop" and self.ins[j].op_str in CALLEE_SAVED) or
+            while j >= 0 and (j in self.eh_ins or self.bias and self.unbias(j) or (self.ins[j].mnemonic == "pop" and self.ins[j].op_str in CALLEE_SAVED) or
                               self.ins[j].op_str in ("esp, ebp",) or ebxf and self.ins[j].op_str == "esp, ebx" or self.ins[j].mnemonic == "leave" or
                               (self.ins[j].mnemonic == "add" and self.ins[j].op_str.startswith("esp, "))):
+                if self.bias and self.unbias(j):
+                    out.add(j)
+                    j -= 1
+                    continue
                 if self.ins[j].mnemonic == "add" and j not in self.eh_ins and (movesp or added):
                     break                           # `add esp, N; mov esp, ebp` (/Od) and `add esp, N; pop edi; ..;
                     #                                 add esp, M; ret`: the frame has one teardown, the earlier add
@@ -9689,6 +10320,12 @@ class Lifter:
                 out.add(j)
                 j -= 1
         return out
+
+    def unbias(self, j):
+        """the end of a frame_bias frame: `add ebp, N`, or `lea esp, [ebp - M]` in front of the pops"""
+        i = self.ins[j]
+        return i.mnemonic == "add" and i.op_str in ("ebp, %d" % self.bias, "ebp, %s" % hex(self.bias)) or \
+            i.mnemonic == "lea" and i.op_str.startswith("esp, [ebp - ")
 
     def pops_other(self, k, q):
         """Does the pop at q take a later push than the one at k (`push esi; push 6; ..; pop esi`: esi = 6)? Only told
@@ -9735,10 +10372,16 @@ class Lifter:
         register; a `pop ebp` gives the frame's back)."""
         ds = self.reach_defs.get((k, "ebp"), ())
         own = [d for d in ds if isinstance(d[0], int) and self.ins[d[0]].mnemonic != "pop" and
-               self.ins[d[0]].op_str != "ebp, esp"]
+               self.ins[d[0]].op_str != "ebp, esp" and not (d[0] in self.pro and self.bias) and not self.biased(self.ins[d[0]])]
         if own and len(own) != len(ds):
             raise Unsupported("ebp is the frame's on one path only")
         return not own
+
+    def biased(self, i):
+        """`push ebp; lea ebp, [esp - N]; sub esp, M`: a frame with ebp inside the locals (their displacements are short).
+        Where an exception goes on, ebp is all there is: it has to be read as the frame's, not as a pointer into it."""
+        return self.given and i.mnemonic == "lea" and re.match(r"ebp, \[esp - ", i.op_str) is not None and \
+            i.address <= self.ins[2].address
 
     def stack_effect(self, i, esp, ebp):
         m, o = i.mnemonic, i.op_str
@@ -9750,6 +10393,10 @@ class Lifter:
             return esp + 4, ebp
         if m == "mov" and o == "ebp, esp":
             return esp, esp
+        if self.bias and i.address == self.ins[1].address:
+            return esp, esp - self.bias
+        if m == "lea" and self.biased(i):
+            return esp, esp + i.operands[1].mem.disp
         if m == "sub" and o.startswith("esp, "):
             return esp - i.operands[1].imm, ebp
         if m == "add" and o.startswith("esp, "):
@@ -9757,37 +10404,116 @@ class Lifter:
         return esp, ebp                             # `and esp, -8`: no change to the offsets
 
 
+# instructions cl writes neither by itself nor for an intrinsic
+ASM = {"pushal", "popal", "pushaw", "popaw", "cld", "std", "lcall", "ljmp", "fnclex", "fnsave", "frstor", "fnstenv", "fldenv",
+       "popfd", "enter", "iretd", "retf", "fxsave", "fxrstor"}
+
+
+def assembly(img, va, size):
+    """What in the code at va shows that no C compiler wrote it (a runtime function in assembly, an __asm block), or None"""
+    try:
+        import x87flow
+        lf = Lifter(img, va, size, partial=True)
+        takes = x87flow.signature(img, va)[0]
+    except Exception:
+        return None
+    end = lf.ins[-1].address + lf.ins[-1].size
+    for k, i in enumerate(lf.ins):
+        m = i.mnemonic
+        if m in ASM:
+            return "%s at %x" % (m, i.address)
+        t = i.operands[0].imm & 0xFFFFFFFF if i.operands and i.operands[0].type == X.X86_OP_IMM else None
+        if m[0] == "j" and m != "jmp" and t is not None and not va <= t < end:
+            return "a conditional jump to another function at %x" % i.address
+        if m == "call" and t == i.address + i.size:
+            return "a call of the next instruction, for its own address, at %x" % i.address
+        if m == "xchg" and "esp" in i.op_str:
+            return "xchg with esp at %x" % i.address
+    return "it takes values from its caller on the x87 stack, which no calling convention does" if takes else None
+
+
 LIFT = 1000                       # textmemo.work: a lift, per instruction
 
 
 def run_checked(img, va, size, mask=None, partial=False, od=False):
-    """(a Lifter after run(), its IL). The plain walk, unless what it assumed of the stack contradicts itself
-    (flow_bad: two depths at one join, a return with bytes left, a callee that pops another count, an argument slot
-    nothing wrote): then the stricter walks, the first that agrees with itself."""
-    region = False
+    """checked_whole, or why not: its reason, in front of it what shows that the code is hand-written assembly. An
+    IL whose stack contradicts itself is wrong somewhere: refused (L2C_FLOWBAD=1 gives it anyway)."""
+    try:
+        got = checked_whole(img, va, size, mask, partial, od)
+        bad = [x for q in [got[0]] + getattr(got[0], "parts", []) for x in q.flow_bad]
+        if bad and not partial and os.environ.get("L2C_FLOWBAD") != "1":
+            raise Unsupported("the stack does not add up (%s)" % bad[0] if "flags" not in bad[0]
+                              else bad[0])
+        return got
+    except Unsupported as ex:
+        why = None if partial or str(ex).startswith(("EH", "part of", "a piece", "hand-written")) else assembly(img, va, size)
+        if why:
+            raise Unsupported("hand-written assembly (%s): %s" % (why, ex))
+        raise
 
-    def walk1(strict, rv, force):
-        lf = Lifter(img, va, size, mask, partial=partial)
+
+def checked_whole(img, va, size, mask=None, partial=False, od=False):
+    """(a Lifter after run(), its IL) for the function at va: all of it, also where the list's size ends it early, with
+    its exception handlers (ehlift.py). A row that is a part of another function raises ehlift.PartOf."""
+    import ehlift, ehtables
+    if partial or os.environ.get("L2C_EHLIFT", "1") != "1" or not hasattr(img, "is_code"):
+        return checked(lambda: Lifter(img, va, size, mask, partial=partial), od, partial)
+    if va in ehtables.index(img) or not ehtables.called(img, va) and ehtables.in_frame(img, va):
+        p = ehtables.part_of(img, va)
+        if p is not None and p != va:
+            raise ehlift.PartOf(p)
+    try:
+        return ehlift.run(img, va, size, mask, partial, od)
+    except Unsupported as ex:
+        if "a piece of a function" not in str(ex):
+            raise
+        p = ehtables.part_of(img, va)
+        if p is None or p == va:
+            raise
+        raise ehlift.PartOf(p)
+
+
+def checked(make, od=False, partial=False, values=True):
+    """(a Lifter after run(), its IL), the Lifter from make(). The plain walk, unless what it assumed of the stack
+    contradicts itself (flow_bad: two depths at one join, a return with bytes left, a callee that pops another count, an
+    argument slot nothing wrote): then the stricter walks, the first that agrees with itself."""
+    region = balanced = memargs = False
+    callees = {n: {} for n in Lifter.OF_CALLEES}
+
+    def walk1(strict, rv, force, late={}):
+        lf = make()
+        lf.__dict__.update(callees)             # (what one walk read of the callees holds for the next)
         lf.od_ret, lf.strict, lf.fpu_force = od, strict, force
-        lf.od_region = region
+        lf.od_region, lf.balanced, lf.memargs = region, balanced, memargs
         if rv:
             lf.returns_value = True
+        lf.depth_known = dict(late)
         il = lf.run()
         textmemo.work(LIFT * len(lf.ins))
+        if lf.depth_late and any(late.get(a) != e for a, e in lf.depth_late.items()):
+            return walk1(strict, rv, force, {**late, **lf.depth_late})
         if lf.fpu_back:                         # an x87 value a jump back changes (fpu_branch): again, a variable
             more = {a: {**force.get(a, {}), **{j: F8 if F8 in (t, force.get(a, {}).get(j)) else t for j, t in s_.items()}}
                     for a, s_ in lf.fpu_back.items()}
             if all(force.get(a) == s_ for a, s_ in more.items()):
                 raise Unsupported("x87 values on a jump back")
-            return walk1(strict, rv, {**force, **more})
+            return walk1(strict, rv, {**force, **more}, late)
         if not od and not partial and lf.lost_alias(il):
             raise Unsupported("an argument slot filled through a copy of esp")
         return lf, il
 
     def walk(strict):
         lf, il = walk1(strict, False, {})
-        if not od and lf.returns_object():
+        if not od and values and lf.returns_object():
             lf, il = walk1(strict, True, {})
+        for l in [l for l in il if l.endswith(" <- _u_esp:1004")] if isinstance(il, list) else ():
+            n = re.search(r"\| (_l\d+):1004 <-", l)      # (`mov [esp+0x14], esp`: where the object pushed is; nobody reads it)
+            if n and not any(re.search(r"(<-.*[\s\[]|\[)%s:" % n.group(1), x) for x in il):
+                il.remove(l)
+        for l in il if isinstance(il, list) else il.split("\n"):
+            if "_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l):    # (esp's own value, or a read the webs do not know)
+                lf.flow_bad.append("%s's value at %s" % (l.split("_u_")[1][:3], l.split()[1]))
+                break
         return lf, il
     err = None
     try:
@@ -9798,18 +10524,24 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if od and not partial and "of another shape" in str(ex) and os.environ.get("L2C_ODREGION", "1") == "1":
             region = True
             return walk(0)
-        why = None if od or partial else Lifter(img, va, size, mask, partial=True).cut_out()
+        if od or partial or not values:
+            why = None
+        else:
+            q = make()
+            why = Lifter(q.img, q.va, q.size, q.mask, partial=True).cut_out()
         if why:                                 # (what stopped the walk follows from that)
             raise Unsupported(why)
         if "argument slot" not in str(ex):
             raise
         best, err = None, ex
-    if od or partial or os.environ.get("L2C_STRICT", "1") != "1":
+    if partial or os.environ.get("L2C_STRICT", "1") != "1":
         if best is None:
             raise err
         return best
     short = []
-    for strict in (1, 2, 3):
+    for strict in (1, 2, 3, 11, 12, 13, 21):
+        # after the plain ones: with what the stack's balance says of unknown callees; last the arguments as memory
+        balanced, memargs, strict = strict > 10, strict > 20, strict % 10
         try:
             got = walk(strict)
         except Unsupported as ex:
