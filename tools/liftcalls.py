@@ -582,21 +582,13 @@ def build(names, d):
     return img, path, where
 
 
-def _own_sweep(img):
-    """what the image's callers say of each function (callees.py, callers.py), without their files in work/corpus: the
-    image is a temporary one"""
-    import callees, callers
-    img._callers = {k: dict(s) for k, s in callers.sweep(img).items()}
-    img._callees = {k: (s.fresh, s.used, s.stale, dict(s.clean)) for k, s in callees.sweep(img).items()}
-
-
 def _init(corp):
     global E
     os.environ["CORPUS"] = corp
     import ilexport as E
     E.CORPUS = corp
     E.init("15.00")
-    _own_sweep(E.img)
+    E.own_sweep(E.img)
 
 
 def _lift(va):
@@ -906,7 +898,8 @@ def _unit(job):
     import corpus, il2c_lift, w8_emit
     if _IMG[0] is None:
         _IMG[0] = w8_emit.Image(img)
-        _own_sweep(_IMG[0])
+        import ilexport
+        ilexport.own_sweep(_IMG[0])
     try:
         t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
         return row["sym"], t, OWN if _own(_IMG[0], lf) else None

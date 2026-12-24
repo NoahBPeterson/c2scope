@@ -5,12 +5,19 @@ import sys,os,json,re
 os.environ['MSVC_REMOTE']='0'; sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
 from concurrent.futures import ProcessPoolExecutor
 CORPUS=os.environ.get('CORPUS','work/corpus/spore_hand.jsonl')
+def own_sweep(img):
+    """What the image's callers say of each function (callees.py, callers.py), without their files in work/corpus: for a
+    temporary image (the tests'; EXPORT_TEMP=1)."""
+    import callees,callers
+    img._callers={k:dict(s) for k,s in callers.sweep(img).items()}
+    img._callees={k:(s.fresh,s.used,s.stale,dict(s.clean)) for k,s in callees.sweep(img).items()}
 def init(build):
     global cm,w8_emit,lift2il,c,img,rows,X
     os.environ['C2_BUILD']=build
     import corpus as cm, w8_emit, lift2il
     from capstone import x86 as X
     c=cm.Corpus(CORPUS); img=w8_emit.Image(c.head['image']); rows={r['va']:r for r in c.rows}
+    if os.environ.get('EXPORT_TEMP')=='1': own_sweep(img)
 _C={}
 def callee(t,depth=0):
     """(bytes its ret pops or None, it may write ecx, edx, eax)"""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""liftforms.py: does the lifter know every x86 / x87 / SSE instruction cl can write? One tiny function per form.
+"""liftforms.py: does the lifter know every x86 / x87 / MMX / SSE / SSE2 instruction cl can write? One tiny function per form.
 
   liftforms.py run [--only REGEX] [--jobs N] [--all] [--keep DIR]
                                  build the functions (c2's own inline assembler), lift each (lift2il.py) and run the
@@ -13,8 +13,8 @@ A form is an instruction with the kinds of its operands (r8 r8h r16 r32 m8..m128
 instruction that sets flags is also tried with every condition cl reads after it, as a jump and as a setcc.
 
 The cases are single instructions between plain loads and stores, so they test what the lifter knows about each
-instruction and nothing else: calling conventions, x87 values across jumps and calls, and the shapes cl makes of
-several instructions are other tests' work. A right case is right for the values tried (it is a test, not a proof).
+instruction and nothing else: calling conventions (liftcalls.py), x87 values across jumps and calls (liftx87.py) and the
+shapes cl makes of several instructions are other tests' work. A right case is right for the values tried (it is a test, not a proof).
 
 Needs cl and link (VC/Bin of the default build) and a Python with unicorn (`uv sync --extra liftcheck`, or
 LIFTCHECK_PYTHON=/path/to/python).
@@ -644,7 +644,7 @@ def run(names, jobs, d):
     vas, ex, res = (os.path.join(d, x) for x in ("vas.txt", "export.jsonl", "result.jsonl"))
     open(vas, "w").write("\n".join(name))
     subprocess.run([sys.executable, os.path.join(HERE, "ilexport.py"), vas, ex, str(jobs)], check=True,
-                   env=dict(os.environ, CORPUS=corp))
+                   env=dict(os.environ, CORPUS=corp, EXPORT_TEMP="1"))
     subprocess.run([py, os.path.join(HERE, "ilcheck.py"), ex, res, str(jobs)], check=True, stdout=subprocess.DEVNULL,
                    env=dict(os.environ, ILCHECK_IMAGE=img))
     out = {}
@@ -736,7 +736,9 @@ def _unit(job):
     img, row = job
     import corpus, il2c_lift, w8_emit
     if _IMG[0] is None:
+        import ilexport
         _IMG[0] = w8_emit.Image(img)
+        ilexport.own_sweep(_IMG[0])
     try:
         t, _ = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
         return row["sym"], t, None

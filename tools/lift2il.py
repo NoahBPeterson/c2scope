@@ -9049,7 +9049,7 @@ class Lifter:
         local's slot? It is when the dword is stored before the call and f takes exactly one: its `ret 4` pops it, or f
         reads it and the four bytes are given back right after the call."""
         stored = False
-        for q in range(k + 1, min(k + 9, len(self.ins))):
+        for q in range(k + 1, min(k + 40, len(self.ins))):
             i = self.ins[q]
             if i.mnemonic == "call":
                 t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == X.X86_OP_IMM else None
@@ -9127,7 +9127,7 @@ class Lifter:
                     continue
             if i.operands and i.operands[0].type == X.X86_OP_REG and m not in ("push", "cmp", "test"):
                 written.add(full(self.md.reg_name(i.operands[0].reg)))
-            if m == "push" and o == "ecx" and not lead and self.room_ecx(k):
+            if m == "push" and o == "ecx" and not lead and self.room_ecx(k) and not self.entry_room(k):
                 out.add(k)
             elif m == "push" and o == "ecx" and lead and k + 2 < len(self.ins) and \
                     any(self.ins[q].mnemonic == "sub" and self.ins[q].op_str.startswith("esp, ") for q in out) and \
@@ -9345,11 +9345,13 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
         if best is None:
             raise err
         return best
+    short = []
     for strict in (1, 2, 3):
         try:
             got = walk(strict)
         except Unsupported as ex:
             continue
+        short.append(next((x for x in got[0].flow_bad if x.endswith(", 0 written")), None))
         if not got[0].flow_bad:
             return got
         if best is not None and len(got[0].flow_bad) < len(best[0].flow_bad):
@@ -9358,9 +9360,8 @@ def run_checked(img, va, size, mask=None, partial=False, od=False):
             err = Unsupported("the stack does not add up (%s)" % got[0].flow_bad[0])
     if best is None:
         raise err
-    short = next((x for x in best[0].flow_bad if x.endswith(", 0 written")), None)
-    if short:                                   # a callee pops arguments the IL does not have at all: wrong for certain
-        raise Unsupported("the stack does not add up (%s)" % short)
+    if short and all(short):                    # a callee pops arguments no walk finds: wrong for certain
+        raise Unsupported("the stack does not add up (%s)" % short[0])
     return best
 
 
