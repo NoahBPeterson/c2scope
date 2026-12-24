@@ -179,6 +179,11 @@ class Lifter:
         self.switches = {}                 # jmp address -> dict(idx=reg, cases=[(value, target)], default, skip)
         self.find_switches()
         self.cut_tail()
+        e = self.ins[-1]
+        if e.mnemonic not in ("ret", "jmp", "call", "int3", "ud2", "hlt", "nop", "leave") and e.address + e.size < va + size and \
+                e.mnemonic[0] != "j" and not img.insns(e.address + e.size, min(15, va + size - e.address - e.size)):
+            # the code runs into bytes that do not decode (`lock mov cr0, eax`, __writecr8): the rest is not seen
+            raise Unsupported("an instruction the disassembler does not know at %x" % (e.address + e.size))
         # (behind cut_tail: the bytes of a jump table can read as such a jump, 006286a0)
         if late and any(i.mnemonic.startswith("j") and i.operands and i.operands[0].type == X.X86_OP_IMM and
                (i.operands[0].imm & 0xFFFFFFFF) == va for i in self.ins):
@@ -2964,6 +2969,9 @@ class Lifter:
                                  any(d[0] in self.pair_pieces for d in self.reach_defs[(k, "eax")])
                                  for k, i in enumerate(self.ins)):
             self.fn_value = False
+        if self.fn_value and self.cpuid_to and any(i.mnemonic == "ret" and any(
+                d[0] in self.cpuid_to for d in self.reach_defs.get((k, "eax"), ())) for k, i in enumerate(self.ins)):
+            self.fn_value = False                       # __cpuid(p, n) stored its results: eax is what it left
         # every ret's eax is only a 16-bit `mov ax, ..`: a short's leftover from storing it (`mov ax, [esp+4];
         # mov [ecx+0x44], ax; ret 4`, Scarface xb 0018f800 `m_Field44 = (unsigned short)a1;`). As an int return
         # cl widens it (movzx); a void function leaves ax as it is

@@ -6864,9 +6864,10 @@ __forceinline float SseSaturate(float x, float hi) { return SseMin(SseMaxZero(x)
 __forceinline float SseClamp01(float x) { return SseMin(SseMaxZero(x), 1.0f); }
 __forceinline int SseRoundToInt(float f) { return _mm_cvtss_si32(_mm_set_ss(f)); }
 __forceinline int SseTruncToInt(float f) { return _mm_cvttss_si32(_mm_set_ss(f)); }
-__forceinline int SseFloorToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomilt_ss(_mm_set_ss(f), _mm_cvtsi32_ss(_mm_setzero_ps(), r)) || f != f ? r - 1 : r; }
-__forceinline int SseCeilToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomilt_ss(_mm_cvtsi32_ss(_mm_setzero_ps(), r), _mm_set_ss(f)) || f != f ? r + 1 : r; }
+__forceinline int SseFloorToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomige_ss(_mm_set_ss(f), _mm_cvtsi32_ss(_mm_setzero_ps(), r)) ? r : r - 1; }
+__forceinline int SseCeilToInt(float f) { int r = SseRoundToInt(f); return _mm_ucomige_ss(_mm_cvtsi32_ss(_mm_setzero_ps(), r), _mm_set_ss(f)) ? r : r + 1; }
 __forceinline unsigned char SseSaturate255ToByte(float x) { return (unsigned char)SseRoundToInt(SseMin(SseMaxZero(x) * 255.0f, 255.0f)); }
+#define SseSaturate255ToByteInPlace SseSaturate255ToByte
 __forceinline __int64 X87RoundToInt64(float f) { __int64 r; __asm { fld dword ptr [f] } __asm { fistp qword ptr [r] } return r; }
 """
 
