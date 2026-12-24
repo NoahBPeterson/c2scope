@@ -1,5 +1,45 @@
 #!/usr/bin/env python3
-"""PLACEHOLDER"""
+"""liftrun.py CORPUS.jsonl (--va VA,VA .. | --vas FILE) --out DIR [--jobs N] [--versions N] [--runs N]
+
+Does the lifted C++ do what the original does? ilcheck.py asks that of the lifted IL; this asks it of the end of the way:
+each function is lifted to C++ (il2c_lift.py), compiled with its row's compiler and flags, and the new machine code runs
+beside the original's in two Unicorn machines from the same made-up states.
+
+    uv run tools/liftrun.py work/corpus/mb.jsonl --va 00401000,00402210 --out work/lr
+    uv run tools/liftrun.py ... --texts T.json      {"VA": "C++ text"}: judge these texts in place of the lifter's
+
+It needs a Python with unicorn, capstone and pefile (`uv sync --extra liftcheck`, or LIFTCHECK_PYTHON). DIR gets
+units.jsonl (the original's facts, sources and objects) and out.jsonl (one verdict a line).
+
+How it works. The object file is loaded beside the image with its relocations resolved: FUN_xxxxxxxx, g_xxxxxxxx and
+ga_xxxxxxxx are the original's addresses, imports its import table, and the few library functions the C++ names (memcpy,
+fmod, _ftol2 ..) are done here for both sides. Memory is ilcheck's: a pure function of (seed, address, calls so far), so
+every address is readable and what nothing wrote may change at a call. A call into other code does not run: both sides
+get the same made-up result. States that reach new branches of the original are kept and varied (its constants, and the
+two sides of its compares made equal or one apart), so most of its code is reached.
+
+What is compared, at every call and at the return:
+    - which function is called, `this`, the stack arguments, and how much the callee pops;
+    - every store outside the own frame since the last call, by its final value: the order of stores is free;
+    - the returned value (as wide as the function's type says), the callee-saved registers, the bytes `ret` removes;
+    - words the original puts into a frame object whose address a callee gets and never reads itself ("pointee"): only
+      the callee can want them, so they must be at the same place in ours.
+Two addresses in the frames always count as equal, floating values may be a rounding apart, a pointer to our own copy of
+a string is the same as one to the original's, and a frame word the original never set matches anything. A narrow
+argument is compared in the bytes its type has.
+
+Verdicts: agrees; agrees in part (more of the runs could not be judged than could); wrong (kind, msg, and `seed` / `ov`,
+the state that shows it); not judged (nj: why); cl error; refused / error (no C++). `ins_run` of `nins` instructions of
+the original ran. `rounding`: differing runs left out because the original differs from itself there when its floating
+instructions round another way. `wild`: differing runs left out because a made-up pointer hit code, the null page or our
+object. `soft`: runs that differ only in what a callee is taken to store into a frame object.
+
+What it cannot see: code no run reached; a store both to and from the frame that no callee gets; the order of independent
+stores and what another thread or a trap handler would see of it; the unwind side of an EH frame (states, funclets,
+what is destroyed when a callee throws); a frame address passed on wrongly (one local's for another's) when neither side
+puts anything in it; a value only a callee's effect on a frame object brings (its stores there are made up, the same
+for both sides); arguments the C++ has too many for a callee that cleans nothing. It is a test, not a proof.
+"""
 import collections, json, os, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +170,7 @@ def _side(image):
     from unicorn import UcError, UC_ERR_FETCH_UNMAPPED
     import unicorn.x86_const as U
     M32 = K.M32
+    UNSET4 = struct.pack("<I", 0x2BADF00C)
     UNSET = 0x2BADF00C                                 # a frame word nothing wrote
     frame = lambda a: K.FLO <= a < K.FHI
 
@@ -143,7 +184,7 @@ def _side(image):
         a frame word nothing wrote the same everywhere, and the object's own sections as they are"""
         def __init__(s, img, seed, ov, side):
             K.Mem.__init__(s, img, seed)
-            s.ov, s.side, s.asked, s.uninit, s.old = ov, side, [], [], {}
+            s.ov, s.side, s.asked, s.uninit, s.old, s.by, s.loose = ov, side, [], [], {}, {}, set()
 
         def base(s, a, g):
             if a < 0x1000:
@@ -186,12 +227,17 @@ def _side(image):
                     if t not in s.log and t not in s.old and t >= 0x1000:
                         s.old[t] = s.byte(t)
             K.Mem.wr(s, a, b, flt)
+            if not frame(a):
+                for k in range(len(b)):
+                    s.by[(a + k) & M32] = (a, len(b))
+                    (s.loose.add if len(b) >= 4 and b[k & ~3:(k & ~3) + 4] == UNSET4 else s.loose.discard)((a + k) & M32)
 
         def segment(s):
-            """the stores since the last call; one that leaves what was there is none"""
-            x, o = s.log, s.old
-            s.log, s.old = {}, {}
-            return {a: v for a, v in x.items() if o.get(a) != v}, x
+            """the stores since the last call: (those that change something, all, address -> the store it belongs to, the
+            addresses that got a word nothing set)"""
+            x, o, by, u = s.log, s.old, s.by, s.loose
+            s.log, s.old, s.by, s.loose = {}, {}, {}, set()
+            return {a: v for a, v in x.items() if o.get(a) != v}, x, by, u
 
         def result(s, g):
             _a, _d, f = K.result(s.seed, g)
@@ -231,7 +277,7 @@ def _side(image):
         def __init__(s, img):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
-            s.edges, s.cmps, s.pairs = None, {}, []       # (edges: the original's side only)
+            s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
         def data(s, a, n):
             o = a - OBJ
@@ -396,6 +442,9 @@ def _side(image):
             if s.quiet or s.m is None or OBJ <= a < OBJ + OBJN:
                 return
             b = (v & ((1 << 8 * n) - 1)).to_bytes(n, "little")
+            if s.orig.base <= a < s.orig.base + s.orig.size and not s.writable(a):      # a stray pointer into the code
+                s.m.wild = True
+                s.dirty.append((a, n))
             fp = s.what(s.cur) == "fp"
             if fp:
                 s.fpvals.setdefault(b[:4], set()).add(b)
@@ -419,6 +468,9 @@ def _side(image):
             s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.fsw = ev, {}, set(), 0, [], {}, [], [], getattr(s, "fsw", {})
             s.len = getattr(s, "len", {})
             s.pairs = []
+            for a, n in s.dirty:
+                uc.mem_write(a, bytes(s.orig.mem[a - s.orig.base:a - s.orig.base + n]))
+            s.dirty = []
             if s.edges is not None:
                 s.edges = set()
             s.quiet = True
@@ -427,8 +479,8 @@ def _side(image):
             s.regs0 = {k: v & ~3 for k, v in K.regs0(seed).items()}
             for k, v in s.regs0.items():
                 uc.reg_write(K.REGS[k], v)
-            for r, v in ((U.UC_X86_REG_ESP, K.ESP0), (U.UC_X86_REG_EFLAGS, 0x202), (U.UC_X86_REG_FPCW, 0x27F), (U.UC_X86_REG_FPTAG, 0xFFFF),
-                         (U.UC_X86_REG_FPSW, 0), (U.UC_X86_REG_MXCSR, 0x1F80)):
+            for r, v in ((U.UC_X86_REG_ESP, K.ESP0), (U.UC_X86_REG_EFLAGS, 0x202), (U.UC_X86_REG_FPCW, (0x27F, 0x7F, 0xA7F)[s.coarse]), (U.UC_X86_REG_FPTAG, 0xFFFF),
+                         (U.UC_X86_REG_FPSW, 0), (U.UC_X86_REG_MXCSR, (0x1F80, 0x7F80, 0x5F80)[s.coarse])):
                 uc.reg_write(r, v)
             mem.w.update({K.ESP0 + k: (x, 0) for k, x in enumerate(struct.pack("<I", K.RET))})
             uc.mem_write(K.ESP0, struct.pack("<I", K.RET))
@@ -670,14 +722,14 @@ def _side(image):
         return False
 
     def stores(a, b, A, B, where):
-        (a, a0), (b, b0) = a, b
-        bad = sorted({t & ~3 for t in set(a) | set(b) if a.get(t) != b.get(t)})
-        for t in bad:
-            x, y = ([c.get(t + k) for k in range(4)] for c in (a, b))
-            f0, f1 = ([c.get(t + k, o.get(t + k)) for k in range(4)] for c, o in ((a, a0), (b, b0)))
-            if all(p == q or None in (p, q) and (f0[k] == f1[k]) for k, (p, q) in enumerate(zip(x, y))):
+        (a, a0, by, loose), (b, b0, byb, _u) = a, b
+        for t in sorted(t for t in set(a) | set(b) if a.get(t) != b.get(t)):
+            if t in loose or a0.get(t) == b0.get(t):
                 continue
-            if None not in f0 and None not in f1 and same(int.from_bytes(bytes(f0), "little"), int.from_bytes(bytes(f1), "little"), A, B):
+            w, n = (by.get(t) or byb[t])
+            w += (t - w) % (1 << 32) & ~3                      # the dword of the store the address is in
+            x, y = ([c.get(w + k) for k in range(4)] for c in (a0, b0))
+            if None not in x and None not in y and same(int.from_bytes(bytes(x), "little"), int.from_bytes(bytes(y), "little"), A, B):
                 continue
             how = "the C++ does not store" if not any(q is not None for q in y) else "only the C++ stores" if not any(
                 p is not None for p in x) else "another value"
@@ -734,8 +786,10 @@ def _side(image):
             if j not in ys:
                 continue
             for o, v, w in ws:
-                if w is None or w in A.rid or w in A.told or any(q < p <= q + o for p in ptrs) or \
+                if w is None or q + o >= K.ESP0 or w in A.rid or w in A.told or any(q < p <= q + o for p in ptrs) or \
                         any(e <= q + o < e + 12 for e in A.eh) or o and not A.near_write(q, o, w):
+                    continue
+                if v == struct.pack("<I", A.regs0["ecx"]) and A.eh:      # (`this`, kept for the unwind code)
                     continue
                 A.told.add(w)
                 y = ys[j][1].get(o)
@@ -750,12 +804,22 @@ def _side(image):
         def __init__(s, o, name):
             s.o, s.il = o, K.IL(o)
             s.il.argty = {}
-            src = {}
+            src, defs, uses = {}, {}, collections.Counter(q.split(":")[0] for x in s.il.L for q in x["s"])
+            for x in s.il.L:
+                for q in x["d"]:
+                    defs.setdefault(q.split(":")[0], []).append((q, x))
+            def narrow(q):
+                """a byte pushed as a dword: all that defines it writes one byte, or widens one for this argument alone (the
+                C++ declares such a parameter as a byte: il2c_lift.byte_args)"""
+                n = q.split(":")[0]
+                d = defs.get(n, ())
+                return bool(d) and all(K.TY.get(t.rsplit(":", 1)[1], ("i", 4))[:2] == ("i", 1) or uses[n] == 1 and x["op"] == "OPASSIGN"
+                                       and K.TY.get(x["s"][0].rsplit(":", 1)[1], ("i", 4))[:2] == ("i", 1) for t, x in d)
             for x in s.il.L:
                 if x["op"] == "OPARG":
                     y, z = x["s"][0].rsplit(":", 1)[1], x["d"][0].rsplit(":", 1)[1]
                     s.il.argty[x["d"][0].split(":")[0]] = y if K.TY.get(y, ("i", 4))[0] == "f" else z
-                    src[x["d"][0].split(":")[0]] = K.TY.get(y, ("i", 4))
+                    src[x["d"][0].split(":")[0]] = ("i", 1) if narrow(x["s"][0]) else K.TY.get(y, ("i", 4))
             s.src, s.ins, s.cache = src, {i[0]: i for i in o["ins"]}, {}
             s.lo = int(o["va"], 16)
             s.hi = s.lo + o["size"]
@@ -829,7 +893,7 @@ def _side(image):
             s.A, s.B, s.n = Side(s.img), Side(s.img), 0
             s.B.uc.mem_map(OBJ, OBJN)
 
-        def one(s, o, cpp, runs=400, secs=30.0, only=None):
+        def one(s, o, cpp, runs=400, secs=12.0, only=None):
             """-> the verdict for one version (a dict). only: one state, (seed, ov) as a wrong verdict gives it"""
             s.n += 1
             if s.n % 200 == 0:
@@ -897,6 +961,7 @@ def _side(image):
                     c = int(w, 0) & M32
                     pool += [c, (c + 1) & M32, (c - 1) & M32, c * 0x1010101 & M32 if c < 256 else c]
             doneA = [False]
+            floats = any(i[2][0] == "f" or "ss" in i[2][-3:] or "sd" in i[2][-3:] or "ps" in i[2] for i in o["ins"])
 
             def run(X, *a):
                 try:
@@ -944,6 +1009,21 @@ def _side(image):
                         break
                     for k, v in more.items():
                         FILL.setdefault(k, {0}).update(v)
+                # is the state one where the last bit decides (the sine of 1e10)? The original beside itself, its float
+                # instructions rounding to single precision, then upwards
+                for A.coarse in (1, 2) if bad[-1] and floats else ():
+                    A.told = set()
+                    ev, vals, ours = A.ev, A.fpvals, (B.ev, B.fpvals)
+                    calls.clear()
+                    try:
+                        again = run(A, O.lo, O.hi, seed, Mem(s.img, seed, ov, A), ownA, siteA)
+                        B.ev, B.fpvals, A.ev, A.fpvals = A.ev, A.fpvals, ev, vals
+                        compare(A, B, O, again and doneA[0])
+                    except K.Wrong:
+                        res["rounding"] += 1
+                        return None
+                    finally:
+                        A.coarse, A.ev, A.fpvals, (B.ev, B.fpvals) = 0, ev, vals, ours
                 if bad[-1] is None or None not in bad:
                     return bad[-1]
                 soft[bad[-1].kind] += 1                        # (only what the callee is taken to store makes the difference)
@@ -972,7 +1052,9 @@ def _side(image):
                             q, k = rng.choice(hit)
                             v = dict(asked)[q]
                             y = (y + rng.choice((0, 0, 1, -1))) & m
-                            ov[q] = v & ~(m << 8 * k) & M32 | y << 8 * k
+                            v = v & ~(m << 8 * k) & M32 | y << 8 * k
+                            if not frame(v) and not OBJ <= v < OBJ + OBJN:
+                                ov[q] = v
                     else:
                         for _ in range(rng.choice((1, 1, 2, 4))):
                             if asked:
@@ -1007,8 +1089,7 @@ def _side(image):
                 r["nj"] = dict(nj)
             if soft:
                 r["soft"] = dict(soft)
-            if res["wild"]:
-                r["wild"] = res["wild"]
+            r.update({k: res[k] for k in ("wild", "rounding") if res[k]})
             if wrong:
                 r.update(verdict="wrong", kind=wrong[0][0], msg=wrong[0][1], seed=wrong[0][2], ov=wrong[0][3], kinds=[w[0] for w in wrong])
             elif good and good >= sum(nj.values()):
@@ -1069,11 +1150,52 @@ def judge(units, image, out, jobs, runs):
     print(dict(c))
 
 
+def run(corp, vas, d, jobs=3, n=1, runs=400, texts=None):
+    """lift, compile and judge -> the verdicts"""
+    import subprocess
+    import liftforms
+    py = liftforms.check_python()
+    if not py:
+        sys.exit("liftrun: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
+    image = json.loads(open(corp).readline())["image"]
+    units, out = make(corp, vas, d, jobs, n, texts=texts), os.path.join(d, "out.jsonl")
+    subprocess.run([py, os.path.abspath(__file__), "_judge", units, image, out, str(jobs), str(runs)], check=True, stdout=subprocess.DEVNULL)
+    return [json.loads(l) for l in open(out)]
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("corpus")
+    ap.add_argument("--va", default="")
+    ap.add_argument("--vas", help="a file of VAs")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--jobs", type=int, default=3)
+    ap.add_argument("--versions", type=int, default=1, help="judge up to N of the lifter's versions, not only the first")
+    ap.add_argument("--runs", type=int, default=400, help="at most this many states a function")
+    ap.add_argument("--texts", help='{"VA": "C++"}: these texts in place of the lifter\'s')
+    a = ap.parse_args()
+    vas = ["%08x" % int(v, 16) for v in a.va.replace(",", " ").split() + (open(a.vas).read().split() if a.vas else [])]
+    texts = json.load(open(a.texts)) if a.texts else None
+    c = collections.Counter()
+    for r in run(a.corpus, vas or sorted(texts or ()), a.out, a.jobs, a.versions, a.runs, texts):
+        c[r["verdict"]] += 1
+        print("%s %6d bytes  %-14s %s" % (r["va"], r["size"], r["verdict"], (
+            "%s: %s (seed %d)" % (r["kind"], r["msg"], r["seed"])) if r["verdict"] == "wrong" else r.get("msg") or (
+            "%d runs, %d of %d instructions%s" % (r["runs"], r["ins_run"], r["nins"], "".join(
+                ", %d %s" % (r[k], k) for k in ("rounding", "wild") if r.get(k))) if "runs" in r else "")))
+        for x in r.get("versions", ()):
+            print("    %-22s %s %s" % (x["name"], x["verdict"], x.get("msg", "")))
+    print(", ".join("%d %s" % (n, k) for k, n in c.most_common()))
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a[0] == "_make":
+    if a and a[0] == "_make":
         _make_build(a[1])
-    elif a[0] == "_judge":
+    elif a and a[0] == "_judge":
         judge(a[1], a[2], a[3], int(a[4]), int(a[5]))
-    elif a[0] == "make":
+    elif a and a[0] == "make":                       # CORPUS VAS-FILE DIR JOBS [VERSIONS] [TEXTS.json]: without the judging
         make(a[1], open(a[2]).read().split(), a[3], int(a[4]), int(a[5]) if len(a) > 5 else 1, texts=json.load(open(a[6])) if len(a) > 6 else None)
+    else:
+        main()
