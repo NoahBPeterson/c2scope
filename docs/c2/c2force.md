@@ -132,13 +132,14 @@ the function's operand sorts and a flow site's `L<a>#k` its k-th site of that pa
 `inline` line's `CALLEE#k` counts the sites with the same chain of enclosing sites ("Inline decisions"). `prio`
 counts as `spill` does (regs rows, translated to SpillObvious looks); `riscify FUNC K` numbers GetReg calls, no name.
 
-**Name limits** (the same in the DLL, FNMAX / VNMAX, and in c2force.py, FUNC_MAX / VAR_MAX): a FUNC of up to 1023
-characters (EASTL instantiations run to 797), a VAR of up to 255 (each name of a corder chain too), and the trace's
-logged strings up to 1023 (they were cut at 79: c2force then needed the full name as `--func`; a log of an older DLL
+**Name limits** (the same in the DLL, FNMAX / VNMAX, and in c2force.py, FUNC_MAX / VAR_MAX): a FUNC of up to 4096
+characters, cl's own limit for a decorated name (1023 until 2026-12-24; std::map members pass 1,100), a VAR of up to 255
+(each name of a corder chain too), and the trace's logged strings up to 4096 (they were cut at 79: c2force then needed the full name as `--func`; a log of an older DLL
 still cut at 79 is completed from the listing). A longer FUNC or VAR is one `bad` line (`# c2force N bad (FUNC longer
-than 1023 characters)` / `(a VAR longer than 255 characters)`), never a name cut short that silently matches
+than 4096 characters)` / `(a VAR longer than 255 characters)`), never a name cut short that silently matches
 nothing; c2force stops on such a line before compiling. Tests: tests/probes/c2force_dll_names.py
-(tests/data/c2force/longname.cpp, a 279-character name). The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
+(tests/data/c2force/longname.cpp, a 279-character name, and one of 1,600). A c2trace.dll installed before that date still
+stops at 1023; c2force on 17.00 then says to install it again (`C2_BUILD=... uv run tools/c2trace.py install`). The other kinds, `slot`, `scratch` and `order`, are sections below. The ccache key includes the
 file's text. Every kind has its own table in the DLL (512 lines a kind, 2048 slot lines, 256 names a corder
 chain); a line past a limit is `bad`, never cut, and a directive never makes c2 crash ("Mount & Blade F16
 papercuts" below: the reg table read past its end before).
@@ -1202,7 +1203,7 @@ options:
 - **`--target upstream4`**: write only what spore-decomp's replay (its vendored c2trace.c) reads: kinds reg, scratch,
   slot, order (never `hold`: a chain that would become one is a `# dropped:` block), at most 64 lines, 511 bytes a
   line (long comments wrapped), a FUNC of 255 characters; a file that breaks one is exit 6. Those limits are that
-  replay's, not this DLL's (512 lines a kind, 1023-character FUNC, 32767-byte lines).
+  replay's, not this DLL's (512 lines a kind, 4096-character FUNC, 32767-byte lines).
 
 Tests: tests/probes/c2force_derive.py (99 checks on 14.00, offline and compiled on tests/data/c2force/sched.c).
 
@@ -2813,8 +2814,8 @@ one name without `#k` (`inline F add1 no`) is a plain line: every site of that c
 names one chain of exactly its length. For a site the first line with a `#k` or a chain decides, else the first
 plain line (the `#k` rule of the other kinds). Names are c2's decorated names (`_f` for C; `f` matches `_f`); FUNC is
 the function being compiled, as for every kind, and may be another function than `--func` (`--force
-inline:CALLER,PATH=yes|no`; without CALLER it is --func's). Limits: FUNC and each callee name 1023 characters, PATH
-4095 and 32 sites, depth 64, 8192 distinct (chain, callee) pairs a function, 512 inline lines; a line past one is
+inline:CALLER,PATH=yes|no`; without CALLER it is --func's). Limits: FUNC and each callee name 4096 characters, PATH
+16383 and 32 sites, depth 64, 8192 distinct (chain, callee) pairs a function, 512 inline lines; a line past one is
 `bad`, never cut. `--force inlinelog:` (`inlinelog FUNC`) prints the sites and their numbers without forcing
 anything; `c2inline.py` (13.10) prints the same name on each row.
 
@@ -3524,6 +3525,15 @@ c2's own functions among them. Not proven: `_Tidy` (0x101018d0), which needs `/L
 has a cold piece (the check cannot compare those yet). Several orders can give the same bytes when c2 drops a block
 (`xor eax, eax` where eax is already 0); the tool reports the one nearest to the unforced order.
 
+2026-12-24: three things that ended in "our blocks do not line up with our code". Jump tables in our code are read as data
+(they were decoded as instructions, so no count added up). A table with a hole, the 0 of a case that cannot happen
+(`default: __assume(0)`), is read to its end. A block that is one `jmp` may come out as a copy of the small block it goes
+to, also when that block jumps on. `--with lines:PATH` takes a directives file of the project, as a marker's `lines PATH`.
+A function that is byte-exact with the `--with` lines alone is proven without an order. SetKind (0x10148220), 0x10100610,
+RdrBinaryOps (0x101b0f70, with `--with frame:align=pad`), AreSameFinalLeaf (0x100b55e0, `--with frame:align=on`) and
+SsaLoptRename (0x1005bb60, with its lines file) are proven, each byte-exact by the project's check; of 90 functions the
+project had marked `forced`, drawn at random and searched again without their orders, 73 are found (71 before, none lost).
+
 2026-12-19: the jcc sense and a sturdier pairing. For each of our blocks that ends with a conditional jump, the
 project's pairing says whether the original's jcc there is ours or its inverse; an inverse where neither successor
 follows the block in the order is written `B~` (section "Which successor gets the jcc"). And when c2's instruction
@@ -3716,7 +3726,8 @@ Where c2 decides it (x86 compiler 17.00.61030, image base 0x50d60000):
 node bit does without setting it: at MdmDetermineDoubleAlignAndFpo it acts as `off` (no `and esp, -8`); in Lower
 and StkSetStackAlignment the stack alignment becomes 8; in MdmInsertEntryExit it calls MdmFixFrameAlignment itself;
 and inside that call a function without 8-byte data is treated as having a callee that relies on the alignment.
-Parameter order (step 4) is never changed, since other modules' calls would not follow. The events: `entered` twice
+Parameter order (step 4) is a line of its own, since it concerns the callers too: `conv FUNC params` ("Calling
+conventions" below). The events: `entered` twice
 (MdmDetermineDoubleAlignAndFpo), then `applied` with c2's own answer and the bytes added to the frame (0 when the sum
 is a multiple of 8 already; the code then usually does not change), `same` when c2 pads the function itself, or
 `refused` when the frame is aligned at run time (`__declspec(align)` locals) or the function has no 8-byte data and
@@ -3755,6 +3766,22 @@ Checked: `pops` and `two` in tests/data/c2f17/al.cpp (the forced programs print 
 functions of MSVC-2012-Decomp that no line gave before. With `pad+callee`, LurUnroll (0x100866b0, with its block order),
 PogoPrepAddDataSet (0x10217580) and PogoPrepCopyDataSet (0x102187d0) are byte-exact; with `pad-callee` and one `prio`
 line, PogoFgPropagateCountsRegion (0x1020d7c0) is.
+
+**Where the pad goes: `frame FUNC align pad+untrained`** (17.00 x86 only, 2026-12-24; also `pad+callee+untrained` and
+`pad-callee+untrained`). MdmFixFrameAlignment adds the slot in one of two places, by the word "8-byte data" (TLS+0x11368).
+Set, and the locals would lie at 4 mod 8: it grows the frame and moves the locals down, so the unused slot is above them.
+Clear: it only makes the `sub esp` larger, so the slot is below them and every local keeps its place. The word is
+computed at the start of MdmInsertEntryExit by MdmComputeReferenceWeights (0x50e7d830): it is set when the references to
+8-byte data weigh anything, and in a profile-use compile (TLS+0x10700 is 2) a reference weighs nothing in a block whose
+count is 0. So in a profile-guided build a function the profile never saw run has its pad below the locals, although it
+has 8-byte locals. `pad` in a compile without a profile always gives the other place to such a function.
+`+untrained` runs c2's own routine once more in the profile-use mode just before MdmFixFrameAlignment; the counts are 0 in
+a compile without a profile, and c2's code does the rest. (A reference to a structure of 16, 24, .. bytes sets the word
+whatever the count.) Table key `force.frame_weights`.
+
+Checked: `loc` in tests/data/c2f17/par.cpp, and in MSVC-2012-Decomp vector<bool>::erase (0x1023b280, `sub esp, 0x1c` for
+0x18 and all else equal) and _Tree::erase (0x10240bb0), both byte-exact with this one line. All three functions there
+with a slot below the locals (0x10239db0 is the third) are untrained in that project's function table.
 
 **cl 14.00 and 15.00: `frame FUNC align pad`** (2026-12-19). Visual C++ 2005 (14.00.50727.762) and 2008 SP1
 (15.00.30729.1, Spore's compiler) have the same machinery with every bit one lower. The call-graph node is SYM+0x88
@@ -3954,16 +3981,39 @@ priorities of tests/data/ncol (2155 equal, as ncolsim) and the comparator. Recov
 Not reached: a register that no order gives (an argument or volatile register over a call, a window c2 steals), and
 candidates whose lifetimes differ from the original's.
 
-### Calling conventions: `conv CALLEE dead=K[,K] | sse | align`
+### Calling conventions: `conv CALLEE dead=K[,K] | sse | align | params`
 
 2012 has no register conventions of its own (`pK=REG`, `flex`: refused). What `/LTCG` still does to a call of a function
-in the same link: an argument the callee never reads is dropped (`dead=K`, K from 0), and on x86 floating arguments go
+in the same link: an argument the callee never reads is dropped (`dead=K`, K from 0 to 30: c2 keeps one bit an argument in a dword and looks at the first 31;
+until 2026-12-24 the parser stopped at 9), and on x86 floating arguments go
 in xmm0 to xmm3 and the result comes back in xmm0 (`sse`). The line is for every call to CALLEE in the compile. A
 callee that really ignores the argument runs the same with `dead=` (test `cv`). After `sse` the caller disagrees with a
 callee compiled on its own, so `--run` is only meaningful when the callee takes that convention too.
 
 MscRemoveDeadArgument's first argument is the function, not the call: it names the placeholder symbol it creates from
 it. Given the call it read garbage there and c2 crashed later, in unrelated code, in some files only (fixed 2026-12-17).
+
+**The parameter order of a padded function: `conv FUNC params`** (x86, 2026-12-24). In a whole-program link a function
+whose callers keep the stack 8-aligned (the padded frame, call-graph node bit 0x400000) also gets its stack parameters
+in another order: those of 8 bytes, or of a structure whose size is a multiple of 8, go last, where the stack is 8-aligned,
+each group in its own order. RdrEntry does it for the function (at 0x50e81523) and RdrFunction for the arguments of
+each call to it (0x50eae069), both on that bit and MscCanReorderParams (0x50e5d870: not with variable arguments, not for
+a function code outside the link may call). A function `f(iter first, iter last, iter dest, tag)` with 8-byte iterators has the
+4-byte tag in the first stack slot, and every other parameter 4 higher than its declaration says. No source gives this
+and keeps the decorated name.
+
+The line does both sides at once: FUNC's own parameters when FUNC is compiled, and the arguments wherever it is called
+in the compile. The events say which (`its own stack parameters`, `the arguments of calls to it`). It leaves the frame
+alone: give the function being compiled `frame FUNC align pad` as well when its frame has the pad. A function that calls
+a padded one needs only the callee's line for the order of the arguments. In a plain compile c2 marks every function as
+callable from outside; the line passes over that mark there, and is refused in an `/LTCG` link, where the mark is true, and
+for variable arguments. The file's functions agree with each other afterwards (tests: `ord`, `ordc` in par.cpp run the
+same); a caller in another file would not. Table key `force.conv_params`.
+
+Checked on seven functions of MSVC-2012-Decomp with the tag or the count first: byte-exact are 0x10228510 and
+0x102285b0 (`params` for the function and its callee, `frame align pad`), 0x10228540 and 0x102285e0 (`params` and the
+block order 0,2,1,3). 0x1023bb70 is down to 3 bytes (the places of two locals); in 0x10239db0 the parameters and the
+frame agree, 0x10239e40 inlines other calls than the original: source questions.
 
 **An aligned callee: `conv CALLEE align`** (x86, 2026-12-23). A padded function (`frame FUNC align pad`) needs its callers
 to call it with an 8-aligned stack. The whole-program link marks its call-graph node (0x400000) and each caller's

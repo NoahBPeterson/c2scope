@@ -213,7 +213,15 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # (docs/c2/c2force.md "Frame alignment")
                                     # 17.00 x86 also: pad+callee (a callee relies on the alignment: `add esp, 12`
                                     # stays after each call instead of one for several) and pad-callee (none does:
-                                    # the frame of a function without 8-byte data is not rounded up)
+                                    # the frame of a function without 8-byte data is not rounded up). Each pad also
+                                    # with +untrained: the unused slot below the locals instead of above them, as in
+                                    # a profiled build's function the profile never saw run
+    conv    CALLEE dead=K[,K]       # cl 17.00: every call to CALLEE drops argument K (from 0, up to 30), as a whole-program
+                                    # link does for one the callee never reads. x86 also: sse (float arguments in xmm0..3),
+                                    # align (CALLEE is padded: `push ecx` / `pop ecx` around a nested call to it), params
+                                    # (the padded order of stack parameters, in CALLEE and in its callers: 8-byte ones
+                                    # last, so an original with every argument 4 bytes higher and a small one in the
+                                    # first slot; docs/c2/c2force.md "Calling conventions")
     shrinkwrap FUNC off|on          # cl 17.00 x86: where the prolog saves callee-saved registers. off: all at the
     shrinkwrap FUNC REG entry       # entry (no push delayed past an early return; always legal); REG entry: that
                                     # register at the entry, the others where c2 puts them; on: a check (`same` when

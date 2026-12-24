@@ -7,7 +7,7 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
                   [--asm-vs ORIG.txt] [--run DRIVER.c[pp]] [--write-directives FILE] [--keep DIR] [--json FILE] [-- <cl args>]
   --force reg:VAR=REG slot:VAR=OFF corder:A<B cwidth:VAR=N csplit:VAR cjoin:A=B prio:VAR=first|last|N spill:VAR
           unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
-          ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse|align
+          ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse|align|params
           recalc:VAR=on|off (a region rebuilt at its uses or kept in its register; VAR may be a constant, k0, k0x54d)
           recalcload:VAR[#k|@POS]=on|off (a spilled value's load rebuilt from its definition, or loaded; x86)
           what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]' (x86: speed:on,ncolor=off,
@@ -80,7 +80,7 @@ def line_of(text, f):
         a, eq, b = arg.rpartition("=")
         if eq and a and b:
             return "%s %s %s %s" % (kind, f, a, b)
-    if kind == "conv" and "=" in arg:                  # conv:CALLEE=dead=K[,K..] | conv:CALLEE=sse | =align (every call to it)
+    if kind == "conv" and "=" in arg:                  # conv:CALLEE=dead=K[,K..] | =sse | =align | =params (every call to it)
         return "conv %s %s" % tuple(arg.split("=", 1))
     if kind == "sswap" and "=" in arg:
         return "sswap %s %s %s" % ((f,) + tuple(arg.split("=", 1)))
@@ -213,6 +213,8 @@ def compile17(src, cl, keep, lines):
     """One traced compile with the lines forced (none: stock code) -> (log, object)."""
     import c2force
     check_speed(lines)
+    for x in lines:
+        c2force.name_limits("a directive", x)
     os.makedirs(keep, exist_ok=True)
     path = False
     if lines:
@@ -405,6 +407,17 @@ def check_supported(log, lines=()):
     over = re.findall(r"^# c2force \d+ bad \((too many .*)\)$", log or "", re.M)
     if over:                                    # (said once per dropped line: a compile without them proves nothing)
         sys.exit("c2force: %d directive line(s) dropped, nothing forced by them: %s" % (len(over), "; ".join(sorted(set(over)))))
+    long_ = re.findall(r"^# c2force \d+ bad \((.* longer than (\d+) characters)\)$", log or "", re.M)
+    if long_:                                   # (c2force stops on a line past today's limits itself: name_limits)
+        import c2force
+        old = any(w.startswith(("FUNC", "a callee name")) and int(n) < c2force.FUNC_MAX for w, n in long_)
+        sys.exit("c2force: the traced c2 did not read %d directive line(s): %s%s" % (
+            len(long_), "; ".join(sorted(set(w for w, _n in long_))), ". Its c2trace.dll is older than these tools, which take "
+            "a function name of %d characters: run `C2_BUILD=%s uv run tools/c2trace.py install` and try again" % (
+                c2force.FUNC_MAX, c2trace.c2build.name()) if old else ""))
+    if any(x.split()[:1] == ["conv"] and " params" in x for x in lines) and re.search(
+            r"^# c2force \d+ bad \(conv: params\)$", log or "", re.M):
+        bad += [x for x in lines if x.split()[:1] == ["conv"] and " params" in x]
     if bad:
         sys.exit("c2force: the traced c2 does not know %s; its c2trace.dll is older than these tools: run "
                  "`uv run tools/c2build.py setup --c2 %s` (or `C2_BUILD=%s uv run tools/c2trace.py install`) and try "
@@ -537,6 +550,8 @@ def points():
         out["convend"] = f["conv"][5]
     if f.get("conv_align"):
         out["convalign"] = f["conv_align"][0]
+    if f.get("conv_params"):                          # the padded parameter order: RdrEntry, RdrFunction
+        out.update(convparams_entry=f["conv_params"][0], convparams_call=f["conv_params"][1])
     out.update({"flow_" + k: v[0] for k, v in f["flow"].items()})
     out.update({"inline_" + k: f["inline"][k] for k in ("top", "sict", "icgd", "cc", "nodeat") if f["inline"].get(k)})
     out.update({"counts_%d" % p[1]: p[0] for p in f.get("counts", {}).get("points", [])})

@@ -379,9 +379,11 @@ def search_pairs(what, cands, base, best, score_log, say=print, compat=None):
 
 # Name limits, the same as c2trace.dll's (FNMAX - 1, VNMAX - 1 in tools/c2trace.py's DLL_SRC): a FUNC of up to
 # FUNC_MAX characters and a VAR (a web's, a frame element's or a temp's name; each name of a corder chain) of up to
-# VAR_MAX. The DLL reports a longer one as a `bad` line; c2force stops on it first, with the line.
-FUNC_MAX = 1023
+# VAR_MAX, a PATH of an `inline` line of up to INPATH_MAX. The DLL reports a longer one as a `bad` line; c2force stops on
+# it first, with the line. 4096: cl's own limit for a decorated name (C4503).
+FUNC_MAX = 4096
 VAR_MAX = 255
+INPATH_MAX = 16383
 
 
 def name_limits(where, line):
@@ -392,6 +394,11 @@ def name_limits(where, line):
             where, len(w[1]), FUNC_MAX, line[:120]))
     if w[:1] and w[0] in ("counts", "countslog", "countsmap", "layout"):
         return                       # their later words are read whole by cnload / lyload (8191), not as VARs
+    if w[:1] == ["inline"] and len(w) > 2:      # a PATH of callee names, each a function's
+        if len(w[2]) > INPATH_MAX or any(len(x.split("#")[0]) > FUNC_MAX for x in w[2].split("/")):
+            sys.exit("c2force: %s: an inline PATH of %d characters (c2trace.dll reads at most %d, and %d for each callee "
+                     "name): %s..." % (where, len(w[2]), INPATH_MAX, FUNC_MAX, line[:120]))
+        return
     long_ = [x for x in w[2:] if len(x) > VAR_MAX]
     if long_:
         sys.exit("c2force: %s: a VAR of %d characters (c2trace.dll reads at most %d): %s..." % (
@@ -3664,9 +3671,10 @@ FRLINE = re.compile(r"^# c2force (\d+) (applied|same|refused) (\S+) frame align 
 def frame_line(f, where):
     """Check the fields of a `frame FUNC align MODE` line against the build (sys.exit when it cannot be forced)."""
     fp = c2trace.force_point("frame")
-    callee = len(f) == 3 and f[2] in ("pad+callee", "pad-callee")
+    callee = len(f) == 3 and re.fullmatch(r"pad[+-]callee|pad([+-]callee)?\+untrained", f[2])
     if len(f) != 3 or f[1] != "align" or not (callee or f[2] in ("on", "off", "pad")):
-        sys.exit("c2force: %s: want `frame FUNC align on|off|pad` (17.00 x86: also pad+callee, pad-callee)" % where)
+        sys.exit("c2force: %s: want `frame FUNC align on|off|pad` (17.00 x86: also pad+callee, pad-callee, and each pad "
+                 "with +untrained)" % where)
     if not fp:
         sys.exit("c2force: %s: frame alignment is not ported to c2 %s (14.00, 15.00, 17.00 x86: on, off, pad; "
                  "docs/c2/c2force.md \"Frame alignment\")" % (where, c2trace.c2build.name()))
@@ -3679,10 +3687,11 @@ def frame_line(f, where):
 
 
 def parse_frame(text, fname):
-    """--force frame:align=on|off|pad|pad+callee|pad-callee -> `frame FUNC align MODE`."""
+    """--force frame:align=on|off|pad|pad+callee|pad-callee|pad+untrained -> `frame FUNC align MODE`."""
     m = re.fullmatch(r"frame:align=([\w+-]+)", text)
     if not m:
-        sys.exit("c2force: --force %r: want frame:align=on|off|pad (17.00 x86: also pad+callee, pad-callee)" % text)
+        sys.exit("c2force: --force %r: want frame:align=on|off|pad (17.00 x86: also pad+callee, pad-callee, and each "
+                 "pad with +untrained)" % text)
     frame_line([fname, "align", m.group(1)], "--force %r" % text)
     return "frame %s align %s" % (fname, m.group(1))
 
@@ -4055,11 +4064,12 @@ INSEG = re.compile(r"[^\s/#]+(?:#[1-9]\d*)?")
 
 def inline_line(func, path, yn, where):
     """The directive line `inline FUNC PATH yes|no`, checked (as the DLL reads it: its limits are FUNC_MAX for FUNC and
-    for each callee name, 4095 characters for PATH, 32 sites a PATH)."""
+    for each callee name, INPATH_MAX characters for PATH, 32 sites a PATH)."""
     segs = path.split("/")
-    if yn not in ("yes", "no") or not all(INSEG.fullmatch(s) for s in segs) or len(segs) > 32 or len(path) > 4095:
+    if yn not in ("yes", "no") or not all(INSEG.fullmatch(s) for s in segs) or len(segs) > 32 or \
+            len(path) > INPATH_MAX:
         sys.exit("c2force: %s: want `inline FUNC CALLEE[#k] yes|no` (or a PATH A[#i]/B[#j]/CALLEE[#k] of at most 32 "
-                 "sites, 4095 characters; #k from 1)" % where)
+                 "sites, %d characters; #k from 1)" % (where, INPATH_MAX))
     if len(func) > FUNC_MAX or any(len(s.split("#")[0]) > FUNC_MAX for s in segs):
         sys.exit("c2force: %s: a name longer than %d characters (FNMAX)" % (where, FUNC_MAX))
     return "inline %s %s %s" % (func, path, yn)
@@ -8995,7 +9005,7 @@ def _main(argv):
         # a c2trace.dll before FNMAX logged names cut to 79 characters (its `$` strings), but the DLL compares a
         # directive's FUNC with c2's whole name: a cut name in the directives is never reached (M&B, long C++ names).
         # The full decorated --func restores it, and so does our listing's PROC line that starts with the cut name.
-        # A log of today's DLL has the whole name (up to 1023 characters).
+        # A log of today's DLL has the whole name (up to FUNC_MAX characters).
         if len(a.func) > len(fname) and a.func.startswith(fname):
             fname = a.func
         else:

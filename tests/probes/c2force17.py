@@ -1,6 +1,6 @@
 # c2force on cl 17.00.61030 (Visual C++ 2012), both compilers: every kind of line applied once (docs/c2/c2force.md
 # "cl 17.00"), the code changed, and the forced program printing what the unforced one prints. tests/data/c2f17: f.cpp,
-# t.cpp, s.cpp, p.c and their drivers; al.cpp, m.cpp, i.cpp and sw.c have their own main. Runs once, whatever C2_BUILD
+# t.cpp, s.cpp, p.c and their drivers; al.cpp, par.cpp, m.cpp, i.cpp and sw.c have their own main. Runs once, whatever C2_BUILD
 # is, when the two traced toolchains are set up.
 import concurrent.futures as _cf, json as _json, re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 
@@ -66,6 +66,12 @@ _F17 = [
     ("f.cpp", "cm", ["reg:t173=edx"], "applied", "", 86),
     ("f.cpp", "cm", ["reg:t220=edx"], "applied", "", 64),
     ("s.cpp", "cv", ["conv:two=dead=1"], "applied", "", 0),
+    # an argument number of two digits (refused from 10 on before 2026-12-24)
+    ("par.cpp", "manyc", ["conv:?many@@YAHHHHHHHHHHHHH@Z=dead=10,11"], "applied", "", 0),
+    # the parameter order a whole-program link gives a padded function, in the function and in its caller
+    ("par.cpp", "ordc", ["conv:?ord@@YAHUP@@H0H@Z=params"], "applied", "", 86),
+    ("par.cpp", "::ord", ["conv:?ord@@YAHUP@@H0H@Z=params"], "applied", "", 86),
+    ("par.cpp", "loc", ["frame:align=pad+untrained"], "applied", "/O1 /Oy-", 86),
     ("s.cpp", "oc", ["cwidth:c1=4"], "applied", "", 86),
     ("f.cpp", "fp", ["fpreg:s=mem"], "applied", "/O2 /arch:IA32", 86),
     ("f.cpp", "fp", ["fpreg:b=st"], "applied", "/O2 /arch:IA32", 86),
@@ -111,7 +117,7 @@ def _f17(job):
     c2, (src, fn, force, want, flags, only) = job[0], job[1][:6]
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
-    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "sw.c", "k.c", "rl.c", "nc.c") else os.path.join(D, "drv%s.cpp" % src[0])
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "par.cpp", "sw.c", "k.c", "rl.c", "nc.c") else os.path.join(D, "drv%s.cpp" % src[0])
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
                  fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
                 ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +
@@ -197,6 +203,30 @@ def _nest():
         t = open(p, errors="replace").read() if os.path.exists(p) else ""
         m = _re.search(r"^\?nest@@\S+ PROC.*?ENDP", t, _re.M | _re.S)
         out.append([" ".join(x) for x in _re.findall(r"\b(push|pop|call)\s+(\??\w+)", m[0])] if m else None)
+    return out
+
+
+def _untrained():
+    """par.cpp's `loc`, two 8-byte locals. -> its `sub esp` and the locals' distances from ebp: stock, with `pad` and with
+    `pad+untrained`; and what `conv dead=31`, one past c2's own limit, says"""
+    src = os.path.join(HERE, "tests", "data", "c2f17", "par.cpp")
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+    out = []
+    for f in ("blocks:", "frame:align=pad", "frame:align=pad+untrained", "conv:?many@@YAHHHHHHHHHHHHH@Z=dead=31"):
+        k = _tf.mkdtemp(prefix="c2f17_")
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00-x86", src, "--func", "loc",
+                     "--force", f, "--keep", k, "--", "/nologo", "/GS-", "/O1", "/Oy-"], capture_output=True, text=True,
+                    cwd=HERE, env=env)
+        if "dead" in f:
+            out.append("c2 can drop arguments 0 to 30" in r.stdout + r.stderr)
+            continue
+        p = os.path.join(k, "forced", "par.asm")
+        t = open(p, errors="replace").read() if os.path.exists(p) else ""
+        m = _re.search(r"^\?loc@@\S+ PROC.*?ENDP", t, _re.M | _re.S)
+        t = m[0] if m else ""
+        at = {n: int(v) for n, v in _re.findall(r"^(_\w+\$) = (-\d+)", _re.sub(r"(?m)^\?.*", "", open(p, errors="replace").read()) if
+                                               os.path.exists(p) else "", _re.M)}
+        out.append((_re.findall(r"sub\s+esp, (\d+)", t), sorted(at.get(n, 0) for n in set(_re.findall(r"lea\s+\w+, DWORD PTR (_\w+\$)\[ebp\]", t)))))
     return out
 
 
@@ -289,6 +319,9 @@ def c2force17_tests():
     check("c2force17 17.00-x86 frame align: with `pad` one `add esp` after two cdecl calls, with `pad+callee` one after "
           "each", _pops(), [[24], [12, 12]])
     entry, leave = ["push ecx", "push esi", "push edi", "push 5"], ["call ?pick", "pop edi", "pop esi", "pop ecx"]
+    check("c2force17 17.00-x86 frame align: `pad` puts the unused slot above the locals, `pad+untrained` below them; "
+          "`conv dead=31` is refused with c2's own limit", _untrained(),
+          [(["16"], [-16, -8]), (["20"], [-20, -12]), (["20"], [-16, -8]), True])
     check("c2force17 17.00-x86 conv align: a call among another call's arguments gets `push ecx` / `pop ecx` around it, and "
           "no register more is saved", _nest(), [entry + ["call ?g"] + leave,
                                                  entry + ["push ecx", "call ?g", "pop ecx"] + leave])

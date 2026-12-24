@@ -111,3 +111,6 @@ has no table: every tool was written for it first.
   Not on 13.10.3077 or any other build yet.
 - 2026-12-23: c2force on 17.00 x86: `frame FUNC align pad+callee` / `pad-callee` and `conv CALLEE align` (what a whole-program
   link does around a padded callee; pull request #32 by MatiasIsGood). Refused on every other build.
+- 2026-12-24: c2force on 17.00 x86: `conv FUNC params` (the stack parameter order of a padded function) and `frame FUNC align
+  pad+untrained` (the pad below the locals). On every build: function names up to 4096 characters (1023 before) and
+  `conv CALLEE dead=K` up to 30 (9 before). prove_layout: jump tables with holes, copied jump blocks, `--with lines:PATH`.

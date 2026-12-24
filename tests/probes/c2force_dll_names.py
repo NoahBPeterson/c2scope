@@ -1,5 +1,6 @@
 # c2trace.dll's directive reading (audit B3 and B4, 2026-11-30): `VAR#k` counts every sighting whatever the line order,
-# and FUNC names up to 1023 characters reach the function (the parsers read 255 before). Traced compiles of
+# and FUNC names up to 4096 characters, the front end's own limit, reach the function (the parsers read 255, then 1023,
+# before). Traced compiles of
 # tests/data/c2force/force.c (twowebs: i has two webs) and tests/data/c2force/longname.cpp (the same body in a template
 # member whose decorated name is 279 characters), with the directive file given straight to the DLL (env C2FORCE), so
 # the log shows what the DLL itself did with each line.
@@ -39,10 +40,10 @@ def _code(listing):
 
 def c2force_dll_names_tests():
     if lacking("regs") or X64 or ARCH:
-        skip("c2force DLL names: #k order, long FUNC (5 checks)", lacking("regs") or "x86 Color only")
+        skip("c2force DLL names: #k order, long FUNC (6 checks)", lacking("regs") or "x86 Color only")
         return
     if not (_c2b.get("force") if _c2b.table() is not None else True):
-        skip("c2force DLL names: #k order, long FUNC (5 checks)", "no decision point in this build's table")
+        skip("c2force DLL names: #k order, long FUNC (6 checks)", "no decision point in this build's table")
         return
     force = os.path.join(HERE, "tests", "data", "c2force", "force.c")
     w = "s" if c2build.name() == "12.00.8966" else "i"      # the variable with two webs (12.00: i has one, s two)
@@ -79,8 +80,8 @@ def c2force_dll_names_tests():
           "and takes a long layout ORDER",
           (bool(_re.search(r"^# c2force 0 bad \(a VAR longer than 255 characters\)$", log, _re.M)),
            [k for _w, k in _verdicts(log).get(1, [])], py, _cf.FUNC_MAX, _cf.VAR_MAX, ly),
-          (True, [1], True, 1023, 255, True))
-    # B4: a 279-character FUNC applies; one over 1023 is one bad line (not a FUNC cut short whose rest is read as VAR)
+          (True, [1], True, 4096, 255, True))
+    # B4: a 279-character FUNC applies; a 1,600-character one too; one over 4096 is one bad line (not a FUNC cut short whose rest is read as VAR)
     longsrc = os.path.join(HERE, "tests", "data", "c2force", "longname.cpp")
     _log, lst = _forced(longsrc, ["reg _nothing x eax"], flags=("/O2", "/TP"))
     m = _re.search(r"^(\?twowebs@\S+) PROC", lst, _re.M)
@@ -88,9 +89,23 @@ def c2force_dll_names_tests():
     log, _l = _forced(longsrc, ["reg %s %s#1 edi" % (name, w), "reg %s %s#2 edi" % (name, w)], flags=("/O2", "/TP"))
     check("c2force DLL FUNC: a 279-character name read whole and applied (i#1, i#2)",
           (len(name), _verdicts(log)), (279, {0: [("applied", 1)], 1: [("applied", 2)]}))
-    log, _l = _forced(longsrc, ["reg ?%s i edi" % ("x" * 1023), "reg %s %s#1 edi" % (name, w)], flags=("/O2", "/TP"))
-    check("c2force DLL FUNC: one over 1023 characters is `bad`, and the next line still applies",
-          (bool(_re.search(r"^# c2force 0 bad \(FUNC longer than 1023 characters\)$", log, _re.M)),
+    # MSVC-2012-Decomp 0x101cddb0: a std::map member's name of over 1,023 characters (refused before)
+    d = tempfile.mkdtemp(prefix="c2force_names_")
+    big = os.path.join(d, "big.cpp")
+    pad = "Pad" * 145
+    t = open(longsrc).read()
+    for k in ("One", "Two", "Three"):
+        t = t.replace("Number%sForThe" % k, "Number%s%sForThe" % (k, pad))
+    open(big, "w").write(t)
+    _log, lst = _forced(big, ["reg _nothing x eax"], flags=("/O2", "/TP"))
+    m = _re.search(r"^(\?twowebs@\S+) PROC", lst, _re.M)
+    bname = m.group(1) if m else "?"
+    log, _l = _forced(big, ["reg %s %s#1 edi" % (bname, w), "reg %s %s#2 edi" % (bname[:-1] + "Y", w)], flags=("/O2", "/TP"))
+    check("c2force DLL FUNC: a name of over 1,023 characters applied; one that differs in the last character is another",
+          (len(bname) > 1500, _verdicts(log).get(0), "applied" in str(_verdicts(log).get(1))), (True, [("applied", 1)], False))
+    log, _l = _forced(longsrc, ["reg ?%s i edi" % ("x" * 4096), "reg %s %s#1 edi" % (name, w)], flags=("/O2", "/TP"))
+    check("c2force DLL FUNC: one over 4096 characters is `bad`, and the next line still applies",
+          (bool(_re.search(r"^# c2force 0 bad \(FUNC longer than 4096 characters\)$", log, _re.M)),
            _verdicts(log).get(1)), (True, [("applied", 1)]))
     # the trace's own `$` strings carry the whole name (they were cut at 79): c2force --func twowebs names the function
     # by its 279 characters and applies (before: "is cut to 79 characters in the trace", exit)
