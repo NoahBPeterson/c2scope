@@ -26,7 +26,7 @@ import argparse, collections, json, os, re, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import callcases, callcases_callee, liftforms                                                            # noqa: check_python, FLOATS
+import callcases, callcases_callee, callcases_frame, liftforms                                                            # noqa: check_python, FLOATS
 
 # ---- the cases ------------------------------------------------------------------------------------------------------
 # A case: name -> {role: [instructions]}. Role c is the caller, `void __cdecl c(char* p, int a, int b)`; e and f are what it
@@ -539,7 +539,10 @@ def unit(group, name, text, roles="ce", flags="/O2", ret=None):
 
 for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs, seen):
     _f()
+_G[0] = "stack and flags"
+callcases_frame.written(case)
 callcases.fill(unit)
+callcases_frame.fill(unit)
 callcases_callee.fill(unit)
 
 

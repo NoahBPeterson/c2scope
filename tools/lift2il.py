@@ -1142,8 +1142,8 @@ class Lifter:
                 j -= 1                                 # /Od: the index reloaded from its slot after the ja
             off = 0                                    # `cmp r, N; ja D; dec r; jmp [r*4+T]`: cases from 1 (an
             dj = self.ins[j] if j >= 1 else None       # __int64 switch, M&B Operation::execute 0x4ac2af)
-            if dj is not None and btab is None and full(self.md.reg_name(dj.operands[0].reg)) == full(idxreg) \
-                    if dj.operands and dj.operands[0].type == X.X86_OP_REG else False:
+            if dj is not None and btab is None and dj.operands and dj.operands[0].type == X.X86_OP_REG and \
+                    full(self.md.reg_name(dj.operands[0].reg)) == full(idxreg):
                 if dj.mnemonic == "dec":
                     off, j = 1, j - 1
                 elif dj.mnemonic == "sub" and dj.operands[1].type == X.X86_OP_IMM:
@@ -2221,6 +2221,9 @@ class Lifter:
                 return True
             if self.pushes_room(k):
                 return True
+            if i.op_str in ("ecx", "edx") and any(isinstance(d[0], int) and self.ins[d[0]].mnemonic == "call" and
+                                                  d[0] not in self.edx_ret for d in self.reach_defs.get((k, i.op_str), ())):
+                return True                                    # what a call left there: room, a pointer fills it
             if i.op_str in ("ecx", "edx", "eax"):              # room for a value stored next?
                 for j in self.ins[k + 1:k + 8]:
                     if j.mnemonic in ("push", "pop", "call", "ret") or j.mnemonic[0] == "j":
@@ -2836,14 +2839,19 @@ class Lifter:
         for a, ss in self.succ.items():
             for s in ss:
                 preds[s].append(a)
+        # a jump back to the entry brings the registers it reads there changed (a saved one, only pushed there, is not read)
+        first, done = {"eax", "ecx", "edx"}, set()
+        for k in self.bl[0] if preds[0] else ():
+            first |= set(acc[k][0]) - done if self.ins[k].mnemonic != "push" else set()
+            done |= set(acc[k][1])
         changed = True
         while changed:
             changed = False
             for bn in range(n):
-                inn = dict(IN[0]) if bn == 0 else {}
-                if bn != 0:
-                    for p in preds[bn]:
-                        for r, ds in (OUT[p] or {}).items():
+                inn = {r: {("entry", r)} for r in IN[0]} if bn == 0 else {}
+                for p in preds[bn]:
+                    for r, ds in (OUT[p] or {}).items():
+                        if bn or r in first:
                             inn.setdefault(r, set()).update(ds)
                 out = {r: set(ds) for r, ds in inn.items()}
                 out.update({r: set(ds) for r, ds in gen[bn].items()})
@@ -4014,6 +4022,13 @@ class Lifter:
                         w_ = next((q for q in range(k, b[0] - 1, -1) if self.sets_flags(q)), None)
                         if w_ is None or w_ == k or w_ in self.pair_pieces or w_ in self.skip:
                             flags = self.carry = None      # (`sub; sbb; cmp eax, 20; mov [m], ecx; ..; jne`: the cmp's)
+                        s_ = next((q for q in range(b[-1], b[0], -1) if self.sets_flags(q)), None)
+                        if flags is None and self.ins[b[-1]].mnemonic in ("js", "jns") and s_ is not None and s_ <= k and \
+                                self.ins[s_].mnemonic in ("sbb", "adc") and s_ in self.pair_pieces:
+                            half, src = self.temp(), self.temp("1008")   # `if (a - b < 0)`: the difference's sign
+                            self.emit(k, "sar", [src], [self.pair_tok(dv), "32:1004"])
+                            self.emit(k, "OPASSIGN", [half], [src])
+                            flags = Flags(half, "0:1004", "logic")
                         if k in self.split64:          # the halves other code reads (find_i64)
                             tok, kl_, rl_, kh_, rh_, wl, wh = self.split64[k]
                             if wl:
@@ -4188,7 +4203,8 @@ class Lifter:
                                 edge(sw["default"], esp, k)
                             sw["fpu"] = list(self.fpu)
                             depth.setdefault(sw["default"], esp)
-                        if i.address == (sw["cmp"] or sw["movzx"]):
+                        if i.address in (sw["cmp"], sw["movzx"]) and "idxtok" not in sw and (k, sw["idx"]) in self.reach:
+                            # (/Od compares the variable in memory and loads the register after the jump)
                             sw["idxtok"] = "%s:1004" % self.var_read(k, sw["idx"])
                         continue
                     if i.address in self.switches:
@@ -8866,6 +8882,18 @@ class Lifter:
             else:
                 chains[it["k1"]] = it
                 self.skip.update(it["pieces"] - {it["k1"]})
+        # `sub lo, x; sbb hi, y; js T; jg F; cmp lo, 0; jb T; F:` (a - b >= 0): below 0 is never so, both ways of the jg end
+        # at F, and what it asks of an overflow decides nothing
+        for n in range(len(self.bl) - 3):
+            j1, j2, b3 = ins[self.bl[n][-1]], ins[self.bl[n + 1][0]], self.bl[n + 2]
+            z = ins[b3[-2]] if len(b3) > 1 else None
+            if j1.mnemonic == "js" and len(self.bl[n + 1]) == 1 and j2.mnemonic == "jg" and z is not None and \
+                    ins[b3[-1]].mnemonic == "jb" and tgt(ins[b3[-1]]) == tgt(j1) and tgt(j2) == ins[self.bl[n + 3][0]].address and \
+                    (z.mnemonic == "cmp" and z.operands[1].type == X.X86_OP_IMM and z.operands[1].imm == 0 or
+                     z.mnemonic == "test" and z.operands[0].type == z.operands[1].type == X.X86_OP_REG and
+                     z.operands[0].reg == z.operands[1].reg) and all(ins[q].mnemonic == "mov" for q in b3[:-2]) and \
+                    preds[n + 1] == {n} and preds[n + 2] == {n + 1}:
+                self.skip.update((self.bl[n + 1][0], b3[-1]))
         for k_, d_ in self.dvrm.items():
             self.skip.update(d_["pieces"] - {k_})
             for n_ in "AB":                               # a callee's edx:eax divided: one __int64
@@ -9845,6 +9873,10 @@ def run_walks(img, va, size, mask=None, partial=False, od=False):
         lf, il = walk1(strict, False, {})
         if not od and lf.returns_object():
             lf, il = walk1(strict, True, {})
+        for l in il if isinstance(il, list) else il.split("\n"):
+            if "_u_" in l and re.search(r"[\s\[+]_u_e\w\w[:*]", l):    # (esp's own value, or a read the webs do not know)
+                lf.flow_bad.append("%s's value at %s" % (l.split("_u_")[1][:3], l.split()[1]))
+                break
         return lf, il
     err = None
     try:
