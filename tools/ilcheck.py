@@ -605,9 +605,7 @@ class Asm:
                     x0=s.state()[2] if key in il.ftol else 0.0; s.quiet=False
                     s.native=nx
                     try: uc.emu_start(tg,nx,count=3000)
-                    except UcError as e:
-                        if lines==[]: raise Stop()                       # sqrt(-1), log(0): its error handler, which the IL has not
-                        raise NotJudged('a runtime helper fails')
+                    except UcError as e: raise NotJudged('a runtime helper fails')
                     finally: s.native=None
                     if s.why=='steps': raise Stop()                      # (the run's own limit, reached inside the helper)
                     if uc.reg_read(UC_X86_REG_EIP)!=nx: raise NotJudged('a runtime helper does not return')

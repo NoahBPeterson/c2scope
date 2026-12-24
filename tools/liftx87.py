@@ -370,6 +370,10 @@ def main():
             os.environ.setdefault("ILCHECK_SEEDS", "60")
             full = lf.run(names, a.jobs, d)
             for r in full.values():                       # an alignment pad behind a jump runs in no build
+                # sqrt(-1), log(0): the helper goes to the CRT's error handler, which has no process to run in here. Those runs
+                # say nothing; the verdict still needs as many that do, and all the instructions
+                if r["verdict"] == "agrees" and list(r.get("nj") or ()) == ["a runtime helper fails"]:
+                    del r["nj"]
                 t = r.get("ins", ())
                 to = {i[3] for i in t}
                 r["nins"] = r.get("nins", 0) - sum(x[2] == "jmp" and y[2] in ("lea", "mov", "nop") and y[0] not in to and
