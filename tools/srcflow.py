@@ -401,6 +401,29 @@ def retest(t, opts):
     return False
 
 
+def same_test(t, opts):
+    """`if (d) goto M; goto N;` where N stands right behind another `if (d) goto M;`: a jump to that one. c2 turns a loop
+    round (`while (c) B; if (!d) ..`) and follows the known test into a copy of the one behind it (the heap functions of
+    <algorithm>)."""
+    from degoto import gotos, _newlab, N
+    same = lambda a, b: a.kind == b.kind and (a.text or "") == (b.text or "") and (
+        a.kind == "stmt" or _one_goto(a) is not None and _one_goto(a) == _one_goto(b) and a.cond == b.cond)
+    for lst, i, g, p in gotos(t):
+        ll, j = t.label_at(g.lab)
+        k = 0
+        while k < i and k < j and lst[i - 1 - k] is not ll[j - 1 - k] and same(lst[i - 1 - k], ll[j - 1 - k]):
+            k += 1
+        if not k or not any(x.kind == "if" for x in ll[j - k:j]) or lst is ll and i - k <= j <= i:
+            continue
+        L = _newlab(g.lab)
+        ll.insert(j - k, N("label", lab=L))
+        q = next(q for q, x in enumerate(lst) if x is g)
+        lst[q - k:q + 1] = [N("goto", lab=L)]
+        t.reindex()
+        return True
+    return False
+
+
 def and_else(t, opts):
     """`if (a) { S; if (b) { X; goto L; } } Y; L:` is `if (a && (S, b)) { X } else { Y }`: only the way on which every test
     held skips Y, so the tests are one condition."""

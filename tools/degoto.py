@@ -1662,7 +1662,7 @@ def _outer_first(t):
 RULES = dict(backjoin=r_backjoin, casetail=r_casetail, flagexit=r_flagexit, dupblock=r_dupblock, flag=r_flag, merge=r_merge, loopexit=r_loopexit, rotate=r_rotate, retarget=r_retarget, elsepush=r_else_push, cleanup=r_cleanup, switch=r_switch, swstub=r_switch_stub, jump=r_jump, tail=r_tail, ifneg=r_ifneg, sc=r_shortcircuit,
              whilel=r_while, dowhile=r_dowhile, move=r_move, wrap=r_wrap, loopwrap=r_loopwrap,
              unthread=lambda t, o: _srcflow().unthread(t, o), splitexit=lambda t, o: _srcflow().split_exit(t, o),
-             andelse=lambda t, o: _srcflow().and_else(t, o), retest=lambda t, o: _srcflow().retest(t, o), backret=lambda t, o: _srcflow().back_return(t, o))
+             sametest=lambda t, o: _srcflow().same_test(t, o), andelse=lambda t, o: _srcflow().and_else(t, o), retest=lambda t, o: _srcflow().retest(t, o), backret=lambda t, o: _srcflow().back_return(t, o))
 
 
 def _srcflow():
@@ -1711,7 +1711,7 @@ JOINED = [("join-" + n, ["cleanup", "switch", "jump", "casetail", "backjoin"] + 
 
 # the source's own flow, where the jumps show it (srcflow.py): tests c2 threaded put back, a switch's body to its default
 def _src(rules):
-    out = ["cleanup", "unthread", "retest", "backret", "swstub"]
+    out = ["cleanup", "unthread", "retest", "sametest", "backret", "swstub"]
     for x in rules:
         if x not in ("cleanup", "switch"):
             out += [x, "splitexit", "andelse"] if x == "sc" else [x]

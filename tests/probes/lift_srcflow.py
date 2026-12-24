@@ -73,3 +73,7 @@ _t = _sf.one_store("int f(int a4)\n{\n    int t1;\n    int t2;\n    int t3;\n   
                    "            *(int*)((char*)(a4)) = (int)(t2);\n            t3 = (int)(t2);\n            return (int)(t3);\n        }\n"
                    "        *(int*)((char*)(a4)) = (int)(t1);\n    }\n    t4 = (int)(*(int*)((char*)(a4)));\n    return (int)(t4);\n}")
 check("srcflow.one_store", (_t.count("return"), _t.count("*(int*)((char*)(a4)) = "), "t1 = t2;" in _t) if _t else None, (1, 1, True))
+# `while (n < k) ..; if (n == k) ..`, the loop turned round and the second test copied: one loop, one test
+_v = _dg.variants("int f(int n, int k)\n{\n    if (n >= k) {\n        if (n != k) goto L9;\n        goto L2;\n    }\n    L1:;\n    n = (int)(h(n));\n"
+                  "    if (n < k) goto L1;\n    if (n != k) goto L9;\n    L2:;\n    g(n);\n    L9:;\n    return (int)(n);\n}")
+check("srcflow.same_test", (_v[0][1].count("n == k"), _v[0][1].count("n != k"), "while (0)" in _v[0][1]), (1, 0, False))
