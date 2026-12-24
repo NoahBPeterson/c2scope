@@ -31,6 +31,10 @@ the original computed it, when the code itself shows it:
             source (`if (g) { T* p = g; ..`), not one variable, which is coloured callee-saved at once.
   object    the object of a method call, a load the original issued before the load of an argument: named before the
             call. In place it is evaluated after the arguments.
+  storeback a parameter read and written back to its own place (`p = this->q = a; .. a = p`): the original has the
+            store, which c2 removes as storing what is there already unless the barrier stands before it.
+  armcall   `if (c) t = 1; else t = 0; InterlockedExchangeAdd(p, t);` with a branch in the original: a call in each
+            arm. One call after a chosen constant is setcc.
   tableix   `if (v == table[index])` with both globals: the index named first.
 """
 import os
@@ -450,9 +454,47 @@ def tableix(text, lf=None):
     return _name(text, pick)
 
 
+def storeback(text, lf=None):
+    """Spore 00bf5b90."""
+    def one(m):
+        read = r"(?m)^ +%s = \(int\)\(\(int\)\(\*\(int\*\)&%s\)\);$" % (m.group(3), m.group(2))
+        return m.group(1) + "_ReadWriteBarrier();\n" + m.group(0) if re.search(read, text) else m.group(0)
+    out = re.sub(r"(?m)^( +)\*\(int\*\)&(a\d+) = \(int\)\((t\d+)\);$", one, text)
+    return None if out == text else out if "void _ReadWriteBarrier" in out else _BARRIER + out
+
+
+_ARMS = re.compile(r"(?m)^( +)(\} else )?if \((.*)\) \{\n +(t\d+) = \(int\)\(\(int\)(\d+)\);\n\1\} else \{\n"
+                   r" +\4 = \(int\)\(\(int\)(\d+)\);\n\1\}\n"
+                   r"\1(_InterlockedExchange(?:Add)?\([^;\n]*, \(long\)\()\4(\)\);)$")
+
+
+def armcall(text, lf):
+    """Spore 007b64f0, 00fb9fc0 (a reference count's release)."""
+    if any(i.mnemonic.startswith("set") for i in lf.ins):
+        return None
+
+    def one(m):
+        i, v = m.group(1), m.group(4)
+        if _uses(text, v) != 4:                     # its declaration, two values, the call
+            return m.group(0)
+        arm = lambda c: "%s    %s(int)%s%s\n" % (i, m.group(7), c, m.group(8))
+        return "%s%sif (%s) {\n%s%s} else {\n%s%s}" % (i, m.group(2) or "", m.group(3), arm(m.group(5)), i, arm(m.group(6)), i)
+    out = _ARMS.sub(one, text)
+    for v in {m.group(4) for m in _ARMS.finditer(text)}:
+        out = _drop_decl(out, v)
+    return out if out != text else None
+
+
+def last(text):
+    """The rules for a finished version (il2c_lift.unit's last step)."""
+    if os.environ.get("L2C_STMTORDER", "1") != "1" or os.environ.get("L2C_SO_STOREBACK", "1") != "1":
+        return text
+    return storeback(text) or text
+
+
 def rules():
     on = lambda n: os.environ.get("L2C_SO_" + n.strip("_").upper(), "1") == "1"
     if os.environ.get("L2C_STMTORDER", "1") != "1":
         return []
     return [f for f in (zero, step, rmw, argcall, barrier, vtend, atomic, counter, innerarg, lastarg, bvcopy,
-                        globinc, retest, object_, tableix) if on(f.__name__)]
+                        globinc, retest, object_, tableix, armcall) if on(f.__name__)]

@@ -4058,6 +4058,9 @@ def unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         import copyfix2                         # callees with registers of their own: static stand-ins
         vs = [(n_, copyfix2.conv_stub(t_, lf.custom_calls, bool(flags) and "/TC" in flags.split())) for n_, t_ in vs]
     vs = [(n_, squares_in_place(t_)) for n_, t_ in vs]     # (a square whose copies a later step removed: 00c88870)
+    if not (flags and "/Od" in flags.split()):
+        import stmtorder                         # (a parameter's own value stored back: its type is settled only now)
+        vs = [(n_, stmtorder.last(t_)) for n_, t_ in vs]
     if os.environ.get("L2C_FIRSTPICK", "1") == "1":
         import firstpick                         # the versions the machine code speaks for first (firstpick.py): last
         vs = firstpick.order(vs, lf, va, flags)
