@@ -1,0 +1,961 @@
+"""vecinsert.py: a vector's insertion of n copies of a value, written as the library writes it (il2c_lift, /O2).
+
+`insert(position, n, value)` of a vector {begin, end, capacity} is one algorithm in every C++ library: with room, a copy
+of the value, the elements behind the position moved up in one of two ways, the gap filled; without, new storage of
+twice the size or what is needed, the elements before and behind moved over, the old storage freed. cl inlines the
+helpers it is made of (max, allocate, the copies that take an iterator tag by value) and the lift writes what came of
+them: a dozen temporaries and loads whose order decides cl's registers. No rewrite of one statement gets that right; the
+whole does. So the lifted tree is evaluated (Eval: every temporary as a sum of parameters, members and results), the
+algorithm's parts are looked up in it (`Roles`), and the function is written again from them:
+
+  what the function's own code gives    the element's size, the functions it calls and in which order they take their
+                                        operands, whether a copy returns an iterator through a pointer or takes a tag, the
+                                        copy and the end of the local value, how the old storage is freed
+  what is the algorithm's               names, scopes, which member is read again and which is kept
+
+rewrite(text) returns the new unit or None; why(text) says what was not understood (for a new kind of element).
+"""
+import os
+import textre as re
+
+import branchform
+import degoto
+from degoto import walk_nodes
+
+ON = os.environ.get("L2C_VECINSERT", "1") == "1"
+
+
+class No(Exception):
+    pass
+
+
+# ---- expressions --------------------------------------------------------------------------------------------------
+# A value is a sum: (constant, ((atom, factor), ..)) with the atoms sorted. Atoms are tuples: ('p', name) a parameter,
+# ('m', offset, version) a member of the object, ('s', name, offset, version) a slot of the frame, ('l', type, address,
+# version) another load, ('r', n) the n-th call's result, ('d', value, op, k) a quotient, ('o', op, a, b) what is left,
+# ('phi', condition, a, b), ('a', name, offset) an address in the frame, ('g', name).
+
+TOK = re.compile(r"\s*(0x[0-9a-fA-F]+|\d+\.\d*f?|\d+u?|[A-Za-z_]\w*|->|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||\+\+|--|[-+*/%&|^~!<>=?:.,()\[\]])")
+TYPES = {"int", "unsigned", "char", "short", "float", "double", "void", "volatile", "const", "bool", "signed"}
+
+
+def tokens(s):
+    out, i = [], 0
+    while i < len(s):
+        if s[i:].isspace():
+            break
+        m = TOK.match(s, i)
+        if not m:
+            raise No("token " + s[i:i + 20])
+        out.append(m.group(1))
+        i = m.end()
+    return out
+
+
+def con(k):
+    return (k, ())
+
+
+def atom(a):
+    return (0, ((a, 1),))
+
+
+def add(x, y, f=1):
+    d = dict(x[1])
+    for a, c in y[1]:
+        d[a] = d.get(a, 0) + c * f
+    return (x[0] + y[0] * f, tuple(sorted(((a, c) for a, c in d.items() if c), key=repr)))
+
+
+def mul(x, k):
+    return (x[0] * k, tuple((a, c * k) for a, c in x[1] if k))
+
+
+class Eval:
+    """Values of expressions, as the statements before them left the variables."""
+
+    def __init__(self, params):
+        self.env = {p: atom(("p", p)) for p in params}
+        self.env["self"] = atom(("p", "self"))
+        self.ver = {}
+        self.n = 0
+        self.at = 0
+        self.calls = []
+
+    # -- reading
+    def value(self, s):
+        self.t, self.i = tokens(s), 0
+        v = self.tern()
+        if self.i != len(self.t):
+            raise No("rest of " + s[:60])
+        return v
+
+    def peek(self, k=0):
+        return self.t[self.i + k] if self.i + k < len(self.t) else ""
+
+    def take(self, x=None):
+        c = self.peek()
+        if x is not None and c != x:
+            raise No("%s, not %s" % (c, x))
+        self.i += 1
+        return c
+
+    def tern(self):
+        c = self.binary(0)
+        if self.peek() == "?":
+            self.take()
+            a = self.tern()
+            self.take(":")
+            return phi(c, a, self.tern())
+        return c
+
+    LEVELS = (("||",), ("&&",), ("|",), ("^",), ("&",), ("==", "!="), ("<", ">", "<=", ">="), ("<<", ">>"), ("+", "-"), ("*", "/", "%"))
+
+    def binary(self, n):
+        if n == len(self.LEVELS):
+            return self.unary()
+        u = self.t[self.i:self.i + 3] == ["(", "unsigned", "int"]
+        x = self.binary(n + 1)
+        while self.peek() in self.LEVELS[n]:
+            op = self.take()
+            y = self.binary(n + 1)
+            x = self.op(op, x, y, u)
+        return x
+
+    def op(self, op, x, y, u):
+        if op == "+":
+            return add(x, y)
+        if op == "-":
+            return add(x, y, -1)
+        if op == "*" and not y[1]:
+            return mul(x, y[0])
+        if op == "*" and not x[1]:
+            return mul(y, x[0])
+        if op == "<<" and not y[1]:
+            return mul(x, 1 << y[0])
+        if op in ("/", ">>") and not y[1]:
+            return atom(("d", x, op, y[0]))
+        return atom(("o", op + ("u" if u and op in ("<", ">", "<=", ">=") else ""), x, y))
+
+    def cast(self):
+        """The cast at the cursor as (words, stars), or None."""
+        if self.peek() != "(" or self.peek(1) not in TYPES and not (self.peek(1).startswith(("il2c_", "C_", "G")) and self.peek(2) == "*"):
+            return None
+        j, words = 1, []
+        while self.peek(j) in TYPES or j == 1:
+            words.append(self.peek(j))
+            j += 1
+        stars = 0
+        while self.peek(j) == "*":
+            stars += 1
+            j += 1
+        if self.peek(j) != ")":
+            return None
+        self.i += j + 1
+        return [w for w in words if w not in ("volatile", "const")], stars
+
+    def unary(self):
+        c = self.cast()
+        if c:
+            v = self.unary()
+            if c[0] in (["int"], ["unsigned", "int"], ["char"], ["void"], ["unsigned", "char"]) and (c[1] or c[0][-1] == "int"):
+                self.last = c
+                return v
+            if c[1]:
+                self.last = c
+                return v
+            return atom(("cast", " ".join(c[0]), v))
+        t = self.peek()
+        if t == "*":
+            self.take()
+            self.last = None
+            v = self.unary()
+            ty = self.last
+            if not ty or ty[1] != 1:
+                raise No("load of no type")
+            self.last = None
+            return self.load(v, " ".join(ty[0]))
+        if t == "&":
+            self.take()
+            return self.address()
+        if t == "-":
+            self.take()
+            return mul(self.unary(), -1)
+        if t in ("!", "~"):
+            self.take()
+            return atom(("o", t, self.unary(), con(0)))
+        return self.post()
+
+    def address(self):
+        n = 0
+        while self.peek() == "(":
+            self.take()
+            n += 1
+        name = self.take()
+        off = 0
+        while self.peek() in (".", "["):
+            if self.take() == ".":
+                name += "." + self.take()
+            else:
+                k = self.tern()
+                if k[1]:
+                    raise No("index")
+                off += k[0] * 4
+                self.take("]")
+        for _ in range(n):
+            self.take(")")
+        if not re.match(r"[A-Za-z_]", name):
+            raise No("address of " + name)
+        self.last = None
+        return atom(("a", name, 0)) if not off else (off, ((("a", name, 0), 1),))
+
+    def post(self):
+        t = self.take()
+        if t == "(":
+            v = self.tern()
+            self.take(")")
+        elif re.match(r"\d+\.", t):
+            v = atom(("k", t))
+        elif re.match(r"\d", t):
+            v = con(int(t.rstrip("u"), 0))
+        elif re.match(r"[A-Za-z_]", t):
+            if self.peek() == "(":
+                v = self.call(t, None)
+            else:
+                v = self.name(t)
+        else:
+            raise No("operand " + t)
+        while self.peek() in ("->", "["):
+            if self.peek() == "[":
+                raise No("index")
+            self.take()
+            f = self.take()
+            v = self.call(f, (" ".join(self.last[0]) if self.last else "", v))
+        return v
+
+    def name(self, t):
+        if self.ver.get((t, 0)) is not None:
+            return self.ver[t, 0]
+        if t in self.env:
+            return self.env[t]
+        if t.startswith("g_") or t.startswith("FUN_"):
+            return atom(("g", t))
+        return self.load(atom(("a", t, 0)), "int")
+
+    def call(self, f, this):
+        self.take("(")
+        args = []
+        while self.peek() != ")":
+            args.append(self.tern())
+            if self.peek() == ",":
+                self.take()
+        self.take(")")
+        if f in ("__min", "__max"):
+            raise No(f)
+        self.n += 1
+        self.at += 1
+        r = atom(("r", self.n))
+        self.calls.append((f, this, args, r))
+        return r
+
+    # -- memory
+    def place(self, p):
+        """The kind of place the address p is: ('m', off) of the object, ('s', name, off) of the frame, ('l', p)."""
+        if len(p[1]) == 1 and p[1][0][1] == 1:
+            a = p[1][0][0]
+            if a == ("p", "self"):
+                return ("m", p[0])
+            if a[0] == "a":
+                return ("s", a[1], p[0])
+        return ("l", p)
+
+    def load(self, p, ty):
+        q = self.place(p)
+        if q[0] == "s":
+            k = (q[1], q[2])
+            if ty != "float" and k in self.ver and self.ver[k] is not None:
+                return self.ver[k]
+            if q[1] in self.env and q[2] == 0 and k not in self.ver:
+                return self.env[q[1]]
+            return atom(("s", q[1], q[2], ty))
+        if q[0] == "m":
+            return atom(("m", q[1], self.at)) if ty in ("int", "unsigned int") else atom(("l", ty, p, self.at))
+        return atom(("l", ty, p, 0))
+
+    def store(self, p, ty, v):
+        q = self.place(p)
+        if q[0] == "s":
+            self.ver[q[1], q[2]] = v
+        else:
+            self.at += 1
+        return q
+
+
+def phi(c, a, b):
+    return a if a == b else atom(("phi", c, a, b))
+
+
+def test(v):
+    """A condition as (op, x, y) with > and >= turned round, `x` alone as x != 0."""
+    if v[0] == 0 and len(v[1]) == 1 and v[1][0][1] == 1 and v[1][0][0][0] == "o":
+        _o, op, x, y = v[1][0][0]
+        u = op.endswith("u")
+        op = op.rstrip("u")
+        if op in (">", ">="):
+            op, x, y = {">": "<", ">=": "<="}[op], y, x
+        if op in ("<", "<=", "==", "!="):
+            return op, x, y
+        if op == "!":
+            return "==", x, con(0)
+    return "!=", v, con(0)
+
+
+# ---- the statements -------------------------------------------------------------------------------------------------
+
+ASG = re.compile(r"^([A-Za-z_][\w.]*) ([-+|&]?)= (.*);$")
+STO = re.compile(r"^(\(?\*\((?:volatile )?((?:unsigned )?\w+)\*\).*?) ([-+]?)= (.*);$")
+LOCD = re.compile(r"^(?:unsigned )?(?:int|float|char|short|double) \*?\w+(?:\[\d+\])?;$")
+
+
+class Walk:
+    """Runs a list of statements: what they do besides setting temporaries, in order (self.out)."""
+
+    def __init__(self, ev):
+        self.ev = ev
+        self.out = []
+
+    def run(self, lst):
+        for n in lst:
+            self.node(n)
+
+    def node(self, n):
+        ev = self.ev
+        if n.kind == "stmt":
+            return self.stmt(n.text)
+        if n.kind == "if":
+            return self.branch(n)
+        if n.kind == "blk":
+            if len(n.parts) != 1 or n.parts[0][0].strip() not in ("", "{"):
+                raise No("a block " + n.parts[0][0])
+            return self.run(n.parts[0][1])
+        if n.kind == "ret":
+            self.out.append(("ret", n.text))
+            return
+        self.out.append(("node", n, dict(ev.env)))
+        raise No("a " + n.kind)
+
+    def stmt(self, s):
+        ev = self.ev
+        if LOCD.match(s):
+            return
+        k = len(ev.calls)
+        m = STO.match(s)
+        if m:
+            lhs, ty, op, rhs = m.groups()
+            v = ev.value(rhs)
+            self.flush(k)
+            while lhs.startswith("(") and degoto._pend(lhs, 0) == len(lhs) - 1:
+                lhs = lhs[1:-1]
+            p = self.target(lhs)
+            if op:
+                old = ev.load(p, ty)
+                v = add(old, v, 1 if op == "+" else -1)
+            q = ev.store(p, ty, v)
+            self.out.append(("store", q, ty, v, op))
+            return
+        m = ASG.match(s)
+        if m and m.group(1) in ev.ver or m and not re.match(r"^(t|p?a|hv|x|vq|il2c_)", m.group(1)):
+            v = ev.value(m.group(3))
+            self.flush(k)
+            if m.group(2):
+                raise No("op= of a slot")
+            q = ev.store(atom(("a", m.group(1), 0)), "int", v)
+            self.out.append(("store", q, "int", v, ""))
+            return
+        if m:
+            name, op, rhs = m.groups()
+            v = ev.value(rhs)
+            self.flush(k)
+            if op:
+                if op not in "+-" or name not in ev.env:
+                    raise No("op= " + s[:40])
+                v = add(ev.env[name], v, 1 if op == "+" else -1)
+            ev.env[name] = v
+            return
+        if re.match(r"^(?:int|float|unsigned int) \w+ = ", s):
+            return self.stmt(re.sub(r"^(?:unsigned )?\w+ ", "", s, count=1))
+        m = re.match(r"^((G\d+)_\w+) (\w+)\((.*)\);$", s)
+        if m:
+            self.out.append(("object", m.group(1), m.group(3), ev.value(m.group(4)) if m.group(4) else None))
+            return
+        ev.value(s[:-1] if s.endswith(";") else s)
+        self.flush(k)
+
+    def target(self, lhs):
+        """The address a store's left side `*(type*)address` names."""
+        ev = self.ev
+        ev.t, ev.i = tokens(lhs), 0
+        ev.take("*")
+        ev.last = None
+        v = ev.unary()
+        if ev.i != len(ev.t):
+            raise No("target " + lhs[:40])
+        return v
+
+    def flush(self, k):
+        for f, this, args, r in self.ev.calls[k:]:
+            self.out.append(("call", f, this, args, r))
+
+    def branch(self, n):
+        ev = self.ev
+        k = len(ev.calls)
+        c = ev.value(n.cond)
+        self.flush(k)
+        env, ver, at = dict(ev.env), dict(ev.ver), ev.at
+        outs = []
+        for arm in (n.then, n.els or []):
+            w = Walk(ev)
+            ev.env, ev.ver = dict(env), dict(ver)
+            w.run(arm)
+            outs.append((w.out, ev.env, ev.ver))
+        (o1, e1, v1), (o2, e2, v2) = outs
+        self.out.append(("if", c, o1, o2))
+        done1, done2 = ends(o1), ends(o2)
+        if done1 and not done2:
+            ev.env, ev.ver = e2, v2
+        elif done2 and not done1:
+            ev.env, ev.ver = e1, v1
+        else:
+            ev.env = {x: phi(c, e1.get(x), e2.get(x)) for x in e1 if x in e2}
+            ev.ver = {x: phi(c, v1[x], v2[x]) if v1.get(x) is not None and v2.get(x) is not None else None for x in set(v1) | set(v2)}
+
+
+def ends(out):
+    """Does every way through the effects return?"""
+    return bool(out) and (out[-1][0] == "ret" or out[-1][0] == "if" and ends(out[-1][2]) and ends(out[-1][3]))
+
+
+def nest(out):
+    """`if (c) return; S` as `if (c) {} else S`: what is skipped stands in the arm that does it."""
+    res = []
+    for i, x in enumerate(out):
+        if x[0] == "if":
+            a, b = nest(x[2]), nest(x[3])
+            da, db = ends(a), ends(b)
+            if da != db and out[i + 1:]:
+                rest = nest(out[i + 1:])
+                res.append(("if", x[1], a, b + rest) if da else ("if", x[1], a + rest, b))
+                return res
+            res.append(("if", x[1], a, b))
+        else:
+            res.append(x)
+    return res
+
+
+def evaluate(u):
+    ps = re.findall(r"\b(?:int|unsigned int|float|char\*) (a\d+|self)\b", u.sig)
+    ev = Eval([p for p in ps if p != "self"])
+    w = Walk(ev)
+    w.run(u.body)
+    return nest(w.out)
+
+
+# ---- the algorithm's parts, and the text ----------------------------------------------------------------------------
+
+def one(v):
+    """The atom v is, or None."""
+    return v[1][0][0] if v[0] == 0 and len(v[1]) == 1 and v[1][0][1] == 1 else None
+
+
+def mem(v, off):
+    a = one(v)
+    return bool(a) and a[0] == "m" and a[1] == off
+
+
+def quotient(v, a_off):
+    """(K, the atom's op, x) of v = (member a_off - x) / K, or None."""
+    a = one(v)
+    if not a or a[0] != "d" or a[1][0] or len(a[1][1]) != 2:
+        return None
+    k = a[3] if a[2] == "/" else 1 << a[3]
+    pos = [x for x, c in a[1][1] if c == 1]
+    neg = [x for x, c in a[1][1] if c == -1]
+    if len(pos) != 1 or len(neg) != 1 or pos[0][:2] != ("m", a_off):
+        return None
+    return k, (a[2], a[3]), neg[0]
+
+
+class Text:
+    """Writes values with the names the parts have."""
+
+    def __init__(self, k):
+        self.k = k
+        self.names = {}                 # value -> text
+        self.loads = {}                 # an address in the value copied from -> the field of the copy
+
+    def of(self, v, top=False):
+        if v in self.names:
+            return self.names[v]
+        c, terms = v
+        if not terms:
+            return str(c)
+        ks = {abs(f) for _a, f in terms}
+        if len(terms) > 1 and not c and ks == {self.k} and self.k > 1:
+            return "%s * %d" % (self.wrap(self.of((0, tuple((a, f // self.k) for a, f in terms)))), self.k)
+        order = sorted(terms, key=lambda x: (x[1] < 0, abs(x[1]) != 1, x[0][0] == "p", repr(x)))
+        # what a sum names already: nd + n * k
+        for whole, name in self.names.items():
+            if len(whole[1]) > 1 and len(terms) >= len(whole[1]) and set(whole[1]) <= set(terms):
+                rest = add(v, whole, -1)
+                return name if rest == con(0) else "%s + %s" % (name, self.of(rest))
+        out = ""
+        for a, f in order:
+            t = self.atom(a)
+            if abs(f) != 1:
+                t = "%s * %d" % (t, abs(f))
+            out += (" - " if f < 0 else " + ") + t if out else ("-" if f < 0 else "") + t
+        if c:
+            out += " %s %d" % ("-" if c < 0 else "+", abs(c))
+        return out
+
+    def wrap(self, t):
+        return "(%s)" % t if re.search(r"[ ?]", t) else t
+
+    def atom(self, a):
+        if atom(a) in self.names:
+            return self.names[atom(a)]
+        if a[0] == "p":
+            return a[1]
+        if a[0] == "g":
+            return "(int)" + a[1]
+        if a[0] == "m":
+            return "M(%d)" % a[1]
+        if a[0] == "a":
+            return "(int)&" + a[1]
+        if a[0] == "l" and a[2] in self.loads and a[1] in ("int", "float"):
+            return self.loads[a[2]]
+        if a[0] == "l" and a[1] in ("int", "unsigned int"):
+            return "*(int*)(%s)" % self.of(a[2])
+        if a[0] == "o" and a[1] in ("==", "!=", "<", ">", "<=", ">=", "&", "|"):
+            return "(%s %s %s)" % (self.wrap(self.of(a[2])), a[1], self.wrap(self.of(a[3])))
+        raise No("no name for " + repr(a)[:80])
+
+
+WRAP = re.compile(r"(?m)^static __forceinline \w+ (il2c_w\w+)\(([^)]*)\) \{ (?:return (?:\(int\))?)?(FUN_\w+)\(([^)]*)\); \}\n")
+
+
+def unwrapped(text):
+    """The lift's inline functions that only pass their operands on, as the call."""
+    for m in list(WRAP.finditer(text)):
+        if [x.split()[-1] for x in m.group(2).split(",")] == [x.strip() for x in m.group(4).split(",")]:
+            text = re.sub(r"\b%s\b" % m.group(1), m.group(3), text.replace(m.group(0), ""))
+    return text
+
+
+class Insert:
+    """The parts of an insertion of n values, read from what the function does."""
+
+    def __init__(self, text):
+        text = unwrapped(text)
+        self.u = branchform.Unit(text)
+        out = evaluate(self.u)
+        self.params = re.findall(r"\b(?:int|unsigned int) (a\d+)\b", self.u.sig)
+        if len(self.params) != 3 or "self" not in self.u.sig:
+            raise No("signature")
+        if any(x[0] == "ret" and x[1] != "return;" for x in flat(out)):
+            raise No("returns a value")
+        self.head(out)
+
+    def head(self, out):
+        if not out or out[0][0] != "if":
+            raise No("no test for room")
+        op, x, y = test(out[0][1])
+        room, grow, rest = out[0][2], out[0][3], out[1:]
+        if op == "<":
+            op, x, y, room, grow = "<=", y, x, grow, room
+        q = quotient(y, 8)
+        n = one(x)
+        if op != "<=" or not q or not n or n[0] != "p" or q[2][:2] != ("m", 4):
+            raise No("test for room")
+        self.k, self.div = q[0], q[1]
+        self.n = n[1]
+        if strip(rest):
+            raise No("something after both")
+        self.room(strip(room))
+        self.grow(strip(grow))
+
+    # -- with room
+    def room(self, out):
+        if out and out[0][0] == "if":
+            op, x, y = test(out[0][1])
+            nn = atom(("p", self.n))
+            if (op, x, y) in (("<=", nn, con(0)), ("==", nn, con(0))) and not strip(out[0][2]):
+                out = out[1:] or strip(out[0][3])
+            elif (op, x, y) in (("<", con(0), nn), ("!=", nn, con(0))) and not strip(out[0][3]) and not out[1:]:
+                out = strip(out[0][2])
+        at = next((i for i, x in enumerate(out) if x[0] == "if" and self.is_extra(x[1])), None)
+        if at is None:
+            raise No("no test of the elements behind")
+        self.before = out[:at]
+        x = out[at]
+        a, b, after = strip(x[2]), strip(x[3]), out[at + 1:]
+        if self.turned:
+            a, b = b, a
+        if after and not strip(after):
+            after = []
+        self.arms, self.after = (a, b), strip(after)
+
+    def is_extra(self, c):
+        op, x, y = test(c)
+        self.turned = op == "<="
+        if self.turned:
+            x, y = y, x
+        q = quotient(y, 4)
+        if op not in ("<", "<=") or x != atom(("p", self.n)) or not q or q[0] != self.k or q[2][0] != "p":
+            return False
+        self.pos, self.extra, self.end = q[2][1], y, [a for a, f in one(y)[1][1] if f == 1][0]
+        left = [p for p in self.params if p not in (self.n, self.pos)]
+        if len(left) != 1:
+            return False
+        self.val = left[0]
+        return True
+
+    # -- without
+    def grow(self, out):
+        self.sizes = None
+        self.moves = []
+        out = list(out)
+        al = next((i for i, x in enumerate(out) if x[0] == "if" and any(y[0] == "call" for y in x[2] + x[3])), None)
+        if al is None:
+            raise No("no allocation")
+        if any(x[0] == "call" or x[0] == "store" and x[1][0] != "s" for x in flat(out[:al])):
+            raise No("something before the allocation")
+        op, ns, z = test(out[al][1])
+        call = [y for y in out[al][2] + out[al][3] if y[0] == "call"]
+        if z != con(0) or op not in ("!=", "==") or len(call) != 1 or call[0][2] or call[0][3][0] != mul(ns, self.k):
+            raise No("allocation")
+        a = one(ns)
+        if not a or a[0] != "phi":
+            raise No("new size")
+        op, x, y = test(a[1])
+        got = {a[2], a[3]}
+        if got != {x, y} or op not in ("<", "<="):
+            raise No("the larger size")
+        need = next((v for v in got if dict(v[1]).get(("p", self.n)) == 1), None)
+        twice = next((v for v in got if v != need), None)
+        g = one(twice) if twice else None
+        if not need or not g or g[0] != "phi" or con(1) not in g[2:]:
+            raise No("twice the size")
+        self.prev = add(need, atom(("p", self.n)), -1)
+        q = quotient(self.prev, 4)
+        if not q or q[2][:2] != ("m", 0) or mul(self.prev, 2) not in g[2:]:
+            raise No("the size before")
+        self.ns, self.twice, self.alloc = ns, twice, call[0]
+        self.nd = [atom(("phi", out[al][1], call[0][4], con(0))), atom(("phi", out[al][1], con(0), call[0][4]))]
+        self.rest = [x for x in out[al + 1:] if not (x[0] == "store" and x[1][0] == "s")]
+
+
+def flat(out):
+    for x in out:
+        yield x
+        if x[0] == "if":
+            yield from flat(x[2])
+            yield from flat(x[3])
+
+
+def strip(out):
+    """The effects without the returns at their ends (nest() has put what a return skips in the other arm)."""
+    return [("if", x[1], strip(x[2]), strip(x[3])) if x[0] == "if" else x for x in out if x[0] != "ret"]
+
+
+class Write:
+    """The unit's text from the parts."""
+
+    def __init__(self, p):
+        self.p, self.decl, self.tags, self.lines, self.pre = p, [], {}, [], []
+        self.t = Text(p.k)
+        self.structs, self.helpers = [], []
+
+    def add(self, d, s):
+        self.lines.append("    " * d + s)
+
+    # -- calls
+    def args(self, x):
+        """(the arguments that are values, the call as an inline function of them writes it or None): an iterator returned
+        through a pointer and a tag nobody set belong to that function."""
+        out, args, it, tag = [], list(x[3]), False, False
+        for i, a in enumerate(args):
+            w = one(a)
+            if i == 0 and w and w[0] == "a" and w[1] != self.tmp and len(args) > 3:
+                it = True
+                continue
+            if i == len(args) - 1 and w and i >= 3 and (w[0] == "s" or w[0] == "p" and self.tag_place(x, i, w)):
+                tag = True
+                self.tags.setdefault(x[1], set()).add(len(args))
+                continue
+            out.append(a)
+        if x[1] in self.tags and self.tags[x[1]] != ({len(args)} if tag else None):
+            raise No("a tag in one call only")
+        return out, (it, tag)
+
+    def helper(self, kind, f, n, body, ret):
+        """The name of the inline function of n values with this body."""
+        name = "il2c_%s_%s" % (kind, f[4:] if f.startswith("FUN_") else f)
+        ps = ["p%d" % i for i in range(n)]
+        s = "static __forceinline %s %s(%s) { %s }" % (ret, name, ", ".join("int " + x for x in ps), body)
+        if s not in self.helpers:
+            self.helpers.append(s)
+        return name
+
+    def tag_place(self, x, i, w):
+        """Is the last argument, which reads as a parameter, one too many for what the call does?"""
+        n = i - (one(x[3][0]) is not None and one(x[3][0])[0] == "a")
+        return n == 3 and w[1] != self.p.val or n == 3 and x[3][i - 1] == atom(w)
+
+    def call(self, x, d, ret=None):
+        args, (it, tag) = self.args(x)
+        f = x[1]
+        if x[2]:
+            f = "((%s*)%s)->%s" % (x[2][0], self.t.wrap(self.t.of(x[2][1])), f)
+        elif it or tag:
+            ps = ["p%d" % i for i in range(len(args))]
+            inner = (["(int)&r"] if it else []) + ps + (["t"] if tag else [])
+            body = ("il2c_it r; " if it else "") + ("il2c_tag t; " if tag else "") + "%s%s(%s);" % ("return " if ret else "", f, ", ".join(inner))
+            f = self.helper("cp" if it else "fn", f, len(args), body, "int" if ret else "void")
+        s = "%s(%s);" % (f, ", ".join(self.t.of(a) for a in args))
+        self.add(d, "%s = %s" % (ret, s) if ret else s)
+
+    def effects(self, out, d):
+        for x in out:
+            if x[0] == "call":
+                self.call(x, d)
+            elif x[0] == "store" and x[1][0] == "m":
+                a = one(x[3])
+                old = [t for t, f in x[3][1] if t[:2] == ("m", x[1][1]) and f == 1 and t != self.p.end]
+                if x[4] == "+" and old:
+                    self.add(d, "M(%d) += %s;" % (x[1][1], self.t.of(add(x[3], atom(old[-1]), -1))))
+                elif x[4]:
+                    raise No("how a member changes")
+                else:
+                    self.add(d, "M(%d) = %s;" % (x[1][1], self.t.of(x[3])))
+            elif x[0] == "if":
+                op, a, b = test(x[1])
+                c = "%s %s %s" % (self.t.wrap(self.t.of(a)), op, self.t.wrap(self.t.of(b)))
+                yes, no = strip(x[2]), strip(x[3])
+                if not yes:
+                    c, yes, no = degoto.negate(c), no, yes
+                self.add(d, "if (%s) {" % c)
+                self.effects(yes, d + 1)
+                if no:
+                    self.add(d, "} else {")
+                    self.effects(no, d + 1)
+                self.add(d, "}")
+            else:
+                raise No("effect " + str(x[0]))
+
+    # -- the value's copy
+    def copy(self, d):
+        p = self.p
+        self.tmp = None
+        st = [x for x in p.before if x[0] == "store" and x[1][0] == "s"]
+        rest = [x for x in p.before if not (x[0] == "store" and x[1][0] == "s")]
+        obj = [x for x in rest if x[0] == "object"]
+        if obj:
+            if len(obj) != 1 or len(rest) != 1 or st or obj[0][3] != atom(("p", p.val)):
+                raise No("the copy's object")
+            self.tmp = obj[0][2]
+            self.add(d, "%s %s(%s);" % (obj[0][1], obj[0][2], p.val))
+            return
+        if st:
+            name = st[0][1][1]
+            if any(x[1][1] != name for x in st):
+                raise No("a copy in two places")
+            fields = {}
+            for x in st:
+                a = one(x[3])
+                if not a or a[0] != "l" or a[1] not in ("int", "float") or a[2] != add(atom(("p", p.val)), con(x[1][2] - st0(st))):
+                    raise No("the copy of a field")
+                fields[x[1][2] - st0(st)] = a[1]
+            if sorted(fields) != list(range(0, p.k, 4)):
+                raise No("a copy of a part")
+            self.tmp = name
+            if p.k == 4:
+                self.add(d, "%s tmp = *(%s*)%s;" % (fields[0], fields[0], p.val))
+                self.t.loads[atom(("p", p.val))] = "tmp"
+            else:
+                fs = sorted(fields.items())
+                own = ""
+                if "float" in fields.values():       # (a copy constructor of its own: cl copies a plain one as dwords)
+                    own = " __forceinline il2c_el(const il2c_el& o) : %s {}" % ", ".join("f%d(o.f%d)" % (o, o) for o, _ty in fs)
+                self.structs.append("struct il2c_el { %s%s };" % (" ".join("%s f%d;" % (ty, o) for o, ty in fs), own))
+                self.add(d, "il2c_el tmp = *(il2c_el*)%s;" % p.val)
+                for o in fields:
+                    self.t.loads[add(atom(("p", p.val)), con(o))] = "tmp.f%d" % o
+            self.t.names[add(atom(("a", name, 0)), con(st0(st)))] = "(int)&tmp"
+            self.effects(rest, d)
+            return
+        ctor = [x for x in rest if x[0] == "call"]
+        if ctor and ctor[0][2] and one(ctor[0][2][1]) and one(ctor[0][2][1])[0] == "a":
+            self.tmp = one(ctor[0][2][1])[1]
+            m = next((l for l in p.u.decls + [n.text for _l, _i, n, _p in walk_nodes(p.u.body) if n.kind == "stmt"]
+                      if re.search(r"\b%s(?:\[\d+\])?;" % self.tmp, l)), None)
+            if not m:
+                raise No("the copy's declaration")
+            self.add(d, m.strip())
+            self.effects(rest, d)
+            return
+        raise No("no copy of the value")
+
+    def room(self, d):
+        p, t = self.p, self.t
+        self.copy(d)
+        dv = "%s %d" % p.div
+        self.add(d, "unsigned int ex = (M(4) - %s) %s;" % (p.pos, dv))
+        self.add(d, "int e = M(4);")
+        t.names[p.extra], t.names[atom(p.end)] = "ex", "e"
+        self.add(d, "if ((unsigned int)%s < ex) {" % p.n)
+        self.effects(p.arms[0], d + 1)
+        self.add(d, "} else {")
+        self.effects(p.arms[1], d + 1)
+        self.add(d, "}")
+        self.effects(p.after, d)
+
+    def grow(self, d):
+        p, t = self.p, self.t
+        t.names, t.loads = {}, {}
+        dv = "%s %d" % p.div
+        self.add(d, "unsigned int ps = (M(4) - M(0)) %s;" % dv)
+        self.add(d, "unsigned int g = ps > 0 ? 2 * ps : 1;")
+        self.add(d, "unsigned int ns = g > ps + %s ? g : ps + %s;" % (p.n, p.n))
+        t.names[p.ns] = "ns"
+        self.add(d, "int nd = ns != 0 ? %s(%s) : 0;" % (p.alloc[1], ", ".join(["ns * %d" % p.k] + [t.of(a) for a in p.alloc[3][1:]])))
+        for v in p.nd:
+            t.names[v] = "nd"
+        self.tmp = None
+        stores, rest = [], list(p.rest)
+        while rest:
+            x = rest.pop(0)
+            if x[0] == "store":
+                if x[1][0] != "m" or x[4]:
+                    raise No("a store in the growth")
+                stores.append(x)
+                continue
+            if stores or x[0] != "call":
+                raise No("order of the growth")
+            if x[1] in ("memcpy", "memmove"):
+                self.move(x, d)
+                continue
+            r = "r%d" % one(x[4])[1]
+            if not any(one(x[4]) in atoms(y) for y in p.rest if y is not x):
+                self.call(x, d)
+                continue
+            also = ""
+            if len(x[3]) == 3 and not x[2]:
+                ps = "p0, p1, p2"
+                if rest and rest[0][0] == "call" and rest[0][3] == x[3] and not rest[0][2] and x[4] not in rest[0][3]:
+                    y = rest.pop(0)
+                    also = " %s(%s);" % (y[1], ps)
+                body = "return %s(%s);" % (x[1], ps) if not also else "int r = %s(%s);%s return r;" % (x[1], ps, also)
+                f = self.helper("mv", x[1], 3, body, "int")
+                self.step(x, d)
+                self.add(d, "int %s = %s(%s);" % (r, f, ", ".join(t.of(v) for v in x[3])))
+            else:
+                self.add(d, "int %s;" % r)
+                self.call(x, d, r)
+            t.names[x[4]] = r
+        got = {x[1][1]: x[3] for x in stores}
+        if set(got) != {0, 4, 8} or len(stores) != 3 or got[0] not in p.nd or got[8] != add(got[0], mul(p.ns, p.k)):
+            raise No("the members at the end")
+        self.add(d, "M(0) = nd;")
+        self.add(d, "M(4) = %s;" % t.of(got[4]))
+        self.add(d, "M(8) = nd + ns * %d;" % p.k)
+
+    def step(self, x, d):
+        """`end += n;` in front of the call that takes the first copy's end and n elements on."""
+        gap = mul(atom(("p", self.p.n)), self.p.k)
+        for v in x[3]:
+            was = add(v, gap, -1)
+            if v not in self.t.names and self.t.names.get(was, "").startswith("r"):
+                name = self.t.names.pop(was)
+                self.add(d, "%s += %s * %d;" % (name, self.p.n, self.p.k))
+                self.t.names[v] = name
+
+    def move(self, x, d):
+        """A copy of whole elements by memcpy: its result and as many elements on."""
+        t, (to, fr, size) = self.t, x[3]
+        r = "r%d" % one(x[4])[1]
+        ty = "int" if self.p.k == 4 else "il2c_mv"
+        if ty != "int":
+            s = "struct il2c_mv { char c[%d]; };" % self.p.k
+            if s not in self.structs:
+                self.structs.append(s)
+        self.step(x, d)
+        f = self.helper("mv", x[1], 3, "return (int)((%s*)%s((void*)p2, (const void*)p0, (unsigned int)p1 - (unsigned int)p0) + ((%s*)p1 - (%s*)p0));" % (ty, x[1], ty, ty), "int")
+        self.add(d, "int %s = %s(%s, %s, %s);" % (r, f, t.of(fr), t.of(add(size, fr)), t.of(to)))
+        t.names[add(x[4], size)] = r
+
+    def unit(self):
+        p = self.p
+        self.add(1, "if ((unsigned int)%s <= (unsigned int)((M(8) - M(4)) %s %d)) {" % ((p.n,) + p.div))
+        self.add(2, "if ((unsigned int)%s > 0) {" % p.n)
+        self.room(3)
+        self.add(2, "}")
+        self.add(1, "} else {")
+        self.grow(2)
+        self.add(1, "}")
+        head = p.u.head
+        for f, n in self.tags.items():
+            n = n.copy().pop()
+            m = re.search(r"(?m)^((?:extern \"C\" )?)(\w+) (__\w+) %s\(\.\.\.\)([^;]*);\n" % f, head)
+            if not m:
+                raise No("declaration of " + f)
+            head = head[:m.start()] + "%s %s %s(%s)%s;\n" % (m.group(2), m.group(3), f, ", ".join(["int"] * (n - 1) + ["il2c_tag"]), m.group(4)) + head[m.end():]
+        pre = ""
+        if self.tags:
+            head = "struct il2c_tag {};\n" + head
+        if any("il2c_it r;" in l for l in self.helpers):
+            pre += "struct il2c_it { int p; il2c_it() {} };\n"
+        pre += "".join(s + "\n" for s in self.structs + self.helpers)
+        body = [re.sub(r"\bM\((\d+)\)", lambda m: "*(int*)((char*)self + %s)" % m.group(1), l) for l in self.lines]
+        return head + pre + p.u.sig + "\n{\n" + "\n".join(body) + p.u.tail
+
+
+def st0(st):
+    return min(x[1][2] for x in st)
+
+
+def atoms(x):
+    """Every atom that stands anywhere in an effect or value."""
+    out = set()
+
+    def go(y):
+        if isinstance(y, tuple):
+            if y and isinstance(y[0], str) and not any(isinstance(z, list) for z in y):
+                out.add(y)
+            for z in y:
+                go(z)
+        elif isinstance(y, list):
+            for z in y:
+                go(z)
+    go(x)
+    return out
+
+
+SHAPE = re.compile(r"= \(int\)\((t\d+) \+ \1\)|\* (?:\(int\))?2\)|<< (?:\(int\))?1\)")
+
+
+def why(text):
+    try:
+        Write(Insert(text)).unit()
+    except (No, degoto.Fail) as ex:
+        return str(ex) or type(ex).__name__
+    return None
+
+
+def rewrite(text):
+    if "+ 8) = " not in text or " self" not in text or not SHAPE.search(text) or len(text) > 60000:
+        return None
+    try:
+        return Write(Insert(text)).unit()
+    except (No, degoto.Fail):
+        return None
