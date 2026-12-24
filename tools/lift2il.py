@@ -331,13 +331,21 @@ class Lifter:
         #                                    pushed on one side of a branch held in variables
         self.i64_ret = False               # some OPRET returns edx:eax as one __int64 (find_i64)
 
+    def masked(self, off):
+        """Is the dword at off an address by the mask? A mask can be a guess, which takes any number that falls into the
+        image for one (`push 0xfc4c71`: a property's hash). Where the image has the loader's list, that decides."""
+        if off not in self.mask or not self.img.relocs or self.img.reloc_at(self.va + off):
+            return off in self.mask
+        o = self.img.off(self.va + off)
+        return o is None or self.img.off(int.from_bytes(self.img.data[o:o + 4], "little")) is None
+
     # ---- registers read / written (full 32-bit names)
     def disp_reloc(self, i):
         """Is i's 4-byte memory displacement a relocated address?"""
         if getattr(i, "disp_size", 0) != 4 or not getattr(i, "disp_offset", 0):
             return False
         off = i.address + i.disp_offset - self.va
-        return off in self.mask if self.mask is not None else bool(self.img.reloc_at(i.address + i.disp_offset))
+        return self.masked(off) if self.mask is not None else bool(self.img.reloc_at(i.address + i.disp_offset))
 
     def disp_relocs(self):
         """The relocated displacements of indexed / based memory operands in the function (cached)."""
@@ -4078,7 +4086,7 @@ class Lifter:
             off = i.address + i.size - 4 - self.va
             if op.size == 4 and getattr(i, "imm_size", 4) == 4 and i.mnemonic != "imul" and \
                     not (self.mask is not None and number_imm(i.mnemonic, v, code_end(self.img))) and \
-                    (off in self.mask if self.mask is not None else self.img.reloc_at(i.address + i.size - 4)) and \
+                    (self.masked(off) if self.mask is not None else self.img.reloc_at(i.address + i.size - 4)) and \
                     not (self.mask is not None and self.switch_const(k)):
                 # (imul's immediate is a multiplier: 0x1010101 splats a byte; a mask guessed for an image without
                 # .reloc can cover it, Spore 011ea8d0)
@@ -4177,7 +4185,7 @@ class Lifter:
     def temp(self, ty="1004"):
         self.ntemp += 1
         if self.ntemp == 1000:                                  # (t1000 and up are the webs' names)
-            self.ntemp += 1 + max([int(n[1:]) - 1000 for n in self.names.values() if re.fullmatch(r"t1\d{3,}", n)] or [0])
+            self.ntemp += 1 + max([int(n[1:]) - 1000 for n in self.names.values() if re.fullmatch(r"t\d{4,}", n)] or [0])
         return "t%d:%s" % (self.ntemp, ty)
 
     def x87_pin(self, k, op, dsts, srcs):
@@ -8540,7 +8548,7 @@ class Lifter:
             v = m.disp & 0xFFFFFFFF
             i = self.ins[k]
             off = i.address + i.size - 4 - self.va
-            if (self.disp_reloc(i) if other else self.mask is not None and off in self.mask and
+            if (self.disp_reloc(i) if other else self.mask is not None and self.masked(off) and
                     getattr(i, "disp_size", 4) == 4) and 0x400000 <= v < 0x7fffffff:
                 terms.append("?ga_%08x@@3HA:1004" % v)             # a relocated displacement: an address
             else:
