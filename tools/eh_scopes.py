@@ -35,10 +35,11 @@ def units(lines):
     """Statements of one block: each a list of raw lines, the nested ones under the line that opens them."""
     if not lines:
         return []
-    d = min(ind(l) for l in lines)
+    at = [len(l) - len(l.lstrip(" ")) for l in lines]
+    d = min(at)
     out = []
-    for l in lines:
-        if out and (ind(l) > d or l.strip().startswith("}")):
+    for i, l in zip(at, lines):
+        if out and (i > d or l.strip().startswith("}")):
             out[-1].append(l)
         else:
             out.append([l])

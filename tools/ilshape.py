@@ -14,6 +14,7 @@ Variants that can lose, added last (shapes): guards (`if (c) {S} return k;` as `
 boolret (an int function whose returns are bytes and 0 / 1 values as bool), ifelse (`t = a; if (c) t = b;` as two
 arms), retswap (`if (c) return a; return b;` the other way round).
 """
+import textmemo
 import textre as re
 
 _DECL = re.compile(r"^\s+float (t\d+|v_\w+|x\d+);$", re.M)
@@ -37,6 +38,7 @@ def _close(s, i):
     return -1
 
 
+@textmemo.memo
 def _top_ops(s):
     """[(index, operator)] of the binary operators at depth 0 of s."""
     out, d, i, prev = [], 0, 0, "op"
@@ -129,6 +131,7 @@ def _names(text, ty):
     return out
 
 
+@textmemo.memo
 def floatcasts(text):
     fl, dl = _names(text, "float"), _names(text, "double")
     for ty, tc in (("float", "f"), ("double", "d")):
@@ -178,9 +181,10 @@ def floatparens(text, fl, dl=()):
     c2's front end keeps each pair as an assignment of its own (cl keeps a float expression's grouping: Spore
     00c88870, `x * x + y * y + z * z` against `((((x * x)) + ((y * y))))`), so only the pairs the order of operations
     needs stay, as a source has them."""
-    out = []
+    out, fl, dl = [], frozenset(fl), frozenset(dl)
+    names = fl | dl
     for line in text.split("\n"):
-        if "(" in line and ("float" in line or "double" in line or "." in line or any(v in line for v in fl | set(dl))):
+        if "(" in line and ("float" in line or "double" in line or "." in line or any(v in line for v in names)):
             try:
                 line = _parens_line(line, fl, dl)
             except Exception:
@@ -189,6 +193,7 @@ def floatparens(text, fl, dl=()):
     return "\n".join(out)
 
 
+@textmemo.memo
 def _parens_line(text, fl, dl):
     for _round in range(400):
         hit = None
@@ -314,6 +319,7 @@ def _block_end(ls, k):
     return None
 
 
+@textmemo.memo
 def guards(text, deep=True):
     """`if (c) { S } T` closing the function, where S can fall out of the if and T is a short exit (a few plain
     statements and the return): `if (!c) { T } S T`, the early return the source wrote (`if (p == 0) return false;`:
@@ -367,6 +373,7 @@ def guards(text, deep=True):
     return "\n".join(ls) if changed else None
 
 
+@textmemo.memo
 def boolret(text):
     """An int function some of whose returns are bytes (`xor al, al`: an unsigned char) and the rest 0 / 1 values
     (`x & 1`, a compare, 0 or 1) as the bool function it is, each value returned as it is (`return (x >> 2) & 1;`:
@@ -425,6 +432,7 @@ def boolret(text):
 _IFSET = re.compile(r"(?m)^( +)(t\d+) = ([^;\n]+);\n\1if \(([^\n]*)\) \{\n\1    \2 = ([^;\n]+);\n\1\}\n")
 
 
+@textmemo.memo
 def ifelse(text, flip=True):
     """`t = a; if (c) { t = b; }` as the source's two arms, `if (!c) { t = a; } else { t = b; }` (flip; else
     `if (c) { t = b; } else { t = a; }`): the first value is a block of its own in the IL, not a copy ahead of the
@@ -447,6 +455,7 @@ _RETS = re.compile(r"(?m)^( +)if \(([^\n]*)\) \{\n((?:\1    t\d+ = [^;\n]+;\n)?)
                    r"((?:\1t\d+ = [^;\n]+;\n)?)\1(return [^;\n]+;)\n")
 
 
+@textmemo.memo
 def retswap(text):
     """`if (c) { return a; } return b;` as `if (!c) { return b; } return a;`: which of two returns the source wrote
     under the if (the IL has that one's block first; Spore 0100fb00, `if (bit) return false; return true;`)."""

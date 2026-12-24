@@ -11,6 +11,8 @@ rightmost argument, and `t = f(..); t->m()` and `f(..)->m()` when m has no stack
 assigned once and read once, in the statement right after (same block), as the operand of that statement's outer
 call. (`g(f(), x)` with x pushed before f is lift2il's nested call: il2c_lift.nest_calls.)
 """
+import collections
+import textmemo
 import textre as re
 
 DECL = re.compile(r"^\s+(?:int|unsigned int|short|unsigned short|char|unsigned char|bool) (t\d+);$")
@@ -133,7 +135,7 @@ def _indent(s):
 def _dead_later(lines, j, t):
     """Structured code, no loop around statement j and no goto: control after j only moves down the text, so t's value
     is dead after j when each later read of t has a write of t above it in its own block, after j."""
-    if any(x is not None and re.search(r"\bgoto\b|^\s*L\w+:", x) for x in lines):
+    if any(x is not None and ("goto" in x or "L" in x and ":" in x) and re.search(r"\bgoto\b|^\s*L\w+:", x) for x in lines):
         return False
     lvl = _indent(lines[j])
     for q in range(j - 1, -1, -1):              # the blocks around j: none a loop
@@ -178,6 +180,7 @@ GLOAD = re.compile(r"^\(int\)\(\(int\)\(\*\(int\*\)(g_[0-9a-f]{8})\)\)$|^\(int\)
 STORE = re.compile(r"^\s*(?!\s|t\d+ = |il2c_f\d+ = )[^=;]*[^=!<>]=[^=]")
 
 
+@textmemo.memo
 def globals_read(text):
     """A global's value loaded once into a temporary and read in several places, read again in each (`t = g; if (g -
     t) .. f(t)` -> `if (g2 - g) .. f(g)`), when no store or call lies between the load and its last reader: the source
@@ -212,6 +215,7 @@ def globals_read(text):
     return "\n".join(l for l in lines if l is not None) if changed else text
 
 
+@textmemo.memo
 def fold(text):
     lines = text.split("\n")
     decl = {}
@@ -222,10 +226,8 @@ def fold(text):
     changed = True
     while changed:
         changed = False
-        occ = {}
-        for l in lines:
-            for t in re.findall(r"\bt\d+\b", l or ""):
-                occ[t] = occ.get(t, 0) + 1
+        occ = collections.Counter(re.findall(r"\bt\d+\b", "\n".join(l or "" for l in lines)))
+        taken = None
         for k, l in enumerate(lines):
             m = l is not None and DEF.match(l)
             if not m or len(decl.get(m.group(2), [])) != 1:
@@ -234,7 +236,9 @@ def fold(text):
             if re.search(r"\b%s\b" % t, e) or not re.match(r"^\((?:unsigned )?int\)", e) or not _calls(e) or \
                     _outer("    " + e + ";") is None:
                 continue
-            if any(re.search(r"&\(?%s\b" % t, x or "") for x in lines):
+            if taken is None:
+                taken = set(re.findall(r"&\(?(t\d+)\b", "\n".join(x or "" for x in lines)))
+            if t in taken:
                 continue
             ev = set(re.findall(r"\b(?:t\d+|v_l\w+|a\d+)\b", e))
             j = k + 1

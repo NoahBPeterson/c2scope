@@ -11,6 +11,7 @@ variable vs read in place", "MSVC IL has a copy the lifted IL lacks"):
 Both only where nothing between can change the location: no call, no store through a pointer, no write of a variable
 the address is made from.
 """
+import textmemo
 import textre as re
 
 DEF = re.compile(r"^(\s+)(t\d+) = (.+);$")
@@ -47,6 +48,7 @@ def _load(e):
     return m.group(1)
 
 
+@textmemo.memo
 def reread(text):
     """`t2 = (int)(t1);` with t1 a load a few plain statements above: the load again."""
     ls = text.split("\n")
@@ -78,6 +80,7 @@ def reread(text):
     return "\n".join(ls)
 
 
+@textmemo.memo
 def in_place(text, nested=False):
     """`t = (int)(*(int*)(A));` read two or more times in the statements right after it (the last of them may be an
     `if` / `return` / `switch`), nothing between changing A's location: A at each use."""

@@ -20,19 +20,20 @@ _CACHES = []
 
 
 def memo(fn):
-    """fn, computed once per arguments (positional, hashable) until clear(). An exception is kept as well."""
+    """fn, computed once per arguments (hashable) until clear(). An exception is kept as well."""
     kept = {}
     _CACHES.append(kept)
 
     @functools.wraps(fn)
-    def run(*args):
-        got = kept.get(args)
+    def run(*args, **kw):
+        key = args if not kw else args + (run, *sorted(kw.items()))
+        got = kept.get(key)
         if got is None:
             try:
-                got = (fn(*args), None)
+                got = (fn(*args, **kw), None)
             except Exception as ex:
                 got = (None, ex)
-            kept[args] = got
+            kept[key] = got
         if got[1] is not None:
             raise got[1].with_traceback(None)
         return got[0]
@@ -44,8 +45,8 @@ def memo_list(fn):
     one = memo(fn)
 
     @functools.wraps(fn)
-    def run(*args):
-        got = one(*args)
+    def run(*args, **kw):
+        got = one(*args, **kw)
         return got if got is None else list(got)
     return run
 

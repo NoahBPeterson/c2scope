@@ -14,6 +14,7 @@ one (work/ilcheck issues.py, "lifted IL has an extra copy", "MSVC IL has a copy 
              the copy and the second test are the source's, cl drops the test only after the IL we compare
 Each only where nothing between can change what is read again (inplace._blocks).
 """
+import textmemo
 import textre as re
 
 import inplace
@@ -45,6 +46,7 @@ def _pure(e):
         not re.search(r"\b(?:float|double)\b", e)
 
 
+@textmemo.memo
 def recompute(text, diff=False):
     """A temporary of plain int arithmetic on variables that are each written once (or parameters never written),
     read two or more times: the expression at each use (each such temporary of the text as given, once: not the
@@ -90,6 +92,7 @@ def recompute(text, diff=False):
 STORE = re.compile(r"^(\s+)\*\((int|unsigned int)\*\)(\(.+\)) = \((?:unsigned )?int\)\((t\d+)\);$")
 
 
+@textmemo.memo
 def readback(text):
     """`*(int*)(P) = (int)(t);` then t read again in the plain statements after it (same block), nothing between
     writing memory, calling, or changing P's variables: `*(int*)(P)` there."""
@@ -125,6 +128,7 @@ def readback(text):
     return "\n".join(ls) if changed else text
 
 
+@textmemo.memo
 def reset(text):
     """`if (t != 0) { *(int*)(P) = (int)(x); ((C*)(t))->m(..);` with t loaded from P: the member read again into a
     local of its own, stored, and that local tested before the call."""
@@ -179,6 +183,7 @@ def reset(text):
     return "\n".join(out) if changed else text
 
 
+@textmemo.memo
 def assign(text):
     """`t = *(int*)(P); if (x != t) { .. *(int*)(P) = x; .. t ..` (an inlined smart pointer's assignment: `if (p !=
     mp) { old = mp; if (p) p->AddRef(); mp = p; if (old) old->Release(); }`): the member read again into a local of
@@ -217,6 +222,7 @@ def assign(text):
     return "\n".join(ls) if changed else text
 
 
+@textmemo.memo
 def nestcall(text):
     """`t = f(..); .. g(.., t) ..` / `.. ((C*)(t))->m(..) ..` where the reading statement is not a plain call statement
     (callfold.fold's): an `if` condition, an assignment with casts around the call, a `return`. Only when that

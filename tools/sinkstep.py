@@ -13,6 +13,7 @@ use's left side, and the temp is read nowhere else.
     uv run tools/sinkstep.py IN.cpp [OUT.cpp]     (no OUT: print)
 """
 import collections, os, sys
+import textmemo
 import textre as re
 
 ASSIGN = re.compile(r"^(\s*)(\w+) = (.*);\s*$")
@@ -37,6 +38,7 @@ def _words(lines):
 _WORDS = re.compile(r"\w+")
 
 
+@textmemo.memo
 def sink(text, most=3, only=None, plain=False, calls=False):
     """only: fold just that temp; plain: also adjacent folds with nothing between (foldtmp's own case); calls: only
     temps holding a call's result or plain arithmetic (no load), so a call result is used in place as the original
@@ -104,6 +106,7 @@ DECL = re.compile(r"^\s*(?!(?:return|goto)\b)\w+ (\w+);$" if os.environ.get("L2C
 COND = re.compile(r"^(\s*)(?:\} )?(?:if|while) \(")
 
 
+@textmemo.memo
 def sink_cond(text, most=3, loads=True):
     """A temp read once, in the condition of an `if` / `while` a few statements below its definition, written in the
     condition (00a587a0: a volatile reload named `t1009` became a Color variable with its own register, so the

@@ -12,6 +12,7 @@ reads it, when that statement follows in the same block and nothing between them
   what = "all"   loads and arithmetic too (no floats: a named float has its own rounding)
 """
 import collections
+import textmemo
 import textre as re
 
 TOK = re.compile(r"\b(?:t\d+|v_l\w+|a\d+|self|this)\b")
@@ -21,6 +22,7 @@ CASTS = re.compile(r"\((?:(?:un)?signed )?(?:int|char|short|float|double|bool|vo
 CTL = re.compile(r"^\s*(?:if|while|for|switch|do|else|case|default|\}|\{|L\w+:|goto|break|continue|return)\b|^\s*[{}]")
 
 
+@textmemo.memo
 def calls(e):
     """Whether an expression makes a call (a name before a parenthesis after the casts are gone, or a call through
     an expression)."""
@@ -30,17 +32,23 @@ def calls(e):
     return bool(re.search(r"\b(?!(?:sizeof|if|while|switch|return|for)\b)[A-Za-z_]\w*\s*\(", r) or re.search(r"\)\s*\(", r))
 
 
+@textmemo.memo
 def reads_mem(e):
     r = re.sub(r"\((?:[\w ]+)\**\)", lambda m: "" if "*" not in m.group(0) else "@", e)
     return "*" in r or "@" in r or "[" in r or bool(re.search(r"\bg_[0-9a-f]{8}\b|\bv_l|\bo\d+\.|\btls_", e))
 
 
-def _scope(lines, k):
-    """The lines of the block a declaration at line k stands in: (first, end)."""
+def _scope(lines, k, ends):
+    """The lines of the block a declaration at line k stands in: (first, end). ends: {indentation: (first, end)} of the
+    last one asked for (declarations stand together, so mostly the answer)."""
     ind = len(lines[k]) - len(lines[k].lstrip())
+    had = ends.get(ind)
+    if had and had[0] <= k < had[1]:
+        return k, had[1]
     j = k + 1
     while j < len(lines) and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip()) >= ind):
         j += 1
+    ends[ind] = (k, j)
     return k, j
 
 
@@ -77,6 +85,7 @@ def _computed(e):
     return any(o in "+-*/" for _i, o in ilshape._top_ops(e))
 
 
+@textmemo.memo
 def fold(text, what="all"):
     lines = text.split("\n")
     if what == "all":
@@ -145,9 +154,7 @@ def _pass(lines, what):
         m = DECL.match(l)
         if m:
             decl.setdefault(m.group(3), []).append((k, m.group(2)))
-    occ = collections.Counter()
-    for l in lines:
-        occ.update(re.findall(r"\bt\d+\b", l))
+    occ, ends = collections.Counter(re.findall(r"\bt\d+\b", "\n".join(lines))), {}
     dead = set()
     for k in range(len(lines) - 1, -1, -1):
         m = DEF.match(lines[k])
@@ -156,7 +163,7 @@ def _pass(lines, what):
         ind, t, e = m.groups()
         if occ[t] != 3 or len(decl.get(t, ())) != 1:         # declaration, definition, one use
             continue
-        a, b = _scope(lines, decl[t][0][0])
+        a, b = _scope(lines, decl[t][0][0], ends)
         if not a < k < b or ("%s" % t) in re.findall(r"\bt\d+\b", e):
             continue
         ty = decl[t][0][1]

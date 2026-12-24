@@ -1644,20 +1644,29 @@ _LOAD = re.compile(r"^(\s*)(t\d+) = \(\w+\)\(+(?:\(int\)\(?)?\*\((?:unsigned )?(
 def ldswap(text, which=None):
     """Two loads after one another, the other one first (which: only the k-th pair; None: every pair). c2 gives the
     registers in this order (00ba30c0, 00e6a250)."""
+    at = _loadpairs(text)
+    if not at or which is not None and which > len(at):
+        return None
     ls = text.split("\n")
-    n, k, ch = 0, 0, False
+    for k in at if which is None else at[which - 1:which]:
+        ls[k], ls[k + 1] = ls[k + 1], ls[k]
+    return "\n".join(ls)
+
+
+@textmemo.memo
+def _loadpairs(text):
+    """The lines that start such a pair."""
+    ls, k, out = text.split("\n"), 0, []
+    loads = [_LOAD.match(l) for l in ls]
     while k + 1 < len(ls):
-        a, b = _LOAD.match(ls[k]), _LOAD.match(ls[k + 1])
+        a, b = loads[k], loads[k + 1]
         if a and b and a.group(1) == b.group(1) and not CALL.search(ls[k] + ls[k + 1]) and \
                 not re.search(r"\b%s\b" % a.group(2), ls[k + 1]) and not re.search(r"\b%s\b" % b.group(2), ls[k]):
-            n += 1
-            if which is None or which == n:
-                ls[k], ls[k + 1] = ls[k + 1], ls[k]
-                ch = True
+            out.append(k)
             k += 2
         else:
             k += 1
-    return "\n".join(ls) if ch else None
+    return tuple(out)
 
 
 def sparam(text):

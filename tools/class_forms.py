@@ -14,6 +14,7 @@ swaps the two registers, written as an inline member function on the subobject i
 
     methods(text, va) -> the unit with those statements as __forceinline members of stand-in classes, or None
 """
+import textmemo
 import textre as re
 
 from eh_scopes import ind, segments, units
@@ -332,6 +333,11 @@ def voided(text, va):
 
 def methods(text, va, which="sd", only=None):
     """only: the numbers (from 1, in the order they are found) of the regions to write as members, None for all."""
+    return _methods(text, va, which, None if only is None else frozenset(only))
+
+
+@textmemo.memo
+def _methods(text, va, which, only):
     if which == "v":
         text, which = voided(text, va), "sd"
         if text is None:

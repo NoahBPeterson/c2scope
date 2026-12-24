@@ -175,7 +175,7 @@ def across(text):
         if not m:
             continue
         t, ind = m.group(1), len(ls[k]) - len(ls[k].lstrip())
-        use = [q for q, l in enumerate(ls) if re.search(r"\b%s\b" % t, l) and not re.match(r"^ +int %s;$" % t, l)]
+        use = [q for q, l in enumerate(ls) if t in l and re.search(r"\b%s\b" % t, l) and not re.match(r"^ +int %s;$" % t, l)]
         if len(use) != 2 or use[0] != k or len(re.findall(r"\b%s\b" % t, ls[use[1]])) != 1 or not _CALL.search(ls[use[1]]):
             continue
         mid = ls[k + 1:use[1]]

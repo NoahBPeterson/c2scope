@@ -176,7 +176,12 @@ def boolfield(text, code):
 
 
 def _reads(lst, t):
-    return sum(len(re.findall(r"\b%s\b" % t, x or "")) for _l, _i, n, _p in walk_nodes(lst) for x in (n.text, n.cond))
+    find, c = re.compile(r"\b%s\b" % t).findall, 0
+    for _l, _i, n, _p in walk_nodes(lst):
+        for x in (n.text, n.cond):
+            if x and t in x:
+                c += len(find(x))
+    return c
 
 
 def _arm_set(lst):
