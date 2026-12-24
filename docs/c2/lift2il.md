@@ -477,6 +477,38 @@ vector `_mm_cvtss_f32`. cl realigns the frame of any function with an `__m128`, 
 a plain ebp frame gets must not be there (with it cl takes ebx for the frame). `SseMin` and `SseSaturate255ToByte`
 (sse_helpers.h) cover the `minss` shapes. RenderWare's vector code in Spore is /GL: it lifts, and cannot match.
 
+## Library algorithms (`tools/libforms.py`, `tools/vecinsert.py`, `tools/vecone.py`, 2026-12-24)
+
+A container's templates are in every program once per element type, and the lift of one was right and far from the
+source: cl's registers follow where the library's inline functions begin and end, which no rewrite of one statement
+restores. So the function is recognised as a whole and written again. `vecinsert.Eval` runs the lifted tree on values
+(a temporary is a sum of parameters, members with the time of their load, call results), so cl's shifts, copies and
+merged tails are gone before anything is compared; an entry finds the algorithm's parts in it and prints the library's
+text with the element's size, members and functions put in. `libforms.py` lists the entries; it is the last step on the
+version that goes first, and the plain reading stays the next one. `L2C_LIBFORMS=0` turns it off.
+
+| entry | what it knows |
+|---|---|
+| `vecinsert` | `insert(position, n, value)` of a vector {begin, end, capacity} |
+| `vecone` | `insert(position, value)`, which is also `push_back`'s slow half |
+
+What decided exactness, each found by taking the matching text apart (15.00; 14.00 gives the same):
+
+- A copy or relocation goes through an inline function of its own; the tag it is dispatched on is an empty structure
+  passed by value, the iterator it returns a local with an empty constructor.
+- The number of bytes to allocate is a variable (`nb = n * size`), the new size one variable set by one `?:`.
+- The end in the new storage is one variable: `end = move(..); construct(end); ++end; end = move(.., end);`.
+- An element's copy constructor takes the address it copies from as an operand, called or inlined; a member that counts
+  references is assigned in a function of the two members' addresses.
+- `*(int*)(self + 4)` is only written where the member still has the value the code read (`Text.seen`). liftrun.py found
+  three wrong texts without this rule; with it they matched.
+- A function that returns its object through a pointer lets cl share the object's slot only when its body is in the unit
+  and does not keep the address (`vecinsert.bodies`, where the callee's code is the plain construct loop).
+
+To add an entry: `tools/inlinemine.py` counts, over a project's matched functions with source, which inline functions they
+call and what the lift has in their place; `tools/ruletry.py RUNDIR MODULE:rewrite --corpus C` scores a rewrite over a run
+(fires, gains, loses, closer, further) in seconds per thousand functions; `why(text)` says what an entry did not understand.
+
 ## Flags the code shows (`tools/flagfix.py`, 2026-12-09)
 
 The corpus gives an unmatched function its module's default flags, and the function's own code can contradict them:
