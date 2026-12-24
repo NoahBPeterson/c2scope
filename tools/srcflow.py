@@ -177,6 +177,23 @@ def _refs(out):
     return collections.Counter(L for l in out if l.startswith("I ") for L in re.findall(r"\bL[0-9a-f]+\b", l.partition(" ; ")[2]))
 
 
+def _behind(out, q):
+    """The line that runs on into the label at line q, or None (a jump, a return or a switch stands before it)."""
+    while q >= 0 and not out[q].startswith("I "):
+        q -= 1
+    return None if q < 0 or re.match(r"I \S+ (?:OPGOTO|OPSWITCH|OPRET)\b", out[q]) else q
+
+
+def _stack(out, q):
+    """The labels that stand together with the one at line q."""
+    a = b = q
+    while a and out[a - 1].startswith("L "):
+        a -= 1
+    while b + 1 < len(out) and out[b + 1].startswith("L "):
+        b += 1
+    return ["L" + l.split()[1] for l in out[a:b + 1]]
+
+
 def trees(il, lf=None):
     out = list(il)
     n = 0
@@ -206,6 +223,7 @@ def _one(out, n, x):
     ways = {}
     for L, iv in d.ways.items():
         L = _final(out, at, L)
+        refs[L] += 1                              # (the switch written below goes there)
         ways[L] = _norm(ways.get(L, []) + iv)
     d.ways = ways
     dflt = max(ways, key=lambda L: _size(ways[L]))
@@ -221,9 +239,10 @@ def _one(out, n, x):
     while more:                                   # a test that others still jump to stays (for them)
         more = False
         for L, ls in list(inner.items()):
-            if refs[L] <= 0:
-                drop |= set(ls)
-                for q in ls:
+            if all(refs[M] <= 0 for M in _stack(out, at[L])) and _behind(out, at[L]) in drop | {None}:
+                new = set(ls) - drop              # (two labels of one place share their lines)
+                drop |= new
+                for q in new:
                     refs.subtract(re.findall(r"\bL[0-9a-f]+\b", out[q].partition(" ; ")[2]))
                 del inner[L]
                 more = True

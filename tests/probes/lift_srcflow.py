@@ -54,3 +54,12 @@ _v = _dg.variants("int f(int x, int n)\n{\n    if (x <= (int)0) goto L1;\n    n 
 check("srcflow.retest: no flag, one call", ("il2c_f" in _v[0][1], "while (0)" in _v[0][1], _v[0][1].count("h(n)")), (False, False, 1))
 check("srcflow._implies: known answers only", [bool(_sf._implies(("x", "==", "", "1"), ("x", "!=", "", "0"))),
                                                _sf._implies(("x", ">", "", "3"), ("x", "==", "", "5"))], [True, None])
+# a case that goes to one of the tests: that test stays for it (random trees run before and after found this)
+_il = ["I 1 OPCMP 0 0 | t9:9000 <- t1:1004 39:1004", "I 1 OPBRANCH 0 0 |  <- s0:0 t9:9000 -> ; cc=ne s0=L3",
+       "I 1 OPGOTO 0 0 |  <- s0:0 -> ; s0=L4", "L 3", "I 3 OPSWITCH 0 0 |  <- t1:1004 ; sw=0:L21,1:L20,2:L4 def=L4",
+       "L 4", "I 4 OPSWITCH 0 0 |  <- t1:1004 ; sw=0:L25,1:L21,2:L24 def=L22"]
+for _k in range(20, 27):
+    _il += ["L %d" % _k, "I %d OPRET 0 0 |  <- %d:1004" % (_k, _k)]
+_o = _sf.trees(list(_il))
+check("srcflow.trees: a case that goes to a test keeps the test",
+      [l.split("sw=")[1].split()[0] for l in _o if " OPSWITCH " in l], ["0:L21,1:L20,2:L4", "0:L25,1:L21,2:L24"])
