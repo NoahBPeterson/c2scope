@@ -15,7 +15,7 @@ from unicorn import *
 from unicorn.x86_const import *
 import os
 IMG=os.environ.get('ILCHECK_IMAGE') or os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','spore-decomp','work','SporeApp.analysis.bin')
-M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7D800000,0x7E100000; RET=0x7D000000; TR=0x7C000000
+M32=0xffffffff; ESP0=0x7E080004; FLO,FHI=0x7D100000,0x7E100000; RET=0x7D000000; TR=0x7C000000
 MAXEV=int(400); MAXCALL=40; MAXSTEP=6000
 REGS=dict(eax=UC_X86_REG_EAX,ecx=UC_X86_REG_ECX,edx=UC_X86_REG_EDX,ebx=UC_X86_REG_EBX,esi=UC_X86_REG_ESI,edi=UC_X86_REG_EDI,ebp=UC_X86_REG_EBP)
 import unicorn
@@ -29,6 +29,13 @@ def mix(*a):
 def f32(x):
     try: return struct.unpack('<f',struct.pack('<f',x))[0]
     except OverflowError: return math.inf if x>0 else -math.inf
+IND=struct.unpack('<d',struct.pack('<Q',0xfff8<<48))[0]      # the NaN an invalid operation gives
+def nan2(a,b):
+    """the NaN an operation on a and b gives (one is a NaN): of two, x87 keeps the larger significand (Unicorn's SSE too,
+    where the processor keeps the first: C says neither, and the emulator is what the IL is compared with)"""
+    if a==a or b==b: return a if a!=a else b
+    u,v=(struct.unpack('<Q',struct.pack('<d',z))[0] for z in(a,b)); m=(1<<52)-1
+    return a if (u&m,-(u>>63))>=(v&m,-(v>>63)) else b
 def val(seed,*a):
     """a plausible dword: zero, small, a pointer, a float, noise"""
     h=mix(seed,*a); k=h%100; r=h>>8; p=seed%4
@@ -242,12 +249,12 @@ class Run:
         s.m.wr(a,b,k=='f')
     def lift(s,f,x):
         a=[s.src(t,x) for t in x['s'][1:]]; m=s.m
-        F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else math.nan,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
+        F=dict(sqrt=lambda p:math.sqrt(p) if p>=0 else p if p!=p else IND,abs=abs,sin=math.sin,cos=math.cos,tan=math.tan,exp=lambda p:math.exp(min(p,700)),atan2=math.atan2,asin=lambda p:math.asin(p) if abs(p)<=1 else math.nan,acos=lambda p:math.acos(p) if abs(p)<=1 else math.nan)
         if f in F: return F[f](*map(float,a))
-        if f in('pow','fmod'):
-            try: r=math.pow(float(a[0]),float(a[1])) if f=='pow' else math.fmod(float(a[0]),float(a[1]))
-            except (ValueError,OverflowError): raise Stop()      # out of the domain: the library's own answer
-            return r
+        if f=='iabs': return abs(sx(a[0],4))
+        if f in('log','log10','atan','sinh','cosh','tanh','pow','fmod'):
+            try: return getattr(math,f)(*map(float,a))
+            except (ValueError,OverflowError): raise Stop()
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
         if f=='fill32': m.wr(a[0]&M32,struct.pack('<I',a[1]&M32)*s.lim(a[2])); return a[0]
@@ -415,9 +422,11 @@ class Run:
                 a,b=s.src(x['s'][0],x),s.src(x['s'][1],x); ty=x['d'][0].rsplit(':',1)[1]; k,sz,sg=TY[ty]
                 if isinstance(a,float) or isinstance(b,float):
                     a,b=float(a),float(b)
+                    if a!=a or b!=b: s.put(x['d'][0],nan2(a,b)); pc=nx; continue
                     try: r={'add':lambda:a+b,'sub':lambda:a-b,'OPMUL':lambda:a*b,'OPDIV':lambda:a/b}[op]()
                     except (ZeroDivisionError,OverflowError): raise Stop()
                     except KeyError: raise NotJudged('float '+op)
+                    if r!=r: r=IND
                 else:
                     t0=x['s'][0].rsplit(':',1)[1]; n0=max(TY.get(t0,('i',4))[1],4 if sz<8 else 8); u=a&((1<<8*n0)-1)
                     if op=='OPDIV' or op=='OPMOD':
@@ -620,7 +629,7 @@ class Asm:
                     if lines is None and key not in o.get('helpers',()) and tg<HELPLO: raise Wrong('call','the IL has no call at %x (to %x)'%(a,tg))
                     nx=a+i[1]; uc.reg_write(UC_X86_REG_ESP,esp-4); mem.wr(esp-4,struct.pack('<I',nx)); uc.mem_write(esp-4,struct.pack('<I',nx))
                     s.native=nx
-                    try: uc.emu_start(tg,nx,count=3000)
+                    try: uc.emu_start(tg,nx,count=20000)
                     except UcError as e: raise NotJudged('a runtime helper fails')
                     finally: s.native=None
                     if uc.reg_read(UC_X86_REG_EIP)!=nx: raise NotJudged('a runtime helper does not return')
@@ -807,7 +816,6 @@ def compare(ea,ei,mem,done):
                 if x&mask!=w&mask:
                     u,v=(struct.unpack('<f',struct.pack('<I',z&M32))[0] for z in(x,w))
                     if near(u,v) and abs(u)>1e-9: continue
-                    if u!=u and w&0x7fffffff==0x7fc00000: continue       # a NaN made here: its payload is this machine's
                     raise Wrong('argument','argument %d of the call at %x'%(j,a[1]))
         elif a[0]=='ret':
             seg(a[1],b[1],mem,0)

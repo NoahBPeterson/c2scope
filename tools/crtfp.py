@@ -115,6 +115,65 @@ def import_thunk(img, va):
     return imports(img).get(int(m.group(1), 16))
 
 
+def named(img, va):
+    """(name, args) of the x87 helper at va from the name its own code carries (for matherr), None when it is a function
+    of the same family that takes its arguments on the stack (`pow` beside `__CIpow`), False when it is neither. The
+    stubs of ten of them are alike to the last instruction the fingerprint looks at (`__CIexp`, `__CIlog`, `__CIpow`,
+    `sin`, ..: the test for SSE2), so what they do next decides: `mov edx, TABLE; jmp core` with a TABLE that starts with
+    the counted name (and has the argument count at +13), or a store of st0 (st1 first when there are two arguments)
+    and a core that names itself."""
+    def text(a, n=9):
+        o = img.off(a & 0xFFFFFFFF) if a else None
+        return bytes(img.data[o:o + n]) if o is not None else b""
+
+    def at(a, n=80):
+        return img.insns(a, n)
+    ins = at(va)
+    if len(ins) > 1 and ins[0].mnemonic == "cmp" and ins[1].mnemonic == "je":
+        ins = at(int(ins[1].op_str, 16))                      # (its way without SSE2)
+    if len(ins) < 3:
+        return False
+    t = re.match(r"^edx, 0x([0-9a-f]+)$", ins[0].op_str) if ins[0].mnemonic == "mov" else None
+    if t and ins[1].mnemonic == "jmp" and ins[1].op_str.startswith("0x"):
+        d = text(int(t.group(1), 16), 14)
+        f = d[1:1 + d[0]].decode("latin1") if len(d) == 14 and d[0] < 8 else ""
+        if FUNCS.get(f) != (d[13] if len(d) == 14 else 0):
+            return False
+        core = at(int(ins[1].op_str, 16))
+        for _hop in range(3):                                 # (tanh's goes through cosh's `jmp core`)
+            if core and core[0].mnemonic == "jmp" and core[0].op_str.startswith("0x"):
+                core = at(int(core[0].op_str, 16))
+        return None if any(i.mnemonic == "push" and "[ebp" in i.op_str for i in core[:8]) else (f, FUNCS[f])
+    k = [i.mnemonic + " " + i.op_str for i in ins[:5]]
+    two = k[1:3] == ["fxch st(1)", "fstp qword ptr [esp]"]
+    if not re.match(r"^sub esp, ", k[0]) or not (two or k[1] == "fst qword ptr [esp]"):
+        plain = k[0].startswith("lea edx, [esp + ")           # `lea edx, [esp + 4]; call load`: its own stack arguments
+        return None if plain and ins[1].mnemonic == "call" and _name(img, ins[0].address, text) else False
+    f = _name(img, ins[0].address, text)
+    return (f, FUNCS[f]) if f and FUNCS[f] == 1 + two else False
+
+
+def _name(img, va, text):
+    """The name of a math function the code from va on points at (`lea ecx, [name]`), through its calls and jumps."""
+    todo, seen = [va], set()
+    while todo and len(seen) < 400:
+        for i in img.insns(todo.pop(0), 400):
+            if i.address in seen:
+                break
+            seen.add(i.address)
+            for a in re.findall(r"0x([0-9a-f]{6,8})", i.op_str) if i.mnemonic in ("lea", "mov", "push") else ():
+                f = text(int(a, 16)).split(b"\0")[0].decode("latin1")
+                if f in FUNCS:
+                    return f
+            if i.mnemonic in ("ret", "int3"):
+                break
+            if (i.mnemonic[0] == "j" or i.mnemonic == "call") and i.op_str.startswith("0x"):
+                todo.append(int(i.op_str, 16))
+            if i.mnemonic == "jmp":
+                break
+    return None
+
+
 def match(img, va):
     """(name, args) of the CRT math helper at va, or None."""
     global _DB
@@ -125,6 +184,9 @@ def match(img, va):
         f = imp[3:] if imp.startswith("_CI") else None
         return (f, FUNCS[f]) if f in FUNCS else None
     try:
+        got = named(img, va)
+        if got is not False:
+            return got
         fp = fingerprint(img, va)
     except Exception:
         return None
