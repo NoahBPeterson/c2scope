@@ -338,6 +338,9 @@ def extent(img, va, size=0):
                                                                 (called(img, nxt) or nxt == va + size and listed(img, nxt) and
                                                                  not in_frame(img, nxt)) and not va <= nxt < va + size):
                         stop = True                       # (it does not come back: cl puts nothing behind the call)
+                    elif m == "pop" and nxt == va + size and head == va and listed(img, nxt) and nxt not in x.heads and \
+                            not in_frame(img, nxt) and _after_call(x.code, i.address):
+                        stop = True                       # (nor does this one: an epilog with no ret, `call [longjmp]; pop esi`)
                     if stop:
                         break
                     a = nxt
@@ -407,6 +410,14 @@ def extent(img, va, size=0):
             x.why = "a handler at %x that does not decode" % h
     cache[(va, size)] = x
     return x
+
+
+def _after_call(code, a):
+    """Is there a call before a, with nothing between the two but the stack and saved registers given back?"""
+    at = sorted(q for q in code if q <= a)
+    while at and (code[at[-1]].mnemonic == "pop" or code[at[-1]].mnemonic == "add" and code[at[-1]].op_str.startswith("esp, ")):
+        at.pop()
+    return bool(at) and code[at[-1]].mnemonic == "call"
 
 
 def _returned(code, a):
