@@ -60,6 +60,7 @@ ARITH = {"add": "add", "sub": "sub", "and": "and", "or": "or", "xor": "xor", "sh
 MTY = {1: "2001", 2: "2002", 4: "1004", 8: "1008"}
 # x87 at Lower's entry is plain IL with float types: 5004/5008 on 14.00 and 15.00, 4004/4008 on 12.x/13.x (canon_il)
 F4, F8 = ("4004", "4008") if os.environ.get("C2_BUILD", "").startswith(("12", "13", "8966", "vc6stock")) else ("5004", "5008")
+PRECISE = [False]                          # il2c_lift.unit: the code is cl 14.00's or later without /fp:fast
 FOPS = {"fadd": "add", "fsub": "sub", "fmul": "OPMUL", "fdiv": "OPDIV", "fsubr": "subr", "fdivr": "divr"}
 # fcom* + fnstsw ax + test ah, MASK + jcc: (mask, jcc) -> the IL condition of `st0 cmp operand`
 # (C0 = st0 < x, C3 = st0 == x; C2 = unordered)
@@ -6630,8 +6631,11 @@ class Lifter:
     def call_ftype(self, k):
         """The type of the x87 result of the call at k: float when the first x87 memory operand after it, up to a
         branch or call, is a dword (a float callee compared with `0.75f`, Spore 009932c0: typed double, its constant
-        is widened to a qword one), else double. L2C_CALLFLOAT=0: always double."""
-        if os.environ.get("L2C_CALLFLOAT", "1") != "1":
+        is widened to a qword one), else double; double also when the code is not /fp:fast and the callee does not round
+        what it returns. L2C_CALLFLOAT=0: always double."""
+        op = self.ins[k].operands[0]
+        if os.environ.get("L2C_CALLFLOAT", "1") != "1" or PRECISE[0] and op.type == X.X86_OP_IMM and not \
+                self.inside(op.imm & 0xFFFFFFFF) and x87flow.wide_result(self.img, op.imm & 0xFFFFFFFF):
             return F8
         for x in self.ins[k + 1:k + 16]:
             if x.mnemonic.startswith("j") or x.mnemonic in ("call", "ret"):

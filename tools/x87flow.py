@@ -299,3 +299,40 @@ def import_result(img, slot):
         m = re.search(r"@@(?:Y|[SKC]|[A-Z][A-D])[A-J]([A-Z_])", n)      # the return type after the class and convention
         return m[1] in "MNO" if m and m[1] not in "?_" else None
     return n in FLOATFN
+
+
+def wide_result(img, va, deep=6):
+    """Does the function at va return more than a float holds? True when a way to a ret ends in an x87 calculation or a
+    double's load: cl 14.00 and later round a float function's result (`fstp dword; fld dword`) unless /fp:fast is given.
+    (An int's load is not rounded either way.)"""
+    import callregs, crtfp
+    cache = img.__dict__.setdefault("_x87wide", {})
+    if va in cache or not hasattr(img, "insns"):
+        return cache.get(va, False)
+    cache[va] = False                                        # (recursion)
+    code, _whole = callregs.body(img, va)
+    pre = {}
+    for a, (_i, nx, _far) in code.items():
+        for n in nx:
+            pre.setdefault(n, []).append(a)
+
+    def callee(t):
+        return bool(crtfp.match(img, t)) or deep > 0 and wide_result(img, t, deep - 1)
+    todo, seen, got = [a for a, (i, nx, far) in code.items() if i.mnemonic == "ret" or far is not None], set(), False
+    while todo and not got:
+        a = todo.pop()
+        if a in seen:
+            continue
+        seen.add(a)
+        i, _nx, far = code[a]
+        m, o = i.mnemonic, i.operands
+        if m == "call" or far is not None and m == "jmp":
+            got = o[0].type == X.X86_OP_IMM and callee(o[0].imm & 0xFFFFFFFF)
+            continue
+        if m[0] == "f" and m not in NONE and m not in ("fchs", "fabs", "fst", "fcom", "fucom", "ficom", "ftst"):
+            got = m == "fld" and o[0].type == X.X86_OP_MEM and o[0].size > 4 or m in ARITH or m[-1] == "p" and m[:-1] in ARITH or \
+                m in ("fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr", "fsqrt", "fsin", "fcos", "fpatan", "fyl2x")
+            continue
+        todo += pre.get(a, ())
+    cache[va] = got
+    return got

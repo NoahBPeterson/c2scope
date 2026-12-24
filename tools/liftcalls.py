@@ -49,6 +49,7 @@ KNOWN["a vector passed in xmm0"] = "refused: vector arguments are not supported"
 KNOWN["a conditional jump out of the function"] = "refused on purpose: the function list has cut one function in two"
 KNOWN_CPP = {k + " / " + r: KNOWN[k] for k in ("result xmm0 (a private convention)", "second result in ecx") for r in "ce"}
 KNOWN_CPP["a vector passed in xmm0 / c"] = KNOWN["a vector passed in xmm0"]
+KNOWN_CPP["/O1: a float result minus the double of it / e"] = "its caller keeps ecx over the call: cl saw that the function does not write it"
 OWN = "registers no convention of C++ passes (the unit has a stand-in for the call, or a local for the register)"
 _G = [""]
 IN, UP = "push esi|mov esi, [esp+8]", "pop esi|ret"
@@ -948,6 +949,11 @@ def run(names, jobs, d):
 _IMG = [None]
 
 
+def fast(sym):
+    """the flag beside /O2 a case's C++ is lifted and compiled with"""
+    return " /fp:fast" if "/fp:fast" in UNITS.get(sym.rsplit(" / ", 1)[0], ("", ""))[1] else ""
+
+
 def _unit(job):
     """(worker) one function's C++ from the lifter. -> (its name, the text or None, why not)"""
     img, row = job
@@ -957,7 +963,8 @@ def _unit(job):
         import ilexport
         ilexport.own_sweep(_IMG[0])
     try:
-        t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]), flags="/O2 /TP")
+        t, lf = il2c_lift.unit(_IMG[0], int(row["va"], 16), row["size"], corpus.unpack(row["mask"]),
+                              flags="/O2 /TP" + fast(row["sym"]))
         return row["sym"], t, OWN if _own(_IMG[0], lf) else None
     except Exception as e:
         return row["sym"], None, "%s: %s" % (type(e).__name__, str(e)[:100])
@@ -1078,7 +1085,8 @@ def cpp(names, jobs, d):
             at["u%04d" % n] = sym
             files.append(os.path.join(d, "u%04d.cpp" % n))
             open(files[-1], "w").write(text)
-        for bad in ex.map(liftforms._compile, [(d, files[q:q + 60]) for q in range(0, len(files), 60)]):
+        sets = {f: [x for x in files if fast(at[os.path.basename(x)[:-4]]) == f] for f in ("", " /fp:fast")}
+        for bad in ex.map(liftforms._compile, [(d, x[q:q + 60], *f.split()) for f, x in sets.items() for q in range(0, len(x), 60)]):
             out.update({at[stem]: ("cl error", e) for stem, e in bad.items()})
     todo = []
     for f in files:

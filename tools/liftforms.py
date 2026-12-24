@@ -765,9 +765,9 @@ def _unit(job):
 def _compile(job):
     """(worker) a batch of units in one cl process. -> {source file's stem: its first error}"""
     import msvc
-    d, files = job
+    d, files, *flags = job
     fo = d + os.sep if os.name == "nt" else "Z:" + d.replace("/", "\\") + "\\"      # (msvc.convert drops a final slash)
-    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-", "/arch:SSE2", "/Fo" + fo] + files, capture=True)
+    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-", "/arch:SSE2"] + flags + ["/Fo" + fo] + files, capture=True)
     bad = {}
     for l in txt.splitlines():
         m = re.search(r"(u\d{4})\.cpp.*?(?:fatal )?error (C\d+: .*)", l)

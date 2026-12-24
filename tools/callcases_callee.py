@@ -63,3 +63,12 @@ def fill(unit_):
     unit("a bool after a sum of 64 bits", "N bool E(__int64* q, int n) { __int64 s = q[0] + n; if (n & 1) return false; q[25] = s; return true; }" + I + "{ p[48] = E((__int64*)p, a) ? 3 : 4; }")
     unit("an int member read by one way of a method", "struct T_ { int a, *b; N int G(int o) { if (!(o & 1)) return a; return b[1] + a; } }; N int F(int x, int y) { return x * 3 + y; } N int E(int* q, int o) { T_ t; t.a = q[1]; t.b = q + 2; return F(t.G(o), 5); }" + I +
          "{ p[48] = E(p, a); }", "cefg")
+    # double or float: what the caller does with the result is exact only in the callee's own type
+    d = "N double E(int x) { return 1.0 / (x * 2 + 3); }"
+    unit("a double result used twice beside floats", d + P + "{ double d = E(a & 7); p[48] = (float)(d * p[17]); p[49] = (float)(d + p[18]); }")
+    unit("a double result, a float subtracted", d + P + "{ p[48] = (float)(E(a & 7) - p[17]); }")
+    unit("a double result near a float, compared with it", "N double E(int x) { return 1.0 / 3 + (x & 1) * 1e-12; }" + P + "{ p[17] = 1.0f / 3; ((int*)p)[48] = E(a) > p[17] ? 3 : 4; ((int*)p)[49] = E(a + 1) == p[17] ? 3 : 4; }")
+    unit("a double result kept over a call", d + "N float F(float* q) { return q[1] * 0.5f; }" + P + "{ double d = E(a & 7); float f = F(p); p[48] = (float)(d * f); p[49] = (float)(d - p[18]); }", "cef")
+    unit("a double result minus the float of it", d + P + "{ double d = E(a & 7); p[48] = (float)((d - (float)d) * p[17]); }")
+    unit("a double result handed on", d + "N double F(int x) { return E(x & 7) * 3; }" + P + "{ p[48] = (float)(F(a) - p[17]); }", "cef")
+    unit("a float result minus the double of it", "N float E(int x) { return 1.0f / (x * 2 + 3); }" + P + "{ p[48] = (float)((E(a & 7) - 1.0 / ((a & 7) * 2 + 3)) * p[17]); }")

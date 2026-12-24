@@ -3387,9 +3387,14 @@ def param_homes(text, va):
     return text[:m.end()] + "\n".join(lines) if done else None
 
 
+def _x87_ret(lf):
+    """the type of a function that returns st0: a double shows only where cl would round a float (not under /fp:fast)"""
+    return "double" if lift2il.PRECISE[0] and lift2il.x87flow.wide_result(lf.img, lf.va) else "float"
+
+
 def _eh_sig(lf, va, typed):
     """A plain function's signature in an EH unit: C++ linkage (an extern "C" function is nothrow under /EHsc)."""
-    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
+    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else _x87_ret(lf) if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
         "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
     if any(re.search(r"\b_this:", l) for l in lf.lines):
         return "%s __fastcall FUN_%08x(%s)\n" % (ret, va, ", ".join(["char* self", "int edx_unused"] + typed))
@@ -6399,6 +6404,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if od is None:
         od = (bool(flags) and "/Od" in flags.split()) or os.environ.get("L2C_OD") == "1"
     inl = (not flags) or any(f in ("/Ob1", "/Ob2") for f in flags.split())   # c2 inlines `inline` / forced helpers
+    lift2il.PRECISE[0] = bool(flags) and "/fp:fast" not in flags.split() and lift2il.F4 == "5004"
     lf, il = lift2il.run_checked(img, va, size, mask, partial, bool(od))
     il = lift2il.temp_names(il, lf)
     if os.environ.get("L2C_RAISE") and not partial and not od:      # ilraise's rules (docs: tools/ilraise.py)
@@ -6478,7 +6484,7 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
             if isinstance(o_, int) and CTYPE.get(lf.arg_types[o_]) == "double" and "a%d" % (o_ + 4) in params and not any(
                     re.search(r"\b_a%d:" % (o_ + 4), l) for l in il):
                 params.remove("a%d" % (o_ + 4))
-    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else "float" if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
+    ret = CTYPE[lf.vec_ret_ty] if getattr(lf, "vec_ret_ty", None) else _x87_ret(lf) if lf.float_ret else "__int64" if getattr(lf, "i64_ret", False) else \
         "bool" if (lf.value_rets and lf.byte_rets == lf.value_rets) else "int" if lf.value_ret else "void"
     lang_c = bool(flags) and "/TC" in flags.split()
     this_alias = set()
@@ -6764,12 +6770,12 @@ def inline_x87(body):
     the rounding cl adds for one (M&B 00432da0; on 13.10 even a `(float)` cast of the value rounds it).
     One use: inlined past plain temp assignments. Two uses (`m = v < m ? m : v`, a max macro: M&B 0048e5d0):
     the expression at both, which cl merges again, when no call, label or loop falls between and its operands
-    are not redefined. A float that is a copy of another (`t5 = (float)(t3);`) is not such a temp: it was a slot of
+    are not redefined. A float that is a copy of another or of a double (`t5 = (float)(t3);`) is not such a temp: it was a slot of
     the frame, and the code did store and reload it there, which rounds."""
     lines = body.split("\n")
     idx = None
-    fl_ = set(re.findall(r"(?m)^    float (t\d{1,3});$", body))
-    slot = {m[1] for m in re.finditer(r"(?m)^\s*(t\d+) = \(float\)\((t\d+)\);$", body) if {m[1], m[2]} <= fl_}
+    fl_, any_ = (set(re.findall(r"(?m)^    (?:%s) (t\d{1,3});$" % t, body)) for t in ("float", "float|double"))
+    slot = {m[1] for m in re.finditer(r"(?m)^\s*(t\d+) = \(float\)\((t\d+)\);$", body) if m[1] in fl_ and m[2] in any_}
     for x in sorted(set(re.findall(r"(?m)^    (?:float|double) (t\d{1,3});$", body)), key=lambda t: int(t[1:])):
         if idx is None:                              # lines per temporary (rebuilt after an edit)
             idx = collections.defaultdict(list)
