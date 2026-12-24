@@ -34,13 +34,13 @@ _im.pe, _im._iat = object(), {1: "ceil", 2: "ceil", 3: "?f@@YAXH@Z", 4: "?f@@YGX
 _im._iat_dll = {1: "MSVCR80.dll", 2: "other.dll", 3: "other.dll", 4: "other.dll", 5: "KERNEL32.dll", 6: "MSVCR80.dll"}
 check("callees import_pop: 0 for the C runtime's and for a name with __cdecl in it, else what the SDK says, or None",
       [_ce.import_pop(_im, _a) for _a in (1, 2, 3, 4, 5, 6, 7)], [0, None, 0, None, 4, 8, None])
-# a slot an unwind funclet reads: its stores stay where the function reads the slot too (Spore 0071ac50, 007cc7f0)
-_self.eh_kept = ["I 1 OPASSIGN 0 0 | _l16:1004 <- t1:1004", "I 2 OPASSIGN 0 0 | _l20:1004 <- t1:1004",
-                 "I 3 OPASSIGN 0 0 | _a4:1004 <- t1:1004"]
-_self.lines = _self.eh_kept + ["I 4 OPASSIGN 0 0 | _l24:1004 <- _l20:1004", "I 5 OPRET 0 0 |  <- [_a4:1004+8]:1004"]
+# a slot an unwind funclet reads: its stores are the function's own where it reads the slot too (Spore 0071ac50, 007cc7f0);
+# the others stay marked eh=home (ehlift.plain leaves those out)
+_self.lines = ["I 1 OPASSIGN 0 0 | _l16:1004 <- t1:1004 ; eh=home", "I 2 OPASSIGN 0 0 | _l20:1004 <- t1:1004 ; eh=home",
+               "I 3 OPASSIGN 0 0 | _a4:1004 <- t1:1004 ; eh=home", "I 4 OPASSIGN 0 0 | _l24:1004 <- _l20:1004", "I 5 OPRET 0 0 |  <- [_a4:1004+8]:1004"]
 _self.eh_unread()
-check("lift2il eh_unread: only the stores to a slot nothing in the function reads go",
-      [_l.split()[1] for _l in _self.lines], ["2", "3", "4", "5"])
+check("lift2il eh_unread: only the stores to a slot nothing in the function reads are the funclet's alone",
+      ([_l.split()[1] for _l in _self.lines], [_l.split()[1] for _l in _self.lines if "eh=home" in _l]), (["1", "2", "3", "4", "5"], ["1"]))
 # callee_reads looks at 0x800 bytes: a branch further on goes to the function's own code, whose [esp+24] is a local there,
 # and is no tail call (Spore 00a32550). mov eax, [esp+4]; je 0x1900; nops; .. | 0x1900: mov eax, [esp+0x18]; ret
 _code = bytearray(b"\x90" * 0xA00)
