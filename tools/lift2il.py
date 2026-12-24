@@ -4070,13 +4070,13 @@ class Lifter:
                         if pop_ is not None:
                             if pop_ is not None and esp_after - esp != pop_:
                                 self.flow_bad.append("%x pops %d, not %d" % (i.address, pop_, esp_after - esp))
+                            elif self.strict and self.taken < pop_:  # (an object built in place, M&B 004e7e30)
+                                self.flow_bad.append("%x pops %d, %d written" % (i.address, pop_, self.taken))
                         if not self.od_ret and ops[0].type == X.X86_OP_IMM and self.callee_pop(ops[0].imm & 0xFFFFFFFF) == 0:
                             # (`push y; push x; call f; mov [esp], eax; call g`: the slots of f's arguments are g's)
                             rd_, all_ = self.callee_reads(ops[0].imm & 0xFFFFFFFF)
                             if all_ and rd_ > (top - esp if top is not None else 0):
                                 self.flow_bad.append("%x reads %d bytes of arguments" % (i.address, rd_))
-                            elif self.strict and self.taken < pop_:  # (an object built in place, M&B 004e7e30)
-                                self.flow_bad.append("%x pops %d, %d written" % (i.address, pop_, self.taken))
                         toks = []
                         for x in args:
                             t = self.temp()
