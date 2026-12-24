@@ -3834,7 +3834,7 @@ class Lifter:
         self.carry = None                              # what CF means now: (a, b, cc), `cmp a, b` -> a <u b
         self.bform = {}                                # name -> ("mask", c) for 0 / -1, ("bool", c) for 0 / 1
         ecx_set = False
-        labels = {self.ins[b[0]].address for n, b in enumerate(self.bl) if n and
+        labels = {self.ins[b[0]].address for n, b in enumerate(self.bl) if
                   any(n in s for s in self.succ.values())}
         out_at_ = {}                                   # block start -> the arguments pushed before the branch to it
         depth = dict(self.depth_known)                 # block start -> esp delta on entry (propagated along edges)

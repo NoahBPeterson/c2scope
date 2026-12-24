@@ -603,7 +603,9 @@ class Asm:
             if i[0] in il.sw and 'def' in il.sw[i[0]]['n']:
                 d=int(il.sw[i[0]]['n']['def'][1:],16)
                 for j in o['ins'][max(0,k-5):k]:
-                    if j[2] in('ja','jae') and j[3]==d: s.swja[j[0]]=i[0]; s.stops.add(j[0])
+                    if j[2] in('ja','jae') and j[3]==d: near=j[0]           # (an earlier one is a test of its own)
+                    else: continue
+                    s.swja={x:y for x,y in s.swja.items() if y!=i[0]}; s.swja[near]=i[0]; s.stops.add(near)
         s.swf={}; s.last=s.last2=None
         for k,v in R0.items(): uc.reg_write(REGS[k],v)
         uc.reg_write(UC_X86_REG_ESP,ESP0); uc.reg_write(UC_X86_REG_EFLAGS,0x202); uc.reg_write(UC_X86_REG_FPCW,0x27f); uc.reg_write(UC_X86_REG_FPTAG,0xffff); uc.reg_write(UC_X86_REG_FPSW,0); uc.reg_write(UC_X86_REG_MXCSR,0x1f80)
@@ -634,6 +636,22 @@ class Asm:
                     if f is None: f=d if nat else 0
                     if f==d: ev.append(('sw',w,d if nat else None)); pc=d
                     else: s.swf[w]=(f,d if nat else None); pc=a+ins[a][1]
+                    continue
+                if a in il.br and a in ins and ins[a][2][0]!='j':   # one branch for a 64-bit compare of two cmps, 2 or 3 jumps
+                    nt=il.br[a]['to']; end,cmps=None,0
+                    for q in o['ins'][o['ins'].index(ins[a]):][:12]:
+                        cmps+=q[2] in('cmp','test')
+                        if q[2][0]=='j' and cmps==2: end=q[0]+q[1]; break
+                    if end is None: raise NotJudged('a branch at a %s'%ins[a][2])
+                    s.native=-1
+                    try:
+                        for _ in range(12):
+                            uc.emu_start(pc if _ else a,0xFFFFFFF0,count=1); pc=uc.reg_read(UC_X86_REG_EIP)
+                            if not a<pc<end: break
+                    finally: s.native=None
+                    if pc not in(nt,end): raise NotJudged('a branch to another place')
+                    f=plan(a,(True,False)); ev.append(('br',a,pc==nt))
+                    if f is not None: pc=nt if f else end
                     continue
                 if a in il.br and a in ins:
                     r=a
