@@ -83,6 +83,11 @@ for _op in ("and", "andn", "or", "xor"):          # the bits of floats
                              "_mm_set_sd(b))); return r;" % _i)
 
 
+SLOT_BITS = {(a, b) for a in ("__int64", "unsigned __int64", "double", "float") for b in ("int", "unsigned int", "float", "double")
+             if (a, b) in (("float", "double"), ("double", "float"), ("double", "int"), ("double", "unsigned int")) or
+             a.endswith("64") and b in ("float", "double")}
+
+
 class LiftEmitter(il2c.Emitter):
     signed_cc = os.environ.get("L2C_SIGNEDCC", "1") == "1"
 
@@ -192,6 +197,8 @@ class LiftEmitter(il2c.Emitter):
             # the slot's declared type came from a read, the address taken costs more than the cast
             self.slotbits_used = True
             return "(*(%s*)&%s)" % (CTYPE[ty], nm)
+        if n.startswith("_l") and ty in CTYPE and (self.decl.get(nm), CTYPE[ty]) in SLOT_BITS:
+            return "(*(%s*)&%s)" % (CTYPE[ty], nm)      # the same slot stored as 8 bytes and read as 4, or the reverse
         return super().var(n, ty)
 
     def lvalue(self, tok):
@@ -250,13 +257,36 @@ class LiftEmitter(il2c.Emitter):
                 type(ex).__name__, str(ex)[:60].replace("*/", "* /"), L["text"].split()[1]))
 
     def stmt(self, L):
+        self.vcall_vp = None
         r = self._stmt0(L)
+        if L["op"] == "OPCALL":
+            r = self.vt_first(L, r)
+            self.ncall = getattr(self, "ncall", 0) + 1
+        elif L["op"] == "OPASSIGN" and L["dsts"] and L["srcs"] and strip_reg(L["srcs"][0]).startswith("["):
+            self.load_at = getattr(self, "load_at", None) or {}
+            self.load_at[strip_reg(L["dsts"][0]).rsplit(":", 1)[0]] = getattr(self, "ncall", 0)
         if L["op"] == "OPCALL" and L["notes"].get("nested") == "1":   # a call nested in the next one's arguments
             if isinstance(r, str) and r.endswith(";"):
                 return r + "/*nested*/"
             if isinstance(r, tuple) and r[0] == "stmt" and isinstance(r[1], str) and r[1].endswith(";"):
                 return (r[0], r[1] + "/*nested*/") + tuple(r[2:])
         return r
+
+    def vt_first(self, L, r):
+        """A virtual call whose vtable pointer the code loads before calls made for its arguments: marked with how many
+        calls, and with the same call through that pointer (vtable_first writes one or the other)."""
+        vp = self.vcall_vp
+        n = getattr(self, "ncall", 0) - (getattr(self, "load_at", None) or {}).get(vp and vp[0], 1 << 30)
+        t = r if isinstance(r, str) else r[1] if isinstance(r, tuple) and r[0] == "stmt" and isinstance(r[1], str) else ""
+        if n <= 0 or self.od or self.lang_c or os.environ.get("L2C_VTFIRST", "1") != "1" or not t.endswith(";"):
+            return r
+        d = [x for x in L["dsts"] if not re.match(r"^pas\d+", x)]
+        srcs = [x for x in L["srcs"] if not re.match(r"^pas\d+", x)]
+        rty, tys, k = self.ctype_of(d[0]) if d else "void", [self.arg_ctype(a) for a in srcs[2:]], len(self.prelude)
+        t += "/*vtfirst %d %d %s %s %s|%s*/" % (n, k, vp[0], vp[1], rty.replace(" ", "_"), ", ".join(tys))
+        self.prelude.append("struct il2c_gm%d { %s m(%s); };\ntypedef %s (il2c_gm%d::*il2c_gp%d)(%s);\n" % (
+            k, rty, ", ".join(tys), rty, k, k, ", ".join(tys)))
+        return t if isinstance(r, str) else (r[0], t) + tuple(r[2:])
 
     def stmt1(self, L):
         if L["op"] == "OPBRANCH" and L["notes"].get("fneg") == "1":   # jump when !(x cc y) (a float, NaN included)
@@ -608,6 +638,7 @@ class LiftEmitter(il2c.Emitter):
                     self.argsrc[a0] = base
             r = super().indirect(L, d, ["[%s:1004+%s]:1004" % (vp, mmem.group(2) or "0")] + srcs[1:])
             if "il2c_vc" in r:
+                self.vcall_vp = vp, mmem.group(2) or "0"
                 return self.vc_inline(r, srcs)
         if re.match(r"^t\d+$", tgt) and L["notes"].get("thiscall") == "1" and tgt in self.loads and \
                 not self.lang_c:
@@ -633,6 +664,7 @@ class LiftEmitter(il2c.Emitter):
                         self.argsrc[a0] = base
                 r = super().indirect(L, d, ["[%s:1004+%s]:1004" % (vp, disp)] + srcs[1:])
                 if "il2c_vc" in r:
+                    self.vcall_vp = vp, disp
                     return self.vc_inline(r, srcs)
         g = self._gva(tgt)
         if g is not None and L["notes"].get("thiscall") == "1":
@@ -1078,11 +1110,82 @@ def _sub_chain_dead(lf, lines, last_read=False):
 _NESTED_V = set()                                  # the results of virtual calls nest_calls found nested but could not move
 
 
+_ACALL = re.compile(r"\bFUN_\w+\(|->s\d+\(|->\*\(|->f\(|\*\)\([^()]*\)\)\(")
+
+
+def vtable_first(body):
+    """The virtual calls vt_first marked. `p->f(q->g())` loads p's vtable, calls g, then f; as two statements it is
+    loaded after g, which may have changed it. The calls between are written into the arguments, right to left as cl
+    evaluates them; where that cannot be, the call goes through the pointer loaded before them."""
+    lines = body.split("\n")
+    for n, l in enumerate(lines):
+        m = re.search(r";/\*vtfirst (\d+) (\d+) (\w+) (-?\d+) (\w+)\|([^*]*(?:\*(?!/)[^*]*)*)\*/", l)
+        if not m:
+            continue
+        cnt, k, vp, off = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+        l = lines[n] = l[:m.start() + 1] + l[m.end():]
+        use = lambda v, ls: sum(len(re.findall(r"\b%s\b" % v, x)) for x in ls if x is not None and not DECL.match(x))
+        new, gone, q, last, inner = l, [], n, None, set()       # inner: what an inlined virtual call reads
+        ok = True
+        while cnt > 0 and ok:
+            q -= 1
+            if q < 0:
+                ok = False
+                break
+            x = lines[q]
+            if x is None:
+                continue
+            a = re.match(r"^(\s*)(t\d+) = (.*?);(?:/\*nested\*/)?$", x)
+            if not a or a.group(1) != l[:len(l) - len(l.lstrip())]:
+                ok = False
+                break
+            t, e = a.group(2), a.group(3)
+            calls = len(_ACALL.findall(e))
+            if not calls and not use(t, lines[:q] + lines[q + 1:] + [new]):
+                continue                                        # (the slot's own load: nobody reads it in this form)
+            # the value is read once, in the call's arguments
+            at = [y.start() for y in re.finditer(r"\b%s\b" % t, new)]
+            head = re.search(r"->s\d+\(", new[len(new) - len(new.lstrip()):])
+            head = head and head.end() + len(new) - len(new.lstrip())
+            once = head and len(at) == 1 and at[0] >= head and use(t, lines[:q] + lines[q + 1:n] + lines[n + 1:]) == sum(
+                len(re.findall(r"\b%s\b" % t, lines[g])) for g in gone) and use(t, [x]) == 1
+            if calls:
+                # (an argument further left than the one before it: evaluated earlier; an argument beside it that
+                # reads memory would now be read on the other side of the call)
+                # (nor one inside a virtual call unmarked itself: its table is read after this call)
+                if not once or t in inner or last is not None and at[0] < last or calls > cnt or re.search(
+                        r"\*\(", re.sub(r"\((?:unsigned )?\w+\*\)", "", new[head:]) if not gone else ""):
+                    ok = False
+                    break
+                cnt -= calls
+                last = at[0]
+                if "->s" in e or "->*" in e:
+                    inner |= set(re.findall(r"\bt\d+\b", e))
+            elif t != vp and (re.search(r"\*\((?:unsigned )?\w+\*\)", e) or any(
+                    re.search(r"&\(?%s\b" % v, body) for v in re.findall(r"\b(?:v_l|a)\d+\b", re.sub(r"&\(?v_l\d+", "", e)))):
+                ok = False                                      # (a load after the call: it must stay after it)
+                break
+            elif not once:
+                continue
+            new = new[:at[0]] + e + new[at[0] + len(t):]
+            gone.append(q)
+        if ok and not any(re.search(r"\b%s\b" % re.match(r"^\s*(t\d+)", lines[g]).group(1), new) for g in gone):
+            for g in gone:
+                lines[g] = None
+            lines[n] = new
+            continue
+        a = re.match(r"^(.*?)\(\(il2c_vc\d+\*\)\((.*?)\)\)->s\d+\((.*)$", l)
+        if a and a.group(2).count("(") == a.group(2).count(")"):
+            lines[n] = "%s(((il2c_gm%s*)(%s))->*(*(il2c_gp%s*)&(*(int*)((char*)(%s) + %s))))(%s" % (
+                a.group(1), k, a.group(2), k, vp, off, a.group(3))
+    return "\n".join(l for l in lines if l is not None)
+
+
 def nest_calls(body):
     """lift2il's `nested=1` calls (a cleanup that pops only the call's own arguments while an outer call's pushes wait
     above them): `t = f(..);` right before the call that passes t once, and t read nowhere else, is `g(f(..), x)`, so
     cl pushes x before calling f as retail does (Spore 010527f0). The marker goes in any case."""
-    lines = body.split("\n")
+    lines = vtable_first(body).split("\n")
     for n, l in enumerate(lines):
         if l is None:
             continue
@@ -1590,6 +1693,53 @@ def unset_slots(body, lf):
         lf.aggregates.add((-N, size))
 
 
+def dead_slot_stores(il, live=None, unset=None):
+    """The frame slots {N: 1} the IL stores where no path reads the value again. c2 drops a dead store to a local, so
+    such a slot lies in an object whose address a callee has (M&B 00529130 fills `{x, y}` again for each call).
+    live: a set that gets the addresses of the other slot stores (liftrun.py); unset: one that gets the slots a path
+    reads before it stores them (the slot's own address or a callee sets those)."""
+    use = re.compile(r"(?<![\w?])_l(\d+):([0-9a-f]{4})")
+    code, at = [], {}
+    for l in il:
+        m = re.match(r"^L ([0-9a-f]+)", l)
+        if m:
+            at[m.group(1)] = len(code)
+            continue
+        m = re.match(r"^I (\S+) (\S+) [^|]*\|(.*)$", l)
+        if not m:
+            continue
+        rest, _, notes = m.group(3).partition(" ; ")
+        dst, arrow, src = rest.partition("<-")
+        if not arrow:
+            dst, src = "", rest
+        w = re.match(r"^\s*_l(\d+):([0-9a-f]{4})\s*$", dst)
+        rng = lambda n, t: {int(n) - k for k in range(max(1, int(t[1:], 10) if t[1:].isdigit() else 4))}
+        rd = set()
+        if not (w is None and "s0=&" in notes and re.match(r"^\s*_l\d+:\w+\s*$", src)):
+            for n, t in use.findall(src + ("" if w else " " + dst)):
+                rd |= rng(n, t)
+        code.append((m.group(2), rng(*w.groups()) if w else set(), rd, w and int(w.group(1)), notes, "_this:" in src, m.group(1)))
+    succ = []
+    for k, (op, _w, _r, _n, notes, _t, _a) in enumerate(code):
+        to = [at.get(x) for x in re.findall(r"(?:s0=|def=|:)L([0-9a-f]+)", notes)] if op in ("OPBRANCH", "OPGOTO", "OPSWITCH") else []
+        if None in to:
+            return {}
+        succ.append(to + ([k + 1] if op not in ("OPGOTO", "OPSWITCH", "OPRET") and k + 1 < len(code) else []))
+    now, more = [frozenset()] * (len(code) + 1), True
+    while more:
+        more = False
+        for k in range(len(code) - 1, -1, -1):
+            x = frozenset().union(*(now[j] for j in succ[k])) - code[k][1] | code[k][2]
+            if x != now[k]:
+                now[k], more = x, True
+    if unset is not None:
+        unset |= {n for _o, w, _r, n, *_x in code if n and n in now[0]}
+    if live is not None:
+        live |= {a for k, (op, w, _r, n, _s, _t, a) in enumerate(code) if n and any(w & now[j] for j in succ[k])}
+    return {n: 1 for k, (op, w, _r, n, _s, this, _a) in enumerate(code)
+            if n and not this and not any(w & now[j] for j in succ[k])}
+
+
 def frame_objects(body, lf):
     """/O2: escaped_objects, for slots of any type and objects the code does not touch whole. An object starts at a
     slot whose address leaves, or that an unwind funclet destroys (EH), and takes the slots above it
@@ -1623,27 +1773,170 @@ def frame_objects(body, lf):
                   (sub is None or x < sub))
     if eh:
         top = max(top, -eh["node"])
+    dead = getattr(lf, "dead_slots", {}) if os.environ.get("L2C_DEADSLOTS", "1") == "1" else {}
+    if os.environ.get("L2C_DEADSLOTS", "1") == "1":   # read before it is set: a callee set it
+        dead = {**dead, **{N: 1 for N in getattr(lf, "unset_slots", ()) if N in decl and N not in esc}}
     wr, rd = {}, {}
     code_ = "\n".join(l for l in body.split("\n") if not re.match(r"^    [\w ]+? v_l\d+;$", l))
     for N in decl:
         occ = len(re.findall(r"\bv_l%d\b" % N, code_))
         wr[N] = len(re.findall(r"(?m)^\s+(?:v_l%d|\*\([\w ]+\*\)&\(v_l%d\)) = " % (N, N), code_))
         rd[N] = occ - wr[N]
+    if os.environ.get("L2C_DEADSLOTS", "1") == "1":
+        for N in sorted(esc):                                 # `lock` / `xchg` on it in place: no address leaves
+            at = r"\(int\)\(*(?:\(int\)\(*)?&v_l%d\)*" % N
+            tm = "|".join(set(re.findall(r"(?m)^\s+(t\d+) = %s;$" % at, code_))) or "-"
+            us = [l for l in code_.split("\n") if re.search(r"(?<!\*\))&v_l%d\b|\b(?:%s)\b" % (N, tm), l) and not DECL.match(l) and
+                  not re.match(r"^\s+t\d+ = %s;$" % at, l)]
+            if us and any(x > N for x in esc) and N + 4 in decl and all(re.search(
+                    r"_Interlocked\w+\(\(long volatile\*\)\([(int) ]*(?:&v_l%d|%s)\)+, [^&]*$" % (N, tm), l) for l in us):
+                esc.discard(N)
+                lf.aggregates -= {a for a in lf.aggregates if a[0] == -N}
+    for N in sorted(esc & set(dead), reverse=True):
+        # stored and never read, its address only compared: a member of the object below it (a tree's end node in a map)
+        at = r"\(int\)\(*(?:\(int\)\(*)?&v_l%d\)*" % N
+        tm = set(re.findall(r"(?m)^\s+(t\d+) = %s;$" % at, code_))
+        us = [l for l in code_.split("\n") if re.search(r"&v_l%d\b|\b(?:%s)\b" % (N, "|".join(tm) or "-"), l)
+              and not re.match(r"^\s+t\d+ = %s;$" % at, l) and not DECL.match(l) and not re.search(r"\*\([\w ]+\*\)&\(?v_l%d\b" % N, l)]
+        if any(x > N for x in esc) and all(re.match(r"^\s*(?:\} else )?(?:if|while) \(|^\s*\} while \(", l) and "->" not in l and
+                                           not re.search(r"\bFUN_\w+\(", l) for l in us):
+            esc.discard(N)
+            lf.aggregates -= {a for a in lf.aggregates if a[0] == -N}
+    # its address with a variable added, and the next slot named by itself (or itself so used): an array of at least the
+    # two (`float next[2]; .. next[i] = x; .. if (next[0] < next[1])`; an unrolled loop's `a[i]`, `a[i + 1]`, `a[i + 2]`)
+    var, walk, into, held = set(), set(), {}, 0
+    for N in sorted(esc) if os.environ.get("L2C_DEADSLOTS", "1") == "1" else ():
+        tm = set(re.findall(r"(?m)^\s+(t\d+) = \(int\)\(*(?:\(int\)\(*)?&v_l%d\)*;$" % N, code_))
+        if tm and re.search(r"\(char\*\)\((?:%s)\) \+ \(?t\d+\)" % "|".join(tm), code_):
+            var.add(N)
+        elif tm and (re.search(r"\(char\*\)\((?:%s)\) \+ \(*(?:\(int\))?\(*t\d+" % "|".join(tm), code_) or any(re.search(
+                r"(?m)^\s+%s = \(int\)\(%s \+ " % (x, x), code_) for x in tm)):
+            var.add(N)                                        # (scaled, or a pointer that walks it: an array of structures)
+            walk.add(N)
+            # a walk that also reaches below its start (`p[-4] = ..; p[0] = ..; p++`): it starts inside the object there
+            low = max([int(x) for x in re.findall(r"\(char\*\)\((?:%s)\) - (\d+)" % "|".join(tm), code_)], default=0)
+            M = min([x for x in esc if N < x <= N + low], default=None)
+            if M:
+                into[N] = M
+    for N, M in sorted(into.items()):
+        E = max([x for x in decl if x < N and x in esc] + [top])
+        if any(E < x < N and wid[x] in (0, 8) for x in decl):
+            continue
+        esc.discard(N)
+        var.discard(N)
+        lf.aggregates -= {a for a in lf.aggregates if N <= -a[0] <= M}
+        lf.aggregates.add((-M, M - E))
+    size = lambda N: max([4] + [n for off, n in lf.aggregates if off == -N])
+    for N in sorted(var, reverse=True):
+        if held and N >= held or wid.get(N) != 4 or wid.get(N - 4) != 4 or size(N) > 4 and N - 4 not in var:
+            continue
+        e, end = N - 4, min(N - size(N), N - 4 - size(N - 4))
+        while e in var and (e - 4 in var or size(e) == 4) and wid.get(e - 4) == 4:
+            e -= 4
+            end = min(end, e - size(e))
+        if walk & set(range(e, N + 1)):                       # (more elements than the code names: the room after it)
+            end = max([M for M in decl if M <= end] + [top])
+        held = max(end, 0) + 1                                # (the lowest slot number inside it)
+        esc -= set(range(e, N))
+        lf.aggregates -= {a for a in lf.aggregates if held <= -a[0] <= N}
+        lf.aggregates.add((-N, N - held + 1))
+    # A slot stored once, with the address of another slot, and read later: c2 puts such an address in place of the reads of
+    # a plain local, so it is a member of the object below it, which a callee may change. Where it points just above the
+    # members, that is the object's own room (`struct { T* begin; T* end; T* limit; .. T room[N]; }`), up to its `limit`.
+    hold = {}
+    for m in re.finditer(r"(?m)^\s+v_l(\d+) = \(int\)\(*(?:\(int\)\(*)?(t\d+|&v_l\d+)\)*;$", code_) if os.environ.get("L2C_DEADSLOTS", "1") == "1" else ():
+        k = m.group(2) if m.group(2)[0] == "&" else None
+        if k is None:
+            d = re.findall(r"(?m)^\s+%s = (.*);$" % m.group(2), code_)
+            q = re.match(r"^\(int\)\(*(?:\(int\)\(*)?(&v_l\d+)\)*$", d[0]) if len(d) == 1 else None
+            k = q and q.group(1)
+        M = int(m.group(1))
+        if k and wr.get(M) == 1 and rd.get(M) and wid.get(M) == 4 and int(k[4:]) < M:
+            hold[M] = int(k[4:])
+    for N in sorted(esc, reverse=True):
+        ms = [M for M in hold if M <= N and not any(M <= x < N for x in esc)]
+        if not ms or any(a[0] == -N and a[1] > 4 for a in lf.aggregates):
+            continue
+        dead = {**dead, **{M: 1 for M in ms if M < N}}
+        ks = sorted({hold[M] for M in ms if hold[M] < min(ms)}, reverse=True)
+        if not ks or any(ks[0] < x < min(ms) for x in esc):
+            continue
+        K, n = ks[0], max([n for off, n in lf.aggregates if off == -ks[0]], default=0)
+        E = ks[1] if len(ks) > 1 else K - n if n else max([M for M in decl if M < K] + [top])
+        if (N - E) % 4 or E < top or any(E < x < K for x in esc) or any(wid[M] in (0, 8) for M in decl if E < M <= N):
+            continue
+        if len(ks) > 1:                                       # (its end: an address inside or just past it)
+            for v in {m.group(1) for m in re.finditer(r"(?m)^\s+(t\d+) = \(int\)\(*(?:\(int\)\(*)?&v_l%d\)*;$" % E, body)
+                      if re.search(r"(?m)^\s+v_l(?:%s) = \(int\)\(*%s\)*;$" % ("|".join(map(str, ms)), m.group(1)), body)}:
+                body = re.sub(r"(?m)^(\s+%s = ).*;$" % v, lambda q: "%s(int)((char*)&v_l%d + %d);" % (q.group(1), N, N - E), body)
+            body = re.sub(r"(?m)^(\s+v_l(?:%s) = \(int\)).*&v_l%d\)*;$" % ("|".join(map(str, ms)), E),
+                          lambda q: "%s((char*)&v_l%d + %d);" % (q.group(1), N, N - E), body)
+        esc -= set(range(E + 1, N))
+        lf.aggregates -= {a for a in lf.aggregates if E < -a[0] <= N}
+        lf.aggregates.add((-N, N - E))
+    copied = {}                                               # {N: size}: only the target of a copy, nothing reads it
+    for N in sorted(esc, reverse=True) if dead else ():
+        m = re.search(r"(?m)^\s+(t\d+) = \(int\)\(*(?:\(int\)\(*)?&v_l%d\)*;$" % N, code_)
+        c = m and re.search(r"memcpy\(\(void\*\)\(%s\), [^\n]*, \(unsigned int\)\(\(int\)(\d+)\)\);" % m.group(1), code_)
+        if c and N + 4 in dead and any(x > N + 4 for x in esc) and len(re.findall(r"\bv_l%d\b" % N, code_)) == 1 and len(
+                re.findall(r"\b%s\b" % m.group(1), code_)) - len(re.findall(r"(?m)^    int %s;$" % m.group(1), code_)) == 2:
+            copied[N] = int(c.group(1))
+            esc.discard(N)
+            lf.aggregates -= {a for a in lf.aggregates if a[0] == -N}
     starts = sorted(esc | set(dies), reverse=True)
     named = sorted(set(decl) | {-o for o in lf.frame_offsets() if o < 0}, reverse=True)
     for q, N in enumerate(starts):
         stop = max(starts[q + 1] if q + 1 < len(starts) else 0, top)
         members = [M for M in decl if stop < M < N]
-        if any((-N, n) in lf.aggregates for n in range(1, N + 1)) or any(wid[M] in (0, 8) for M in members + [N]):
+        # (a double stored and never read is a member too: 14.00 on copies a string through an xmm register, 8 bytes a time)
+        wide = lambda M: wid[M] == 0 or wid[M] == 8 and not (M in dead and N in dead and decl[M] == "double")
+        big = [M for M in members if wide(M)]
+        if big and dead:                          # (a vector or a double in the frame: the object ends before it)
+            stop = max([stop] + big)
+            members = [M for M in members if M > stop]
+        n = max([n for off, n in lf.aggregates if off == -N], default=0)
+        more = [M for M in members if M in dead and M <= N - n]
+        if n and more:                            # a known part of the object: with the slots only a callee can want
+            lf.aggregates -= {(-N, n)}
+            lf.aggregates.add((-N, max(n, (N - min(more) + wid[min(more)] + 3) // 4 * 4)))
+            n = max([n for off, n in lf.aggregates if off == -N])
+        if n and N in esc and os.environ.get("L2C_DEADSLOTS", "1") == "1":
+            # written on past the block copied into it (`strcpy(buf, "..")`: dwords, then the last bytes): a buffer, whose
+            # room is what the frame has there
+            tm = set(re.findall(r"(?m)^\s+(t\d+) = \(int\)\(*(?:\(int\)\(*)?&v_l%d\)*;$" % N, code_))
+            past = set(re.findall(r"(?m)^\s+(t\d+) = \(int\)\((?:%s) \+ \(int\)%d\);$" % ("|".join(tm) or "-", n), code_))
+            if past and re.search(r"(?m)^\s+\*\([\w ]+\*\)\(\(char\*\)\((?:%s)\)\) = " % "|".join(past), code_):
+                lf.aggregates -= {(-N, n)}
+                lf.aggregates.add((-N, N - max([M for M in named if M <= N - n] + [top])))
+                continue
+        if n and N in esc and members and wid.get(N - n) == 4:
+            # an array whose own address is stored in the slot after it: a buffer and the pointer to it, one object
+            # (a string or vector with room inside: `char room[N]; char* p; ..`), which its methods get and change
+            own = {m.group(1) for m in re.finditer(r"(?m)^\s+(t\d+) = \(int\)\(+(?:int\)\()?&v_l%d\)+;$" % N, code_)} | {"&v_l%d" % N}
+            v = re.search(r"(?m)^\s+v_l%d = \(int\)\(*(?:\(int\)\(*)?(t\d+|&v_l\d+)\)*;$" % (N - n), code_)
+            if v and v.group(1) in own:
+                e = N - n
+                while e > stop and wid.get(e) == 4:
+                    e -= 4
+                lf.aggregates -= {(-N, n)}
+                lf.aggregates.add((-N, N - e))
+        if any((-N, n) in lf.aggregates for n in range(1, N + 1)) or any(wide(M) for M in members + [N]):
             continue
         end = N - wid[N]                          # the lowest slot number the object does not reach: its end is -end
         if members and all(decl[M] == "int" for M in members + [N]):
             lo = min(members)
             if not any(N > M2 > lo and M2 not in decl for M2 in range(lo, N, 4)):
                 end = min(end, lo - 4)
-        sure = [M for M in members if (wr[M] and not rd[M]) or (rd[M] and not wr[M])]
+        if N in esc and decl[N] == "float" and dead is not None and os.environ.get("L2C_DEADSLOTS", "1") == "1":
+            # floats stored one after the other, the first one's address given away: a vector
+            ls_ = code_.split("\n")
+            st = lambda M: [k for k, l in enumerate(ls_) if re.match(r"^\s+v_l%d = " % M, l)]
+            M = N - 4
+            while M in members and decl[M] == "float" and any(0 < abs(x - y) <= 4 for x in st(M) for y in st(M + 4)):
+                end, M = min(end, M - 4), M - 4
+        sure = [M for M in members if (wr[M] and not rd[M]) or (rd[M] and not wr[M]) or M in dead or M in copied]
         if sure:
-            end = min(end, min(M - wid[M] for M in sure))
+            end = min(end, min(M - copied.get(M, wid[M]) for M in sure))
         if N in dies:
             end = min(end, N - dies[N])
         if end == N - wid[N] and not (N in dies and dies[N] > 4):
@@ -6336,6 +6629,9 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         if lang_c:
             raise Unsupported("EH frame in a C unit")
         il, this_alias = alias_this(il)
+    if not od:
+        lf.unset_slots = set()
+        lf.dead_slots = dead_slot_stores(il, unset=lf.unset_slots)
     em = LiftEmitter(il, params, ret, set(), {})
     em.img = img
     global _LAST_EM
@@ -6638,8 +6934,8 @@ def inline_x87(body):
         if len(us) == 2 and "*(" in m.group(2) and any(re.match(r"^\s*\*\(", l) for l in mid):
             continue                                   # (a store, maybe to what the second copy would read again)
         names = set(re.findall(r"\b(t\d+|a\d+|v_l\d+|self)\b", m.group(2)))      # not redefined in between
-        if names and any(re.match(r"^\s*(%s) = " % "|".join(names), l) for l in mid):
-            continue
+        if names and any(re.match(r"^\s*(?:\(?\*\([\w ]+\*\)&\(?)?(%s)(?:\[\d+\])?\)?\)? = " % "|".join(names), l) for l in mid):
+            continue                                   # (also as another type, or one of an array's: M&B 004966b0)
         if any(len(re.findall(r"\b%s\b" % x, lines[u])) != 1 or re.match(r"^\s*%s = " % x, lines[u]) for u in us):
             continue                                   # (a second assignment is no use)
         for u in us:
