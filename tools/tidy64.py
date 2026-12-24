@@ -250,6 +250,8 @@ def show(e, need=0):
     elif k == "cast":
         inner = e[2]
         s = "(%s)%s" % (e[1], show(inner, 15))
+    elif k == "un" and e[1] == "()":                # (brackets the caller wants kept: readable.py)
+        s = "(%s)" % show(e[2])
     elif k == "un":
         inner = show(e[2], 15)
         if e[1] in ("-", "&", "*", "+") and inner.startswith(e[1]):

@@ -1051,6 +1051,30 @@ Run it after every new rule that rewrites the text. A benchmark of matches does 
 of a function that did not match before: seven such errors of the rules above were found only here.
 
 
+## Readable C++ with the same machine code (`tools/readable.py`, 2026-12-24)
+
+The lifter's own text is one statement per IL line, every address an int:
+
+    t1004 = (int)((int)(a4));
+    *(float*)((char*)(t1004) + 152) = ((float)FUN_004e1c70((unsigned int)((int)(a12)), (unsigned int)((int)1), t9));
+
+`readable.py one FILE.cpp --flags "/O2 .."` or `readable.py run RUNDIR` (every source of an lbench run) rewrites it: structs
+with fields for the addresses, methods and virtual functions of those structs, objects for the locals whose address is passed,
+values where temporaries stood, few casts. Each step is compiled and kept only if the object is the same one: the bytes of
+every code and exception-data section, and the relocations with the names they go to. A step that changes the code is tried
+again by halves (by variable, by line), so one bad spot does not cost the rest. A match therefore stays a match, and a text
+that does not match yet stays as far from it as it was.
+
+Measured on 352 matched Spore functions (cl 15.00, medium and large ones): all 352 keep their object; casts 37,585 -> 10,904,
+`(char*)` offsets 5,005 -> 1,612, lines 45,529 -> 30,964; a function takes about 25 compiles.
+
+What it does not know: names (p1, obj1, f_4c), and which structs of two functions are one class. Each function gets its own
+structs, `S1_<va>` .., with only the fields it touches. Statements it cannot parse (inline assembler, MMX intrinsics) are left
+alone, and so are the names in them.
+
+A spelling that looks redundant and is not: brackets inside a float sum. `a * a + b * b + (c * c)` and the same without the
+brackets evaluate in another order, and so does `(x + y) + z` in some places. The `brackets` step drops them line by line where the code allows it.
+
 ## Measuring (`tools/staticbench.py`)
 
 `staticbench.py run` lifts each project's real non-exact functions (fixed selections in work/staticbench/sel_*.txt:
