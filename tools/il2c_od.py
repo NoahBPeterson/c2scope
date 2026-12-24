@@ -7,6 +7,7 @@ reload the original does not have.  The original was compiled from source expres
 temporary back into the expression that reads it, when nothing between its definition and its use can change what it
 read (conservatively: a store to a slot it names, any store / call when it reads memory, control flow).
 """
+import os
 import textre as re
 
 TMP = re.compile(r"\bt\d+\b")
@@ -1445,6 +1446,114 @@ def negate(c):
         i, op = ops[0]
         return "%s %s %s" % (c[:i].strip(), _FLIP[op], c[i + len(op):].strip())
     return "!(%s)" % c
+
+
+def _top(c, op):
+    """The operands of a top-level chain of `op` (`&&` or `||`), or None where the other one stands beside it."""
+    out, d, at = [], 0, 0
+    other = "||" if op == "&&" else "&&"
+    for i, ch in enumerate(c):
+        if ch == "(":
+            d += 1
+        elif ch == ")":
+            d -= 1
+        elif d == 0 and c.startswith(op, i):
+            out.append(c[at:i].strip())
+            at = i + 2
+        elif d == 0 and (c.startswith(other, i) or ch in ",?"):
+            return None
+    return out + [c[at:].strip()] if out else None
+
+
+def od_commas(text):
+    """`A || (t = x, !(B && C))` as a condition is `A || (t = x, !B) || !C`: a comma's right side that is itself a chain of
+    tests is computed as a value, 0 or 1 in a slot of its own; the original jumps from each test (Spore 004c38e0). The
+    same with && inside &&."""
+    L = text.split("\n")
+    for n, l in enumerate(L):
+        m = re.match(r"^(\s*(?:\} else )?(?:if|while) )\((.*)\) \{$", l)
+        if not m or _match(l, len(m.group(1))) != len(l) - 3:
+            continue
+        for op, inner in (("||", "&&"), ("&&", "||")):
+            parts, did = _top(m.group(2), op) or [m.group(2)], False
+            for k, p in enumerate(parts):
+                if not p.startswith("(") or _match(p, 0) != len(p) - 1:
+                    continue
+                d, comma = 0, None
+                for i, ch in enumerate(p[1:-1], 1):
+                    d += (ch == "(") - (ch == ")")
+                    if ch == "," and d == 0:
+                        comma = i
+                if comma is None:
+                    continue
+                r = p[comma + 1:-1].strip()
+                while r.startswith("(") and _match(r, 0) == len(r) - 1:
+                    r = r[1:-1].strip()
+                neg = r.startswith("!(") and _match(r, 1) == len(r) - 1
+                q = _top(r[2:-1], inner) if neg else _top(r, op)
+                if not q:
+                    continue
+                if neg:
+                    q = [negate(x) for x in q]
+                parts[k] = (" %s " % op).join([p[:comma + 1] + " " + q[0] + ")"] + q[1:])
+                did = True
+            if did:
+                L[n] = "%s(%s) {" % (m.group(1), (" %s " % op).join(parts))
+                break
+    return "\n".join(L)
+
+
+_DEC = re.compile(r"(?m)^( +)(t\d+) = ((?:\w+\.)?\w+) ([-+]) 1;\n\1\3 = \2;\n\1if \(\2 (==|!=|<=|>=|<|>) (-?\d+)\) \{$")
+
+
+def od_steps(text):
+    """`t = n - 1; n = t; if (t < 0)` is `if (--n < 0)`; as a loop's first statement, with only a break under it, it is
+    the loop's condition: `while (--n >= 0) {` (Spore 004346b0, an array of members constructed in place)."""
+    def f(m):
+        if len(re.findall(r"\b%s\b" % m.group(2), text)) != 4:               # (the declaration and these three)
+            return m.group(0)
+        gone.append(m.group(2))
+        return "%sif (%s%s %s %s) {" % (m.group(1), m.group(4) * 2, m.group(3), m.group(5), m.group(6))
+    gone = []
+    new = _DEC.sub(f, text)
+    for t in gone:
+        new = re.sub(r"(?m)^    [\w ]+ %s;\n" % t, "", new, count=1)
+    return re.sub(r"(?m)^( +)for \(;;\) \{\n\1    if \(((?:--|\+\+)[\w.]+) (==|!=|<=|>=|<|>) (-?\d+)\) \{\n\1        break;\n\1    \}\n",
+                  lambda m: "%swhile (%s %s %s) {\n" % (m.group(1), m.group(2), _FLIP[m.group(3)], m.group(4)), new)
+
+
+_VPTR = re.compile(r"\(\(il2c_vc(\d+)\*\)(?:\(int\))+\*\(int\*\)\(char\*\)((?:\w+\.)?\w+)\)->(?=s\d+\()")
+_MEMV = re.compile(r"\(\(\(il2c_gm(\d+)\*\)\(\(?(\w+(?:\.\w+)?)\)? \+ (\d+)\)\)->\*\(\*\(il2c_gp\1\*\)&\(\*\(int\*\)\(\(char\*\)\(\(int\)\(\*\(int\*\)"
+                   r"\(\(char\*\)\(?\2\)? \+ \3\)\)\)(?: \+ (\d+))?\)\)\)\)\(")
+
+
+def od_virtual(text):
+    """Virtual calls as cl makes them at /Od: through a pointer kept in memory, `(*(C**)v)->f()` reads v for the vtable and
+    again for `this` (Spore 004346b0: the pointer read as an int is copied from eax); on a member object,
+    `((H*)v)->m.f()` forms `this` = v + N first and reads the vtable from v again (Spore 004c38e0)."""
+    text = _VPTR.sub(r"(*(il2c_vc\1**)\2)->", text)
+    decl = []
+
+    def f(m):
+        d = re.search(r"(?m)^struct il2c_gm%s \{ (.*?) ?m\((.*)\); \};$" % m.group(1), text)
+        if not d or int(m.group(4) or 0) % 4:
+            return m.group(0)
+        k, slot = len(decl), int(m.group(4) or 0) // 4
+        decl.append("struct il2c_ov%d { %svirtual %s s%d(%s); };\nstruct il2c_oh%d { char pad[%s]; il2c_ov%d m; };\n" % (
+            k, "".join("virtual void s%d(); " % q for q in range(slot)), d.group(1), slot, d.group(2), k, m.group(3), k))
+        return "((il2c_oh%d*)%s)->m.s%d(" % (k, m.group(2), slot)
+    new = _MEMV.sub(f, text)
+    if decl:
+        at = new.index("struct il2c_gm")
+        new = new[:at] + "".join(decl) + new[at:]
+    return new
+
+
+def od_forms(text):
+    """The unit's last rewrites at /Od (L2C_OD_FORMS=0: none)."""
+    if os.environ.get("L2C_OD_FORMS", "1") != "1":
+        return text
+    return od_virtual(od_steps(od_commas(text)))
 
 
 def od_short_circuit(body):

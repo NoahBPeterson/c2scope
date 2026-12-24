@@ -7994,6 +7994,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
     if not od and not partial and not lang_c and os.environ.get("L2C_ALIGN", "1") == "1" and \
             frame_align(lf) in (8, 16, 32, 64, 128):
         text = aligned(text, va, frame_align(lf))
+    if od and not lang_c:
+        text = il2c_od.od_forms(text)
     return text, lf
 
 

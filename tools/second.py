@@ -69,6 +69,12 @@ def readings(text, va, only=None):
         except Exception:
             pass
     try:
+        import structfix
+        for n, x in structfix.shared_names(text):
+            add(n, x)
+    except Exception:
+        pass
+    try:
         for n, x in ilshape.variants([("", text)]) + ilshape.shapes([("", text)], lambda t: foldtmp.fold(t, "all")):
             add(n.lstrip("+") or "shape", x)
     except Exception:
