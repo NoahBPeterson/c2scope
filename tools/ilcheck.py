@@ -274,7 +274,7 @@ class Run:
         if f in F: return F[f](*map(float,a))
         if f=='iabs': return abs(sx(a[0],4))
         if f in('log','log10','atan','sinh','cosh','tanh','pow','fmod'):
-            try: return getattr(math,f)(*map(float,a))
+            try: r=getattr(math,f)(*map(float,a)); return r if f!='fmod' else r or 0.0      # (the emulator's fprem leaves +0 also of a negative value; a processor -0)
             except (ValueError,OverflowError): raise Stop()
         if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
@@ -364,7 +364,7 @@ class Run:
             return struct.unpack(c,r.to_bytes(w,'little'))[0]
         X=dict(frndint=lambda x:float(round(x)),f2xm1=lambda x:2.0**x-1 if abs(x)<=1 else math.nan,fldpi=lambda:math.pi,fldl2e=lambda:1/math.log(2),fldl2t=lambda:math.log2(10),
             fldlg2=lambda:math.log10(2),fldln2=lambda:math.log(2),fyl2x=lambda x,y:y*math.log2(x),fyl2xp1=lambda x,y:y*math.log2(x+1),
-            fprem=lambda x,y:math.fmod(x,y),fprem1=lambda x,y:math.remainder(x,y),fscale=lambda x,y:math.ldexp(x,int(y)))
+            fprem=lambda x,y:math.fmod(x,y) or 0.0,fprem1=lambda x,y:math.remainder(x,y),fscale=lambda x,y:math.ldexp(x,int(y)))
         if f in X:
             try: r=X[f](*map(float,a))
             except (ValueError,OverflowError): raise Stop()

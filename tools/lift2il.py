@@ -1708,6 +1708,26 @@ class Lifter:
             self.custom_calls[self.ins[k].operands[0].imm & 0xFFFFFFFF] = tuple(cr)
         return self.reg_operands(k, args, regs, thiscall)
 
+    def keeps_eax(self):
+        """`push eax; push ebx; push edx; ..; pop edx; pop ebx; pop eax; [leave;] ret`, at every ret: the pops mirror the
+        pushes the function begins with, eax among them, so eax comes back as it came in. Nothing is returned (assembly
+        that saves every register it uses)."""
+        ins, saved = self.ins, []
+        for i in ins:
+            if i.mnemonic == "push" and i.op_str in GPR:
+                saved.append(i.op_str)
+            elif (i.mnemonic, i.op_str) != ("mov", "ebp, esp"):
+                break
+        rets = [k for k, i in enumerate(ins) if i.mnemonic == "ret"]
+        for k in rets:
+            pops, q = [], k - 1
+            while q >= 0 and ins[q].mnemonic in ("pop", "leave"):
+                pops.append("ebp" if ins[q].mnemonic == "leave" else ins[q].op_str)
+                q -= 1
+            if "eax" not in pops or pops != saved:
+                return False
+        return bool(rets)
+
     def tail_value(self):
         """A function that ends in tail jumps alone: is what they come back with its result? Its callers read eax, or
         nobody can tell and the callers of what it jumps to do."""
@@ -3489,6 +3509,8 @@ class Lifter:
         if self.fn_value and self.cpuid_to and any(i.mnemonic == "ret" and any(
                 d[0] in self.cpuid_to for d in self.reach_defs.get((k, "eax"), ())) for k, i in enumerate(self.ins)):
             self.fn_value = False                       # __cpuid(p, n) stored its results: eax is what it left
+        if self.fn_value and self.keeps_eax():
+            self.fn_value = False
         # every ret's eax is only a 16-bit `mov ax, ..`: a short's leftover from storing it (`mov ax, [esp+4];
         # mov [ecx+0x44], ax; ret 4`, Scarface xb 0018f800 `m_Field44 = (unsigned short)a1;`). As an int return
         # cl widens it (movzx); a void function leaves ax as it is
@@ -4240,7 +4262,9 @@ class Lifter:
                                 note = (note + " ecxfirst=1").strip()
                         elif args and ((ops[0].type != X.X86_OP_IMM and self.pop_of(k)) or (
                                 conv_[0] == "pops" if conv_ is not None else ((not self.caller_cleans(k) and not (
-                                tgt.type == X.X86_OP_IMM and self.callee_pop(tgt.imm & 0xFFFFFFFF) == 0))   # (its own `ret` pops nothing)
+                                tgt.type == X.X86_OP_IMM and self.callee_pop(tgt.imm & 0xFFFFFFFF) == 0) and not (   # (its own `ret` pops nothing)
+                                esp_after == esp and not self.od_ret and self.all_caller_popped(k, 4 * len(args))))
+                                # (`push a; call [f]; push b; call [g]; add esp, 8`: the one cleanup takes both calls')
                                 if pops is None else pops) or (
                                 tgt.type == X.X86_OP_IMM and not self.byval and not self.od_ret and
                                 os.environ.get("L2C_CALLEEECX", "1") == "1" and
