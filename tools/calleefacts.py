@@ -208,6 +208,10 @@ class Facts:
                 words |= ws - wr
             elif size >= 4:
                 wr |= ws
+        # `push ecx; mov eax, esp; movss [eax], xmm0`: room, filled through a pointer
+        q = esp if m == "mov" and reg(ops[1]) == "esp" else slot(ops[1]) if m == "lea" else None
+        for z in [z for z, r in sav.items() if type(q) is int and z >= q and r == "ecx"]:
+            del sav[z]
         # esp, ebp and the saves
         if m == "push":
             esp = plus(esp, -4)

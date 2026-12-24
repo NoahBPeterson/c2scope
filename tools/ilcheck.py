@@ -290,7 +290,7 @@ class Run:
             if f=='fmod': SLACK[0]=max(SLACK[0],abs(a[0])*2.0**-50)
             try: r=getattr(math,f)(*map(float,a)); return r if f!='fmod' else r or 0.0      # (the emulator's fprem leaves +0 also of a negative value; a processor -0)
             except (ValueError,OverflowError): raise Stop()
-        if f in('memcpy',): m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
+        if f in('memcpy',): apart(a[0],a[1],s.lim(a[2])); m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
         if f=='memset': m.wr(a[0]&M32,bytes([a[1]&255])*s.lim(a[2])); return a[0]
         if f=='fill32': m.wr(a[0]&M32,struct.pack('<I',a[1]&M32)*s.lim(a[2])); return a[0]
         if f in('xadd','xchg','dec','inc','cas'):
@@ -459,7 +459,9 @@ class Run:
                 if dn[0]=='t' and n.get('s0')!='&':          # the bytes of dn that are known (above them: what the register held)
                     q=x['s'][0]; sy=q.rsplit(':',1)[1]; dz=TY.get(dt,('i',4))[1]
                     by=dz if dz<4 else 4 if q[0]=='[' or re.match(r'-?\d+:',q) or TY.get(sy,('i',4))[1]<4 else s.narrow(q)
-                s.put(x['d'][0],s.src(x['s'][0],x))
+                v=s.src(x['s'][0],x)
+                if isinstance(v,(bytes,bytearray)) and len(v)>16 and x['s'][0][0]==x['d'][0][0]=='[': apart(s.addr(x['d'][0]),s.addr(x['s'][0]),len(v))
+                s.put(x['d'][0],v)
                 if by: s.nar[dn]=by
             elif op in('add','sub','and','or','xor','shl','shr','sar','OPMUL','OPDIV','OPMOD'):
                 a,b=s.src(x['s'][0],x),s.src(x['s'][1],x); ty=x['d'][0].rsplit(':',1)[1]; k,sz,sg=TY[ty]
@@ -912,6 +914,10 @@ def regs0(seed):
 TOL=1e-5           # what is computed in one step here and in two there (a sine, then a float): more is another value
 NEAR=collections.Counter()
 SLACK=[0.0]        # an absolute error, of a run with a remainder: the emulator's fprem is x - trunc(x/y)*y in doubles, not exact
+def apart(d,s,n):
+    """a copy between made-up pointers that overlap: `rep movs` and a struct assignment (or memcpy) then differ, and no
+    program does it. The run says nothing"""
+    if 0<(d-s&M32)<n or 0<(s-d&M32)<n: raise Stop()
 def near(a,b):
     """two floats a rounding apart, or two NaNs. Never for an integer or a pointer"""
     if a==b or (a!=a and b!=b): return True
