@@ -143,9 +143,9 @@ def bodies(text, path, want=None):
     """text with a body for each function it calls directly that want(va, declaration) takes, and which got one."""
     got, tail = [], []
     for va, d in declared(text).items():
-        if want and not want(va, d):
-            continue
         name = "FUN_%08x" % va
+        if want and not want(va, d) or re.search(r"(?m)^__declspec\(noinline\) .*\b%s\(.*\{" % name, text):
+            continue
         if d[4] is None:
             cs = _call_args(text.replace(d[1], ""), name)
             if not cs or len({len(c) for c in cs}) != 1 or any(not a.startswith("(unsigned int)") for c in cs for a in c):

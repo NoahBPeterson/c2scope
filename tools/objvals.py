@@ -5,6 +5,7 @@ import textre as re
 from calleebody import _split
 
 ON = os.environ.get("L2C_OBJVALS", "1") == "1"
+WIDTHS = os.environ.get("L2C_OBJWIDTHS", "1") == "1"
 BODIES = os.environ.get("L2C_CALLEEBODY", "1") == "1"
 
 _ZERO = r"\(int\)\(\(?int\)?\)?0\)"
@@ -476,11 +477,86 @@ def tail_calls(text, to):
     return "\n".join(L)
 
 
+_FRAMEOBJ = re.compile(r"(?m)^( +)(int|float|double|short|char|unsigned char|unsigned short|__int64) (v_l(\d+))(?:\[(\d+)\])?;$")
+_WIDTH = {"int": 4, "float": 4, "double": 8, "short": 2, "char": 1, "unsigned char": 1, "unsigned short": 2, "__int64": 8}
+
+
+def touched(lf):
+    """The dwords of the frame the function's own instructions name (entry-relative offsets): reads, writes, addresses
+    taken, registers saved; None where the stack is not followed throughout."""
+    ins, at, out = getattr(lf, "ins", None) or [], getattr(lf, "at", None) or {}, set()
+    if not ins or not at:
+        return None
+    ebp = None
+    for k, i in enumerate(ins):
+        if k not in at:
+            if i.mnemonic in ("nop", "int3", "lea") or not i.operands:
+                continue
+            if "esp" in i.op_str or i.mnemonic == "push":
+                return None
+            continue
+        esp = at[k][0]
+        if i.mnemonic == "push" and not (k in lf.pro and i.op_str == "ecx"):
+            if k in lf.pro:
+                out.add((esp - 4) // 4)
+        if i.mnemonic == "mov" and i.op_str == "ebp, esp" and k in lf.pro:
+            ebp = esp
+        if i.mnemonic in ("and", "sub") and i.op_str.startswith("esp, ") and i.mnemonic == "and":
+            return None
+        for op in i.operands:
+            if op.type != 3:                             # (X86_OP_MEM)
+                continue
+            b = i.reg_name(op.mem.base) if op.mem.base else ""
+            base = esp if b == "esp" else ebp if b == "ebp" and ebp is not None else None
+            if base is None:
+                continue
+            a = base + op.mem.disp
+            for d in range(a // 4, (a + max(op.size, 1) - 1) // 4 + 1):
+                out.add(d)
+    return frozenset(out)
+
+
+@textmemo.memo
+def widths(text, seen):
+    """An object of the frame whose address a callee gets reaches up to the next thing the function names there: cl packs
+    a frame without gaps, so bytes nothing touches are the rest of the object (a hash iterator's bucket, of which only
+    the node is used)."""
+    if "(int)&v_l" not in text:
+        return text
+    objs = {}
+    for m in _FRAMEOBJ.finditer(text):
+        objs.setdefault(int(m.group(4)), []).append(m)
+    ext = {n: n - max(_WIDTH[m.group(2)] * int(m.group(5) or 1) for m in ms) for n, ms in objs.items()}
+    for n in sorted(ext):
+        ms, top, v = objs[n], ext[n], "v_l%d" % n
+        if len(ms) != 1 or ms[0].group(2) != "int" or n % 4 or not re.search(r"\(int\)&%s\b" % v, text) or \
+                any(top < x < n or x > n > y for x, y in ext.items() if x != n):
+            continue
+        k = 0
+        while top - 4 * k >= 4 and -(top - 4 * k) // 4 not in seen and not any(y < top - 4 * k <= x for x, y in ext.items() if x != n):
+            k += 1
+        if not k:
+            continue
+        w = (n - top) // 4 + k
+        if ms[0].group(5):
+            if re.search(r"\(&%s\)\[" % v, text):
+                continue
+            text = re.sub(r"(?m)^( +int %s)\[\d+\];$" % v, r"\1[%d];" % w, text)
+        else:
+            a, sep, b = text.rpartition('extern "C"')
+            b = re.sub(r"(?m)^( +int) %s;$" % v, r"\1 @@[%d];" % w, b)
+            text = a + sep + re.sub(r"(?<!\(int\)&)\b%s\b" % v, "(*(int*)&%s[0])" % v, b).replace("@@", v)
+    return text
+
+
 def first(text, lf):
     """The version that goes first, with the objects of this module (the last step of il2c_lift.unit)."""
     if not ON or "FUN_" not in text:
         return text
-    x = scopes(pairs(tags(found(ends(joined(text))))))
+    if WIDTHS:
+        seen = touched(lf)
+        text = widths(text, seen) if seen is not None else text
+    x = tail_calls(scopes(pairs(tags(found(ends(joined(text)))))), tail_targets(lf))
     if BODIES and "il2c_tag" in x:
         import calleebody                               # a function that takes a tag is a container's own: its body
         to, path = tag_calls(x), getattr(getattr(lf, "img", None), "path", None)       #  stands in the caller's unit
