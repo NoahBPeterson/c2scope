@@ -318,8 +318,45 @@ def _entry_own(img, va):
             W = W | {(r, h) for r in ("eax", "ecx", "edx") for h in "lh"}
             t = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == 2 else None
         own[a] = R, W, t if t != va else None                 # (a recursive call adds nothing)
+    for a in _kept_at_entry(code, own, va):
+        own[a] = frozenset(), own[a][1], own[a][2]
     cache[va] = code, own
     return cache[va]
+
+
+def _kept_at_entry(code, own, va):
+    """The pushes before the first jump or call whose register a pop there gives its value back, which is then written before
+    it is read (`push eax; push ecx; ..; cpuid; ..; pop ecx; pop eax` around inline assembly): no reads of an argument."""
+    line, a = [], va
+    while a in code and code[a][0].mnemonic[0] != "j" and code[a][0].mnemonic not in ("call", "ret"):
+        line.append(a)
+        if len(code[a][1]) != 1 or len(line) > 60:
+            break
+        a = code[a][1][0]
+    got, st = set(), []
+    for a in line:
+        i = code[a][0]
+        if i.mnemonic == "push":
+            st.append(a)
+        elif i.op_str.startswith("esp") or i.mnemonic == "pop" and not st:
+            st = []
+        elif i.mnemonic == "pop":
+            b, r = st.pop(), i.op_str
+            if code[b][0].op_str != r or r not in REGS:
+                continue
+            todo, seen = list(code[a][1]), set()
+            while todo:
+                x = todo.pop()
+                if x in seen or x not in own:
+                    continue
+                seen.add(x)
+                if own[x][2] is not None or any(q == r for q, _h in own[x][0]):
+                    break                                     # (or it goes on to a call that may read it)
+                if (r, "l") not in own[x][1] or (r, "h") not in own[x][1]:
+                    todo += code[x][1]
+            else:
+                got.add(b)
+    return got
 
 
 def _ends(img, va):

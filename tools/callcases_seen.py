@@ -27,6 +27,28 @@ def written(case):
     case("a callee whose last call through a pointer takes the room of a cdecl call", "sub esp, 16|" + P(1) + P(0) + "call @e|add esp, 8|" + R + "|add esp, 16",
          "push ebx|push edi|mov ecx, [esp+12]|call dword ptr @pf|mov edi, eax|sub esp, 8|mov eax, [esp+24]|mov [esp], eax|call @f|mov [esp+4], edi|mov [esp], eax|"
          "call dword ptr @ph|pop edi|pop ebx|ret", "mov eax, 9|ret", "mov eax, [esp+4]|lea eax, [eax+eax*2]|sub eax, [esp+8]|ret 8", passed=2)
+    # .. whose room is made at the entry, for a callee that only part of the ways through it can be followed in
+    case("two floats' room made at the entry, the callee's end not followed", call2, "movss xmm0, dword ptr [esp+8]|sub esp, 8|movss dword ptr [esp+4], xmm0|movss xmm0, dword ptr [esp+12]|movss dword ptr [esp], xmm0|call @f|add esp, 8|ret",
+         "push ebp|mov ebp, esp|mov eax, dword ptr @ph|call eax|add eax, [ebp+8]|xor eax, [ebp+12]|mov esp, ebp|pop ebp|ret",
+         "mov eax, 9|ret", passed=2)
+    case("a call's room taken off in part, the rest filled for the next call", P(2) + P(1) + P(0) + "call @e|mov edx, eax|add esp, 4|mov eax, esp|mov dword ptr [eax], 5|mov [eax+4], edx|push esi|mov edx, dword ptr @pf|call edx|" + R,
+         "push esi|mov esi, [esp+8]|mov eax, dword ptr @ph|call eax|add eax, esi|add eax, [esp+12]|xor eax, [esp+16]|pop esi|ret", "mov eax, [esp+4]|mov eax, [eax]|sub eax, [esp+8]|xor eax, [esp+12]|ret 12",
+         "mov eax, 9|ret", passed=6)
+    # an epilog in front of a jump through a register
+    case("arguments pushed for a pointer's callee, then a tail call through a register", call2, "sub esp, 8|push esi|mov esi, [esp+16]|test esi, 1|je L1|mov eax, dword ptr @pf|push 3|push esi|call eax|mov [esp+16], eax|mov eax, dword ptr @ph|"
+         "pop esi|add esp, 8|jmp eax|L1:|mov eax, esi|pop esi|add esp, 8|ret", "mov eax, [esp+4]|xor eax, [esp+8]|ret 8", "mov eax, [esp+4]|lea eax, [eax+eax*2]|sub eax, [esp+8]|ret", passed=2)
+    # -1 in what a call left of ecx
+    case("cl or'd with 0ffh behind a call", call2, "push dword ptr [esp+4]|call @f|add esp, 4|or cl, 0ffh|test eax, eax|je L1|mov edx, [esp+8]|mov cl, dl|or cl, byte ptr [esp+4]|L1:|movzx eax, cl|ret",
+         "mov ecx, [esp+4]|mov eax, ecx|and eax, 1|ret")
+    case("ecx or'd with a register of -1 behind a call", call2, "push dword ptr [esp+4]|call @f|add esp, 4|mov edx, eax|or eax, -1|or ecx, eax|sub ecx, edx|lea eax, [ecx+eax*2]|ret",
+         "mov ecx, [esp+4]|lea eax, [ecx+7]|ret")
+    # registers inline assembly saves at the entry
+    case("eax saved and given back at the entry, then a call", call2, "push ebp|mov ebp, esp|sub esp, 8|push ebx|push esi|push eax|push ebx|push ecx|push edx|xor eax, eax|mov ecx, 7|lea eax, [eax+ecx*2]|mov [ebp-4], eax|pop edx|pop ecx|pop ebx|pop eax|"
+         "mov eax, [ebp+8]|xor bl, bl|test eax, 1|je L1|lea eax, [ebp-4]|push eax|mov ecx, [ebp+12]|push ecx|mov edx, [ebp+8]|push edx|call @f|add esp, 12|jmp L2|L1:|movzx eax, bl|L2:|pop esi|pop ebx|mov esp, ebp|pop ebp|ret", 
+         "push ebp|mov ebp, esp|mov eax, dword ptr @ph|call eax|add eax, [ebp+8]|sub eax, [ebp+12]|mov ecx, [ebp+16]|xor eax, [ecx]|mov esp, ebp|pop ebp|ret", "mov eax, 9|ret", passed=2)
+    # a float result in xmm0 of a function that computes with vectors
+    case("result xmm0, summed from a vector", "push esi|call @e|add esp, 4|movss dword ptr %s, xmm0" % RES(), "mov eax, [esp+4]|push ebp|mov ebp, esp|and esp, 0fffffff0h|sub esp, 32|movups xmm1, [eax+64]|"
+         "addps xmm1, xmm1|movaps [esp], xmm1|movss xmm0, dword ptr [esp]|addss xmm0, dword ptr [esp+4]|mov esp, ebp|pop ebp|ret")
     # registers
     case("a quotient in its dividend's register", P(0) + "call @e|add esp, 4|" + R, "mov eax, [esp+4]|and eax, 0ffffh|push esi|xor esi, esi|mov ecx, 10|L1:|cdq|idiv ecx|"
          "lea esi, [esi+edx]|test eax, eax|jne L1|mov eax, esi|pop esi|ret")
