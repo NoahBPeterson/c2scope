@@ -8,6 +8,8 @@ and a bound the loop does not change is read ahead of it. The lift writes that r
 it again: it moves the pointer once more, orders the loop's preheader by the new expressions and gives other
 registers. undo(text) takes the steps back where every use of the variable is explained:
 
+  range    `n = (d + c) >> 2` beside a stepped `c`              `for (; 1 < q - p; --q)` (branchform.unreduce)
+  params   `t = a8; .. ++t ..`                                  the parameter a8 itself, read nowhere else
   rebase   `p = b + 28; do { .. p[-20] .. p[8] .. }`           `p = b; .. p[8] .. p[36]`
   diff     `d = q - p; do { c = *p; p[d] = c; ++p; }`           `*q = c; ++p; ++q`
   index    `o = 0; do { .. b[o] ..; o += 48; ++i; }`            `b[i * 48]` (o and i start together)
@@ -30,7 +32,7 @@ import branchform, degoto
 from degoto import N, children, walk_nodes, negate
 from ilshape import _top_ops
 
-STEPS = ("diff", "scaled", "up", "index", "rebased", "sink", "predec", "whiles", "bound")
+STEPS = ("range", "params", "diff", "scaled", "up", "index", "rebased", "sink", "predec", "whiles", "bound")
 NAME = re.compile(r"\b(?:t\d+|a\d+|pa\d+|v_\w+)\b")
 SET = re.compile(r"^(t\d+|a\d+|pa\d+|v_l\d+) = (.*);$")
 WORD = re.compile(r"^\((?:int|char ?\*|unsigned int|unsigned|long)\)(?=[\w(*&-])")
@@ -803,6 +805,21 @@ def fors(u, L):
     return True
 
 
+def params(u, L):
+    """`t = a8; .. --t ..` where a8 is read nowhere else: the parameter itself steps (a copy the machine
+    code shows is `pa8`, paramslots.py, and stays)."""
+    for v, (_k, _s) in L.steps().items():
+        e = L.entry(v)
+        a = e and strip(e[2])
+        if v[0] != "t" or not a or not re.match(r"^a\d+$", a) or not re.search(r"\bint %s\b" % a, u.sig) or count(u.text(), a) != 2 or \
+                u.type(v) != "int" or len(re.findall(r"(?m)^\s*%s = " % v, u.text())) != 2:
+            continue
+        e[0].pop(e[1])
+        branchform._rename(u.body, {v: a})
+        return True
+    return False
+
+
 def bound(u, node, lst):
     """A `for` whose bound is a value read just ahead and used nowhere else: computed in the test, when no path round
     the loop stores or calls (c2 took it out of the loop: a source's `i < v.size()`)."""
@@ -863,6 +880,12 @@ def undo(text, steps=STEPS):
         x = x[x.index("\n{\n") + 3:x.rindex("\n}")]
         return text[m.start():m.start(2)] + re.sub(r"(?m)^(?=.)", "    ", x) + "\n    }"
     x = METHOD.sub(method, text)
+    if "range" in steps:                           # (a predicate passed on each turn is an object then: sparam)
+        try:
+            y = branchform._tree(branchform.unreduce)(x)
+            x = y and branchform.sparam(y) or y or x
+        except degoto.Fail:
+            pass
     try:
         x = body(x, steps) or x
     except degoto.Fail:
@@ -875,6 +898,8 @@ def body(text, steps):
     u = branchform.Unit(text)
     changed = False
     for step in steps:
+        if step == "range":
+            continue
         PLAIN[0] = step == "rebase"
         WHILES[0] = step == "whiles"
         step = step.replace("whiles", "fors").replace("rebased", "rebase")   # (rebased: only with the pointer's own uses as evidence)
@@ -897,7 +922,7 @@ def body(text, steps):
     return x if x != text else None
 
 
-MORE = (("+loop", STEPS), ("+loopfield", STEPS[:4] + ("fields",) + STEPS[4:]),
+MORE = (("+loop", STEPS), ("+loopfield", STEPS[:6] + ("fields",) + STEPS[6:]),
         ("+loopat", STEPS[:-2] + ("rebase",) + STEPS[-2:]), ("+loopfor", ("sink", "whiles")),
         ("+loopone", ("merge",) + STEPS[:-2] + ("rebase",) + STEPS[-2:]), ("+loopptr", ("diff", "up", "predec", "whiles")),
         ("+loopkeep", ("diff", "scaled", "up", "index", "rebased", "predec")))
