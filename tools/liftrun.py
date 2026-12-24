@@ -116,7 +116,7 @@ def _lifted(v):
         if v in _G["texts"]:
             vs = [("given", "given", _G["texts"][v])]
         else:
-            vs, lf, why, own = _texts(v, r, _G["forms"] or il2c_lift.forms(E.img, int(v, 16), r["size"]))
+            vs, lf, why, own = _texts(v, r, _G["forms"] or il2c_lift.forms(E.img, int(v, 16), r["size"])[_G["second"]:])
         signal.alarm(_G["seconds"])
         o = dict(base, **E.one(v))
     except Late:
@@ -151,7 +151,7 @@ def _make(vs):
     signal.signal(signal.SIGALRM, late)
     out = [_lifted(v) for v in vs]
     todo = [(o, x) for o in out for x in o.get("cpp", ())]
-    done = clbatch.compile_many([(x["src"], re.sub(r"(?:^| )[/-]I ?\S+", "", o["flags"]), "lr_%s_%s" % (_G["tag"], os.path.basename(x["src"])[:-4])) for o, x in todo])
+    done = clbatch.compile_many([(x["src"], flags_alone(o["flags"]), "lr_%s_%s" % (_G["tag"], os.path.basename(x["src"])[:-4])) for o, x in todo])
     for (o, x), (obj, log) in zip(todo, done):
         if obj:
             x["obj"] = x["src"][:-4] + ".obj"
@@ -191,7 +191,8 @@ def _make_build(job):
     import corpus, ilexport as E
     E.CORPUS = j["corp"]
     E.init(os.environ["C2_BUILD"])
-    _G.update(dir=j["dir"], n=j["n"], seconds=j["seconds"], texts=j["texts"], forms=None if j["forms"] in (None, "both") else [j["forms"]], all=j["forms"] in (None, "both"), tag=os.path.basename(j["dir"]),
+    _G.update(dir=j["dir"], n=j["n"], seconds=j["seconds"], texts=j["texts"], forms=None if j["forms"] in (None, "first", "both", "second") else [j["forms"]], all=j["forms"] == "both",
+              second=j["forms"] == "second", tag="_".join(os.path.normpath(j["dir"]).split(os.sep)[-2:]),
               masks={int(r["va"], 16): corpus.unpack(r["mask"]) for r in E.c.rows})
     with open(j["out"], "w") as f, ProcessPoolExecutor(j["jobs"], mp_context=multiprocessing.get_context("fork")) as ex:
         vs = sorted(j["vas"], key=lambda v: -E.rows[v]["size"])        # (the long ones first and alone)
@@ -698,10 +699,8 @@ def _side(image):
             """a few instructions run on the side; back: a double left at TR+0x100"""
             q, s.quiet = s.quiet, True
             s.uc.mem_write(K.TR, code + b"\x90")
-            cw = s.uc.reg_read(U.UC_X86_REG_FPCW)              # (a `fldcw` of a made-up word: no exception from these)
-            s.uc.reg_write(U.UC_X86_REG_FPCW, cw | 0x3F)
+            s.uc.ctl_remove_cache(K.TR, K.TR + 0x40)           # (else it may run a translation made for another end, and on)
             s.uc.emu_start(K.TR, K.TR + len(code))
-            s.uc.reg_write(U.UC_X86_REG_FPCW, cw)
             s.quiet = q
             return struct.unpack("<d", bytes(s.uc.mem_read(K.TR + 0x100, 8)))[0]
 
@@ -1199,6 +1198,7 @@ def _side(image):
                             raise err
                         bad.append(None)
                     except K.Wrong as e:
+                        e.at = O.at, str(e).split(":")[0]
                         e.wild = any(m.wild_at is not None and m.wild_at <= O.at for m in (mA, mB))
                         e.null = mA.null_at is not None and mA.null_at <= O.at
                         bad.append(e)
@@ -1230,9 +1230,11 @@ def _side(image):
                         again = run(A, O.lo, O.hi, seed, Mem(s.img, seed, ov, A), ownA, siteA)
                         B.ev, B.fpvals, A.ev, A.fpvals = A.ev, A.fpvals, ev, vals
                         compare(A, B, O, again and doneA[0])
-                    except K.Wrong:
-                        res["rounding"] += 1
-                        return None
+                    except K.Wrong as e:                       # (where the C++ differs or before it: no later place explains that)
+                        if O.at < bad[-1].at[0] or O.at == bad[-1].at[0] and (
+                                bad[-1].kind != "argument" or str(e).split(":")[0] == bad[-1].at[1]):
+                            res["rounding"] += 1
+                            return None
                     finally:
                         A.coarse, A.ev, A.fpvals, (B.ev, B.fpvals) = 0, ev, vals, ours
                 if bad[-1] is None or None not in bad:
@@ -1337,6 +1339,11 @@ def _side(image):
 _D = {}
 
 
+def flags_alone(flags):
+    """the flags without what names files of the project: the lifted C++ includes nothing of it"""
+    return " ".join(w for w in re.sub(r"(?:^|(?<= ))[/-](?:I|FI) ?\S+", "", flags).split() if w[0] in "/-")
+
+
 def _judge(l):
     o = json.loads(l)
     r = {k: o.get(k) for k in ("va", "size", "status", "c2")}
@@ -1346,8 +1353,6 @@ def _judge(l):
         _D["duo"] = _side(_D["image"])(None)
     out = []
     for c in o["cpp"]:
-        if out and out[0]["verdict"] == "agrees" and _D["lazy"]:     # (the other form is asked for where the first one fails)
-            break
         if "err" in c:
             x = dict(verdict="cl error", msg=c["err"])
         else:
@@ -1363,20 +1368,18 @@ def _judge(l):
         out.append(dict(x, name=c["name"], form=c.get("form"), src=c["src"]))
     if o.get("form_why"):
         r["form_why"] = o["form_why"]
-    if _D["lazy"]:
-        out.sort(key=lambda x: x["verdict"] != "agrees")
     return dict(r, **dict(out[0], versions=out[1:]))
 
 
-def _judge_init(image, runs, lazy):
-    _D.update(image=image, runs=runs, lazy=lazy)
+def _judge_init(image, runs):
+    _D.update(image=image, runs=runs)
 
 
-def judge(units, image, out, jobs, runs, lazy):
+def judge(units, image, out, jobs, runs):
     """(needs unicorn) units.jsonl -> one verdict a line"""
     from concurrent.futures import ProcessPoolExecutor
     c = collections.Counter()
-    with open(out, "w") as f, ProcessPoolExecutor(jobs, initializer=_judge_init, initargs=(image, runs, lazy)) as ex:
+    with open(out, "w") as f, ProcessPoolExecutor(jobs, initializer=_judge_init, initargs=(image, runs)) as ex:
         for r in ex.map(_judge, open(units).read().splitlines(), chunksize=2):
             f.write(json.dumps(r) + "\n")
             f.flush()
@@ -1385,7 +1388,24 @@ def judge(units, image, out, jobs, runs, lazy):
 
 
 def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None, forms=None):
-    """lift, compile and judge -> the verdicts"""
+    """lift, compile and judge -> the verdicts. forms None: the form runnable gives first, and the other one for the
+    functions where that one does not agree (the row is the one that agrees, `versions` has the other)"""
+    if forms is None and n == 1 and not texts:
+        out = run(corp, vas, d, jobs, n, runs, forms="first")
+        left = [r["va"] for r in out if r.get("form") and r["verdict"] != "agrees"]
+        two = {r["va"]: r for r in (run(corp, left, os.path.join(d, "second"), jobs, n, runs, forms="second") if left else [])}
+        for r in out:
+            x = two.get(r["va"])
+            if x and x.get("form") and x["form"] != r["form"]:
+                keys = [k for k in list(r) + list(x) if k not in ("va", "size", "status", "c2", "form_why", "versions")]
+                a, b = [{k: y[k] for k in keys if k in y} for y in (r, x)]
+                a, b = (b, a) if x["verdict"] == "agrees" else (a, b)
+                for k in keys:
+                    r.pop(k, None)
+                r.update(a, versions=[b])
+        with open(os.path.join(d, "out.jsonl"), "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in out)
+        return out
     import subprocess
     import liftforms
     py = liftforms.check_python()
@@ -1393,7 +1413,7 @@ def run(corp, vas, d, jobs=3, n=1, runs=1200, texts=None, forms=None):
         sys.exit("liftrun: no Python with unicorn: `uv sync --extra liftcheck`, or set LIFTCHECK_PYTHON")
     image = json.loads(open(corp).readline())["image"]
     units, out = make(corp, vas, d, jobs, n, texts=texts, forms=forms), os.path.join(d, "out.jsonl")
-    subprocess.run([py, os.path.abspath(__file__), "_judge", units, image, out, str(jobs), str(runs), str(int(forms is None and n == 1))], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([py, os.path.abspath(__file__), "_judge", units, image, out, str(jobs), str(runs)], check=True, stdout=subprocess.DEVNULL)
     return [json.loads(l) for l in open(out)]
 
 
@@ -1430,7 +1450,7 @@ if __name__ == "__main__":
     if a and a[0] == "_make":
         _make_build(a[1])
     elif a and a[0] == "_judge":
-        judge(a[1], a[2], a[3], int(a[4]), int(a[5]), a[6:] == ["1"])
+        judge(a[1], a[2], a[3], int(a[4]), int(a[5]))
     elif a and a[0] == "make":                       # CORPUS VAS-FILE DIR JOBS [VERSIONS] [TEXTS.json]: without the judging
         make(a[1], open(a[2]).read().split(), a[3], int(a[4]), int(a[5]) if len(a) > 5 else 1, texts=json.load(open(a[6])) if len(a) > 6 else None)
     else:

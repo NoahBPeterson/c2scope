@@ -853,11 +853,13 @@ class LiftEmitter(il2c.Emitter):
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         if g is not None:                    # `call [g]`: through a global function pointer (an import, a hook)
             self.gl.add(g)
-            argv, _tys = self.by_value(L, srcs)
+            argv, tys = self.by_value(L, srcs)
             rty = self.ctype_of(d[0]) if d else "void"
             fast = L["notes"].get("fastcall") == "1"
-            e = "((%s (__%s*)(%s))(*(int*)g_%08x))(%s)" % (rty, "fastcall" if fast else "cdecl", ", ".join(
-                self.arg_ctype(a) for a in srcs[1:]) if fast else "...", g, ", ".join(argv))
+            typed = fast or "float" in tys               # (`...` would pass a float as a double)
+            e = "((%s (__%s*)(%s))(*(int*)g_%08x))(%s)" % (rty, "fastcall" if fast else "cdecl", ", ".join(tys) if typed
+                                                           else "...", g, ", ".join(self.passed(t, a) if typed and not fast else a
+                                                                                    for t, a in zip(tys, argv)))
             return ("%s = (%s)%s;" % (self.lvalue(d[0]), rty, e)) if d else e + ";"
         mv = re.match(r"^\?__lift_(mm_\w+)@@YAXXZ$", tgt)
         if mv:                                   # a vector instruction: its intrinsic (lift2il vec)

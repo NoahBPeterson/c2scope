@@ -72,6 +72,9 @@ int f0018(int* p, int k) { if (!p) h_die(k); return p[1] + k; }
 /* 19: loops entered in the middle and left from inside: gotos */
 int f0019(int* p, int n) { int s = 0, i = 0; if (n & 1) goto mid; top: s += p[i]; if (s > 90) goto out; mid: i++; if (p[i] & 2) { s ^= i; goto top; }
     if (i < n) goto mid; s = h_get(s); out: return s - i; }
+/* 20: floats through a global function pointer (`...` would pass doubles) */
+__declspec(dllexport) void (__cdecl* g_fp)(int, float, float, int);
+void f0020(float* a, int k) { g_fp(k, a[0] * a[1], a[2], k + 1); g_f = a[1] * a[2]; }
 }
 """
 # (function, what to change in its lifted text, into what): each must be caught
@@ -85,6 +88,7 @@ _LR_BUGS = [
     ("two arguments swapped", 0, r"= a4;", "= a8;"),
     ("another member", 9, r"\+ 8\)", "+ 12)"),
     ("the sign of a float", 9, r" - ", " + "),
+    ("a float passed as a double", 20, r"__cdecl\*\)\([^()]*\)", "__cdecl*)(...)"),
     ("a call left out", 0, r"(?m)^ +(?:t\d+ = [^\n]*)?FUN_\w+\([^\n]*\);\n", ""),
 ]
 
@@ -254,7 +258,7 @@ check("il2c_lift: a register that is an int here and half of 64 bits there is tw
 if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python():
     with _tmp.TemporaryDirectory() as _d:
         _lf.source = lambda names: _LR_SRC
-        _img, _corp = _lf.build(["f%d" % k for k in range(20)], _d)
+        _img, _corp = _lf.build(["f%d" % k for k in range(21)], _d)
         _t = open(_corp).read().replace('"c2": "15.00"', '"c2": "14.00"', 1)
         open(_corp, "w").write(_t)
         _vas = [x["va"] for x in map(_json.loads, _t.splitlines()[1:])]
@@ -265,13 +269,13 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
                                  "a loop", "two ways out", "unsigned arithmetic", "floats",
                                  "a parameter read by halves", "a vector a callee fills", "a buffer and what follows the copy",
                                  "an array of structures", "a member set with xchg", "an object built as an argument", "x87 over a call",
-                                 "64-bit results and halves", "a call that never returns", "a loop with two entries")):
+                                 "64-bit results and halves", "a call that never returns", "a loop with two entries", "floats through a function pointer")):
             _r = _v.get(_vas[_k], {})
             check("liftrun: the lifted C++ does the same: " + _n, (_r.get("verdict"), _r.get("msg")), ("agrees", None))
         _rc, _o = _lr(_corp, "--va", ",".join(_vas), "--out", _d + "/g", "--jobs", "3", "--form", "general")
         _g = [r for r in map(_json.loads, open(_d + "/g/out.jsonl"))] if _os.path.exists(_d + "/g/out.jsonl") else []
         check("liftrun: the general form of each does the same", sorted((_vas.index(r["va"]), r["verdict"], r.get("form"), r.get("msg") or "") for r in _g),
-              [(k, "agrees", "general", "") for k in range(20)])
+              [(k, "agrees", "general", "") for k in range(21)])
         _texts, _names, _left = [], [], list(_LR_BUGS)
         while _left:                                    # one text a function and run
             _one, _rest = {}, []
@@ -295,4 +299,4 @@ if _os.environ.get("C2_BUILD", "14.00").startswith("14.00") and _lf.check_python
             for _va, (_n, _x) in sorted(_one.items()):
                 check("liftrun: caught: " + _n, _v.get(_va, {}).get("verdict"), "wrong")
 else:
-    skip("liftrun runs (31 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
+    skip("liftrun runs (33 checks)", "14.00 and a Python with unicorn (uv sync --extra liftcheck, or LIFTCHECK_PYTHON)")
