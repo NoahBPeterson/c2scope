@@ -534,10 +534,10 @@ def touched(lf):
 
 
 @textmemo.memo
-def widths(text, seen):
+def widths(text, seen, own=None):
     """An object of the frame whose address a callee gets reaches up to the next thing the function names there: cl packs
     a frame without gaps, so bytes nothing touches are the rest of the object (a hash iterator's bucket, of which only
-    the node is used)."""
+    the node is used). own: from this depth on the locals are the lifter's (what cpuid fills), not places of the frame."""
     if "(int)&v_l" not in text:
         return text
     objs = {}
@@ -546,6 +546,8 @@ def widths(text, seen):
     ext = {n: n - max(_WIDTH[m.group(2)] * int(m.group(5) or 1) for m in ms) for n, ms in objs.items()}
     for n in sorted(ext):
         ms, top, v = objs[n], ext[n], "v_l%d" % n
+        if own and n > own:
+            continue
         if len(ms) != 1 or ms[0].group(2) != "int" or n % 4 or not re.search(r"\(int\)&%s\b" % v, text) or \
                 any(top < x < n or x > n > y for x, y in ext.items() if x != n):
             continue
@@ -1031,7 +1033,7 @@ def first(text, lf):
     x = pairs(tags(found(ends(joined(text)))))
     if WIDTHS and "(int)&v_l" in x:
         seen = touched(lf)
-        x = widths(x, seen) if seen is not None else x
+        x = widths(x, seen, 0x4000 if hasattr(lf, "sys_slot") else None) if seen is not None else x
     if BODIES:
         try:
             x = empties(x, path)

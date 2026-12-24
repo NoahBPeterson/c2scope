@@ -4306,6 +4306,20 @@ def _od_unit(img, va, size, mask, flags, partial, od):
     return text, lf
 
 
+def _dressed(text, lf, size):
+    """text through the steps _settled takes with the version that goes first: objects, loops, ways out."""
+    import flowform, loopform
+    for fn in (lambda t: objforms.forms(t, lf) if objforms.ON else t,
+               lambda t: loopform.undo(t) if os.environ.get("L2C_LOOPFORM", "1") == "1" and size <= 4500 else t, flowform.first):
+        try:
+            x = fn(text)
+        except Exception:
+            continue
+        if x and x != text and _compiles(x):
+            text = x
+    return text
+
+
 def _settled(vs, text, lf, va, size, flags):
     """unit's last steps, which see every version: what the instructions leave no doubt about, callees with a register
     convention of their own, and the order the versions are tried in."""
@@ -4367,14 +4381,17 @@ def _settled(vs, text, lf, va, size, flags):
             vs = vs + loopform.variants(vs[k_:])
     if not asc_ and not (flags and "/Od" in flags.split()):
         import libforms                          # a library's algorithm as the library writes it, the reading as it was next
-        try:
-            x = libforms.first(vs[0][1], getattr(lf, "img", None), va, flags)
-        except Exception:
-            if os.environ.get("L2C_RULERR"):
-                raise
-            x = None
-        if x:
-            vs = [(vs[0][0] + "+lib", x)] + vs
+        whole = None
+        for n_, t_ in vs[:2] if vs[0][0].startswith("refptr") else vs[:1]:
+            try:                                 # (counted pointers made objects hide an algorithm: the reading behind them too)
+                whole = libforms.first(t_ if t_ is vs[0][1] else _dressed(t_, lf, size), getattr(lf, "img", None), va, flags)
+            except Exception:
+                if os.environ.get("L2C_RULERR"):
+                    raise
+            if whole:
+                vs = [(n_ + "+lib", whole)] + vs
+                break
+    if not asc_ and not (flags and "/Od" in flags.split()) and not whole:       # (a whole algorithm is as its library has it)
         import refptr, iterparam, grouped, argobj
         for n_, f_ in (("+val", refptr.by_value), ("+arg", lambda t: argobj.rewrite(t, lf)), ("+tail", lambda t: refptr.tail_calls(t, lf)), ("+iter", lambda t: iterparam.rewrite(t, lf, va)),
                        ("+group", lambda t: grouped.rewrite(t, lf))):

@@ -1219,6 +1219,7 @@ class Obj:
     the original image's own addresses"""
     HELP = {"_memcpy": bytes.fromhex("56578b7c240c8b7424108b4c241489f8f3a45f5ec3"), "__fltused": b"\0" * 4, "__allshl": bytes.fromhex("80f940731580f92073060fa5c2d3e0c38bd033c080e11fd3e2c333c033d2c3"),
             "__allshr": bytes.fromhex("80f92073060fadd0d3fac38bc2c1fa1f80e11fd3f8c3"),
+            "__aullshr": bytes.fromhex("80f940731580f92073060fadd0d3eac38bc233d280e11fd3e8c333c033d2c3"),
             "_memset": bytes.fromhex("578b7c24088a44240c8b4c2410f3aa8b4424085fc3")}
 
     def __init__(self, path, base):
