@@ -76,6 +76,7 @@ _KEPT = [0]                        # .. how many instructions; no more than 50,0
 
 class Image:
     def __init__(self, path=IMAGE):
+        self.path = path
         self.pe = pefile.PE(path, fast_load=True)
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
         self.data = open(path, "rb").read()
