@@ -2103,6 +2103,10 @@ def main(argv=None):
         return 0
     r = triage(orig, lst, ctx)
     r["name"] = os.path.basename(draft)
+    if a.image and not X64 and r["class"] != "match":
+        import rettype                          # what the original's callers do with eax against the draft's declaration
+        h = rettype.hint(a.image, int(a.va, 16), int(a.size, 0), f)
+        r["notes"] += [h] if h else []
     show(r["name"], r, True)
     if a.json:
         with open(a.json, "w") as fo:
