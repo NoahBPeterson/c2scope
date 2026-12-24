@@ -1025,6 +1025,9 @@ def first(text, lf):
         x = condtemp.conditional(text)
         if x != text:
             text = condtemp.allok(x)
+    if "return il2c_R(" in text:
+        import insertform
+        text = insertform.first(text, lf)
     x = pairs(tags(found(ends(joined(text)))))
     if WIDTHS and "(int)&v_l" in x:
         seen = touched(lf)
