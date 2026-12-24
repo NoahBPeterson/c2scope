@@ -281,8 +281,8 @@ def _signature(img, va, callee, last):
         ends = {R.d[k] for k, e in enumerate(eff) if e[0] == "r" and R.d[k] is not None}
         return takes, False if whole else ends == {1} if len(ends) == 1 else None
     ends = {R.d[k] for k, e in enumerate(eff) if e[0] == "r" and R.d[k] is not None}
-    if whole:
-        return 0, False
+    if whole and not (ends == {1} and all(e[0] != "c" for e in eff)):      # (its own code leaves one: the eax its callers
+        return 0, False                                  # read is what they had there before, Spore 00f0c310)
     if lost and True not in {x > 0 for x in ends}:
         return 0, None
     if ends == {0} and any(eff[k] == ("c", None) and R.d[k] is not None and ask(k)[1] is None for k in only):

@@ -141,6 +141,23 @@ def _near(lf, k):
         if i.address in lf.bstart:
             break
         q -= 1
+    have = 0
+    for i in lf.ins[k + 1:]:                                         # (`push 0; push -1; call [m]; push eax; call g`, and g pops
+        if i.address in lf.bstart or i.mnemonic[0] == "j" or i.mnemonic == "ret":      # 12: two of them were g's)
+            break
+        if i.mnemonic == "push":
+            have += 4
+        elif i.mnemonic in ("add", "sub") and i.op_str.startswith("esp, "):
+            if i.operands[1].type != 2:
+                break
+            have += i.operands[1].imm * (-1 if i.mnemonic == "add" else 1)
+        elif i.mnemonic == "call":
+            y = lf.pop_of(lf.ins.index(i))
+            if y is None or have < 0:
+                break
+            if y > have:
+                return max(0, n - (y - have))
+            have -= y
     return n
 
 

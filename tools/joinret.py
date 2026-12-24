@@ -10,6 +10,7 @@ Two returns are the same when their values are, with the temporaries of the stra
 Other returns stay where they are; a shape the arms cannot be joined in without a flag is left alone (None).
 """
 import collections
+import os
 import textre as re
 import degoto
 from degoto import N
@@ -76,9 +77,24 @@ def _lists(lst):
             yield from _lists(b)
 
 
+def _guard(n):
+    """`if (c) return e;`: the arm is the return alone. c2 copies a return into a jump that goes to it, not behind a
+    test that jumps over it: the source has that return there."""
+    t = n.kind == "if" and not n.els and n.then and _tail(n.then)
+    return bool(t) and len(t[0]) == len(n.then)
+
+
 def _rets(lst, e):
-    """Does a list hold a return of e (at any depth)?"""
-    return any((_tail(l) or (0, None))[1] == e for l in _lists(lst))
+    """Does a list hold a return of e to join (at any depth)?"""
+    if (_tail(lst) or (0, None))[1] == e:
+        return True
+    for n in lst:
+        if GUARDS[0] and _guard(n):
+            continue
+        for sub in [x for x in (n.then, n.els, n.body) if x] + [b for _h, b in n.parts or ()]:
+            if _rets(sub, e):
+                return True
+    return False
 
 
 def _exits(lst):
@@ -139,6 +155,7 @@ def _join(lst, e):
 
 
 _END = [None]
+GUARDS = [os.environ.get("L2C_GUARDRET", "1") == "1"]      # keep `if (c) return e;`
 
 
 def join(text, void=False, trivial=True):
@@ -161,7 +178,9 @@ def join(text, void=False, trivial=True):
         n, e = t
         if isvoid and not void or not isvoid and not trivial and len([w for w in e.split() if w not in ("float", "double")]) < 3:
             continue
-        if sum((_tail(l) or (0, None))[1] == e for l in _lists(lst)) < 2:
+        if sum((_tail(l) or (0, None))[1] == e for l in _lists(lst)) < 2 or not any(
+                _rets(sub, e) for x in lst if not (GUARDS[0] and _guard(x)) for sub in
+                [y for y in (x.then, x.els, x.body) if y] + [b for _h, b in x.parts or ()]):
             continue
         # the joined value's inputs: a variable it reads and an arm sets is that arm's own value (the code had one
         # return of it): kept, as both arms leave it in the same variable

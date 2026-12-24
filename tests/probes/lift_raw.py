@@ -67,7 +67,7 @@ check("lift2il: arguments taken off with the next call's belong to the first cal
       [i for i, x in enumerate(x for x in _lf.run() if " OPARG " in x or " OPCALL " in x) if " OPCALL " in x], [3, 6])
 # push ebp; mov ebp, esp; push ebx; push esi; push edi; push ebp; push 0; push 0; push 1180; push [ebp+8]; call 1100; pop ebp; ..
 check("lift2il: assembly that passes its frame pointer on is refused", _raw(0x20, _1000="55 8bec 53 56 57 55 6a00 6a00 6880110000 ff7508 e8e8000000 5d 5f 5e 5b 8be5 5d c3",
-      _1100="c21000"), "refused: a value that nothing sets (t1001 at 1006)")
+      _1100="c21000"), "refused: hand-written assembly (it passes its frame pointer at 1006)")
 # push ebp; mov ebp, esp; push ecx; mov eax, [ebp+8]; mov [ebp-4], eax; mov ebp, [ebp-4]; mov eax, [ebp]; leave; ret
 _t = _raw(0x12, _1000="55 8bec 51 8b4508 8945fc 8b6dfc 8b4500 c9 c3")
 check("lift2il: assembly that loads another function's frame pointer is refused", isinstance(_t, str), True)

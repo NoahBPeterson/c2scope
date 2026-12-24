@@ -76,6 +76,48 @@ def written(case):
          "mov [eax+8], edi|mov [eax+12], ebp|push ebx|call @f|add esp, 20|pop edi|pop esi|pop ebp|pop ebx|ret",
          "mov eax, [esp+4]|mov ecx, [esp+8]|mov [eax+192], ecx|mov ecx, [esp+12]|mov [eax+196], ecx|mov ecx, [esp+16]|mov [eax+200], ecx|mov ecx, [esp+20]|mov [eax+204], ecx|ret")
 
+    # an ecx of the caller's pushed as an argument, by a function whose epilogue gives no slot back (Spore 00e4efb0)
+    case("ecx pushed for a method called through a pointer, edi its object", "push edi|" + P(0) + "mov ecx, %s|lea edi, [esi+64]|mov dword ptr [edi], offset @pf|call @e|add esp, 4|pop edi|" % INT(1) + R,
+         "mov eax, [edi]|mov edx, [eax]|push esi|push 2|push ecx|mov ecx, edi|call edx|mov esi, eax|test esi, 1|je L1|mov eax, [esp+8]|add esi, eax|L1:|mov eax, esi|pop esi|ret",
+         "mov eax, [esp+4]|imul eax, [esp+8]|xor eax, [ecx+4]|ret 8", passed=3)
+    # the frame of 16-byte vectors: ebx points at the arguments
+    case("arguments read through ebx, the frame aligned to 16", call2, "push ebx|mov ebx, esp|sub esp, 8|and esp, 0fffffff0h|add esp, 4|push ebp|mov ebp, [ebx+4]|mov [esp+4], ebp|mov ebp, esp|sub esp, 24|mov eax, [ebx+8]|"
+         "lea eax, [eax+eax*2]|sub eax, [ebx+12]|mov esp, ebp|pop ebp|mov esp, ebx|pop ebx|ret", passed=2)
+    # what an empty function was given, taken off with the frame
+    case("arguments of an empty function, taken off by the epilogue", call2, "push esi|mov esi, [esp+8]|push dword ptr [esp+12]|push esi|call @f|add esp, 8|push esi|push 7|call @h|lea eax, [eax+esi*2]|add esp, 8|pop esi|ret",
+         "mov eax, [esp+4]|xor eax, [esp+8]|ret", "push ebp|mov ebp, esp|pop ebp|ret")
+    # a saved register pushed late, in front of a method's call
+    case("ebx saved behind an early way out, in front of a method's call", TH + P(0) + "mov dword ptr [ecx+64], offset @pf|add ecx, 64|call @e|" + R,
+         "push esi|mov esi, ecx|push edi|mov edi, [esp+12]|test edi, 1|je L1|mov eax, [esi]|mov edx, [eax]|push ebx|mov ecx, esi|xor ebx, ebx|call edx|test eax, 2|jne L2|inc ebx|L2:|add edi, eax|mov eax, [esi]|mov edx, [eax]|"
+         "mov ecx, esi|call edx|add edi, eax|add edi, ebx|pop ebx|L1:|mov eax, edi|pop edi|pop esi|ret 4", "mov eax, [ecx+4]|lea eax, [eax+eax*2]|ret", passed=2)
+    # an object by value whose source is written over before the call: `T t = *q; *q = *p; f(t);`
+    case("an old value passed as an object", "push esi|call @e|add esp, 4", "push ebx|push esi|push edi|mov eax, [esp+16]|mov ecx, [eax]|mov edx, [eax+4]|mov ebx, [eax+8]|mov esi, [eax+16]|mov [eax], esi|mov esi, [eax+20]|mov [eax+4], esi|"
+         "mov esi, [eax+24]|mov [eax+8], esi|mov edi, eax|sub esp, 12|mov eax, esp|mov [eax], ecx|mov [eax+4], edx|mov [eax+8], ebx|push edi|call @f|add esp, 16|pop edi|pop esi|pop ebx|ret",
+         "mov eax, [esp+4]|mov ecx, [esp+8]|mov [eax+192], ecx|mov ecx, [esp+12]|mov [eax+196], ecx|mov ecx, [esp+16]|mov [eax+200], ecx|ret")
+    case("an object by value on one way, dwords pushed on the other", "push esi|call @e|add esp, 4", "push esi|mov esi, [esp+8]|test byte ptr [esi], 1|je L1|movss xmm0, dword ptr [esi+16]|sub esp, 12|mov eax, esp|movss [eax], xmm0|"
+         "movss xmm0, dword ptr [esi+20]|movss [eax+4], xmm0|movss xmm0, dword ptr [esi+24]|movss [eax+8], xmm0|push esi|call @f|add esp, 16|pop esi|ret|L1:|push 3|push 2|lea ecx, [esi+16]|push ecx|push esi|call @h|add esp, 16|pop esi|ret",
+         "mov eax, [esp+4]|mov ecx, [esp+8]|mov [eax+192], ecx|mov ecx, [esp+12]|mov [eax+196], ecx|mov ecx, [esp+16]|mov [eax+200], ecx|ret",
+         "mov eax, [esp+4]|mov ecx, [esp+8]|mov ecx, [ecx]|add ecx, [esp+12]|sub ecx, [esp+16]|mov [eax+192], ecx|ret")
+    # results
+    case("a result that a cmov keeps", call2, "push dword ptr [esp+8]|call @f|add esp, 4|mov ecx, [esp+4]|and ecx, 1|cmp ecx, 0|cmovne eax, ecx|ret", "mov eax, [esp+4]|lea eax, [eax+eax*2]|ret")
+    case("a pointer's result read from eax, the float from a call behind it", "sub esp, 4|call @e|fstp dword ptr %s|add esp, 4" % RES(), "sub esp, 4|mov eax, dword ptr @pf|call eax|test eax, eax|je L1|mov eax, dword ptr @ph|call eax|fadd st(0), st(0)|fstp dword ptr [esp]|"
+         "fld dword ptr [esp]|add esp, 4|ret|L1:|fldz|add esp, 4|ret", "mov eax, 7|ret", "fld1|ret")
+    case("a static function that leaves a float, eax kept over it", P(0) + "call @e|add esp, 4|" + R, "sub esp, 4|mov eax, [esp+8]|fld1|fstp dword ptr [esp]|call @f|fstp dword ptr [esp]|add eax, [esp]|add esp, 4|ret",
+         "fld dword ptr [esp+4]|fadd st(0), st(0)|ret")
+    case("al of a call read behind a lahf", call2, "push dword ptr [esp+8]|call @f|add esp, 4|movss xmm0, dword ptr @g|xorps xmm1, xmm1|ucomiss xmm0, xmm1|lahf|mov cl, al|test ah, 44h|jnp L1|xor cl, 1|L1:|movzx eax, cl|ret",
+         "mov eax, [esp+4]|and eax, 1|ret")
+    case("a float result in xmm0 read behind a branch", P(0) + "call @e|add esp, 4|" + R, "mov ecx, [esp+4]|call @f|test ecx, 1|je L1|cvttss2si eax, xmm0|ret|L1:|cvttss2si eax, xmm0|neg eax|ret",
+         "movss xmm0, dword ptr @g|addss xmm0, xmm0|ret")
+    case("a byte set, then doubled", "push esi|call @e|add esp, 4", "push esi|mov esi, [esp+8]|call dword ptr @pf|mov eax, [esi+4]|test eax, eax|setl cl|lea ecx, [ecx+ecx+2bh]|mov byte ptr [esi+192], cl|pop esi|ret",
+         "mov eax, 7|ret")
+    # a constant by way of the stack is no restored register; a restored one is no argument
+    case("ecx or'd to -1", call2, "or cl, 0ffh|mov eax, [esp+4]|movzx ecx, cl|add eax, ecx|sub eax, [esp+8]|ret")
+    case("an argument masked where it was pushed", P(1) + "push 2|" + P(0) + "and dword ptr [esp], 1|call @e|add esp, 12|" + R, "mov eax, [esp+4]|cmp eax, 1|ja L3|test eax, eax|je L1|mov eax, [esp+12]|ret|L1:|mov eax, [esp+8]|ret|L3:|xor eax, eax|ret")
+    case("64 bits or'd in two dwords, one done with before the other", "push esi|call @e|add esp, 4", "mov eax, [esp+4]|mov ecx, [eax]|or ecx, [eax+8]|mov [eax+192], ecx|mov ecx, [eax+4]|or ecx, [eax+12]|mov [eax+196], ecx|ret")
+    # an int beside a 64-bit value: widened by its sign
+    case("64 bits compared with a widened int", "push esi|call @e|add esp, 4|" + R, "push esi|mov ecx, [esp+8]|mov eax, [ecx]|mov esi, [ecx+4]|cdq|cmp edx, [ecx+20]|mov eax, 1|jl L1|jg L2|mov esi, [ecx]|cmp esi, [ecx+16]|jb L1|L2:|xor eax, eax|L1:|pop esi|ret")
+    # the values of a method's register arguments
+    case("a store kept as it was over a write between compare and jump", call2, "mov eax, dword ptr @g|mov ecx, [esp+4]|and ecx, 3|mov edx, [esp+8]|and edx, 3|mov [esp+4], ecx|cmp [esp+4], edx|mov dword ptr [esp+4], 9|mov eax, [esp+4]|jge L1|inc eax|L1:|ret")
 
 def fill(unit):
     def every(g, flags, name, text, roles="ce"):

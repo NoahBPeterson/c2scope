@@ -135,20 +135,23 @@ def reset(text):
     ls = text.split("\n")
     out, changed, n = [], False, 0
     loads = {}
-    for l in ls:
+    line = {}
+    for z, l in enumerate(ls):
         d = DEF.match(l)
         if d:
+            line[d.group(2)] = z
             a = inplace._load(d.group(3))
             if a is not None:
                 loads[d.group(2)] = (d.group(3), a, None)
-            lm = re.match(r"^\(int\)\(((?:o\d+\.)?v_l\w+)\)$", d.group(3))
+            lm = re.match(r"^\(int\)\((?:\(int\)\()?((?:o\d+\.)?v_l\w+|x\d+)\)?\)$", d.group(3))
             if lm:                              # a local of the frame (an inlined smart pointer on the stack)
                 loads[d.group(2)] = (d.group(3), None, lm.group(1))
     k = 0
     while k < len(ls):
         l = ls[k]
         m = re.match(r"^(\s+)if \((t\d+) != (?:\(int\)0|\(int\)\(0\)|(t\d+))\) \{$", l)
-        if m and k + 2 < len(ls) and m.group(2) in loads:
+        if m and k + 2 < len(ls) and m.group(2) in loads and \
+                not any(re.match(r"^\s+\(*\*\(", z) for z in ls[line[m.group(2)] + 1:k]):  # (a store between: not folded)
             ind, t = m.group(1), m.group(2)
             e, a, loc = loads[t]
             q = k + 1
@@ -160,7 +163,7 @@ def reset(text):
                 k += 1
                 continue
             if loc:
-                st = re.match(r"^%s    %s = (.+);$" % (re.escape(ind), re.escape(loc)), ls[q])
+                st = re.match(r"^%s    (?:%s|\*\(int\*\)&\(?%s\)?) = (.+);$" % (re.escape(ind), re.escape(loc), re.escape(loc)), ls[q])
             else:
                 st = re.match(r"^%s    \*\(int\*\)\(%s\) = (.+);$" % (re.escape(ind), re.escape(a[1:-1])), ls[q]) or \
                     re.match(r"^%s    \*\(int\*\)%s = (.+);$" % (re.escape(ind), re.escape(a)), ls[q])

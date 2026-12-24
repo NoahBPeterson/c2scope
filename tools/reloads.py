@@ -551,9 +551,42 @@ def ranges(text):
                   r"\(unsigned int\)(\d+)\) \{$", one, text)
 
 
-def params(text, va):
+_ARG = re.compile(r"^dword ptr \[esp \+ (0x[0-9a-f]+|\d+)\]$")
+
+
+def copied_params(ins):
+    """The parameters (a4 ..) the function's first block loads and stores back to their own places unchanged: the
+    place belongs to a second variable, a copy of the parameter (`for (T* p = first; ..)` with p spilled). The
+    parameter itself would only be loaded."""
+    depth, reg, out = 0, {}, set()
+    for i in ins:
+        m, ops = i.mnemonic, i.op_str.split(", ")
+        if m[0] == "j" or m in ("ret", "call"):
+            break
+        if m == "push":
+            depth += 4
+            continue
+        if m == "sub" and ops[0] == "esp" and ops[1][:1].isdigit():
+            depth += int(ops[1], 0)
+            continue
+        if m == "mov":
+            s, d = (x and int(x.group(1), 0) - depth for x in (_ARG.match(ops[1]), _ARG.match(ops[0])))
+            if s is not None and s > 0:
+                reg[ops[0]] = s
+                continue
+            if d is not None and d > 0 and reg.get(ops[1]) == d:
+                out.add("a%d" % d)
+                continue
+            if ops[1] in reg and len(ops[0]) == 3:
+                reg[ops[0]] = reg[ops[1]]
+                continue
+        reg.pop(ops[0], None)
+    return out
+
+
+def params(text, va, own=()):
     """`t = a8; .. t = t + 2; ..` with a8 read nowhere else: the parameter itself, changed (its spill is its own
-    slot; a copy of it is a second variable, Spore 00920c60)."""
+    slot; a copy of it is a second variable, Spore 00920c60). own: the parameters copied_params names."""
     m = re.search(r"(?m)^.*\bFUN_%08x\(([^;]*)\)\n\{$" % va, text)
     if not m:
         return text
@@ -564,6 +597,9 @@ def params(text, va):
             continue
         t = ds[0]
         if len(re.findall(r"(?m)^\s+%s [-+*/|&^]?= " % t, body)) < 2 or not re.search(r"(?m)^    int %s;\n" % t, body):
+            continue
+        if a in own:                               # (`pa8`: the name the other rules know a copy by)
+            body = re.sub(r"\b%s\b" % t, "p" + a, body)
             continue
         body = re.sub(r"(?m)^    %s = \(int\)\(\(int\)\(%s\)\);\n" % (t, a), "", body)
         body = re.sub(r"(?m)^    int %s;\n" % t, "", body)

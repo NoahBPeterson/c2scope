@@ -35,13 +35,33 @@ def plus(esp, n):
     return esp + ((n + 0x80000000 & 0xFFFFFFFF) - 0x80000000) if type(esp) is int else esp
 
 
+def cases(img, i, most=1024):
+    """How many entries the table of the jump i has at most, by the compare in front of it: `cmp eax, 28; ja D; push esi;
+    jmp [eax*4 + T]`: 29 (another switch's table may follow at once)"""
+    for back in range(5, 25):
+        r, n = img.md.reg_name(i.operands[0].mem.index), None
+        part = img.insns(i.address - back, back) or ()
+        if not part or part[-1].address + part[-1].size != i.address:
+            continue
+        for a, b in zip(part, part[1:]):
+            if a.mnemonic == "cmp" and b.mnemonic == "ja" and a.operands[0].type == X.X86_OP_REG and \
+                    img.md.reg_name(a.operands[0].reg) == r and a.operands[1].type == X.X86_OP_IMM:
+                n = a.operands[1].imm + 1
+            elif n is not None and r in {WIDE.get(img.md.reg_name(x)) for x in b.regs_access()[1]}:
+                n = None                                   # (an index table's entry, not the value compared)
+        if n is not None and 0 < n < most:
+            return n
+    return most
+
+
 def jump_table(img, i, lo, hi):
     """where `jmp [reg*4 + T]` goes: the entries at T that point into lo .. hi"""
     m = i.operands[0].mem
     if i.operands[0].type != X.X86_OP_MEM or not m.index or m.scale != 4 or m.base:
         return []
     out, t = [], m.disp & 0xFFFFFFFF
-    while len(out) < 512:
+    most = cases(img, i)
+    while len(out) < most:
         o = img.off(t + 4 * len(out))
         v = int.from_bytes(img.data[o:o + 4], "little") if o is not None else 0
         if not lo <= v < hi:
@@ -196,7 +216,7 @@ class Facts:
         if len(ops) == 2 and reg(ops[0]):
             d = WIDE.get(reg(ops[0]))
             if m in ("xor", "sub", "sbb") and ops[0].type == ops[1].type and ops[0].reg == ops[1].reg or \
-                    m == "or" and ops[1].type == X.X86_OP_IMM and ops[1].imm & 0xFFFFFFFF == 0xFFFFFFFF or \
+                    m == "or" and ops[1].type == X.X86_OP_IMM and (ops[1].imm + 1) % (1 << 8 * ops[0].size) == 0 or \
                     m == "and" and ops[1].type == X.X86_OP_IMM and ops[1].imm == 0 or \
                     m == "or" and reg(ops[1]) and self.before(i, 8, lambda b: b.mnemonic == "or" and b.op_str == reg(ops[1]) + ", 0xffffffff"):
                 rd -= {d}
@@ -205,6 +225,8 @@ class Facts:
                 rd, wt = set(), set()
         if m == "push" and reg(ops[0]) or m in ("pushal", "popal"):
             rd = set()
+        if m == "cpuid":
+            rd -= {"ecx"}                                    # (the subleaf, where the function sets it: never an argument)
         if m == "mov" and reg(ops[1]) and slot(ops[0]) is not None:
             k = next(iter(self.img.insns(i.address + i.size, 16)), None)
             if k is not None and k.mnemonic == "mov" and k.op_str.split(", ")[0] == i.op_str.split(", ")[0] and k.operands[1].type != X.X86_OP_MEM:
