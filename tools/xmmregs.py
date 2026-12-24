@@ -190,9 +190,12 @@ def _wanted(img, va, deep=3, most=24):
     """Does a caller read the xmm0 it comes back with, or return with it to a caller that does?"""
     import callers
     for a in callregs.sites(img, va)[:most]:
-        p, n = a + 5, 0
-        while p is not None and n < 40:
-            nx = None
+        ways, seen, n = [a + 5], set(), 0                       # (past a conditional jump, both ways: Spore 009d49b0)
+        while ways and n < 60:
+            p = ways.pop()
+            if p in seen:
+                continue
+            seen.add(p)
             for i in img.insns(p, 0x60) or ():
                 n += 1
                 m = i.mnemonic
@@ -202,14 +205,14 @@ def _wanted(img, va, deep=3, most=24):
                         return True
                     break
                 if m in ("call", "int3") or m[0] == "j":
-                    nx = i.operands[0].imm & 0xFFFFFFFF if m == "jmp" and i.operands[0].type == 2 else None
+                    if m[0] == "j" and i.operands[0].type == 2:
+                        ways += [i.operands[0].imm & 0xFFFFFFFF] + [i.address + i.size] * (m != "jmp")
                     break
                 rd, wr = access(i)
                 if "xmm0" in rd:
                     return True
                 if "xmm0" in wr:
                     break
-            p = nx
     return False
 
 

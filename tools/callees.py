@@ -176,6 +176,32 @@ def import_name(img, addr):
     return crtfp.imports(img).get(addr)
 
 
+# the C runtime's functions by the dwords of arguments their declarations have (a double or __int64 is two); functions
+# with `...` and those that take their arguments elsewhere (_CIsin) are not here
+_CRT = {0: "abort _errno __iob_func _purecall rand tmpfile __doserrno _cexit _getch _getdrive",
+        1: "tolower toupper isupper isalnum isalpha isdigit isspace isxdigit isprint islower ispunct iscntrl isgraph towupper "
+           "towlower _strlwr _strupr _wcslwr _wcsupr atoi atol _wtol _wtoi atof exit _exit _time32 _time64 _mktime64 _mktime32 "
+           "_localtime64 _localtime32 _gmtime64 _gmtime32 fclose fflush ftell feof ferror getenv strlen wcslen free malloc "
+           "_aligned_free abs labs _strdup _wcsdup _lock _unlock _onexit _setmbcp srand rewind getc fgetc remove _unlink",
+        2: "strcmp strcpy strcat strchr strrchr strstr strpbrk strspn strcspn wcscmp wcscpy wcscat wcschr wcsrchr wcsstr wcspbrk "
+           "wcsspn wcscspn _stricmp _wcsicmp iswctype signal setlocale realloc calloc fopen _wfopen fputs fputc putc rename "
+           "_aligned_malloc floor ceil _isnan _finite fabs sqrt sin cos tan exp log log10 strtod wcstod longjmp _stat64i32 _wstat64i32 "
+           "_getcwd _wgetcwd _controlfp _control87",
+        3: "memset memcpy memmove memcmp memchr strncpy strncat strncmp wcsncpy wcsncat wcsncmp _strnicmp _wcsnicmp strtol strtoul "
+           "wcstol wcstoul _strtoi64 _strtoui64 _ltoa _ultoa _itoa _ltow _ultow _itow fgets fseek modf ldexp frexp vsprintf vfprintf "
+           "_searchenv _wsearchenv _spawnv _wspawnv _wgetdcwd _controlfp_s _aligned_realloc",
+        4: "fread fwrite qsort strftime wcsftime _vsnprintf _vsnwprintf pow fmod atan2 setvbuf",
+        5: "bsearch _fcvt _ecvt _invoke_watson", 6: "_beginthreadex"}
+CRT_ARGS = {x: n for n, t in _CRT.items() for x in t.split()}
+
+
+def crt_args(img, addr):
+    """The dwords of stack arguments the C runtime's function whose import slot is at addr is declared with, or None"""
+    import crtfp
+    n = import_name(img, addr)
+    return CRT_ARGS.get(n) if n and CRT_DLL.match(crtfp.import_dll(img, addr)) else None
+
+
 def import_pop(img, addr):
     """The bytes the imported function whose slot is at addr pops, or None"""
     n = import_name(img, addr)

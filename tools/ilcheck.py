@@ -127,7 +127,8 @@ class Mem:
     def given(s,regs,sp,stack):  # what a call is given: not a frame address an earlier call left in the padding of an object by value (left: the IL's run asks)
         q=regs+[z for j,z in enumerate(stack) if sp+4*j not in s.dead]; s.left[s.g]=set(stack)-set(q); return q
     def poke(s,a):  # what a callee given a frame address stores there
-        for k,x in enumerate(struct.pack('<I',val(s.seed,a,s.g,9))): s.w[(a+k)&M32]=(x,s.g); s.dead.discard((a+k)&M32)
+        n=ESP0-a if ESP0-4<a<ESP0 else 4                 # (a byte variable in the last dword: not over the return address)
+        for k,x in enumerate(struct.pack('<I',val(s.seed,a,s.g,9))[:n]): s.w[(a+k)&M32]=(x,s.g); s.dead.discard((a+k)&M32)
 IMGO=None
 def result(seed,g): return val(seed,g,1),val(seed,g,2),((mix(seed,g,3)%4001)-2000)/16.0
 # ------------------------------------------------------------------------------------------------ the IL
@@ -148,7 +149,9 @@ def split_ops(side):
 def parse(l):
     f=l.split(None,5); rest=f[5].split('|',1)[1] if len(f)>5 and '|' in f[5] else ''
     rest,_,nt=rest.partition(' ; '); d,_,s=rest.partition('<-')
-    return dict(a=int(f[1],16),op=f[2],d=split_ops(d.strip()),s=split_ops(s.strip()),n=dict(x.split('=',1) for x in nt.split() if '=' in x),t=l)
+    n=dict(x.split('=',1) for x in nt.split() if '=' in x)
+    for k in [k for k in n if re.match(r'bn\d+$',k)]: n['bv'+k[2:]]=str(4*len(n[k].replace('_','')))      # (copied member by member, one with a copy constructor of its own: the same bytes)
+    return dict(a=int(f[1],16),op=f[2],d=split_ops(d.strip()),s=split_ops(s.strip()),n=n,t=l)
 # ------------------------------------------------------------------------------------------------ exceptions
 EHRET=RET+0x40                                  # where a handler or a funclet returns to
 class EH:
@@ -318,7 +321,12 @@ class Run:
         if not m or not s.m.img.tls: return None
         dw=lambda a:struct.unpack('<I',s.m.rd(a&M32,4))[0]
         return dw(dw(0x2c)+4*dw(s.m.img.tls))+int(m.group(1),16)&M32
-    def rn(s,v): return (round,math.floor,math.ceil,math.trunc)[s.rc](v)      # what the x87 control word says
+    def cut(s,v):
+        if v==v and (2**53<=abs(v)<2**63 or s.inexact and 0<abs(v)<2**53 and abs(v-round(v))<=1e-9*abs(v)):
+            raise NotJudged('an integer cut from an inexact float, where rounding decides')      # (pow(x, 1) * 2048: 300 or 299.9999999)
+    def rn(s,v):
+        if s.rc: s.cut(v)
+        return (round,math.floor,math.ceil,math.trunc)[s.rc](v)      # what the x87 control word says
     def faddr(s,n):
         m=re.match(r'^_([al])(\d+)$',n)
         return None if not m else (ESP0+int(m.group(2))) if m.group(1)=='a' else ESP0-int(m.group(2))
@@ -372,7 +380,7 @@ class Run:
     def src(s,t,x):
         if t.startswith('['):
             a=s.addr(t)
-            if FLO<=a<FHI and a not in s.m.w and ESP0-a not in s.il.locals: s.stray.add(a)
+            if FLO<=a<FHI and ESP0-a not in s.il.locals and (a not in s.m.w or ESP0-a>max(s.il.locals,default=0)): s.stray.add(a)
             return s.load(a,t.rsplit(':',1)[1])
         n,ty=t.rsplit(':',1)
         if n=='fconst':
@@ -390,6 +398,7 @@ class Run:
         if k=='f': return (f32(float(v)) if ty=='e004' else float(v)) if not isinstance(v,bytes) else struct.unpack('<f',v[:4])[0]
         if k=='v': return v
         if isinstance(v,float):
+            s.cut(v)
             if sz==8: return int(v) if v==v and abs(v)<2**63 else -2**63
             return s.toint(v)
         if isinstance(v,bytes): return int.from_bytes(v[:sz],'little')
@@ -438,6 +447,7 @@ class Run:
         if f=='iabs': return abs(sx(a[0],4))
         if f in('log','log10','atan','sinh','cosh','tanh','pow','fmod'):
             if f=='fmod': remainder(a)
+            if f[:3]=='log' and not float(a[0])>0: raise Stop()      # (the emulator's fyl2x takes nothing off the x87 stack then: no more to learn from this run)
             try: r=getattr(math,f)(*map(float,a)); return r if f!='fmod' else r or 0.0      # (the emulator's fprem leaves +0 also of a negative value; a processor -0)
             except (ValueError,OverflowError): raise Stop()
         if f in('memcpy',): apart(a[0],a[1],s.lim(a[2])); m.wr(a[0]&M32,m.rd(a[1]&M32,s.lim(a[2]))); return a[0]
@@ -476,7 +486,7 @@ class Run:
             if f[3]=='C' and (z!=z or f32(r)<z): r+=1
             return r
         if f.startswith('X87RoundToInt') and s.cw: raise NotJudged('x87 rounding mode')
-        if f.startswith('X87RoundToInt'): return s.rn(a[0]) if a[0]==a[0] and abs(a[0])<2**62 else -2**63
+        if f.startswith('X87RoundToInt'): return s.rn(a[0]) if a[0]==a[0] and abs(a[0])<2**63 else -2**63
         if f in('SseMaxZero','SseSaturate','SseClamp','SseMax','SseMin','SseClamp01','SseSaturate255ToByte'):
             mx=lambda p,q:p if p>q else q
             mn=lambda p,q:p if p<q else q
@@ -687,6 +697,7 @@ class Run:
                 v=s.src(x['s'][0],x); sw={int(p.split(':')[0]):int(p.split(':')[1][1:],16) for p in n['sw'].split(',')}
                 nat=sw.get(v,int(n['def'][1:],16) if 'def' in n else None)
                 f=s.plan(x['a'],s.il.swc[x['a']])
+                if nat is None: raise Stop()              # (a value the forced jumps in front let through: past the table)
                 if f is None: f=nat
                 s.ev.append(('sw',x['a'],nat))
                 nx=s.il.lab.get(f)
@@ -933,10 +944,8 @@ class Asm:
         for k,i in enumerate(o['ins']):
             if i[0] in il.sw and 'def' in il.sw[i[0]]['n']:
                 d=int(il.sw[i[0]]['n']['def'][1:],16)
-                for j in o['ins'][max(0,k-5):k]:
-                    if j[2] in('ja','jae') and j[3]==d: near=j[0]           # (an earlier one is a test of its own)
-                    else: continue
-                    s.swja={x:y for x,y in s.swja.items() if y!=i[0]}; s.swja[near]=i[0]; s.stops.add(near)
+                near=[j[0] for j in o['ins'][max(0,k-5):k] if j[2] in('ja','jae') and j[3]==d]
+                if near: s.swja[near[-1]]=i[0]; s.stops.add(near[-1])      # (an earlier one is a test of its own, or another switch's)
         s.swf={}; s.last=s.last2=None; s.free=None; s.word=set(); s.unk=False
         for k,v in R0.items(): uc.reg_write(REGS[k],v)
         for k,z in o.get('entry_xmm',{}).items(): uc.reg_write(XREG[k],flow(xmm0(seed,k),z))
@@ -990,7 +999,7 @@ class Asm:
                         q=todo.pop(); j=ins.get(q)
                         if q in g or q in out: continue
                         if j and j[2]=='mov' and q!=nt and q not in il.br and s.between(ins,q,j): g.add(q); movs.append(q); todo.append(q+j[1]); continue
-                        if j is None or j[2] not in('cmp','test') and (j[2][0]!='j' or j[2]=='jmp' or j[3] is None) or q!=a and (q in il.br or q==nt): out.add(q); continue
+                        if j is None or j[2] not in('cmp','test') and (j[2][0]!='j' or j[2]=='jmp' or j[3] is None) or q!=a and (q in il.br or q==nt or j[2] in('cmp','test') and q+j[1] in il.br): out.add(q); continue
                         g.add(q); todo+=[q+j[1]]+([j[3]] if j[2][0]=='j' else [])
                     if nt not in out or len(out)!=2: raise NotJudged('a branch of several jumps')
                     s.free=g; s.pc=None
@@ -1099,14 +1108,14 @@ class Asm:
                     elif ty is None and th: ty=il.ehtypes[-1]
                     if th or ty not in(None,'-'):
                         mem.g+=1
-                        for q in mem.given(([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if isinstance(z,int)],sp,stack):
+                        for q in mem.given(([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[uc.reg_read(REGS[q]) if z=='-' else z for q,z in zip(rg,ev[-1][3][1]) if isinstance(z,int) or z=='-'],sp,stack):
                             if FLO<=q<FHI: mem.poke(q)
                         pc=s.raised(ty,seed,il)
                         if pc is None: return
                         continue
                 if key in o.get('throws',()) or key in o.get('noret',()): raise Stop()
                 mem.g+=1
-                for q in mem.given(([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[z for z in ev[-1][3][1] if isinstance(z,int)],sp,stack):
+                for q in mem.given(([uc.reg_read(UC_X86_REG_ECX)] if this else [])+[uc.reg_read(REGS[q]) if z=='-' else z for q,z in zip(rg,ev[-1][3][1]) if isinstance(z,int) or z=='-'],sp,stack):
                     if FLO<=q<FHI: mem.poke(q)
                 ra,rd,rf=result(seed,mem.g); info=i[4] if i and len(i)>4 else None
                 if info and info[0] and info[0]!=4*w: raise Wrong('argument count' if not tail else 'thunk argument','the callee at %x takes %d stack bytes, the IL passes %d (call at %x)'%(tg,info[0],4*w,a if not tail else key))
@@ -1311,6 +1320,13 @@ def near(a,b):
     if a!=a or b!=b or math.isinf(a) or math.isinf(b): return False
     if os.environ.get('ILCHECK_NEAR'): NEAR['%s 1e%d'%(sys._getframe(1).f_code.co_name,math.ceil(math.log10(abs(a-b)/max(abs(a),abs(b)))))]+=1
     return abs(a-b)<=max(TOL*max(abs(a),abs(b)),SLACK[0])
+def nans(m,n):
+    """did both sides store a NaN as a float in one place, with other bits (which of two NaNs an x87 instruction keeps)?"""
+    for a,(p,k) in m.fl.items():
+        if a!=p or k!=4 or any(p+q not in z.w for q in range(4) for z in(m,n)): continue
+        x,y=(int.from_bytes(bytes(z.w[p+q][0] for q in range(4)),'little') for z in(m,n))
+        if x!=y and all(v&0x7f800000==0x7f800000 and v&0x7fffff for v in(x,y)): return True
+    return False
 def close(a,b,inexact):
     """may two floats compare the other way for a rounding? Not when they are equal, or apart"""
     return a!=b and near(a,b) or a==b and inexact
@@ -1470,9 +1486,11 @@ def check(o,asm,seeds=SEEDS):
             if err and (len(r.ev)<len(ea) or da): raise err
             hit|=r.hit; seen|=asm.seen; ok+=1; nfp+=len(FP); wild+=m1.wild or m2.wild
         except Wrong as e:
-            if r and not natural and any(a in m1.w for a in r.stray):
+            low=ESP0-max(il.locals,default=0)                     # (below it: only what the code pushes)
+            if r and any(a in m1.w and (a<low or not natural) for a in r.stray):
                 # a branch the plan forced took a loop off the end of a local array, into a variable the IL has in a temporary
                 nj['a local array read outside its bounds']+=1; continue
+            if (m1.wild or m2.wild) and nans(m1,m2): nj['the bits of a NaN read as a number']+=1; continue
             wrong=(e.kind,e.msg+(' (wild)' if m1.wild or m2.wild else ''),seed); break
         except NotJudged as e: nj[re.sub(r'[0-9a-f]{6,8}','X',str(e))]+=1
         except (RecursionError,struct.error,OverflowError,KeyError,TypeError,ValueError,ZeroDivisionError,UcError) as e:
