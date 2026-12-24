@@ -4419,7 +4419,7 @@ def rdata_floats(text, img, keep=()):
     def sub(m):
         ty, va = m.group(1), int(m.group(2), 16)
         n = 4 if ty == "float" else 8
-        if not ro(va) or (n == 4 and va in keep):
+        if not ro(va) or va in keep:
             return m.group(0)
         try:
             raw = img.data[img.off(va):img.off(va) + n]
@@ -4613,6 +4613,20 @@ def _settled(vs, text, lf, va, size, flags):
         x = valform.apply(vs[0][1], lf, flags, _compiles)          # the first version, the one without it next
         if x != vs[0][1]:
             vs = [(vs[0][0] + "+vf", x)] + [v for v in vs if v[1] != x]
+        import valplace                          # a vector's components, a pointer stepped before its uses (valplace.py)
+        x = valplace.first(vs[0][1])
+        if x != vs[0][1] and _compiles(x):
+            vs = [(vs[0][0] + "+vp", x)] + vs
+        if not FIRST[0]:
+            vs = vs + [(vs[0][0] + "+" + n_, x) for n_, x in valplace.versions(vs[0][1])]
+        import fltform                           # two constants the code multiplies by one after the other
+        x = fltform.chains(vs[0][1], flags)
+        if x != vs[0][1]:
+            vs = [(vs[0][0] + "+fc", x)] + vs
+        import basearg                           # an object passed as its second base class (basearg.py)
+        x = basearg.rewrite(vs[0][1], lf)
+        if x != vs[0][1] and _compiles(x):
+            vs = [(vs[0][0] + "+ba", x)] + vs
     if objforms.ON and not FIRST[0] and "*)" in vs[0][1] and "il2c_so" in vs[0][1]:
         x = objforms.as_fields(vs[0][1])          # (a copy the source may have written member by member)
         if x not in {t_ for _n, t_ in vs}:
@@ -5904,7 +5918,11 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         # instruction reads (`fmul dword [g]`) was a variable (Spore 0066ee50: `GetElapsedSeconds() * gF13ef61c`)
         precise = flags and "/fp:fast" not in flags.split() and "/Od" not in flags.split() and not od and \
             os.environ.get("L2C_X87F4VARS", "0") == "1"
-        text = rdata_floats(text, img, (getattr(lf, "x87_f4", set()) if precise else set()) | const_ops(lf.ins))
+        kept = (getattr(lf, "x87_f4", set()) if precise else set()) | const_ops(lf.ins)
+        if os.environ.get("L2C_FPOOL", "1") == "1" and not od and "/Od" not in (flags or "").split():
+            import fpool                              # a constant that is not cl's copy of a literal: a variable (fpool.py)
+            kept = kept | fpool.named(img)
+        text = rdata_floats(text, img, kept)
     if not partial and not od and not (flags and "/Od" in flags.split()) and os.environ.get("L2C_HOMES", "1") == "1":
         text = param_homes(text, va) or text
         if "_InterlockedDecrement" in text and os.environ.get("L2C_CLASSFORMS", "1") == "1":

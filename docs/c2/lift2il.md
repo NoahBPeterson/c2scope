@@ -867,6 +867,10 @@ to, and writes the source that does. A result that would not compile (`il2c_lift
 | `stepbase.py` | a member's first load through its object, the member's address after it | the load through the object, then the address |
 | `tailscope.py` | a last call that is a jump | locals whose address went out in a block that ends before it |
 | `lastform.py` | a call's float result stored once | `*p = f();`, unless p itself is read from memory (cl may read it before the call: Spore 00ba5e10) |
+| `fpool.py` | a read-only float or double read at another address than cl's one copy of that literal | the constant as a variable: cl folds and moves literals, not a variable's value |
+| `fltform.py` | two constant operations one after the other, under /fp:fast | the first in parentheses; `x * a * b` would be one multiplication |
+| `valplace.py` | three neighbouring floats worked out alike; a pointer loaded, used only below itself, then stepped down | the fields of a local struct; the stepped pointer defined first |
+| `basearg.py` | an argument's `lea r, [obj+K]` before the load of the virtual function's slot | the object converted to its second base class: `p + K`, or a member's address, puts the slot's load first |
 
 A recognised library algorithm (`libforms.py`) is final: the object rules do not touch it afterwards. Switches:
 `L2C_VALFORM`, `L2C_LASTFORM`, `L2C_ITERFORM`, `L2C_STEPBASE`, `L2C_TAILSCOPE`, `L2C_FLOATRESULT`, `L2C_LIBFORMS` = 0.
