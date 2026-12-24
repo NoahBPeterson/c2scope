@@ -4332,6 +4332,14 @@ def _settled(vs, text, lf, va, size, flags):
             vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
         if not FIRST[0]:
             vs = vs + loopform.variants(vs[k_:])
+    if not asc_ and not (flags and "/Od" in flags.split()):
+        import objvals                           # small objects as values (objvals.py), the reading as it was next
+        try:
+            x = objvals.first(vs[0][1], lf)
+        except Exception:
+            x = vs[0][1]
+        if x != vs[0][1] and _compiles(x):
+            vs = [(vs[0][0] + "+val", x)] + vs
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf

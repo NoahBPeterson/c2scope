@@ -5,6 +5,7 @@ import textre as re
 from calleebody import _split
 
 ON = os.environ.get("L2C_OBJVALS", "1") == "1"
+BODIES = os.environ.get("L2C_CALLEEBODY", "1") == "1"
 
 _ZERO = r"\(int\)\(\(?int\)?\)?0\)"
 
@@ -83,7 +84,7 @@ def tags(text):
     empty class passed by value, made on the spot."""
     if "*(unsigned char*)&" not in text:
         return text
-    done = True
+    done, again = True, []
     while done:
         done = False
         L = text.split("\n")
@@ -125,7 +126,10 @@ def tags(text):
             if new is None:
                 continue
             text, done = new, True
+            if re.search(r"\(int\)&%s\b" % x, top):         # (what had the place before the tag: its scope had ended)
+                again.append(x)
             break
+    text = scopes(text, tuple(again)) if again else text
     if "il2c_tag" in text and "struct il2c_tag" not in text:
         text = "struct il2c_tag {};\n" + text
     return text
@@ -243,7 +247,7 @@ def pairs(text):
             tys = [val[j][0] for j in range(key, n)]
             if len({val[j][2] or -j for j in range(key, n)}) < n - key:
                 continue                               # (one register for all: no object was copied)
-            if "unsigned char" in tys and len(tys) > 1:
+            if "unsigned char" in tys:
                 continue
             for x in {val[j][2] for j in range(n)} - {None}:           # (their temporaries, where nothing else reads them)
                 uses = sum(count(x, z) for z in L if not re.match(r"^ *(?:int|unsigned char|float|bool) %s;$" % x, z))
@@ -267,8 +271,11 @@ def pairs(text):
             types[pt] = "struct %s { %s first; %s second; %s(const %s& k, const %s& v) : first(k), second(v) {} };" % (pt, K, V, pt, K, V)
             p, off = ld[0]
             src = "*(%s*)((char*)(%s)%s)" % (K, p, " + %d" % off if off else "")
-            args[i] = "(unsigned int)&(const %s&)%s(%s, %s)" % (pt, pt, src, made)
-            L[at] = L[at][:a] + ", ".join(args) + L[at][b:]
+            new = sum(c[0] == name for z in L for c in calls(z)) == 1 and retype("\n".join(L), name, i, len(args), "const %s&" % pt)
+            made = "%s(%s, %s)" % (pt, src, made)
+            args[i] = made if new else "(unsigned int)&(const %s&)%s" % (pt, made)
+            L = new.split("\n") if new else L           # (as many lines: c2 follows what the function does with it only
+            L[at] = L[at][:a] + ", ".join(args) + L[at][b:]  #  through a pointer, not through an integer)
             L = [z for k, z in enumerate(L) if k not in drop]
             again.append(v)                            # (what the same place held before: its scope ended there)
             q = at - len([k for k in drop if k < at]) + 1
@@ -386,3 +393,45 @@ def scopes(text, wrap=()):
                 break
         if not hit:
             return text
+
+
+def first(text, lf):
+    """The version that goes first, with the objects of this module (the last step of il2c_lift.unit)."""
+    if not ON or "FUN_" not in text:
+        return text
+    x = scopes(pairs(tags(found(ends(joined(text))))))
+    if BODIES and "il2c_tag" in x:
+        import calleebody                               # a function that takes a tag is a container's own: its body
+        to, path = tag_calls(x), getattr(getattr(lf, "img", None), "path", None)       #  stands in the caller's unit
+        if to and path:
+            x = calleebody.bodies(x, path, lambda va, d: va in to)[0]
+    return x
+
+
+@textmemo.memo
+def ends(text):
+    """`node* r = &mAnchor; while (..) ..; if (r == &mAnchor || ..)`: the address of a member that a variable starts from
+    and is compared with later, written out at each place. Kept in one variable, cl knows on the way that skips the loop
+    that the two are equal and jumps past the comparison the original makes."""
+    for m in list(re.finditer(r"(?m)^( +)(t\d+) = \(int\)\((\(int\)\((?:self|this)\) \+ \(int\)\d+)\);\n", text)):
+        e = m.group(2)
+        c = re.search(r"(?m)^%s(t\d+) = \(int\)\(%s\);$" % (m.group(1), e), text)
+        if not c or len(re.findall(r"(?m)^ *%s = " % e, text)) != 1 or len(re.findall(r"(?m)^ *%s = " % c.group(1), text)) < 2 or \
+                not re.search(r"\b(?:%s [!=]= %s|%s [!=]= %s)\b" % (c.group(1), e, e, c.group(1)), text):
+            continue
+        text = re.sub(r"\b%s\b" % e, "((int)(%s))" % m.group(3), re.sub(r"(?m)^ +int %s;\n" % e, "", text.replace(m.group(0), "", 1)))
+    return text
+
+
+_LASTTWO = re.compile(r"(?m)^( +)( +)(t\d+) = \(int\)\((t\d+) \+ \(int\)(\d+)\);\n\1\2return \(int\)\(\3\);\n\1\}\n"
+                      r"\1(t\d+) = \(int\)\((t\d+) \+ \(int\)\5\);\n\1return \(int\)\(\6\);$")
+
+
+@textmemo.memo
+def joined(text):
+    """`if (..) {it = insert(..);} return it->second;`: two ways out at the end that return the same member of what
+    each found, one return after the if. cl copies such a return into the arm by itself, behind it."""
+    def new(m):
+        return "%s%s%s = %s;\n%s}\n%sreturn (int)(%s + (int)%s);" % (m.group(1), m.group(2), m.group(7), m.group(4), m.group(1), m.group(1),
+                                                                  m.group(7), m.group(5))
+    return _LASTTWO.sub(new, text) if "return" in text else text

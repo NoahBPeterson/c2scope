@@ -6,11 +6,7 @@ is read, written and kept. Templates and the functions of one class stand in one
 original's caller was compiled with that knowledge, and its stores are ordered, kept or dropped by it. The body written
 here is read from the callee's machine code (calleesum.py): the same accesses through the same parameters, no more.
 """
-import os
-import textmemo
 import textre as re
-
-ON = os.environ.get("L2C_CALLEEBODY", "1") == "1"
 
 _SIMPLE = {"int", "unsigned int", "bool", "unsigned char", "char", "short", "unsigned short", "float", "double", "void"}
 _AN = {}
@@ -54,11 +50,17 @@ def declared(text):
     return out
 
 
-def analyzer(path):
+NEAR = 0x4000                      # (the functions of one object file stand together: what this one calls within that
+                                   #  distance has a body too, and its effects are followed)
+
+
+def analyzer(path, va):
     import calleesum
     if path not in _AN:
-        _AN[path] = calleesum.Analyzer(calleesum.Exe(path))
-    return _AN[path]
+        _AN[path] = calleesum.Exe(path)
+    if (path, va) not in _AN:
+        _AN[path, va] = calleesum.Analyzer(_AN[path], tu=(va - NEAR, va + NEAR))
+    return _AN[path, va]
 
 
 def summary(path, va, conv, nstack):
@@ -66,7 +68,7 @@ def summary(path, va, conv, nstack):
     loads through one?, the parameters it returns; None where the code could not be followed."""
     import calleesum
     try:
-        s = analyzer(path).summarize(va, conv, nstack)
+        s = analyzer(path, va).summarize(va, conv, nstack)
     except Exception:
         return None
     if s is None or s.bad_stack or not s.calls and s.pop is None:
@@ -77,6 +79,12 @@ def summary(path, va, conv, nstack):
         ps.append((rd, wr, bool(s.stored.get(i)), bool(s.passed.get(i))))
     return ps, any(c[3] == "unknown" for c in s.calls), bool(s.unk_wr), bool(s.unk_rd), sorted(s.returned), \
         sorted(s.gwr), sorted(s.grd)
+
+
+def slots(ty):
+    """The dwords an argument of this type takes on the stack."""
+    m = re.match(r"^il2c_bi_(\w+)$", ty)
+    return len(m.group(1)) if m else 2 if ty in ("double", "__int64") else 1
 
 
 def body(d, text, sm):
@@ -90,17 +98,19 @@ def body(d, text, sm):
     names = ["p%d" % k for k in range(len(args))]
     sig = ", ".join("%s %s" % (a, n) for a, n in zip(args, names))
     L, rd_ = [], False
-    who = (["this"] if this else []) + names
+    who = (["this"] if this else []) + [n for a, n in zip(args, names) for n in (
+        [n] if slots(a) == 1 and not a.startswith("il2c_bi") else ["%s.m%d" % (n, j) for j in range(slots(a))] if a != "double" else [n, None])]
+    kinds = [a if not a.startswith("il2c_bi") else "int" for a in args for _j in range(slots(a))]
     for i, (rd, wr, kept, passed) in enumerate(ps):
         if i >= len(who):
             return None
-        if i >= this and args[i - this] not in ("int", "unsigned int"):
-            if rd == "yes" or wr == "yes" or kept or passed:
-                if args[i - this] in _SIMPLE:
-                    continue
-                return None
+        if i >= this and kinds[i - this] not in ("int", "unsigned int", "void*") and not kinds[i - this].startswith("const "):
             continue
         e = who[i]
+        if i >= this and kinds[i - this].startswith("const "):
+            L.append("v += *(const char*)&%s;" % e)        # (a temporary bound to a const reference: only read)
+            rd_ = True
+            continue
         if "unknown" in (rd, wr):
             rd = wr = "yes"
         if rd == "yes":
@@ -142,7 +152,7 @@ def bodies(text, path, want=None):
                 continue
             d = d[:4] + (["unsigned int"] * len(cs[0]),)
         conv = "thiscall" if d[0] == "member" else d[3].strip("_")
-        n = len(d[4]) - (2 if conv == "fastcall" else 0)
+        n = sum(slots(t) for t in d[4]) - (2 if conv == "fastcall" else 0)
         sm = summary(path, va, conv, max(n, 0))
         b = sm and body(d, text, sm)
         if not b:
