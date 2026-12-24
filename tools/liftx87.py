@@ -52,6 +52,7 @@ __declspec(naked) int h_int(int) { __asm { mov eax, [esp+4]
 """
 DECL = """
 #include <math.h>
+#include <malloc.h>
 extern "C" { double h_dbl(float *); float h_half(float); float h_mix(float, double); float __stdcall h_std(float, int);
 void h_put(float *, float, int); int h_int(int); }
 __declspec(noinline) int n_int(int *q, int v) { q[12] = v; return v * 5 + 1; }
@@ -173,6 +174,15 @@ def build_cases():
     cl("exp and log", "p[8] = (float)(exp((double)p[0] * 0.25) * log(fabs(p[1]) + 1.0));")
     cl("atan2, fmod", "p[8] = (float)atan2(p[0], p[1] + 20.0f); p[9] = (float)fmod((double)p[2], 1.5);")
     cl("sin, cos", "p[8] = sinf(p[0]) * cosf(p[0]) + p[1];")
+    cl("float to int, out of an int's range", "((int *)p)[8] = (int)(p[0] * 1e8f); ((int *)p)[9] = (int)(p[1] * 1e10f);")
+    cl("asin and acos", "float x = p[0] / (fabsf(p[0]) + 1); p[8] = (float)asin(x) - p[1]; p[9] = (float)acos((double)x);")
+    cl("exp of a product, pow of the same two", "p[8] = (float)exp((double)p[0] * p[1] * 0.01); p[9] = (float)pow(fabs(p[0]) + 1.0, p[1] * 0.125);")
+    # other helpers of the runtime library a function may call, and what it leaves in registers no C++ function does
+    cl("unsigned __int64, quotient and remainder", "unsigned __int64 x = (unsigned __int64)(unsigned)a << 24 | (unsigned)b, "
+       "y = ((unsigned *)p)[0] | 1; ((unsigned __int64 *)p)[4] = x / y; ((unsigned __int64 *)p)[5] = x % y;")
+    cl("_alloca", "int *q = (int *)_alloca((a & 63) + 16); q[0] = b; q[1] = a; h_put(p + 8, p[0], h_int(q[0] ^ q[1])); ((int *)p)[10] = q[1] - q[0];")
+    cl("_alloca, a block for floats", "float *q = (float *)_alloca(((a & 3) + 4) * 4); q[0] = p[0] * 2; q[1] = p[1]; q[(a & 3) + 2] = p[2]; "
+       "p[8] = (float)h_dbl(q); p[9] = q[(a & 3) + 2] * p[3];")
     # assembly: p in edx, a in eax, b in ecx
     asm("popped on one edge", "fld dword ptr [edx]|fcom dword ptr [edx+4]|fnstsw ax|test ah, 41h|jne L|fstp dword ptr [edx+32]|ret|"
         "L:|fstp st(0)|mov dword ptr [edx+36], 1")
@@ -217,6 +227,10 @@ def build_cases():
         for j in ("je", "jne", "jp", "jnp"):
             asm("test ah, %s; %s" % (mask, j), "fld dword ptr [edx]|fcomp dword ptr [edx+4]|fnstsw ax|test ah, %s|%s L|"
                 "mov dword ptr [edx+32], 1|L:" % (mask, j))
+    asm("a mask in a register", "push ebx|mov ebx, 1|fld dword ptr [edx]|fcomp dword ptr [edx+4]|fnstsw ax|test bl, ah|jne L|mov [edx+32], ebx|L:|"
+        "fld dword ptr [edx+8]|fcomp dword ptr [edx+12]|fnstsw ax|test bl, ah|je M|mov [edx+36], ebx|M:|pop ebx")
+    asm("a NaN from a NaN and a value", "fld dword ptr [edx]|fsub st(0), st(0)|fdiv st(0), st(0)|fld st(0)|fadd dword ptr [edx+4]|fcom st(1)|fnstsw ax|"
+        "test ah, 44h|jp L|mov dword ptr [edx+36], 1|L:|fstp st(0)|fstp st(0)")
     asm("one status word, two tests", "fld dword ptr [edx]|fcomp dword ptr [edx+4]|fnstsw ax|test ah, 5|jp L|mov dword ptr [edx+32], 1|ret|L:|"
         "test ah, 41h|jne M|mov dword ptr [edx+32], 2|ret|M:|mov dword ptr [edx+32], 3")
     asm("two compares, their tests between", "fld dword ptr [edx]|fcom dword ptr [edx+4]|fnstsw ax|fcomp dword ptr [edx+8]|test ah, 41h|"
@@ -365,6 +379,9 @@ def main():
         d = os.path.abspath(a.keep or t)
         os.makedirs(d, exist_ok=True)
         if a.cpp:
+            # such an (int) is the CRT's _ftol in the original and cvttsd2si in the C++, which cl compiles with /arch:SSE2:
+            # two answers, and the language gives none
+            names = [k for k in names if "out of an int's range" not in k]
             R = lf.cpp(names, a.jobs, d, script=os.path.abspath(__file__), link=callees)
         else:
             os.environ.setdefault("ILCHECK_SEEDS", "60")

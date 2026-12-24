@@ -468,6 +468,7 @@ class Run:
                         q=abs(a)//abs(b)*(1 if (a<0)==(b<0) else -1); r=q if op=='OPDIV' else a-b*q
                     else:
                         c=b&(63 if sz==8 else 31)
+                        if sz==8 and op in('shl','shr','sar') and b&0xc0: c=128      # (_allshl, _aullshr, _allshr: all bits out from cl = 64 on)
                         r={'add':lambda:a+b,'sub':lambda:a-b,'and':lambda:a&b,'or':lambda:a|b,'xor':lambda:a^b,'shl':lambda:a<<c,'shr':lambda:u>>c,'sar':lambda:sx(a,n0)>>c,'OPMUL':lambda:a*b}[op]()
                 s.put(x['d'][0],r)
             elif op=='neg': v=s.src(x['s'][0],x); s.put(x['d'][0],-v)

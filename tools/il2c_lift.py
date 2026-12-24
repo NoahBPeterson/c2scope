@@ -6449,7 +6449,8 @@ def _unit(img, va, size, mask=None, flags=None, partial=None, od=None):
         if os.environ.get("L2C_ZEROBLOCK", "1") == "1":
             il = zero_blocks(il, lf)
     this = any(re.search(r"\b_this:", l) for l in il)
-    nargs = max([(o - 4) // 4 + 1 for o in lf.args_read] + [lf.ret_pop // 4])
+    nargs = max([(o - 4) // 4 + 1 for o in lf.args_read] + [lf.ret_pop // 4] +       # (the high half of the last one)
+                [int(x) // 4 + 1 for l in il for x in re.findall(r"\b_a(\d+):1008\b", l)])
     params = ["a%d" % (4 + 4 * k) for k in range(nargs)]
     if os.environ.get("L2C_I64PARAM", "1") == "1":
         # a parameter read as 8 bytes (`_a8:1008`: an __int64 compared / divided, Spore 011ecfa0) is one

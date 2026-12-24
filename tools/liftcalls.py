@@ -44,8 +44,11 @@ KNOWN = {                                             # name -> why it does not 
 }
 KNOWN.update({k: "a jump through a pointer: only the function's own callers show how many arguments go along" for k in (
     "a function pointer tail called", "virtual tail call, 1", "virtual tail call, 2", "virtual tail call, 3")})
-KNOWN["call; ret with a float result"] = "`jmp f` of an f that returns a float: st0 is not seen to be the result"
+KNOWN["o->get()->m(x): x pushed before the virtual get()"] = "`o->get(x)->m()` is the same code: only the methods themselves tell"
+KNOWN["a vector passed in xmm0"] = "refused: vector arguments are not supported"
+KNOWN["a conditional jump out of the function"] = "refused on purpose: the function list has cut one function in two"
 KNOWN_CPP = {k + " / " + r: KNOWN[k] for k in ("result xmm0 (a private convention)", "second result in ecx") for r in "ce"}
+KNOWN_CPP["a vector passed in xmm0 / c"] = KNOWN["a vector passed in xmm0"]
 OWN = "registers no convention of C++ passes (the unit has a stand-in for the call, or a local for the register)"
 _G = [""]
 IN, UP = "push esi|mov esi, [esp+8]", "pop esi|ret"
@@ -469,7 +472,59 @@ def varargs():
          "fld qword ptr [esp+8]|fiadd dword ptr [esp+4]|fisub dword ptr [esp+16]|ret")
 
 
-for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs):
+def seen():
+    """shapes the lifter once read wrong in programs, each written small"""
+    _G[0] = "shapes seen in programs"
+    P = lambda n: "mov eax, %s|push eax|" % INT(n)
+    R = "mov %s, eax" % RES()
+    T = "mov eax, %s|test eax, eax|" % INT(3)
+    TH = "mov ecx, %s|" % OBJ
+    one, two = "mov eax, [esp+4]|lea eax, [eax+eax*4+3]|ret", "mov eax, [esp+4]|lea eax, [eax+eax*2]|add eax, [esp+8]|ret"
+    # registers
+    case("a filler lea ecx, [ecx] reads nothing", P(0) + "call @e|add esp, 4|" + R, "lea ecx, [ecx]|mov eax, [esp+4]|mov ecx, 3|L1:|lea eax, [eax+eax*2]|dec ecx|jne L1|ret")
+    case("push ecx makes room for a float", "fld dword ptr %s|push ecx|fstp dword ptr [esp]|call @e|add esp, 4|fstp dword ptr %s" % (FLT(0), RES()),
+         "push ecx|fld dword ptr [esp+8]|fstp dword ptr [esp]|call @f|add esp, 4|ret", "fld dword ptr [esp+4]|fadd st(0), st(0)|ret")
+    case("three registers of its own", "push ebx|mov eax, %s|mov ebx, %s|push esi|mov esi, %s|call @e|pop esi|pop ebx|" % (INT(0), INT(1), INT(2)) + R, "add eax, esi|add eax, ebx|ret")
+    case("a callee that saves every register it uses", P(0) + "call @e|add esp, 4", "push eax|push ebx|push edx|mov eax, [esp+16]|mov edx, 3|mov ebx, eax|imul ebx, edx|mov dword ptr @g, ebx|pop edx|pop ebx|pop eax|ret")
+    case("eax lives over a call that never writes it", "mov eax, %s|call @e|" % INT(0) + R, "mov dword ptr @g, 5|ret")
+    # aligned frames
+    case("this in ebp, the frame aligned", P(0) + TH + "call @e|" + R, "push ebp|mov ebp, esp|and esp, -8|sub esp, 8|mov eax, [ebp+8]|push ebp|mov ebp, ecx|mov [esp+4], eax|"
+         "mov eax, [ebp+4]|sub eax, [esp+4]|pop ebp|mov esp, ebp|pop ebp|ret 4")
+    case("the frame aligned to 16, ebx its arguments", P(1) + P(0) + "call @e|" + R, "push ebx|mov ebx, esp|sub esp, 8|and esp, -16|add esp, 4|push ebp|mov ebp, [ebx+4]|mov [esp+4], ebp|"
+         "mov ebp, esp|sub esp, 24|mov eax, [ebx+8]|mov [ebp-4], eax|mov eax, [ebx+12]|sub eax, [ebp-4]|mov esp, ebp|pop ebp|mov esp, ebx|pop ebx|ret 8")
+    # which call a push belongs to
+    four = "mov eax, [esp+4]|lea eax, [eax+eax*2]|add eax, [esp+8]|lea eax, [eax+eax*2]|add eax, [esp+12]|lea eax, [eax+eax*2]|add eax, [esp+16]|ret 16"
+    case("four arguments pushed in both arms, others each", T + "je L1|" + P(4) + P(5) + "push 9|" + P(6) + "jmp L2|L1:|push 0|" + P(7) + P(8) + "push 2|L2:|call @e|" + R, four)
+    case("room for a float made in both arms", T + "je L1|fld dword ptr %s|push ecx|fstp dword ptr [esp]|jmp L2|L1:|fld dword ptr %s|push ecx|fstp dword ptr [esp]|L2:|call @e|add esp, 4|"
+         "fstp dword ptr %s" % (FLT(0), FLT(1), RES()), "fld dword ptr [esp+4]|fadd st(0), st(0)|ret")
+    case("o->get()->m(x): x pushed before the virtual get()", "fld dword ptr %s|push ecx|fstp dword ptr [esp]|mov ecx, %s|mov eax, [ecx]|call dword ptr [eax]|mov edx, [eax]|mov ecx, eax|"
+         "call dword ptr [edx+4]|fstp dword ptr %s" % (FLT(0), OBJ, RES()), "mov eax, ecx|ret", "fld dword ptr [esp+4]|fadd st(0), st(0)|ret 4")
+    case("two calls through a pointer, one add esp", "push edi|" + P(0) + "call dword ptr @pe|mov edi, eax|" + P(1) + "call dword ptr @pe|sub edi, eax|add esp, 8|mov %s, edi|pop edi" % RES(), one)
+    case("a float read before a call that changes it", "fld dword ptr %s|push esi|call @e|add esp, 4|fstp dword ptr %s" % (FLT(0), RES()), "mov eax, [esp+4]|mov dword ptr [eax+64], 3f800000h|ret")
+    case("an int result under a live float", "fld dword ptr %s|" % FLT(0) + P(0) + "call @e|add esp, 4|mov %s, eax|fstp dword ptr %s" % (RES(1), RES()), one)
+    case("an int result divided, then loaded as a float", P(0) + "call @e|add esp, 4|cdq|mov ecx, 7|idiv ecx|push edx|fild dword ptr [esp]|add esp, 4|fstp dword ptr %s" % RES(), one)
+    case("a float result through two jumps", P(0) + "call @e|add esp, 4|fstp dword ptr %s" % RES(), "mov eax, [esp+4]|test eax, eax|jne L1|jmp @f|L1:|jmp @f", "fild dword ptr [esp+4]|ret")
+    # flags
+    case("two float compares share a jump", T + "movss xmm0, dword ptr %s|je L1|comiss xmm0, dword ptr %s|jmp L2|L1:|comiss xmm0, dword ptr %s|L2:|jbe L3|" % (FLT(0), FLT(1), FLT(2)) +
+         P(0) + "call @e|add esp, 4|" + R + "|L3:", one)
+    case("a 64-bit and compared with zero", P(3) + P(2) + P(1) + P(0) + "call @e|add esp, 16|" + R, "mov eax, [esp+4]|and eax, [esp+12]|mov ecx, [esp+8]|and ecx, [esp+16]|jne L1|test eax, eax|jne L1|"
+         "xor eax, eax|ret|L1:|mov eax, 1|ret")
+    case("a memcmp and a compare share a jump", P(3) + "lea ecx, %s|push ecx|call @e|add esp, 8|" % INT(0) + R, "push esi|push edi|mov edx, [esp+12]|test dword ptr [esp+16], 1|jne L1|mov ecx, 8|mov esi, edx|"
+         "lea edi, [edx+4]|repe cmpsb|jmp L2|L1:|mov ecx, [edx+4]|cmp [edx+8], ecx|L2:|je L3|mov eax, 1|jmp L4|L3:|mov eax, 2|L4:|pop edi|pop esi|ret")
+    case("push 100; cdq; pop ebx between push ebx and pop ebx", P(0) + "call @e|add esp, 4|" + R, "mov eax, [esp+4]|push ebx|push 100|cdq|pop ebx|idiv ebx|mov eax, edx|pop ebx|ret")
+    shl = "cmp cl, 64|jae L1|cmp cl, 32|jae L2|shld edx, eax, cl|shl eax, cl|ret|L2:|mov edx, eax|xor eax, eax|and cl, 31|shl edx, cl|ret|L1:|xor eax, eax|xor edx, edx|ret"
+    case("a computed int shifted left as 64 bits", "mov ecx, %s|lea eax, [ecx+1]|mov ecx, %s|cdq|call @e|" % (INT(0), INT(1)) + R + "|mov %s, edx" % RES(1), shl)
+    case("an int of two paths shifted left as 64 bits", T + "mov eax, %s|je L1|mov eax, %s|L1:|mov ecx, %s|xor edx, edx|call @e|" % (INT(0), INT(2), INT(1)) + R + "|mov %s, edx" % RES(1), shl)
+    case("cdq for a callee that reads edx itself", "mov ecx, %s|lea eax, [ecx+1]|mov ecx, 5|cdq|call @e|" % INT(0) + R, "imul eax, ecx|xor eax, edx|ret")
+    # what is not code, or not the whole function
+    case("data that reads as pushes between a jump and a loop", P(0) + "call @e|add esp, 4|" + R, "mov ecx, [esp+4]|and ecx, 7|xor eax, eax|jmp L1|_emit 57h|_emit 4Ch|_emit 50h|_emit 50h|L1:|"
+         "add eax, ecx|dec ecx|jns L1|ret")
+    case("data that does not decode between a jump and a loop", P(0) + "call @e|add esp, 4|" + R, "mov ecx, [esp+4]|and ecx, 7|xor eax, eax|jmp L1|_emit 0FFh|_emit 0FFh|_emit 0|L1:|add eax, ecx|dec ecx|jns L1|ret")
+    case("a conditional jump out of the function", P(0) + "call @e|add esp, 4|" + R, "mov eax, [esp+4]|test eax, eax|jne @f|mov eax, 5|ret", "mov eax, [esp+4]|xor eax, 5|ret")
+    case("a vector passed in xmm0", "movups xmm0, [esi]|call @e|movss dword ptr %s, xmm0" % RES(), "addps xmm0, xmm0|movups xmm1, [esp-32]|xorps xmm1, xmm1|addps xmm0, xmm1|ret")
+
+
+for _f in (convs, results, custom, areas, indirect, thunks, joins, forwards, varargs, seen):
     _f()
 
 
