@@ -227,8 +227,11 @@ def pairs(text):
                 elif s:
                     sets.setdefault(s.group(1), (k, s.group(2)))
                 k -= 1
-            if not put or sorted(put) != list(range(len(put))) or len(put) < 2 or len(put) > 8:
+            wide = put and sorted(put) == [0, 2, 3]            # (an 8-byte value stands at 8)
+            if not put or not wide and sorted(put) != list(range(len(put))) or len(put) < 2 or len(put) > 8:
                 continue
+            if wide:
+                put = {0: put[0], 1: put[2], 2: put[3]}
             drop, val = set(), {}
             for j, (k, ty, e) in put.items():
                 drop.add(k)
@@ -242,11 +245,15 @@ def pairs(text):
             key = 0
             while key < n and ld[key] and ld[key][0] == ld[0][0] and ld[key][1] == ld[0][1] + 4 * key and val[key][0] == "int":
                 key += 1
-            if not key or key == n or any(val[j][1] != "0" for j in range(key, n)):
+            if not key or key == n or any(val[j][1] not in ("0", "(float)0") for j in range(key, n)):
                 continue
             tys = [val[j][0] for j in range(key, n)]
-            if len({val[j][2] or -j for j in range(key, n)}) < n - key:
-                continue                               # (one register for all: no object was copied)
+            regs = {val[j][2] or -j for j in range(key, n)}
+            if 1 < len(regs) < n - key or wide and tys != ["int", "int"]:
+                continue
+            if len(regs) == 1 and n - key > 1 and key > 1:
+                continue                               # (a key of two words and one register: no object was copied)
+            plain = len(regs) == 1 and n - key > 1     # (one register for all words: a type without a constructor)
             if "unsigned char" in tys:
                 continue
             for x in {val[j][2] for j in range(n)} - {None}:           # (their temporaries, where nothing else reads them)
@@ -261,13 +268,16 @@ def pairs(text):
             if nk > 1:
                 types[K] = "struct %s { int %s; };" % (K, ", ".join("m%d" % j for j in range(nk)))
             cty = {"int": "int", "float": "float", "unsigned char": "bool"}
-            if nv == 1:
+            if wide:
+                V, made, pt = "unsigned __int64", "0", "il2c_prq"
+            elif nv == 1:
                 V, made = cty[tys[0]], {"int": "0", "float": "0.0f", "unsigned char": "false"}[tys[0]]
             else:
-                V = "il2c_mv" + code
+                V = ("il2c_mz" if plain else "il2c_mv") + code
+                pt += "z" if plain else ""
                 made = V + "()"
-                types[V] = "struct %s { %s %s() : %s {} };" % (V, " ".join("%s m%d;" % (cty[t], j) for j, t in enumerate(tys)), V, ", ".join(
-                    "m%d(0)" % j for j in range(nv)))
+                types[V] = "struct %s { %s%s };" % (V, " ".join("%s m%d;" % (cty[t], j) for j, t in enumerate(tys)), "" if plain else
+                                                    " %s() : %s {}" % (V, ", ".join("m%d(0)" % j for j in range(nv))))
             types[pt] = "struct %s { %s first; %s second; %s(const %s& k, const %s& v) : first(k), second(v) {} };" % (pt, K, V, pt, K, V)
             p, off = ld[0]
             src = "*(%s*)((char*)(%s)%s)" % (K, p, " + %d" % off if off else "")
