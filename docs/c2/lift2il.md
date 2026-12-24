@@ -553,6 +553,27 @@ call named (2 / 1), every constant start value moved above the loads (1 / 3), th
 4), inlined members' fields addressed off the outer object by displacement (0 / 4). Naming a constant or moving its
 definition never changed the bytes.
 
+### Loops turned back (`tools/loopturn.py`, 2026-12-24)
+
+For a loop with several ways out, c2 sends the guard's jump and the bottom test's jump on separately, each as far as it can,
+so the lift shows the two copies of one test with ends that look different. `loopturn.first` (`L2C_LOOPTURN=0` turns it off)
+follows both ways from the point where the test is known to be false, skipping tests whose answer is then known. If both do
+the same up to the next return, the loop is a `while` again. It keeps the text when a statement between guard and loop
+starts a stepped pointer by arithmetic: that is c2's own strength reduction, and moving it ahead of the guard costs matches.
+
+A count that is read just ahead of a `while (i < n)` and used nowhere else is read in the test. An end compared with `!=`
+stays where it is: a search over `first, last` has it in a parameter.
+
+The stage runs on the finished first version and never on a library algorithm: `libforms.py` recognises its algorithms by
+the unturned loops, and running ahead of it lost four hash insertions.
+
+### Loops that return (`tools/loopcall.py`, 2026-12-24)
+
+A search or an allocation loop inside an inlined function returns from the middle of the loop. After inlining there is no
+return, only jumps to what follows the call with the result in one variable. Written with `break`, c2 places the ways out
+elsewhere. Where the ways out of a loop have code of their own and give exactly one live variable its value, the loop is
+written as a `static __forceinline` function with returns (`L2C_LOOPCALL=0` turns it off).
+
 ### Loops with two ways out, picks and early returns (`tools/flowform.py`, 2026-12-24)
 
 The first C++ is goto-free, but a loop that c2 rotated keeps its guard and its bottom test apart when it has a second way

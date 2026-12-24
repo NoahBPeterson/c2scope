@@ -1020,7 +1020,7 @@ def emitter_state():
     """(commit of the last change to the lifters, True when they have uncommitted edits): a run of a half-edited emitter
     is not comparable with anything (2026-11-25: band1c measured a rule that was reverted before its commit)."""
     files = ["tools/nearmiss.py", "tools/w8_emit.py", "tools/lift2il.py", "tools/il2c_lift.py", "tools/il2c_od.py", "tools/il2c.py", "tools/w8_diff.py",
-             "tools/w8_score.py", "tools/degoto.py", "tools/branchform.py", "tools/srcflow.py", "tools/rejoin.py", "tools/loopform.py", "tools/refptr.py", "tools/vtstores.py", "tools/iterparam.py", "tools/grouped.py", "tools/argobj.py",
+             "tools/w8_score.py", "tools/degoto.py", "tools/branchform.py", "tools/srcflow.py", "tools/rejoin.py", "tools/loopform.py", "tools/loopturn.py", "tools/loopcall.py", "tools/refptr.py", "tools/vtstores.py", "tools/iterparam.py", "tools/grouped.py", "tools/argobj.py",
              "tools/objforms.py", "tools/exprform.py", "tools/stmtorder.py", "tools/keptfold.py",
              "tools/structfix.py", "tools/argref.py", "tools/second.py", "tools/regfix2.py", "tools/schedfix2.py",
              "tools/firstpick.py", "tools/structfix2.py", "tools/regcallee.py", "tools/nullout.py", "tools/c89.py",
@@ -1035,7 +1035,7 @@ def emitter_state():
 
 
 LIFTER_FILES = ["nearmiss.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c_od.py", "il2c.py", "w8_diff.py", "w8_score.py", "lift.py",
-                "degoto.py", "branchform.py", "srcflow.py", "rejoin.py", "loopform.py", "refptr.py", "vtstores.py", "iterparam.py", "grouped.py", "argobj.py", "objforms.py", "exprform.py",
+                "degoto.py", "branchform.py", "srcflow.py", "rejoin.py", "loopform.py", "loopturn.py", "loopcall.py", "refptr.py", "vtstores.py", "iterparam.py", "grouped.py", "argobj.py", "objforms.py", "exprform.py",
                 "stmtorder.py", "keptfold.py", "structfix.py", "argref.py", "second.py", "regfix2.py", "nullout.py",
                 "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py", "c89.py", "grown.py", "eh_scopes.py",
                 "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py", "callregs.py",

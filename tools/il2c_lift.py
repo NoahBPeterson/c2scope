@@ -4613,6 +4613,17 @@ def _settled(vs, text, lf, va, size, flags):
         x = valform.apply(vs[0][1], lf, flags, _compiles)          # the first version, the one without it next
         if x != vs[0][1]:
             vs = [(vs[0][0] + "+vf", x)] + [v for v in vs if v[1] != x]
+    if not asc_ and not (flags and "/Od" in flags.split()) and not whole and size <= 4500:
+        import loopturn, loopcall                # loops with several ways out (loopturn.py), searches as inline functions
+        for n_, f_ in (("+turn", loopturn.first), ("+call", loopcall.calls)):
+            try:
+                x = f_(vs[0][1])
+            except Exception:
+                if os.environ.get("L2C_RULERR"):
+                    raise
+                x = None
+            if x and x != vs[0][1] and _compiles(x):
+                vs = [(vs[0][0] + n_, x)] + [v for v in vs if v[1] != x]
     if objforms.ON and not FIRST[0] and "*)" in vs[0][1] and "il2c_so" in vs[0][1]:
         x = objforms.as_fields(vs[0][1])          # (a copy the source may have written member by member)
         if x not in {t_ for _n, t_ in vs}:
