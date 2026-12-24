@@ -599,7 +599,7 @@ def empties(text, path):
         sm = calleebody.summary(path, va, conv, n) if conv != "fastcall" else None
         if not sm or len(sm[0]) < n + this:
             continue
-        drop, ty = set(), "const il2c_et&"
+        drop, ty, was, done = set(), "const il2c_et&", text, 0
         for i, q in held.items():
             p = this + sum(calleebody.slots(t) for t in tys[:i])
             if sm[0][p] != ("no", "no", False, False) or (p - this) in sm[4] or p in sm[4]:
@@ -609,8 +609,10 @@ def empties(text, path):
                 continue
             text = new
             args[i] = "il2c_et()"
+            done += 1
             drop |= {q} if q is not None else set()
-        if "il2c_et()" not in args:
+        if done < 3:                                    # (one or two: as often an object of which the callee happens to
+            text = was                                  #  look at nothing)
             continue
         L = text.split("\n")
         L[k] = L[k][:a] + ", ".join(args) + L[k][b:]
@@ -622,7 +624,7 @@ def empties(text, path):
 
 _PUT = re.compile(r"^( +)(?:\(\*\((int|float)\*\)&(v_l\d+)\[(\d+)\]\)|\*\((int|float)\*\)&(v_l\d+)\[(\d+)\]|"
                   r"\*\((int|float)\*\)\(\(char\*\)\((.+?)\)(?: \+ (\d+))?\)) = (.*);$")
-_TAKE = re.compile(r"^( +)(t\d+) = (?:\(int\)|\(float\))?\(*\*\((?:int|float)\*\)&(v_l\d+)\[(\d+)\]\)*;$")
+_TAKE = re.compile(r"^( +)(t\d+) = (?:\(int\)|\(float\))?\(*\*\((?:int|float)\*\)&(v_l\d+)(?:\[(\d+)\])?\)*;$")
 
 
 @textmemo.memo
@@ -646,7 +648,7 @@ def copied(text):
         for q in range(k, e):
             m = _TAKE.match(L[q])
             if m:
-                take[m.group(2)] = (m.group(3), int(m.group(4)), q)
+                take[m.group(2)] = (m.group(3), int(m.group(4) or 0), q)
                 continue
             m = _PUT.match(L[q])
             if not m:
