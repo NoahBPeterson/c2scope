@@ -36,6 +36,18 @@ CHUNK_S = 4.0                              # .. and about this many seconds of c
 LINE_MAX = 24000                           # a Windows command line holds 32,767 characters
 
 
+def now():
+    """The clock the searches' budgets count in: this process's own seconds of CPU with its compiles', so that a busy machine
+    tries as many versions as an idle one. Where a child's time is not to be had (Windows; macOS counts little of what runs
+    under Rosetta) or with L2C_CLOCK=wall: the time of day."""
+    if CPU_CLOCK:
+        return sum(os.times()[:4])
+    return time.time()
+
+
+CPU_CLOCK = sys.platform.startswith("linux") and os.environ.get("L2C_CLOCK", "cpu") != "wall"
+
+
 def limit():
     try:
         return max(1, int(os.environ.get("CLBATCH", "60")))
@@ -129,7 +141,7 @@ def _run(jobs, flags, timeout):
 
 def compile_many(tasks, until=None, batch=None):
     """w8_score.compile_one for many: tasks [(src, flags, tag)] -> [(object or None, cl's output)] in that order. Files with
-    the same flags share cl processes of up to `batch` files. until (time.time()): nothing new starts after it; the entry of
+    the same flags share cl processes of up to `batch` files. until (now()): nothing new starts after it; the entry of
     a file not compiled by then is None."""
     import ccache, w8_score
     batch = min(limit(), batch or limit())
@@ -140,7 +152,7 @@ def compile_many(tasks, until=None, batch=None):
             res[k] = hit
         else:
             groups.setdefault(t[1], []).append((k, os.path.abspath(t[0]), obj, key))
-    late = lambda: until is not None and time.time() > until
+    late = lambda: until is not None and now() > until
     for flags, todo in groups.items():
         fl = flags.split()
         alone = []
@@ -199,7 +211,7 @@ class Texts:
             with open(p, "w") as f:
                 f.write(t + "\n")
             tasks.append((p, self.flags, tag))
-        t0 = time.time()
+        t0 = now()
         try:
             for t, r in zip(todo, compile_many(tasks, until)):
                 if r is not None:
@@ -209,7 +221,7 @@ class Texts:
                 os.remove(p)
         self.compiled += len(todo)
         self.runs += 1
-        self.each = max(0.002, (time.time() - t0) / len(todo))
+        self.each = max(0.002, (now() - t0) / len(todo))
 
     def has(self, text):
         """Compiled already: costs nothing more than its scoring."""
@@ -220,15 +232,15 @@ class Texts:
             self.fetch([text])
         return self.got.pop(text)
 
-    def ahead(self, items, until=None, seen=(), most=None):
+    def ahead(self, items, until=None, seen=(), most=None, steps=STEPS):
         """items: tuples whose last member is a text. seen: stripped texts the search will skip. most(): how many more
-        versions the search may ask for."""
+        versions the search may ask for. steps: how many at a time."""
         items = iter(items)
         if not self.share:
             yield from items
             return
-        for step in itertools.chain(STEPS, itertools.repeat(STEPS[-1])):
-            left = CHUNK_S if until is None else min(CHUNK_S, until - time.time())
+        for step in itertools.chain(steps, itertools.repeat(steps[-1])):
+            left = CHUNK_S if until is None else min(CHUNK_S, until - now())
             n = min(step, limit(), max(1, int(left / self.each)))
             if most is not None:
                 n = min(n, max(1, most()))

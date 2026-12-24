@@ -424,7 +424,7 @@ def _lift_row(r):
 
 
 _BUILD = {}
-VARIANT_BUDGET = float(os.environ.get("L2C_VARIANT_BUDGET", "60"))   # seconds of variants per row
+VARIANT_BUDGET = float(os.environ.get("L2C_VARIANT_BUDGET", "60"))   # seconds (clbatch.now) of variants per row
 
 
 def _first_only():
@@ -460,6 +460,26 @@ def _build_row(w):
         return w[0]["va"], dict(status="EMIT-ERROR", err="scoring: %s: %s" % (type(e).__name__, str(e)[:100])), None
 
 
+def _vlog(r, text, sc, obj):
+    """L2C_VLOG=DIR: every version compiled, with its code and score, a line each in DIR/VA.jsonl (what the search saw,
+    and when: for measuring the search)."""
+    d = os.environ.get("L2C_VLOG")
+    if not d:
+        return
+    import w8_diff
+    x = dict(t=round(time.time(), 2), cpu=round(sum(os.times()[:4]), 2), text=text)
+    if obj:
+        x.update(status=sc["status"], ins=sc.get("ins"), bdiff=sc.get("bdiff"))
+        try:
+            mine, rels = w8_diff.ours_bytes(obj, int(r["va"], 16))[:2]
+            x.update(code=bytes(mine).hex(), rels=list(rels))
+        except RuntimeError:
+            pass
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, r["va"] + ".jsonl"), "a") as f:
+        f.write(json.dumps(x) + "\n")
+
+
 class _Versions:
     """A row's versions, compiled in groups ahead of the loops that ask for them (clbatch.Texts) and scored: v(text) ->
     lbench's score or None. The objects are removed once scored (the compile cache has them)."""
@@ -472,15 +492,38 @@ class _Versions:
         self.texts = clbatch.Texts(p[:-4], fl, lambda t: "lb%d_%s" % (os.getpid(), hashlib.md5(
             (name + r["va"] + fl + r["c2"] + t).encode()).hexdigest()[:12]))
         self.has, self.ahead, self.close = self.texts.has, self.texts.ahead, self.texts.close
+        self.codes, self.listing = {}, None        # (each version's code: regionjoin)
+
+    def _keep(self, text, obj):
+        import w8_diff
+        try:
+            mine, rels = w8_diff.ours_bytes(obj, int(self.row["va"], 16))[:2]
+            self.codes[text] = (bytes(mine).rstrip(b"\xcc"), tuple(rels))
+        except RuntimeError:
+            pass
+
+    def look(self, text):
+        """regionjoin.Listing.wrong of a version compiled here, or None."""
+        if text not in self.codes:
+            return None
+        if self.listing is None:
+            import regionjoin
+            va, size = int(self.row["va"], 16), self.row["size"]
+            self.listing = regionjoin.Listing(bytes(self.img.bytes_at(va, size)), va, corpusmod.unpack(self.row["mask"]))
+        return self.listing.wrong(*self.codes[text])
 
     def build(self, text):
         """(score or None, cl's output)"""
         import clbatch
         obj, log = self.texts.build(text)
         if not obj:
+            _vlog(self.row, text, None, None)
             return None, log
         try:
-            return score(obj, self.row, self.img), log
+            sc = score(obj, self.row, self.img)
+            self._keep(text, obj)
+            _vlog(self.row, text, sc, obj)
+            return sc, log
         finally:
             clbatch.drop(obj)
 
@@ -500,7 +543,7 @@ def _build_row2(w, vers):
     """Compile and score one lifted row: (va, result, the text kept when it is a variant's, else None). A lift with
     variants (goto-free rewrites, alternative readings: lift2il.md "No goto") is compiled in their order until one
     matches, else the closest is kept; a lift with gotos and no match is UNSUPPORTED unless L2C_ALLOWGOTO=1."""
-    import w8_score
+    import clbatch, regionjoin, w8_score
     r, (p, fl, tag), gv, name = w
     img = _BUILD["img"]
     obj, log = w8_score.compile_one((p, fl, tag))
@@ -510,6 +553,9 @@ def _build_row2(w, vers):
         first = dict(status="CL-ERROR", err=err[:160])
     else:
         first = score(obj, r, img)
+        _vlog(r, gv[1][0][1] if gv else "", first, obj)
+        if gv:
+            vers._keep(gv[1][0][1], obj)
         os.remove(obj)
     if gv is None:
         if os.environ.get("L2C_MATRIX") == "1":
@@ -520,17 +566,26 @@ def _build_row2(w, vers):
     if os.environ.get("L2C_MATRIX") == "1":
         _matrix(w, first, vs)
     tried = [(first, vs[0][0], vs[0][1])] if first.get("status") == "DIFF" else []
-    ntried, t0, clerr = 1, time.time(), []
+    ntried, t0, c0, clerr = 1, time.time(), clbatch.now(), []
     if obj is None:
         clerr.append([vs[0][0], first["err"][-140:]])
     early = float(os.environ.get("L2C_EARLY_INS", "0"))   # first form this far off (% of instructions aligned): stop
     if os.environ.get("L2C_MATRIX") != "1" and first.get("status") != "MATCH" and not _first_only() and \
             not (first.get("status") == "DIFF" and (first.get("ins") or 0) < early):
-        for vname, text in vers.ahead(_ranked(vs[1:]), t0 + VARIANT_BUDGET):
-            if time.time() - t0 > VARIANT_BUDGET and not vers.has(text):
+        import vorder                             # the versions in the order of what they are worth on this function
+        order = vorder.Order(vs[1:]) if vorder.on() and not os.environ.get("L2C_VARIANT_RANK") else None
+        if order and tried:
+            w_ = vers.look(vs[0][1])
+            order.tell(vs[0][0], w_ and w_[0], w_ and regionjoin.cost(w_))
+        for vname, text in vers.ahead(order.items() if order else _ranked(vs[1:]), c0 + VARIANT_BUDGET,
+                                      **({"steps": vorder.STEPS} if order else {})):
+            if clbatch.now() - c0 > VARIANT_BUDGET and not vers.has(text):
                 break                             # (0070aed0: 30 s a variant, each an internal error of cl's)
             sc, _log = vers.build(text)
             ntried += 1
+            if order:
+                w_ = vers.look(text)
+                order.tell(vname, w_ and w_[0], w_ and regionjoin.cost(w_))
             if sc is None:                        # (which forms cl refuses, and why: a rewrite's bug shows nowhere else)
                 clerr.append([vname, next((l.split(": ", 1)[-1].strip()[:140] for l in (_log or "").splitlines()
                                            if " error " in l), "cl failed")])
@@ -544,23 +599,11 @@ def _build_row2(w, vers):
                 break
     if best[0].get("status") != "MATCH" and tried and not _first_only() and float(os.environ.get("L2C_SECOND", "40")) > 0 and \
             "/Od" not in fl.split() and r["size"] <= 4000:
-        import second                             # the readings on the closest versions (second.py)
-        got, n2, extra = None, 0, None
-        if os.environ.get("L2C_REGFIX2", "1") == "1":
-            import regfix2                        # forms for a register or a slot that is another one, on the closest
-            va_ = int(r["va"], 16)
-            got, n2 = regfix2.closest(tried, va_, vers, img.bytes_at(va_, r["size"]))
-        if not got and os.environ.get("L2C_SCHED2", "1") == "1":
-            import schedfix2
-            ins = schedfix2.disasm(bytes(img.bytes_at(int(r["va"], 16), r["size"])), int(r["va"], 16))
-            extra = lambda t: schedfix2.forms(t, ins)
-        if not got:
-            got, n3, _pool = second.climb(tried, int(r["va"], 16), vers, float(os.environ.get("L2C_SECOND", "40")), extra=extra)
-            n2 += n3
+        got, n2 = _second(r, img, fl, tried, vers)
         ntried += n2
         if got:
             best = got
-    x = dict(best[0], goto=shapes, variant=best[1], nvariants=len(vs), ntried=ntried, vsecs=round(time.time() - t0, 1),
+    x = dict(best[0], goto=shapes, variant=best[1], nvariants=len(vs), ntried=ntried, vsecs=round(time.time() - t0, 1), vcpu=round(clbatch.now() - c0, 1),
              first_ins=first.get("ins"), first_bdiff=first.get("bdiff"))     # what early stopping / ordering is chosen from
     if clerr:
         x["clerr"] = clerr
@@ -569,6 +612,65 @@ def _build_row2(w, vers):
         x["status"] = "UNSUPPORTED"
         x["err"] = "goto (%s): no goto-free form matches" % ", ".join(sorted(set(shapes)))
     return r["va"], x, best[2]
+
+
+def _second(r, img, fl, tried, vers):
+    """The search after a function's versions, none of which matches: rewrites of the closest one at the instructions that
+    differ (nearmiss.py), what several versions have right joined in one text (regionjoin.py), the forms for a register or a
+    slot that is another one (regfix2.py) and the lifter's readings (second.py) on the closest versions, and the first two again
+    on what these gave. -> ((score, name, text) of a match or None, how many were compiled)"""
+    import regfix2, regionjoin, schedfix2, second
+    va, ntried = int(r["va"], 16), 0
+    data = bytes(img.bytes_at(va, r["size"]))
+    more = regionjoin.on()
+    budget = float(os.environ.get("L2C_SECOND", "40"))
+
+    def near(pool, n):
+        """nearmiss.improve from the closest versions of pool (regionjoin's), when they are near"""
+        import nearmiss
+        starts = regionjoin.closest(pool, 4, 8)
+        if not starts or regionjoin.cost(starts[0][0]) > regionjoin.NEAR:
+            return None, 0
+        t, sc, steps, k = nearmiss.improve(starts[0][1], va, r["size"], data, corpusmod.unpack(r["mask"]), vers.texts,
+                                           lambda o: score(o, r, img), n, starts=[x[1] for x in starts[1:]],
+                                           fast="/fp:fast" in fl)
+        if sc and sc["status"] == "MATCH":
+            return (sc, ">".join(["near"] + [x.split("@")[0] for x in steps]), t), k
+        if steps:                                  # closer: it takes part in what follows
+            vers(t)
+            w = vers.look(t)
+            if w:
+                pool.append((w, t))
+        return None, k
+
+    def both(tried, n, width=3):
+        nonlocal ntried
+        pool = [(w, t) for w, t in ((vers.look(t), t) for _s, _n, t in tried) if w]
+        got, k = near(pool, n)
+        ntried += k
+        if not got:
+            got, k, pool = regionjoin.join(tried, vers, vers.look, float(os.environ.get("L2C_JOIN_S", "15")), width=width,
+                                           pool=pool)
+            ntried += k
+        return got, pool
+    got = None
+    if more:
+        got, pool = both(tried, 60)
+        have = {t for _s, _n, t in tried}
+        tried = tried + [(vers(t), "join", t) for _w, t in regionjoin.closest(pool, 3, 0) if t not in have]
+    if not got and os.environ.get("L2C_REGFIX2", "1") == "1":
+        got, k = regfix2.closest(tried, va, vers, data)
+        ntried += k
+    if not got:
+        extra = None
+        if os.environ.get("L2C_SCHED2", "1") == "1":
+            ins = schedfix2.disasm(data, va)
+            extra = lambda t: schedfix2.forms(t, ins)
+        got, k, tried = second.climb(tried, va, vers, budget, extra=extra)
+        ntried += k
+    if not got and more:
+        got, _pool = both(tried, 150)
+    return got, ntried
 
 
 def _matrix(w, first, vs):
@@ -591,13 +693,14 @@ def _matrix(w, first, vs):
                 extra.append((n_ + ">" + how, x))
     out, seen, t0 = [[vs[0][0], first.get("status"), first.get("bdiff"), vs[0][1]]], {vs[0][1].strip(): 0}, time.time()
     vers = _Versions(w, img)
-    until = t0 + float(os.environ.get("L2C_MATRIX_S", "120"))
+    import clbatch
+    until = clbatch.now() + float(os.environ.get("L2C_MATRIX_S", "120"))
     for vname, text in vers.ahead(todo[1:] + extra, until, seen):
         if text.strip() in seen:
             k = seen[text.strip()]
             out.append([vname, "=", k, None])
             continue
-        if time.time() > until and not vers.has(text):
+        if clbatch.now() > until and not vers.has(text):
             out.append([vname, "LATE", None, None])
             continue
         seen[text.strip()] = len(out)
