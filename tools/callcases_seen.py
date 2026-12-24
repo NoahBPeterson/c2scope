@@ -23,6 +23,10 @@ def written(case):
     case("room for an object behind a call, built there by a constructor of /Od", P(0) + "call @f|add esp, 4|mov %s, eax|push ecx|mov ecx, esp|lea eax, %s|push eax|call @h|mov ecx, %s|call @e|" % (
          RES(1), RES(1), OBJ) + R, "mov eax, [esp+4]|xor eax, [ecx+4]|ret 4", "mov eax, [esp+4]|lea eax, [eax+eax*2]|ret",
          "push ebp|mov ebp, esp|push ecx|mov [ebp-4], ecx|mov eax, [ebp-4]|mov ecx, [ebp+8]|mov edx, [ecx]|mov [eax], edx|mov eax, [ebp-4]|mov esp, ebp|pop ebp|ret 4")
+    # whose room it is that a cdecl call used before
+    case("a callee whose last call through a pointer takes the room of a cdecl call", "sub esp, 16|" + P(1) + P(0) + "call @e|add esp, 8|" + R + "|add esp, 16",
+         "push ebx|push edi|mov ecx, [esp+12]|call dword ptr @pf|mov edi, eax|sub esp, 8|mov eax, [esp+24]|mov [esp], eax|call @f|mov [esp+4], edi|mov [esp], eax|"
+         "call dword ptr @ph|pop edi|pop ebx|ret", "mov eax, 9|ret", "mov eax, [esp+4]|lea eax, [eax+eax*2]|sub eax, [esp+8]|ret 8", passed=2)
     # registers
     case("a quotient in its dividend's register", P(0) + "call @e|add esp, 4|" + R, "mov eax, [esp+4]|and eax, 0ffffh|push esi|xor esi, esi|mov ecx, 10|L1:|cdq|idiv ecx|"
          "lea esi, [esi+edx]|test eax, eax|jne L1|mov eax, esi|pop esi|ret")

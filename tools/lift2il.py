@@ -2234,7 +2234,7 @@ class Lifter:
             elif m == "sub" and s.startswith("esp, ") or m in ("pop", "add") and (m == "pop" or s.startswith("esp, ")):
                 break
             q -= 1
-        need, seen, pushed, q = 0, set(), 0, n + 1
+        need, more, kept, seen, pushed, q = 0, 0, 0, set(), 0, n + 1       # more: the room a cdecl call left there, which a later
         while q is not None and q < len(ins) and q not in seen:
             seen.add(q)
             i = ins[q]
@@ -2243,13 +2243,14 @@ class Lifter:
                 esp -= 4
                 pushed += 4
             elif m == "pop":
-                esp += 4
-                pushed = 0
+                esp += 4                                      # unknown call may take too (`sub esp, 8; .. call ceil; ..;
+                pushed = kept = 0                             # fstp [esp]; call eax`: Spore 00806d10)
             elif m in ("add", "sub") and i.op_str.startswith("esp, "):
                 if i.operands[1].type != X.X86_OP_IMM:
                     return None
-                esp += i.operands[1].imm if m == "add" else -i.operands[1].imm
-                pushed = 0
+                N = i.operands[1].imm if m == "add" else -i.operands[1].imm
+                esp += N
+                kept, pushed = max(0, kept + pushed - N), 0
             elif m in ("leave", "and", "mov", "xchg", "lea") and (m == "leave" or i.op_str.startswith("esp, ")):
                 return None
             elif m == "call":
@@ -2257,12 +2258,20 @@ class Lifter:
                 p = self.callee_pop(t.imm & 0xFFFFFFFF) if t.type == X.X86_OP_IMM else None
                 if p is None:
                     need += pushed
+                    more += kept
                     p = 0
+                    kept = 0
+                elif p:
+                    kept = 0
+                else:
+                    kept += pushed
                 esp += p
                 pushed = 0
             elif m == "ret" or m == "jmp" and i.operands[0].type != X.X86_OP_IMM or \
                     m == "jmp" and idx.get(i.operands[0].imm & 0xFFFFFFFF) is None:
                 off = -esp - need                            # what is left for this one
+                if more and off - more >= 0:
+                    return 0 if off == more and not sure else None
                 return off if off % 4 == 0 and (off == 0 or sure <= off <= since) else None
             elif m == "jmp":
                 q = idx[i.operands[0].imm & 0xFFFFFFFF]
