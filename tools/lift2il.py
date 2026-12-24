@@ -795,6 +795,23 @@ class Lifter:
             return None
         return (j + 1, n)
 
+    def stack_probe(self, va):
+        """Is the function at va the stack probe (it ends in `xchg eax, esp`) or an _alloca_probe_8 / _16 that jumps to it?"""
+        for _ in range(2):
+            nxt = None
+            for i in self.img.insns(va, 80):
+                if i.mnemonic == "xchg" and set(i.op_str.split(", ")) == {"eax", "esp"}:
+                    return True
+                if i.mnemonic in ("ret", "call", "int3"):
+                    break
+                if i.mnemonic == "jmp":
+                    nxt = i.operands[0].imm & 0xFFFFFFFF if i.operands[0].type == X.X86_OP_IMM else None
+                    break
+            if nxt is None:
+                return False
+            va = nxt
+        return False
+
     def is_filler(self, i):
         """Alignment filler (`mov edi, edi`, `lea ecx, [ecx]`, `lea ebx, [ebx + 0]`): no read and no write. Counted as a
         write it would give the register a new web that run() emits no tuple for: an unset variable after the loop head
@@ -3029,6 +3046,11 @@ class Lifter:
         self.blocks()
         self.cut_data()
         self.chkstk = self.find_chkstk()
+        for k, i in enumerate(self.ins[:-1]):          # _alloca(n): the block's address is esp after the call
+            if i.mnemonic == "call" and i.operands[0].type == X.X86_OP_IMM and self.ins[k + 1].mnemonic == "mov" and \
+                    self.ins[k + 1].op_str.endswith(", esp") and not self.partial and \
+                    self.stack_probe(i.operands[0].imm & 0xFFFFFFFF):
+                raise Unsupported("_alloca")
         self.webs()
         if not self.od_ret and os.environ.get("L2C_BYTEWEBS", "1") == "1":
             self.byte_fresh = self.byte_webs()
