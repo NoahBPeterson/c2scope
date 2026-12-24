@@ -464,3 +464,94 @@ def back_return(t, opts):
             t.reindex()
             return True
     return False
+
+
+# ------------------------------------------------------------------------------------------------- one store, one return
+
+_CAST = re.compile(r"\((?:(?:un)?signed )?(?:int|short|char|float|double|bool|__int64)\)")
+_STORE = re.compile(r"^(\*\([\w ]+\*\)\(.+\)) = ([^=].*);$")
+
+
+def _name(e):
+    """The one name an expression is under casts and parentheses, or None."""
+    e = _CAST.sub("", e).replace("(", "").replace(")", "").strip()
+    return e if re.match(r"^\w+$", e) else None
+
+
+def _own_return(lst, M):
+    """(index of `M = v`, v) when lst ends in `M = v; r = v; return r;`: the return reads M back, and c2 knew its value."""
+    if len(lst) < 2 or lst[-1].kind != "ret":
+        return None
+    r, k = _name(lst[-1].text[len("return"):].rstrip(";")), len(lst) - 2
+    m = re.match(r"^(\w+) = (.*);$", lst[k].text or "") if lst[k].kind == "stmt" else None
+    if r and m and m.group(1) == r and k:
+        r, k = _name(m.group(2)), k - 1
+    m = _STORE.match(lst[k].text or "") if lst[k].kind == "stmt" else None
+    return (k, r) if r and m and m.group(1) == M and _name(m.group(2)) == r else None
+
+
+def one_store(text):
+    """`if (c) { if (a) { M = x; return x; } .. M = w; } return M;` is `if (c) { if (a) w = x; else { .. } M = w; } return
+    M;`: every way stores to M and returns what it reads there. c2 copied the short end (the store and the return) into
+    the arms and used the stored value for the load (Spore 008ceb70). The text with that undone, or None."""
+    import degoto
+    from degoto import N, walk_nodes
+    lines, changed = text.split("\n"), False
+    for _s, a, b in reversed(degoto._bodies(lines)):
+        decl, rest = degoto._decls_split(lines[a:b])
+        try:
+            lst = degoto.parse(rest)
+        except degoto.Fail:
+            continue
+        if any(n.kind in ("goto", "label", "swgoto") for _l, _i, n, _p in walk_nodes(lst)):
+            continue
+        k = len(lst) - 1
+        if k < 1 or lst[k].kind != "ret":
+            continue
+        e = lst[k].text[len("return"):].rstrip(";")
+        m = re.match(r"^(\w+) = (.*);$", lst[k - 1].text or "") if lst[k - 1].kind == "stmt" else None
+        if m and m.group(1) == _name(e):
+            e, k = m.group(2), k - 1
+        load, e = lst[k], e.replace("volatile ", "")     # (read again after a store: with the arms' stores back, plainly)
+        n = lst[k - 1] if k else None
+        if n is None or n.kind != "if" or n.els or not n.then or n.then[-1].kind != "stmt":
+            continue
+        m = _STORE.match(n.then[-1].text)
+        w = _name(m.group(2)) if m else None
+        if not w or m.group(1) not in e or _CAST.sub("", e.replace(m.group(1), "")).strip("() "):
+            continue
+        M, body = m.group(1), n.then[:-1]
+        inside = "\n".join((x.text or "") + ";" + (x.cond or "") for _l, _i, x, _p in walk_nodes(n.then))
+        every = "\n".join(rest)
+        sets = len(re.findall(r"(?m)(?<![\w.>*])%s = " % w, every))
+        if not re.match(r"^t\d+$", w) or len(re.findall(r"\b%s\b" % w, every)) != sets + 1 or \
+                any(re.search(r"(?<![\w.>])%s [-+*/|&^]?= " % v, inside) for v in re.findall(r"\b(?:t\d+|a\d+)\b", M)):
+            continue
+
+        def arms(ls):
+            for q, x in enumerate(ls):
+                if x.kind != "if":
+                    if x.kind != "stmt":
+                        raise degoto.Fail("one_store")
+                    continue
+                r = _own_return(x.then, M)
+                if r:
+                    x.then[r[0]:] = [N("stmt", text="%s = %s;" % (w, r[1]))]
+                    if x.els:
+                        raise degoto.Fail("one_store")
+                    x.els = arms(ls[q + 1:]) or None
+                    return ls[:q + 1]
+                if any(y.kind != "stmt" and y.kind != "if" for _l, _i, y, _p in walk_nodes([x])):
+                    raise degoto.Fail("one_store")
+            return ls
+        try:
+            new = arms(body)
+        except degoto.Fail:
+            continue
+        if new is body:
+            continue
+        n.then = new + [n.then[-1]]
+        load.text = load.text.replace("volatile ", "")
+        lines[a:b] = decl + degoto.emit(lst)
+        changed = True
+    return "\n".join(lines) if changed else None

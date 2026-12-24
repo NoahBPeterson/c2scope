@@ -4127,7 +4127,7 @@ def first_form(text, lf, va, flags=None):
     register says so (rotnames), one return for the ways out that return the same value (joinret), inlined member
     functions as member functions, and what c2 may take to overlap. Each step that fails leaves the text as it was."""
     import class_forms
-    steps = [grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
+    steps = [lambda t: srcflow.one_store(t) if os.environ.get("L2C_SRCFLOW", "1") == "1" else None, grown.growth, joinret.null_arm, step_down, lambda t: retforms.ranges(t, lf), retforms.ftou,
              lambda t: retforms.scope(t, lf), lambda t: rotnames.in_place(t, lf), _NOJOIN[0] and (lambda t: None) or (lambda t: joinret.join(t, trivial=not getattr(lf, "src_form", False))), lambda t: reloads.params(t, va), lambda t: None if os.environ.get("C2_BUILD", "").startswith("13") else in_place_sub(t), block_locals,
              step_first, lambda t: rot_order(t, lf)]
     if not (flags and "/TC" in flags.split()):
