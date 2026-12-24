@@ -473,6 +473,16 @@ class LiftEmitter(il2c.Emitter):
                     narrow.add(n)
                 else:
                     other.add(n)
+        # a register set as a byte on one way and as a dword on another (`mov al, 1`, `call f`): an int. As a byte the
+        # dword's store runs over its neighbours, and a pointer read back is its low byte (M&B 00429890)
+        sets = collections.defaultdict(set)
+        for l in self.raw:
+            m = re.match(r"^I \S+ \S+ \S+ \S+ \| (t\d+):([0-9a-f]{4}) <-", l)
+            if m:
+                sets[m.group(1)].add(m.group(2))
+        for t, ty in sets.items():
+            if ty & {"1004", "2004"} and ty & {"2001", "2002", "1001", "1002"} and not self.od:
+                self.decl[self.name_of(t)] = "int"
         for b in sorted(wide - other):
             ins = [n for n in narrow if b - 4 < n <= b]
             if b % 4 or not ins or any(b - 4 < n < b for n in other | wide):
