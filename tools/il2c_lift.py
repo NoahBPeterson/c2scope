@@ -5638,6 +5638,17 @@ def _compiles(t):
         for v in set(re.findall(r"\b[ov][pq]\d+\b", part)):
             if not re.search(r"(?m)^\s*\w[\w ]*\* %s = " % v, part):
                 return False
+            depth = None                       # (the depth of the block it is declared in: a use behind that block is outside)
+            for l in part.split("\n"):
+                if not l.strip():
+                    continue
+                n = len(l) - len(l.lstrip())
+                if depth is not None and n < depth:
+                    depth = None
+                if re.match(r"\s*\w[\w ]*\* %s = " % v, l):
+                    depth = n
+                elif depth is None and re.search(r"\b%s\b" % v, l):
+                    return False
         for v in set(re.findall(r"\bil2c_[ev]\d+\b", part)):
             if not re.search(r"(?m)^\s*char\s*\*\s*(?:__restrict\s+)?%s;|struct %s\b" % (v, v), part) and \
                     not re.search(r"(?m)^struct %s\b" % v, t):

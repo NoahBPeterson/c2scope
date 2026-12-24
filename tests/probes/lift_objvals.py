@@ -210,3 +210,10 @@ check("insertform.iterator_first", [_if.iterator_first(_ins("mov esi, [esi + 4];
                                     _if.iterator_first(_ins("mov eax, [esp + 0x1c]; mov esi, [esi + 4]; add esi, ecx; " + _tail))], [True, False])
 check("insertform.ahead", _if.ahead(_ins("mov ecx, [esi + 8]; xor edx, edx; mov eax, ebp; div ecx; mov eax, [esi + 0xc]; push 1; push eax; mov eax, [esi + 8]; push eax; call 0x401000")),
       (frozenset({8}), frozenset({(12, 8)})))
+# what cpuid fills is a local of the lifter's far below the frame: nothing of the frame lies between
+_w = 'extern "C" int __cdecl f(int a4)\n{\n    int v_l16400[4];\n    g((int)&v_l16400);\n    return (*(int*)&v_l16400[3]);\n}\n'
+check("objvals.widths: a local of the lifter's own keeps its size", [_ov.widths(_w, frozenset(), 0x4000) == _w, _ov.widths(_w, frozenset()) == _w], [True, False])
+# a pointer declared in a block and used behind it: cl refuses the text, so no rule may leave it
+import il2c_lift as _il
+_t = "extern \"C\" void __cdecl f(int a4)\n{\n    do {\n        char* op1 = (char*)(a4) + 148;\n%s    } while (%s);\n}\n"
+check("il2c_lift._compiles: a pointer used outside its block", [_il._compiles(_t % ("", "*(int*)(op1)")), _il._compiles(_t % ("        g(*(int*)(op1));\n", "a4"))], [False, True])

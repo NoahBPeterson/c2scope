@@ -11,6 +11,8 @@ import textre as re
 ON = os.environ.get("L2C_LASTFORM", "1") == "1"
 _FCALL = re.compile(r"(?m)^( +)(t\w+) = (\(float\)[^\n]*(?:->|FUN_)[^\n]*\)*);\n((?:\1(?!return)[^\n]*;\n){0,2})(\1[^\n]*\b\2\b[^\n]*;)$")
 
+_READS = re.compile(r"^ *\S.*(?:\*\(|\bg_)")       # a read behind the store's own `*(`
+
 
 def _kept(lf, call):
     """Does the code store this call's result in its frame and read it back there: a variable of the source's?"""
@@ -36,8 +38,9 @@ def float_result(text, lf):
         _ind, v, call, mid, use = m.groups()
         at = [x.start() for x in re.finditer(r"\b%s\b" % v, use)]
         if len(at) != 1 or len(re.findall(r"\b%s\b" % v, text)) != 3 or re.search(r"\*\(|->|FUN_|\bg_", mid) or \
-                re.search(r"FUN_|->", use[:at[0]]) or _kept(lf, call):
-            return m.group(0)                           # (something between that the call could change, or a call first)
+                re.search(r"FUN_|->", use[:at[0]]) or _READS.search(use[:at[0]]) or _kept(lf, call):
+            return m.group(0)                           # (something between that the call could change, or a call first; an
+                                                        # address read from memory: cl may read it before the call)
         return mid + use[:at[0]] + "(" + call + ")" + use[at[0] + len(v):]
     return _FCALL.sub(f, text)
 

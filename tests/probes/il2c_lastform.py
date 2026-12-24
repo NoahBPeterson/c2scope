@@ -69,6 +69,10 @@ def il2c_lastform_tests():
     ok("lastform.float_result: stored without a temporary", out and "= (float)(((float)(FUN_00401000())));" in out)
     ok("lastform.float_result: stored in the frame and read back: a variable", lastform.float_result(
         res, ins("call 0x401000; fstp dword ptr [esp + 8]; movss xmm0, dword ptr [esp + 8]; ret")) == res)
+    far = '{\n    float t1;\n    t1 = (float)(FUN_00401000());\n    *(float*)((char*)(%s) + 44) = t1;\n}\n'
+    ok("lastform.float_result: a temporary is the store's address", "= ((float)" in (lastform.float_result(far % "t2", None) or ""))
+    for adr in ("(int)(*(int*)((char*)(t2) + 12))", "(int)g_01234560"):
+        ok("lastform.float_result: the address read from memory: after the call", lastform.float_result(far % adr, None) == far % adr)
     ok("lastform.float_result: used twice: a temporary", lastform.float_result(res.replace("}\n", "    t3 = (int)(t1);\n}\n"), None) in (
         None, res.replace("}\n", "    t3 = (int)(t1);\n}\n")))
     ok("lastform.forms: a text that does not compile is not taken", lastform.forms(member, stepped, lambda t: False) == member)
