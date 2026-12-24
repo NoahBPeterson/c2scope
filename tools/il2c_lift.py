@@ -464,7 +464,7 @@ class LiftEmitter(il2c.Emitter):
                 n = int(n)
                 if re.search(r"<- _l%d:" % n, l) and re.search(r"\bs0=&", l):
                     wide.add(n)
-                elif t in ("1004", "2004"):
+                elif t in ("1004", "2004", "5004", "4004", "e004"):    # (a float too: read by its bits, var())
                     wide.add(n)
                 elif t in ("2001", "2002", "1001", "1002", "b001"):
                     narrow.add(n)
@@ -1827,6 +1827,21 @@ def frame_objects(body, lf):
         lf.aggregates -= {a for a in lf.aggregates if N <= -a[0] <= M}
         lf.aggregates.add((-M, M - E))
     size = lambda N: max([4] + [n for off, n in lf.aggregates if off == -N])
+    for N in sorted(esc, reverse=True) if os.environ.get("L2C_DEADSLOTS", "1") == "1" else ():
+        # its address only used to pass the block by value, and nothing here ever set the block: a callee did, so it is a
+        # member of the escaped object below it (`matrix m; get(&m); draw(m.row[2], m.row[3])`)
+        M, n = min([x for x in esc if x > N], default=None), size(N)
+        tm = set(re.findall(r"(?m)^\s+(t\d+) = \(int\)\(*(?:\(int\)\(*)?&v_l%d\)*;$" % N, code_))
+        if M is None or n < 8 or not tm or any(wr[x] or wid[x] in (0, 8) for x in decl if N - n < x <= N) or any(
+                N < x < M and wid[x] in (0, 8) for x in decl) or any(x < N and x > N - n for x in esc):
+            continue
+        us = re.findall(r"(.{0,24})\b(?:%s|&v_l%d)\b(?! = )(.?)" % ("|".join(tm), N), "\n".join(
+            l for l in code_.split("\n") if not DECL.match(l) and not re.match(r"^\s+(?:%s) = \(int\)\(*(?:\(int\)\(*)?&v_l%d\)*;$" % (
+                "|".join(tm), N), l)))
+        if us and all(re.search(r"\*\(il2c_bv\d+\*\)\($", a) and b == ")" for a, b in us):
+            esc.discard(N)
+            lf.aggregates -= {a for a in lf.aggregates if N - n < -a[0] <= M}
+            lf.aggregates.add((-M, M - N + n))
     for N in sorted(var, reverse=True):
         if held and N >= held or wid.get(N) != 4 or wid.get(N - 4) != 4 or size(N) > 4 and N - 4 not in var:
             continue
@@ -1954,7 +1969,10 @@ def frame_objects(body, lf):
 def fold_aggregates(body, lf):
     """lift2il's aggregates (a block copy's frame source / destination of a known size): the slots inside become
     elements of one array declared at the lowest one (`int v_l36[9]`; `v_l32` -> `*(float*)&v_l36[1]`)."""
-    for off, n in sorted(getattr(lf, "aggregates", ())):
+    big = {}
+    for off, n in getattr(lf, "aggregates", ()):              # (one slot as an __int64 here and a vector there: the larger)
+        big[off] = max(n, big.get(off, 0))
+    for off, n in sorted(big.items()):
         N = -off
         if n % 4 or n > N:
             continue
