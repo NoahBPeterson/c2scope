@@ -70,7 +70,7 @@ _F17 = [
     ("par.cpp", "manyc", ["conv:?many@@YAHHHHHHHHHHHHH@Z=dead=10,11"], "applied", "", 0),
     # the parameter order a whole-program link gives a padded function, in the function and in its caller
     ("par.cpp", "ordc", ["conv:?ord@@YAHUP@@H0H@Z=params"], "applied", "", 86),
-    ("par.cpp", "::ord", ["conv:?ord@@YAHUP@@H0H@Z=params"], "applied", "", 86),
+    ("par.cpp", "?ord@@YAHUP@@H0H@Z", ["conv:?ord@@YAHUP@@H0H@Z=params"], "applied", "", 86),
     ("par.cpp", "loc", ["frame:align=pad+untrained"], "applied", "/O1 /Oy-", 86),
     ("s.cpp", "oc", ["cwidth:c1=4"], "applied", "", 86),
     ("f.cpp", "fp", ["fpreg:s=mem"], "applied", "/O2 /arch:IA32", 86),
