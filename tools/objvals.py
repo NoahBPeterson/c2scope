@@ -383,7 +383,7 @@ def scopes(text, wrap=()):
                 first = L[use[0]]
                 sure = re.search(r"&%s\b" % v, first) or re.match(r"^ *\(?\*\([\w ]+\*\)&\(?%s\b[^=]* = " % v, first)
                 part = L[lo:hi + 1]
-                own = v in wrap and not any(re.match(r"^ *\w+:$", L[q]) or _DECL.match(L[q]) for q in range(lo, hi + 1) if q != k) and \
+                own = v in wrap and not any(re.match(r"^ *\w+:$", L[q]) or _DECL.match(L[q]) and at[q] == s for q in range(lo, hi + 1) if q != k) and \
                     sum(z.count("{") - z.count("}") for z in part) == 0 and not part[0].lstrip().startswith("}")
                 if s == here and not own or s != here and not sure:
                     continue
@@ -403,6 +403,77 @@ def scopes(text, wrap=()):
                 break
         if not hit:
             return text
+
+
+_LASTCALL = re.compile(r"(?m)^( +)(return \((?:int|bool|unsigned char|unsigned int)\)\(?|)(\(\((\w+)\*\)\()(.*)\)\)->(\w+)\((.*)$")
+
+
+_LASTARG = re.compile(r"(?m)^( +)\*\(int\*\)&\((x\d+)\) = \(int\)\((.*)\);\n( +.*)\(int\)\(\2\)(.*\);)(\n(?: +\}\n| +return;\n)*(?:\}|$))")
+
+
+def tail_targets(lf):
+    """What the function's tail jumps go to: {"FUN_<va>", ..., "" for one through a register or memory}."""
+    ins = list(getattr(lf, "ins", None) or [])
+    if not ins:
+        return frozenset()
+    lo, hi, out = ins[0].address, ins[-1].address + ins[-1].size, set()
+    for i in ins:
+        if i.mnemonic != "jmp":
+            continue
+        if i.op_str.startswith("0x"):
+            to = int(i.op_str, 16)
+            if not lo <= to < hi:
+                out.add("FUN_%08x" % to)
+        elif "*" not in i.op_str:
+            out.add("")
+    return frozenset(out)
+
+
+@textmemo.memo
+def tail_calls(text, to):
+    """The object of a call the original jumps to (`jmp eax`), when a local's address is out: `T* __restrict q = p;
+    q->f();`. c2 makes the jump only where no argument can point into the frame it takes down, and a pointer read back
+    from memory a callee has written may, for all it knows. (The original's callee stood in its unit, or the pointer
+    was restrict.)"""
+    if not to or not re.search(r"\(int\)&(?:v_l|x)\d", text):
+        return text
+    if "" in to or any(to_ + "(" in text for to_ in to):
+        text = _LASTARG.sub(lambda m: "%s%s%s%s" % (m.group(4), m.group(3), m.group(5), m.group(6)) if
+                            m.group(4).count("(int)(%s)" % m.group(2)) == 0 and count(m.group(2), m.group(5) + m.group(6)) == 0
+                            and "->" in m.group(4) and "FUN_" not in m.group(3) else m.group(0), text)
+        live = [m.group(1) for m in re.finditer(r"(?m)^    (?:int|float|double) ((?:v_l|x)\d+)(?:\[\d+\])?;$", text)
+                if "(int)&" + m.group(1) in text]
+        if live:                                       # (an object still in scope at the end: no jump)
+            text = scopes(text, tuple(live))
+    L = text.split("\n")
+    for k, l in enumerate(L):
+        if "->" not in l:
+            continue
+        m = _LASTCALL.match(l)
+        if not m or not l.endswith(";"):
+            continue
+        f = m.group(6)
+        if (f if f.startswith("FUN_") else "") not in to:
+            continue
+        q = k + 1
+        while q < len(L) and L[q].strip() == "}":
+            q += 1
+        if not m.group(2) and not (q < len(L) and (L[q].strip() == "return;" or L[q] == "" or L[q].startswith("}"))) and q < len(L):
+            continue
+        p = _close(l, m.end(3) - 1)
+        if p is None or l[p + 1:p + 2] != ")" or l[p + 2:p + 4] != "->":
+            continue
+        ty, e = m.group(4), l[m.end(3):p]
+        v = bare(e)
+        if not re.match(r"^t\d+$", v) or re.search(r"(?m)^ +%s = .*(?:->|FUN_)" % v, text):
+            continue
+        got = [z.group(1) for z in re.finditer(r"(?m)^ +%s = (.*);$" % v, text)]
+        if not any(re.search(r"\b(?:v_l|x)\d+", z) or any(re.search(
+                r"(?m)^ +%s = .*(?:->|FUN_).*\(int\)&(?:v_l|x)\d" % t, text) for t in re.findall(r"\bt\d+\b", z) if "*(" in z) for z in got):
+            continue                                    # (only one read back from an object of the frame, or through
+                                                        #  what a call that had its address came back with)
+        L[k] = "%s{ %s* __restrict il2c_q = (%s*)(%s); %sil2c_q%s }" % (m.group(1), ty, ty, e, m.group(2), l[p + 2:].strip())
+    return "\n".join(L)
 
 
 def first(text, lf):
