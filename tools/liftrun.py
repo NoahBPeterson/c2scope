@@ -78,7 +78,7 @@ def _make(v):
     base = dict(va=v, size=r["size"], status=r["status"], c2=r["c2"], flags=r["flags"], nins=0)
     try:
         w8_emit.MASKS = _G["masks"]
-        text = None
+        text = lf = None
         if v in _G["texts"]:
             vs = [("given", _G["texts"][v])]
         else:
@@ -100,6 +100,7 @@ def _make(v):
     finally:
         signal.alarm(0)
     o["cpp"] = []
+    o["objs"] = sorted({x["off"] for x in (getattr(lf, "eh", None) or {}).get("states", ()) if x["kind"] == "local" and x["off"] < 0})
     for k, (name, t) in enumerate(vs):
         p = os.path.join(_G["dir"], "%s.%d.cpp" % (v, k))
         with open(p, "w") as f:
@@ -277,6 +278,7 @@ def _side(image):
         def __init__(s, img):
             K.Asm.__init__(s, img)
             s.orig, s.img, s.blob, s.kind, s.ext = img, Code(img, s), b"", {}, {}
+            s.tsc, s.vtables = set(), set()
             s.edges, s.cmps, s.pairs, s.dirty, s.coarse = None, {}, [], [], 0       # (edges: the original's side only)
 
         def data(s, a, n):
@@ -330,6 +332,7 @@ def _side(image):
             if len(blob) > 0x200000:
                 raise K.NotJudged("the object is too big")
             s.blob, s.clean = blob, bytes(blob)
+            s.vtables = {a for n, a in s.syms.items() if n.startswith("??_7")}
             s.quiet = True
             s.uc.mem_write(OBJ, s.clean)
             try:
@@ -339,6 +342,8 @@ def _side(image):
 
         def known(s, n):
             """the original's address of an outside symbol of the unit"""
+            if re.match(r"\?\?[01][A-Z]\d+_[0-9a-f]{8}@@", n):     # a stand-in class's constructor: named after the unit
+                return None
             m = re.search(r"(?:FUN\w*?|g|ga)_([0-9a-f]{8})(?![0-9a-f])", n) or re.search(r"_([0-9a-f]{8})(?![0-9a-f])", n)
             if m:
                 return int(m.group(1), 16)
@@ -352,7 +357,9 @@ def _side(image):
             if k is None:
                 i = next(md.disasm(bytes(s.img[a - s.img.base + q] for q in range(15)), a), None)
                 m, o = (i.mnemonic, i.op_str) if i else ("", "")
-                k = "lock" if m.startswith("lock") or m in ("xadd", "cmpxchg") or m == "xchg" and "[" in o else \
+                if m == "rdtsc":
+                    s.tsc.add(a)
+                k = "lock" if m.startswith("lock") or m == "rdtsc" or m in ("xadd", "cmpxchg") or m == "xchg" and "[" in o else \
                     "fs" if "fs:" in o else "fp" if m.startswith(FPW) or m == "movsd" and "xmm" in o else ""
                 s.kind[a] = k
                 s.len[a] = i.size if i else 1
@@ -459,6 +466,11 @@ def _side(image):
             if keep:
                 s.m.wild = wild
 
+        def clock(s):
+            s.ticks += 1
+            for q, r in enumerate((U.UC_X86_REG_EAX, U.UC_X86_REG_EDX)):
+                s.uc.reg_write(r, K.mix(s.seed, s.ticks, 77 + q) & M32)
+
         # -- a run
         def go(s, start, end, seed, mem, own, site):
             """from start to the return. own(a): this side's code; site(k, target, last): what the k-th call is (None: a
@@ -467,7 +479,7 @@ def _side(image):
             ev, s.pend, s.native, s.last, s.cur, s.skip = [], None, None, None, start, None
             s.ev, s.wid, s.rid, s.nw, s.eh, s.fpvals, s.unread, s.esc, s.fsw = ev, {}, set(), 0, [], {}, [], [], getattr(s, "fsw", {})
             s.len = getattr(s, "len", {})
-            s.pairs = []
+            s.pairs, s.ticks, s.seed = [], 0, seed
             for a, n in s.dirty:
                 uc.mem_write(a, bytes(s.orig.mem[a - s.orig.base:a - s.orig.base + n]))
             s.dirty = []
@@ -508,7 +520,10 @@ def _side(image):
                         return
                     s.skip = None
                     if s.why == "lock":
-                        s.atomic(a)
+                        if a in s.tsc:                       # the clock: the k-th reading is the same on both sides
+                            s.clock()
+                        else:
+                            s.atomic(a)
                         pc = a + s.len[a]
                         continue
                     esp = reg(U.UC_X86_REG_ESP)
@@ -622,6 +637,8 @@ def _side(image):
                 v = a << c if n == "allshl" else (sg(a) if n == "allshr" else a) >> c
                 w(U.UC_X86_REG_EAX, v)
                 w(U.UC_X86_REG_EDX, v >> 32)
+            elif n == "rdtsc":
+                s.clock()
             elif n == "security_check_cookie":
                 pass
             elif n.startswith("CI") and hasattr(math, n[2:]):
@@ -715,6 +732,8 @@ def _side(image):
             return True
         if near(x.to_bytes(4, "little"), y.to_bytes(4, "little"), A, B):
             return True
+        if y in B.vtables and A.orig.base <= x < A.orig.base + A.orig.size:
+            return True                                        # (a class of the unit: cl made its table; its slots are not looked at)
         if OBJ <= y < OBJ + len(B.blob):                       # our own copy of a constant: the same bytes
             b = B.data(y, 64)
             n = b.find(b"\0") + 1 or 64
@@ -765,6 +784,8 @@ def _side(image):
                 t = O.returns(a[4])
                 if t == "f":
                     x, y = a[2][2], b[2][2]
+                    if x is not None and y is not None and abs(x) < 1e39 and not abs(y) < 1e39:
+                        raise K.Wrong("range", "the float %s, the C++ %s" % (x, y))
                     if x is None or y is None or not K.near(x, y):
                         raise K.Wrong("return", "the float %s, the C++ %s" % (x, y))
                 elif t:
@@ -781,7 +802,8 @@ def _side(image):
         if not done or O_D[0]:
             return
         ys = {j: (q, dict((o, v) for o, v, _w in ws)) for j, q, ws in b[5]}
-        ptrs = sorted(q for _j, q, _w in a[5])
+        A.starts |= {q for _j, q, _w in a[5]} | {p for p, _k, _at in A.esc}     # (another object starts there)
+        ptrs = sorted(A.starts)
         for j, q, ws in a[5]:
             if j not in ys:
                 continue
@@ -914,12 +936,15 @@ def _side(image):
             O = Facts(o, start)
             O_D[0] = o["od"]
             FILL.clear()
+            A.starts = {K.ESP0 + x for x in o.get("objs", ())}     # (what the unwind code destroys: objects of their own)
             A.kind, A.fsw, A.len, A.cmps, A.edges = {}, {}, {}, {}, set()
+            A.tsc, B.tsc = set(), set()
             B.fsw, B.len = {}, {}
             targets = {i[3] for i in o["ins"] if len(i) > 4}
             stubs = {a for a, n in B.names_at.items() if (B.known(n) in targets or n == start) and obj_code(obj, n)}
             want = {a: B.known(n) for a, n in B.names_at.items() if a in stubs}
-            ownA = lambda a: O.lo <= a < O.hi
+            again = {i[0] for i in o["ins"] if len(i) > 4 and i[3] == O.lo}         # its calls of itself: calls like any other
+            ownA = lambda a: O.lo <= a < O.hi and not (a == O.lo and A.last in again)
             # a library function the C++ calls by its name (memcpy): the original's own code of it runs
             # (an import: the same function done here, as the C++'s call of it is)
             back = {a: n for n, a in IMPORTS.items()}
@@ -950,7 +975,9 @@ def _side(image):
             def siteB(k, a, last):
                 if k >= len(calls):
                     raise K.Wrong("call", "the C++ calls %s, the original calls nothing more" % B.ext.get(a, "%x" % a)) if doneA[0] else K.Stop()
-                if a in B.ext and A.ev[k][1] != a:
+                if a in B.ext and B.ext[a].startswith("??"):  # (which function it stands for: the same one each time)
+                    want.setdefault(a, A.ev[k][1])
+                elif a in B.ext and A.ev[k][1] != a:
                     raise K.NotJudged("the outside symbol " + B.ext[a])
                 return calls[k]
             ownB = lambda a: OBJ <= a < OBJ + 0x200000 and (a not in stubs or B.last is None)
@@ -1009,6 +1036,9 @@ def _side(image):
                         break
                     for k, v in more.items():
                         FILL.setdefault(k, {0}).update(v)
+                if bad[-1] and bad[-1].kind == "range":        # (x87's extended range against a float's: not a made-up state's concern)
+                    res["rounding"] += 1
+                    return None
                 # is the state one where the last bit decides (the sine of 1e10)? The original beside itself, its float
                 # instructions rounding to single precision, then upwards
                 for A.coarse in (1, 2) if bad[-1] and floats else ():
@@ -1084,6 +1114,13 @@ def _side(image):
                     res["wild"] += 1
                 else:
                     wrong.append((bad.kind, bad.msg, state[0], [[list(k), v] for k, v in state[1].items()]))
+            for w in list(wrong) if not only else ():                   # (with all the runs have shown of the objects)
+                try:
+                    if pair(w[2], {tuple(k): v for k, v in w[3]}) is None:
+                        wrong.remove(w)
+                        good += 1
+                except K.NotJudged:
+                    pass
             r = dict(runs=good, bad=len(wrong), tried=n, ins_run=len(seen & set(O.ins)), nins=len(o["ins"]), secs=round(time.time() - t0, 1))
             if nj:
                 r["nj"] = dict(nj)
