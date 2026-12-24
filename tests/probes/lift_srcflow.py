@@ -76,4 +76,4 @@ check("srcflow.one_store", (_t.count("return"), _t.count("*(int*)((char*)(a4)) =
 # `while (n < k) ..; if (n == k) ..`, the loop turned round and the second test copied: one loop, one test
 _v = _dg.variants("int f(int n, int k)\n{\n    if (n >= k) {\n        if (n != k) goto L9;\n        goto L2;\n    }\n    L1:;\n    n = (int)(h(n));\n"
                   "    if (n < k) goto L1;\n    if (n != k) goto L9;\n    L2:;\n    g(n);\n    L9:;\n    return (int)(n);\n}")
-check("srcflow.same_test", (_v[0][1].count("n == k"), _v[0][1].count("n != k"), "while (0)" in _v[0][1]), (1, 0, False))
+check("srcflow.same_test", (len(re.findall("n [=!]= k", _v[0][1])), _v[0][1].count("h(n)"), "while (0)" in _v[0][1]), (1, 1, False))
