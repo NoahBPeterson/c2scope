@@ -795,7 +795,7 @@ def cmd_run(a):
         for x in allr:
             f.write(json.dumps(x) + "\n")
     summ = summarize(allr)
-    summ.update(task=a.task, corpus=corp.name, tag=tag, seed=a.seed, sample=a.sample, max_size=a.max_size, bands=a.bands,
+    summ.update(task=a.task, corpus=corp.name, corpus_file=os.path.abspath(a.corpus), tag=tag, seed=a.seed, sample=a.sample, max_size=a.max_size, bands=a.bands,
                 emitter=file_sha(os.path.join(HERE, "w8_emit.py")), emitter_commit=ecommit, emitter_dirty=edirty, when=time.strftime("%Y-%m-%d %H:%M"))
     with open(os.path.join(outdir, "summary.json"), "w") as f:
         json.dump(summ, f, indent=1)
