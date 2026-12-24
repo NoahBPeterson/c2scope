@@ -4350,6 +4350,16 @@ def _settled(vs, text, lf, va, size, flags):
             vs, k_ = [(vs[0][0] + "+loop", x)] + [v for v in vs if v[1] != x], 1
         if not FIRST[0]:
             vs = vs + loopform.variants(vs[k_:])
+    if not asc_ and not (flags and "/Od" in flags.split()):
+        import libforms                          # a library's algorithm as the library writes it, the reading as it was next
+        try:
+            x = libforms.first(vs[0][1], getattr(lf, "img", None), va, flags)
+        except Exception:
+            if os.environ.get("L2C_RULERR"):
+                raise
+            x = None
+        if x:
+            vs = [(vs[0][0] + "+lib", x)] + vs
     if len(vs) > 1 or vs[0][1] != text:
         setattr(lf, "goto_variants" if getattr(lf, "goto_shapes", None) else "alt_variants", vs)
     return vs[0][1], lf
