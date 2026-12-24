@@ -422,6 +422,7 @@ class Tree:
         self.body = body
         self.void = void
         self.decls = []
+        self.cases = self.restored = False
         self.reindex()
 
     def reindex(self):
@@ -941,7 +942,9 @@ def _tail(t, lst, i, k):
 
 
 def closed(t, region):
-    """No goto from outside region reaches a label inside it."""
+    """No goto from outside region reaches a label inside it (t.cases: nor the switch around it a case there)."""
+    if t.cases and _case_entry(region):
+        return False
     inside = collections.Counter()
     labs = []
     for _l, _i, x, _p in walk_nodes(region):
@@ -1741,7 +1744,15 @@ def _outer_first(t):
 
 
 RULES = dict(backjoin=r_backjoin, casetail=r_casetail, flagexit=r_flagexit, dupblock=r_dupblock, flag=r_flag, merge=r_merge, loopexit=r_loopexit, rotate=r_rotate, retarget=r_retarget, elsepush=r_else_push, cleanup=r_cleanup, switch=r_switch, swstub=r_switch_stub, jump=r_jump, tail=r_tail, ifneg=r_ifneg, sc=r_shortcircuit,
-             whilel=r_while, dowhile=r_dowhile, move=r_move, wrap=r_wrap, loopwrap=r_loopwrap)
+             whilel=r_while, dowhile=r_dowhile, move=r_move, wrap=r_wrap, loopwrap=r_loopwrap,
+             unthread=lambda t, o: _srcflow().unthread(t, o), splitexit=lambda t, o: _srcflow().split_exit(t, o),
+             sametest=lambda t, o: _srcflow().same_test(t, o), andelse=lambda t, o: _srcflow().and_else(t, o), retest=lambda t, o: _srcflow().retest(t, o), backret=lambda t, o: _srcflow().back_return(t, o))
+
+
+def _srcflow():
+    import srcflow
+    return srcflow
+
 
 # (name, rules in order of preference, options): each a complete rewrite or a failure
 STRATEGIES = [
@@ -1780,6 +1791,29 @@ STRATEGIES = [
 # a block behind the return moved to its join, and a tail that cases share written in each of them
 JOINED = [("join-" + n, ["cleanup", "switch", "jump", "casetail", "backjoin"] + [x for x in r if x not in ("cleanup", "switch", "jump")],
            dict(o, tail=12, tidy=True)) for n, r, o in STRATEGIES if n in ("natural", "tails", "structured-ret")]
+
+
+# the source's own flow, where the jumps show it (srcflow.py): tests c2 threaded put back, a switch's body to its default
+def _src(rules):
+    out = ["cleanup", "unthread", "retest", "sametest", "backret", "swstub"]
+    for x in rules:
+        if x not in ("cleanup", "switch"):
+            out += [x, "splitexit", "andelse"] if x == "sc" else [x]
+    return out
+
+
+SRC = [("src-" + tag, _src(r), dict(o, tidy=True, gather=True, cases=True, **more)) for tag, base, more in (
+    ("swapped", "natural", dict(swap=True)), ("natural", "natural", {}), ("structured", "structured", {}),
+    ("ends", "natural", dict(addr=True, ends=True))) for n, r, o in STRATEGIES if n == base]
+
+# a switch whose cases share a tail among themselves (each case's own end in the source), when the above have no form
+SRC += [("src-joined", _src(["casetail", "backjoin"] + [x for x in r if x not in ("cleanup", "switch")]),
+         dict(o, tidy=True, gather=True, cases=True, tail=12)) for n, r, o in STRATEGIES if n == "natural"]
+
+
+def _made_up(text):
+    """How much of a rewrite no source has: flags of ours, loops that run once, endless loops."""
+    return 3 * len(set(re.findall(r"\bil2c_f\d+\b", text))) + 2 * text.count("while (0);") + text.count("for (;;)")
 
 
 def tidy(lst):
@@ -1870,9 +1904,10 @@ def _drop_tail_continue(b):
             break
 
 
+RESTORED = set()        # the strategies of the last variants() that wrote a return again c2 had merged (srcflow.py)
 STEP = 100                        # textmemo.work: a step of the rules, per line
 _KEPT = textmemo.table()          # run_strategy: (lines, void, rules, options the rules read) -> the tree, or its Fail
-_FORMS = ("addr", "ends", "swap", "tidy", "search", "until")     # options only run_strategy's last part reads
+_FORMS = ("addr", "ends", "swap", "tidy", "search", "until", "name")     # options only run_strategy's last part reads
 
 
 def _goto_free(body_lines, void, rules, opts, limit):
@@ -1883,7 +1918,7 @@ def _goto_free(body_lines, void, rules, opts, limit):
     if got is None:
         try:
             t = _goto_free1(body_lines, void, rules, opts, limit)
-            got = (t.body, t.decls)
+            got = (t.body, t.decls, getattr(t, "restored", False))
         except Fail as ex:
             if "until" in opts and str(ex) == "took too long":
                 raise
@@ -1893,12 +1928,14 @@ def _goto_free(body_lines, void, rules, opts, limit):
         raise got.with_traceback(None)
     t = Tree(clone_list(got[0]), void)
     t.decls = list(got[1])
+    t.cases, t.restored = opts.get("cases"), got[2]
     return t
 
 
 def _goto_free1(body_lines, void, rules, opts, limit):
     t = Tree(fresh(_parsed("\n".join(body_lines))), void)
     number(t.body)                                # (read by the +addr forms only)
+    t.cases = opts.get("cases")
     steps = 0
     while has_goto(t.body):
         steps += 1
@@ -1926,6 +1963,8 @@ def run_strategy(body_lines, void, rules, opts, limit=400):
     t = _goto_free(body_lines, void, rules, opts, limit)
     if opts.get("swap"):
         swap_moved(t.body, t.void)
+    if opts.get("cases") and _srcflow().own_ends(t.body) or t.restored:
+        RESTORED.add(opts.get("name"))
     if opts.get("tidy"):
         tidy(t.body)
     if opts.get("search"):
@@ -2052,9 +2091,12 @@ def variants(text, strategies=None):
     if given is None and os.environ.get("L2C_SEARCHLOOP", "1") == "1":
         strategies = strategies + [("search-" + n, r, dict(o, tidy=True, search=True)) for n, r, o in STRATEGIES
                                    if n in ("natural", "tails", "structured-ret")]
+    if given is None and os.environ.get("L2C_SRCFLOW", "1") == "1":
+        strategies = SRC + strategies
     if given is None and ADDR[0]:                  # the code's own order of the arms, and its last return last
         strategies = [(n + "+addr", r, dict(o, addr=True)) for n, r, o in strategies if o.get("tidy")] + [
             ("ends-" + n, r, dict(o, addr=True, ends=True, tidy=True)) for n, r, o in STRATEGIES if n in ("natural", "tails")]
+    RESTORED.clear()
     t0, cap = textmemo.spent(), float(os.environ.get("L2C_DEGOTO_SECS", "15"))
     for name, rules, opts in strategies:
         if textmemo.spent() - t0 > (cap if out else 2 * cap):    # thousands of bytes: the forms found so far
@@ -2063,7 +2105,7 @@ def variants(text, strategies=None):
         if opts.get("join") and textmemo.spent() - t0 > cap / 3:     # (the joined forms only where the others were quick:
             why.append("%s: no time" % name)                          # they doubled the lifts lbench cut off at 60 seconds)
             continue
-        opts = dict(opts, until=t0 + 2 * cap)
+        opts = dict(opts, until=t0 + 2 * cap, name=name)
         new = list(lines)
         try:
             for s, a, e in reversed(bodies):
@@ -2080,6 +2122,8 @@ def variants(text, strategies=None):
         if tx not in seen:
             seen.add(tx)
             out.append((name, tx))
+    n = sum(1 for name, _t in out if name.startswith("src-"))
+    out[:n] = sorted((v for v in out[:n] if v[0] != "src-joined" or n == 1 and not _made_up(v[1])), key=lambda v: _made_up(v[1]))
     if not out:
         sh = sorted(set(shapes(text)))
         raise Fail("goto shapes %s: no structured form (%s)" % (", ".join(sh), "; ".join(why[:2])))
