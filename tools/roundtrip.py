@@ -1,225 +1,107 @@
 #!/usr/bin/env python3
-"""Round-trip convergence: where does GlobalOptimize treat a known source and a lift of its own binary differently?
+"""roundtrip: small C++ functions compiled, linked into a DLL and lifted back from its bytes, as a game's would be.
 
-usage: roundtrip.py KNOWN.cpp KNOWN_FUNC LIFT.cpp LIFT_FUNC [--json OUT] -- <cl args>
-       (ROUNDTRIP_KEEP=DIR keeps icount's traced compiles)
+usage: roundtrip.py SRC.cpp [MORE.cpp ..] [--out DIR] [--only NAME,NAME] [--flags "/O2 /MD .."].. [--jobs N] [--quick]
 
-KNOWN is a source that compiles to the original's bytes; LIFT is a lift of that binary (il2c_lift / lift2il64), the
-kind of draft a decompilation starts from. Where the two converge in the optimiser and where they part says which
-pass a lifted draft must be steered through. Both sources are compiled under the tracer with icount's pass list (one
-IL snapshot at the entry of every pass from MscRVO to Encode). For each snapshot up to the end of GlobalOptimize
-(GoptTermFunc; the lowering passes such as AddrModes are cut), every ANCHOR (a call, a return, a store to memory, a
-compare feeding a branch) gets a signature: its opcode plus its operands
-expanded through the defining tuples of temps (t<key>), named locals alpha-renamed to L, globals and constants kept,
-type words dropped. Anchors are matched as multisets.
+Every function of SRC.cpp is one row per --flags (default: one image each at /O2, /O1 and /Od). The lifter gets the DLL
+alone: jump tables, relocations and call targets are the linker's, which an unlinked object does not have. MORE.cpp
+holds what SRC calls (tests/data/roundtrip/callees.cpp by default). --quick: the lifter's first answer only.
+The compiler is C2_BUILD's (default 15.00). Exit status 1 when a function could not be lifted at all.
 
-  converged      anchors whose signature is equal on both sides at the last GO snapshot
-  known_only     signatures only the known source has there; for each, the pass interval that produced it (the
-                 snapshot from which it holds on to the end; its predecessor's interval did the work), 'reader' if
-                 the source already had it
-  lift_only      the same for the lift
-  first          per function, the earliest such pass in pipeline order (one divergence per function)
-
-The JSON also carries the anchor order per pass (multisets hide reordering) and the two final listings compared
-(equal, same mnemonics, register-only rows, differing rows).
+  MATCH      the lifted C++ compiles to the same bytes, relocated fields at the same targets
+  DIFF N     it compiles, N instructions differ (nothing here says whether it behaves the same: tools/liftrun.py does)
+  NO LIFT    no C++, with the reason
 """
-import collections
-import json
-import os
-import re
-import sys
+import argparse, json, os, re, subprocess, sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import c2trace  # noqa: E402
-import icount  # noqa: E402
-
-GLOBAL = re.compile(r"^(\?|DAT_|FUN_|__imp|_?_?[A-Z][A-Za-z0-9_]*@@)")
-NUM = re.compile(r"^-?(0x[0-9a-fA-F]+|\d+(\.\d+)?)$")
-STOP = ("ItfFuncInterf2", "Half", "GrgIdentifyCandidates", "AddrModes", "dop2_Codegen")
-ANCHOR_OPS = ("OPCALL", "OPRET", "OPRETURN", "OPJCC", "OPCMP", "OPTEST", "OPSWITCH", "OPQUESTION")
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+FLAGS = ["/O2 /MD /Gy /TP /arch:SSE /fp:fast /GS-", "/O1 /MD /Gy /TP /arch:SSE /fp:fast /GS-", "/Od /MD /Gy /TP /arch:SSE /fp:fast /GS-"]
 
 
-def base(op):
-    """'rcx=t68:1008' -> 't68'; '[a0:1008+24]:2004' stays a memory expression without type words."""
-    op = op.strip()
-    op = re.sub(r":[0-9a-fA-F]{3,5}\b", "", op)          # type words
-    op = re.sub(r"^[a-z0-9]+=", "", op)                  # physical register prefix
-    return op
+def image(src, more, flags, d):
+    """(DLL, {symbol: (va, size)} of src's functions)."""
+    import c2ltcg, c2trace, coff, corpus
+    os.makedirs(d, exist_ok=True)
+    os.environ["C2TRACE_REMOTE"] = "0"
+    rc, text, dll = c2ltcg.build([src] + more, ["/nologo", "/c"] + flags.split(), d, [], c2trace.run_tool, trace=False, gl=False)
+    if not dll:
+        sys.exit("roundtrip: no image:\n" + text[-1500:])
+    obj = os.path.join(d, "0_%s.obj" % os.path.splitext(os.path.basename(src))[0])
+    secs, syms, _ = coff.parse_coff(obj, sizes=True)
+    at = {}
+    for l in open(dll[:-4] + ".map", errors="replace"):
+        m = re.match(r"\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+f", l)
+        if m:
+            at.setdefault(m.group(1), int(m.group(2), 16))
+    img, out = corpus.Image(dll), {}
+    for s, (si, off, size) in syms.items():
+        if s in at and s.startswith(("?", "_", "@")):
+            data = bytes(secs[si]["data"][off:]).rstrip(b"\xcc")       # its jump table too, as a game's function list has it
+            out[s] = (at[s], len(data))
+    return dll, img, out
 
 
-def is_mem(op):
-    return op.startswith("[")
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("src")
+    a.add_argument("more", nargs="*")
+    a.add_argument("--out", default=os.path.join(ROOT, "work", "roundtrip"))
+    a.add_argument("--only", default="")
+    a.add_argument("--flags", action="append")
+    a.add_argument("--jobs", type=int, default=4)
+    a.add_argument("--quick", action="store_true")
+    a = a.parse_args()
+    os.environ.setdefault("C2_BUILD", "15.00")
+    import corpus
+    build = os.environ["C2_BUILD"]
+    more = [os.path.abspath(x) for x in a.more] or [os.path.join(ROOT, "tests", "data", "roundtrip", "callees.cpp")]
+    got, names, bad, runs = {}, [], 0, []
+    for n, fl in enumerate(a.flags or FLAGS):
+        d = os.path.join(os.path.abspath(a.out), "f%d" % n)
+        dll, img, fns = image(os.path.abspath(a.src), more, fl, d)
+        rows = [{"va": "%08x" % va, "size": size, "status": "residual", "c2": build, "flags": fl, "mask": corpus.pack(img.mask(va, size)),
+                 "fixups": img.fixups(va, size)} for s, (va, size) in fns.items()
+                if not a.only or any(o in s for o in a.only.split(","))]
+        c = os.path.join(d, "corpus.jsonl")
+        corpus.write(c, {"corpus": "roundtrip", "image": dll, "arch": "x86", "c2": build, "flags": fl}, rows)
+        env = dict(os.environ, **({"L2C_VARIANT_BUDGET": "0", "L2C_SECOND": "0"} if a.quick else {}))
+        runs.append((n, d, fns, subprocess.Popen([sys.executable, os.path.join(HERE, "lbench.py"), "run", c, "--status", "residual", "--sample", "0", "--task", "lift2il",
+                            "--jobs", str(max(1, a.jobs // len(a.flags or FLAGS))), "--out", os.path.join(d, "run")], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, env=env, cwd=ROOT)))
+    for n, d, fns, r in runs:
+        log = r.communicate()[0]
+        res = os.path.join(d, "run", "results.jsonl")
+        if r.returncode or not os.path.exists(res):
+            sys.exit("roundtrip: lbench failed:\n" + log[-1500:])
+        by = {x["va"]: x for x in map(json.loads, open(res))}
+        for s, (va, _z) in fns.items():
+            x = by.get("%08x" % va)
+            if x:
+                got[s, n] = x
+                names += [s] if s not in names else []
+    fl = [f.split()[0] for f in a.flags or FLAGS]
+    print("%-26s" % "function" + "".join("%-34s" % f for f in fl))
 
-
-def canon_leaf(tok):
-    if NUM.match(tok):
-        return tok
-    if GLOBAL.match(tok):                    # ?g_origin@@3VPoint3@@B -> g_origin: the declared type
-        m = re.match(r"^\??([A-Za-z_][\w$]*)", tok)  # is in the mangling and is not what we compare
-        return m.group(1) if m else tok
-    if re.match(r"^k\d+$", tok):
-        return "K"
-    return "L"
-
-
-def sig_of(ins_list):
-    """{position: signature} of the anchors of one snapshot (linear last-definition expansion)."""
-    defs = {}
-    out = []
-
-    def expand(op, depth):
-        op = base(op)
-        if is_mem(op):
-            inner = op[1:op.rfind("]")] if "]" in op else op[1:]
-            parts = re.split(r"([+*])", inner)
-            return "[" + "".join(expand(p, depth) if p not in "+*" else p for p in parts) + "]"
-        if re.match(r"^t\d+$", op) and op in defs and depth < 6:
-            o, srcs = defs[op]
-            return "%s(%s)" % (o, ",".join(expand(s, depth + 1) for s in srcs))
-        return canon_leaf(op)
-
-    for i in ins_list:
-        op = i["op"]
-        dsts = [d for d in i["dsts"] if d.strip()]
-        srcs = [s for s in i["srcs"] if s.strip() and not base(s).startswith(("pas", "s8192", "rsp", "regset", "cc:"))]
-        anchor = op.startswith(ANCHOR_OPS) or any(is_mem(base(d)) for d in dsts)
-        if anchor:
-            sd = [expand(d, 0) for d in dsts if is_mem(base(d))]
-            out.append("%s %s <- %s" % (op, ",".join(sd), ",".join(expand(s, 0) for s in srcs)))
-        for d in dsts:
-            b = base(d)
-            if re.match(r"^t\d+$", b):
-                defs[b] = (op, srcs)
-    c = Sigs(out)
-    c.order = out
-    return c
-
-
-class Sigs(collections.Counter):
-    order = ()
-
-
-def order_off(ko, lo):
-    """Anchors both sides have, minus the longest run of them in the same order: how many are out of place."""
-    import seqmatch
-    common = collections.Counter(ko) & collections.Counter(lo)
-    def keep(seq):
-        left, out = collections.Counter(common), []
-        for x in seq:
-            if left[x] > 0:
-                left[x] -= 1
-                out.append(x)
-        return out
-    a, b = keep(ko), keep(lo)
-    lcs = sum(bl.size for bl in seqmatch.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
-    return len(a) - lcs, len(a)
-
-
-def proc_name(asm, func):
-    """The function's own PROC, not a local class's member whose mangled name embeds it (U_lframe::U_lframe)."""
-    names = re.findall(r"^(\S+)\s+PROC\b", open(asm, errors="replace").read(), re.M)
-    own = [n for n in names if n.startswith("?%s@@" % func) or n == func]
-    return own[0] if own else func
-
-
-REG = re.compile(r"\b(?:[re]?[a-d]x|[re]?[sd]il?|[re]?[sb]pl?|r\d+[dwb]?|xmm\d+|[a-d][lh])\b")
-
-
-class Seq(list):
-    asm = ()
-    raw = ()
-    procs = ()
-
-
-def snaps_of(src, func, cl):
-    passes, snaps, asm, rc, out, merges = icount.run(src, func, cl, keep=os.environ.get("ROUNDTRIP_KEEP"))
-    seq = Seq()
-    for s in snaps:
-        if s.name in STOP:                       # GlobalOptimize ends at GoptTermFunc; lowering passes follow
-            break
-        seq.append((s.label, sig_of(s.ins), len(s.ins)))
-    try:
-        import tsweep
-        raw = [(m, o) for m, o in tsweep.listing_instrs(asm, proc_name(asm, func))]
-        ins = [(m, re.sub(r"\?[?\w@$]+|\$L[A-Z]*\d+@[?\w@$]+", "SYM", o)) for m, o in raw]   # names differ in mangled types only
-    except Exception:                            # noqa: BLE001
-        raw, ins = [], []
-    seq.asm = ins
-    seq.raw = raw
-    try:
-        seq.procs = re.findall(r"^(\S+)\s+PROC\b", open(asm, errors="replace").read(), re.M)
-    except Exception:                            # noqa: BLE001
-        seq.procs = []
-    return seq
-
-
-def creator(seq, sig):
-    """The interval that produced `sig`: label of the snapshot before the first one from which it holds to the end."""
-    k = len(seq) - 1
-    while k > 0 and seq[k - 1][1].get(sig):
-        k -= 1
-    return "reader" if k == 0 else seq[k - 1][0]
-
-
-def main(argv):
-    if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
-        return
-    args, cl = c2trace.split_cl(argv)
-    js = None
-    if "--json" in args:
-        j = args.index("--json")
-        js = args[j + 1]
-        del args[j:j + 2]
-    ksrc, kfn, lsrc, lfn = args[:4]
-    res = {"known": ksrc, "lift": lsrc}
-    try:
-        ks = snaps_of(ksrc, kfn, cl)
-        ls = snaps_of(lsrc, lfn, cl)
-    except SystemExit as e:
-        res["error"] = "trace: %s" % e
-        ks = ls = []
-    except Exception as e:                       # noqa: BLE001
-        res["error"] = "trace: %r" % e
-        ks = ls = []
-    if ks and ls:
-        kf, lf = ks[-1][1], ls[-1][1]
-        conv = sum((kf & lf).values())
-        ko = kf - lf
-        lo = lf - kf
-        order = [lab for lab, _, _ in ks]
-        kc = collections.Counter()
-        for sg, n in ko.items():
-            kc[creator(ks, sg)] += n
-        lc = collections.Counter()
-        for sg, n in lo.items():
-            lc[creator(ls, sg)] += n
-        cands = [p for p in list(kc) + list(lc)]
-        first = min(cands, key=lambda p: (order.index(p) if p in order else (-1 if p == "reader" else 999))) \
-            if cands else None
-        res.update(converged=conv, known_anchors=sum(kf.values()), lift_anchors=sum(lf.values()),
-                   known_only=dict(kc), lift_only=dict(lc), first=first,
-                   known_only_sigs=dict(ko), lift_only_sigs=dict(lo), known_final=dict(kf), lift_final=dict(lf),
-                   known_ins=ks[-1][2], lift_ins=ls[-1][2])
-        lmap = {lab: sg for lab, sg, _ in ls}     # anchor ORDER per pass (multisets hide reordering)
-        res["order_by_pass"] = [(lab, *order_off(sg.order, lmap[lab].order)) for lab, sg, _ in ks if lab in lmap]
-        res["order_final"] = order_off(kf.order, lf.order)
-        import seqmatch
-        ka, la = list(ks.asm), list(ls.asm)
-        sm = seqmatch.SequenceMatcher(None, ka, la, autojunk=False)
-        res.update(asm_k_raw=list(ks.raw), asm_l_raw=list(ls.raw))
-        res.update(procs_known=list(ks.procs), procs_lift=list(ls.procs), asm_known=len(ka), asm_lift=len(la), asm_equal=ka == la and bool(ka),
-                   asm_mnem_equal=[x[0] for x in ka] == [x[0] for x in la] and bool(ka),
-                   asm_mnem_diff=sum(max(i2 - i1, j2 - j1) for t, i1, i2, j1, j2 in seqmatch.SequenceMatcher(
-                       None, [x[0] for x in ka], [x[0] for x in la], autojunk=False).get_opcodes() if t != "equal"),
-                   asm_reg_only=sum(1 for a, b in zip(ka, la) if a[0] == b[0] and a != b and REG.sub("R", a[1]) == REG.sub("R", b[1])),
-                   asm_diff=sum(max(i2 - i1, j2 - j1) for t, i1, i2, j1, j2 in sm.get_opcodes() if t != "equal"))
-    text = json.dumps(res, indent=1)
-    if js:
-        open(js, "w", encoding="utf-8").write(text)
-    else:
-        print(text)
+    def cell(x):
+        if not x:
+            return "-"
+        if x["status"] == "MATCH":
+            return "MATCH"
+        if x.get("bdiff") is None:
+            return "NO LIFT " + re.sub(r"\s+", " ", str(x.get("err") or x.get("clerr") or x["status"]))[:24]
+        return "DIFF %d (%s)%s" % (x["bdiff"], x.get("cls"), " %d%%" % x["ins"] if x.get("ins") else "")
+    for s in sorted(names):
+        print("%-26s" % s.split("@")[0].lstrip("?")[:25] + "".join("%-34s" % cell(got.get((s, n))) for n in range(len(fl))))
+    for n, f in enumerate(fl):
+        xs = [x for (_s, k), x in got.items() if k == n]
+        nl = sum(x["status"] != "MATCH" and x.get("bdiff") is None for x in xs)
+        bad += nl
+        print("%s: %d functions, %d MATCH, %d differ, %d not lifted" % (f, len(xs), sum(x["status"] == "MATCH" for x in xs),
+                                                                      len(xs) - nl - sum(x["status"] == "MATCH" for x in xs), nl))
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main())

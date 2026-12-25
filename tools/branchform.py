@@ -486,7 +486,9 @@ def retexpr(u):
 
 
 def cmpcalls(u):
-    """Two calls' results compared, the calls written in the comparison (cl evaluates its right side first)."""
+    """Two calls' results compared, the calls written in the comparison: the one computed first on the left. cl runs the
+    left one first (compiled 2026-12-24: 13.10, 14.00 and 15.00, members and functions, signed, unsigned, ==), but 13.10
+    the right one when both are plain functions without arguments."""
     changed = False
     for lst, _i, n, _p in list(walk_nodes(u.body)):
         if n.kind != "if":
@@ -507,7 +509,7 @@ def cmpcalls(u):
             t, e = m.groups()
             if t in (a, b) and CALL.search(e) and _count(u.body, t) == 2:
                 got[t] = e
-            elif re.match(r"^t\d+$", core(e)) and _count(u.body, t) == 2 and got:
+            elif re.match(r"^t\d+$", core(e)) and not re.search(r"char|short|bool|float|double", e) and _count(u.body, t) == 2 and got:
                 done = False
                 for k in got:
                     if re.search(r"\b%s\b" % t, got[k]):
@@ -521,11 +523,15 @@ def cmpcalls(u):
         if len(got) != 2:
             continue
         order = list(got)                          # the last call computed first in `got`
-        if order[0] == a:
-            c = "%s %s %s" % (got[a], op, got[b])
+        # each call in its variable's place, under the casts the comparison had: `(unsigned int)(t1) >= ..` is not a
+        # signed one (Spore 00cd6130)
+        full = {t: re.sub(r"\b%s\b" % t, lambda _m: got[t], x.strip()) for t, x in ((a, n.cond[:o]), (b, n.cond[o + len(op):]))}
+        plain = all(re.match(r"^(?:\(int\))?\(?FUN_\w+\(\)\)?$", got[t]) for t in (a, b))
+        if (order[0] == b) != (plain and os.environ.get("C2_BUILD", "").startswith("13.10")):
+            c = "%s %s %s" % (full[a], op, full[b])
         else:
             sw = {"==": "==", "!=": "!=", "<": ">", ">": "<", "<=": ">=", ">=": "<="}[op]
-            c = "%s %s %s" % (got[b], sw, got[a])
+            c = "%s %s %s" % (full[b], sw, full[a])
         n.cond = c
         del lst[at:i]
         changed = True

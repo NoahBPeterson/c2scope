@@ -17,6 +17,8 @@ instruction back to its source line (/Z7 line numbers) and tries the rewrites th
             is used (sink), or written into that use (inline)
   cmp/comm  a comparison's / a commutative operator's operands exchanged
   invert    if / else arms exchanged under the negated condition
+  const     a constant kept in a variable is written where it is used
+  web       one of a variable's unrelated values gets a variable of its own (symbol keys, register ties)
   ref/bind  the reference alias levers of l2c_search (symbol keys: register ties)
 
 Every rewrite keeps what the function computes: statements move only past statements that neither write what they read
@@ -1955,6 +1957,242 @@ def _frame_apply(lines, dec, size, member):
 
 # ---- the search ----
 
+def _flow(u):
+    """The body's lines as a graph: k -> the lines that may run next (u.hi: the end); None for a form it does not know."""
+    lo, hi = u.lo, u.hi
+    st = [x.strip() for x in u.lines]
+    close, els, opened, stack, lab = {}, {}, {}, [], {}
+    for k in range(lo, hi):
+        s = st[k]
+        if s.startswith("}"):
+            if not stack:
+                return None
+            o = stack.pop()
+            opened[k] = o
+            close[o] = k
+            if s.startswith("} else"):
+                els[o] = k
+        if s.endswith("{"):
+            stack.append(k)
+        elif s.count("{") != s.count("}") and not s.startswith("}"):
+            return None
+        m = re.match(r"(L\w+):;?$", s)
+        if m:
+            lab[m.group(1)] = k
+    if stack:
+        return None
+
+    def after(o):                                   # behind the statement opened at o, its else arm too
+        k = close[o]
+        return after(k) if o in els else k + 1
+    succ, inner, chain = {}, [], {}                            # inner: the loops and switches around the line, (open, kind)
+    for k in range(lo, hi):
+        s = st[k]
+        if s.startswith("}") and inner and inner[-1][0] == opened[k]:
+            inner.pop()
+        if s.startswith("}"):
+            o = opened[k]
+            so = st[o]
+            if s.startswith("} while ("):
+                succ[k] = [o + 1, k + 1]
+            elif s == "} else {":
+                succ[k] = [after(k)]                # the end of the first arm; the second is entered from the if
+            elif s.startswith("} else if (") and s.endswith("{"):
+                succ[k] = [k + 1, els[k] + (st[els[k]] == "} else {") if k in els else close[k]]
+                chain[k] = o                        # the line is the first arm's end too: that is node -k - 1
+            elif s != "}":
+                return None
+            else:
+                succ[k] = [o] if so.startswith(("while (", "for (")) else [k + 1]
+        elif s.endswith("{"):
+            if s.startswith("if ("):
+                succ[k] = [k + 1, els[k] + (st[els[k]] == "} else {") if k in els else close[k]]
+            elif s.startswith(("while (", "for (")):       # (a variable a for's header sets is left out by var_webs)
+                succ[k] = [k + 1, close[k] + 1]
+                inner.append((k, "loop"))
+            elif s == "do {":
+                succ[k] = [k + 1]
+                inner.append((k, "loop"))
+            elif s.startswith("switch ("):
+                d, cs, dflt = 0, [], False
+                for q in range(k + 1, close[k]):
+                    if d == 0 and re.match(r"(case\b.*|default):$", st[q]):
+                        cs.append(q)
+                        dflt |= st[q] == "default:"
+                    d += st[q].endswith("{") - st[q].startswith("}")
+                succ[k] = cs + ([] if dflt else [close[k] + 1])
+                inner.append((k, "switch"))
+            elif s == "{":
+                succ[k] = [k + 1]
+            else:
+                return None
+        elif s in ("break;", "continue;"):
+            o = next((o for o, w in reversed(inner) if s == "break;" or w == "loop"), None)
+            if o is None:
+                return None
+            succ[k] = [close[o] + 1] if s == "break;" else [o] if st[o].startswith(("while (", "for (")) else [close[o]]
+        elif re.match(r"return\b", s):
+            succ[k] = []
+        elif s.startswith("goto "):
+            t = lab.get(s[5:-1].strip())
+            if t is None:
+                return None
+            succ[k] = [t]
+        elif re.search(r"\bgoto\b|\breturn\b|\bbreak;|\bcontinue;|^for\b|^else\b", s) or \
+                s and not s.endswith((";", ":")):
+            return None
+        else:
+            succ[k] = [k + 1]
+    for c, o in chain.items():
+        for k in list(succ):
+            if k != o:
+                succ[k] = [-c - 1 if x == c else x for x in succ[k]]
+            elif k + 1 == c:
+                succ[k][0] = -c - 1                 # an empty first arm
+        succ[-c - 1] = [after(c)]
+    return succ
+
+
+def var_webs(u):
+    """{variable: [the lines of each of its values, as (line, defines, reads)]} for the temporaries assigned more than
+    once: two assignments that reach one read are one value. A variable whose address is taken, or that is written in a
+    way not known here, is left out."""
+    succ = _flow(u)
+    if succ is None:
+        return {}
+    out = {}
+    names = collections.Counter(m.group(1) for k in range(u.lo, u.hi) for m in [re.match(r"\s+(t\d+) = ", u.lines[k])] if m)
+    for v in [x for x, n in names.items() if n > 1]:
+        w = re.compile(r"\b%s\b" % v)
+        lines = [k for k in range(u.lo, u.hi) if w.search(u.lines[k]) and not re.match(r"\s+(?!return\b)(?:(?:un)?signed )?\w+\*? %s;$" % v, u.lines[k])]
+        dfs, uses, bad = {}, {}, False
+        for k in lines:
+            l = u.lines[k]
+            m = re.match(r"\s+%s = (.*);$" % v, l)
+            rest = m.group(1) if m else l
+            if re.search(r"&\s*\(?%s\b|(?:\+\+|--)\(?%s\b|\b%s\)?(?:\+\+|--| [-+*/&|^]= | (?:<<|>>)= | = )" % (v, v, v), rest):
+                bad = True
+                break
+            if m:
+                dfs[k] = 1
+            if w.search(rest):
+                uses[k] = 1
+        if bad:
+            continue
+        reach = {k: set() for k in uses}                      # read -> the assignments that reach it
+        for d in dfs:
+            todo, seen = list(succ[d]), set()
+            while todo:
+                k = todo.pop()
+                if k in seen or k >= u.hi:
+                    continue
+                seen.add(k)
+                if k in uses:
+                    reach[k].add(d)
+                if k not in dfs:
+                    todo += succ[k]
+        todo, seen = [u.lo], set()                            # read before any assignment: leave the variable alone
+        while todo:
+            k = todo.pop()
+            if k in seen or k >= u.hi:
+                continue
+            seen.add(k)
+            if k in uses:
+                bad = True
+            if k not in dfs:
+                todo += succ[k]
+        if bad:
+            continue
+        up = {d: d for d in dfs}
+
+        def find(x):
+            while up[x] != x:
+                x = up[x]
+            return x
+        for ds in reach.values():
+            ds = sorted(ds)
+            for d in ds[1:]:
+                up[find(d)] = find(ds[0])
+        webs = {}
+        for d in sorted(dfs):
+            webs.setdefault(find(d), {}).setdefault(d, [0, 0])[0] = 1
+        for k, ds in reach.items():
+            if ds:
+                webs[find(min(ds))].setdefault(k, [0, 0])[1] = 1
+        if len(webs) > 1:
+            out[v] = [[(k, x[0], x[1]) for k, x in sorted(w_.items())] for _r, w_ in sorted(webs.items())]
+    return out
+
+
+def _rename_web(u, v, web, nm):
+    """u's lines with one value of v under the name nm, declared behind v."""
+    out = list(u.lines)
+    for k, d, r in web:
+        m = re.match(r"(\s+)%s = (.*);$" % v, out[k])
+        if not m:
+            out[k] = re.sub(r"\b%s\b" % v, nm, out[k])
+        else:
+            out[k] = "%s%s = %s;" % (m.group(1), nm if d else v, re.sub(r"\b%s\b" % v, nm, m.group(2)) if r else m.group(2))
+    k = next((k for k in range(u.lo, u.hi) if re.match(r"\s+(?!return\b)(?:(?:un)?signed )?\w+\*? %s;$" % v, out[k])), None)
+    if k is None:
+        return None
+    out.insert(k + 1, re.sub(r"\b%s;$" % v, nm + ";", out[k]))
+    return "\n".join(out)
+
+
+def rw_webs(u, focus):
+    """One variable holding unrelated values, one after the other: a variable of its own for one of them (Spore 00a790a0). A
+    variable's symbol key orders commutative operands and breaks register ties, and Color weighs a variable by all its
+    uses (symkeys.md 8, regalloc.md 3), so sharing a name is part of the choice. The values read or set at the differing
+    lines first."""
+    webs = var_webs(u)
+    f = set(focus)
+    near = lambda w: min((min((abs(k - x) for x in f), default=0) for k, _d, _r in w), default=0)
+    todo = sorted(((near(w), v, i) for v, ws in webs.items() for i, w in enumerate(ws)))
+    for _n, v, i in todo:
+        name = "%sw%d" % (v, i)
+        if name in u.text:
+            continue
+        t = _rename_web(u, v, webs[v][i], name)
+        if t:
+            yield "web:%s#%d" % (v, i), t
+        if i + 1 < len(webs[v]):                    # with the value after it, the two under one new name
+            both = {}
+            for k, d, r in webs[v][i] + webs[v][i + 1]:
+                x = both.setdefault(k, [0, 0])
+                both[k] = [x[0] | d, x[1] | r]
+            t = _rename_web(u, v, [(k, d, r) for k, (d, r) in sorted(both.items())], name)
+            if t:
+                yield "web:%s#%d+" % (v, i), t
+
+
+def rw_const(u, focus):
+    """A constant that c2 kept in a register, `t = 2; .. a + t; .. b + t`: written at each use, all of them and one by one.
+    c2 decides by itself which constants get a register (immcand.md); a variable is one more thing it has to colour."""
+    found = []
+    for k in range(u.lo, u.hi):
+        m = re.match(r"\s+(t\d+) = \(int\)\(\(int\)\(?(-?\d+)\)?\);$", u.lines[k])
+        if not m:
+            continue
+        w = re.compile(r"\b%s\b" % m.group(1))
+        us = [q for q in range(u.lo, u.hi) if q != k and w.search(u.lines[q]) and not re.match(r"\s+(?!return\b)(?:(?:un)?signed )?\w+\*? %s;$" % m.group(1), u.lines[q])]
+        if us and not any(re.search(r"&\s*\(?%s\b|(?:\+\+|--)\(?%s\b|\b%s\)?(?:\+\+|--| (?:[-+*/&|^]|<<|>>)?= )" % ((m.group(1),) * 3), u.lines[q]) for q in us):
+            found.append((k, w, "(int)%s" % m.group(2) if m.group(2)[0] != "-" else "(int)(%s)" % m.group(2), us))
+
+    def apply(which):
+        out = list(u.lines)
+        for k, w, c, us in which:
+            for q in us:
+                out[q] = w.sub(c, out[q])
+        gone = {k for k, _w, _c, _u in which}
+        return "\n".join(l for q, l in enumerate(out) if q not in gone)
+    if len(found) > 1:
+        yield "constall", apply(found)
+    f = set(focus)
+    for x in sorted(found, key=lambda x: (not f & set(x[3] + [x[0]]), x[0])):
+        yield "const@%d" % x[0], apply([x])
+
+
 def _near_defs(u, focus):
     """The focus lines, then the lines defining what they read."""
     out = [k for k in focus if k in u.st]
@@ -2012,6 +2250,9 @@ def candidates(u, d, families=None, wide=False):
         yield from rw_struct(u)
         yield from rw_tern(u)
         yield from itertools.islice(rw_nest(u), 3)
+    if d.dist <= 40:                                         # the instructions are there: names decide ties
+        yield from itertools.islice(rw_const(u, focus), 8)
+        yield from itertools.islice(rw_webs(u, focus), 24)
     if families == "shape":
         return
     # one of each family in turn, so a small budget sees them all

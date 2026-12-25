@@ -91,3 +91,15 @@ check("nearmiss: a store that a later one overwrites is kept, unless something b
       (_ks("*(int*)((char*)(a4)) = (int)(a8);", "*(int*)((char*)(a4) + 4) = (int)(0);", "*(int*)((char*)(a4)) = (int)(a12);"),
        _ks("*(int*)((char*)(a4)) = (int)(a8);", "FUN_00402000();", "*(int*)((char*)(a4)) = (int)(a12);"),
        _ks("*(int*)((char*)(a4)) = (int)(a8);", "*(int*)((char*)(a4) + 4) = (int)(a12);")), (True, False, False))
+# one variable, two unrelated values: each can have a variable of its own; one read by both assignments cannot
+_w = ("extern \"C\" int __cdecl FUN_00401000(int a4, int a8)\n{\n    int t1;\n    int t2;\n    t1 = (int)(a4 + 1);\n    if (a4 > t1) {\n        t1 = (int)(a8);\n"
+      "    } else if (a4 == 3) {\n        t1 = (int)(a4 + 2);\n    }\n    t2 = (int)(t1);\n    t1 = (int)(a8 + 3);\n    return t2 * t1;\n}\n")
+_u = _nm.Unit(_w, 0x401000)
+_v = _nm.var_webs(_u)
+check("nearmiss: a variable's separate values, through else if", {k: [[_u.lines[x[0]].strip()[:14] for x in w] for w in ws] for k, ws in _v.items()},
+      {"t1": [["t1 = (int)(a4 ", "if (a4 > t1) {", "t1 = (int)(a8)", "t1 = (int)(a4 ", "t2 = (int)(t1)"], ["t1 = (int)(a8 ", "return t2 * t1"]]})
+_t = dict(_nm.rw_webs(_u, []))
+check("nearmiss: one of them renamed", ["t1w1 = (int)(a8 + 3);" in _t["web:t1#1"], "return t2 * t1w1;" in _t["web:t1#1"], "    int t1w1;" in _t["web:t1#1"].split("\n"),
+                                       "t2 = (int)(t1);" in _t["web:t1#1"]], [True] * 4)
+_u = _nm.Unit("extern \"C\" int __cdecl FUN_00401000(int a4)\n{\n    int t1;\n    int t2;\n    t1 = (int)((int)2);\n    t2 = (int)(a4 + t1);\n    return t2 * t1;\n}\n", 0x401000)
+check("nearmiss: a constant's variable written out", _lines(dict(_nm.rw_const(_u, []))["const@4"])[-4:], ["t2 = (int)(a4 + (int)2);", "return t2 * (int)2;", "}", ""])

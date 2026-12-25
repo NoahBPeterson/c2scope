@@ -3516,8 +3516,18 @@ label comes after the block's own label. With the branch's counts from its PROBE
 
 So the jcc gets a backward target when that is the frequent way and a forward one only when it is the rare way:
 static prediction (backward taken, forward not taken). The same function also reorders two conditional jumps in a
-row on the same flags so that the hotter one comes first, which `~` does not cover. Without a profile the function
+row on the same flags so that the hotter one comes first, which `~` does not cover (`^` does, below). Without a profile the function
 does not run, so the sense of a forced layout is the layout's default unless a `~` says otherwise.
+
+**Which of two conditional jumps comes first: `B^`** (x86 and x64 17.00.61030, 2026-12-24). A `switch`'s compare tree
+gives `cmp; jg A; je B`: two jumps on the same flags, the greater-than one first. In a profiled build
+PogoOptBranchPairPeep puts the second one first when it is taken more often (`cmp; je B; jg A`), and only when the
+two conditions can never hold together (its table TupCCExclude), so the code does the same. `B^` makes that swap for
+block B, which ends with the first jump, and block B+1, which is the second jump alone: `layout F 0,1,2,84^,85,*`. The
+whole line is refused when block B+1 has other code, a label, or a mark of its own, when it does not follow B in the
+order, when its jump target follows it (its jump is then inverted), or when both jumps could be taken. The event is
+`block 84's jcc to 98 and block 85's to 97 traded places (^)`. Two pairs of the function WvmLoIntrin of c2.dll itself
+(0x100eefd0) are of this kind: with `4^` and `84^` the 192 instructions of its hot part come in the original's order.
 
 **Proving a function of MSVC-2012-Decomp** (`tools/prove_layout.py [VA ..]`). That project's `layout` functions have the
 original's instructions in another block order (`--record` writes a proven order into the marker, `forced 0,3,1,4,2`); the order is the profile's (c2.dll itself is a profile-guided build). The

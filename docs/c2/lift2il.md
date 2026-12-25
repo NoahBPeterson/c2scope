@@ -391,6 +391,19 @@ with a goto are UNSUPPORTED. staticbench (`ngb`, L2C_GOTO=1 -> `nga`): Spore /Od
 not), M&B 0 -> 0, no MATCH lost; DIFF rows with a goto become UNSUPPORTED (/Od 206, /O2 671, M&B 158 rows; 4 M&B rows
 have no structured form at all: backward / forward / forward-into-code mixes no rule reaches).
 
+### Loops with several entrances (`tools/manyentry.py`, 2026-12-24)
+
+A jump into the middle of a loop has no form in `if` / `while`, but C++ has one: a `case` label may stand inside a loop
+that the switch encloses (Duff's device). `duff` reads a dispatch (a jump table, a compare chain, `if (c) goto L`) into
+the blocks of one ring. cl rotates such a loop, so the block with the test often comes first in the code; the ring is
+written from the block behind the test, the test as the `do .. while`. It is the first version tried. **[C]** a Duff
+loop of calls matches at /O1 and /O2 of 15.00, the copy loop at /O1 with `n % 8` and the constant written out.
+`states` is the last resort when no rule finds a form without `goto`: `for (;;) switch (il2c_at)`, one case per label.
+It is meant to behave like the original and does not compile to its code. `L2C_MANYENTRY=0` turns both off.
+
+`tools/roundtrip.py` tests such shapes: it compiles and links a source file (`tests/data/roundtrip/flow.cpp`) and lifts
+every function from the image, with the linker's jump tables.
+
 ## Source control flow (`tools/srcflow.py`, 2026-12-24)
 
 c2 writes other jumps than the source's: it lowers a switch to a tree of compares with a jump table in it, sends a
@@ -1557,3 +1570,13 @@ variables reused for unrelated values 35% (13%), a member's address formed ahead
 the block order 20% (3%), a load kept or read again 19% (2%), a structure copied or passed by value 11%, locals cut out
 of one object, float arguments stored into the dword a merged `add esp` leaves (`add esp, 0x18; fstp [esp]`: 44 of
 the benchmark's 5,000).
+
+## A match has the right addresses too (2026-12-24)
+
+The comparison masks relocations, so it cannot see which global a load reads or which function a call reaches. The search
+that joins regions of different versions of a text (regionjoin.py) can put one version's condition over another's arms;
+where the arms differ only in an address (Spore 00fd3c10: `if (x != 1) memcpy(d, A, 64); else memcpy(d, B, 64);`) the
+result had the original's bytes and the wrong meaning. lbench's scorer now also runs tools/relcheck.py on every function
+whose bytes agree: names that end in an address, the data the object defines (float constants, strings, tables) and jump
+tables must agree with the original's. One that does not is a DIFF of class `address`, and the search goes on. Two
+operands of one commutative operation in the other order (`a * b`) are the same value and stay a match.
