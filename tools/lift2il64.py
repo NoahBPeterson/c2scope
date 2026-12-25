@@ -30,6 +30,8 @@ import argparse, collections, json, os, random, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import c2build
+_C2_BUILD = os.environ.get("C2_BUILD")
 
 import capstone
 from capstone import x86 as X
@@ -4606,7 +4608,16 @@ def check(va, size, text, workdir, flags=None, entry=None):
     open(src, "w").write(text)
     best = None
     for fl in sets:
-        res = x64check.check(_pe[path], va, size, src, fl, full_diff=os.path.join(d, "diff.txt"))
+        prev_c2 = os.environ.get("C2_BUILD")
+        if _C2_BUILD and not os.environ.get("C2_CL64"):
+            os.environ["C2_BUILD"] = _C2_BUILD
+        try:
+            res = x64check.check(_pe[path], va, size, src, fl, full_diff=os.path.join(d, "diff.txt"))
+        finally:
+            if prev_c2 is None:
+                os.environ.pop("C2_BUILD", None)
+            else:
+                os.environ["C2_BUILD"] = prev_c2
         if res["status"] == "match":
             return res
         if res.get("rows"):

@@ -26,6 +26,41 @@ import pefile
 
 RT = struct.Struct("<III")
 CHAIN = 0x4                              # UNW_FLAG_CHAININFO, UNWIND_INFO's flags nibble
+FH3_MAGICS = (0x19930520, 0x19930521, 0x19930522)
+
+
+def eh_handler_info(mm, u):
+    """For a non-chained UNWIND_INFO with UNW_FLAG_EHANDLER|UNW_FLAG_UHANDLER, return
+    (flags, handler_rva, funcinfo_rva, kind) where kind is 'FH3', 'FH4', or 'other'; else None."""
+    b = mm[u]
+    flags = b >> 3
+    if (flags & CHAIN) or not (flags & 0x3):
+        return None
+    off = (4 + 2 * mm[u + 2] + 3) & ~3
+    if u + off + 8 > len(mm):
+        return None
+    hrva, drva = struct.unpack_from("<II", mm, u + off)
+    kind = "other"
+    if 0 < drva <= len(mm) - 4:
+        magic = struct.unpack_from("<I", mm, drva)[0]
+        if magic in FH3_MAGICS:
+            kind = "FH3"
+        elif (mm[drva] & 0x80) == 0 and (mm[drva] & 0x7F) != 0:
+            hdr = mm[drva]
+            p = drva + 1
+            if hdr & 0x04:
+                b0 = mm[p] if p < len(mm) else 0
+                p += 1 if (b0 & 1) == 0 else (2 if (b0 & 3) == 1 else (3 if (b0 & 7) == 3 else (4 if (b0 & 15) == 7 else 5)))
+            ok = True
+            for bit in (0x08, 0x10):
+                if hdr & bit:
+                    r = struct.unpack_from("<I", mm, p)[0] if p + 4 <= len(mm) else 0
+                    ok = ok and (0 < r < len(mm))
+                    p += 4
+            ip_rva = struct.unpack_from("<I", mm, p)[0] if p + 4 <= len(mm) else 0
+            if ok and (ip_rva == 0 or 0 < ip_rva < len(mm)) and ((hdr & 0x18) or ip_rva):
+                kind = "FH4"
+    return flags, hrva, drva, kind
 
 
 def entries(pd):
@@ -115,6 +150,13 @@ def main(argv):
         for b, e, u in frags:
             t = chain_target(mm, u)
             mark = "" if b == va else ("  CHAININFO -> 0x%x" % (t + image) if t is not None else "")
+            if not mark:
+                eh = eh_handler_info(mm, u)
+                if eh:
+                    efl, hrva, drva, kind = eh
+                    eh_kind = "FH3 (0x%x)" % struct.unpack_from("<I", mm, drva)[0] if kind == "FH3" else (
+                        "FH4 (hdr=0x%x)" % mm[drva] if kind == "FH4" else "handler")
+                    mark = "  EH(%s flags=0x%x handler=0x%x data=0x%x)" % (eh_kind, efl, hrva + image, drva + image)
             print("  begin 0x%-9x size 0x%-5x unwind 0x%-10x%s" % (b + image, e - b, u + image, mark))
         if len(frags) > 1:
             print("  (%d fragments for one logical body: a link-time-codegen layout; plain cl /O2 "

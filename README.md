@@ -15,8 +15,8 @@ of `c2.dll` (setup checks its SHA-256):
 | Visual Studio 2012 Update 4, the x86 compiler (32-bit code) | VC11, MSVC 2012 | 17.00.61030 | the same release | `--c2 17.00-x86` | `c2force` only: every kind of line, and the block order, cold section and size / speed choices a profile makes (`docs/c2/c2force.md` "cl 17.00") |
 | [Xbox 360 XDK 2.0.9328](docs/c2/xbox360.md) (PowerPC code) | the VS2008 compiler with a PowerPC back end | 15.00.8153 | the same | `--c2 xbox360` | Xbox 360 targets (Left 4 Dead 2) |
 | [Xbox 360 XDK 6274](docs/c2/xbox360.md) (PowerPC code) | the VS2005 compiler with a PowerPC back end | 14.00.6251 | the same | `--c2 6251` | Xbox 360 titles of 2007 (Rich header build 6251) |
-| Visual Studio 2017 15.9, `Hostx86/x64` (64-bit code) | VC15 / v141, MSVC 2017 | 19.16.27054 | the same | `--c2 19.16` | partial port: `c2trace` (`raw`/`il`/`%+`), `icount`, `loadcse`, `c2ltcg`, `calleesum`, `tsweep` (`docs/c2/port-1916.md`) |
-| Visual Studio 2019 16.11, `Hostx86/x64` (64-bit code) | VC16 / v142, MSVC 2019 | 19.29.30159 | the same | `--c2 19.29` | partial port: `c2trace` (`raw`/`il`/`%+`), `icount`, `loadcse`, `c2ltcg`, `calleesum`, `tsweep` (`docs/c2/port-1929.md`) |
+| Visual Studio 2017 15.9, `Hostx86/x64` (64-bit code) | VC15 / v141, MSVC 2017 | 19.16.27054 | the same | `--c2 19.16` | partial port: `neartriage`, `inlinefind`, `c2trace` (`raw`/`il`/`%+`), `icount`, `loadcse`, `c2ltcg`, `calleesum`, `tsweep`, `lift2il64`/`x64check`, `xdata`/`ehinfo64` (`docs/c2/port-1916.md`) |
+| Visual Studio 2019 16.11, `Hostx86/x64` (64-bit code) | VC16 / v142, MSVC 2019 | 19.29.30159 | the same | `--c2 19.29` | partial port: `neartriage`, `inlinefind`, `c2trace` (`raw`/`il`/`%+`), `icount`, `loadcse`, `c2ltcg`, `calleesum`, `tsweep`, `lift2il64`/`x64check`, `xdata`/`ehinfo64` FH4 (`docs/c2/port-1929.md`) |
 
 **Looking for "VC7"?** Both are supported: VC7.1 (Visual Studio .NET 2003) is `--c2 13.10` and VC7.0 (Visual Studio
 .NET 2002) is `--c2 9466`. VC7.0's version also starts with 13.00, like the VC6 Processor Pack back end, but it is a

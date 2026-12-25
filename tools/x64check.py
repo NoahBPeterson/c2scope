@@ -22,6 +22,7 @@ Exit codes: 0 match, 1 no match / does not build, 2 usage.
 """
 import os, re, shlex, shutil, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import c2build
 import seqmatch
 
 BASE_FLAGS = ["/c", "/nologo", "/Gy"]
@@ -234,7 +235,11 @@ def cl_argv(cmd):
 def run_cl(args, cwd):
     cmd = os.environ.get("C2_CL64")
     if not cmd:
-        raise SystemExit("x64check: set C2_CL64 to the x64 compiler command (see x64check.py's usage)")
+        if c2build.get("arch") == "x64":
+            import msvc
+            margs = [os.path.join(cwd, a) if not a.startswith(("/", "-")) and not os.path.isabs(a) else a for a in args]
+            return msvc.run("cl", margs, capture=True)
+        raise SystemExit("x64check: set C2_CL64 to the x64 compiler command (or pass --c2 <x64-build>, e.g. 17.00, 19.16, 19.29)")
     p = subprocess.run(cl_argv(cmd) + args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT)
     return p.returncode, p.stdout.decode("utf-8", "replace")

@@ -48,7 +48,7 @@ def _load_rs():
 _RS = _load_rs()
 
 REGS = re.compile(r"\b(?:[re]?(?:ax|bx|cx|dx|si|di|bp|sp)|[abcd]l|[abcd]h|sil|dil|bpl|spl|r(?:8|9|1[0-5])[dwb]?|"
-                  r"xmm1[0-5]|xmm[0-9])\b")
+                  r"[xy]mm1[0-5]|[xy]mm[0-9])\b")
 SLOT = re.compile(r"\[(?:rsp|rbp)(?: ([+-]) (0x[0-9a-f]+|\d+))?\]")
 FULL = {}
 for _n, _ws in (("rax", "eax ax al ah"), ("rbx", "ebx bx bl bh"), ("rcx", "ecx cx cl ch"), ("rdx", "edx dx dl dh"),

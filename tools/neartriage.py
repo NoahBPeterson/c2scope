@@ -73,7 +73,7 @@ for _f, _q in (("a", "rax"), ("c", "rcx"), ("d", "rdx"), ("b", "rbx"), ("si", "r
 for _k in range(8, 16):
     for _s in ("", "d", "w", "b"):
         FAMILY["r%d%s" % (_k, _s)] = "r%d" % _k
-_REG = r"r(?:[89]|1[0-5])[dwb]?|[re]?[abcd]x|[abcd][lh]|[re]?[sd]il?|[re]?[sb]pl?|st\(\d\)|xmm\d+"
+_REG = r"r(?:[89]|1[0-5])[dwb]?|[re]?[abcd]x|[abcd][lh]|[re]?[sd]il?|[re]?[sb]pl?|st\(\d\)|[xy]mm\d+"
 REGTOK = re.compile(r"\b(%s)(?![\w(])" % _REG)
 REGFULL = re.compile(_REG)
 SAVED = {"b", "si", "di", "bp"} | ({"r12", "r13", "r14", "r15"} if X64 else set())
@@ -81,13 +81,13 @@ SCRATCH = {"a", "c", "d"} | ({"r8", "r9", "r10", "r11"} if X64 else set())
 
 
 def fam(r):
-    if r.startswith(("st(", "xmm")):
+    if r.startswith(("st(", "xmm", "ymm")):
         return r
     return FAMILY.get(r, r)
 
 
 def width(r):
-    if r.startswith(("st(", "xmm")):
+    if r.startswith(("st(", "xmm", "ymm")):
         return r[:2]
     if re.fullmatch(r"[abcd][lh]|[sd]il|[sb]pl|r\d+b", r):
         return "8"
@@ -107,14 +107,18 @@ CC_INV = {a[1:]: b[1:] for a, b in JCC_INV.items()}
 CC_MIRROR = {a[1:]: b[1:] for a, b in JCC_MIRROR.items()}
 CC_WORDS = dict(l="<", le="<=", g=">", ge=">=", b="< unsigned", be="<= unsigned", a="> unsigned", ae=">= unsigned", e="==",
                 ne="!=")
-COMMUTATIVE = {"add", "and", "or", "xor", "imul", "test", "xchg", "addss", "addsd", "mulss", "mulsd", "fadd", "fmul",
-               "faddp", "fmulp", "paddd", "pand", "por", "pxor", "andps", "orps", "xorps", "minss", "maxss"}
-LOADS = {"mov", "movss", "movsd", "fld", "fild", "movzx", "movsx", "movaps", "movups", "movd", "movq"}
+COMMUTATIVE = {"add", "and", "or", "xor", "imul", "test", "xchg", "addss", "addsd", "mulss", "mulsd", "addps", "mulps",
+               "addpd", "mulpd", "fadd", "fmul", "faddp", "fmulp", "paddd", "pand", "por", "pxor", "andps", "orps",
+               "xorps", "minss", "maxss", "minsd", "maxsd", "vaddss", "vaddsd", "vmulss", "vmulsd", "vminss", "vmaxss",
+               "vminsd", "vmaxsd", "vaddps", "vmulps", "vaddpd", "vmulpd", "vpaddd", "vpand", "vpor", "vpxor",
+               "vandps", "vorps", "vxorps"}
+LOADS = {"mov", "movss", "movsd", "fld", "fild", "movzx", "movsx", "movaps", "movups", "movapd", "movupd", "movd",
+         "movq", "vmovss", "vmovsd", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovd", "vmovq", "vmovdqa", "vmovdqu"}
 X87_REV = {"fsub": "fsubr", "fsubr": "fsub", "fsubp": "fsubrp", "fsubrp": "fsubp", "fdiv": "fdivr", "fdivr": "fdiv",
            "fdivp": "fdivrp", "fdivrp": "fdivp", "fisub": "fisubr", "fisubr": "fisub", "fidiv": "fidivr",
            "fidivr": "fidiv"}
 CMPS = {"cmp", "test", "fcom", "fcomp", "fucom", "fucomp", "fcomi", "fcomip", "fucomi", "fucomip", "comiss", "comisd",
-        "ucomiss", "ucomisd", "ficom", "ficomp", "fcompi", "fucompi"}
+        "ucomiss", "ucomisd", "vcomiss", "vcomisd", "vucomiss", "vucomisd", "ficom", "ficomp", "fcompi", "fucompi"}
 MEM = re.compile(r"^((?:\w+ ptr )?)((?:[cdefgs]s:)?)\[(.*)\]$")
 
 
@@ -1168,7 +1172,7 @@ def next_step(res, ctx):
     cmd = _next_step(res, ctx)
     import c2build
     if cmd and c2build.table() is not None:
-        cmd = re.sub(r"(\.py(?: \w+)?)( )", r"\1 --c2 %s\2" % c2build.cli_name(), cmd, 1)
+        cmd = re.sub(r"(\.py(?: \w+)?)( )", r"\1 --c2 %s\2" % c2build.cli_name(), cmd, count=1)
     return cmd
 
 
@@ -1182,15 +1186,35 @@ def _next_step(res, ctx):
     import c2build
     ncolor_x86 = c2build.table() is not None and c2build.name().startswith("17.00") and not X64
     if X64:
-        x64 = {
-            "registers": "%sc2ncol.py %s --func %s --why -- %s   (then ncolsim.py whatif)" % (u, S, F, FL),
-            "operand-order": "%saddrwhy.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
-            "issue-order": "%sc2sched17.py %s --func %s --ready -- %s" % (u, S, F, FL),
-            "slots": "%sc2force.py %s --func %s --image EXE --va VA --size N -- %s   (slot lines: which element "
-                     "goes where)" % (u, S, F, FL),
-        }
-        if cls in x64 and not (cls == "operand-order" and sub != "sib"):
-            return x64[cls]
+        has_ncol = "ncol" in (c2build.get("hooks") or {})
+        if has_ncol:
+            x64 = {
+                "registers": "%sc2ncol.py %s --func %s --why -- %s   (then ncolsim.py whatif)" % (u, S, F, FL),
+                "operand-order": "%saddrwhy.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
+                "issue-order": "%sc2sched17.py %s --func %s --ready -- %s" % (u, S, F, FL),
+                "slots": "%sc2force.py %s --func %s --image EXE --va VA --size N -- %s   (slot lines: which element "
+                         "goes where)" % (u, S, F, FL),
+            }
+            if cls in x64 and not (cls == "operand-order" and sub != "sib"):
+                return x64[cls]
+        else:
+            partial_x64 = {
+                "registers": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2ncol is not ported to "
+                             "this build)" % (u, S, F, FL),
+                "issue-order": "%sc2trace.py il %s --func %s --at @Schedule@8,@Encode@4 -- %s   (c2sched17 is not "
+                               "ported to this build)" % (u, S, F, FL),
+                "slots": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2slots is not ported to "
+                         "this build)" % (u, S, F, FL),
+                "frame-size": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s" % (u, S, F, FL),
+                "tail-merge": "%sc2trace.py il %s --func %s --at @FgDoLateFlowOpts@8,@Encode@4 -- %s" % (u, S, F, FL),
+                "block-order": "%sc2trace.py il %s --func %s --at @FgCodeMotion@4,@Encode@4 -- %s" % (u, S, F, FL),
+                "operand-order": "%sc2trace.py il %s --func %s --at @Lower@4,@NColor@4 -- %s   (symkeys is not ported "
+                                 "to this build)" % (u, S, F, FL),
+                "motion": "%sc2trace.py il %s --func %s --diff @Lower@4,@Schedule@8 -- %s" % (u, S, F, FL),
+                "saved-set": "%sicount.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
+            }
+            if cls in partial_x64:
+                return partial_x64[cls]
     if ncolor_x86 and cls == "registers":      # cl 17.00 x86 runs NColor: regs / scratch / rasim do not apply
         return "%sc2ncol.py %s --func %s --why -- %s   (then ncolsim.py why / whatif)" % (u, S, F, FL)
     if cls == "values" and sub == "biased-pointer":

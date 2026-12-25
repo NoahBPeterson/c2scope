@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The C++ exception tables of one x64 function (x64 __CxxFrameHandler3 FuncInfo), decoded so the
-lifter can rebuild the objects whose destructors run on unwind instead of wrapping the body in try/catch.
+"""The C++ exception tables of one x64 function (x64 __CxxFrameHandler3 FuncInfo and VS2019+ __CxxFrameHandler4
+FuncInfo4), decoded so the lifter can rebuild the objects whose destructors run on unwind instead of wrapping the
+body in try/catch.
 
     from ehinfo64 import eh_info
     info = eh_info(img, va)     # None when the function has no C++ frame handler
@@ -119,8 +120,61 @@ def frame_of(codes, freg, foff):
     return {"pushes": pushes, "alloc": alloc, "saves": saves, "xsaves": xsaves, "fpreg": fp, "total": total}
 
 
+def _fh4_u(buf, pos):
+    """Read one FH4 compressed unsigned integer from buf[pos:] -> (value, next_pos)."""
+    b0 = buf[pos]
+    if (b0 & 1) == 0:
+        return b0 >> 1, pos + 1
+    if (b0 & 3) == 1:
+        return (b0 >> 2) | (buf[pos + 1] << 6), pos + 2
+    if (b0 & 7) == 3:
+        return (b0 >> 3) | (buf[pos + 1] << 5) | (buf[pos + 2] << 13), pos + 3
+    if (b0 & 15) == 7:
+        return (b0 >> 4) | (buf[pos + 1] << 4) | (buf[pos + 2] << 12) | (buf[pos + 3] << 20), pos + 4
+    return struct.unpack_from("<I", buf, pos + 1)[0], pos + 5
+
+
+def _in_img(img, rva):
+    if not rva:
+        return False
+    size = getattr(img.pe.OPTIONAL_HEADER, "SizeOfImage", 0)
+    return 0 < rva < size
+
+
+def _is_fh4(img, fi):
+    """True when fi points to a plausible VS2019+ __CxxFrameHandler4 FuncInfo4 header."""
+    try:
+        raw = img.read(fi, 24)
+    except Exception:
+        return False
+    if len(raw) < 5:
+        return False
+    hdr = raw[0]
+    if hdr & 0x80 or (hdr & 0x7F) == 0:
+        return False
+    p = 1
+    if hdr & 0x04:                         # BBTFlags (compressed uint)
+        if p >= len(raw):
+            return False
+        _, p = _fh4_u(raw, p)
+    if hdr & 0x08:                         # dispUnwindMap
+        if p + 4 > len(raw) or not _in_img(img, struct.unpack_from("<I", raw, p)[0]):
+            return False
+        p += 4
+    if hdr & 0x10:                         # dispTryBlockMap
+        if p + 4 > len(raw) or not _in_img(img, struct.unpack_from("<I", raw, p)[0]):
+            return False
+        p += 4
+    if p + 4 > len(raw):                   # dispIPtoStateMap
+        return False
+    ip_rva = struct.unpack_from("<I", raw, p)[0]
+    if ip_rva and not _in_img(img, ip_rva):
+        return False
+    return bool((hdr & 0x18) or ip_rva)
+
+
 def funcinfo_of(img, va):
-    """(primary begin VA, UNWIND fields, FuncInfo VA) for the function at va, or None."""
+    """(primary begin VA, UNWIND fields, FuncInfo VA) for the function at va (FH3 or FH4), or None."""
     pd = pdata(img)
     if va not in pd:
         return None
@@ -134,9 +188,13 @@ def funcinfo_of(img, va):
     if u[5] is None or not (u[0] & 0x3):
         return None
     fi = img.base + _u32(img, u[6])
-    if _u32(img, fi) not in MAGICS:
+    try:
+        magic = _u32(img, fi)
+    except Exception:
         return None
-    return va, u, fi
+    if magic in MAGICS or _is_fh4(img, fi):
+        return va, u, fi
+    return None
 
 
 def _rcx_from(insns, k, frame):
@@ -232,11 +290,115 @@ def cleanup(img, va, frame, names=None):
     return out
 
 
+def _eh_info_fh4(img, va, pva, u, fi, names=None):
+    """Decode a VS2019+ __CxxFrameHandler4 FuncInfo4 into the same schema as FH3 eh_info()."""
+    flags, plen, codes, freg, foff, hva, hdata, chain = u
+    frame = frame_of(codes, freg, foff)
+    raw = img.read(fi, 32)
+    hdr, p = raw[0], 1
+    if hdr & 0x04:
+        _, p = _fh4_u(raw, p)
+    d_um = struct.unpack_from("<I", raw, p)[0] if hdr & 0x08 else 0
+    if hdr & 0x08:
+        p += 4
+    d_try = struct.unpack_from("<I", raw, p)[0] if hdr & 0x10 else 0
+    if hdr & 0x10:
+        p += 4
+    d_ip = struct.unpack_from("<I", raw, p)[0]
+    states = []
+    if d_um:
+        ub = img.read(img.base + d_um, 4096)
+        n_um, up = _fh4_u(ub, 0)
+        pos_to_idx = {}
+        for s in range(n_um):
+            start_pos = up
+            pos_to_idx[start_pos] = s
+            nxt, up = _fh4_u(ub, up)
+            typ, off = nxt & 3, nxt >> 2
+            to = pos_to_idx.get(start_pos - off, -1) if off else -1
+            act = 0
+            st = {"state": s, "to": to, "action": 0}
+            if typ in (1, 2):
+                act_rva = struct.unpack_from("<i", ub, up)[0]
+                up += 4
+                obj, up = _fh4_u(ub, up)
+                act = img.base + act_rva if act_rva else 0
+                st["action"] = act
+                if act:
+                    rcx = _home(("framep", obj, 0), frame) if typ == 2 else (
+                        ("argval", (obj - frame["total"] - 8) // 8)
+                        if (obj - frame["total"] - 8) >= 0 and (obj - frame["total"] - 8) % 8 == 0
+                        and (obj - frame["total"] - 8) // 8 < 4 else ("frame", obj))
+                    call = {"target": act, "via": "fh4-dtor", "rcx": rcx}
+                    if names:
+                        call["name"] = names.get(act)
+                    st["cleanup"] = {"calls": [call], "raw": []}
+            elif typ == 3:
+                act_rva = struct.unpack_from("<i", ub, up)[0]
+                up += 4
+                act = img.base + act_rva if act_rva else 0
+                st["action"] = act
+                if act:
+                    st["cleanup"] = cleanup(img, act, frame, names)
+            states.append(st)
+    tries = []
+    if d_try:
+        tbuf = img.read(img.base + d_try, 4096)
+        nt, tp = _fh4_u(tbuf, 0)
+        for _ in range(nt):
+            lo, tp = _fh4_u(tbuf, tp)
+            hi, tp = _fh4_u(tbuf, tp)
+            ch, tp = _fh4_u(tbuf, tp)
+            dh = struct.unpack_from("<I", tbuf, tp)[0]
+            tp += 4
+            cs = []
+            if dh:
+                hbuf = img.read(img.base + dh, 4096)
+                nh, hp = _fh4_u(hbuf, 0)
+                for _ in range(nh):
+                    hh = hbuf[hp]
+                    hp += 1
+                    adj = 0
+                    if hh & 0x01:
+                        adj, hp = _fh4_u(hbuf, hp)
+                    dt = struct.unpack_from("<I", hbuf, hp)[0] if hh & 0x02 else 0
+                    if hh & 0x02:
+                        hp += 4
+                    obj = 0
+                    if hh & 0x04:
+                        obj, hp = _fh4_u(hbuf, hp)
+                    dho = struct.unpack_from("<I", hbuf, hp)[0]
+                    hp += 4
+                    nc = (hh >> 4) & 3
+                    for _c in range(nc):
+                        if hh & 0x08:
+                            hp += 4
+                        else:
+                            _, hp = _fh4_u(hbuf, hp)
+                    cs.append({"adj": adj, "type": img.base + dt if dt else 0, "obj": obj,
+                               "handler": img.base + dho, "frame": 0})
+            tries.append({"low": lo, "high": hi, "catch_high": ch, "catches": cs})
+    ip = []
+    if d_ip and not (hdr & 0x02):          # non-separated IP2StateMap4
+        ib = img.read(img.base + d_ip, 4096)
+        nip, ipos = _fh4_u(ib, 0)
+        cur_ip = pva
+        for _ in range(nip):
+            delta, ipos = _fh4_u(ib, ipos)
+            st_enc, ipos = _fh4_u(ib, ipos)
+            cur_ip += delta
+            ip.append((cur_ip, st_enc - 1))
+    return {"va": va, "primary": pva, "funcinfo": fi, "magic": hdr, "fh": 4, "max_state": len(states),
+            "unwind_help": 0, "frame": frame, "prolog": plen, "states": states, "tries": tries, "ip2state": ip}
+
+
 def eh_info(img, va, names=None):
     got = funcinfo_of(img, va)
     if not got:
         return None
     pva, u, fi = got
+    if _u32(img, fi) not in MAGICS:
+        return _eh_info_fh4(img, va, pva, u, fi, names)
     flags, plen, codes, freg, foff, hva, hdata, chain = u
     frame = frame_of(codes, freg, foff)
     magic, maxst, d_um, ntry, d_try, nip, d_ip, uhelp = struct.unpack("<IiIIIIIi", img.read(fi, 32))
@@ -262,14 +424,15 @@ def eh_info(img, va, names=None):
     for k in range(nip):
         e = img.base + d_ip + 8 * k
         ip.append((img.base + _u32(img, e), _i32(img, e + 4)))
-    return {"va": va, "primary": pva, "funcinfo": fi, "magic": magic, "max_state": maxst, "unwind_help": uhelp,
-            "frame": frame, "prolog": plen, "states": states, "tries": tries, "ip2state": ip}
+    return {"va": va, "primary": pva, "funcinfo": fi, "magic": magic, "fh": 3, "max_state": maxst,
+            "unwind_help": uhelp, "frame": frame, "prolog": plen, "states": states, "tries": tries, "ip2state": ip}
 
 
 def describe(info):
     f = info["frame"]
-    out = ["0x%x  FuncInfo 0x%x  states %d  tries %d  UnwindHelp [rsp+%#x]  frame: push %s alloc %#x total %#x%s"
-           % (info["va"], info["funcinfo"], info["max_state"], len(info["tries"]), info["unwind_help"],
+    fh_tag = "FH4(hdr=%#x)" % info["magic"] if info.get("fh") == 4 else "UnwindHelp [rsp+%#x]" % info["unwind_help"]
+    out = ["0x%x  FuncInfo 0x%x  states %d  tries %d  %s  frame: push %s alloc %#x total %#x%s"
+           % (info["va"], info["funcinfo"], info["max_state"], len(info["tries"]), fh_tag,
               ",".join(f["pushes"]) or "-", f["alloc"], f["total"],
               "  saves " + ",".join("%s@%#x" % kv for kv in f["saves"].items()) if f["saves"] else "")]
     for s in info["states"]:
@@ -310,5 +473,6 @@ if __name__ == "__main__":
     img = L.Image()
     names = load_names()
     for a in sys.argv[1:]:
-        info = eh_info(img, int(a, 16), names)
-        print(describe(info) if info else "0x%s: no C++ frame handler" % a)
+        va = int(a, 16)
+        info = eh_info(img, va, names)
+        print(describe(info) if info else "0x%x: no C++ frame handler" % va)
