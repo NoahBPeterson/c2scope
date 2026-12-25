@@ -1,6 +1,6 @@
 # c2force on cl 17.00.61030 (Visual C++ 2012), both compilers: every kind of line applied once (docs/c2/c2force.md
 # "cl 17.00"), the code changed, and the forced program printing what the unforced one prints. tests/data/c2f17: f.cpp,
-# t.cpp, s.cpp, p.c and their drivers; al.cpp, par.cpp, m.cpp, i.cpp and sw.c have their own main. Runs once, whatever C2_BUILD
+# t.cpp, s.cpp, p.c and their drivers; al.cpp, par.cpp, m.cpp, i.cpp, jp.cpp and sw.c have their own main. Runs once, whatever C2_BUILD
 # is, when the two traced toolchains are set up.
 import concurrent.futures as _cf, json as _json, re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 
@@ -42,6 +42,15 @@ _F17 = [
     ("f.cpp", "cm", ["layout:0,4,5,6,1~,2,3,7,8,9"], "refused", "", 86, False),     # block 1 has no jcc
     ("f.cpp", "cm", ["layout:0,1,2~,3,4,5,6,7,8,9"], "refused", "", 86, False),     # block 3 follows block 2
     ("f.cpp", "cm", ["layout:0,3,4,5,1,2,6,7,8"], "applied", "", 64),
+    # `B^`: a switch's `cmp; jg; je` with the two jumps the other way round (blocks 0 and 1); refused when block 1 does
+    # not follow, when its target does (its jcc is then inverted), when it has other code, or when both can be taken
+    ("jp.cpp", "sp", ["layout:0^,*"], "applied", "", 0),
+    ("jp.cpp", "sp", ["layout:0^,1/*"], "applied", "", 0),
+    ("jp.cpp", "sp", ["layout:0^,2,*"], "refused", "", 0, False),
+    ("jp.cpp", "sp", ["layout:0^,1,8,*"], "refused", "", 0, False),
+    ("jp.cpp", "sp", ["layout:2^,*"], "refused", "", 0, False),
+    ("jp.cpp", "sp", ["layout:0,1,2^,*"], "refused", "", 0, False),
+    ("jp.cpp", "fl", ["layout:0,1,2^,*"], "refused", "", 64, False),
     ("f.cpp", "cm", ["layout:*/4,7"], "applied", "", 0),
     ("t.cpp", "tj", ["layout:*/2,3,5"], "applied", "", 0),
     # blocks 1 and 3 end in a call that does not return: FgCodeMotion moves them to the end, except in a laid-out
@@ -117,7 +126,7 @@ def _f17(job):
     c2, (src, fn, force, want, flags, only) = job[0], job[1][:6]
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
-    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "par.cpp", "sw.c", "k.c", "rl.c", "nc.c") else os.path.join(D, "drv%s.cpp" % src[0])
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "par.cpp", "sw.c", "k.c", "rl.c", "nc.c", "jp.cpp") else os.path.join(D, "drv%s.cpp" % src[0])
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
                  fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
                 ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +
