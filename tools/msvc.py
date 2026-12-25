@@ -185,23 +185,32 @@ def run_no_uac_virt(cmd, env=None, stdout=None, stderr=subprocess.STDOUT, timeou
             raise
 
 
-def server_dir():
-    """The prefix's wineserver directory: /tmp/.wine-<uid>/server-<dev>-<ino> (keyed by the prefix directory itself)."""
-    st = PREFIX.stat()
-    return "/tmp/.wine-%d/server-%x-%x" % (os.getuid(), st.st_dev, st.st_ino)
+def server_sockets():
+    """Where the prefix's wineserver may have its socket, <dir>/server-<dev>-<ino>/socket, by build of Wine.
+
+    Upstream: <dir> is /tmp/.wine-<uid>. Debian and Ubuntu (their patch fixes/temporary-directory.patch):
+    /run/user/<uid>/wine when /run/user/<uid> can be opened, else a random name under $TMPDIR or /tmp, which Wine
+    keeps in the file <prefix>/wineserver."""
+    st, uid = PREFIX.stat(), os.getuid()
+    dirs = ["/tmp/.wine-%d" % uid, "/run/user/%d/wine" % uid]
+    try:
+        dirs.append(os.path.join(os.environ.get("TMPDIR") or "/tmp", (PREFIX / "wineserver").read_text().strip()))
+    except OSError:
+        pass
+    return ["%s/server-%x-%x/socket" % (d, st.st_dev, st.st_ino) for d in dirs]
 
 
 def server_alive():
-    """True if the prefix's wineserver accepts connections (its socket is server_dir()/socket)."""
+    """True if the prefix's wineserver accepts connections on one of server_sockets()."""
     import socket
-    s = socket.socket(socket.AF_UNIX)
-    try:
-        s.connect(server_dir() + "/socket")
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
+    for path in server_sockets():
+        with socket.socket(socket.AF_UNIX) as s:
+            try:
+                s.connect(path)
+                return True
+            except OSError:
+                pass
+    return False
 
 
 KEEPER = PREFIX.parent / (PREFIX.name + ".keeper")
@@ -303,7 +312,11 @@ def ensure_wine(e, reset=False):
     so the server is started through wine itself. With the server up, `start_keeper` keeps it up. Windows: nothing.
 
     reset: the server answered a connect but a wine client failed on it (`cannot find the server port`): kill the
-    server and the keeper and start both again."""
+    server and the keeper and start both again.
+
+    If the server cannot be seen although a client runs in the prefix, its socket is in a place server_sockets() does not
+    know: a keeper that is running is left alone then. Killed and started again per compile it took the server from under
+    the others, and before that each compile added one (2026-12-23, Ubuntu's Wine 9.0: over 1,500, 29 GB, after 75 minutes)."""
     if NATIVE or os.environ.get("MSVC_ENSURE_WINE") == "0":
         # (0: a wine wrapper gives each call its own prefix from a pool; a start here would wait for a busy slot
         # while holding this lock)
@@ -317,6 +330,8 @@ def ensure_wine(e, reset=False):
             PREFIX.mkdir(parents=True)
             subprocess.run(["wineboot", "-i"], start_new_session=True, **quiet)
         if reset or not server_alive():
+            if not reset and keeper_pid() and server_answers(e) and not server_alive():
+                return
             recover_wine(e)
             if KEEP:
                 start_keeper(e)
