@@ -1782,16 +1782,19 @@ static int fsinlist(DWORD o, DWORD sym) { DWORD n = rd(o + 8); int k = 0;
     for (; n && k++ < 100000; n = rd(n)) if (rd(n + 4) == sym) return 1;
     return 0;
 }
-static int fsunlink(DWORD sym) {                    /* take sym out of every overlay list; 1 if it was in one */
-    DWORD o = fsOVL(), *pp, n; int was = 0, k = 0;
+static int fsinany(DWORD sym) {                     /* 1 if sym is listed in any overlay */
+    DWORD o = fsOVL(); int k = 0;
+    for (; o && k++ < 100000; o = rd(o + FS_ONEXT)) if (fsinlist(o, sym)) return 1;
+    return 0;
+}
+static void fsunlink_other(DWORD sym, DWORD keep) { /* take sym out of every overlay list except keep */
+    DWORD o = fsOVL(), *pp, n; int k = 0;
     for (; o && k++ < 100000; o = rd(o + FS_ONEXT)) {
-        if (!fsinlist(o, sym)) continue;
-        was = 1;
+        if (o == keep || !fsinlist(o, sym)) continue;
         if (rd(rd(o + 8)) == 0) continue;            /* its only member stays listed: fsempty drops the range */
         for (pp = (DWORD *)(o + 8); (n = *pp) != 0; pp = (DWORD *)n)
             if (rd(n + 4) == sym) { *pp = rd(n); break; }
     }
-    return was;
 }
 static void fsappend(DWORD o, DWORD sym) {          /* at the tail: StkUpdateOverlayOffsets reads the head's offset */
     DWORD *pp = (DWORD *)(o + 8), *node = (DWORD *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 8);
@@ -1822,7 +1825,7 @@ static void force_slot(Regs *r, DWORD *stk) {
     char fn[FNMAX], nm[VNMAX], xn[VNMAX];
     static char why[MAXFE][300];
     int i, j, e, nel, ncol, gs = 0, hits, nc = 0, c, q, drop;
-    static int ce[MAXFE], cd[MAXFE], cok[MAXFE]; static long coff[MAXFE]; static DWORD cov[MAXFE];   /* static: 10 KB */
+    static int ce[MAXFE], cd[MAXFE], cok[MAXFE]; static BYTE cwas[MAXFE]; static long coff[MAXFE]; static DWORD cov[MAXFE];   /* static: 12 KB */
     DWORD n2s, lod, col, func, sym, xs;
     if (!nfsdir || !fcurname(fn, sizeof fn)) return;
     if (FS86) fsctx = *flocp(&fs64this, r, stk);
@@ -1843,9 +1846,9 @@ static void force_slot(Regs *r, DWORD *stk) {
             if (d->idx >= 0 ? j == d->idx : fsmatch(d->var, nm)) { if (e < 0) e = j; hits++; }
         }
         if (e < 0) {
-            char ls[400]; int m = 0;
+            static char ls[16384]; int m = 0;
             ls[0] = 0;
-            for (j = 0; j < nel && m < (int)sizeof ls - 100; j++) {
+            for (j = 0; j < nel && m < (int)sizeof ls - 300; j++) {
                 xs = rd(n2s + 4 * j); fsname(xs, xn, sizeof xn);
                 m += _snprintf(ls + m, sizeof ls - m, m ? " %s@%ld" : "%s@%ld", xn, fsoff(xs));
             }
@@ -1932,18 +1935,21 @@ static void force_slot(Regs *r, DWORD *stk) {
             out("# c2force %d refused %s %s elem %d size %ld %ld want %ld: %s\n", d->n, fn, nm, ce[c], (long)rd(sym + FS_SIZE),
                 fsoff(sym), coff[c], why[c]);
     }
-    for (c = 0; c < nc; c++) {                                   /* 3: apply */
+    for (c = 0; c < nc; c++) {                                   /* 3a: append to destinations, then update offsets */
         FSDir *d = &fsdir[cd[c]]; long was;
         if (!cok[c]) continue;
         sym = rd(n2s + 4 * ce[c]);
         fsname(sym, nm, sizeof nm);
         was = fsoff(sym);
-        if (!fsinlist(cov[c], sym) && fsunlink(sym)) fsappend(cov[c], sym);   /* (13.10 lists address-taken ones only) */
+        cwas[c] = (BYTE)fsinany(sym);                            /* (13.10 lists address-taken ones only) */
+        if (cwas[c] && !fsinlist(cov[c], sym)) fsappend(cov[c], sym);
         if (rb(sym + FS_KIND) == 3) *(DWORD *)(sym + FS_TOFF) = (DWORD)coff[c];
         else *(DWORD *)(rd(sym + FS_SSR) + FS_SSROFF) = (DWORD)coff[c];
         out("# c2force %d applied %s %s elem %d size %ld %ld -> %ld slot %ld %ld\n", d->n, fn, nm, ce[c],
             (long)rd(sym + FS_SIZE), was, coff[c], (long)rd(cov[c]), (long)rd(cov[c] + 4));
     }
+    for (c = 0; c < nc; c++)                                     /* 3b: unlink old overlays after destinations join */
+        if (cok[c] && cwas[c]) fsunlink_other(rd(n2s + 4 * ce[c]), cov[c]);   /* (keeps cyclic singleton swaps clean) */
     fsempty();
 }
 
@@ -2281,7 +2287,7 @@ static void force_slot64(Regs *r, DWORD *stk) {
     static char why[MAXFE][300];
     static DWORD node[MAXFC64];
     int i, j, e, nel, ncol, npar, nP, gs = 0, hits, nc = 0, c, q, drop, k, tc, nn;
-    static int ce[MAXFE], cd[MAXFE], cok[MAXFE], ccol[MAXFE]; static long coff[MAXFE];   /* static: 10 KB */
+    static int ce[MAXFE], cd[MAXFE], cok[MAXFE], ccol[MAXFE], cec[MAXFE]; static long coff[MAXFE];   /* static: 12 KB */
     DWORD th, tls, n2s, lod, col, func, mod, sym, xs, o;
     long cap;
     if (!nfsdir || !fcurname(fn, sizeof fn)) return;
@@ -2315,9 +2321,9 @@ static void force_slot64(Regs *r, DWORD *stk) {
         }
         fs64pos(nb, sizeof nb, d->home >= 0, d->off);
         if (e < 0) {
-            char ls[400]; int m = 0;
+            static char ls[16384]; int m = 0;
             ls[0] = 0;
-            for (j = 0; j < nel && m < (int)sizeof ls - 100; j++) {
+            for (j = 0; j < nel && m < (int)sizeof ls - 300; j++) {
                 xs = rd(n2s + 4 * j); fsname(xs, xn, sizeof xn);
                 for (ec = 0; ec < ncol && !fsbit(rd(col + FS_CSZ * ec), j); ec++) ;
                 fs64pos(ob, sizeof ob, ec < npar, fsoff(xs));
@@ -2426,25 +2432,29 @@ static void force_slot64(Regs *r, DWORD *stk) {
         out("# c2force %d refused %s %s elem %d size %ld %s want %s: %s\n", d->n, fn, nm, ce[c], (long)rd(sym + FS_SIZE),
             ob, nb, why[c]);
     }
-    for (c = 0; c < nc; c++) {                                   /* 3: apply */
-        FSDir *d = &fsdir[cd[c]]; int ec; DWORD *pp, x;
+    for (c = 0; c < nc; c++) {                                   /* 3a: append to destinations, then update offsets */
+        FSDir *d = &fsdir[cd[c]]; int ec;
         if (!cok[c]) continue;
         sym = rd(n2s + 4 * ce[c]);
         fsname(sym, nm, sizeof nm);
         for (ec = 0; ec < ncol && !fsbit(rd(col + FS_CSZ * ec), ce[c]); ec++) ;
+        cec[c] = ec;
         fs64pos(ob, sizeof ob, ec < npar, fsoff(sym));
         fs64pos(nb, sizeof nb, ccol[c] < npar, coff[c]);
         fs64pos(bb, sizeof bb, ccol[c] < npar, (long)rd(node[ccol[c]]));
-        if (ccol[c] != ec) {                     /* out of its node's list (its only member stays: the size goes) */
-            if (rd(rd(node[ec] + 8)) != 0)
-                for (pp = (DWORD *)(node[ec] + 8); (x = *pp) != 0; pp = (DWORD *)x)
-                    if (rd(x + 4) == sym) { *pp = rd(x); break; }
-            if (!fsinlist(node[ccol[c]], sym)) fsappend(node[ccol[c]], sym);
-        }
+        if (ccol[c] != ec && !fsinlist(node[ccol[c]], sym)) fsappend(node[ccol[c]], sym);
         if (rb(sym + FS_KIND) == 3) *(DWORD *)(sym + FS_TOFF) = (DWORD)coff[c];
         else *(DWORD *)(rd(sym + FS_SSR) + FS_SSROFF) = (DWORD)coff[c];
         out("# c2force %d applied %s %s elem %d size %ld %s -> %s slot %s %ld\n", d->n, fn, nm, ce[c],
             (long)rd(sym + FS_SIZE), ob, nb, bb, (long)rd(node[ccol[c]] + 4));
+    }
+    for (c = 0; c < nc; c++) {                                   /* 3b: unlink old nodes after destinations join */
+        DWORD *pp, x;
+        if (!cok[c] || ccol[c] == cec[c]) continue;
+        sym = rd(n2s + 4 * ce[c]);
+        if (rd(rd(node[cec[c]] + 8)) != 0)                       /* (its only member stays: the loop below zeroes size) */
+            for (pp = (DWORD *)(node[cec[c]] + 8); (x = *pp) != 0; pp = (DWORD *)x)
+                if (rd(x + 4) == sym) { *pp = rd(x); break; }
     }
     for (k = npar; nc && k < ncol; k++) {   /* a local colour none of whose listed members stays in it keeps no range */
         DWORD x; int stays = 0, qq = 0;

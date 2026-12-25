@@ -96,6 +96,10 @@ _F17 = [
     ("f.cpp", "cm", ["prio:s=last"], "applied", "", 0),
     ("s.cpp", "fr", ["corder:v<u"], "applied", "", 0),
     ("s.cpp", "fr", ["sswap:u=v"], "applied applied", "", 0),
+    # cyclic stack-slot permutations across singleton overlays and a parameter home (+8); sswap by @IDX
+    ("cyc.c", "cyc5", ["slot:b=-4", "slot:c=-8", "slot:a=-12", "slot:e=-16", "slot:d=8"],
+     "applied applied applied applied applied", "", 86),
+    ("cyc.c", "cyc5", ["sswap:@3=@2"], "applied applied", "", 86),
     ("s.cpp", "sh", ["csplit:d"], "applied", "", 0),
     ("s.cpp", "sh", ["cjoin:d=a"], "applied", "", 0),
     # shrink-wrapping (x86): every save at the entry; one register at the entry; `on` a check: c2 shrink-wraps `early`,
@@ -126,7 +130,7 @@ def _f17(job):
     c2, (src, fn, force, want, flags, only) = job[0], job[1][:6]
     D = os.path.join(HERE, "tests", "data", "c2f17")
     k = _tf.mkdtemp(prefix="c2f17_")
-    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "par.cpp", "sw.c", "k.c", "rl.c", "nc.c", "jp.cpp") else os.path.join(D, "drv%s.cpp" % src[0])
+    drv = "-" if src in ("p.c", "i.cpp", "m.cpp", "al.cpp", "par.cpp", "sw.c", "k.c", "rl.c", "nc.c", "jp.cpp", "cyc.c") else os.path.join(D, "drv%s.cpp" % src[0])
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, src), "--func",
                  fn] + [y for x in force for y in ("--force", x)] + ["--line", "blocks ."] +
                 ["--run", drv, "--json", os.path.join(k, "j"), "--keep", k, "--", "/nologo", "/GS-"] +

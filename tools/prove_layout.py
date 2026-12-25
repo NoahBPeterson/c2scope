@@ -632,7 +632,7 @@ def force(image, repo, va, path, keep, texts, record=False):
     lines = [c2force17.line_of(x, code.name) for x in texts]
     if any(x.startswith("sswap ") for x in lines):
         lines = c2force17.expand_sswaps(lines, os.path.join(repo, path), cl_flags(repo, path), os.path.join(keep, "frame"),
-                                        code.name)
+                                        code.name, compile_fn=lambda ls, k: compile_(repo, path, ls, k))
     log, o = compile_(repo, path, lines, os.path.join(keep, "forced"))
     ev, rows = c2force17.events(log)
     for k, x in enumerate(lines):

@@ -443,15 +443,24 @@ def events(log):
     return ev, rows
 
 
-def expand_sswaps(lines, src, cl, keep, fn):
+def expand_sswaps(lines, src, cl, keep, fn, compile_fn=None):
     """`sswap FUNC A B` -> two slot lines: each variable at the other's offset in the frame the other lines give. The
     offsets are the DLL's own list, in its refusal of a slot line that names no element."""
-    log, _ = compile17(src, cl, keep, [x for x in lines if x.split()[0] != "sswap"] + ["slot %s no!such!element 0" % fn])
-    m = re.search(r"missing \(no frame element of that name; the \d+ elements: (.*)\)$", log, re.M)
-    at = [x.rpartition("@")[::2] for x in (m.group(1).split() if m else [])]
+    probe = [x for x in lines if x.split()[0] != "sswap"] + ["slot %s no!such!element 0" % fn]
+    log, _ = compile_fn(probe, keep) if compile_fn else compile17(src, cl, keep, probe)
+    m = re.search(r"missing \(no frame element of that name; the (\d+) elements: (.*)\)$", log, re.M)
+    at = [x.rpartition("@")[::2] for x in (m.group(2).split() if m else [])]
+    if m and len(at) != int(m.group(1)):
+        sys.exit("c2force: sswap: frame element list truncated (%d of %s)" % (len(at), m.group(1)))
 
     def find(v):
-        hit = [(n, o) for n, o in at if n == v or n.lstrip("_").split("$")[0] == v.lstrip("_").rstrip("$")]
+        if v.startswith("@") and v[1:].isdigit():
+            idx = int(v[1:])
+            hit = [at[idx]] if 0 <= idx < len(at) else []
+        else:
+            hit = [(n, o) for n, o in at if n == v] or (
+                [(n, o) for n, o in at if n.lstrip("_").split("$")[0] == v.lstrip("_").rstrip("$")]
+                if "$" not in v.rstrip("$") else [])
         if len(hit) != 1:
             sys.exit("c2force: sswap %s: %s" % (v, "several elements of that name" if hit else "no such frame element (%s)" %
                                                  " ".join(n for n, _ in at)))
