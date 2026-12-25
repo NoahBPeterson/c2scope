@@ -55,15 +55,77 @@ def winpath(p):
     return "Z:" + str(Path(p).resolve()).replace("/", "\\")
 
 
+def _modern_msvc_dir():
+    """Latest VC/Tools/MSVC/<ver> directory inside TC when legacy VC/Bin is absent (VS 2017/2019+ layout)."""
+    if (tc("VC/Bin") / "cl.exe").is_file():
+        return None
+    base = tc("VC/Tools/MSVC")
+    if base.is_dir():
+        vers = sorted(p for p in base.iterdir() if p.is_dir())
+        if vers:
+            return vers[-1]
+    return None
+
+
+def vc_bin():
+    """Compiler binary directory: legacy VC/Bin, or modern VC/Tools/MSVC/<ver>/bin/Hostx86/{x64,x86}."""
+    m = _modern_msvc_dir()
+    if m is not None:
+        arch = c2build.get("arch") or "x64"
+        sub = ("Hostx86", "x64") if arch == "x64" else ("Hostx86", "x86")
+        p = Path(c2build.tcpath(m, "bin", *sub))
+        if p.is_dir():
+            return p
+    return tc("VC/Bin")
+
+
+def vc_include():
+    m = _modern_msvc_dir()
+    if m is not None:
+        p = Path(c2build.tcpath(m, "include"))
+        if p.is_dir():
+            return p
+    return tc("VC/INCLUDE")
+
+
+def vc_lib():
+    m = _modern_msvc_dir()
+    if m is not None:
+        arch = "x64" if (c2build.get("arch") or "x64") == "x64" else "x86"
+        p = Path(c2build.tcpath(m, "lib", arch))
+        if p.is_dir():
+            return p
+    return tc("VC/LIB")
+
+
+def _sdk_ver_dir(base):
+    """Latest versioned Windows 10/11 SDK subdirectory (e.g. 10.0.26100.0) inside base, or base itself."""
+    if not base.is_dir():
+        return base
+    if any((base / s).is_dir() for s in ("ucrt", "shared", "um")):
+        return base
+    vers = sorted(p for p in base.iterdir() if p.is_dir() and p.name[:3].startswith("10."))
+    return vers[-1] if vers else base
+
+
 def sdk_include():
-    """SDK/Include as include directories. A Windows 8 kit's Include keeps its headers in shared/ and um/ (the layout
-    c2stage_vs2012.py flattens into one folder of symlinks): when SDK/Include is such a folder (linked straight to the
-    kit, e.g. on a Windows host where per-file symlinks need extra rights), both subfolders are passed, shared first,
-    in the stage's precedence. Any other SDK/Include is passed as it is."""
+    """SDK/Include as include directories. Supports legacy flat SDK/Include, Win8 shared/um, and Win10/11
+    [version/]ucrt, shared, um layouts."""
     inc = tc("SDK/Include")
-    if (inc / "um").is_dir() and not (inc / "windows.h").exists():
-        return [p for p in (inc / "shared", inc / "um") if p.is_dir()]
+    root = _sdk_ver_dir(inc)
+    if ((root / "um").is_dir() or (root / "ucrt").is_dir()) and not (inc / "windows.h").exists():
+        return [p for p in (root / "ucrt", root / "shared", root / "um") if p.is_dir()]
     return [inc]
+
+
+def sdk_lib():
+    """SDK/Lib as library directories: legacy flat SDK/Lib, or Win10/11 [version/]{ucrt,um}/{x64,x86}."""
+    lib = tc("SDK/Lib")
+    root = _sdk_ver_dir(lib)
+    arch = "x64" if c2build.get("arch") == "x64" else "x86"
+    if (root / "um" / arch).is_dir() or (root / "ucrt" / arch).is_dir():
+        return [p for p in (root / "ucrt" / arch, root / "um" / arch) if p.is_dir()]
+    return [lib]
 
 
 def convert(args):
@@ -82,9 +144,10 @@ def convert(args):
 
 def tool_path_dirs():
     """Directories holding compiler binaries and companion DLLs (mspdb*.dll may live in Common7/IDE or
-    COMMON/MSDEV98/BIN in VS2005/VS2003/VC6 layouts). Falls back to VC/Bin when none exist."""
-    dirs = [winpath(p) for p in (tc("VC/Bin"), tc("Common7/IDE"), tc("COMMON/MSDEV98/BIN")) if p.exists()]
-    return dirs or [winpath(tc("VC/Bin"))]
+    COMMON/MSDEV98/BIN in VS2005/VS2003/VC6 layouts). Falls back to vc_bin() when none exist."""
+    vbin = vc_bin()
+    dirs = [winpath(p) for p in (vbin, tc("Common7/IDE"), tc("COMMON/MSDEV98/BIN")) if p.exists()]
+    return dirs or [winpath(vbin)]
 
 
 def env():
@@ -94,8 +157,8 @@ def env():
         e["PATH"] = os.pathsep.join(pdirs) + os.pathsep + e.get("PATH", "")
     else:
         e.update(WINEPREFIX=str(PREFIX), WINEDEBUG="-all", WINEPATH=";".join(pdirs))
-    e.update(INCLUDE=";".join(winpath(p) for p in [ROOT / "src" / "include", tc("VC/INCLUDE")] + sdk_include()),
-             LIB=";".join(winpath(p) for p in [tc("VC/LIB"), tc("SDK/Lib")]))
+    e.update(INCLUDE=";".join(winpath(p) for p in [ROOT / "src" / "include", vc_include()] + sdk_include()),
+             LIB=";".join(winpath(p) for p in [vc_lib()] + sdk_lib()))
     return e
 
 
@@ -440,7 +503,7 @@ def run(tool, args, capture=False, timeout=None):
     for attempt in (0, 1):
         with tempfile.TemporaryFile() as out:
             try:
-                cmd = ([] if NATIVE else ["wine"]) + [str(tc("VC/Bin/" + tool + ".exe"))] + convert(args)
+                cmd = ([] if NATIVE else ["wine"]) + [str(vc_bin() / (tool + ".exe"))] + convert(args)
                 if NATIVE:
                     rc = run_no_uac_virt(cmd, env=e, stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
                 else:

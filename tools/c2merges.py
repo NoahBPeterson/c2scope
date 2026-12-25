@@ -110,7 +110,9 @@ ILINE = re.compile(r"^I (\S+) (\S+) (\d+) (\d+) \|(.*?)(?: ; (.*))?$")
 def hooks_for(build):
     b = BUILDS.get(build)
     if not b:
-        sys.exit("merges: c2 build %s not ported (14.00, 13.10.3077, 13.10.3052, 13.00.9466, 15.00.30729.1, 17.00.61030-x64)" % build)
+        sys.exit("merges: c2 build %s is not ported (FgDoCommonTailMerge mid-function walk/size probes are only "
+                 "ported to 14.00, 13.10.3077, 13.10.3052, 13.00.9466, 15.00.30729.1, 17.00.61030-x64; use "
+                 "`c2trace.py il --at @FgDoLateFlowOpts@8,@Encode@4` for pass-level IL)" % build)
     h = dict(b)
     h["once"] = b["once"] + c2il.SPEC                 # name + IL dump at each FgDoLateFlowOptsOnce
     # @Encode@4: the final IL with encoded lengths (offsets); on x64 the scratch hooks are not ported, so the same

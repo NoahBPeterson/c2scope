@@ -30,6 +30,8 @@ import argparse, collections, json, os, random, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import c2build
+_C2_BUILD = os.environ.get("C2_BUILD")
 
 import capstone
 from capstone import x86 as X
@@ -135,6 +137,24 @@ VEC_MOVES = ("movaps", "movups", "movdqa", "movdqu", "movss", "movd", "movq", "m
              "sqrtss", "rsqrtss", "rcpss")
 NEUTRAL = ("andps", "andnps", "orps", "xorps", "andpd", "xorpd", "pand", "pxor", "por")
 
+# 128-bit / scalar AVX/AVX2/FMA3 VEX tables (tightly scoped to v* mnemonics; zero impact on non-AVX paths)
+VEX_MOVES = {"vmovss": "e004", "vmovsd": "e008", "vmovaps": "e004", "vmovapd": "e008",
+             "vmovups": "e004", "vmovupd": "e008", "vmovdqa": "b016", "vmovdqu": "b016"}
+VEX_VEC_MOVES = ("vmovaps", "vmovups", "vmovdqa", "vmovdqu", "vmovapd", "vmovupd")
+VEX_SCALAR_OPS = {"vaddss": ("add", "e004"), "vsubss": ("sub", "e004"), "vmulss": ("OPMUL", "e004"),
+                  "vdivss": ("OPDIV", "e004"), "vaddsd": ("add", "e008"), "vsubsd": ("sub", "e008"),
+                  "vmulsd": ("OPMUL", "e008"), "vdivsd": ("OPDIV", "e008")}
+VEX_SCALAR_MINMAX = {"vminss": ("_mm_min_ss", "f", "e004"), "vmaxss": ("_mm_max_ss", "f", "e004"),
+                     "vminsd": ("_mm_min_sd", "d", "e008"), "vmaxsd": ("_mm_max_sd", "d", "e008")}
+VEX_CMP = ("vcomiss", "vucomiss", "vcomisd", "vucomisd")
+VEX_PACKED = {"v" + _k: _v for _k, _v in PACKED.items()}
+VEX_NEUTRAL = tuple("v" + _m for _m in NEUTRAL)
+VEX_FMA = {}
+for _op in ("fmadd", "fmsub", "fnmadd", "fnmsub"):
+    for _ord, _perm in (("132", (0, 2, 1)), ("213", (0, 1, 2)), ("231", (1, 2, 0))):
+        for _sfx, _kind, _sc in (("ss", "f", True), ("sd", "d", True), ("ps", "f", False), ("pd", "d", False)):
+            VEX_FMA["v%s%s%s" % (_op, _ord, _sfx)] = ("_mm_%s_%s" % (_op, _sfx), _perm, _kind, _sc)
+
 
 
 def canon(n):
@@ -165,6 +185,8 @@ class Image:
         self.data = self.pe.__data__
         self.secs = [(self.base + s.VirtualAddress, s.Misc_VirtualSize, s.PointerToRawData, s.SizeOfRawData)
                      for s in self.pe.sections]
+        self.ro_secs = [(self.base + s.VirtualAddress, s.Misc_VirtualSize, s.PointerToRawData, s.SizeOfRawData)
+                        for s in self.pe.sections if not (s.Characteristics & 0x80000000)]
         self.dir64 = set()
         d = self.pe.OPTIONAL_HEADER.DATA_DIRECTORY[5]
         if d.VirtualAddress and d.Size:
@@ -190,6 +212,9 @@ class Image:
     def read(self, va, n):
         o = self.off(va)
         return bytes(self.data[o:o + n]) if o is not None else b""
+
+    def is_ro(self, va, n):
+        return any(v <= va and va + n <= v + min(vs, ps) for v, vs, _p, ps in self.ro_secs)
 
     def insns(self, va, size):
         return list(self.md.disasm(self.read(va, size), va))
@@ -250,9 +275,13 @@ class Lifter:
                 i.operands[0].type == X.X86_OP_REG and i.operands[1].type == X.X86_OP_REG and \
                 i.operands[0].reg == i.operands[1].reg:
             rn.discard(canon(self.md.reg_name(i.operands[0].reg)))
+        if m in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and \
+                i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and \
+                i.operands[1].reg == i.operands[2].reg:
+            rn.discard(canon(self.md.reg_name(i.operands[1].reg)))
         if m.startswith("cmov") and i.operands and i.operands[0].type == X.X86_OP_REG:
             rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # the value kept when the condition fails
-        if m in ("cmp", "test", "bt", "comiss", "ucomiss", "comisd", "ucomisd", "push") or m.startswith("j"):
+        if m in ("cmp", "test", "bt", "comiss", "ucomiss", "comisd", "ucomisd", "push") or m in VEX_CMP or m.startswith("j"):
             wn = set()                       # (capstone lists the first operand of test / cmp as written)
         if m in ("cmp", "test"):             # and leaves out a register operand of `test word ptr [m], dx`
             rn |= {canon(self.md.reg_name(op.reg)) for op in i.operands if op.type == X.X86_OP_REG}
@@ -644,7 +673,7 @@ class Lifter:
                         self.frame_off(k, ops[0], rsp, rbp) is not None:
                     self.eh_help = self.frame_off(k, ops[0], rsp, rbp)    # /EHsc's UnwindHelp slot: cl writes it
                     out.add(k)
-                elif m in ("mov", "movaps", "movdqa", "movups") and ops[0].type == X.X86_OP_MEM and \
+                elif m in ("mov", "movaps", "movdqa", "movups") + VEX_VEC_MOVES and ops[0].type == X.X86_OP_MEM and \
                         ops[1].type == X.X86_OP_REG:
                     r = canon(self.md.reg_name(ops[1].reg))
                     fo = self.frame_off(k, ops[0], rsp, rbp)
@@ -655,7 +684,7 @@ class Lifter:
                             (ARGR + ARGX).index(r) % 4 and self.entry_only(k, r):
                         out.add(k)                  # an argument spilled to its own home: the argument itself
                         self.spilled.add((fo - 8) // 8)
-                elif m in ("mov", "movaps", "movdqa", "movups") and ops[0].type == X.X86_OP_REG and \
+                elif m in ("mov", "movaps", "movdqa", "movups") + VEX_VEC_MOVES and ops[0].type == X.X86_OP_REG and \
                         ops[1].type == X.X86_OP_MEM:
                     r = canon(self.md.reg_name(ops[0].reg))
                     fo = self.frame_off(k, ops[1], rsp, rbp)
@@ -676,7 +705,7 @@ class Lifter:
         self.saves = saves
         for k, i in enumerate(self.ins):            # a spill later in the body (before a lea of the slot)
             ops = i.operands
-            if i.mnemonic in ("mov", "movss", "movsd") and len(ops) == 2 and ops[0].type == X.X86_OP_MEM and \
+            if i.mnemonic in ("mov", "movss", "movsd", "vmovss", "vmovsd") and len(ops) == 2 and ops[0].type == X.X86_OP_MEM and \
                     ops[1].type == X.X86_OP_REG:
                 r = canon(self.md.reg_name(ops[1].reg))
                 fo = self.frame_off(k, ops[0], self.rsp_at[k], self.rbp_at[k])
@@ -794,7 +823,9 @@ class Lifter:
         m = i.mnemonic
         return m in SSE_OPS or m in SSE_MOVES or m in SSE_CMP or m in (
             "xorps", "xorpd", "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss", "movd", "movq",
-            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss", "cvtdq2pd", "sqrtsd")
+            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss", "cvtdq2pd", "sqrtsd") or \
+            m in VEX_SCALAR_OPS or m in VEX_SCALAR_MINMAX or m in VEX_CMP or m in VEX_MOVES or \
+            (m in VEX_FMA and VEX_FMA[m][3])
 
     def src_ty(self, i):
         """The type an SSE instruction reads its source as (a conversion reads the other type)."""
@@ -807,9 +838,9 @@ class Lifter:
 
     def sse_ty(self, i):
         m = i.mnemonic
-        if m in ("cvtpd2ps",):
+        if m in ("cvtpd2ps", "vcvtpd2ps"):
             return "e004"
-        return "e008" if m.endswith(("sd", "pd")) or m in ("cvtsi2sd", "cvtss2sd", "movapd") else "e004"
+        return "e008" if m.endswith(("sd", "pd")) or m in ("cvtsi2sd", "cvtss2sd", "movapd", "vmovapd", "vmovupd") else "e004"
 
     def gaddr(self, i, m):
         return i.address + i.size + m.disp
@@ -857,7 +888,24 @@ class Lifter:
                     return "?gt_%x@@3HA:%s" % (self.img.tls_start() + val + m.disp, ty)
                 raise Unsupported("TLS access through a computed offset")
         if base == "rip":
-            return "?g_%x@@3HA:%s" % (self.gaddr(i, m), ty)
+            gva = self.gaddr(i, m)
+            if ty in ("e004", "e008") and not self.opts.get("noflit") and i.mnemonic != "lea" and \
+                    not (op.access & capstone.CS_AC_WRITE):
+                nbytes = 4 if ty == "e004" else 8
+                if op.size == nbytes and self.img.is_ro(gva, nbytes):
+                    raw = self.img.read(gva, nbytes)
+                    if len(raw) == nbytes:
+                        import math, struct
+                        fmt = "<f" if nbytes == 4 else "<d"
+                        val = struct.unpack(fmt, raw)[0]
+                        if math.isfinite(val) and (val != 0.0 or (raw[-1] & 0x80) == 0):
+                            lit = repr(val)
+                            try:
+                                if struct.pack(fmt, float(lit)) == raw:
+                                    return "flit_%s:%s" % (raw.hex(), ty)
+                            except (OverflowError, ValueError):
+                                pass
+            return "?g_%x@@3HA:%s" % (gva, ty)
         fo = self.frame_off(k, op, rsp, rbp)
         if fo == 0 and i.mnemonic == "mov" and i.operands[0].type == X.X86_OP_REG and op is i.operands[1] and \
                 ty == "1008":
@@ -879,13 +927,17 @@ class Lifter:
                 raise Unsupported("indexed frame access (a local array)")
             return "[_frame:1008+%s:1008%s+%d]:%s" % (self.var_read(k, canon(idx)), "*%d" % m.scale if m.scale > 1
                                                       else "", fo - fr[0], ty)
+        disp = m.disp
+        adj = getattr(self, "_lea_disp_adj", None)
+        if adj and adj[0] == k and base and canon(base) == adj[1]:
+            disp += adj[2]
         terms = []
         if base:
             terms.append("%s:1008" % self.var_read(k, canon(base)))
         if idx:
             terms.append("%s:1008%s" % (self.var_read(k, canon(idx)), "*%d" % m.scale if m.scale > 1 else ""))
-        if m.disp:
-            terms.append("%d" % m.disp)
+        if disp:
+            terms.append("%d" % disp)
         if not base and not idx:
             return "?g_%x@@3HA:%s" % (m.disp & 0xFFFFFFFFFFFFFFFF, ty)
         return "[%s]:%s" % ("+".join(terms), ty)
@@ -1491,10 +1543,14 @@ class Lifter:
         caller's argument or a call's result stays scalar: it converts where a packed instruction reads it)."""
         self.vk = {}
         self.vtemps = 0
-        copy16 = lambda k, i: i.mnemonic in ("movdqa", "movdqu", "movaps", "movups", "movapd", "movupd") and \
-            k not in self.pro and \
+        copy16 = lambda k, i: i.mnemonic in ("movdqa", "movdqu", "movaps", "movups", "movapd", "movupd") + VEX_VEC_MOVES and \
+            k not in self.pro and len(i.operands) == 2 and \
             any(op.type == X.X86_OP_MEM and op.size == 16 for op in i.operands)
-        self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) for k, i in enumerate(self.ins))
+        is_vex_packed = lambda i: (i.mnemonic in VEX_PACKED and not (
+            i.mnemonic in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and
+            i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and
+            i.operands[1].reg == i.operands[2].reg)) or (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3])
+        self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) or is_vex_packed(i) for k, i in enumerate(self.ins))
         if not self.vec_used:
             return
         origin = set()
@@ -1524,7 +1580,37 @@ class Lifter:
             return True
         for k, i in enumerate(self.ins):
             m = i.mnemonic
-            if m not in PACKED or k in self.pro:
+            if k in self.pro:
+                continue
+            if m in VEX_PACKED:
+                if m in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and \
+                        i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and \
+                        i.operands[1].reg == i.operands[2].reg:
+                    continue
+                _f, form, kin, kout = VEX_PACKED[m]
+                for n in self.xmm_ops(i):
+                    r = self.md.reg_name(i.operands[n].reg)
+                    if n == 0:
+                        if self.find((k, r)) in origin:
+                            raise Unsupported("a vector written into a scalar argument's web")
+                        mark(self.find((k, r)), kout)
+                    else:
+                        mark(self.root_r(k, r), kin)
+                continue
+            if m in VEX_FMA and not VEX_FMA[m][3]:
+                _f, _perm, kind, _sc = VEX_FMA[m]
+                for n in self.xmm_ops(i):
+                    r = self.md.reg_name(i.operands[n].reg)
+                    if n == 0:
+                        if (k, r) in self.reach_defs:
+                            mark(self.root_r(k, r), kind)
+                        if self.find((k, r)) in origin:
+                            raise Unsupported("a vector written into a scalar argument's web")
+                        mark(self.find((k, r)), kind)
+                    else:
+                        mark(self.root_r(k, r), kind)
+                continue
+            if m not in PACKED:
                 continue
             if m in NEUTRAL and i.operands[1].type == X.X86_OP_MEM or m == "sqrtps" or m in PD_LOGIC or \
                     m in ("xorps", "pxor") and i.operands[1].type == X.X86_OP_REG and \
@@ -1554,7 +1640,8 @@ class Lifter:
                     mark(self.root_r(k, r), kin)
         for k, i in enumerate(self.ins):               # a 16-byte load / store: a vector (a struct copy)
             if copy16(k, i):
-                kind = "i" if i.mnemonic.startswith("movdq") else "d" if i.mnemonic.endswith("pd") else "f"
+                bm = i.mnemonic[1:] if i.mnemonic.startswith("v") else i.mnemonic
+                kind = "i" if bm.startswith("movdq") else "d" if bm.endswith("pd") else "f"
                 r = self.md.reg_name(i.operands[0].reg if i.operands[0].type == X.X86_OP_REG else i.operands[1].reg)
                 if i.operands[0].type == X.X86_OP_REG:
                     mark(self.find((k, r)), kind)
@@ -1566,7 +1653,7 @@ class Lifter:
             for k, i in enumerate(self.ins):
                 m = i.mnemonic
                 xs = self.xmm_ops(i)
-                if k in self.pro or len(xs) != 2 or not (m in ("movaps", "movups", "movdqa", "movdqu", "movss", "movapd", "movupd") or
+                if k in self.pro or len(xs) != 2 or not (m in ("movaps", "movups", "movdqa", "movdqu", "movss", "movapd", "movupd") + VEX_VEC_MOVES or
                                                          m in NEUTRAL):
                     continue
                 rd = self.md.reg_name(i.operands[0].reg)
@@ -1609,6 +1696,9 @@ class Lifter:
 
     def intrin(self, k, name, dst, args):
         """dst = name(args); args: (token, cast) where cast is "" or a pointer type for an address token."""
+        if name in ("_mm_load_ss", "_mm_load_sd") and len(args) == 1 and args[0][0].startswith("flit_"):
+            name = "_mm_set_ss" if name == "_mm_load_ss" else "_mm_set_sd"
+            args = [(args[0][0], "")]
         temps, pc = [], []
         for n, (tok, cast) in enumerate(args):
             amp = bool(cast) and not cast.startswith("=")     # "=X": the value cast to pointer X, not &tok
@@ -1887,6 +1977,164 @@ class Lifter:
             return False                              # scalar: the operand reads convert (xread)
         raise Unsupported("%s on a vector" % m)
 
+    def vex_insn(self, k, i):
+        """Lift 128-bit and scalar AVX/AVX2/FMA3 VEX instructions (v* mnemonics only).
+        Tightly scoped so non-AVX SSE/x64 paths are untouched."""
+        m, ops = i.mnemonic, i.operands
+        if not m.startswith("v"):
+            return False
+        for op in ops:
+            if op.type == X.X86_OP_REG and self.md.reg_name(op.reg).startswith(("ymm", "zmm")):
+                raise Unsupported("256/512-bit VEX %s" % m)
+        xs = self.xmm_ops(i)
+        touch = bool(self.vk) and any((n == 0 and self.vkind_w(k, self.md.reg_name(ops[n].reg))) or
+                                      (n > 0 and (k, self.md.reg_name(ops[n].reg)) in self.reach_defs and
+                                       self.vkind_r(k, self.md.reg_name(ops[n].reg))) for n in xs)
+        # 1. Zero idioms: vxorps/vxorpd/vpxor d, s, s
+        if m in ("vxorps", "vxorpd", "vpxor") and len(ops) == 3 and \
+                ops[1].type == X.X86_OP_REG and ops[2].type == X.X86_OP_REG and ops[1].reg == ops[2].reg:
+            if self.vk and self.vkind_w(k, self.md.reg_name(ops[0].reg)):
+                kout = "i" if m == "vpxor" else "d" if m == "vxorpd" else "f"
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, SETZERO[kout], d, []))
+            else:
+                ty = "e008" if m in ("vxorpd", "vpxor") else "e004"
+                self.emit(k, "OPASSIGN", [self.dst(k, ops[0], ty)], ["0:%s" % ty])
+            return True
+        # 2. FMA3: v(fmadd|fmsub|fnmadd|fnmsub)(132|213|231)(ss|sd|ps|pd)
+        if m in VEX_FMA and len(ops) == 3:
+            name, perm, kind, scalar = VEX_FMA[m]
+            if not scalar or touch:
+                def fma_op(op):
+                    if scalar and op.type == X.X86_OP_MEM:
+                        t = self.vtemp(VT[kind])
+                        lt = "e004" if kind == "f" else "e008"
+                        self.intrin(k, "_mm_load_ss" if kind == "f" else "_mm_load_sd", t, [(self.opnd(k, op, lt), kind)])
+                        return t
+                    return self.vread(k, op, kind)
+                args = [fma_op(ops[p]) for p in perm]
+                self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, name, d, [(a, "") for a in args]))
+            else:
+                ty = "e004" if kind == "f" else "e008"
+                def sc_wrap(op):
+                    t = self.vtemp(VT[kind])
+                    if op.type == X.X86_OP_MEM:
+                        self.intrin(k, "_mm_load_ss" if kind == "f" else "_mm_load_sd", t, [(self.opnd(k, op, ty), kind)])
+                    else:
+                        self.intrin(k, "_mm_set_ss" if kind == "f" else "_mm_set_sd", t, [(self.opnd(k, op, ty), "")])
+                    return t
+                args = [sc_wrap(ops[p]) for p in perm]
+                tv = self.vtemp(VT[kind])
+                self.intrin(k, name, tv, [(a, "") for a in args])
+                self.intrin(k, "_mm_cvtss_f32" if kind == "f" else "_mm_cvtsd_f64", self.dst(k, ops[0], ty), [(tv, "")])
+            return True
+        # 3. 128-bit packed VEX ops (3-operand bin/bini or 2-operand un/uni/shi)
+        if m in VEX_PACKED and (touch or m not in VEX_NEUTRAL or len(ops) == 3):
+            name, form, kin, kout = VEX_PACKED[m]
+            if form == "bin" and len(ops) == 3:
+                a, b = self.vread(k, ops[1], kin), self.vread(k, ops[2], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), (b, "")]))
+                return True
+            if form == "bini" and len(ops) == 4:
+                a, b = self.vread(k, ops[1], kin), self.vread(k, ops[2], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), (b, ""), ("%d:1004" % ops[3].imm, "")]))
+                return True
+            if form == "un" and len(ops) == 2:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, "")]))
+                return True
+            if form == "uni" and len(ops) == 3:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), ("%d:1004" % ops[2].imm, "")]))
+                return True
+            if form == "shi" and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), ("%d:1004" % ops[2].imm, "")]))
+                return True
+        # 4. 128-bit VEX vector moves (vmovaps/vmovups/vmovdqa/vmovdqu/vmovapd/vmovupd)
+        if m in VEX_VEC_MOVES and len(ops) == 2:
+            if not touch and not any(op.type == X.X86_OP_MEM and op.size == 16 for op in ops):
+                ty = VEX_MOVES[m]
+                if ty in ("e004", "e008"):
+                    if m in ("vmovaps", "vmovups") and ops[1].type == X.X86_OP_REG:
+                        sr = self.md.reg_name(ops[1].reg)
+                        ty = self.xmm_ty_at(k, sr)
+                        if ty == "e004" and ops[0].type == X.X86_OP_REG:
+                            dr = self.md.reg_name(ops[0].reg)
+                            if any(self.sse_ty(self.ins[kk]) == "e008" for (kk, rr), ds in self.reach_defs.items()
+                                   if rr == dr and (k, dr) in ds and isinstance(kk, int)):
+                                ty = "e008"
+                    self.emit(k, "OPASSIGN", [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty)])
+                    return True
+            bm = m[1:]
+            kind = "i" if bm.startswith("movdq") else "d" if bm.endswith("pd") else "f"
+            una = bm in ("movups", "movdqu", "movupd")
+            if ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG:
+                have = self.vkind_w(k, self.md.reg_name(ops[0].reg)) or kind
+                a = self.vread(k, ops[1], have)
+                self.vwrite(k, ops[0], have, lambda d: self.emit(k, "OPASSIGN", [d], [a]))
+            elif ops[0].type == X.X86_OP_REG:
+                have = self.vkind_w(k, self.md.reg_name(ops[0].reg)) or kind
+                if una:
+                    mt = self.opnd(k, ops[1], {"f": "e004", "d": "e008"}.get(kind, VT["i"]))
+                    self.vwrite(k, ops[0], kind, lambda d: self.intrin(
+                        k, {"f": "_mm_loadu_ps", "d": "_mm_loadu_pd"}.get(kind, "_mm_loadu_si128"), d, [(mt, kind)]))
+                else:
+                    mt = self.opnd(k, ops[1], VT[have])
+                    self.vwrite(k, ops[0], have, lambda d: self.emit(k, "OPASSIGN", [d], [mt]))
+            else:
+                have = self.vkind_r(k, self.md.reg_name(ops[1].reg)) or kind
+                if una:
+                    v = self.vread(k, ops[1], kind)
+                    mt = self.opnd(k, ops[0], {"f": "e004", "d": "e008"}.get(kind, VT["i"]))
+                    self.intrin(k, {"f": "_mm_storeu_ps", "d": "_mm_storeu_pd"}.get(kind, "_mm_storeu_si128"), None,
+                                [(mt, kind), (v, "")])
+                else:
+                    v = self.vread(k, ops[1], have)
+                    self.emit(k, "OPASSIGN", [self.opnd(k, ops[0], VT[have])], [v])
+            return True
+        # 5. Scalar VEX moves: vmovss / vmovsd (2-op mem<->reg or 3-op reg,reg,reg)
+        if m in ("vmovss", "vmovsd"):
+            ty, kind = ("e004", "f") if m == "vmovss" else ("e008", "d")
+            if len(ops) == 3:
+                if touch and self.vkind_w(k, self.md.reg_name(ops[0].reg)):
+                    a, b = self.vread(k, ops[1], kind), self.vread(k, ops[2], kind)
+                    self.vwrite(k, ops[0], kind, lambda d: self.intrin(
+                        k, "_mm_move_ss" if kind == "f" else "_mm_move_sd", d, [(a, ""), (b, "")]))
+                else:
+                    self.emit(k, "OPASSIGN", [self.dst(k, ops[0], ty)], [self.opnd(k, ops[2], ty)])
+                return True
+            if len(ops) == 2:
+                if touch:
+                    if ops[0].type == X.X86_OP_REG:
+                        mt = self.opnd(k, ops[1], ty)
+                        self.vwrite(k, ops[0], kind, lambda d: self.intrin(
+                            k, "_mm_load_ss" if kind == "f" else "_mm_load_sd", d, [(mt, kind)]))
+                    else:
+                        v = self.vread(k, ops[1], kind)
+                        self.intrin(k, "_mm_store_ss" if kind == "f" else "_mm_store_sd", None,
+                                    [(self.opnd(k, ops[0], ty), kind), (v, "")])
+                else:
+                    self.emit(k, "OPASSIGN", [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty)])
+                return True
+        # 6. Scalar VEX 3-operand arithmetic: vaddss/vsubss/vmulss/vdivss + sd
+        if m in VEX_SCALAR_OPS and len(ops) == 3:
+            op, ty = VEX_SCALAR_OPS[m]
+            self.emit(k, op, [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty), self.opnd(k, ops[2], ty)])
+            return True
+        # 7. Scalar VEX min/max: vminss/vmaxss/vminsd/vmaxsd
+        if m in VEX_SCALAR_MINMAX and len(ops) == 3:
+            iname, kind, ty = VEX_SCALAR_MINMAX[m]
+            t1, t2, t3 = self.vtemp(VT[kind]), self.vtemp(VT[kind]), self.vtemp(VT[kind])
+            self.intrin(k, "_mm_set_ss" if kind == "f" else "_mm_set_sd", t1, [(self.opnd(k, ops[1], ty), "")])
+            if ops[2].type == X.X86_OP_MEM:
+                self.intrin(k, "_mm_load_ss" if kind == "f" else "_mm_load_sd", t2, [(self.opnd(k, ops[2], ty), kind)])
+            else:
+                self.intrin(k, "_mm_set_ss" if kind == "f" else "_mm_set_sd", t2, [(self.opnd(k, ops[2], ty), "")])
+            self.intrin(k, iname, t3, [(t1, ""), (t2, "")])
+            self.intrin(k, "_mm_cvtss_f32" if kind == "f" else "_mm_cvtsd_f64", self.dst(k, ops[0], ty), [(t3, "")])
+            return True
+        raise Unsupported("vex %s" % m)
+
     # ---- the driver
     def run(self):
         self.blocks()
@@ -1905,6 +2153,18 @@ class Lifter:
             for r in self.acc[k][0]:
                 if (r in ARGR or r in ARGX) and ("entry", r) in self.reach_defs.get((k, r), set()):
                     self.reg_params.add(ARGR.index(r) if r in ARGR else ARGX.index(r))
+        # Track incoming integer registers that are actually dereferenced (used in non-lea memory operands)
+        mem_ptr_params = set()
+        for k, i in enumerate(self.ins):
+            if k in pro or i.mnemonic == "lea":
+                continue
+            for op in i.operands:
+                if op.type == X.X86_OP_MEM:
+                    for mr in (op.mem.base, op.mem.index):
+                        if mr:
+                            cr = canon(self.md.reg_name(mr))
+                            if cr in ARGR and ("entry", cr) in self.reach_defs.get((k, cr), set()):
+                                mem_ptr_params.add(cr)
         for k, i in enumerate(self.ins):
             if k in pro:
                 continue
@@ -1914,11 +2174,15 @@ class Lifter:
                     op = next((o for o in i.operands if o.type == X.X86_OP_REG and
                                canon(self.md.reg_name(o.reg)) == r), None)
                     if r in ARGX:
+                        if i.mnemonic in ("vmovaps", "vmovups", "movaps", "movups") and \
+                                all(o.type == X.X86_OP_REG for o in i.operands):
+                            continue
                         self.args_read.setdefault(p, self.src_ty(i) if self.is_sse(i) else "e004")
                     else:
                         sz = op.size if op is not None else 8
-                        if op is None:          # an address register: a pointer
-                            sz = 8
+                        if op is None:          # an address register: a pointer (except 32-bit arithmetic lea)
+                            sz = 4 if (i.mnemonic == "lea" and i.operands and i.operands[0].size == 4 and
+                                       r not in mem_ptr_params) else 8
                         self.args_read.setdefault(p, "1008" if sz == 8 else "1004" if sz == 4 else
                                                   RTY.get(sz, "1008"))
             for op in i.operands:
@@ -1928,6 +2192,22 @@ class Lifter:
                         p = (fo - 8) // 8 if fo < 0x28 else 4 + (fo - 0x28) // 8
                         if fo >= 0x28 or p in self.spilled or p in self.reg_params:
                             self.args_read.setdefault(p, MTY.get(op.size, "1008"))
+        for p in sorted(self.reg_params):
+            if p not in self.args_read:
+                # An XMM param read only by untyped register copies (vmovaps/movaps) before a typed use
+                r = ARGX[p]
+                found = None
+                for k, i in enumerate(self.ins):
+                    if k in pro or i.mnemonic not in ("vmovaps", "vmovups", "movaps", "movups"):
+                        continue
+                    if r in self.acc[k][0] and ("entry", r) in self.reach_defs.get((k, r), set()) and \
+                            i.operands and i.operands[0].type == X.X86_OP_REG:
+                        dr = self.md.reg_name(i.operands[0].reg)
+                        if any(self.sse_ty(self.ins[kk]) == "e008" for (kk, rr), ds in self.reach_defs.items()
+                               if rr == dr and (k, dr) in ds and isinstance(kk, int)):
+                            found = "e008"
+                            break
+                self.args_read[p] = found or "e004"
         self.own_arity = max(list(self.args_read) + [-1]) + 1
         # pass 1: decide call arguments and returns (which maybe-reads are real), then the webs
         self.call_toks = {}
@@ -2302,7 +2582,14 @@ class Lifter:
             a0 = self.ins[b[0]].address
             if a0 in labels:
                 self.lines.append("L %x" % a0)
-            for k in b:
+            pending_lea = None
+            self._lea_disp_adj = None
+            for bi, k in enumerate(b):
+                if pending_lea is not None and (not self._lea_disp_adj or k != self._lea_disp_adj[0]):
+                    self._lea_disp_adj = None
+                    pk, pops = pending_lea
+                    pending_lea = None
+                    self.lea(pk, pops)
                 i = self.ins[k]
                 m, ops = i.mnemonic, i.operands
                 if k in self.pro or k in self.arg_store or k in self.tls_skip or k in self.div_skip:
@@ -2422,7 +2709,7 @@ class Lifter:
                             a, b2 = t, "0:%s" % a.rsplit(":", 1)[1]
                     flags = (a, b2, "i")
                     continue
-                if m in SSE_CMP:
+                if m in SSE_CMP or m in VEX_CMP:
                     flags = (self.opnd(k, ops[0]), self.opnd(k, ops[1]), "f")
                     continue
                 if m == "mov" and ops[0].type == X.X86_OP_MEM and ops[0].size == 2 and ops[1].type == X.X86_OP_IMM \
@@ -2453,6 +2740,73 @@ class Lifter:
                     self.emit(k, "OPASSIGN", [self.dst(k, ops[0])], ["?gta_%x@@3HA:1008" % self.tls_addr[k]])
                     continue
                 if m == "lea":
+                    if not self.opts.get("nopostinc") and len(ops) == 2 and ops[0].type == X.X86_OP_REG and \
+                            ops[0].size == 8 and ops[1].type == X.X86_OP_MEM and bi + 1 < len(b):
+                        lr = canon(self.md.reg_name(ops[0].reg))
+                        lm = ops[1].mem
+                        if lr != "rsp" and lm.base and canon(self.md.reg_name(lm.base)) == lr and not lm.index and \
+                                lm.disp != 0 and self.var_read(k, lr) == self.var_written(k, lr):
+                            nk = b[bi + 1]
+                            ni = self.ins[nk]
+                            if nk not in self.pro and nk not in self.arg_store and nk not in self.tls_skip and \
+                                    nk not in self.div_skip and ni.address not in sw_skip and \
+                                    ni.address not in self.switches and ni.mnemonic not in ("lea", "call", "jmp") and \
+                                    not ni.mnemonic.startswith("j") and not self.is_ret(ni) and \
+                                    lr not in self.acc[nk][1]:
+                                bad_use = any((o.type == X.X86_OP_REG and canon(self.md.reg_name(o.reg)) == lr) or
+                                              (o.type == X.X86_OP_MEM and o.mem.index and
+                                               canon(self.md.reg_name(o.mem.index)) == lr) or
+                                              (o.type == X.X86_OP_MEM and o.mem.base and
+                                               canon(self.md.reg_name(o.mem.base)) == lr and o.mem.disp != -lm.disp)
+                                              for o in ni.operands)
+                                has_mem = any(o.type == X.X86_OP_MEM and o.mem.base and
+                                              canon(self.md.reg_name(o.mem.base)) == lr and o.mem.disp == -lm.disp
+                                              for o in ni.operands)
+                                if has_mem and not bad_use:
+                                    pending_lea = (k, ops)
+                                    self._lea_disp_adj = (nk, lr, lm.disp)
+                                    continue
+                    if not self.opts.get("noleamul") and len(ops) == 2 and ops[0].type == X.X86_OP_REG and \
+                            ops[0].size == 4 and ops[1].type == X.X86_OP_MEM:
+                        lm = ops[1].mem
+                        if lm.base and lm.index and lm.scale in (2, 4, 8) and not lm.disp:
+                            dr = canon(self.md.reg_name(ops[0].reg))
+                            br = canon(self.md.reg_name(lm.base))
+                            xr = canon(self.md.reg_name(lm.index))
+                            if br != xr:
+                                # cl's `x * (s+1) + y`: `lea d, [y + x*s]; ...; add d, x`
+                                uses = [(kk, rr) for (kk, rr), ds in self.reach_defs.items()
+                                        if rr == dr and (k, dr) in ds and (rr in self.acc[kk][0] or (kk, rr) in self.real_maybe)]
+                                if len(uses) == 1 and uses[0][0] in b[bi + 1:]:
+                                    nk = uses[0][0]
+                                    ni = self.ins[nk]
+                                    if ni.mnemonic == "add" and len(ni.operands) == 2 and \
+                                            all(o.type == X.X86_OP_REG and o.size == 4 for o in ni.operands) and \
+                                            canon(self.md.reg_name(ni.operands[0].reg)) == dr and \
+                                            canon(self.md.reg_name(ni.operands[1].reg)) == xr:
+                                        mid = b[bi + 1:b.index(nk)]
+                                        safe_mid = all(dr not in self.acc[j][1] and xr not in self.acc[j][1] and
+                                                       self.ins[j].mnemonic != "call" for j in mid)
+                                        # Ensure add's flags are not consumed before next flag-setter or block end
+                                        after = b[b.index(nk) + 1:]
+                                        flag_used = False
+                                        for j in after:
+                                            jm = self.ins[j].mnemonic
+                                            if jm.startswith(("j", "set", "cmov")) or jm in ("sbb", "adc"):
+                                                flag_used = True
+                                                break
+                                            if jm in ("cmp", "test", "add", "sub", "and", "or", "xor", "shl", "shr",
+                                                      "sar", "imul", "inc", "dec", "neg", "comiss", "ucomiss", "comisd",
+                                                      "ucomisd", "call"):
+                                                break
+                                        if safe_mid and not flag_used:
+                                            t = self.temp("2004")
+                                            xv = "%s:2004" % self.var_read(k, xr)
+                                            bv = "%s:2004" % self.var_read(k, br)
+                                            self.emit(k, "imul", [t], [xv, "%d:1004" % (lm.scale + 1)])
+                                            self.emit(nk, "add", ["%s:2004" % self.var_written(nk, dr)], [t, bv])
+                                            self.div_skip.add(nk)
+                                            continue
                     self.lea(k, ops)
                     continue
                 if m in ARITH:
@@ -2476,7 +2830,7 @@ class Lifter:
                         b2 = "%s:1004" % self.var_read(k, "rcx")    # a C shift count is an int (cl)
                     self.emit(k, ARITH[m], [d], [a, b2])
                     flags = (d, "0:%s" % d.rsplit(":", 1)[1], "i")
-                    if m in ("sub",):
+                    if m in ("sub",) and a.rsplit(":", 1)[0] != d.rsplit(":", 1)[0]:
                         flags = (a, b2, "i")
                     continue
                 if m == "imul":
@@ -2541,6 +2895,8 @@ class Lifter:
                             t = self.temp(ty)
                             self.emit(k, "and", [t], [t0, "1:%s" % lt])
                     flags = (t, "0:%s" % ty, "bt")
+                    continue
+                if self.vex_insn(k, i):
                     continue
                 if self.vec_insn(k, i):
                     continue
@@ -2683,6 +3039,12 @@ class Lifter:
                     flags = None
                     continue
                 raise Unsupported("instruction %s" % m)
+            if pending_lea is not None:
+                self._lea_disp_adj = None
+                pk, pops = pending_lea
+                pending_lea = None
+                self.lea(pk, pops)
+            self._lea_disp_adj = None
 
     def const_of(self, k, r, depth=0):
         """The constant register r holds at k: every reaching def is `mov r, imm` / `or r, -1` of one value, or a
@@ -2868,7 +3230,8 @@ class Lifter:
             self.emit(k, "OPASSIGN", [d], [self.frame_name(fo, "1008")], "s0=&")
             return
         ty = d.rsplit(":", 1)[1]
-        if self.opts.get("leamul") and base and idx and canon(base) == canon(idx) and m.scale in (2, 4, 8):
+        if (self.opts.get("leamul") or (ty == "2004" and not m.disp and not self.opts.get("noleamul"))) and \
+                base and idx and canon(base) == canon(idx) and m.scale in (2, 4, 8):
             # `lea r, [x + x*2]` is cl's `x * 3` (x*5, x*9: an index times a 24/40/72-byte element). Lifted as a
             # shift and an add, cl compiled it back as a 32-bit add (`mov eax, ecx; add rax, rax; add eax, ecx`);
             # a peer session's stepper `mulfold` undid it per line. A reading, not the default: 8 functions
@@ -3397,6 +3760,15 @@ def make_emitter(il, params, ret):
 
         def rvalue(self, tok, line, want=None):
             t = strip_reg(tok)
+            if t.startswith("flit_"):
+                import struct
+                hx, fty = t[5:].split(":", 1)
+                raw = bytes.fromhex(hx)
+                if fty == "e004":
+                    v = repr(struct.unpack("<f", raw)[0])
+                    return v + ("f" if "." in v or "e" in v or "E" in v else ".0f")
+                v = repr(struct.unpack("<d", raw)[0])
+                return v if "." in v or "e" in v or "E" in v else v + ".0"
             if line["notes"].get("s0") == "&" and t.startswith("["):
                 return "(%s)&%s" % (CTYPE.get(want, "__int64"), self.mem(t))
             if line["notes"].get("s0") == "&" and t.startswith("?g_"):
@@ -4444,7 +4816,8 @@ def unit(img, va, size, opts=None):
     if lf.opts.get("eh"):
         body = eh_wrap(body, lf.opts["eh"], ret)
     typed = ["%s a%d" % (CT.get(lf.args_read.get(p, "1008"), "__int64"), p) for p in range(nargs)]
-    head = ["#include <intrin.h>"] if em.intrin or "__m128" in body else []
+    need_imm = any(k in body for k in ("_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_"))
+    head = ["#include <immintrin.h>"] if need_imm else (["#include <intrin.h>"] if em.intrin or "__m128" in body else [])
     if getattr(em, "mathh", False):
         head.insert(0, "#include <math.h>")
     if em.prelude:
@@ -4606,7 +4979,16 @@ def check(va, size, text, workdir, flags=None, entry=None):
     open(src, "w").write(text)
     best = None
     for fl in sets:
-        res = x64check.check(_pe[path], va, size, src, fl, full_diff=os.path.join(d, "diff.txt"))
+        prev_c2 = os.environ.get("C2_BUILD")
+        if _C2_BUILD and not os.environ.get("C2_CL64"):
+            os.environ["C2_BUILD"] = _C2_BUILD
+        try:
+            res = x64check.check(_pe[path], va, size, src, fl, full_diff=os.path.join(d, "diff.txt"))
+        finally:
+            if prev_c2 is None:
+                os.environ.pop("C2_BUILD", None)
+            else:
+                os.environ["C2_BUILD"] = prev_c2
         if res["status"] == "match":
             return res
         if res.get("rows"):

@@ -80,7 +80,7 @@ def cl_errors(text, n=300):
 # low bytes sil/dil/bpl/spl; capstone decodes in 64-bit mode; frame slots are rsp-relative (docs/c2/port-1700.md)
 X64 = c2trace.c2build.get("arch") == "x64"
 _X64REG = r"r[abcd]x|r[sd]i|r[sb]p|r(?:[89]|1[0-5])[dwb]?|[sd]il|[sb]pl|"
-REG = re.compile(r"\b(" + (_X64REG if X64 else "") + r"e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|st\(\d\)|xmm\d+)\b"
+REG = re.compile(r"\b(" + (_X64REG if X64 else "") + r"e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|st\(\d\)|[xy]mm\d+)\b"
                  if X64 else r"\b(e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|st\(\d\))\b")
 
 
@@ -736,7 +736,8 @@ def _rwidth(r):
         return "r64"
     return "r"
 _RPURE = {"mov", "lea", "movzx", "movsx", "movsxd", "pop"}
-_RSTORE = {"mov", "fstp", "fst", "fistp", "fist", "movss", "movsd", "movq", "movd", "movaps", "movups"}
+_RSTORE = {"mov", "fstp", "fst", "fistp", "fist", "movss", "movsd", "movq", "movd", "movaps", "movups", "movapd", "movupd",
+           "vmovss", "vmovsd", "vmovq", "vmovd", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovdqa", "vmovdqu"}
 _RNUM = re.compile(r"[+-]?(?:0x[0-9a-f]+|\d+)\b")
 _RSLOT = re.compile(r"\[(esp|ebp|rsp|rbp)([+-]\d+)?\]")
 _SAVED = ("b", "si", "di", "bp") + (("r12", "r13", "r14", "r15") if X64 else ())   # callee-saved families

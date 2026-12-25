@@ -73,7 +73,11 @@ ALIASES = {"14.00": DEFAULT, "14.00.50727.762": DEFAULT, "vs2005": DEFAULT,
            "9466": "13.00.9466", "vc70": "13.00.9466", "vs2002": "13.00.9466",
            "8153": "15.00.8153-xbox360", "xbox360": "15.00.8153-xbox360", "xenon": "15.00.8153-xbox360",
            "6251": "14.00.6251-xbox360", "xbox360-6251": "14.00.6251-xbox360", "xenon-6251": "14.00.6251-xbox360",
-           "xdk6274": "14.00.6251-xbox360"}
+           "xdk6274": "14.00.6251-xbox360",
+           "19.16": "19.16.27054-x64", "19.16-x64": "19.16.27054-x64", "vs2017": "19.16.27054-x64",
+           "vc15": "19.16.27054-x64", "vc141": "19.16.27054-x64", "27054": "19.16.27054-x64",
+           "19.29": "19.29.30159-x64", "19.29-x64": "19.29.30159-x64", "vs2019": "19.29.30159-x64",
+           "vc16": "19.29.30159-x64", "vc142": "19.29.30159-x64", "30159": "19.29.30159-x64"}
 _cache = {}
 
 
@@ -168,8 +172,11 @@ class Unported(list):
         self.key = key
         if key not in Unported._said and not Unported.quiet:
             Unported._said.add(key)
-            sys.stderr.write("c2 %s: '%s' events are not ported to this build (docs/c2/port-1700.md); tools that "
-                             "read them have no data\n" % (name(), key))
+            b = name()
+            doc = "docs/c2/port-1916.md" if b.startswith("19.16") else (
+                "docs/c2/port-1929.md" if b.startswith("19.29") else "docs/c2/port-1700.md")
+            sys.stderr.write("c2 %s: '%s' events are not ported to this build (%s); tools that "
+                             "read them have no data\n" % (b, key, doc))
 
     def __getitem__(self, i):             # import-time code that builds on an element (HOOKS[0] + ",...") gets ""
         return "" if isinstance(i, int) else Unported(self.key)
@@ -259,8 +266,9 @@ def tcpath(base, *parts):
 
 
 def toolchain(trace=False, build=None):
-    """work/toolchain/c2-<build>[-trace] of the selected build (or of `build`)."""
-    return os.path.join(ROOT, "work", "toolchain", "c2-" + (build or name()) + ("-trace" if trace else ""))
+    """work/toolchain/c2-<build>[-trace] of the selected build (or of `build`), overridable via C2_TOOLCHAIN_DIR."""
+    base = os.environ.get("C2_TOOLCHAIN_DIR") or os.path.join(ROOT, "work", "toolchain")
+    return os.path.join(base, "c2-" + (build or name()) + ("-trace" if trace else ""))
 
 
 def orig_c2():
@@ -469,6 +477,23 @@ def sha256(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
 
+def _resolve_modern_vc(src, arch):
+    """Resolve (bin_dir, inc_dir, lib_dir) for either legacy bin/include/lib or modern VC/Tools/MSVC/<ver> layouts."""
+    if os.path.isfile(tcpath(src, "bin", "c2.dll")):
+        return tcpath(src, "bin"), tcpath(src, "include"), tcpath(src, "lib")
+    msvc_root = tcpath(src, "VC", "Tools", "MSVC")
+    if os.path.isdir(msvc_root):
+        vers = sorted(d for d in os.listdir(msvc_root) if os.path.isdir(os.path.join(msvc_root, d)))
+        if vers:
+            src = os.path.join(msvc_root, vers[-1])
+    sub = ("Hostx86", "x64") if arch == "x64" else ("Hostx86", "x86")
+    b = tcpath(src, "bin", *sub)
+    if os.path.isfile(os.path.join(b, "c2.dll")):
+        lib_arch = "x64" if arch == "x64" else "x86"
+        return b, tcpath(src, "include"), tcpath(src, "lib", lib_arch)
+    return tcpath(src, "bin"), tcpath(src, "include"), tcpath(src, "lib")
+
+
 def setup(argv):
     import argparse
     ap = argparse.ArgumentParser(prog="c2build.py setup")
@@ -477,13 +502,14 @@ def setup(argv):
     # a build table may name its own defaults: "setup": {"from": DIR, "sdk": DIR, "sal": DIR or ""}, relative to ROOT
     d = {k: (os.path.normpath(os.path.join(ROOT, v)) if v else "") for k, v in ((t or {}).get("setup") or {}).items()}
     ap.add_argument("--from", dest="src", default=d.get("from", os.path.join(mb, "vc71tk")),
-                    help="directory with bin/ include/ lib/ of the compiler (default: the M&B project's vc71tk)")
+                    help="directory with bin/ include/ lib/ (or modern VC/Tools/MSVC/<ver>/) of the compiler")
     ap.add_argument("--sdk", default=d.get("sdk", os.path.join(mb, "vc9sp1", "WinSDK")), help="Windows SDK root (Include/, Lib/)")
     ap.add_argument("--sal", default=d.get("sal", os.path.join(mb, "sal")), help="directory holding a sal.h for SDK 6.0A headers")
     a = ap.parse_args(argv)
     if t is None:
         sys.exit("setup is for non-default builds: pass --c2 13.10 (the 14.00 toolchain is set up by setup.py)")
-    c2 = tcpath(a.src, "bin", "c2.dll")
+    src_bin, src_inc, src_lib = _resolve_modern_vc(a.src, t.get("arch", "x86"))
+    c2 = os.path.join(src_bin, "c2.dll")
     if not os.path.isfile(c2):
         sys.exit("no %s" % c2)
     got = sha256(c2)
@@ -495,13 +521,13 @@ def setup(argv):
     tc = toolchain()
     if not os.path.isdir(tc):
         os.makedirs(os.path.join(tc, "VC"))
-        shutil.copytree(tcpath(a.src, "bin"), os.path.join(tc, "VC", "Bin"))
+        shutil.copytree(src_bin, os.path.join(tc, "VC", "Bin"))
         ex = tcpath(a.src, "extra")
         if os.path.isdir(ex):            # files the stage keeps beside bin/ (c2stage_vs2012: msobj110.dll for /LTCG)
             for f in os.listdir(ex):
                 shutil.copy(os.path.join(ex, f), os.path.join(tc, "VC", "Bin", f))
-        shutil.copytree(tcpath(a.src, "include"), os.path.join(tc, "VC", "INCLUDE"))
-        shutil.copytree(tcpath(a.src, "lib"), os.path.join(tc, "VC", "LIB"))
+        shutil.copytree(src_inc, os.path.join(tc, "VC", "INCLUDE"))
+        shutil.copytree(src_lib, os.path.join(tc, "VC", "LIB"))
         if a.sal and os.path.isfile(os.path.join(a.sal, "sal.h")):
             shutil.copy(os.path.join(a.sal, "sal.h"), os.path.join(tc, "VC", "INCLUDE", "sal.h"))
         os.makedirs(os.path.join(tc, "SDK"))

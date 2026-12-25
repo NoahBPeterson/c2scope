@@ -146,10 +146,15 @@ def absent_hooks():
 
 
 def hooks():
-    h = c2build.hooks("ncol", None)
-    if h is None:
-        sys.exit("c2ncol: the selected c2 build has no NColor hooks (cl 17.00 only: --c2 17.00 or --c2 17.00-x86)")
-    return h
+    if "ncol" not in (c2build.get("hooks") or {}):
+        b = c2build.name()
+        if b.startswith(("19.16", "19.29")):
+            sys.exit("c2ncol: build %s has no internal NColor candidate-loop hooks (35 internal ncolor.obj functions "
+                     "are static/internal linkage with no public PDB symbols; use `c2trace.py il --c2 %s --at "
+                     "@NColor@4,@dop2_CodegenUpdate@4` for pass-level NColor IL diffs)" % (b, c2build.cli_name()))
+        sys.exit("c2ncol: the selected c2 build (%s) has no NColor hooks (cl 17.00.61030 only: --c2 17.00 or "
+                 "--c2 17.00-x86)" % b)
+    return c2build.hooks("ncol", None)
 
 
 def symtext(name, num, kind):
@@ -588,7 +593,7 @@ def main(argv):
         hk.append(st)
         hk.append(c2build.hooks("ncol_fn", None) + (FN_FLAGS if a.export and a.il else ""))
         hk.append(c2build.hooks("ncol_pref", None))
-        if a.export and a.il and c2build.name().startswith("17.00") and not is_x86():   # x86: the IL only
+        if a.export and a.il and c2build.name() == "17.00.61030-x64":   # hardcoded 17.00.61030-x64 probes only
             hk.append(PRE_HOOK)
             hk.append(REGSET_HOOK)
             hk.append(PERFUNC_HOOK)

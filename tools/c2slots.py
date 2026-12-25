@@ -130,7 +130,10 @@ def build_info():
                     v13=False, sym=SYM9, rules=dict(RULES))
     s = t.get("slots")
     if not s or "slots" not in t.get("hooks", {}):
-        sys.exit("c2 %s: the slots probes are not ported (no hooks.slots / slots in its build table)" % c2build.name())
+        b = c2build.name()
+        sys.exit("c2slots: build %s is not ported (StackPack mid-function probes in ColorStackElements/colorElemental "
+                 "and FUNC frame offsets are not in tools/c2builds/%s.json; use `c2trace.py il --c2 %s` for pass-level "
+                 "IL)" % (b, b, c2build.cli_name()))
     allh = t["hooks"]["slots"]
     names = ROLES + ROLES_EXTRA
     hooks = [h for h in allh if h]                  # a null entry: the role does not exist on that build

@@ -49,6 +49,11 @@ usage: ncolsim.py prio   EXPORT.json [EXPORT.json ..]      the priority formula 
                                                            or priority) and need()'s edits that give NAME=REG
                                                            (docs/c2/ncolor.md 10.5)
 
+       ncolsim.py ilbench SRC [--c2 BUILD] [--func F] [--show N] [-- <cl args>]
+                                                           black-box IL-boundary NColor simulation & parity check
+                                                           (@NColor@4 pre-RA IL -> ncolsim -> @dop2_CodegenUpdate@4
+                                                           post-RA ground truth; works on 17.00, 19.16, 19.29 x64)
+
 EXPORT.json: `tools/c2ncol.py SRC --export FILE -- FLAGS` (candidates with appearances and ranges, the liveness
 arrays, the initial availability lists of rax..r15).
 """
@@ -72,21 +77,39 @@ for k in range(16):
     for pre in ("", "d", "i", "f"):
         for suf in ("", "h", "l", "s"):
             ALIAS["%sxmm%d%s" % (pre, k, suf)] = "xmm%d" % k
-    ALIAS["ymm%d" % k] = ALIAS["ymm%dh" % k] = "xmm%d" % k
+    ALIAS["ymm%d" % k] = ALIAS["ymm%dh" % k] = ALIAS["zmm%d" % k] = "xmm%d" % k
 SAVED |= {"xmm%d" % k for k in range(6, 16)}            # xmm6..15 are callee-saved on Win64
 XBANKS = (320, 336)          # fxmmNl (doubles), fxmmNs (floats): the availability lists the export has
 XMASTER = 112                # ymmN: the master of the xmm family (preference windows are kept per master)
 
 
 FULL = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15".split()
+_BUILD_REG_TABLES = {}
 
 
-def regname(n):
+def regname(n, build=None):
     """_RegName number -> the full register: 1..16 rax..r15, 17..32 their 32-bit names, 33..48 16-bit, 49..64
-    8-bit; 112..351 the ymm / xmm family (xmm, dxmm, ixmm, fxmm and their h / l / s parts) -> xmmN, N = (n - 144)
-    mod 16 (docs/c2/port-1700.md 3)."""
+    8-bit; 112..351 on 17.00 (ymm/xmm/dxmm/ixmm/fxmm) -> xmmN, N = (n - 144) mod 16 (docs/c2/port-1700.md 3).
+    When `build` names a modern AVX-512 x64 table (19.16 / 19.29), map via that build's `regnames` table."""
     if 1 <= n <= 64:
         return FULL[(n - 1) % 16]
+    if build and not str(build).startswith("17.00"):
+        import os, re
+        key = str(build)
+        tab = _BUILD_REG_TABLES.get(key)
+        if tab is None:
+            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            p = os.path.join(here, "tools", "c2builds", key + ".json")
+            tab = json.load(open(p)).get("regnames") or {} if os.path.exists(p) else {}
+            _BUILD_REG_TABLES[key] = tab
+        nm = tab.get(str(n))
+        if nm:
+            if nm in ALIAS:
+                return ALIAS[nm]
+            m = re.fullmatch(r"(?:[dif]?xmm|[yz]mm)(\d+)[hls]?", nm)
+            if m:
+                return "xmm%d" % int(m.group(1))
+        return None
     if 112 <= n <= 351:
         return "xmm%d" % ((n - 144) % 16)
     return None
@@ -3189,11 +3212,20 @@ def explain(f, name, want=None, edits=()):
 # the export's shape, so prio(), replay and simulate() run on it unchanged.
 
 REGNAMES = None
+_REGNAMES_BY_BUILD = {}
 
 
-def _regnames():
-    """Register names -> number (_RegName 0x10001ff0 of c2 17.00), for telling a physical register from a candidate."""
+def _regnames(build=None):
+    """Register names -> number (_RegName of 17.00 by default, or `build`'s table), for telling a physical register
+    from a candidate."""
     global REGNAMES
+    if build is not None:
+        if build not in _REGNAMES_BY_BUILD:
+            import os, json
+            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            tab = json.load(open(os.path.join(here, "tools", "c2builds", build + ".json"))).get("regnames") or {}
+            _REGNAMES_BY_BUILD[build] = {n: int(r) for r, n in tab.items()}
+        return _REGNAMES_BY_BUILD[build]
     if REGNAMES is None:
         import os, struct, json
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -5717,6 +5749,11 @@ def rust_engine():
 def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
+    if argv[0] == "ilbench":
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import ncolil
+        return ncolil.cmd_ilbench(list(argv[1:]))
     paths = [x for x in argv[1:] if x.endswith((".json", ".json.gz"))]
     if any(is_x86_export(d) for d in (json.load(__import__("gzip").open(p, "rt") if p.endswith(".gz") else open(p))
                                       for p in paths if __import__("os").path.exists(p))):

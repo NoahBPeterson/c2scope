@@ -738,6 +738,7 @@ impl Analysis<'_> {
         let moves = matches!(
             mn,
             "movabs" | "movaps" | "movups" | "movapd" | "movupd" | "movdqa" | "movdqu" | "movss" | "movsd" | "movd" | "movq"
+                | "vmovaps" | "vmovups" | "vmovapd" | "vmovupd" | "vmovdqa" | "vmovdqu" | "vmovss" | "vmovsd" | "vmovd" | "vmovq"
         );
         match (mn, ops) {
             ("mov", [d, v, ..]) => {
@@ -863,7 +864,7 @@ impl Analysis<'_> {
             return self.x87(mn, ops);
         }
         let xmm = matches!(ops.first(), Some(Op::X(_)));
-        if xmm || ["cvt", "comis", "ucomis"].iter().any(|p| mn.starts_with(p)) {
+        if xmm || ["cvt", "comis", "ucomis", "vcvt", "vcomis", "vucomis"].iter().any(|p| mn.starts_with(p)) {
             return self.sse(mn, ops);
         }
         if let Some(o @ Op::R(..)) = ops.first() {
@@ -1087,7 +1088,7 @@ impl Analysis<'_> {
         if self.arch == Arch::X64 {
             lost.extend([s::R8, s::R9, s::R10, s::R11]);
         }
-        lost.extend(self.s.regs.iter().map(|r| r.0).filter(|r| r.as_str().starts_with("xmm")));
+        lost.extend(self.s.regs.iter().map(|r| r.0).filter(|r| r.as_str().starts_with("xmm") || r.as_str().starts_with("ymm")));
         lost.extend(&XMM[..if self.arch == Arch::X64 { 6 } else { 8 }]);
         for r in lost {
             let v = self.atom_at(s::CLOB, r);
@@ -1236,18 +1237,21 @@ impl Analysis<'_> {
             [d] => (d, d),
             [] => return,
         };
-        let v = match mn {
-            _ if ops.len() > 1 && sse_arith(mn).is_some() => {
-                let (a, b) = (self.val(d, false), self.val(o, true));
-                self.ar.op2(sse_arith(mn).unwrap_or(s::EMPTY), a, b)
+        let vex = mn.starts_with('v');
+        let base = if vex { &mn[1..] } else { mn };
+        let (src_a, src_b) = if vex && ops.len() >= 3 { (&ops[1], &ops[2]) } else { (d, o) };
+        let v = match base {
+            _ if ops.len() > 1 && sse_arith(base).is_some() => {
+                let (a, b) = (self.val(src_a, false), self.val(src_b, true));
+                self.ar.op2(sse_arith(base).unwrap_or(s::EMPTY), a, b)
             }
             "sqrtss" | "sqrtsd" => {
-                let v = self.val(o, true);
+                let v = self.val(src_b, true);
                 self.ar.op1(s::FSQRT, v)
             }
-            "xorps" | "xorpd" | "pxor" if d == o => self.ar.k(s::F0),
+            "xorps" | "xorpd" | "pxor" if src_a == src_b => self.ar.k(s::F0),
             "xorps" | "xorpd" => {
-                let v = self.val(d, false);
+                let v = self.val(src_a, false);
                 self.ar.op1(s::FCHS, v)
             }
             "comiss" | "ucomiss" | "comisd" | "ucomisd" => {
@@ -1255,14 +1259,14 @@ impl Analysis<'_> {
                 self.s.flags = Some(Flags::Fcmp(a, b));
                 return;
             }
-            "cvtss2sd" | "cvtsd2ss" | "cvtps2pd" | "cvtpd2ps" => self.val(o, true),
-            "unpcklps" | "unpcklpd" if d == o => return,
+            "cvtss2sd" | "cvtsd2ss" | "cvtps2pd" | "cvtpd2ps" => self.val(src_b, true),
+            "unpcklps" | "unpcklpd" if src_a == src_b => return,
             "cvtsi2ss" | "cvtsi2sd" | "cvtdq2ps" | "cvtdq2pd" => {
-                let v = self.val(o, false);
+                let v = self.val(src_b, false);
                 self.i2f(v)
             }
-            _ if mn.starts_with("cvtt") => {
-                let v = self.val(o, true);
+            _ if base.starts_with("cvtt") => {
+                let v = self.val(src_b, true);
                 self.ar.op1(s::F2I, v)
             }
             _ if matches!(d, Op::R(..) | Op::X(_)) => {
@@ -1567,5 +1571,51 @@ fn is_cdecl(name: &str) -> bool {
             !(t.starts_with('_') && t.len() > 1 && word_text(t) || t.strip_prefix('@').is_some_and(word_text))
         }
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::decode;
+
+    #[test]
+    fn avx2_vex_and_ymm_flow() {
+        // x64 AVX2 sequence:
+        //   c5 fc 10 01          vmovups ymm0, [rcx]
+        //   c5 fc 58 c1          vaddps  ymm0, ymm0, ymm1
+        //   c5 f2 59 c2          vmulss  xmm0, xmm1, xmm2
+        //   c5 e0 57 db          vxorps  xmm3, xmm3, xmm3
+        //   c5 f8 2f c3          vcomiss xmm0, xmm3
+        //   77 02                ja      +2
+        //   c5 fa 10 c3          vmovss  xmm0, xmm3 (actually 2-op vmovss xmm0, [rdx]: c5 fa 10 02)
+        //   c3                   ret
+        let code: &[u8] = &[
+            0xc5, 0xfc, 0x10, 0x01,
+            0xc5, 0xfc, 0x58, 0xc1,
+            0xc5, 0xf2, 0x59, 0xc2,
+            0xc5, 0xe0, 0x57, 0xdb,
+            0xc5, 0xf8, 0x2f, 0xc3,
+            0xc3,
+        ];
+        let mut ar = Arena::new();
+        let ins = decode(&mut ar, code, 0x1000, Arch::X64, &HashMap::new());
+        let data = HashMap::new();
+        let mut f = analyse(&mut ar, &ins, 0x1000, Arch::X64, None, &|_| None, &data).expect("analyse");
+
+        // ymm0 holds fadd(ld(rcx), init(ymm1))
+        let ymm0 = f.end_value(&mut ar, 0x1000, Place::Reg(Sym::new("ymm0"))).expect("ymm0");
+        assert_eq!(ar.op_name(ymm0), Some(s::FADD));
+
+        // xmm0 holds fmul(init(xmm1), init(xmm2))
+        let xmm0 = f.end_value(&mut ar, 0x1000, Place::Reg(s::XMM0)).expect("xmm0");
+        assert_eq!(ar.op_name(xmm0), Some(s::FMUL));
+
+        // xmm3 zeroed via vxorps xmm3, xmm3, xmm3 -> 0.0
+        let xmm3 = f.end_value(&mut ar, 0x1000, Place::Reg(s::XMM3)).expect("xmm3");
+        assert_eq!(ar.node(xmm3), Node::K(s::F0));
+
+        // vcomiss sets Fcmp flags
+        assert!(matches!(f.end(0x1000).and_then(|st| st.flags), Some(Flags::Fcmp(..))));
     }
 }

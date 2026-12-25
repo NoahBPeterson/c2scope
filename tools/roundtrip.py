@@ -44,6 +44,7 @@ def image(src, more, flags, d):
 
 
 def main():
+    import c2build
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("src")
     a.add_argument("more", nargs="*")
@@ -54,6 +55,9 @@ def main():
     a.add_argument("--quick", action="store_true")
     a = a.parse_args()
     os.environ.setdefault("C2_BUILD", "15.00")
+    if c2build.get("arch") == "x64":
+        sys.exit("roundtrip: %s is an x64 build (roundtrip.py runs the 32-bit x86 lift2il pipeline; "
+                 "for x64 use tools/lift2il64.py --c2 %s)" % (c2build.name(), c2build.cli_name()))
     import corpus
     build = os.environ["C2_BUILD"]
     more = [os.path.abspath(x) for x in a.more] or [os.path.join(ROOT, "tests", "data", "roundtrip", "callees.cpp")]

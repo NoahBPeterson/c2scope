@@ -650,7 +650,8 @@ class _Analysis:
             self.element(string.group(2), {"b": 1, "w": 2, "d": 4, "q": 8}[string.group(3)], ops)
             return
         if mn == "mov" or mn in ("movabs", "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "movss", "movsd", "movd",
-                                 "movq") and len(ops) == 2 and ops[0][0] in "rmx" and ops[1][0] in "rmxi":
+                                 "movq", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovdqa", "vmovdqu", "vmovss", "vmovsd",
+                                 "vmovd", "vmovq") and len(ops) == 2 and ops[0][0] in "rmx" and ops[1][0] in "rmxi":
             v = self.val(ops[1], mn != "mov" or ops[0][0] == "x")
             self.put(ops[0], v)
             return
@@ -743,7 +744,7 @@ class _Analysis:
         if mn[0] == "f":
             self.x87(mn, ops)
             return
-        if ops and ops[0][0] == "x" or mn.startswith(("cvt", "comis", "ucomis")):
+        if ops and ops[0][0] == "x" or mn.startswith(("cvt", "comis", "ucomis", "vcvt", "vcomis", "vucomis")):
             self.sse(mn, ops)
             return
         for o in ops[:1]:                                  # anything else: a fresh name for its result
@@ -875,7 +876,7 @@ class _Analysis:
         s.regs["eax"] = ("a", "ret", i.addr)
         for r in SCRATCH[self.arch]:
             s.regs[r] = ("a", "clob", (i.addr, r))
-        for r in [r for r in s.regs if r[:3] == "xmm"] + ["xmm%d" % k for k in range(6 if self.arch == "x64" else 8)]:
+        for r in [r for r in s.regs if r[:3] in ("xmm", "ymm")] + ["xmm%d" % k for k in range(6 if self.arch == "x64" else 8)]:
             s.regs[r] = ("a", "clob", (i.addr, r))
         s.regs["xmm0"] = ("a", "fret", i.addr)
         s.last, s.flags, s.fst = i.addr, None, []
@@ -960,32 +961,35 @@ class _Analysis:
 
     def sse(self, mn, ops):
         s = self.s
-        m = re.fullmatch(r"(add|sub|mul|div|min|max)(ss|sd|ps|pd)", mn)
-        if m:
-            self.put(ops[0], op("f" + m.group(1), self.val(ops[0]), self.val(ops[1], True)))
+        vex = mn.startswith("v")
+        base = mn[1:] if vex else mn
+        src_a, src_b = (ops[1], ops[2]) if vex and len(ops) >= 3 else (ops[0], ops[1] if len(ops) > 1 else ops[0])
+        m = re.fullmatch(r"(add|sub|mul|div|min|max)(ss|sd|ps|pd)", base)
+        if m and len(ops) > 1:
+            self.put(ops[0], op("f" + m.group(1), self.val(src_a), self.val(src_b, True)))
             return
-        if mn in ("sqrtss", "sqrtsd"):
-            self.put(ops[0], op("fsqrt", self.val(ops[1], True)))
+        if base in ("sqrtss", "sqrtsd"):
+            self.put(ops[0], op("fsqrt", self.val(src_b, True)))
             return
-        if mn in ("xorps", "xorpd", "pxor") and ops[0] == ops[1]:
+        if base in ("xorps", "xorpd", "pxor") and src_a == src_b:
             self.put(ops[0], ("k", "0.0"))
             return
-        if mn in ("xorps", "xorpd"):
-            self.put(ops[0], op("fchs", self.val(ops[0])))
+        if base in ("xorps", "xorpd"):
+            self.put(ops[0], op("fchs", self.val(src_a)))
             return
-        if mn in ("comiss", "ucomiss", "comisd", "ucomisd"):
+        if base in ("comiss", "ucomiss", "comisd", "ucomisd"):
             s.flags = ("fcmp", self.val(ops[0]), self.val(ops[1], True))
             return
-        if mn in ("cvtss2sd", "cvtsd2ss", "cvtps2pd", "cvtpd2ps"):
-            self.put(ops[0], self.val(ops[1], True))
+        if base in ("cvtss2sd", "cvtsd2ss", "cvtps2pd", "cvtpd2ps"):
+            self.put(ops[0], self.val(src_b, True))
             return
-        if mn in ("unpcklps", "unpcklpd") and ops[0] == ops[1]:
+        if base in ("unpcklps", "unpcklpd") and src_a == src_b:
             return
-        if mn in ("cvtsi2ss", "cvtsi2sd", "cvtdq2ps", "cvtdq2pd"):
-            self.put(ops[0], op("i2f", self.val(ops[1])))
+        if base in ("cvtsi2ss", "cvtsi2sd", "cvtdq2ps", "cvtdq2pd"):
+            self.put(ops[0], op("i2f", self.val(src_b)))
             return
-        if mn.startswith("cvtt"):
-            self.put(ops[0], op("f2i", self.val(ops[1], True)))
+        if base.startswith("cvtt"):
+            self.put(ops[0], op("f2i", self.val(src_b, True)))
             return
         if ops and ops[0][0] in "rx":
             args = [self.val(o) for o in ops]

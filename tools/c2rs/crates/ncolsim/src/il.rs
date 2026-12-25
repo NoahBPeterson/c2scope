@@ -2,7 +2,7 @@
 //! from the IL (il_inputs, _lifetimes) and the processing-time folds (il_proc_folds and its tests).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// A Python exception the caller catches (fold_info's `except (KeyError, IndexError, TypeError)`).
 #[derive(Debug, Clone, Copy)]
@@ -163,16 +163,42 @@ pub fn il_parse(lines: &[String]) -> R<Vec<Tup>> {
     Ok(tups)
 }
 
-/// _RegName of c2 17.00 (the build table's regnames): the names of physical registers.
+/// _RegName of the selected x64 NColor build (`C2_BUILD`, defaulting to 17.00.61030-x64.json when unset or
+/// non-x64-NColor): the names of physical registers.
 pub fn regnames() -> &'static HashSet<String> {
-    static R: OnceLock<HashSet<String>> = OnceLock::new();
-    R.get_or_init(|| {
-        let root = c2core::repo_root().unwrap_or_else(|| crate::die("ncolsim: cannot find the repository (tools/c2builds); set C2_ROOT"));
-        let p = root.join("tools").join("c2builds").join("17.00.61030-x64.json");
+    let env = std::env::var("C2_BUILD").unwrap_or_default();
+    let sel = if env.trim().is_empty() {
+        "17.00.61030-x64".to_string()
+    } else {
+        c2core::build_name(&env)
+    };
+    regnames_for(&sel)
+}
+
+fn regnames_for(build: &str) -> &'static HashSet<String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static HashSet<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&r) = map.get(build) {
+        return r;
+    }
+    let root = c2core::repo_root().unwrap_or_else(|| crate::die("ncolsim: cannot find the repository (tools/c2builds); set C2_ROOT"));
+    let cand = root.join("tools").join("c2builds").join(format!("{}.json", build));
+    let load_table = |p: &std::path::Path| -> Option<HashSet<String>> {
+        if !p.exists() {
+            return None;
+        }
         let t = c2core::read_json(&p.to_string_lossy());
-        let m = t.get("regnames").and_then(|v| v.as_object()).unwrap_or_else(|| crate::die("ncolsim: no regnames in the 17.00 table"));
-        m.values().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
-    })
+        let m = t.get("regnames").and_then(|v| v.as_object())?;
+        Some(m.values().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+    };
+    let set = load_table(&cand).unwrap_or_else(|| {
+        let def = root.join("tools").join("c2builds").join("17.00.61030-x64.json");
+        load_table(&def).unwrap_or_else(|| crate::die("ncolsim: no regnames in the 17.00 table"))
+    });
+    let leaked: &'static HashSet<String> = Box::leak(Box::new(set));
+    map.insert(build.to_string(), leaked);
+    leaked
 }
 
 /// ncolsim._regleaf: (candidate name or None, preassigned physical register or None)
@@ -1070,4 +1096,39 @@ pub fn proc_folds(tups: &[Tup], x: &Inputs) -> R<Vec<(Key, i64, Vec<i64>, Vec<i6
     }
     out.sort_by_key(|v| v.1);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regnames_respects_c2_build() {
+        let prev = std::env::var_os("C2_BUILD");
+
+        std::env::set_var("C2_BUILD", "19.16");
+        let r16 = regnames();
+        assert_eq!(r16.len(), 634);
+        assert!(r16.contains("fxmm0s"));
+        assert!(r16.contains("zmm0"));
+        assert!(r16.contains("ymm0"));
+
+        std::env::set_var("C2_BUILD", "19.29");
+        let r29 = regnames();
+        assert_eq!(r29.len(), 642);
+        assert!(r29.contains("fxmm0s"));
+        assert!(r29.contains("zmm0"));
+        assert!(r29.contains("fcc"));
+
+        // Non-x64-NColor builds fall back cleanly to 17.00.61030-x64
+        std::env::set_var("C2_BUILD", "14.00");
+        let r17 = regnames();
+        assert_eq!(r17.len(), 363);
+        assert!(r17.contains("fxmm0s"));
+
+        match prev {
+            Some(v) => std::env::set_var("C2_BUILD", v),
+            None => std::env::remove_var("C2_BUILD"),
+        }
+    }
 }
