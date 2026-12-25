@@ -103,3 +103,25 @@ check("nearmiss: one of them renamed", ["t1w1 = (int)(a8 + 3);" in _t["web:t1#1"
                                        "t2 = (int)(t1);" in _t["web:t1#1"]], [True] * 4)
 _u = _nm.Unit("extern \"C\" int __cdecl FUN_00401000(int a4)\n{\n    int t1;\n    int t2;\n    t1 = (int)((int)2);\n    t2 = (int)(a4 + t1);\n    return t2 * t1;\n}\n", 0x401000)
 check("nearmiss: a constant's variable written out", _lines(dict(_nm.rw_const(_u, []))["const@4"])[-4:], ["t2 = (int)(a4 + (int)2);", "return t2 * (int)2;", "}", ""])
+
+# calls that return a class by value (tools/structret.py)
+import structret as _sr, rereads as _rr
+_u = _unit("int t1;", "int t2;", "int v_l8[2];", "t1 = (int)FUN_00402000((unsigned int)(((int)((int)&v_l8))), (unsigned int)(a4));",
+           "t2 = (int)FUN_00403000((unsigned int)(((int)(*(int*)((char*)(t1))))), (unsigned int)(((int)(*(int*)((char*)(t1) + 4)))), (unsigned int)(a8));",
+           sig='extern "C" int __cdecl FUN_00402000(...);\nextern "C" int __cdecl FUN_00403000(...);\nextern "C" void __cdecl FUN_00401000(int a4, int a8, int a12)')
+_v = dict(_sr.variants(_u.text))
+check("structret: a callee that fills a local and returns it returns a class; the local is gone",
+      [l for l in _lines(_v["byval"]) if "FUN_00402000" in l or "v_l8" in l],
+      ["il2c_rv2 __cdecl FUN_00402000(unsigned int);", "t1 = (int)&(const il2c_rv2&)FUN_00402000((unsigned int)(a4));"])
+check("structret: a result passed on as two words is one argument",
+      [l for l in _lines(_v["byval+in"]) if l.startswith("t2")], ["t2 = (int)FUN_00403000(FUN_00402000((unsigned int)(a4)), (unsigned int)(a8));"])
+check("structret: a result nobody reads through is left alone", list(_sr.variants(_u.text.replace("(char*)(t1)", "(char*)(a4)"))), [])
+# variables the original did not have (tools/rereads.py)
+_u = _unit("int t1;", "t1 = (int)(*(int*)((char*)(a4) + 8));", "if (t1 != (int)*(int*)((char*)(a4) + 12)) {",
+           "    FUN_00402000((unsigned int)(((int)(*(volatile int*)((char*)(a4) + 12))) - t1));", "}")
+_v = dict(_rr.variants(_u, [_u.lo + 2]))
+_p = next(t for n, t in _v.items() if n.startswith("flat+pair@"))
+check("rereads: two members compared and subtracted go through methods that read both",
+      [l for l in _lines(_p) if "->g()" in l], ["if (((il2c_pne_8_12*)((char*)(a4) + 8))->g()) {",
+                                                "FUN_00402000((unsigned int)(((il2c_psub_12_8*)((char*)(a4) + 12))->g()));"])
+check("rereads: neither the variable nor the volatile is left", ("volatile" in _p, [l for l in _lines(_p) if l.startswith("t1 =")]), (False, []))

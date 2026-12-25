@@ -1010,6 +1010,8 @@ original's bytes]**:
 | a load, add or store one place off | statement order (sched.md: ties go to the earlier) | `swap`, `sink`, `hoist` |
 | a store or a load one place off, with another store of the object next to it; or a vtable pointer stored twice, ours once | the original reached that member through an inlined method's `this`, which c2 takes for a place that may overlap (sched.md rule 4a) | `int* q = &s->m; *q = ..` (`ptr`, `ptrstore`; `L2C_KEPTSTORES=1` in the emitter does the double store) |
 | the stores into the first argument, which is then returned, ordered freely among the others | a class returned by value | `il2c_R f(..) { .. return il2c_R(a, b); }` (`sret`) |
+| a load that waits for a store to a frame slot, or to a global, in ours only; `lea reg, [slot]` for a callee whose result is then read | the callee returns a class by value: c2 knows that its result overlaps nothing | `t = &(const R&)f(a)`, `g(f(a))` for a result passed on as two words (`byval`, tools/structret.py). Helps far drafts most: 167 of 571 came closer, none matched by it alone |
+| a draft that needs a `volatile` or a barrier for a second load, registers still off | the value was no variable: the source read the memory again each time (regback.md 2) | the reads written where they are used, two members compared or subtracted through one inline method, a call's argument computed first (`flat`, `drop`, `+pair`, `+arg`, tools/rereads.py; Spore 006f9020, 005f8ad0, 00eae610, 00fe43c0) |
 | a spare load of a parameter, or its home written too early | a local that cl put in a dead parameter's home was lifted as the parameter | a local (`params`) |
 | esi and edi exchanged | two variables with equal priority (regalloc.md 0.2) | `ref`, `bind`: a reference binding shifts the counts; often nothing found |
 
@@ -1019,6 +1021,11 @@ assembly; one keeps gotos (00d8cf80) and one uses the vetted helpers of sse_help
 gives 86 for 20,693. What made them: a place through a pointer 36, `ref` 16, `reload` 16, `swap` 7, `sret` 6, and 23
 others at most 5 times each. All 348 rows main matched (261 /O2, 87 /Od) still match. A full 5,000-row run of the
 search has not been made.
+
+**`rereads.py` and `structret.py` in the search (2026-12-25).** On 702 drafts within 40 instructions, already improved by
+the moves of rereads.py alone, 160 compiles each: 3 matches. The full search on 160 near misses of the two benchmarks: 85
+match with the two rules, 84 without (two gained, one lost: the new texts use up part of the same budget). The switches are
+`L2C_REREADS=0` and `L2C_BYVAL=0`. Both rules may change what a text computes, so only a match counts.
 
 `products`, `kept_stores` and the parameter homes of this search are off in the emitter (`L2C_PRODUCTS`,
 `L2C_KEPTSTORES`, `L2C_PARAMLOCAL`): as the base text the first two lost 10 rows that another variant matches.

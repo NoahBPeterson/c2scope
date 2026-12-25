@@ -2223,6 +2223,12 @@ def candidates(u, d, families=None, wide=False):
     if any(m.startswith("set") for m in mine) and not any(m.startswith("set") for m in orig):
         yield from rw_boolcall(u)
     yield from rw_sret(u)
+    if os.environ.get("L2C_BYVAL", "1") == "1":              # calls that return a class by value (structret.py)
+        import structret
+        yield from itertools.islice(structret.variants(u.text, u.va, 3), 3 if d.dist <= 40 else 2)
+    if d.dist <= 40 and os.environ.get("L2C_REREADS", "1") == "1":   # variables the original did not have (rereads.py)
+        import rereads
+        yield from itertools.islice(rereads.variants(u, focus), 40)
     if sorted(m.split()[0] for m in mine) == sorted(m.split()[0] for m in orig) and os.environ.get("L2C_NM_ORDER", "1") == "1":
         yield from itertools.islice(rw_order(u, focus), 16)
     if d.dist <= 12 and any(m in mine for m in orig):        # the same instruction in another place: order
@@ -2275,7 +2281,7 @@ def candidates(u, d, families=None, wide=False):
 
 # what is worth a compile on a row that is not near: a frame, a convention or a return type is one cause of many
 # differing instructions
-SHAPE_TAGS = ("plain", "sret", "volstore", "ptrstore", "params", "frame", "runs", "argstruct", "void", "bool", "cdecl", "stdcall", "volatile", "vec")
+SHAPE_TAGS = ("plain", "sret", "byval", "volstore", "ptrstore", "params", "frame", "runs", "argstruct", "void", "bool", "cdecl", "stdcall", "volatile", "vec")
 FAR_BUDGET = 4
 
 
