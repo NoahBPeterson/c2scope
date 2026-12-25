@@ -21,6 +21,9 @@ import concurrent.futures as _cf, json as _json, re, subprocess as _sp, sys as _
 _CN = [
     ("p.c", "classify", ["counts:entry=1000 fill L3=1/999 L4=1/999"], "applied", 0, [], []),
     ("p.c", "classify", ["counts:entry=1000 fill L3=999/1 L5=999/1"], "applied", 0, [], []),
+    # two arms never entered: c2 separates them itself, and a `/` replaces that switch of sections by its own
+    ("p.c", "classify", ["counts:entry=1000 fill L3=0/1000 L4=0/1000", "layout:*/1"], "applied", 0, [],
+     ["c2's own switch to the cold section dropped", "layout: 8 blocks, 1 cold"]),
     ("p.c", "hot", ["counts:entry=10 fill L3#2=255/1"], "applied", 0, [], []),
     ("p.c", "hot", ["counts:L3=5/5"], "refused", 86, [], []),
     # a jump table: `fill` splits the entry over the cases and the default; c2's range check before the table keeps
@@ -88,11 +91,31 @@ def _cn(job):
     return st, j["changed"], j["equal"], on, miss
 
 
+def _cnrefused(c2):
+    """The listing of classify with c2's own switch to the cold section, and with a `/` line that is refused beside it."""
+    out = []
+    for lay in ([], ["layout:*/99,1"]):
+        k = _tf.mkdtemp(prefix="cn17_")
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2,
+                     os.path.join(HERE, "tests", "data", "c2f17", "p.c"), "--func", "classify", "--keep", k] +
+                    [y for x in ["counts:entry=1000 fill L3=0/1000 L4=0/1000"] + lay for y in ("--force", x)] +
+                    ["--", "/nologo", "/GS-", "/O2"], capture_output=True, text=True, cwd=HERE,
+                    env={x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")})
+        p = os.path.join(k, "forced", "p.asm")
+        t = open(p, errors="replace").read() if os.path.exists(p) else "no listing: " + (r.stdout + r.stderr)[-300:]
+        out.append((re.findall(r"(?m)^(?:\t\S.*|\$L.*|\S+\s+(?:SEGMENT|ENDS|PROC|ENDP).*)$", t), "no such block" in r.stdout))
+    return out
+
+
 def counts17_tests():
     need = [os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x) for x in ("x86", "x64")]
     if not all(os.path.isdir(x) for x in need):
         skip("counts17", "the traced 17.00 toolchains are not set up (c2build.py setup --c2 17.00-x86 / 17.00)")
         return
+    with _cf.ThreadPoolExecutor(2) as ex:
+        for c, ((plain, _x), (ref, no)) in zip(("17.00-x86", "17.00"), ex.map(_cnrefused, ("17.00-x86", "17.00"))):
+            check("counts17 %s: a refused `/` line keeps c2's own switch to the cold section" % c,
+                  (no, len(plain) > 50, ref == plain), (True, True, True))
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _CN if t[4] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same, on, miss) in zip(jobs, ex.map(_cn, jobs)):

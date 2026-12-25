@@ -3787,10 +3787,13 @@ static DWORD lysect(DWORD sym) {                  /* the function's cold section
 }
 #define LPREV 0x18
 static void lylink(DWORD a, DWORD b) { *(DWORD *)(a + LNEXT) = b; *(DWORD *)(b + LPREV) = a; }
+static void lyback(DWORD *sw, DWORD *at, int n) {  /* the switches of sections force_layout took out go back, last first */
+    while (n-- > 0) { DWORD nx = rd(at[n] + LNEXT); lylink(at[n], sw[n]); lylink(sw[n], nx); }
+}
 static void force_layout(int h, Regs *r, DWORD *stk) {
     static short ord[MAXBL], used[MAXBL]; static int fnext[MAXBL]; static char swp[MAXBL]; static char whyb[128];
     char fn[FNMAX]; DWORD f, fg, t, e, head, last, prev, tail, lab, g; LYDir *d = NULL; int q, i, j, k, nb = 0, log = 0, cold = -1;
-    const char *why = NULL;
+    DWORD sw[8], swat[8]; int nsw = 0; const char *why = NULL;
     (void)h;
     if (!nlydir || !fcurname(fn, sizeof fn)) return;
     for (q = 0; q < nlydir; q++)
@@ -3801,23 +3804,21 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
     if (!log) return;
     f = *flocp(&lyloc, r, stk); fg = rd(f + 8);
     head = rd(rd(fg) + 0x1c); last = rd(rd(fg + 4) + 0x20);
-    if (d && d->cold >= 0) {                       /* a `/` in ORDER says which blocks are cold: c2's own switch to the
+    if (d && d->cold >= 0)                         /* a `/` in ORDER says which blocks are cold: c2's own switch to the
                                                     * cold section (PogoOptSeparateDeadCode puts it before the first
                                                     * block with no count) would move with that block and cut the
-                                                    * function in three. Without a `/` it stays */
-        DWORD tls = tlsblock();
-        for (t = rd(head + LNEXT); t && t != last; t = g) {
+                                                    * function in three. Without a `/` it stays. Out of the list while
+                                                    * the blocks are read; deleted once the line is accepted (lyback) */
+        for (t = rd(head + LNEXT); t && t != last && nsw < 8; t = g) {
             g = rd(t + LNEXT);
             if (rb(t + LKIND) != 0x16 || (rd(t + LOP) & 0xffff) != lyop) continue;
-            LYF(6)(t, 0);
-            if (tls && rd(tls + lycnt)) --*(DWORD *)(tls + lycnt);
-            out("# c2force %d layout %s: c2's own switch to the cold section dropped\n", d->n, fn);
+            sw[nsw] = t; swat[nsw++] = rd(t + LPREV);
+            lylink(rd(t + LPREV), g);
         }
-    }
     for (t = rd(head + LNEXT); t && t != last; t = rd(t + LNEXT)) {
         if (!nb || bl[nb - 1].cnt < 0 || (rb(t + LKIND) == 0x1a && bl[nb - 1].cnt)) {
             if (nb && bl[nb - 1].cnt < 0) bl[nb - 1].cnt = -bl[nb - 1].cnt;
-            if (nb >= MAXBL) { out("# c2force layout %s: more than %d blocks\n", fn, MAXBL); return; }
+            if (nb >= MAXBL) { out("# c2force layout %s: more than %d blocks\n", fn, MAXBL); lyback(sw, swat, nsw); return; }
             memset(&bl[nb], 0, sizeof bl[0]);
             bl[nb].first = t; bl[nb].fall = 1; nb++;
         }
@@ -3828,7 +3829,7 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
             if (rb(t + LKIND) == 0x11 || !bl[nb - 1].fall) bl[nb - 1].cnt = -bl[nb - 1].cnt;   /* closed */
         }
     }
-    if (!t || !nb) { out("# c2force layout %s: the tuple list does not read as such\n", fn); return; }
+    if (!t || !nb) { out("# c2force layout %s: the tuple list does not read as such\n", fn); lyback(sw, swat, nsw); return; }
     if (bl[nb - 1].cnt < 0) bl[nb - 1].cnt = -bl[nb - 1].cnt;
     tail = last;
     if (!bl[nb - 1].cnt) { nb--; tail = bl[nb].first; }        /* what follows the last instruction stays there */
@@ -3861,7 +3862,7 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
     if (!why && ord[0] != 0) why = "block 0 (the entry) is not first";
     if (!why && cold == 0) why = "every block is cold";
     if (!why && bl[nb - 1].fall && ord[nb - 1] != nb - 1) why = "the last block falls through to the function's end";
-    if (why) { out("# c2force %d refused %s layout: %s\n", d->n, fn, why); return; }
+    if (why) { out("# c2force %d refused %s layout: %s\n", d->n, fn, why); lyback(sw, swat, nsw); return; }
     if (cold >= nb) cold = -1;
     for (i = 0; i < nb; i++) fnext[i] = -1;
     for (i = 0; i + 1 < nb; i++) if (i + 1 != cold) fnext[ord[i]] = ord[i + 1];     /* the next block in its section */
@@ -3878,7 +3879,14 @@ static void force_layout(int h, Regs *r, DWORD *stk) {
             sprintf(whyb, "%d~: block %d, its jump target, follows it (the jcc is inverted anyway)", i, fnext[i]);
         else why = NULL;
     }
-    if (why) { out("# c2force %d refused %s layout: %s\n", d->n, fn, why); return; }
+    if (why) { out("# c2force %d refused %s layout: %s\n", d->n, fn, why); lyback(sw, swat, nsw); return; }
+    lyback(sw, swat, nsw);
+    for (i = 0; i < nsw; i++) {
+        DWORD tls = tlsblock();
+        LYF(6)(sw[i], 0);
+        if (tls && rd(tls + lycnt)) --*(DWORD *)(tls + lycnt);
+        out("# c2force %d layout %s: c2's own switch to the cold section dropped\n", d->n, fn);
+    }
     for (i = 0; i + 1 < nb; i++) if (bl[i].fall && fnext[i] != i + 1) lylabel(i + 1);
     for (prev = head, i = 0; i < nb; i++) { lylink(prev, bl[ord[i]].first); prev = bl[ord[i]].last; }
     lylink(prev, tail);
@@ -7899,7 +7907,7 @@ def local_refused():
     return False
 
 
-def run_remote(args, cfg, log, force_file=None):
+def run_remote(args, cfg, log):
     """The traced compile on a Windows machine instead of under wine, or None to compile here (see REMOTE_CLIENTS).
     The client ships the source, the headers it reaches and the hook list, and writes the listing, object and trace
     log back to the paths asked for."""
@@ -7911,13 +7919,13 @@ def run_remote(args, cfg, log, force_file=None):
     for client, builds in clients:
         if not os.path.isfile(client) or (builds and not any(c2build.name().startswith(b) for b in builds)):
             continue
-        r = _run_remote_client(client, args, cfg, log, force_file=force_file)
+        r = _run_remote_client(client, args, cfg, log)
         if r is not None:
             return r
     return None
 
 
-def _run_remote_client(client, args, cfg, log, force_file=None):
+def _run_remote_client(client, args, cfg, log):
     # not msvc.winpath: it resolves symlinks, and the client tells a toolchain header (already on the server) from a
     # file to ship by the path as written
     # A path that already has a drive (`/IZ:\...`, as a caller that runs cl under wine itself spells it) is passed as
@@ -7937,8 +7945,6 @@ def _run_remote_client(client, args, cfg, log, force_file=None):
             a = "-" + a[1:]                            # the client reads every /E... as "preprocess": -EHsc is the same option
         w.append(a)
     e = dict(os.environ, MB_RC_TC=os.path.basename(TRACE), MB_RC_TRACE_CFG=cfg, MB_RC_TRACE_LOG=log)
-    if force_file:
-        e["C2FORCE"] = wp(force_file)
     for attempt in range(40):                          # 75: every slot there is taken (or a connect timed out); wait, a
         p = subprocess.run([sys.executable, client] + w, env=e, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            errors="replace")           # compile there is far cheaper than one more wine process here
@@ -8758,8 +8764,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                 shutil.copy(os.path.join(hit, name), dst)
         rc, out = info["rc"], info["out"]
     else:
-        allow_remote_force = os.environ.get("C2TRACE_REMOTE_ALLOW_FORCE") == "1"
-        r = None if (ltcg_mode or (ff and not allow_remote_force)) else run_remote(args, cfg, log, force_file=ff)    # c2force: opt-in remote via C2TRACE_REMOTE_ALLOW_FORCE=1
+        r = None if ff or ltcg_mode else run_remote(args, cfg, log)    # c2force: this checkout's c2trace.dll (a server's may predate it)
         if ltcg_mode:
             r = c2fltcg.link_traced(src, cl, d, cfg, log, ff)
         if r and os.path.exists(log) and any(x.startswith("set fpdump 1") for x in open(cfg)) and \
