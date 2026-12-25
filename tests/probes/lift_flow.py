@@ -57,3 +57,13 @@ for _what, _in, _want in (("a count copied behind the test keeps its loop", _DOW
     _off = _lf.undo(_T % _in)
     _lf.KEEPHALF[0] = True
     check("loopform: %s" % _what, ["for (" in (_on or ""), "for (" in (_off or "")], [_want, True])
+# two call results compared: the first call on the left, the casts of the comparison kept (Spore 00cd6130)
+import branchform as _bfm
+_t = ('extern "C" void __cdecl FUN_00401000(int a4)\n{\n    int t1;\n    int t2;\n    t1 = (int)((C_00402000*)(a4))->FUN_00402000();\n'
+      '    t2 = (int)((C_00403000*)(a4))->FUN_00403000();\n    if (%s) {\n        FUN_00404000();\n    }\n}\n')
+for _c, _w in (("(unsigned int)(t1) >= (unsigned int)(t2)", ["(unsigned int)", ">=", "00402000", "00403000"]),
+               ("(int)(t2) < (int)(t1)", ["(int)", ">", "00402000", "00403000"])):
+    _x = _bfm._tree(_bfm.cmpcalls)(_t % _c) or ""
+    _i = next((l for l in _x.split("\n") if l.startswith("    if (")), "")
+    check("lift: two calls compared, `%s`" % _c, [_i.count(_w[0]) >= 2, " %s " % _w[1] in _i, 0 < _i.find("FUN_" + _w[2]) < _i.find("FUN_" + _w[3])],
+          [True, True, True])
