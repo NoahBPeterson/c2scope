@@ -67,3 +67,51 @@ for _c, _w in (("(unsigned int)(t1) >= (unsigned int)(t2)", ["(unsigned int)", "
     _i = next((l for l in _x.split("\n") if l.startswith("    if (")), "")
     check("lift: two calls compared, `%s`" % _c, [_i.count(_w[0]) >= 2, " %s " % _w[1] in _i, 0 < _i.find("FUN_" + _w[2]) < _i.find("FUN_" + _w[3])],
           [True, True, True])
+# Duff's device, both forms (tests/data/roundtrip/flow.cpp): the case labels inside the loop, the test last
+import degoto as _dgo, manyentry as _me
+_d = """    t1 = (int)((int)(a4) & (int)3);
+    t2 = (int)(t1 - (int)0);
+    if (t2 != (int)0) {
+        t3 = (int)(t2 - (int)1);
+        if (t3 == (int)0) goto L2;
+        return;
+    }
+    L1:;
+    FUN_00402000();
+    L2:;
+    FUN_00403000();
+    a8 = (int)(a8 - (int)1);
+    if (a8 > (int)0) goto L1;
+    return;""".split("\n")
+_want = ["t1 = (int)((int)(a4) & (int)3);", "switch ((unsigned int)(t1)) {", "case 0:", "do {", "FUN_00402000();", "case 1:", "FUN_00403000();",
+         "a8 = (int)(a8 - (int)1);", "} while (a8 > (int)0);", "}", "return;"]
+check("lift: a compare chain into a loop is Duff's device", [l.strip() for l in _me.duff(_d, True) or []], _want)
+_d = """    switch ((unsigned int)(t1)) { case 0: goto L1; case 1: goto L2; default: goto L3; }
+    goto L2;
+    L2:;
+    FUN_00403000();
+    a8 = (int)(a8 - (int)1);
+    if (a8 <= (int)0) goto L3;
+    L1:;
+    FUN_00402000();
+    goto L2;
+    L3:;
+    return;""".split("\n")
+check("lift: a jump table into a rotated loop is Duff's device", [l.strip() for l in _me.duff(_d, True) or []], _want[1:])
+check("lift: not when the default enters elsewhere than behind the loop", _me.duff([l.replace("default: goto L3", "default: goto L9") for l in _d] +
+                                                                                ["    L9:;", "    FUN_00404000();", "    return;"], True), None)
+_s = _me.states(["    if (a4 != 0) goto L2;", "    L1:;", "    FUN_00402000();", "    L2:;", "    a8 = f(a8);", "    if (a8 > 0) goto L1;",
+                 "    return a8;"])
+check("lift: any other loop with two entrances runs from a state", ["goto" in "\n".join(_s), sum("il2c_at = 2;" in l for l in _s), sum("il2c_at = 1;" in l for l in _s)],
+      [False, 1, 1])
+_m = """    int t5;
+    int t6;
+    t4 = (int)((int)(a12) & (int)(-2147483641));
+    if (t4 < (int)0) {
+        t5 = (int)(t4 - (int)1);
+        t6 = (int)(t5 | (int)(-8));
+        t4 = (int)(t6 + (int)1);
+    }
+"""
+check("lift: a signed remainder by a power of two", _dgo.signed_mod(_m).strip().split("\n")[-1].strip(), "t4 = (int)((int)(a12) % (int)8);")
+check("lift: not with another mask", _dgo.signed_mod(_m.replace("-8", "-4")), _m.replace("-8", "-4"))

@@ -6038,6 +6038,7 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
                                                              "" if lang_c else "..."))
         if decls:
             text = "\n".join(decls) + "\n" + text
+    text = degoto.signed_mod(text)
     lf.goto_shapes, lf.goto_variants = [], []
     vr = None
     if (od or (flags and "/Od" in flags.split()) or getattr(_LAST_EM, "od", False)) and \

@@ -17,6 +17,7 @@ instruction back to its source line (/Z7 line numbers) and tries the rewrites th
             is used (sink), or written into that use (inline)
   cmp/comm  a comparison's / a commutative operator's operands exchanged
   invert    if / else arms exchanged under the negated condition
+  const     a constant kept in a variable is written where it is used
   web       one of a variable's unrelated values gets a variable of its own (symbol keys, register ties)
   ref/bind  the reference alias levers of l2c_search (symbol keys: register ties)
 
@@ -2063,7 +2064,7 @@ def var_webs(u):
     names = collections.Counter(m.group(1) for k in range(u.lo, u.hi) for m in [re.match(r"\s+(t\d+) = ", u.lines[k])] if m)
     for v in [x for x, n in names.items() if n > 1]:
         w = re.compile(r"\b%s\b" % v)
-        lines = [k for k in range(u.lo, u.hi) if w.search(u.lines[k]) and not re.match(r"\s+[\w ]+\*? %s;$" % v, u.lines[k])]
+        lines = [k for k in range(u.lo, u.hi) if w.search(u.lines[k]) and not re.match(r"\s+(?!return\b)(?:(?:un)?signed )?\w+\*? %s;$" % v, u.lines[k])]
         dfs, uses, bad = {}, {}, False
         for k in lines:
             l = u.lines[k]
@@ -2132,7 +2133,7 @@ def _rename_web(u, v, web, nm):
             out[k] = re.sub(r"\b%s\b" % v, nm, out[k])
         else:
             out[k] = "%s%s = %s;" % (m.group(1), nm if d else v, re.sub(r"\b%s\b" % v, nm, m.group(2)) if r else m.group(2))
-    k = next((k for k in range(u.lo, u.hi) if re.match(r"\s+[\w ]+\*? %s;$" % v, out[k])), None)
+    k = next((k for k in range(u.lo, u.hi) if re.match(r"\s+(?!return\b)(?:(?:un)?signed )?\w+\*? %s;$" % v, out[k])), None)
     if k is None:
         return None
     out.insert(k + 1, re.sub(r"\b%s;$" % v, nm + ";", out[k]))
@@ -2163,6 +2164,33 @@ def rw_webs(u, focus):
             t = _rename_web(u, v, [(k, d, r) for k, (d, r) in sorted(both.items())], name)
             if t:
                 yield "web:%s#%d+" % (v, i), t
+
+
+def rw_const(u, focus):
+    """A constant that c2 kept in a register, `t = 2; .. a + t; .. b + t`: written at each use, all of them and one by one.
+    c2 decides by itself which constants get a register (immcand.md); a variable is one more thing it has to colour."""
+    found = []
+    for k in range(u.lo, u.hi):
+        m = re.match(r"\s+(t\d+) = \(int\)\(\(int\)\(?(-?\d+)\)?\);$", u.lines[k])
+        if not m:
+            continue
+        w = re.compile(r"\b%s\b" % m.group(1))
+        us = [q for q in range(u.lo, u.hi) if q != k and w.search(u.lines[q]) and not re.match(r"\s+(?!return\b)(?:(?:un)?signed )?\w+\*? %s;$" % m.group(1), u.lines[q])]
+        if us and not any(re.search(r"&\s*\(?%s\b|(?:\+\+|--)\(?%s\b|\b%s\)?(?:\+\+|--| (?:[-+*/&|^]|<<|>>)?= )" % ((m.group(1),) * 3), u.lines[q]) for q in us):
+            found.append((k, w, "(int)%s" % m.group(2) if m.group(2)[0] != "-" else "(int)(%s)" % m.group(2), us))
+
+    def apply(which):
+        out = list(u.lines)
+        for k, w, c, us in which:
+            for q in us:
+                out[q] = w.sub(c, out[q])
+        gone = {k for k, _w, _c, _u in which}
+        return "\n".join(l for q, l in enumerate(out) if q not in gone)
+    if len(found) > 1:
+        yield "constall", apply(found)
+    f = set(focus)
+    for x in sorted(found, key=lambda x: (not f & set(x[3] + [x[0]]), x[0])):
+        yield "const@%d" % x[0], apply([x])
 
 
 def _near_defs(u, focus):
@@ -2223,6 +2251,7 @@ def candidates(u, d, families=None, wide=False):
         yield from rw_tern(u)
         yield from itertools.islice(rw_nest(u), 3)
     if d.dist <= 40:                                         # the instructions are there: names decide ties
+        yield from itertools.islice(rw_const(u, focus), 8)
         yield from itertools.islice(rw_webs(u, focus), 24)
     if families == "shape":
         return

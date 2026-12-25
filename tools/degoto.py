@@ -2106,6 +2106,39 @@ SWGOTO = re.compile(r"^\s*switch \(.*\{ case .*\bgoto L", re.M)
 ADDR = [False]                    # variants(): only the forms in the code's order (addr_order)
 
 
+_MOD = re.compile(r"(?m)^( *)(t\d+) = \(int\)\((.*) & \(int\)\(?(-21474\d+)\)?\);\n *if \(\2 < \(int\)0\) \{\n *(t\d+) = \(int\)\(\2 - \(int\)1\);\n"
+                  r" *(t\d+) = \(int\)\(\5 \| \(int\)\(?(-\d+)\)?\);\n *\2 = \(int\)\(\6 \+ \(int\)1\);\n *\}\n")
+
+
+def signed_mod(text):
+    """`and x, 80000007h; jns; dec x; or x, -8; inc x` is what cl makes of a signed `x % 8`."""
+    def one(m):
+        n = (int(m.group(4)) & 0x7FFFFFFF) + 1
+        if n & (n - 1) or int(m.group(7)) != -n or any(
+                len(re.findall(r"\b%s\b" % t, text)) != 3 for t in (m.group(5), m.group(6))):     # declared, set, read
+            return m.group(0)
+        return "%s%s = (int)(%s %% (int)%d);\n" % (m.group(1), m.group(2), m.group(3), n)
+    return _MOD.sub(one, text)
+
+
+def _many(lines, bodies, how):
+    """[(how, text)] with every body that manyentry's rule `how` rewrites, when that leaves no goto; else []."""
+    import manyentry
+    new = list(lines)
+    for s, a, e in reversed(bodies):
+        try:
+            decl, rest = _decls_split(lines[a:e])
+            floats(decl, lines[s])
+            got = getattr(manyentry, how)(rest, _void(lines[s]))
+        except Fail:
+            return []
+        if got is None:
+            return []
+        new[a:e] = decl + got
+    tx = "\n".join(new)
+    return [] if HAS_GOTO.search(tx) else [(how, tx)]
+
+
 def variants(text, strategies=None):
     """[(strategy name, text)]: the distinct goto-free rewrites, in order of preference (the text itself when it has
     no goto); raises Fail naming the shapes when no strategy removes them all."""
@@ -2162,6 +2195,9 @@ def variants(text, strategies=None):
     n = sum(1 for name, _t in out if name.startswith("src-"))
     joined = sum(name.endswith("joined") for name, _t in out[:n])
     out[:n] = sorted((v for v in out[:n] if not v[0].endswith("joined") or n == joined and not _made_up(v[1])), key=lambda v: _made_up(v[1]))
+    if given is None and os.environ.get("L2C_MANYENTRY", "1") == "1":
+        d = _many(lines, bodies, "duff")              # (first; `seen` also has the forms left out just above)
+        out = d + [v for v in out if not d or v[1] != d[0][1]] or _many(lines, bodies, "states")
     if not out:
         sh = sorted(set(shapes(text)))
         raise Fail("goto shapes %s: no structured form (%s)" % (", ".join(sh), "; ".join(why[:2])))
