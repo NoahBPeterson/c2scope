@@ -63,10 +63,11 @@ in order, after the same survivor) is predicted.
 """
 import glob
 import os
-import seqmatch
 import json
 import re
 import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 from collections import Counter, defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

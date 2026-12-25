@@ -50,10 +50,11 @@ Batch: DIR holds pairs NAME.orig.s + NAME.draft.{s,asm,cod,obj} or NAME/orig.s +
 is JSONL rows {"name", "orig", "draft", "func"?, "src"?, "truth"?}. A row with "truth" (a class or a list of
 classes it may be) is scored: the summary then prints the accuracy per true class and the confusions.
 """
-import argparse, bisect, collections, json, os, random, re, sys, tempfile, seqmatch
+import argparse, bisect, collections, json, os, random, re, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import seqmatch  # noqa: E402
 import c2build  # noqa: E402
 if __name__ == "__main__":
     c2build.no_trace()      # two listings are all this reads: no note about events the build has no hooks for

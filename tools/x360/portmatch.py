@@ -16,7 +16,9 @@ probe: for a mid-function hook (c2trace's 5-byte detour): is it an instruction b
 steals, and does anything in the function branch into them (c2trace cannot check this on a build without a PDB).
 RVAs are hex; x86 code (the c2.dll's own), any image base.
 """
-import collections, csv, re, struct, sys, seqmatch
+import collections, csv, os, re, struct, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import seqmatch
 import capstone, pefile
 
 

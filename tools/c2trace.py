@@ -46,7 +46,6 @@ so the traced copy compiles exactly like the original.
 import argparse, hashlib, os, re, shutil, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import time
-import capstone
 import c2build                # takes --c2 BUILD out of sys.argv; C2_BUILD selects a non-default c2 (port-1310.md)
 import unitcompose            # --unit SPEC / --f3pack DIR: SRC is a candidate, composed into its unit (tracer.md)
 unitcompose.take_argv()
@@ -7900,7 +7899,7 @@ def local_refused():
     return False
 
 
-def run_remote(args, cfg, log):
+def run_remote(args, cfg, log, force_file=None):
     """The traced compile on a Windows machine instead of under wine, or None to compile here (see REMOTE_CLIENTS).
     The client ships the source, the headers it reaches and the hook list, and writes the listing, object and trace
     log back to the paths asked for."""
@@ -7912,13 +7911,13 @@ def run_remote(args, cfg, log):
     for client, builds in clients:
         if not os.path.isfile(client) or (builds and not any(c2build.name().startswith(b) for b in builds)):
             continue
-        r = _run_remote_client(client, args, cfg, log)
+        r = _run_remote_client(client, args, cfg, log, force_file=force_file)
         if r is not None:
             return r
     return None
 
 
-def _run_remote_client(client, args, cfg, log):
+def _run_remote_client(client, args, cfg, log, force_file=None):
     # not msvc.winpath: it resolves symlinks, and the client tells a toolchain header (already on the server) from a
     # file to ship by the path as written
     # A path that already has a drive (`/IZ:\...`, as a caller that runs cl under wine itself spells it) is passed as
@@ -7938,6 +7937,8 @@ def _run_remote_client(client, args, cfg, log):
             a = "-" + a[1:]                            # the client reads every /E... as "preprocess": -EHsc is the same option
         w.append(a)
     e = dict(os.environ, MB_RC_TC=os.path.basename(TRACE), MB_RC_TRACE_CFG=cfg, MB_RC_TRACE_LOG=log)
+    if force_file:
+        e["C2FORCE"] = wp(force_file)
     for attempt in range(40):                          # 75: every slot there is taken (or a connect timed out); wait, a
         p = subprocess.run([sys.executable, client] + w, env=e, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            errors="replace")           # compile there is far cheaper than one more wine process here
@@ -7966,6 +7967,7 @@ STATS = {"compiles": 0, "cached": 0, "seconds": 0.0}
 def steal_len(img, va):
     """Whole prologue instructions (>= 5 bytes) to move into the trampoline: (length, [(len, kind, cc, target)]).
     Relative jcc/jmp/call are re-encoded by the DLL (kind 1/2/3); anything else that is eip-relative is refused."""
+    import capstone
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
     md.detail = True
     n, ins = 0, []
@@ -8037,6 +8039,7 @@ def parse_hook(img, text):
     if xspecs and not entry:
         sys.exit("%s: exit specs need a function-entry hook" % sym)
     if not entry and not loose:  # a probe must sit on an instruction boundary (linear sweep of the function)
+        import capstone
         md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
         if va not in {i.address for i in md.disasm(img.read(fn["va"], fn["size"]), fn["va"])}:
             sys.exit("%s (%08x) is not an instruction boundary" % (sym, va))
@@ -8755,7 +8758,8 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                 shutil.copy(os.path.join(hit, name), dst)
         rc, out = info["rc"], info["out"]
     else:
-        r = None if ff or ltcg_mode else run_remote(args, cfg, log)    # c2force: this checkout's c2trace.dll (a server's may predate it)
+        allow_remote_force = os.environ.get("C2TRACE_REMOTE_ALLOW_FORCE") == "1"
+        r = None if (ltcg_mode or (ff and not allow_remote_force)) else run_remote(args, cfg, log, force_file=ff)    # c2force: opt-in remote via C2TRACE_REMOTE_ALLOW_FORCE=1
         if ltcg_mode:
             r = c2fltcg.link_traced(src, cl, d, cfg, log, ff)
         if r and os.path.exists(log) and any(x.startswith("set fpdump 1") for x in open(cfg)) and \

@@ -29,12 +29,13 @@ The sample is stratified by status and deterministic (seed); --same-as reuses an
 two lifter versions are compared on the same set. Output: work/lbench/<corpus>/<tag>/{results.jsonl,summary.json,
 src/<va>.cpp}. Nothing of the image is written beyond addresses and counts.
 """
-import argparse, collections, copy, hashlib, json, os, random, re, subprocess, sys, time, seqmatch
+import argparse, collections, copy, hashlib, json, os, random, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+import seqmatch
 
 import corpus as corpusmod
 

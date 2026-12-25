@@ -41,9 +41,10 @@ Example (Fallout 3 0x008e7d40):
   tsweep.py t.cpp --func FUN_00c7e9a0@SceneOwner \\
       --metric "hinge(prio('this',2), 79) + 10*(sat(0xa8)!='eax')" --show "prio('scene',2)" -- /TP /MT /GS /EHsc /Gy
 """
-import argparse, hashlib, itertools, math, os, re, shutil, sys, time, seqmatch
+import argparse, hashlib, itertools, math, os, re, shutil, sys, time
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 from image import ROOT
 import c2trace, c2regs, c2scratch, jumptables, altspots
 

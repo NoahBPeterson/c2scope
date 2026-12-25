@@ -11,8 +11,9 @@ Per function: "diff" is positional (byte i vs byte i, relocations masked on both
 (difflib; branch targets compared by mnemonic only). Judge progress by "aligned". --show prints the aligned diff.
 Exit 0 iff every bound function matches.
 """
-import argparse, hashlib, os, re, shutil, struct, sys, seqmatch
+import argparse, hashlib, os, re, shutil, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 import capstone
 from image import Image, ROOT
 import ccache, msvc

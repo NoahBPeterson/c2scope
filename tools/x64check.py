@@ -20,7 +20,9 @@ The target is the defined function whose name carries FUN_<va>, else the one non
 
 Exit codes: 0 match, 1 no match / does not build, 2 usage.
 """
-import os, re, shlex, shutil, struct, subprocess, sys, tempfile, seqmatch
+import os, re, shlex, shutil, struct, subprocess, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import seqmatch
 
 BASE_FLAGS = ["/c", "/nologo", "/Gy"]
 PLACEHOLDER = re.compile(r"(?:^|[?@_])(?:FUN|DAT|PTR|LAB|g|thunk_FUN)_([0-9a-fA-F]{5,16})(?![0-9a-fA-F])")

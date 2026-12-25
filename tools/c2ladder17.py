@@ -26,7 +26,6 @@ change). The edit counts per rung are printed so a region that gets better but n
 Forced compiles are an oracle: they say what a decision would have to be, never a match."""
 import argparse
 import collections
-import seqmatch
 import glob
 import json
 import os
@@ -37,6 +36,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import seqmatch
 
 REG_KINDS = {"reg", "corder", "cwidth", "csplit", "cjoin", "prio", "spill", "unspill", "swap", "scratch", "sswap"}
 RUNGS = [("stock", set()), ("inline", {"inline"}), ("register", REG_KINDS), ("slot", {"slot"})]

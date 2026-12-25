@@ -25,11 +25,12 @@ offsets of the same base), and a load is repeated or delayed only over code that
 The rewrites are compiled in groups of up to 60 in one cl process, ahead of the search (tools/clbatch.py; CLBATCH=1 in the
 environment compiles them one by one); --budget counts the ones the search looked at.
 """
-import argparse, collections, itertools, json, os, struct, sys, seqmatch
-import textre as re
+import argparse, collections, itertools, json, os, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import seqmatch
+import textre as re
 
 # ---- the instruction diff ----
 

@@ -20,12 +20,13 @@ blocks' order, ..). When all of them together make the two ILs equal, the ones t
 function's mistakes, and with only one of them the function has a *sole* mistake. When even all of them leave a
 difference, the statements that remain on one side only name it (RESIDUE).
 """
-import argparse, collections, hashlib, json, os, random, re, sys, seqmatch
+import argparse, collections, hashlib, json, os, random, re, sys
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+import seqmatch
 os.environ.setdefault("C2_BUILD", "15.00.30729.1")
 import corpus as corpusmod
 import lbench

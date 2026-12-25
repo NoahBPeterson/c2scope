@@ -27,10 +27,11 @@ operands and B lines dropped; an OPBLKSTART/OPBLKEND word (a scope address) is k
 
 Wraps tools/c2trace.py il. Build 15.00 by default (C2_BUILD), local wine.
 """
-import collections, concurrent.futures as cf, json, os, re, subprocess, sys, tempfile, seqmatch
+import collections, concurrent.futures as cf, json, os, re, subprocess, sys, tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+import seqmatch
 for _k, _v in (("C2_BUILD", "15.00"), ("MSVC_REMOTE", "0"), ("MSVC_ENSURE_WINE", "0")):
     os.environ.setdefault(_k, _v)
 HOOK = "?MscRVOProcessFunc@@YIXPAUtagFUNC@@@Z"
