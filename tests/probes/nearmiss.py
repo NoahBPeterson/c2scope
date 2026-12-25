@@ -125,3 +125,17 @@ check("rereads: two members compared and subtracted go through methods that read
       [l for l in _lines(_p) if "->g()" in l], ["if (((il2c_pne_8_12*)((char*)(a4) + 8))->g()) {",
                                                 "FUN_00402000((unsigned int)(((il2c_psub_12_8*)((char*)(a4) + 12))->g()));"])
 check("rereads: neither the variable nor the volatile is left", ("volatile" in _p, [l for l in _lines(_p) if l.startswith("t1 =")]), (False, []))
+
+# a frame written as one structure, cut into objects (tools/framesplit.py)
+import framesplit as _fs
+_t = "\n".join(["struct il2c_fr0 {", "    int v_l24;", "    int v_l20;", "    int v_l16[2];", "    char pad0[4];", "    int v_l4;", "};",
+                'extern "C" void __cdecl FUN_00401000()', "{", "    il2c_fr0 fr0;", "    FUN_00402000(&fr0.v_l24, &fr0.v_l16);",
+                "    fr0.v_l20 = fr0.v_l4;", "}", ""])
+_v = list(_fs.variants(_t))
+check("framesplit: first the cut at the member whose address is taken; the unused bytes stay with the object below them",
+      (_v[0][0], _lines(_v[0][1])[:9], [l for l in _lines(_v[0][1]) if l.endswith(("fr0;", "fr1;")) or "FUN_00402000" in l]),
+      ("cut:v_l16", ["struct il2c_fr0 {", "int v_l24;", "int v_l20;", "};", "struct il2c_fr1 {", "int v_l16[2];", "char pad0[4];", "int v_l4;", "};"],
+       ["il2c_fr0 fr0;", "il2c_fr1 fr1;", "FUN_00402000(&fr0.v_l24, &fr1.v_l16);"]))
+check("framesplit: every cut once; a member alone is a local", (len(_v) == len({t for _n, t in _v}), "    v_l20 = v_l4;" in
+      dict(_v)["cut:v_l20,v_l16,v_l4-pad"]), (True, True))
+check("framesplit: a structure used as a whole is not cut", list(_fs.variants(_t.replace("&fr0.v_l24", "&fr0"))), [])

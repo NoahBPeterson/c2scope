@@ -1077,7 +1077,7 @@ def emitter_state():
     return head, dirty
 
 
-LIFTER_FILES = ["nearmiss.py", "rereads.py", "structret.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c_od.py", "il2c.py", "w8_diff.py", "w8_score.py", "lift.py",
+LIFTER_FILES = ["nearmiss.py", "rereads.py", "structret.py", "framesplit.py", "w8_emit.py", "lift2il.py", "il2c_lift.py", "il2c_od.py", "il2c.py", "w8_diff.py", "w8_score.py", "lift.py",
                 "degoto.py", "branchform.py", "srcflow.py", "rejoin.py", "loopform.py", "loopturn.py", "loopcall.py", "refptr.py", "vtstores.py", "iterparam.py", "grouped.py", "argobj.py", "objforms.py", "exprform.py",
                 "stmtorder.py", "keptfold.py", "structfix.py", "argref.py", "second.py", "regfix2.py", "nullout.py",
                 "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py", "c89.py", "grown.py", "eh_scopes.py",

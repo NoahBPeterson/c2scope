@@ -2226,6 +2226,9 @@ def candidates(u, d, families=None, wide=False):
     if os.environ.get("L2C_BYVAL", "1") == "1":              # calls that return a class by value (structret.py)
         import structret
         yield from itertools.islice(structret.variants(u.text, u.va, 3), 3 if d.dist <= 40 else 2)
+    if "il2c_fr0 fr0;" in u.text and os.environ.get("L2C_FRAMECUT", "1") == "1":     # one structure for the whole frame
+        import framesplit                                                            # cut into objects (framesplit.py)
+        yield from itertools.islice(framesplit.variants(u.text), 32 if d.dist <= 40 else 8)
     if d.dist <= 40 and os.environ.get("L2C_REREADS", "1") == "1":   # variables the original did not have (rereads.py)
         import rereads
         yield from itertools.islice(rereads.variants(u, focus), 40)
@@ -2281,7 +2284,7 @@ def candidates(u, d, families=None, wide=False):
 
 # what is worth a compile on a row that is not near: a frame, a convention or a return type is one cause of many
 # differing instructions
-SHAPE_TAGS = ("plain", "sret", "byval", "volstore", "ptrstore", "params", "frame", "runs", "argstruct", "void", "bool", "cdecl", "stdcall", "volatile", "vec")
+SHAPE_TAGS = ("plain", "sret", "byval", "cut", "volstore", "ptrstore", "params", "frame", "runs", "argstruct", "void", "bool", "cdecl", "stdcall", "volatile", "vec")
 FAR_BUDGET = 4
 
 
