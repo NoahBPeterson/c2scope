@@ -108,7 +108,8 @@ def write_listing(dll, mp, asm, s_dir=None):
         lines.append("%s\tENDP\n" % name)
         if s_dir:
             os.makedirs(s_dir, exist_ok=True)
-            open(os.path.join(s_dir, re.sub(r"[^\w@$?.-]", "_", name) + ".s"), "w").writelines(s)
+            fname = re.sub(r"[^\w@$.-]" if os.name == "nt" else r"[^\w@$?.-]", "_", name) + ".s"
+            open(os.path.join(s_dir, fname), "w").writelines(s)
     open(asm, "w").writelines(lines)
     return funcs
 

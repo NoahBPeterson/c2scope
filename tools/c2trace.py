@@ -831,7 +831,7 @@ static void xnotes(DWORD t, BYTE k, DWORD op) {
     int side, i, any = 0; DWORD l, s, r, e;
 #define NOTE (any++ ? out(" ") : out(" ; "))
     if (k == 18 && (rb(t + LBRCC) & 0xf)) { NOTE; out("cc=%s", ccname[rb(t + LBRCC) & 0xf]); }
-    if (k == 17 && rb(t + LEXT) <= 16) { NOTE; out("cc=%s", ccname[rb(t + LEXT)]); }
+    if (k == 17) { BYTE q = rb(t + LEXT); if (!q) q = rb(t + LBRCC) & 0xf; if (q <= 16) { NOTE; out("cc=%s", ccname[q]); } }
     if (k == 19) { NOTE; out("intrin=%d", rd(t + XI) & 0xffff); }
     for (side = 0; side < 2; side++)
         for (i = 0, l = rd(t + (side ? LDST : LSRC)); l && i < 16; i++, l = rd(l + LNEXT)) {
