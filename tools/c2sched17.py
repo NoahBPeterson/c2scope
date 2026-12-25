@@ -3,6 +3,7 @@
 were issued.  Doc: docs/c2/sched17.md (the map: work/port1700/sched_map.md).
 
 usage: c2sched17.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00)
+       c2sched17.py diff SRC [--func F] [--verbose] [--json OUT] [--keep DIR] [-- <cl args>]       (--c2 17.00/19.16/19.29)
        c2sched17.py EXPORT.json [--predict]          (an --export file: no compile)
   --check: replay every region with the model (tools/c2sched17.py simulate) against the traced issue order
   --predict: build each region's DAG, latencies, units and static priorities from its IL (predict_dag; the IL is
@@ -79,22 +80,52 @@ def kinds(t):
     return x[::2]
 
 
-_K8 = None
+_K8 = {}
+_K8_NAMES = {}
+
+
+def _opsched_k8_meta():
+    """Return (opsched_k8_va, opname_va, opcount) from tools/c2builds/<build>.json."""
+    t = c2build.table() or {}
+    dll = t.get("dll") or {}
+    gl = t.get("globals") or {}
+    va = int(t.get("opsched_k8") or gl.get("_OpSchedInfoK8") or "10012788", 16)
+    opname = int(dll.get("opname") or gl.get("_TupOpcodeName") or OPNAME, 16)
+    opcount = int(t.get("opcount") or dll.get("opcount") or "4f6", 16)
+    return va, opname, opcount
+
+
+def _k8_table():
+    """Load (rows, names, name_to_opc) for the selected build's _OpSchedInfoK8 and _TupOpcodeName."""
+    b = c2build.name()
+    if b not in _K8:
+        import struct, pefile
+        pe = pefile.PE(c2build.orig_c2(), fast_load=True)
+        img, base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
+        va, opname_va, opcount = _opsched_k8_meta()
+        _K8[b] = [struct.unpack_from("<III", img, va - base + 12 * i) for i in range(opcount)]
+        names, n2o = [], {}
+        for i in range(opcount):
+            ptr = struct.unpack_from("<I", img, opname_va - base + 4 * i)[0]
+            if base <= ptr < base + len(img):
+                end = img.index(b"\x00", ptr - base)
+                nm = img[ptr - base:end].decode("latin-1", "replace")
+            else:
+                nm = ""
+            names.append(nm)
+            if nm and nm not in n2o:
+                n2o[nm] = i
+        _K8_NAMES[b] = (names, n2o)
+    return _K8[b], _K8_NAMES[b][0], _K8_NAMES[b][1]
 
 
 def k8_decoder(opc, srck, dstk):
     """SchmdDagDecoder on K8 (sched17.md 2.4): OPSCHEDINFO K8 row +4, two bits: shifted by 2 when a source leaf is
     memory (kind 5 / 6), by 4 when a destination leaf is, else 0; bit 6 (a callback) -> None."""
-    global _K8
-    if _K8 is None:
-        import struct, pefile
-        pe = pefile.PE(c2build.orig_c2(), fast_load=True)
-        img, base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
-        va = int(c2build.get("opsched_k8", "10012788"), 16)
-        _K8 = [struct.unpack_from("<III", img, va - base + 12 * i) for i in range(0x4f5)]
-    if opc is None or not 0 < opc < len(_K8):
+    rows, _names, _n2o = _k8_table()
+    if opc is None or not 0 < opc < len(rows):
         return 1
-    d = _K8[opc][1]
+    d = rows[opc][1]
     if d & 0x40:
         return None
     sh = 2 if any(k in (5, 6) for k in srck) else 4 if any(k in (5, 6) for k in dstk) else 0
@@ -254,7 +285,161 @@ def report(fns, show_ready=False):
     return "\n".join(out) + "\n"
 
 
+def _k8_row_info(op_name, mem_src=False, mem_dst=False):
+    """Decode _OpSchedInfoK8 row for opcode name using the active build's dynamic table."""
+    rows, _names, n2o = _k8_table()
+    opc = n2o.get(op_name)
+    if opc is None or not (0 <= opc < len(rows)):
+        return None
+    w0, w1, w2 = rows[opc]
+    lat_cb = bool(w0 & 0x10000)
+    lat_raw = _s8(w0)
+    lat_mem = _s8(w0 >> 8)
+    dec_cb = bool(w1 & 0x40)
+    sh = 2 if mem_src else (4 if mem_dst else 0)
+    return dict(
+        opc=opc, op=op_name,
+        lat=None if lat_cb else (lat_raw + 1 + (lat_mem if (mem_src or mem_dst) else 0)),
+        lat_cb=lat_cb, dec=None if dec_cb else ((w1 >> sh) & 3), dec_cb=dec_cb,
+        unit_mask=w2 & 0xFF,
+    )
+
+
+def diff_main(argv):
+    """Black-box IL-boundary scheduler diff (`@Schedule@8` -> `@Encode@4`) across x64 builds (17.00 / 19.16 / 19.29)."""
+    import argparse, bisect, json, re, c2il
+    ap = argparse.ArgumentParser(prog="c2sched17.py diff")
+    ap.add_argument("src")
+    ap.add_argument("--func", default="")
+    ap.add_argument("--verbose", "-v", action="store_true")
+    ap.add_argument("--json", dest="json_out")
+    ap.add_argument("--keep")
+    argv, cl = c2trace.split_cl(argv)
+    a = ap.parse_args(argv)
+    if c2build.get("arch") != "x64":
+        sys.exit("c2sched17 diff: requires an x64 build (--c2 17.00 / 19.16 / 19.29)")
+    va, _opname_va, opcount = _opsched_k8_meta()
+    _k8_table()
+    spec = c2il.SPEC
+    _img, hk, rc, out, log = c2trace.run_trace(
+        a.src, ["@Schedule@8" + spec, "@Encode@4" + spec], cl or ["/O2"], keep=a.keep, func=a.func)
+    if rc:
+        sys.stdout.write(out)
+        return rc
+    passes = c2il.parse(log, hk, a.func or "")
+    if not passes:
+        sys.exit("c2sched17 diff: no functions matched %r at @Schedule@8 / @Encode@4" % a.func)
+
+    tup_re = re.compile(r"^I ([0-9a-fA-F]+) (\S+) \S+ \S+ \|(.*?) <-(.*)$")
+    term_ops = {"jmp", "_jcc", "ret", "_ret", "OPBRANCH", "OPGOTO", "OPRET", "OPSWITCH", "ud2"}
+
+    def parse_blks(lines):
+        blks, cur = [], None
+        for ln in lines:
+            if ln.startswith("L "):
+                lab = "L" + ln.split()[1].lower()
+                if cur is None or cur["tuples"]:
+                    cur = dict(label=lab, tuples=[])
+                    blks.append(cur)
+                else:
+                    cur["label"] = lab
+                continue
+            m = tup_re.match(ln)
+            if not m:
+                continue
+            if cur is None:
+                cur = dict(label="entry", tuples=[])
+                blks.append(cur)
+            addr, op, dsts, srcs = m.groups()
+            src_ops = srcs.split(" ; ", 1)[0]
+            cur["tuples"].append(dict(addr=addr.lower(), op=op, dst=dsts.strip(), src=src_ops.strip(),
+                                      mem_dst="[" in dsts, mem_src="[" in src_ops))
+            if op in term_ops or op.startswith("j"):
+                cur = None
+        return [b for b in blks if b["tuples"]]
+
+    order, by_fn = [], {}
+    for pname, lines, fn in passes:
+        if fn not in by_fn:
+            order.append(fn)
+            by_fn[fn] = {}
+        by_fn[fn].setdefault(pname, []).append(lines)
+
+    fns = []
+    for fn in order:
+        for pre_l, post_l in zip(by_fn[fn].get("@Schedule@8") or [], by_fn[fn].get("@Encode@4") or []):
+            pre_blks, post_blks = parse_blks(pre_l), parse_blks(post_l)
+            post_all = [t for b in post_blks for t in b["tuples"]]
+            post_addrs = {t["addr"] for t in post_all}
+            pre_addrs = {t["addr"] for b in pre_blks for t in b["tuples"]}
+            brows, tot_com, tot_inv, tot_mov, tot_disp, rblks = [], 0, 0, 0, 0, 0
+            for bi, pb in enumerate(pre_blks):
+                pset = {t["addr"] for t in pb["tuples"]}
+                pre_c = [t for t in pb["tuples"] if t["addr"] in post_addrs]
+                post_c = [t for t in post_all if t["addr"] in pset]
+                rank = {t["addr"]: i for i, t in enumerate(pre_c)}
+                perm = [rank[t["addr"]] for t in post_c]
+                inv = sum(1 for i in range(len(perm)) for j in range(i + 1, len(perm)) if perm[i] > perm[j])
+                tails = []
+                for x in perm:
+                    p = bisect.bisect_left(tails, x)
+                    if p == len(tails):
+                        tails.append(x)
+                    else:
+                        tails[p] = x
+                mov = len(perm) - len(tails)
+                disp = sum(1 for i, x in enumerate(perm) if i != x)
+                rblks += inv > 0
+                tot_com += len(pre_c)
+                tot_inv += inv
+                tot_mov += mov
+                tot_disp += disp
+                mtups = [dict(addr=t["addr"], op=t["op"], pre_idx=rank[t["addr"]], post_idx=pi,
+                              delta=pi - rank[t["addr"]],
+                              k8=_k8_row_info(t["op"], t["mem_src"], t["mem_dst"]),
+                              dst=t["dst"], src=t["src"])
+                         for pi, t in enumerate(post_c) if rank[t["addr"]] != pi] if inv else []
+                brows.append(dict(index=bi, label=pb["label"], common=len(pre_c), inversions=inv,
+                                  moved=mov, displaced=disp, moved_tuples=mtups))
+            fns.append(dict(func=fn, blocks=len(brows), reordered_blocks=rblks, common_tuples=tot_com,
+                            inversions=tot_inv, moved_tuples=tot_mov, displaced_tuples=tot_disp,
+                            added_tuples=len(post_addrs - pre_addrs), removed_tuples=len(pre_addrs - post_addrs),
+                            block_details=brows))
+
+    rep = dict(build=c2build.name(), src=os.path.basename(a.src), opsched_k8="0x%x" % va, opcount=opcount,
+               functions=fns)
+    print("# c2sched17 diff (%s): %s  (_OpSchedInfoK8=0x%x, opcount=0x%x/%d)" % (
+        rep["build"], rep["src"], va, opcount, opcount))
+    print("# summary: %d functions, %d/%d blocks reordered, %d common tuples, %d inversions, %d moved tuples" % (
+        len(fns), sum(f["reordered_blocks"] for f in fns), sum(f["blocks"] for f in fns),
+        sum(f["common_tuples"] for f in fns), sum(f["inversions"] for f in fns),
+        sum(f["moved_tuples"] for f in fns)))
+    for f in fns:
+        print("## %s: %d/%d blocks reordered, common=%d inv=%d moved=%d displaced=%d (+%d/-%d)" % (
+            f["func"], f["reordered_blocks"], f["blocks"], f["common_tuples"], f["inversions"],
+            f["moved_tuples"], f["displaced_tuples"], f["added_tuples"], f["removed_tuples"]))
+        for b in f["block_details"]:
+            if not b["inversions"] and not a.verbose:
+                continue
+            print("  BB#%d (%s): common=%d inv=%d moved=%d displaced=%d" % (
+                b["index"], b["label"], b["common"], b["inversions"], b["moved"], b["displaced"]))
+            if a.verbose:
+                for mt in b["moved_tuples"]:
+                    k8 = mt["k8"]
+                    k8s = ("opc=0x%03x lat=%s dec=%s unit=0x%02x" % (
+                        k8["opc"], "cb" if k8["lat_cb"] else k8["lat"],
+                        "cb" if k8["dec_cb"] else k8["dec"], k8["unit_mask"])) if k8 else "opc=?"
+                    print("    tuple=%s %-10s %2d->%-2d (%+2d)  [K8: %s]  %s <- %s" % (
+                        mt["addr"], mt["op"], mt["pre_idx"], mt["post_idx"], mt["delta"], k8s, mt["dst"], mt["src"]))
+    if a.json_out:
+        with open(a.json_out, "w", encoding="utf-8") as f:
+            json.dump(rep, f, indent=2)
+    return 0
+
+
 def main(argv):
+    if argv and argv[0] == "diff":
+        return diff_main(argv[1:])
     import argparse
     ap = argparse.ArgumentParser(prog="c2sched17.py", usage=__doc__)
     ap.add_argument("src")
@@ -287,8 +472,8 @@ def main(argv):
         sys.exit("c2sched17: the x64 scheduler of cl 17.00: run with --c2 17.00 (x86 builds: c2trace.py sched)")
     if c2build.name() != "17.00.61030-x64":
         sys.exit("c2sched17: build %s is not ported (uses hardcoded 17.00.61030-x64 SchSelectInstrs/DagBuildGraph "
-                 "probes and 0x4f5 opcode table; use `c2trace.py il --c2 %s --at @Schedule@8,@Encode@4` for pass-level "
-                 "scheduling IL)" % (c2build.name(), c2build.cli_name()))
+                 "probes; use `c2sched17.py diff --c2 %s` or `c2trace.py il --c2 %s --at @Schedule@8,@Encode@4` for "
+                 "pass-level scheduling diff)" % (c2build.name(), c2build.cli_name(), c2build.cli_name()))
     if a.il or a.predict:   # memory leaves print their points-at-set index (leaf +0x28; ItfPasInterf's input)
         os.environ.setdefault("C2TRACE_ILPAS", "28")
     img, hk, rc, out, text = c2trace.run_trace(a.src, hooks(a.ready, a.il or a.predict), cl or ["/O2"], keep=a.keep, func=a.func)

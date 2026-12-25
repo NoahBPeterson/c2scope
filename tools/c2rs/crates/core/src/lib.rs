@@ -29,6 +29,10 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("8966", "12.00.8966"), ("12.00", "12.00.8966"), ("vc6stock", "12.00.8966"),
     ("9466", "13.00.9466"), ("vc70", "13.00.9466"), ("vs2002", "13.00.9466"),
     ("8153", "15.00.8153-xbox360"), ("xbox360", "15.00.8153-xbox360"), ("xenon", "15.00.8153-xbox360"),
+    ("19.16", "19.16.27054-x64"), ("19.16-x64", "19.16.27054-x64"), ("vs2017", "19.16.27054-x64"),
+    ("vc15", "19.16.27054-x64"), ("vc141", "19.16.27054-x64"), ("27054", "19.16.27054-x64"),
+    ("19.29", "19.29.30159-x64"), ("19.29-x64", "19.29.30159-x64"), ("vs2019", "19.29.30159-x64"),
+    ("vc16", "19.29.30159-x64"), ("vc142", "19.29.30159-x64"), ("30159", "19.29.30159-x64"),
 ];
 
 pub fn die(msg: &str) -> ! {
@@ -161,5 +165,26 @@ mod tests {
         let got: Vec<bool> = ["?m@C@@QAEXXZ", "?m@C@N@@QAEXXZ", "?m@C@O@N@@QAEXXZ", "?m@CC@@QAEXXZ", "?m@D@C@@QAEXXZ"]
             .iter().map(|n| func_match("C::m", n)).collect();
         assert_eq!(got, [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn aliases_and_tables_1916_1929() {
+        for a in ["19.16", "19.16-x64", "vs2017", "vc15", "vc141", "27054"] {
+            assert_eq!(build_name(a), "19.16.27054-x64");
+        }
+        for a in ["19.29", "19.29-x64", "vs2019", "vc16", "vc142", "30159"] {
+            assert_eq!(build_name(a), "19.29.30159-x64");
+        }
+        let b16 = Build::select(Some("vs2017"));
+        assert_eq!(b16.name, "19.16.27054-x64");
+        assert_eq!(b16.get("partial").and_then(Value::as_bool), Some(true));
+        assert_eq!(b16.get("arch").and_then(Value::as_str), Some("x64"));
+        assert_eq!(b16.get("regnames").and_then(Value::as_object).map(|m| m.len()), Some(634));
+
+        let b29 = Build::select(Some("vs2019"));
+        assert_eq!(b29.name, "19.29.30159-x64");
+        assert_eq!(b29.get("partial").and_then(Value::as_bool), Some(true));
+        assert_eq!(b29.get("arch").and_then(Value::as_str), Some("x64"));
+        assert_eq!(b29.get("regnames").and_then(Value::as_object).map(|m| m.len()), Some(642));
     }
 }

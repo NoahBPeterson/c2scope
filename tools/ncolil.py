@@ -54,6 +54,8 @@ ILBENCH_USE = (
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _XMM_NAME_RE = re.compile(r"^(?:[dif]?xmm|[yz]mm)(\d+)[hls]?$")
+_ZMM_RE = re.compile(r"^zmm(\d+)(h?)$")
+_NON_ALLOC_REGS = re.compile(r"^(?:k[0-7]|mm[0-7]|bnd[0-3]|tmm[0-7]|cr\d|dr\d|tr\d|[cdefgs]s|ssp[d]?)$")
 
 
 def canonical_reg_alias(regnames):
@@ -83,6 +85,8 @@ def reg_matches_type(reg_name, ty):
         return xmm or sz in (4, 8, 16, 32, 64)
     if reg_name.startswith(("cc", "fcc", "mxcsr")):
         return ty in ("9000", "0")
+    if _NON_ALLOC_REGS.match(reg_name):
+        return False
     if xmm:
         return False
     if re.fullmatch(r"[abcd][lh]|[sd]il|[sb]pl|r(?:[89]|1[0-5])b", reg_name):
@@ -146,7 +150,12 @@ def normalize_raw_il(lines, build_ver):
 
 
 def normalize_phys_regs(lines, reg_alias):
-    """Rewrite expanded xmm/ymm/zmm/fxmm physical-register prefixes in `I` lines to canonical `xmm0..15`."""
+    """Normalize AVX-512 `zmmN[h]` physical-register prefixes in `I` lines to 17.00-compatible `ymmN[h]`.
+
+    Preserves 17.00 bank-specific names (`fxmmNs`, `fxmmNl`, `xmmN`, `dxmmN`, `ixmmN`, `ymmN`) and
+    upper-half call-clobber markers (`ymm6h..ymm15h`) so `ncolsim._phys_upper` and `il_prefs_of`
+    retain exact bank membership and Win64 callee-saved xmm6..15 availability across calls.
+    """
     out = []
     for ln in lines:
         if not ln.startswith("I "):
@@ -171,17 +180,228 @@ def normalize_phys_regs(lines, reg_alias):
                 body, ty = tok.rsplit(":", 1)
                 if "=" in body:
                     a, b = body.split("=", 1)
-                    if a in reg_alias and reg_alias[a].startswith("xmm"):
-                        res.append("%s=%s:%s" % (reg_alias[a], b, ty))
+                    m = _ZMM_RE.match(a)
+                    if m and int(m.group(1)) < 16:
+                        res.append("ymm%s%s=%s:%s" % (m.group(1), m.group(2), b, ty))
                         continue
-                elif body in reg_alias and reg_alias[body].startswith("xmm"):
-                    res.append("%s:%s" % (reg_alias[body], ty))
-                    continue
+                else:
+                    m = _ZMM_RE.match(body)
+                    if m and int(m.group(1)) < 16:
+                        res.append("ymm%s%s:%s" % (m.group(1), m.group(2), ty))
+                        continue
                 res.append(tok)
             return " ".join(res)
 
         ds, ss = _fix_side(d), _fix_side(s)
         out.append("%s | %s <- %s%s" % (head, ds, ss, tail) if ds else "%s | <- %s%s" % (head, ss, tail))
+    return out
+
+
+def split_disjoint_webs(pre_lines, pre_tups):
+    """Split disjoint whole-symbol def-use webs prior to subsumption (modeling `NColCanon` web renaming).
+
+    Uses forward reaching-definitions dataflow over `il_blocks(pre_tups)` and union-find over `(def, use)`
+    edges for multi-definition roots without sub-symbol views, partial defs, non-REG refs, or tied physregs.
+    Two-address read-modify-write instructions (`op r <- r ...`) union their reaching def(s) with the new
+    definition so only true killing definitions can start an independent web. Rewrites only the exact
+    `(tuple_n, leaf_idx)` `S` lines for separated webs (`web >= 1`) to fresh synthetic root IDs.
+    """
+    blocks = ncolsim.il_blocks(pre_tups)
+    if not blocks:
+        return pre_lines
+
+    root_defs = collections.defaultdict(list)
+    skip_roots = set()
+    all_roots = set()
+    for bi, b in enumerate(blocks):
+        for t in b["tups"]:
+            if t["kind"] != "I":
+                continue
+            ls = t.get("leafsym") or []
+            for s in ls:
+                if s and len(s) > 4:
+                    r = s[4] or s[0]
+                    if r:
+                        all_roots.add(r)
+                        if s[4] and s[4] != s[0]:
+                            skip_roots.add(r)
+            ks = list(t["dstk"]) + list(t["srck"])
+            for k, s in zip(ks, ls):
+                if k != 1 and s and len(s) > 4:
+                    r = s[4] or s[0]
+                    if r:
+                        skip_roots.add(r)
+            for i, (k, r) in enumerate(zip(t["dstk"], t.get("dstr") or [])):
+                if k == 1 and r:
+                    dv = t.get("dstv") or []
+                    if i < len(dv) and not dv[i][0]:
+                        skip_roots.add(r)
+                    _c, ph = ncolsim._regleaf(t["dst"][i])
+                    if ph is not None:
+                        skip_roots.add(r)
+                    root_defs[r].append((bi, t["n"]))
+            for i, (k, r) in enumerate(zip(t["srck"], t.get("srcr") or [])):
+                if k == 1 and r:
+                    _c, ph = ncolsim._regleaf(t["src"][i])
+                    if ph is not None:
+                        skip_roots.add(r)
+
+    multi_roots = {r for r, ds in root_defs.items() if len(ds) >= 2 and r not in skip_roots}
+    if not multi_roots:
+        return pre_lines
+
+    nb = len(blocks)
+    preds = [[] for _ in range(nb)]
+    for bi, b in enumerate(blocks):
+        for s in b["succ"]:
+            if 0 <= s < nb:
+                preds[s].append(bi)
+
+    leaf_rewrite = {}
+    next_synth = 0x70000001
+
+    for r in sorted(multi_roots):
+        b_events = [[] for _ in range(nb)]
+        for bi, b in enumerate(blocks):
+            for t in b["tups"]:
+                if t["kind"] != "I":
+                    continue
+                tn = t["n"]
+                nd = len(t["dst"])
+                src_idxs = [nd + i for i, (k, sr) in enumerate(zip(t["srck"], t.get("srcr") or [])) if k == 1 and sr == r]
+                dst_idxs = [i for i, (k, dr) in enumerate(zip(t["dstk"], t.get("dstr") or [])) if k == 1 and dr == r]
+                if src_idxs or dst_idxs:
+                    b_events[bi].append((tn, src_idxs, dst_idxs))
+
+        gen = [None] * nb
+        kill = [False] * nb
+        all_def_ns = []
+        for bi in range(nb):
+            for tn, _src_idxs, dst_idxs in b_events[bi]:
+                if dst_idxs:
+                    gen[bi] = tn
+                    kill[bi] = True
+                    all_def_ns.append(tn)
+
+        reach_in = [set() for _ in range(nb)]
+        reach_out = [set() for _ in range(nb)]
+        changed = True
+        while changed:
+            changed = False
+            for bi in range(nb):
+                rin = set()
+                for p in preds[bi]:
+                    rin |= reach_out[p]
+                if bi == 0:
+                    rin.add(0)
+                rout = {gen[bi]} if kill[bi] else set(rin)
+                if rin != reach_in[bi] or rout != reach_out[bi]:
+                    reach_in[bi] = rin
+                    reach_out[bi] = rout
+                    changed = True
+
+        parent = {d: d for d in all_def_ns}
+        parent[0] = 0
+
+        def _uf_find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _uf_union(a, b):
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+
+        use_events = []
+        def_events = []
+        for bi in range(nb):
+            cur = set(reach_in[bi])
+            for tn, src_idxs, dst_idxs in b_events[bi]:
+                if src_idxs:
+                    use_events.append((tn, src_idxs, set(cur)))
+                    if len(cur) >= 2:
+                        it = iter(cur)
+                        fd = next(it)
+                        for od in it:
+                            _uf_union(fd, od)
+                if dst_idxs:
+                    if src_idxs and cur:
+                        for prev_d in cur:
+                            _uf_union(prev_d, tn)
+                    def_events.append((tn, dst_idxs))
+                    cur = {tn}
+
+        webs = collections.defaultdict(list)
+        for d in all_def_ns:
+            webs[_uf_find(d)].append(d)
+        if len(webs) <= 1:
+            continue
+
+        web_order = sorted(webs.keys(), key=lambda w: min(webs[w]))
+        web_root_map = {}
+        for wi, wk in enumerate(web_order):
+            if wi == 0:
+                web_root_map[wk] = r
+            else:
+                while next_synth in all_roots:
+                    next_synth += 1
+                web_root_map[wk] = next_synth
+                all_roots.add(next_synth)
+
+        for tn, dst_idxs in def_events:
+            nr = web_root_map[_uf_find(tn)]
+            if nr != r:
+                for li in dst_idxs:
+                    leaf_rewrite[(tn, li)] = nr
+        for tn, src_idxs, rds in use_events:
+            if not rds:
+                continue
+            wk = _uf_find(next(iter(rds)))
+            nr = web_root_map.get(wk, r)
+            if nr != r:
+                for li in src_idxs:
+                    leaf_rewrite[(tn, li)] = nr
+
+    if not leaf_rewrite:
+        return pre_lines
+
+    out = []
+    tn = 0
+    in_leaf = False
+    leaf_idx = -1
+    for ln in pre_lines:
+        k = ln[:1]
+        if k in "BLKI":
+            tn += 1
+            in_leaf = False
+            leaf_idx = -1
+            out.append(ln)
+        elif k == "R":
+            if not in_leaf:
+                in_leaf = True
+            else:
+                leaf_idx += 1
+            out.append(ln)
+        elif k == "S":
+            nr = leaf_rewrite.get((tn, leaf_idx))
+            if nr is not None:
+                parts = ln.split()
+                w = [int(x, 16) for x in parts[1:]]
+                if len(w) > 4:
+                    orig_r = w[4] or w[0]
+                    if w[0] == orig_r:
+                        w[0] = nr
+                    w[4] = nr
+                    out.append("S " + " ".join("%x" % x for x in w))
+                    continue
+            out.append(ln)
+        else:
+            out.append(ln)
     return out
 
 
@@ -242,14 +462,21 @@ def synthesize_subsumed_il(pre_lines, pre_tups, smap, lives):
 
 @contextlib.contextmanager
 def _ncolsim_build_ctx(build_ver):
-    """Temporarily configure ncolsim's register/copy helpers for `build_ver` without altering 17.00 globals."""
-    regnames = ncolsim._regnames(build_ver)
-    reg_alias = canonical_reg_alias(regnames)
+    """Temporarily configure ncolsim's register/copy helpers for `build_ver` without altering 17.00 globals.
+
+    Keeps `ncolsim.REGNAMES` at 17.00's canonical register numbering so `ncolsim._upper_half()` (128..143,
+    196..243), `il_prefs_of` bank checks (320/336), and hoisted-constant symbol `k0` (which otherwise collides
+    with AVX-512 op-mask `k0` at index 104 in 19.16/19.29) stay consistent across all x64 builds.
+    """
+    regnames_17 = ncolsim._regnames("17.00.61030-x64")
+    regnames_ver = ncolsim._regnames(build_ver)
+    reg_alias = canonical_reg_alias(regnames_ver)
     old_regnames = ncolsim.REGNAMES
     old_alias = dict(ncolsim.ALIAS)
     old_regleaf = ncolsim._regleaf
     old_copy_ops = ncolsim.COPY_OPS
     old_copy_op = ncolsim._copy_op
+    old_il_lists = ncolsim.il_lists
 
     def _safe_regleaf(text):
         body, _, ty = text.rpartition(":")
@@ -271,14 +498,29 @@ def _ncolsim_build_ctx(build_ver):
             return len(w) > 4 and (w[4] & 0x1F000) == 0x5000
         return True
 
-    ncolsim.REGNAMES = regnames
+    def _ftc_aware_il_lists(f, tups=None):
+        """Promote candidates whose post-`il_fold_too_cheap` lifetime spans multiple blocks from local to global."""
+        out = old_il_lists(f, tups)
+        blk = (f.get("state") or {}).get("blk") or []
+        for c in f["cands"]:
+            if not c.get("ranges"):
+                continue
+            fi, la = c["first"], c["last"]
+            if fi < len(blk) and la < len(blk) and blk[fi] != blk[la]:
+                nm = c["name"]
+                if nm in out and out[nm] in (0, 2, 4):
+                    out[nm] += 1
+        return out
+
+    ncolsim.REGNAMES = regnames_17
     ncolsim.ALIAS.update(reg_alias)
     ncolsim._regleaf = _safe_regleaf
+    ncolsim.il_lists = _ftc_aware_il_lists
     if not build_ver.startswith("17.00"):
         ncolsim.COPY_OPS = MODERN_COPY_OPS
         ncolsim._copy_op = _modern_copy_op
     try:
-        yield regnames, reg_alias
+        yield regnames_17, reg_alias
     finally:
         ncolsim.REGNAMES = old_regnames
         ncolsim.ALIAS.clear()
@@ -286,6 +528,7 @@ def _ncolsim_build_ctx(build_ver):
         ncolsim._regleaf = old_regleaf
         ncolsim.COPY_OPS = old_copy_ops
         ncolsim._copy_op = old_copy_op
+        ncolsim.il_lists = old_il_lists
 
 
 def eval_function(fn_name, pre_raw, post_raw, build_ver):
@@ -300,6 +543,10 @@ def eval_function(fn_name, pre_raw, post_raw, build_ver):
         post_tups = ncolsim.il_parse(post_lines)
         if not pre_tups:
             return dict(func=fn_name, int_ok=0, int_tot=0, xmm_ok=0, xmm_tot=0, misses=[])
+        split_lines = split_disjoint_webs(pre_lines, pre_tups)
+        if split_lines is not pre_lines:
+            pre_lines = split_lines
+            pre_tups = ncolsim.il_parse(pre_lines)
 
         # Ground truth from post-RA IL: root SYM -> assigned physical register(s)
         post_sym_regs = collections.defaultdict(set)

@@ -336,8 +336,20 @@ class Msvc1916And1929Tests(unittest.TestCase):
         # Local variable vs register name collision guard
         self.assertFalse(ncolil.reg_matches_type("ax", "5004"))
         self.assertFalse(ncolil.reg_matches_type("bx", "1008"))
+        self.assertFalse(ncolil.reg_matches_type("k0", "2008"))
+        self.assertFalse(ncolil.reg_matches_type("k0", "2004"))
         self.assertTrue(ncolil.reg_matches_type("ax", "2002"))
         self.assertTrue(ncolil.reg_matches_type("fxmm3s", "5004"))
+
+        # normalize_phys_regs preserves ymmNh / fxmmNs and normalizes zmmN[h] -> ymmN[h]
+        norm_lines = ncolil.normalize_phys_regs(
+            ["I 10 call 1 0 | ymm6h:e030 zmm7h:e030 fxmm3s=t1:5004 <- zmm0=a:e040"],
+            ncolil.canonical_reg_alias(ncolsim._regnames("19.29.30159-x64")),
+        )
+        self.assertIn("ymm6h:e030", norm_lines[0])
+        self.assertIn("ymm7h:e030", norm_lines[0])
+        self.assertIn("fxmm3s=t1:5004", norm_lines[0])
+        self.assertIn("ymm0=a:e040", norm_lines[0])
 
         # Raw R/S normalization for 19.16 / 19.29 -> 17.00 layout
         raw_1916 = [
@@ -393,6 +405,54 @@ class Msvc1916And1929Tests(unittest.TestCase):
         res = ncolil.eval_function("tiny_float", pre_1929, post_1929, "19.29.30159-x64")
         self.assertEqual((res["int_ok"], res["int_tot"], res["xmm_ok"], res["xmm_tot"]), (0, 0, 1, 1))
         self.assertEqual(res["misses"], [])
+
+        # split_disjoint_webs separates two independent killing defs of root a001
+        two_web = [
+            "B 10",
+            "R 10 0 20 591 10019 0 0 0 0 0 0 10 0",
+            "I 20 mov 1 1 | v:1004 <- a:1004",
+            "R 20 0 30 13b 1010c 1004 0 10 0 1 1 0 10",
+            "R 21 0 0 4fb 10001 1004 0 0 40 0 a001 0 0",
+            "S a001 1004 1111 20804 a001 0 0 0 0 1 4 0",
+            "R 22 0 0 4fb 10001 1004 0 0 40 0 a002 0 0",
+            "S a002 1004 1112 20804 a002 0 0 0 0 2 4 0",
+            "I 30 mov 2 2 | out1:1004 <- v:1004",
+            "R 30 0 40 13b 1010c 1004 0 20 0 2 2 0 10",
+            "R 31 0 0 4fb 10001 1004 0 0 40 0 a003 0 0",
+            "S a003 1004 1113 20804 a003 0 0 0 0 3 4 0",
+            "R 32 0 0 4fb 10001 1004 0 0 40 0 a001 0 0",
+            "S a001 1004 1111 20804 a001 0 0 0 0 1 4 0",
+            "I 40 mov 3 3 | v:1004 <- b:1004",
+            "R 40 0 50 13b 1010c 1004 0 30 0 3 3 0 10",
+            "R 41 0 0 4fb 10001 1004 0 0 40 0 a001 0 0",
+            "S a001 1004 1111 20804 a001 0 0 0 0 1 4 0",
+            "R 42 0 0 4fb 10001 1004 0 0 40 0 a004 0 0",
+            "S a004 1004 1114 20804 a004 0 0 0 0 4 4 0",
+            "I 50 mov 4 4 | out2:1004 <- v:1004",
+            "R 50 0 0 13b 1010c 1004 0 40 0 4 4 0 10",
+            "R 51 0 0 4fb 10001 1004 0 0 40 0 a005 0 0",
+            "S a005 1004 1115 20804 a005 0 0 0 0 5 4 0",
+            "R 52 0 0 4fb 10001 1004 0 0 40 0 a001 0 0",
+            "S a001 1004 1111 20804 a001 0 0 0 0 1 4 0",
+        ]
+        tw_tups = ncolsim.il_parse(two_web)
+        sp_lines = ncolil.split_disjoint_webs(two_web, tw_tups)
+        sp_tups = ncolsim.il_parse(sp_lines)
+        self.assertEqual(sp_tups[1]["dstr"][0], 0xA001)
+        self.assertEqual(sp_tups[2]["srcr"][0], 0xA001)
+        self.assertEqual(sp_tups[3]["dstr"][0], sp_tups[4]["srcr"][0])
+        self.assertNotEqual(sp_tups[3]["dstr"][0], 0xA001)
+
+    def test_c2sched17_dynamic_k8_meta_for_1700_1916_1929(self):
+        import c2sched17
+        expected = {
+            "17.00": (0x10012788, 0x100226E8, 0x4F6),
+            "19.16": (0x1006B330, 0x10069078, 0x6A5),
+            "19.29": (0x100E5C70, 0x100E28B8, 0x705),
+        }
+        for ver, exp in expected.items():
+            with mock.patch.dict(os.environ, {"C2_BUILD": ver}):
+                self.assertEqual(c2sched17._opsched_k8_meta(), exp)
 
 
 if __name__ == "__main__":
