@@ -285,6 +285,10 @@ def main(argv):
         return 0
     if c2build.get("arch") != "x64":
         sys.exit("c2sched17: the x64 scheduler of cl 17.00: run with --c2 17.00 (x86 builds: c2trace.py sched)")
+    if c2build.name() != "17.00.61030-x64":
+        sys.exit("c2sched17: build %s is not ported (uses hardcoded 17.00.61030-x64 SchSelectInstrs/DagBuildGraph "
+                 "probes and 0x4f5 opcode table; use `c2trace.py il --c2 %s --at @Schedule@8,@Encode@4` for pass-level "
+                 "scheduling IL)" % (c2build.name(), c2build.cli_name()))
     if a.il or a.predict:   # memory leaves print their points-at-set index (leaf +0x28; ItfPasInterf's input)
         os.environ.setdefault("C2TRACE_ILPAS", "28")
     img, hk, rc, out, text = c2trace.run_trace(a.src, hooks(a.ready, a.il or a.predict), cl or ["/O2"], keep=a.keep, func=a.func)

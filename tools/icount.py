@@ -83,6 +83,8 @@ PIPE_X64 = [
     ("Schedule", "?Schedule@@YIXPAUtagFUNC@@H@Z"),
     ("Encode", "?Encode@@YIXPAUtagFUNC@@@Z"),
 ]
+# cl 19.16 / 19.29 pass splits and renames (resolved by base name so older build tables' `c2build.py names` stay clean)
+PIPE_X64_MODERN = ("RVO", "LateGlobalOptimizePreColor", "LateGlobalOptimizePostColor")
 
 # interval label of a snapshot's pass: (verdict class, what runs from this pass's entry to the next snapshot)
 INTERVAL = {
@@ -162,6 +164,9 @@ INTERVAL = {
     "GoptOptimizeBlock": ("removed-by:GlobalOptimize/sweep", "GoptOptimizeBlock of one block"),
     # 17.00 x64 (PIPE_X64)
     "MscRVOProcessFunc": ("front", "MscRVOProcessFunc / EH canonicalisation (reader IL)"),
+    "RVO": ("front", "RVO / EH canonicalisation (reader IL, cl 19.29+)"),
+    "LateGlobalOptimizePreColor": ("peephole:LateGlobalOptimizePreColor", "LateGlobalOptimizePreColor (pre-NColor SSA peepholes, cl 19.16+)"),
+    "LateGlobalOptimizePostColor": ("peephole:LateGlobalOptimizePostColor", "LateGlobalOptimizePostColor (post-NColor SSA peepholes, cl 19.16+)"),
     "FgDFOReorderLoopRecogEx": ("loop:rotation", "FgDFOReorderLoopRecogEx (loop recognition and rotation: the guard "
                                                  "test is duplicated)"),
     "SsaOptimize": ("removed-by:GlobalOptimize/SSA", "SsaOptimize (the SSA optimiser: renaming with copy and constant "
@@ -234,8 +239,12 @@ def resolve_x64(img, passes):
     out = list(passes)
     # a function the build table names is indexed under its table key (`@Encode@4`), not its PDB name
     keyof = {v[3]: k for k, v in (c2build.get("functions") or {}).items() if len(v) > 3}
-    for n, sym in PIPE_X64:
-        r = img.by_sym.get(sym) or img.by_sym.get(keyof.get(sym, ""))
+    for n, sym in list(PIPE_X64) + [(m, None) for m in PIPE_X64_MODERN]:
+        r = (img.by_sym.get(sym) or img.by_sym.get(keyof.get(sym, ""))) if sym else None
+        if r is None:
+            pat = re.compile(r"^[@_?]%s@" % re.escape(n))
+            hit = sorted({row["va"]: row for k, row in img.by_sym.items() if pat.match(k) and "+" not in k}.items())
+            r = hit[0][1] if len(hit) == 1 else None
         if r is None or r["va"] in seen:
             continue
         try:
@@ -244,7 +253,7 @@ def resolve_x64(img, passes):
         except SystemExit:
             continue
         seen.add(r["va"])
-        out.append((n, r["va"], sym))
+        out.append((n, r["va"], r["symbol"]))
     return out
 
 

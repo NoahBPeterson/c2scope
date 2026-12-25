@@ -8840,6 +8840,11 @@ def _main(argv):
             print("%-12s %s" % (b, "ok" if not p else "; ".join(p)))
             bad += bool(p)
         return int(bad > 0)
+    if c2trace.c2build.table() is not None and not c2trace.c2build.get("force"):
+        b = c2trace.c2build.name()
+        sys.exit("c2force: build %s has no ported force decision points in tools/c2builds/%s.json (mid-function "
+                 "probes and internal NColor hooks are not ported; only pass-level tracing via `c2trace.py` is "
+                 "available)" % (b, b))
     if c2trace.c2build.get("gen17"):                  # cl 17.00: the x86 compiler, and the kinds main64 does not have
         import c2force17
         if c2force17.wanted(argv, c2trace.c2build.get("arch")):

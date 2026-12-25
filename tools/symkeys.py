@@ -3149,6 +3149,11 @@ def trace(src, cl, imm=False, func=None, trim=False):
     parsed). Progress lines go to stderr (progress()).
     trim: compile the unit without the definitions `func` does not reach (trimmed()): on a big unit most of the
     traced compile is the other functions (Mount & Blade agent_logic.cpp: 1000+ functions logged for one)."""
+    if not isinstance(HOOKS, dict) or not HOOKS:
+        b = c2trace.c2build.name()
+        sys.exit("symkeys: build %s has no ported symkeys hooks in tools/c2builds/%s.json (mid-function "
+                 "SymFree/OptLeftWeightTree probes and SYM/Symbol offsets are not ported; use `--from EXPORT.json` "
+                 "for offline analysis)" % (b, b))
     import shutil, tempfile, threading
     roles = [r for r in HOOKS if imm or r not in IMM_ROLES]
     ROLE.clear()

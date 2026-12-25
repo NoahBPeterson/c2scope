@@ -8158,6 +8158,9 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             f.write("max %d\n" % maxn)
         ff = func_filter(func)
         if ff:
+            if c2build.table() and not (c2build.get("dll") or {}).get("curfunctls") and not (c2build.get("globals") or {}).get("_CurFunc"):
+                sys.exit("c2trace: --func filter on %s requires dll.curfunctls or globals._CurFunc in "
+                         "tools/c2builds/%s.json" % (c2build.name(), c2build.name()))
             f.write("set curfunc %s\n" % curfunc_va())
             f.writelines("func %s\n" % x for x in ff)
         elif ((force_file() if forced is None else forced) or os.environ.get("C2FEED")) and not c2build.get("gen17"):
