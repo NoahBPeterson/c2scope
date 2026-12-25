@@ -312,6 +312,88 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(info["ip2state"], [(img.base + 0x50, 0), (img.base + 0x70, 1)])
         self.assertIn("FH4(hdr=0x38)", ehinfo64.describe(info))
 
+    def test_ncolsim_modern_regname_and_ncolil_helpers(self):
+        import ncolil
+        import ncolsim
+
+        # 17.00 default regname behavior untouched
+        self.assertEqual(ncolsim.regname(1), "rax")
+        self.assertEqual(ncolsim.regname(144), "xmm0")
+        self.assertEqual(ncolsim.regname(339), "xmm3")
+        self.assertEqual(ncolsim.ALIAS.get("zmm7"), "xmm7")
+
+        # 19.16 / 19.29 AVX-512 regname indices
+        for ver in ("19.16.27054-x64", "19.29.30159-x64"):
+            self.assertEqual(ncolsim.regname(1, build=ver), "rax")
+            self.assertEqual(ncolsim.regname(120, build=ver), "xmm0")  # zmm0
+            self.assertEqual(ncolsim.regname(152, build=ver), "xmm0")  # ymm0
+            self.assertEqual(ncolsim.regname(200, build=ver), "xmm0")  # xmm0
+            self.assertEqual(ncolsim.regname(215, build=ver), "xmm15") # xmm15
+            self.assertEqual(ncolsim.regname(552, build=ver), "xmm0")  # fxmm0l
+            self.assertEqual(ncolsim.regname(584, build=ver), "xmm0")  # fxmm0s
+            self.assertEqual(ncolsim.regname(599, build=ver), "xmm15") # fxmm15s
+
+        # Local variable vs register name collision guard
+        self.assertFalse(ncolil.reg_matches_type("ax", "5004"))
+        self.assertFalse(ncolil.reg_matches_type("bx", "1008"))
+        self.assertTrue(ncolil.reg_matches_type("ax", "2002"))
+        self.assertTrue(ncolil.reg_matches_type("fxmm3s", "5004"))
+
+        # Raw R/S normalization for 19.16 / 19.29 -> 17.00 layout
+        raw_1916 = [
+            "I 100 mov 1 0 | k:2008 <- [cur:1008+16]:2008 cur:1008",
+            "R 100 7133609c 200 13a 1010c 62008 0 0 0 1 0 0 0 101 102 0",
+            "R 102 71336080 0 6aa 10001 62008 0 0 10 0 51243f0 0 0 0 0 0",
+            "S 51243f0 62008 b 5167ce4 20804 0 51243f0 5124570 0 0 8 0",
+            "R 101 713366b4 103 6ad 10006 62008 0 0 10 0 0 7 0 103 0 10",
+            "S 0",
+            "R 103 71336080 0 6aa 10001 61008 0 0 30 0 51241b0 0 0 0 0 0",
+            "S 51241b0 61008 1 5167c00 20804 0 51241b0 0 0 0 8 0",
+        ]
+        norm = ncolil.normalize_raw_il(raw_1916, "19.16.27054-x64")
+        tups = ncolsim.il_parse(norm)
+        self.assertEqual(len(tups), 1)
+        t0 = tups[0]
+        self.assertEqual(t0["dstk"], [1])
+        self.assertEqual(t0["srck"], [6, 1])
+        self.assertEqual(t0["dstr"], [0x51243F0])
+        self.assertEqual(t0["leafwords"][0][2], 0x4FB)  # OPREG normalized
+        self.assertEqual(t0["leafwords"][1][2], 0x4FE)  # OPBASED normalized
+        self.assertEqual(t0["leafwords"][2][7] & 0x80, 0x80)  # addr-component bit mapped 0x20 -> 0x80
+        self.assertEqual(t0["leafsym"][0][3], 0x20804)  # flags -> x[3]
+        self.assertEqual(t0["leafsym"][0][4], 0x51243F0)  # root -> x[4]
+        self.assertEqual(t0["leafsym"][0][10], 8)  # size preserved
+
+        # End-to-end offline eval_function parity check on a minimal 19.29 pre/post IL pair
+        pre_1929 = [
+            "B 10",
+            "R 10 0 20 7ea 10019 0 0 0 0 0 0 10 0",
+            "I 20 movss 1 1 | ax:5004 <- fxmm0s=t1:5004",
+            "R 20 0 30 158 1010c 85004 0 10 0 1 1 0 10",
+            "R 21 0 0 70a 10001 85004 0 0 10 0 a001 0 0",
+            "S a001 85004 1 1111 20805 0 a001 0 0 0 4 0",
+            "R 22 0 0 70a 10001 85004 0 0 10 0 a002 0 0",
+            "S a002 85004 2 0 3 0 a002 0 0 0 4 0",
+            "I 30 addss 2 2 | ax:5004 <- ax:5004 fxmm1s=t2:5004",
+            "R 30 0 40 10 1010c 85004 0 20 0 2 2 0 10",
+            "R 31 0 0 70a 10001 85004 0 0 10 0 a001 0 0",
+            "S a001 85004 1 1111 20805 0 a001 0 0 0 4 0",
+            "R 32 0 0 70a 10001 85004 0 0 10 0 a001 0 0",
+            "S a001 85004 1 1111 20805 0 a001 0 0 0 4 0",
+            "R 33 0 0 70a 10001 85004 0 0 10 0 a003 0 0",
+            "S a003 85004 3 0 3 0 a003 0 0 0 4 0",
+            "I 40 movss 3 3 | fxmm0s=t3:5004 <- ax:5004",
+            "R 40 0 0 158 1010c 85004 0 30 0 3 3 0 10",
+            "R 41 0 0 70a 10001 85004 0 0 10 0 a004 0 0",
+            "S a004 85004 4 0 3 0 a004 0 0 0 4 0",
+            "R 42 0 0 70a 10001 85004 0 0 10 0 a001 0 0",
+            "S a001 85004 1 1111 20805 0 a001 0 0 0 4 0",
+        ]
+        post_1929 = [ln.replace("ax:5004", "fxmm0s=ax:5004") for ln in pre_1929]
+        res = ncolil.eval_function("tiny_float", pre_1929, post_1929, "19.29.30159-x64")
+        self.assertEqual((res["int_ok"], res["int_tot"], res["xmm_ok"], res["xmm_tot"]), (0, 0, 1, 1))
+        self.assertEqual(res["misses"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
