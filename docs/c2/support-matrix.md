@@ -25,6 +25,7 @@ has no table: every tool was written for it first.
 | **`symkeys`**: operand order and the edits that flip it | ✅ (every key replayed; inlinees named) | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ (27,226 / 27,226 keys) | ✅ (27,233 / 27,233 keys) |
 | **`addrwhy`**: which decision fixes base and index of an address (the allocator or the folded add's sort) | ✅ | ✅ (no c2force there: no oracle line) | ✅ | ✅ (3077 traced) | ✅ | ✅ | — | ✅ | ✅ (X-form rA / rB; no c2force: levers lines) | ✅ (same) |
 | **`slots` / `slotwant`**: stack-slot layout | ✅ (no /GS) | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | — |
+| **`regback`**: the condition each of the original's registers needs, and which draft variables it did not have | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
 | **`scratch`**: eax / ecx / edx picks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | n/a | n/a | n/a |
 | **Lifter** (`il2c_lift.py`, `lift2il64.py`): machine code to a first C++ draft | ? | — | — | ✅ (Havok) | ✅ | ✅ | — | ✅ (`lift2il64`) | — | — |
 | **`judge`**: is a non-matching draft still equivalent? | ? | ? | ? | ? | ✅ | ✅ | ? | — (x86 only) | — | — |
@@ -114,3 +115,5 @@ has no table: every tool was written for it first.
 - 2026-12-24: c2force on 17.00 x86: `conv FUNC params` (the stack parameter order of a padded function) and `frame FUNC align
   pad+untrained` (the pad below the locals). On every build: function names up to 4096 characters (1023 before) and
   `conv CALLEE dead=K` up to 30 (9 before). prove_layout: jump tables with holes, copied jump blocks, `--with lines:PATH`.
+- 2026-12-24: `regback` (docs/c2/regback.md): new, on every x86 build that colours with Color (its probe passes on 12.00, 13.00.9044,
+  13.00.9466, 13.10.3077, 13.10.3052, 14.00 and 15.00). The machine-code proofs behind it (tools/regsm) are for 15.00.30729.1 only.

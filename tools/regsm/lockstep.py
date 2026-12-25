@@ -284,6 +284,14 @@ for i in range(7):
     b2 = step(i, best); SHOW = [('avail', SA), ('best so far', best), ('its cost', W[best]), ('candidate', B(order[i])), ('its cost', W[B(order[i])])]
     cut('choice: register %d' % ORDER[i], s, [rel(s, W, order), isreg(best, i), Implies(best != 0, s.stk[-0xc] == s.cost[best])] + webh(sym), CUTS,
         lambda e: at_end(e, b2) if e.pc == END else at_step(e, i + 1, b2) + [(isreg(b2, i + 1), 'best is a register')] if i < 6 else [(False, 'must end')])
+# the inverse: the model picks R if and only if R is available and no rival beats it (tools/regback.py, `condition`)
+true_order = list(ORDER[:ORDER.index(0)]); b = B(0)
+for i in range(7): b = step(i, b)
+has = lambda r: Extract(r, r, SA) == 1
+for k, r in enumerate(true_order):
+    rows = [Implies(has(q), W[B(q)] > W[B(r)] if j < k else W[B(q)] >= W[B(r)]) for j, q in enumerate(true_order) if q != r]
+    ok = prove([], (b == r) == And(has(r), *rows), 'inverse for register %d' % r)
+    print('%-34s %s' % ('inverse: register %d' % r, 'proved: chosen if and only if the condition holds' if ok else 'NOT PROVED'))
 miss = [a for a in CODE if START <= a < END and a not in seen_ins and CODE[a].mnemonic not in ('nop',)]
 print('%s: %d paths, %d failure(s), %.1fs; instructions never reached: %s' % (MUT, npath[0], nfail[0], time.time() - t0,
       '; '.join('%x %s' % (a, CODE[a].mnemonic) for a in miss) or 'none'))

@@ -2,7 +2,7 @@
 """The register allocator run backwards: from the original's registers to what its input must have been.
 Doc: docs/c2/regback.md
 
-usage: regback.py SRC --func F --asm-vs ORIG.s [--c2 BUILD] [--reg VAR=REG ...] [--all] [--json OUT] [-- <cl args>]
+usage: regback.py SRC --func F --asm-vs ORIG.s [--c2 BUILD] [--reg VAR=REG ...] [--all] [--keep DIR] [-- <cl args>]
 
 SRC is a draft that has the original's instructions but not all of its registers. The tool compiles it with the traced c2,
 reads the original's register of every value (regmap), and for each value Color would have to give another register
@@ -363,6 +363,9 @@ def main(argv):
     if "--" in argv:
         i = argv.index("--"); argv, cl = argv[:i], argv[i + 1:]
     a = ap.parse_args(argv)
+    if re.match(r"17|6251|8153|xbox|14\.00\.6251|15\.00\.8153", os.environ.get("C2_BUILD", "")):
+        sys.exit("regback: this compiler has another register allocator or no scratch rotation (cl 17.00: tools/c2ncol.py, "
+                 "tools/ncolsim.py; Xbox 360: rasim)")
     keep = a.keep or tempfile.mkdtemp(prefix="regback_")
     snap, scr, want, seen = trace_all(os.path.abspath(a.src), a.func, os.path.abspath(a.asm_vs), cl, keep)
     webs, rows, need, hidden = analyse(snap, scr, want, seen, dict(x.split("=") for x in a.reg))

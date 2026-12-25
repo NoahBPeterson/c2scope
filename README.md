@@ -124,6 +124,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `tools/c2ncol.py` | the x64 allocator NColor traced: candidates, priority order, regions, registers (`--export` for the model) | docs/c2/ncolor.md |
 | `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs | docs/c2/ncolor.md |
 | `tools/ncolspill.py` | split/spill report of an export + frame load/store side-by-side for two listings | docs/c2/ncolor.md §13 |
+| `tools/regback.py` | the register allocator run backwards: the condition each of the original's registers needs, and which draft variables the original did not have | docs/c2/regback.md |
 | `tools/callform.py` | call census by dispatch form, two listings: missing block vs allocator in one command | docs/c2/callform.md |
 | `tools/tsweep.py` | variant sweep scored by trace numbers and aligned register diff | tracer.md |
 | `tools/helpersweep.py` | finds inline-helper rewrites that fix a colouring order without code change | tracer.md, frontend.md |
