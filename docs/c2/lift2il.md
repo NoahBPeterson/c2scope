@@ -124,6 +124,22 @@ a store and a reload per temporary. The /Od emitter writes what a source file wo
 - **Calls.** An entry ecx reaching a call is a leftover (/Od reloads `this` from its home for every call); a float
   call's result that goes straight to the shared epilogue is the return value.
 
+- **The last rewrites** (`od_forms`, 2026-12-24; also over the versions written without a goto; `L2C_OD_FORMS=0`: none).
+  Each is a form cl compiles in one way only at /Od:
+  - `A || (t = x, !(B && C))` as a condition stores the comma's right side as a 0/1 value first; `A || (t = x, !B) || !C` does not.
+  - `t = n - 1; n = t; if (t < 0)` is `--n < 0`; first in a loop, its condition.
+  - `do { break; S; } while (0); while (C) { ..; S }` is `for (; C; S)`: the step stands in front of the body, one jump round it.
+  - A virtual call through a pointer kept in memory reads the variable for the vtable and again for `this`:
+    `(*(C**)v)->f()`; on a member at +N, `((H*)v)->m.f()`.
+  - A `new (p) C(..)` or `delete p` whose value nobody takes still leaves it in a slot: `p != 0 ? p->C(..) : 0;`.
+  - `if (c) t = 0; else t = 1;` read once by the next statement is `(c ? 0 : 1)` there: a compiler's temporary, below `this`.
+  - Consecutive stores through one pointer read (`t = p; *(t + 76) = a; *(t + 80) = b`) are a structure or 64-bit assignment.
+  - `x * o.x + y * o.y + z * o.z` returned by an inlined member is evaluated from the last product to the first
+    (`addss xmm2, xmm1; addss xmm2, xmm0`); the same sum in the statement goes first to last in xmm0 [M: 15.00 /fp:fast].
+  - A bool function returning a byte local returns a bool, not `!= 0`; a declaration nobody uses still takes a slot, so it goes.
+
+  Measured on 832 Spore functions (132 unsolved, the 700 largest solved), first answers: 177 -> 225 MATCH, none lost.
+
 What it does not do yet (Spore's 1,023 non-exact /Od rows <= 1500 B, 2026-11-27: 275 MATCH, 645 DIFF): inlined
 callee bodies whose parameters cl spilled to temporaries (the deep slots below `this`'s home that are not `?:`
 results or dropped postfix results, below: about 110 DIFF rows; an inline helper with the expressions as arguments reproduces the spill only for some
@@ -1050,6 +1066,30 @@ bytes are left over from other code), and a comparison with a NaN that cl 13.10 
 Run it after every new rule that rewrites the text. A benchmark of matches does not show a rule that makes wrong C++ out
 of a function that did not match before: seven such errors of the rules above were found only here.
 
+
+## Readable C++ with the same machine code (`tools/readable.py`, 2026-12-24)
+
+The lifter's own text is one statement per IL line, every address an int:
+
+    t1004 = (int)((int)(a4));
+    *(float*)((char*)(t1004) + 152) = ((float)FUN_004e1c70((unsigned int)((int)(a12)), (unsigned int)((int)1), t9));
+
+`readable.py one FILE.cpp --flags "/O2 .."` or `readable.py run RUNDIR` (every source of an lbench run) rewrites it: structs
+with fields for the addresses, methods and virtual functions of those structs, objects for the locals whose address is passed,
+values where temporaries stood, few casts. Each step is compiled and kept only if the object is the same one: the bytes of
+every code and exception-data section, and the relocations with the names they go to. A step that changes the code is tried
+again by halves (by variable, by line), so one bad spot does not cost the rest. A match therefore stays a match, and a text
+that does not match yet stays as far from it as it was.
+
+Measured on 352 matched Spore functions (cl 15.00, medium and large ones): all 352 keep their object; casts 37,585 -> 10,904,
+`(char*)` offsets 5,005 -> 1,612, lines 45,529 -> 30,964; a function takes about 25 compiles.
+
+What it does not know: names (p1, obj1, f_4c), and which structs of two functions are one class. Each function gets its own
+structs, `S1_<va>` .., with only the fields it touches. Statements it cannot parse (inline assembler, MMX intrinsics) are left
+alone, and so are the names in them.
+
+A spelling that looks redundant and is not: brackets inside a float sum. `a * a + b * b + (c * c)` and the same without the
+brackets evaluate in another order, and so does `(x + y) + z` in some places. The `brackets` step drops them line by line where the code allows it.
 
 ## Measuring (`tools/staticbench.py`)
 

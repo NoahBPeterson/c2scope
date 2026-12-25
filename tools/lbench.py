@@ -908,8 +908,8 @@ def _run_group(a, corp, rows, outdir):
     os.makedirs(srcdir, exist_ok=True)
     tasks, res = [], {}
     gvar = {}                                     # va -> (goto shapes, [(strategy, text)]): lift2il.md "No goto"
-    lj = min(a.jobs, _mem_jobs())
-    if lj > 1 and len(rows) > lj:                 # lifting is plain CPU: one process per job (it was over half a run)
+    lj = min(a.jobs, _mem_jobs(), len(rows))      # (20 rows for 24 jobs went one at a time on an idle box)
+    if lj > 1:                 # lifting is plain CPU: one process per job (it was over half a run)
         import multiprocessing as mp
         pool = mp.get_context("spawn").Pool(lj, _lift_init, (corp.head, rows, lift2il, a.emit_timeout, a.corpus),
                                             maxtasksperchild=500)
@@ -952,9 +952,9 @@ def _run_group(a, corp, rows, outdir):
     work = [(r, t_, gvar.get(r["va"]), corp.name) for r, t_ in tasks]
     os.environ["L2C_SEARCH"] = str(getattr(a, "search", 0) or os.environ.get("L2C_SEARCH", "0"))
     work.sort(key=lambda w: -(w[0]["size"] * (len(w[2][1]) if w[2] else 1)))
-    if a.jobs > 1 and len(work) > a.jobs:
+    if min(a.jobs, len(work)) > 1:
         import multiprocessing as mp
-        pool = mp.get_context("spawn").Pool(a.jobs, _build_init, (a.corpus,), maxtasksperchild=400)
+        pool = mp.get_context("spawn").Pool(min(a.jobs, len(work)), _build_init, (a.corpus,), maxtasksperchild=400)
         built = _watched(pool.imap_unordered(_build_row, work, chunksize=1), work)
     else:
         pool = None
