@@ -50,8 +50,13 @@ _CN = [
      ["countsset {u}clampsum c1 @0=77 @5=1 @6=99\n", "countsset {u}clampsum c2 @0=1000 @1=7 @2=93 @5=5 @6=6\n",
       " own {u}useh ctx ", " own {u}clampsum ctx "]),
     ("cn.c", "useh", ["counts:entry=1000 fill"], "applied refused", 0, ["counts {u}clampsum c9@1=4 L10=1/99"],
-     ["refused {u}clampsum counts c9: 2 inlined cop(ies) in {u}useh"]),
-    ("cn.c", "sw5", ["counts:entry=1000 fill c1@1=4"], "refused", 0, [], ["refused {u}sw5 counts c1: cK keys are for"]),
+     ["refused {u}clampsum counts c9: at most 2 inlined cop(ies) in a function ({u}useh)"]),
+    ("cn.c", "sw5", ["counts:entry=1000 fill c1@1=4"], "refused", 0, [], ["refused {u}sw5 counts c1: no inlined copy of it"]),
+    # a copy only one of two functions has: applied there, not refused for the other (onceh, compiled first,
+    # has one)
+    ("cn.c", "useh", ["counts:entry=1000 fill"], "applied", 0,
+     ["counts {u}onceh entry=10 fill", "counts {u}clampsum c2@1=7 c2@2=93", "countslog {u}clampsum"],
+     ["countscopy {u}clampsum c1 ctx", " in {u}onceh\n", "countsset {u}clampsum c2 @0=1000 @1=7 @2=93\n"]),
     # more counts lines than the 32, and more keys on one than the 256, there was room for before 2026-12-25
     ("cn.c", "useh", ["counts:entry=1000 fill"], "applied", 0,
      ["countslog nosuch%d" % i for i in range(60)]

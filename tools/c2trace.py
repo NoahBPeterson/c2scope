@@ -4125,7 +4125,8 @@ typedef struct { int kind, id, line, nth, ha, hb, used, copy; __int64 a, b; } CK
                                                                           * 7 bi@, 8 switch@L (pairs cnv[id..], a of
                                                                           * them; b the default's count); copy: a helper's K-th
                                                                           * inlined copy only (cK), 0 all */
-typedef struct { int n, log, fill, inl, sw, map; const char *func; int nk, cap; CKey *k; } CNDir;
+typedef struct { int n, log, fill, inl, sw, map; const char *func; int nk, cap; CKey *k;
+                 int copies; const char *most; } CNDir;   /* the most inlined copies a function has, and which function */
 static CNDir cndir[MAXCNDIR]; static int ncndir, cnpoint[MAXHOOK];
 static FLoc cnloc[MAXHOOK];
 typedef DWORD (__fastcall *Fc4b)(DWORD a, DWORD b, DWORD c, DWORD d);
@@ -4767,6 +4768,19 @@ static void cnfinal(const char *fn) {   /* countslog at EmitFunction, encoded: t
         n++;
     }
 }
+static void cnending(void) {   /* the end of a file: a cK key no function had that copy for (most functions have fewer copies
+                                * of a helper than the one the key is for, so it is not refused function by function) */
+    int q, i;
+    for (q = 0; q < ncndir; q++)
+        for (i = 0; i < cndir[q].nk; i++)
+            if (cndir[q].k[i].copy && !cndir[q].k[i].used) {
+                if (cndir[q].copies) out("# c2force %d refused %s counts c%d: at most %d inlined cop(ies) in a function (%s)\n",
+                                         cndir[q].n, cndir[q].func, cndir[q].k[i].copy, cndir[q].copies, cndir[q].most);
+                else out("# c2force %d refused %s counts c%d: no inlined copy of it in a function with a counts line\n",
+                         cndir[q].n, cndir[q].func, cndir[q].k[i].copy);
+                cndir[q].k[i].used = 3;
+            }
+}
 static void force_counts(int h, Regs *r, DWORD *stk) {
     char fn[FNMAX]; int q, pt = cnpoint[h], log = 0, nid, i, set = 0; CNDir *d = NULL;
     DWORD tls = tlsblock(), f, ctx, fg, t, last, pi, *m = (DWORD *)(cnglob[0] + delta);
@@ -4845,6 +4859,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
             if (d2) {                               /* an L key no copy has is refused at the caller's point 4 */
                 sv = cnapply(d2, hn, g, tls, ca, n, 1, 0);      /* every copy's keys, then this one's over them */
                 sv += cnapply(d2, hn, g, tls, ca, n, 0, nc);
+                if (nc > d2->copies) { d2->copies = nc; d2->most = fnkeep(fn); }
                 if (!d2->inl++) out("# c2force %d applied %s counts: inlined into %s, %d value(s) set (each inlined copy)\n",
                                     d2->n, hn, fn, sv);
             }
@@ -4878,16 +4893,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
                     d->k[i].line, d->k[i].nth, d->k[i].kind == 8 ? "switch" : "conditional branch");
                 d->k[i].used = 3;
             }
-        for (q = 0; d && q < ncndir; q++)            /* a helper's line: a copy there is not, */
-            for (i = 0; !cndir[q].log && cndir[q].inl && i < cndir[q].nk; i++)
-                if (cndir[q].k[i].copy && !cndir[q].k[i].used) {
-                    int m, c = 0;
-                    for (m = 0; m < ncnictx; m++) if (cnmine(&cndir[q], cnictxn[m])) c++;
-                    out("# c2force %d refused %s counts c%d: %d inlined cop(ies) in %s\n", cndir[q].n, cndir[q].func,
-                        cndir[q].k[i].copy, c, fn);
-                    cndir[q].k[i].used = 3;
-                }
-        for (q = 0; d && q < ncndir; q++)            /* and an L key none of its copies had */
+        for (q = 0; d && q < ncndir; q++)            /* a helper's line: an L key none of its copies had */
             for (i = 0; !cndir[q].log && cndir[q].inl && i < cndir[q].nk; i++)
                 if (cndir[q].k[i].kind == 3 && !cndir[q].k[i].copy && !cndir[q].k[i].used) {
                     out("# c2force %d refused %s counts L%d#%d: no conditional branch there (in its copies inlined into %s)\n",
@@ -4895,12 +4901,6 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
                     cndir[q].k[i].used = 3;
                 }
         if (cnnoent) { cnnoent = 0; return; }        /* refused at point 1: no entry count */
-        for (i = 0; d && i < d->nk; i++)             /* cK on the function's own line (its copies may come later) */
-            if (d->k[i].copy && !d->k[i].used) {
-                out("# c2force %d refused %s counts c%d: cK keys are for an inlined helper's copies, not the function itself\n",
-                    d->n, fn, d->k[i].copy);
-                break;
-            }
         if (d && cnicn) out("# c2force %d applied %s counts: %d inlined helper cop(ies) filled: %d counter(s), %d switch(es)\n",
                             d->n, fn, cnicn, cnicset, cnicsw);
         if (d && cnztn) out("# c2force %d applied %s counts: %d loop test(s) given an instrumented build's zero-trip counts "
@@ -7628,6 +7628,7 @@ static void ending(void) {              /* the end of a log: once per process, o
     LONG k;
     for (k = 0; k < nfault && k < 4; k++) out("\n%s", fault_txt[k]);
     if (nfault > 4) out("# exceptions in c2: %ld (the first 4 above)\n", nfault);
+    cnending();
     out("# end seq %lu\n", seq);
 }
 

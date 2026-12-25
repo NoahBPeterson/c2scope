@@ -29,6 +29,9 @@ static int twice(int v) {   /* an ordinary inline candidate: the inliner asks fo
     if (v < 0) return -v;
     return v + v;
 }
+__declspec(noinline) int onceh(const int *p, int n) {   /* compiled before useh: one copy of the helper useh has two of */
+    return clampsum(p, n, 9) ^ n;
+}
 __declspec(noinline) int useh(const int *p, int n, int k) {
     int a = clampsum(p, n, 40), b = 0;
     if (k & 1) b = clampsum(p + 1, n - 1, k);
@@ -92,5 +95,6 @@ int main(int c, char **v) {
     for (i = 0; i < 64; i++) s += usediv(i * 7, i, (i & 7) + 1) + usecall(i, i * 3);
     for (i = 0; i < c * 40; i++) s += sw5(i % 15, &e);
     for (i = 0; i < 64; i++) s += z[i] + wsum(a, (i * c) & 63);
+    s += onceh(a, c * 9);
     printf("%d %d\n", s, e); return 0;
 }

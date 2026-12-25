@@ -4536,7 +4536,9 @@ counts _clampsum L10=1/99 c2@1=7 c2@2=93
 # c2force countsjump _useh i31 cc c to 34dac0 @1 sub 0 own _clampsum ctx 35f388 c2
 ```
 
-A K the function has no copy for is refused (`refused _clampsum counts c9: 2 inlined cop(ies) in _useh`). Asked for
+A K that no function of the file has a copy for is refused at the end of the compile (`refused _clampsum counts c9: at
+most 2 inlined cop(ies) in a function (_useh)`). A K counts in every function with a `counts` line that inlines the
+helper that often: the key cannot name one of them. Asked for
 and prototyped by the MSVC-2012-Decomp session (2026-12-25) on RdrGetTuples, which has about 1,150 inlined copies. A
 function can have up to 8,192 filled (1,024 before that date; the rest were left without counts).
 
