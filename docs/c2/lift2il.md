@@ -1557,3 +1557,13 @@ variables reused for unrelated values 35% (13%), a member's address formed ahead
 the block order 20% (3%), a load kept or read again 19% (2%), a structure copied or passed by value 11%, locals cut out
 of one object, float arguments stored into the dword a merged `add esp` leaves (`add esp, 0x18; fstp [esp]`: 44 of
 the benchmark's 5,000).
+
+## A match has the right addresses too (2026-12-24)
+
+The comparison masks relocations, so it cannot see which global a load reads or which function a call reaches. The search
+that joins regions of different versions of a text (regionjoin.py) can put one version's condition over another's arms;
+where the arms differ only in an address (Spore 00fd3c10: `if (x != 1) memcpy(d, A, 64); else memcpy(d, B, 64);`) the
+result had the original's bytes and the wrong meaning. lbench's scorer now also runs tools/relcheck.py on every function
+whose bytes agree: names that end in an address, the data the object defines (float constants, strings, tables) and jump
+tables must agree with the original's. One that does not is a DIFF of class `address`, and the search goes on. Two
+operands of one commutative operation in the other order (`a * b`) are the same value and stay a match.

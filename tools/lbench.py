@@ -129,7 +129,29 @@ def score(obj, row, img, sym=None):
         _SCORES["va"] = key[:3]
     if key not in _SCORES:
         _SCORES[key] = _score(mine, rels, secrel, span, row, img)
-    return copy.deepcopy(_SCORES[key])
+    s = copy.deepcopy(_SCORES[key])
+    return addresses(s, obj, row, img, sym) if s["status"] == "MATCH" else s
+
+
+def addresses(s, obj, row, img, sym=None):
+    """The bytes match with relocations masked: do the names point where the original does (relcheck.py)? Not a match
+    otherwise (Spore 00fd3c10: a version of the text with the two arms of an if swapped, each a memcpy from its own
+    table). Not part of what _SCORES keeps: it depends on the names, not on our bytes."""
+    import coff, relcheck, w8_diff
+    va, funcs = int(row["va"], 16), coff.parse_coff(obj, sizes=True)[1]
+    if sym in funcs:
+        name = sym
+    elif sym:
+        name = next((n for n in funcs if sym in n and not n.startswith(coff.FUNCLET)), None)
+    else:
+        name = next((n for n in funcs if w8_diff.undecorate(n) == "FUN_%08x" % va), None)
+    if name is None:
+        return s
+    wrong = relcheck.check(obj, name, va, row["size"], img)[0]
+    if wrong:
+        s.update(status="DIFF", cls="address", bdiff=len(wrong),
+                 det={"wrong": [[r, n, "%08x" % h if h is not None else None, "%08x" % w] for r, n, h, w in wrong[:8]]})
+    return s
 
 
 _SCORES = {}
