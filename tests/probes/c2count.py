@@ -79,5 +79,42 @@ def c2count_converter_tests():
           conv("10119740", "approx"), "entry=68 fill L2#1=0/68 L2#2=0/68 L2#3=0/0")
 
 
+def c2count_offline_tests():
+    import c2count as C
+    class Img:                                       # .text at 0x10010000, `code` {offset: bytes}, int3 elsewhere
+        def __init__(self, code):
+            self.b = bytearray(b"\xcc" * 0x200)
+            for o, x in code.items():
+                self.b[o:o + len(x)] = x
+        def sec(self, va):
+            return ".text" if 0 <= va - 0x10010000 < len(self.b) else None
+        def read(self, va, n):
+            return bytes(self.b[va - 0x10010000:][:n]).ljust(n, b"\0")
+        def u32(self, va):
+            return int.from_bytes(self.read(va, 4), "little")
+    # cmp eax, 1 / ja c0 / jmp [eax*4 + T]; case 0 ends in a call that does not return, and T is right behind it: its
+    # first entry (e1 00 01 10) reads as `loope`. The first descent stops there, the next one knows the table
+    code = {0: b"\x83\xf8\x01\x0f\x87\xb7\0\0\0\xff\x24\x85\x35\0\x01\x10", 0x30: b"\xe8\0\x01\0\0\xe1\0\x01\x10\x30\0\x01\x10",
+            0xc0: b"\xc3", 0xe1: b"\xc3"}
+    f = C.Func(Img(code), 0x10010000, 0x100)
+    check("c2count decode: a table behind a call that does not return",
+          (sorted(b - 0x10010000 for b in f.blocks), [t[1] for t in f.tables.values()]),
+          ([0, 9, 0x30, 0xc0, 0xe1], [[0x100100e1, 0x10010030]]))
+    try:
+        C.Func(Img({0: b"\x90\xe1\xfd\xc3"}), 0x10010000, 0x10)
+        r = "decoded"
+    except ValueError as e:
+        r = str(e)
+    check("c2count decode: a real loope is still refused, not cut off", "loope at 10010001 is not supported" in r, True)
+    # countsjump's owner: an inlined helper's counter is not the function's (both number from 0)
+    p = os.path.join(_tf.mkdtemp(prefix="c2count_"), "log")
+    open(p, "w").write("# c2force countscode _f l1 2 2 2\n# c2force countsjump _f i0 cc 4 to 1 @5 sub 0 own _h ctx 33f078 c2\n"
+                       "# c2force countsjump _f i1 cc 4 to 1 @5 sub 0 own _f ctx 32b290\n# c2force countsjump _f i2 cc 4 to 1 @3 sub 1\n")
+    j = C.read_rows(p, "f")[2][2]
+    check("c2count: a jump with an inlined helper's counter", [(j[i]["c"], j[i]["sub"], j[i]["own"]) for i in range(3)],
+          [(None, None, "_h"), (5, 0, None), (3, 1, None)])
+
+
+c2count_offline_tests()
 c2count_tests()
 c2count_converter_tests()

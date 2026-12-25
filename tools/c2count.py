@@ -303,9 +303,12 @@ class Func:
         self.exact[i.address] = bound is not None and len(out) == bound
         return t, out
 
-    def descend(self, barrier):
+    def descend(self, barrier, first=False):
         """One recursive descent from the entry and every table target. A walk stops at `barrier` bytes (tables found
-        by an earlier descent: code after a call that does not return can run into them)."""
+        by an earlier descent: code after a call that does not return can run into them). first: the tables are not
+        known yet, so a walk that meets what cannot be code stops there and sets `self.cut` instead of raising; the
+        next descent raises if knowing the tables did not explain it."""
+        self.cut = False
         self.starts_seen, self.bytetabs, self.tables, self.ends, self.jumps = set(), [], {}, {}, {}
         self.exact = {}                # table jump -> its size is the bound check's (else the copy guards the index)
         code, leaders, todo, walks_end = {}, {self.va} | set(self.extra), [self.va] + list(self.extra), {}
@@ -326,6 +329,9 @@ class Func:
                 i = self.insn(a)
                 if any(x in code for x in range(a + 1, a + i.size)) or any(
                         x in barrier for x in range(a + 1, a + i.size)):
+                    if first:
+                        self.cut = True
+                        break
                     raise ValueError("%s: overlapping decode at %x" % (self.name, a))
                 code[a] = i
                 self.ends[a + i.size] = i
@@ -333,6 +339,9 @@ class Func:
                 self.starts_seen.add(a)
                 m, nx = i.mnemonic, a + i.size
                 if m in ("loop", "loope", "loopne", "jecxz", "jcxz"):
+                    if first:
+                        self.cut = True
+                        break
                     raise ValueError("%s: %s at %x is not supported" % (self.name, m, a))
                 if m == "jmp" or (m.startswith("j") and len(i.operands) == 1):
                     op = i.operands[0]
@@ -367,8 +376,8 @@ class Func:
         leader."""
         barrier, self.prev_jumps = set(), {}
         for k in range(5):
-            code, leaders, walks_end, tabbytes = self.descend(barrier)
-            again = any(x in tabbytes for a, i in code.items() for x in range(a, a + i.size))
+            code, leaders, walks_end, tabbytes = self.descend(barrier, first=k == 0)
+            again = self.cut or any(x in tabbytes for a, i in code.items() for x in range(a, a + i.size))
             if not again and k == 0 and self.tables and any("no bound" in n for n in self.notes):
                 again = True                       # once more, with the jumps known (a bound check before a jump)
             if not again:
@@ -1122,7 +1131,7 @@ def read_listing(path, func):
 CC_IL2X86 = {1: (4,), 2: (5,), 3: (0xc, 2), 4: (0xf, 7), 5: (0xe, 6), 6: (0xd, 3)}
 CC_SWAP = {0xc: 0xf, 0xf: 0xc, 0xe: 0xd, 0xd: 0xe, 2: 7, 7: 2, 6: 3, 3: 6}     # the operands swapped
 ROWX = re.compile(r" cc ([0-9a-f]+) lab ([0-9a-f]+)\s*$")
-JUMP = re.compile(r"# c2force countsjump (\S+) i(\d+) cc ([0-9a-f]+) to ([0-9a-f]+)(?: @(\d+) sub (\d+))?")
+JUMP = re.compile(r"# c2force countsjump (\S+) i(\d+) cc ([0-9a-f]+) to ([0-9a-f]+)(?: @(\d+) sub (\d+)(?: own (\S+))?)?")
 
 
 def fname_is(name, func):
@@ -1152,9 +1161,11 @@ def read_rows(log, func):
             continue
         m = JUMP.match(ln)
         if m and fname_is(m.group(1), func):
+            mine = m.group(5) and (not m.group(7) or fname_is(m.group(7), func))   # an inlined helper numbers its own
             jumps[int(m.group(2))] = dict(i=int(m.group(2)), cc=int(m.group(3), 16), to=int(m.group(4), 16),
-                                          c=int(m.group(5)) if m.group(5) else None,
-                                          sub=int(m.group(6)) if m.group(6) else None)
+                                          c=int(m.group(5)) if mine else None,
+                                          sub=int(m.group(6)) if mine else None,
+                                          own=m.group(7) if m.group(5) and not mine else None)
     lens, labpos = [], {}
     for t in toks:
         if t[0] == "l":
@@ -1360,6 +1371,9 @@ def map_code(fj, c, rows, final, ins, img, unmapped, notes):
         if jp is None:
             unmapped.append("%s: no jump tuple at its place in the final code (%s)" % (
                 what, ins[k][2] if k is not None else "no instruction there"))
+            continue
+        if jp.get("own"):
+            unmapped.append("%s: a counter of the inlined helper %s (its own counts line)" % (what, jp["own"]))
             continue
         if jp["c"] is None:
             unmapped.append("%s: c2 made this jcc after the counters, it has none (%s: a switch lowered to compares, "
@@ -1765,7 +1779,8 @@ def map_approx(fj, c, rows, final, ins, labels, img, unmapped, notes, strict=0.6
                                                    {1: "same", -1: "negated", 0: "differs"}[v["cc"]]))
             continue
         if jp is None or jp["c"] is None:
-            unmapped.append("%s: our matching jcc (%s) has no counter" % (what, ins[ub[u]["last"]][2]))
+            unmapped.append("%s: our matching jcc (%s) has %s" % (what, ins[ub[u]["last"]][2],
+                            "a counter of the inlined helper " + jp["own"] if jp and jp["own"] else "no counter"))
             continue
         r = rowof.get(jp["c"] - 2 * (jp["sub"] or 0))
         if r is None:

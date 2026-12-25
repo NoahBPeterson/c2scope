@@ -68,6 +68,21 @@ __declspec(noinline) int usecall(int k, int v) {
     if (r > 40) r -= 7;
     return r;
 }
+__declspec(noinline) int sw5(int x, int *err) {   /* a jump table from case 5: its counts are keyed from 0 */
+    int r;
+    switch (x) {
+    case 5: r = 11; break;
+    case 6: r = x * 7; break;
+    case 7: r = 5; *err += 1; break;
+    case 8: r = x ^ 0x33; break;
+    case 9: r = 91; break;
+    case 10: r = x + 100; break;
+    case 11: r = 7; *err += 2; break;
+    case 12: r = x * x; break;
+    default: r = -1; break;
+    }
+    return r;
+}
 int main(int c, char **v) {
     int a[64], z[64], i, e = 0, s = 0;
     for (i = 0; i < 64; i++) a[i] = (i * 37) & 63;
@@ -75,6 +90,7 @@ int main(int c, char **v) {
     for (i = 0; i < 64; i++) z[i] = i;
     zfill(z, c * 9);
     for (i = 0; i < 64; i++) s += usediv(i * 7, i, (i & 7) + 1) + usecall(i, i * 3);
+    for (i = 0; i < c * 40; i++) s += sw5(i % 15, &e);
     for (i = 0; i < 64; i++) s += z[i] + wsum(a, (i * c) & 63);
     printf("%d %d\n", s, e); return 0;
 }

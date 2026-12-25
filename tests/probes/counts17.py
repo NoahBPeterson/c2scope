@@ -43,6 +43,23 @@ _CN = [
     # the helper's own line: its keys in its copies' numbering (countslog HELPER lists them)
     ("cn.c", "useh", ["counts:entry=1000 fill"], "applied", 0, ["counts {u}clampsum L10=1/99"],
      ["counts: inlined into {u}useh, 2 value(s) set"]),
+    # cK keys: the helper's K-th copy only, over the keys every copy gets, wherever they stand on the line; each jump
+    # says whose counter it has. A copy there is not is refused, although the helper's own body was compiled first
+    ("cn.c", "useh", ["counts:entry=1000 fill"], "applied", 0,
+     ["counts {u}clampsum c2@1=7 L10=1/99 c2@2=93 c2L10=5/6 c1entry=77", "countslog {u}clampsum", "countslog {u}useh"],
+     ["countsset {u}clampsum c1 @0=77 @5=1 @6=99\n", "countsset {u}clampsum c2 @0=1000 @1=7 @2=93 @5=5 @6=6\n",
+      " own {u}useh ctx ", " own {u}clampsum ctx "]),
+    ("cn.c", "useh", ["counts:entry=1000 fill"], "applied refused", 0, ["counts {u}clampsum c9@1=4 L10=1/99"],
+     ["refused {u}clampsum counts c9: 2 inlined cop(ies) in {u}useh"]),
+    ("cn.c", "sw5", ["counts:entry=1000 fill c1@1=4"], "refused", 0, [], ["refused {u}sw5 counts c1: cK keys are for"]),
+    # more counts lines than the 32, and more keys on one than the 256, there was room for before 2026-12-25
+    ("cn.c", "useh", ["counts:entry=1000 fill"], "applied", 0,
+     ["countslog nosuch%d" % i for i in range(60)]
+     + ["counts {u}clampsum " + " ".join("c2@1=%d" % i for i in range(700)) + " c2@2=93", "countslog {u}clampsum"],
+     ["countsset {u}clampsum c2 @0=1000 @1=699 @2=93\n"]),
+    # a switch's keys count from its lowest case (5 here), as c2 subtracts it before the table: 4 and 5 are 9 and 10
+    ("cn.c", "sw5", ["counts:entry=1000 switch@L3=4:900,5:50,default:10", "countslog:"], "applied", 0, [],
+     ["range check L3 10/990", " 4:938 5:52 "]),
     # loops: rotated (the back edge is the bottom test; a real profile's record says the instrumented build rotated
     # it), and a zero fill rotated becomes rep stosd; with fill alone before 2026-12-19 neither happened
     ("cn.c", "wsum", ["counts:entry=1000 fill", "countslog:"], "applied", 0, [],
@@ -119,7 +136,7 @@ def counts17_tests():
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _CN if t[4] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same, on, miss) in zip(jobs, ex.map(_cn, jobs)):
-            name = "counts17 %s %s %s%s" % (c, t[1], " ".join(t[2]), "".join(" | " + x.format(u="_" if c.endswith("x86") else "") for x in t[5]))
+            name = "counts17 %s %s %s%s" % (c, t[1], " ".join(t[2]), "".join(" | " + x.format(u="_" if c.endswith("x86") else "")[:80] for x in t[5][-3:]))
             if t[3] == "applied" and len(t) > 7:
                 check(name + ": applied, profile on, same output, " + ", ".join(
                     "%s /%s/" % ("listing has" if w else "listing has no", rx) for rx, w in t[7]) + (", as listed" if t[6] else ""),
@@ -128,7 +145,7 @@ def counts17_tests():
                 check(name + ": applied, profile on, code changed, same output" + (", as listed" if t[6] else ""),
                       (got, on, n > 0, same, miss), ("applied", True, True, True, []))
             else:
-                check(name + ": refused", got, "refused")
+                check(name + ": refused" + (", as listed" if t[6] else ""), (got, miss), (t[3], []))
     if not os.path.isdir(os.path.join(HERE, "work", "vs2012premium")):
         skip("counts17 replay", "no VS 2012 profile runtime (work/vs2012premium) for tools/pgolayout_trace.py")
         return

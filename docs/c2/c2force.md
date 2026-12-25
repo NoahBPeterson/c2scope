@@ -4355,7 +4355,8 @@ it compiles a corpus, and `c2count.py counts` writes this line for one of them t
 | `bi@ID.SUB=TYPE:STATUS[:EXTRA]` | a branch record as the database holds it; on a loop test (SUB 0) EXTRA 1 says the instrumented build probed the loop as rotated, which LgZtripTest1 needs to rotate it again; `fill` gives that itself (see "Loops" below) |
 | `v@VID=VAL:CNT,...` | a value histogram (switch, indirect call or operator value probe) |
 | `vflags@VID=F` | that histogram's record flags |
-| `switch@L<line>[#k]=VAL:CNT,...,default:CNT` | the k-th switch on that line: executions per case value (a range `lo..hi` case takes the counts of every value in it). Works with or without `fill`; with `fill` they are weights |
+| `switch@L<line>[#k]=VAL:CNT,...,default:CNT` | the k-th switch on that line: executions per case value (a range `lo..hi` case takes the counts of every value in it). VAL counts from the switch's lowest case, not the source's value: c2 subtracts that before the table, so for cases 5..12 the source's `case 9` is `4:`; where c2 splits a switch, from the lowest case of each part. `countslog`'s `filled: switch` line lists the cases in this numbering. Works with or without `fill`; with `fill` they are weights |
+| `cK` before `entry=`, `@ID=`, `status@ID=`, `L` or `bi@` | on an inlined helper's line: that key for the helper's K-th inlined copy only (`c2@5=0`, `c2L10=5/6`; see "Inlined helpers") |
 | `fill` | every branch counter no key gave, from the flow graph (below); a loop test also gets the zero-trip counters and record of an instrumented build |
 
 A key is accepted only if the function has the counter; `countslog FUNC` (or `countslog *`) lists every counter with
@@ -4363,8 +4364,13 @@ its branch line, targets, values and flags, every branch record and value table,
 branch row ends with `cc C lab X`: the branch's condition code in the IL and its target label (a tuple address, the
 same compile's `countsjump` names it). At EmitFunction, once the code is encoded, `countslog` also lists the final
 code: `countscode FUNC` every instruction's length in emission order (`lX` a label, `pOP` a pragma) and one
-`countsjump FUNC iN cc C to X [@ID sub S]` per jump, with the counter of its branch probe where it still has one (c2
-keeps the PROBEINFO on the tuple through layout and encoding; a loop test's guard copy reads @ID+2: `sub 1`).
+`countsjump FUNC iN cc C to X [@ID sub S own OWNER ctx CTX [cK]]` per jump, with the counter of its branch probe where
+it still has one (c2 keeps the PROBEINFO on the tuple through layout and encoding; a loop test's guard copy reads
+@ID+2: `sub 1`). OWNER is the function whose counter it is: FUNC, or a helper inlined into it, with `cK` its K-th copy
+(every copy numbers its counters from 0, so @ID alone does not say).
+
+A compile takes up to 256 `counts` / `countslog` / `countsmap` lines, each of up to 32,767 characters. Of two `counts`
+lines for one function the last one counts.
 
 `countsmap FUNC` gives the same rows and final code in a compile that stays unprofiled: the reader reads as a
 profiled read (the counter numbering is that of a `counts` line's compile), PogoAnnotateTuples places the counters,
@@ -4516,6 +4522,23 @@ the helper's own body, if c2 compiles one, and still applied to the copies (the 
 uv run python tools/c2force.py --c2 17.00-x86 tests/data/c2f17/cn.c --func useh --force "counts:entry=1000 fill" \
     --line "countslog _clampsum" --line "counts _clampsum L10=1/99" -- /nologo /GS- /O2
 ```
+
+One copy alone: `cK` in front of a key gives it to the helper's K-th inlined copy in the function (K from 1, in the
+order c2 makes the copies: PogoCreateCallSite), over the keys the line gives every copy, wherever it stands on the
+line. L keys alone cannot tell copies apart, since all have the same source lines. It matters most for a count of 0:
+c2 moves a trace to the cold section only when its count is exactly 0 (PogoOptTraceIsDead), so a helper that runs both
+ways at one call and one way at another needs different counts there. The log says which copy is which:
+
+```
+counts _clampsum L10=1/99 c2@1=7 c2@2=93
+# c2force countscopy _clampsum c2 ctx 35f388 in _useh              (for a helper with a counts or countslog line)
+# c2force countsset _clampsum c2 @0=1000 @1=7 @2=93 @5=1 @6=99     (countslog: the copy's counters before `fill`)
+# c2force countsjump _useh i31 cc c to 34dac0 @1 sub 0 own _clampsum ctx 35f388 c2
+```
+
+A K the function has no copy for is refused (`refused _clampsum counts c9: 2 inlined cop(ies) in _useh`). Asked for
+and prototyped by the MSVC-2012-Decomp session (2026-12-25) on RdrGetTuples, which has about 1,150 inlined copies. A
+function can have up to 8,192 filled (1,024 before that date; the rest were left without counts).
 
 Ordinary inline candidates (not `__forceinline`) reach PogoAllowInline, which asks PogoLocateFunction for the callee's
 database record; that delay-loads pgodb110.dll, which a toolchain without the profile tools does not have (C1350, then

@@ -4113,18 +4113,20 @@ static void force_speednc(int pt) {
  * after the encoding: master, database pointer and profile flag put back.
  * KEY: entry=N (counter 0), total=N (the database's total, the scale of "hot"; default entry * 1000), @ID=N (a counter),
  * status@ID=S, L<line>[#k]=T/F (the k-th conditional branch on that line, '-' for unknown), bi@ID.SUB=TYPE:STATUS[:EXTRA]
- * (a branch record), v@VID=VAL:CNT,... and vflags@VID=F (a value histogram), fill.
+ * (a branch record), v@VID=VAL:CNT,... and vflags@VID=F (a value histogram), fill. On an inlined helper's line cK in
+ * front of entry=, @ID=, status@, L or bi@ (c2@5=0) gives the key to the helper's K-th inlined copy only.
  * The cfg: fcounts <hook id> <point> <FUNC loc>; fcountscfg <8 c2 functions> <4 globals> <11 TLS words> <machine>
  * <the TLS words PogoFunctionInit zeroes ...> (tools/c2builds/17.00.61030-*.json force.counts). */
-#define MAXCK 256
+#define MAXCNDIR 256
 #define MAXCV2 16384
 static __int64 cnv[MAXCV2]; static int ncnv;      /* the v@ keys' value:count pairs */
-typedef struct { int kind, id, line, nth, ha, hb, used; __int64 a, b; } CKey;   /* kind 0 entry, 1 @ID, 2 status@ID, 3 L, 4 total,
+typedef struct { int kind, id, line, nth, ha, hb, used, copy; __int64 a, b; } CKey;   /* kind 0 entry, 1 @ID, 2 status@ID, 3 L, 4 total,
                                                                           * 5 v@VID (pairs cnv[line..], nth of them), 6 vflags@VID,
                                                                           * 7 bi@, 8 switch@L (pairs cnv[id..], a of
-                                                                          * them; b the default's count) */
-typedef struct { int n, log, fill, inl, sw, map; const char *func; int nk; CKey k[MAXCK]; } CNDir;
-static CNDir cndir[32]; static int ncndir, cnpoint[MAXHOOK];
+                                                                          * them; b the default's count); copy: a helper's K-th
+                                                                          * inlined copy only (cK), 0 all */
+typedef struct { int n, log, fill, inl, sw, map; const char *func; int nk, cap; CKey *k; } CNDir;
+static CNDir cndir[MAXCNDIR]; static int ncndir, cnpoint[MAXHOOK];
 static FLoc cnloc[MAXHOOK];
 typedef DWORD (__fastcall *Fc4b)(DWORD a, DWORD b, DWORD c, DWORD d);
 static DWORD cnmach = 0x14c;
@@ -4155,17 +4157,28 @@ static int cnnum(char **p, __int64 *v, int *have) {   /* a count, or '-' (unknow
 static void cnload(char *line, int n) {           /* counts FUNC KEY=VALUE ... | countslog FUNC | countsmap FUNC */
     char kw[16], fn[FNMAX], *p, *w; CNDir *d = &cndir[ncndir]; int na, off = 0;
     na = sscanf(line, "%15s %" FNS "s %n", kw, fn, &off);
-    if (ncndir >= 32) { out("# c2force %d bad (too many counts lines: at most 32)\n", n); return; }
+    if (ncndir >= MAXCNDIR) { out("# c2force %d bad (too many counts lines: at most %d)\n", n, MAXCNDIR); return; }
     if (na < 2) { out("# c2force %d bad\n", n); return; }
     memset(d, 0, sizeof *d);
     d->n = n; d->map = !strcmp(kw, "countsmap"); d->log = d->map || !strcmp(kw, "countslog"); d->func = fnkeep(fn);
     for (p = line + off; *p && *p != '#' && !d->log;) {
-        CKey *k = &d->k[d->nk];
+        CKey *k;
         while (*p == ' ' || *p == '\t') p++;
         if (!*p || *p == '\r' || *p == '\n' || *p == '#') break;
-        if (d->nk >= MAXCK) { out("# c2force %d bad (at most %d keys)\n", n, MAXCK); return; }
+        if (d->nk == d->cap) {
+            int c = d->cap ? 2 * d->cap : 64;
+            k = (CKey *)HeapAlloc(GetProcessHeap(), 0, c * sizeof *k);
+            if (!k) { out("# c2force %d bad (no memory for %d keys)\n", n, c); return; }
+            if (d->k) memcpy(k, d->k, d->nk * sizeof *k);   /* (the old one is left: a few KB, once per long line) */
+            d->k = k; d->cap = c;
+        }
+        k = &d->k[d->nk];
         memset(k, 0, sizeof *k);
         w = p;
+        if (*p == 'c' && p[1] >= '1' && p[1] <= '9') {   /* one inlined copy only: c<K>, then the key */
+            k->copy = (int)strtol(p + 1, &p, 10);
+            if (strncmp(p, "entry=", 6) && *p != '@' && strncmp(p, "status@", 7) && *p != 'L' && *p != 'l' && strncmp(p, "bi@", 3)) goto bad;
+        }
         if (!strncmp(p, "fill", 4) && (!p[4] || p[4] == ' ' || p[4] == '\t' || p[4] == '\r' || p[4] == '\n')) {
             d->fill = 1; p += 4; continue;
         }
@@ -4229,7 +4242,8 @@ static void cnload(char *line, int n) {           /* counts FUNC KEY=VALUE ... |
     bad:
         strtok(w, " \t\r\n");
         out("# c2force %d bad (key %s: entry=N, total=N, @ID=N, status@ID=S, L<line>[#k]=TAKEN/NOTTAKEN, '-' unknown, "
-            "v@VID=VALUE:COUNT,..., vflags@VID=F, switch@L<line>[#k]=VALUE:COUNT,...,default:COUNT)\n", n, w);
+            "v@VID=VALUE:COUNT,..., vflags@VID=F, switch@L<line>[#k]=VALUE:COUNT,...,default:COUNT; cK before entry, @, "
+            "status@, L or bi@: a helper's K-th inlined copy only)\n", n, w);
         return;
     }
     ncndir++;
@@ -4313,12 +4327,15 @@ static void cnlist(const char *fn, DWORD f, DWORD tls, int vals) {   /* countslo
         out("# c2force counts %s database total %I64d flags %x\n", fn, *(__int64 *)(db + 0x48), rd(db + 0x10));
     }
 }
-static int cnapply(CNDir *d, const char *fn, DWORD f, DWORD tls, __int64 *arr, int nid, int defer) {   /* the keys into arr;
-                                * defer: an L key no branch of the function has is left for `fill` (an inlined helper's line) */
+static int cnapply(CNDir *d, const char *fn, DWORD f, DWORD tls, __int64 *arr, int nid, int defer, int copy) {   /* the keys into arr;
+                                * defer: an L key no branch of the function has is left for `fill` (an inlined helper's line);
+                                * copy 0: the keys with no cK, K: those of the K-th inlined copy */
     DWORD fg = rd(f + 8), t, last = rd(rd(fg + 4) + 0x20), ctx = rd(tls + cntls[CT_CTX]), pi;
     int q, set = 0;
     for (q = 0; q < d->nk; q++) {
         CKey *k = &d->k[q]; int nth = 0, done = 0;
+        if (k->copy != copy) continue;
+        if (copy) k->used = 1;                      /* (the copy exists; an L key's own test sets it again) */
         switch (k->kind) {
         case 0: arr[0] = k->a; set++; done = 1; break;
         case 4: cntotal = k->a; done = 1; break;
@@ -4436,13 +4453,15 @@ static void cnvalues(DWORD tls, CNDir *d) {
  * (PogoFgScaleRegion) has nothing to scale. Without `fill` only the inlined copies are filled. */
 #define CNMAXB 4096
 #define CNMAXW 65536
-#define CNMAXI 1024
+#define CNMAXI 8192               /* inlined copies of one function (RdrGetTuples of c2.dll: about 1,150) */
 static DWORD cnblk[CNMAXB]; static __int64 cnpend[CNMAXB], cntk[CNMAXB], cnnt[CNMAXB], cnsum[CNMAXB];
 static double cncarry[CNMAXB], cnwt[CNMAXB], cnwn[CNMAXB];
 static int cnswo[CNMAXB], cnswn[CNMAXB], cnwr[CNMAXB], ncnsw, cnswt[CNMAXW];   /* cnwr: a keyed switch or its range
                                                                       * check (written without `fill` too) */ static double cnsww[CNMAXW], cnswr[CNMAXW]; static __int64 cnswc[CNMAXW];
 static DWORD cnctx0, cnfunc, cnictx[CNMAXI]; static int ncnictx, cnictxf[CNMAXI];   /* the function's own context and
                                                        * FUNC; the inlined copies' contexts, and whether filled */
+static const char *cnictxn[CNMAXI]; static int cnictxk[CNMAXI];   /* a copy's helper, and which of that helper's copies
+                                                       * it is (from 1, in PogoCreateCallSite's order) */
 /* Loop tests (`fill`): an instrumented build probes a loop's head test twice, as if the loop were rotated (LgZtripTest1
  * step 9: PogoProbeZeroTripTest), so a real profile holds, for the head jcc's counter ID, @ID/@ID+1 = taken / not taken
  * on every later visit (the bottom test once rotated), @ID+2/@ID+3 = taken / not taken on the first visit of each entry
@@ -4476,12 +4495,16 @@ static void cnwalk(int nb) {                       /* pre/post numbers of a dept
         for (a = rd(cnblk[i] + 0xc); a; a = rd(a)) if (cnback(i, (j = cnbidx(rd(a + 0xc), nb)))) cnlh[j] = 1;
 }
 static int cnkeybi(DWORD f, DWORD own, CNDir *d, int id) {   /* a bi@ID.0 key for this context: its EXTRA, else -1 */
-    CNDir *dd = own == cnctx0 ? d : NULL; char hn[FNMAX]; int q;
+    CNDir *dd = own == cnctx0 ? d : NULL; char hn[FNMAX]; int q, copy = 0, any = -1;
     if (own != cnctx0 && rstr(rd(rd(f) + CFNAME), hn, sizeof hn))   /* an inlined copy: its helper's own line */
         for (q = 0; q < ncndir; q++) if (!cndir[q].log && cnmine(&cndir[q], hn)) dd = &cndir[q];
+    for (q = 0; own != cnctx0 && q < ncnictx; q++) if (cnictx[q] == own) copy = cnictxk[q];
     for (q = 0; dd && q < dd->nk; q++)
-        if (dd->k[q].kind == 7 && dd->k[q].id == id && dd->k[q].nth == 0) return (int)dd->k[q].b;
-    return -1;
+        if (dd->k[q].kind == 7 && dd->k[q].id == id && dd->k[q].nth == 0) {
+            if (dd->k[q].copy && dd->k[q].copy == copy) return (int)dd->k[q].b;
+            if (!dd->k[q].copy && any < 0) any = (int)dd->k[q].b;
+        }
+    return any;
 }
 static DWORD cnbr(DWORD b, DWORD *tk, DWORD *nt, DWORD *tp) {  /* a block's probed two-way branch: PROBEINFO, arcs, tuple */
     DWORD a0 = rd(b + 0xc), a1 = a0 ? rd(a0) : 0, l = rd(b + 0x20), t = l ? rd(l + 0x18) : 0;
@@ -4507,7 +4530,7 @@ static int cnkeyw(CNDir *d, DWORD t, double *wt, double *wn) {   /* an L key on 
     int q, line = (int)(rd(t + LLINE) & 0xffff);
     for (q = 0; d && q < d->nk; q++) {
         CKey *k = &d->k[q];
-        if (k->kind == 3 && k->used != 1 && k->line == line && k->ha && k->hb && k->a + k->b > 0) {
+        if (k->kind == 3 && !k->copy && k->used != 1 && k->line == line && k->ha && k->hb && k->a + k->b > 0) {
             k->used = 2; *wt = (double)k->a; *wn = (double)k->b; return 1;
         }
     }
@@ -4706,12 +4729,19 @@ static void cnfilllist(const char *fn, DWORD f) {   /* countslog: what `fill` ga
         }
     }
 }
+static void cnowner(const char *fn, DWORD cx) {  /* whose counter a jump has: ` own FUNC ctx X`, an inlined copy's with cK */
+    char hn[FNMAX]; DWORD g = cx ? rd(cx + 4) : 0; int i;
+    for (i = 0; i < ncnictx; i++) if (cnictx[i] == cx) { out(" own %s ctx %x c%d", cnictxn[i], cx, cnictxk[i]); return; }
+    if (cx && cx == cnctx0) strcpy(hn, fn);
+    else if (!g || !rstr(rd(rd(g) + CFNAME), hn, sizeof hn)) return;
+    out(" own %s ctx %x", hn, cx);
+}
 static void cnfinal(const char *fn) {   /* countslog at EmitFunction, encoded: the final code, so a counter can be
                                          * placed in it (tools/c2count.py counts). `countscode`: every instruction
                                          * tuple's length in emission order, `l<id>` a label, `p<op>` a pragma (a
                                          * section switch); `countsjump`: each jump, its instruction number (from 0), its
                                          * branch probe's counters (PROBEINFO type 0x13: @ID + 2 x sub) and condition
-                                         * code (+LBRCC), its target label */
+                                         * code (+LBRCC), its target label, whose counter it is */
     DWORD f = rd(CURFUNCTLS ? tlsblock() + CURFUNCTLS : CURFUNC + delta), fg, t, last, pi, lab; int n = 0, w = 0;
     if (!f || !(fg = rd(f + 8)) || !rd(fg) || !rd(fg + 4)) { out("# c2force countscode %s: no tuple list\n", fn); return; }
     last = rd(rd(fg + 4) + 0x20);
@@ -4728,7 +4758,10 @@ static void cnfinal(const char *fn) {   /* countslog at EmitFunction, encoded: t
         if (rb(t + LKIND) == 0x11) {
             pi = rd(t + CPI); lab = lytarget(t);
             out("# c2force countsjump %s i%d cc %x to %x", fn, n, rb(t + LBRCC), lab);
-            if (pi && rd(pi + 4) == 0x13) out(" @%d sub %d", (int)rd(pi + 8) + 2 * rb(pi + 0x14), rb(pi + 0x14));
+            if (pi && rd(pi + 4) == 0x13) {
+                out(" @%d sub %d", (int)rd(pi + 8) + 2 * rb(pi + 0x14), rb(pi + 0x14));
+                cnowner(fn, rd(pi));
+            }
             out("\n");
         }
         n++;
@@ -4780,7 +4813,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
     if (pt == 11) {                                  /* PogoReadSimpleProbes' entry, for an inlined copy's context
                                                       * (PogoCreateCallSite): its counters, unknown until `fill`, its
                                                       * branch records; -1, so PogoReadCounts reads nothing more */
-        DWORD cx = rd(tls + cntls[CT_CTX]), g, u, lt, pb; __int64 *ca; DWORD *cw; int n; char hn[FNMAX]; CNDir *d2 = NULL;
+        DWORD cx = rd(tls + cntls[CT_CTX]), g, u, lt, pb; __int64 *ca; DWORD *cw; int n, nc = 1; char hn[FNMAX]; const char *kn = " "; CNDir *d2 = NULL;
         fljt[h] = flcopy[h];
         if (!cnlive[0] || cndb || strcmp(fn, cnlive) || !cx || cx == tls + cntls[CT_ICTX]) return;
         for (i = 0; i < ncnnode; i++) *(DWORD *)(cnnode[i] + CNNODEFL) &= ~0x2000u;   /* the tests are passed */
@@ -4804,10 +4837,14 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         }
         if ((g = rd(cx + 4)) && rstr(rd(rd(g) + CFNAME), hn, sizeof hn)) {   /* `counts HELPER ...`: its profile, as
                                                       * a real one would have it: the keys over its own counters */
-            int sv;
-            for (q = 0; q < ncndir; q++) if (!cndir[q].log && cnmine(&cndir[q], hn)) d2 = &cndir[q];
+            int sv, lg = 0;
+            kn = fnkeep(hn);
+            for (q = 0; q < ncnictx; q++) if (cnictxn[q] == kn) nc++;   /* the helper's nc-th copy in this function */
+            for (q = 0; q < ncndir; q++) if (cnmine(&cndir[q], hn)) { if (cndir[q].log) lg = 1; else d2 = &cndir[q]; }
+            if (d2 || lg) out("# c2force countscopy %s c%d ctx %x in %s\n", hn, nc, cx, fn);
             if (d2) {                               /* an L key no copy has is refused at the caller's point 4 */
-                sv = cnapply(d2, hn, g, tls, ca, n, 1);
+                sv = cnapply(d2, hn, g, tls, ca, n, 1, 0);      /* every copy's keys, then this one's over them */
+                sv += cnapply(d2, hn, g, tls, ca, n, 0, nc);
                 if (!d2->inl++) out("# c2force %d applied %s counts: inlined into %s, %d value(s) set (each inlined copy)\n",
                                     d2->n, hn, fn, sv);
             }
@@ -4815,6 +4852,9 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
                 if (cndir[q].log && cnmine(&cndir[q], hn)) {
                     out("# c2force counts %s: an inlined copy in %s\n", hn, fn);
                     cnlist(hn, g, tls, 0);
+                    out("# c2force countsset %s c%d", hn, nc);   /* what its helper's line gave this copy */
+                    for (i = 0; i < n; i++) if (ca[i] != -1) out(" @%d=%I64d", i, ca[i]);
+                    out("\n");
                     break;
                 }
         }
@@ -4822,7 +4862,8 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
                                                       * their tables, as PogoReadCounts' PogoValReadValueCounts would
                                                       * make them; without them PogoExpandValueProbes, next in
                                                       * PogoCreateCallSite, reads a table that is not there (C1001) */
-        if (ncnictx < CNMAXI) { cnictxf[ncnictx] = 0; cnictx[ncnictx++] = cx; }
+        if (ncnictx < CNMAXI) { cnictxf[ncnictx] = 0; cnictxn[ncnictx] = kn; cnictxk[ncnictx] = nc; cnictx[ncnictx++] = cx; }
+        else out("# c2force counts %s: more than %d inlined copies in %s: this one is not filled\n", kn, CNMAXI, fn);
         cninl++;
         fljt[h] = flstub[h]; r->eax = (DWORD)-1;
         return;
@@ -4837,14 +4878,29 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
                     d->k[i].line, d->k[i].nth, d->k[i].kind == 8 ? "switch" : "conditional branch");
                 d->k[i].used = 3;
             }
-        for (q = 0; d && q < ncndir; q++)            /* a helper's line: an L key none of its copies had */
+        for (q = 0; d && q < ncndir; q++)            /* a helper's line: a copy there is not, */
             for (i = 0; !cndir[q].log && cndir[q].inl && i < cndir[q].nk; i++)
-                if (cndir[q].k[i].kind == 3 && !cndir[q].k[i].used) {
+                if (cndir[q].k[i].copy && !cndir[q].k[i].used) {
+                    int m, c = 0;
+                    for (m = 0; m < ncnictx; m++) if (cnmine(&cndir[q], cnictxn[m])) c++;
+                    out("# c2force %d refused %s counts c%d: %d inlined cop(ies) in %s\n", cndir[q].n, cndir[q].func,
+                        cndir[q].k[i].copy, c, fn);
+                    cndir[q].k[i].used = 3;
+                }
+        for (q = 0; d && q < ncndir; q++)            /* and an L key none of its copies had */
+            for (i = 0; !cndir[q].log && cndir[q].inl && i < cndir[q].nk; i++)
+                if (cndir[q].k[i].kind == 3 && !cndir[q].k[i].copy && !cndir[q].k[i].used) {
                     out("# c2force %d refused %s counts L%d#%d: no conditional branch there (in its copies inlined into %s)\n",
                         cndir[q].n, cndir[q].func, cndir[q].k[i].line, cndir[q].k[i].nth, fn);
                     cndir[q].k[i].used = 3;
                 }
         if (cnnoent) { cnnoent = 0; return; }        /* refused at point 1: no entry count */
+        for (i = 0; d && i < d->nk; i++)             /* cK on the function's own line (its copies may come later) */
+            if (d->k[i].copy && !d->k[i].used) {
+                out("# c2force %d refused %s counts c%d: cK keys are for an inlined helper's copies, not the function itself\n",
+                    d->n, fn, d->k[i].copy);
+                break;
+            }
         if (d && cnicn) out("# c2force %d applied %s counts: %d inlined helper cop(ies) filled: %d counter(s), %d switch(es)\n",
                             d->n, fn, cnicn, cnicset, cnicsw);
         if (d && cnztn) out("# c2force %d applied %s counts: %d loop test(s) given an instrumented build's zero-trip counts "
@@ -4907,7 +4963,7 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         if (rd(tls + cntls[CT_FLAG]) != 2 || !ctx || !rd(ctx + 0x1c)) return;
         nid = (int)(rd(ctx + 0x24) & 0xffff);
         if (d) out("# c2force %d %s %s counts: %d value(s) over the profile's\n", d->n, "applied", fn,
-                   cnapply(d, fn, f, tls, (__int64 *)rd(ctx + 0x1c), nid, 0));
+                   cnapply(d, fn, f, tls, (__int64 *)rd(ctx + 0x1c), nid, 0, 0));
         cnlist(fn, f, tls, 1);
         return;
     }
@@ -4984,8 +5040,8 @@ static void force_counts(int h, Regs *r, DWORD *stk) {
         if ((pi = cnbranch(t)))
             ((Fc6)(cnfn[1] + delta))(ctx, rd(pi + 8) & 0xffff, rb(pi + 0x14), rd(pi + 0x10), 0, 0);
     cntotal = 0;
-    for (i = 0; i < d->nk && d->k[i].kind; i++) ;
-    set = i < d->nk ? cnapply(d, fn, f, tls, cnarr, nid, d->fill) : 0;   /* no entry: a helper's line (its own body is
+    for (i = 0; i < d->nk && (d->k[i].kind || d->k[i].copy); i++) ;
+    set = i < d->nk ? cnapply(d, fn, f, tls, cnarr, nid, d->fill, 0) : 0;   /* no entry: a helper's line (its own body is
                                                       * refused below; its keys are for its inlined copies' numbering) */
     strcpy(cnfillfn, fn);                           /* point 8: the flow graph is built then (`fill`, inlined helpers) */
     for (i = 0; i < nid; i++) if (cnarr[i] != -1) cnfl[i] = (DWORD)i + 1;   /* a record's word: its number (never 0), and */

@@ -184,7 +184,9 @@ How it maps (`--map code`, the default when the log has a `countscode` line and 
    `npad` has no tuple), and each piece's bytes are checked against the original's (base relocations and rel32
    operands masked). Not the same code: `--map approx` (below).
 2. Each conditional jump of the original (from the plan) is the listing instruction at its offset; its tuple's
-   `countsjump` names the counter (a rotated loop's guard copy reads `@a+2`, `sub 1`).
+   `countsjump` names the counter (a rotated loop's guard copy reads `@a+2`, `sub 1`). A counter that
+   belongs to an inlined helper (`own`) is not one of the function's: the jump is listed as unmapped, with the
+   helper's name (its counts go on the helper's own line, `cK` for one copy).
 3. Orientation, the original's taken arm against the counter row's taken arm: the jump goes to the label the row
    names (`lab`); else the condition codes (the row's IL code against the jump's x86 code, either signedness); else
    the row's label right after the jump (it falls there) or after a `jcc; jmp label` pair. On the sample the label and
