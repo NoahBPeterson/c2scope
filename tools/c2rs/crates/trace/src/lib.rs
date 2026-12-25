@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn splits() {
         assert_eq!(split(r#" 84 "eax x" [a [b c]] d "#), vec!["84", "\"eax x\"", "[a [b c]]", "d"]);
-        assert_eq!(split("a ] b c"), vec!["a", "] b c"]);
+        assert_eq!(split("a ] b c"), vec!["a"]);     // an unbalanced `]`: the rest is dropped, as c2trace._split does
         assert_eq!(split(""), Vec::<String>::new());
         assert_eq!(py_hex("0x_1f"), Some(31));
         assert_eq!(py_hex("1__2"), None);

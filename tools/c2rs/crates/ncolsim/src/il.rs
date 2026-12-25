@@ -189,6 +189,9 @@ fn regnames_for(build: &str) -> &'static HashSet<String> {
             return None;
         }
         let t = c2core::read_json(&p.to_string_lossy());
+        if t.get("arch").and_then(|v| v.as_str()) != Some("x64") {
+            return None; // 17.00-x86 has names of its own; ncolsim.py reads the x64 ones there too
+        }
         let m = t.get("regnames").and_then(|v| v.as_object())?;
         Some(m.values().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
     };
@@ -1124,6 +1127,8 @@ mod tests {
         std::env::set_var("C2_BUILD", "14.00");
         let r17 = regnames();
         assert_eq!(r17.len(), 363);
+        std::env::set_var("C2_BUILD", "17.00-x86");
+        assert_eq!(regnames().len(), 363);
         assert!(r17.contains("fxmm0s"));
 
         match prev {
