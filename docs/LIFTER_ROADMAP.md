@@ -368,6 +368,34 @@ volatile, 46 bytes off. As a rule (sinkstep.sink_cond: every such temp folded in
 load too and gives 0 of 79, 2 closer, 8 further: like the others it must pick *which* value to fold, so it is not
 in the lifter. That choice is the next step: predict from c2's rule which values the original left as temps.
 
+## Which compiler step costs the matches (2026-12-26)
+
+Question: if one step of c2 were undone perfectly, how many more functions would match? Measured by not doing the step: a private
+copy of cl 15.00's c2 with functions patched to return at once, the real sources compiled with it, that code lifted, the lifted C++
+compiled with the same patched c2 and compared. 160 functions under 1,500 bytes with known source, all drawn from those whose first
+answer needed a goto and missed. First answer only, no search:
+
+| Switched off | Matches of 160 |
+|---|---|
+| nothing | 1 |
+| jump cleanup (tail, cross and head merges, FgCodeMotion) | 6 |
+| that, FgEarlyTailDup and FgReturnValueMerge | 7 |
+| scheduling (`Schedule`) | 9 |
+| common subexpressions (GoptCommonSubExpression) | 5 |
+| jump cleanup and scheduling | 13 |
+| inlining (`/Ob0`) | 13 |
+| inlining, jump cleanup and scheduling together | **15** |
+
+- No late step is the main loss. With all three off, 145 of 160 still miss, so for these functions the loss is in what is left:
+  values and types as the C++ writer spells them, and the rest of the global optimizer and the register allocator.
+- A goto in the raw lift is mostly not the cause of the miss: it is there in 159 of 160 with the jump cleanup off.
+- Of 134 of those misses compared line by line (register names, stack offsets and addresses masked), 16 have no other difference, 33
+  have 1 to 3 places, 41 have 4 to 9, 44 have 10 or more. Seen in the near ones: a structure copied word by word or by a call, a
+  16-bit value written as 32-bit (`dec word` against `add word, 0xffff`), a test on a loaded byte or on memory, one constant used
+  twice, a load placed before or after a neighbour, extra or missing destructor calls.
+- Not measured: loop optimizations (the patched c2 crashed); the whole global optimizer off (no `/Og`) gave 0, but the lifter is not made for
+  such code. The 160 are misses by choice, so the table ranks steps; it is not a match rate.
+
 ## Which c2 functions to decompile first (2026-12-15)
 
 The user's order: c2.dll functions are chosen by the lifter misses they explain, not evenly. Measured with
