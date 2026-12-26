@@ -547,6 +547,20 @@ unsigned**, then the lexical index); the costs after a cycle; the height step an
 tie`, ...) must fail, and do. Not proved, only tested: which edges break, what breaking does to the graph
 (`SchmdDepIsBreakable`, `SchmdBreakDep`), and the DAG itself (`DagBuildGraph`).
 
+**schedwant runs the same machine** (since 2026-12-25; before, a loop of its own that took as breakable only the edges
+that broke in the trace, and did not make marking's graph edits). A perturbed DAG gets what DagBuildGraph would add: a node
+left without a predecessor (successor) is tied to the closest earlier (next) control point. Checked **[M]**:
+
+| schedwant's replay | before | now |
+|---|---|---|
+| the traced DAG gives the traced order and priorities: tests/data, the six P6 builds | 4,847 of 4,952 regions | 4,952 |
+| the same, 120 files of lifted game functions, 15.00 | 3,048 of 3,137 | 3,137 |
+| a region given the DAG of another one with the same instructions issues in that one's order (12.00.8966, 13.10.3077, 14.00, 15.00) | 151 of 156 | 155 |
+
+The one miss is an added x87 edge that is breakable in the other region, which the first region's marks cannot say; no
+perturbation adds such an edge. The break kinds are the traced ones: a perturbation that would change whether an edge is
+breakable is not modelled. (13.00.9044's Pentium replay is unchanged: 638 of 639 regions.)
+
 ## Unknown / not covered
 
 - **The aliasing rule behind rule 4 (when a load may cross a store), read in the code. [C code; probes where
@@ -605,7 +619,8 @@ tools/c2rs/target/release/c2scope is built (tools/c2rs/README.md), `C2SCOPE_PY=1
   **`c2sched.py --log LOG --func F`** reads a kept `c2trace.log` (a `--keep DIR` run, effectmine's `sched/` dirs)
   instead of compiling.
 - schedwant.analyse() (the perturbations: unalias, alias, cut, ns±1, pairs at `--depth 2`) writes the region to
-  `c2scope sched want -`: Region.replay (heights, priorities, then the P6 / P5 replay or the priority shortcut) runs
+  `c2scope sched want -`: Region.replay (heights, priorities, then c2sched.rs's P6 state machine, the P5 replay or the
+  priority shortcut) runs
   once per perturbation in Rust, on threads. The regions, the wanted order and the listing match stay Python; regions
   under 8 nodes stay Python too (fewer replays than a process start costs).
 

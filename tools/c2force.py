@@ -3483,8 +3483,8 @@ def dag_preds(reg):
     the DLL's ready test is c2's, every predecessor issued or only breakable ones left). An x87 node (unit 2) also
     waits on every x87 node of lower lex: the DLL's x87-order rule (c2 issues x87 instructions in IL order)."""
     N, pred = reg.N, {}
-    for a, b, lat, typ in reg.edges:
-        if a in N and b in N and a != b and (a, b) not in reg.brk:
+    for a, b in reg.holds():
+        if a in N and b in N and a != b:
             pred.setdefault(N[b]["lex"], set()).add(N[a]["lex"])
     x87 = sorted(n["lex"] for n in N.values() if isinstance(n.get("unit"), int) and n["unit"] & 0xff == 2)
     for q, x in enumerate(x87):

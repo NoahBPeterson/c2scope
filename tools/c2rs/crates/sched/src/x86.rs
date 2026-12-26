@@ -1,11 +1,12 @@
 //! schedwant.Region.replay: the x86 list scheduler (sched.md rules 5-8) driven by a DAG: heights, static priorities
-//! with the build's _SchmdHWT row, then the P6 unit / busy model (SchSelectInstrs), the 13.00.9044 Pentium model
+//! with the build's _SchmdHWT row, then c2sched.rs's P6 state machine, the 13.00.9044 Pentium model
 //! (pairing, AGI, fdiv, x87 after fxch) or, when a node lacks its unit / op, the priority shortcut.
 //!
 //! Nodes are numbered by their position in the Python dict (`keys`). The ready list of a cycle is the nodes whose
 //! non-breakable predecessors have all issued, in (priority desc, lex asc) order with ties in dict order (Python's
 //! stable sort of the dict's order): that order is fixed for one replay, so it is sorted once and filtered.
 
+use crate::c2sched::{self, CONTROL, K_CONTROL};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
@@ -37,7 +38,8 @@ pub struct Region {
     /// OpSchedInfo rows (latency, cost, unit) of the ops in the region; a missing op is (0, 0, 0x300)
     pub cost: HashMap<i64, (i64, i64, i64)>,
     pub hwt: Vec<i64>,
-    pub delay_cmp: Vec<i64>,
+    /// c2sched's parameters (costs by opcode, delay_cmp) for the P6 state machine
+    pub params: c2sched::Params,
 }
 
 fn sh(x: i64, n: i64) -> i64 {
@@ -69,9 +71,57 @@ impl Region {
         sh(fl >> 1 & 1, w[0]) + sh(ht, w[1]) + sh(ns, w[2]) + sh(fl & 1, w[3]) + sh(fl >> 2 & 1, w[5])
     }
 
+    /// schedwant.Region.connected: the edges DagBuildGraph adds for a node left without a predecessor / successor
+    fn connected(&self, edges: &[Edge]) -> Vec<Edge> {
+        let gone = |f: fn(&Edge) -> i64| -> HashSet<i64> {
+            let now: HashSet<i64> = edges.iter().map(f).collect();
+            self.edges.iter().map(f).filter(|t| !now.contains(t)).collect()
+        };
+        let (from, to) = (gone(|e| e.0), gone(|e| e.1));
+        let mut out = edges.to_vec();
+        if from.is_empty() && to.is_empty() {
+            return out;
+        }
+        let mut order = self.keys.clone();
+        order.sort_by_key(|t| self.n[t].lex);
+        let cps: Vec<i64> = order.iter().cloned().filter(|t| self.n[t].fl & CONTROL != 0).collect();
+        for t in order.iter().filter(|t| to.contains(t)) {
+            if let Some(&cp) = cps.iter().rev().find(|c| self.n[c].lex < self.n[t].lex) {
+                out.push((cp, *t, 0, K_CONTROL));
+            }
+        }
+        let lead: HashSet<i64> = out.iter().map(|e| e.0).collect();
+        for t in order.iter().filter(|t| from.contains(t) && !lead.contains(t)) {
+            let cp = cps.iter().cloned().find(|c| self.n[c].lex > self.n[t].lex).unwrap_or(0);
+            out.push((*t, cp, 0, K_CONTROL));
+        }
+        out
+    }
+
+    /// schedwant.Region.dag: the region c2sched's Dag and P6 take
+    fn dag(&self, edges: &[Edge]) -> c2sched::Region {
+        let mark: HashMap<(i64, i64), i64> = self.ekind.iter().cloned().collect();
+        c2sched::Region {
+            keys: self.keys.clone(),
+            nodes: self.n.iter().map(|(&t, n)| (t, c2sched::N { prio: n.prio, ht: n.ht, lex: n.lex, ns: n.ns, fl: n.fl,
+                                                               unit: n.unit, op: n.op, x: n.x.clone(), ..Default::default() })).collect(),
+            edges: edges.iter().map(|&(a, b, lat, ty)| (a, b, lat, ty, 0, *mark.get(&(a, b)).unwrap_or(&0))).collect(),
+            marked: true,
+            ..Default::default()
+        }
+    }
+
     /// Region.replay(edges, nsd) -> (order, prio)
     pub fn replay(&self, edges: &[Edge], nsd: &HashMap<i64, i64>) -> Result<(Vec<i64>, HashMap<i64, i64>), Fail> {
         let k = self.keys.len();
+        let p6 = self.cycles && !self.p5;
+        let joined;
+        let edges = if p6 {
+            joined = self.connected(edges);
+            &joined[..]
+        } else {
+            edges
+        };
         let idx: HashMap<i64, usize> = self.keys.iter().enumerate().map(|(i, &t)| (t, i)).collect();
         let nodes: Vec<&Node> = self.keys.iter().map(|t| &self.n[t]).collect();
         // succ (every edge from a node: heights and successor counts) and pred (both ends nodes, not breakable)
@@ -115,6 +165,22 @@ impl Region {
             ht[t] = Some(v);
             Ok(v)
         }
+        if p6 {
+            let mut hts = HashMap::new();
+            for i in 0..k {
+                hts.insert(self.keys[i], h(i, &nodes, &succ, &mut ht, 0)?);
+            }
+            let ns0 = c2sched::nsucc(&self.dag(&self.edges));
+            let prio: std::cell::RefCell<HashMap<i64, i64>> = Default::default();
+            let order = c2sched::replay_p6(&mut self.dag(edges), &self.params, &|t, ns| {
+                let x = &self.n[&t];
+                let p0 = self.prio(x.ht, ns0[&t], x.fl);
+                let p = self.prio(hts[&t], ns + nsd.get(&t).cloned().unwrap_or(0), x.fl) + (x.prio - p0).max(0);
+                prio.borrow_mut().insert(t, p);
+                p
+            });
+            return Ok((order, prio.into_inner()));
+        }
         let mut prio_v = vec![0i64; k];
         let mut prio: HashMap<i64, i64> = HashMap::new();
         for i in 0..k {
@@ -139,10 +205,8 @@ impl Region {
         };
         let order = if !self.cycles {
             rp.shortcut()
-        } else if self.p5 {
-            rp.simulate_p5(&idx)?
         } else {
-            rp.simulate(&idx)
+            rp.simulate_p5(&idx)?
         };
         Ok((order.into_iter().map(|i| self.keys[i]).collect(), prio))
     }
@@ -171,62 +235,6 @@ impl<'a> Rp<'a> {
 
     fn est_of(&self, x: usize, issued: &[Option<i64>]) -> Option<i64> {
         self.lat_in[x].iter().filter_map(|&(a, lat)| issued[a].map(|c| c + lat)).max()
-    }
-
-    /// SchSelectInstrs (13.10.3077 107b529d, 13.00.9466 1075fdc1): a successor's est counts from the issue cycle plus
-    /// the issuing unit's busy counter at the cycle's start, so `eff` holds cyc + max(busy, 0); the issued ops' costs
-    /// are added after the cycle's picks (SchSchedGraph), as schedwant.Region._simulate does.
-    fn simulate(&self, idx: &HashMap<i64, usize>) -> Vec<usize> {
-        let k = self.nodes.len();
-        let mut issued: Vec<Option<i64>> = vec![None; k];
-        let mut eff: Vec<Option<i64>> = vec![None; k];
-        let mut out = vec![];
-        let mut busy = [0i64; 4];
-        let mut cyc = 0i64;
-        let dl = Delay::new(self, idx);
-        while out.len() < k && cyc < 100000 {
-            let mut used = [false; 4];
-            let mut picked: Vec<(usize, i64)> = vec![];
-            for _slot in 0..3 {
-                let mut pick = None;
-                for x in self.ready(&issued) {
-                    let mut u = self.nodes[x].unit & 0xff;
-                    let ok;
-                    if u >= 4 {
-                        ok = busy.iter().all(|&b| b < 3);
-                        u = 0;
-                    } else {
-                        ok = !(used[u as usize] || busy[u as usize] >= 3);
-                    }
-                    if !ok {
-                        continue;
-                    }
-                    let est = self.est_of(x, &eff).unwrap_or(self.nodes[x].est);
-                    if est <= cyc + busy[u as usize].max(0) && !dl.delayed(x, &issued) {
-                        pick = Some((x, u));
-                        break;
-                    }
-                }
-                let (x, u) = match pick {
-                    Some(p) => p,
-                    None => break,
-                };
-                issued[x] = Some(cyc);
-                eff[x] = Some(cyc + busy[u as usize].max(0));
-                out.push(x);
-                used[u as usize] = true;
-                picked.push((x, u));
-            }
-            for &(x, u) in &picked {
-                // the costs land after the cycle's picks (SchSchedGraph)
-                busy[u as usize] = busy[u as usize].max(0) + self.cost1[x];
-            }
-            cyc += 1;
-            for b in busy.iter_mut() {
-                *b -= 1;
-            }
-        }
-        out
     }
 
     fn p5_pairable(&self, f: usize, s: usize) -> Result<bool, Fail> {
@@ -351,59 +359,5 @@ impl<'a> Rp<'a> {
             fdiv -= 1;
         }
         Ok(out)
-    }
-}
-
-/// Region._delayed (cl 15.00, sched_delay_cmp) over the region's own edges (not the perturbed ones): for a cmp /
-/// test x whose one successor j is a jcc, the predecessors of j (one entry per edge) that x waits on.
-struct Delay {
-    /// per node: None (never delayed) or Some(the node sources of j's in-edges, one per edge)
-    cand: Vec<Option<Vec<usize>>>,
-}
-
-impl Delay {
-    fn new(rp: &Rp, idx: &HashMap<i64, usize>) -> Delay {
-        let r = rp.r;
-        let d = &r.delay_cmp;
-        let k = rp.nodes.len();
-        let mut cand = vec![None; k];
-        if d.len() < 3 {
-            return Delay { cand };
-        }
-        for x in 0..k {
-            let nx = rp.nodes[x];
-            if !(nx.op == d[0] || nx.op == d[1]) {
-                continue;
-            }
-            let t = r.keys[x];
-            let succ: HashSet<i64> = r.edges.iter().filter(|e| e.0 == t).map(|e| e.1).collect();
-            if succ.len() != 1 {
-                continue;
-            }
-            let j = *succ.iter().next().unwrap();
-            let jn = match r.n.get(&j) {
-                Some(n) if n.op == d[2] => n,
-                _ => continue,
-            };
-            if let (Some(xx), Some(jx)) = (&nx.x, &jn.x) {
-                if !xx.is_empty() && !jx.is_empty() {
-                    if !(xx[1] & 0xff == 1 || xx[2] & 0xff == 1) {
-                        continue;
-                    }
-                    if nx.op == d[0] && ![1, 2, 7, 8, 9, 10].contains(&(jx[0] >> 16 & 0x1f)) {
-                        continue;
-                    }
-                }
-            }
-            cand[x] = Some(r.edges.iter().filter(|e| e.1 == j).filter_map(|e| idx.get(&e.0).cloned()).collect());
-        }
-        Delay { cand }
-    }
-
-    fn delayed(&self, x: usize, issued: &[Option<i64>]) -> bool {
-        match &self.cand[x] {
-            None => false,
-            Some(ps) => ps.iter().filter(|&&a| issued[a].is_none()).count() != 1,
-        }
     }
 }

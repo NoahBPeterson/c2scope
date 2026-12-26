@@ -155,10 +155,16 @@ pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
                 op: g("op"), x: nd.get("x").filter(|v| v.is_array()).map(|v| ints(Some(v))),
             });
         }
-        let cost = req["cost"].as_array().cloned().unwrap_or_default().iter().map(|r| {
+        let cost: HashMap<i64, (i64, i64, i64)> = req["cost"].as_array().cloned().unwrap_or_default().iter().map(|r| {
             let v = ints(Some(r));
             (v[0], (v[1], v[2], v[3]))
         }).collect();
+        let mut rows = vec![(0, 0, 0x300); cost.keys().max().map(|&m| m as usize + 1).unwrap_or(0)];
+        for (&op, &r) in &cost {
+            rows[op as usize] = r;
+        }
+        let mut params = crate::c2sched::Params::from_value(req);
+        params.cost = rows;
         reg = Reg::X86(Region {
             keys: keys.clone(),
             n,
@@ -177,7 +183,7 @@ pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
             cycles: req["cycles"].as_bool().unwrap_or(true),
             cost,
             hwt: ints(req.get("hwt")),
-            delay_cmp: ints(req.get("delay_cmp")),
+            params,
         });
     }
     let inn: HashSet<i64> = keys.iter().cloned().collect();

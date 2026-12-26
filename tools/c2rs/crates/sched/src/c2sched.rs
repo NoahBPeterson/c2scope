@@ -666,8 +666,8 @@ fn simulate_region_p5(fname: &str, k: usize, r: &Region, verbose: bool, p: &Para
 }
 
 const ISSUE_RATE: usize = 3;
-const CONTROL: i64 = 0x20;
-const K_CONTROL: i64 = 0x80000;
+pub const CONTROL: i64 = 0x20;
+pub const K_CONTROL: i64 = 0x80000;
 
 /// One DAG edge: from, to, latency, kind bits, break kind; `on` until it is broken.
 #[derive(Clone)]
@@ -787,8 +787,7 @@ struct P6<'a> {
 }
 
 impl<'a> P6<'a> {
-    fn new(r: &'a Region, p: &'a Params) -> P6<'a> {
-        let d = Dag::new(r);
+    fn new(r: &'a Region, p: &'a Params, d: Dag) -> P6<'a> {
         let (mut np, mut nc) = (HashMap::new(), HashMap::new());
         for &t in d.order.iter().chain(std::iter::once(&0)) {
             let es = d.preds_of(t);
@@ -895,11 +894,38 @@ impl<'a> P6<'a> {
     }
 }
 
+/// schedwant.Region.replay's P6 part: `r` is the region with a perturbed (connected) edge list and the break kinds as marks;
+/// `static_prio(node, successors at the priority computation)` gives each priority. -> the issue order
+pub fn replay_p6(r: &mut Region, p: &Params, static_prio: &dyn Fn(i64, i64) -> i64) -> Vec<i64> {
+    let d = Dag::new(r);
+    for (t, n) in r.nodes.iter_mut() {
+        n.prio = static_prio(*t, d.nsucc.get(t).cloned().unwrap_or(0));
+    }
+    let k = r.nodes.len();
+    let mut m = P6::new(r, p, d);
+    let mut out = vec![];
+    while out.len() < k && m.cyc < 100000 {
+        match m.pick() {
+            Some(t) => {
+                m.issue(t);
+                out.push(t);
+            }
+            None => m.next_cycle(),
+        }
+    }
+    out
+}
+
+/// The successor counts when the priorities are computed (c2sched.dag_state's third part)
+pub fn nsucc(r: &Region) -> HashMap<i64, i64> {
+    Dag::new(r).nsucc
+}
+
 /// c2sched._simulate_region_p6 -> (matches, picks, cycles that end as modelled, cycles)
 fn simulate_region_p6(fname: &str, k: usize, r: &Region, verbose: bool, p: &Params, out: &mut String) -> Result<[i64; 4], Fail> {
     let (mut n, mut bad, mut nend, mut badend) = (0i64, 0i64, 0i64, 0i64);
     let nn = &r.nodes;
-    let mut m = P6::new(r, p);
+    let mut m = P6::new(r, p, Dag::new(r));
     let says = |best: Option<i64>| match best {
         Some(b) => format!("lex {} (prio {})", nn[&b].lex, pyhex(nn[&b].prio)),
         None => "nothing".into(),

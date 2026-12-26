@@ -3737,6 +3737,32 @@ def schedwant_break_tests():
 schedwant_break_tests()
 
 
+def schedwant_exact_tests():
+    """schedwant's replay is the scheduler c2sched.py --verify checks (P6): on every region of these units it gives the
+    traced order and priorities, and the Rust engine prints what the Python code does for made-up wanted orders."""
+    if lacking("schedwant"):
+        skip("schedwant: exact replay, Python = Rust", lacking("schedwant"))
+        return
+    d = tempfile.mkdtemp()
+    for f in ("schedbreak.cpp", "bdiff.c", "schedtsc.c", "x87stack.cpp"):
+        subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched.py"), os.path.join(HERE, "tests", "data", f),
+                        "--func", "", "--verify", "--keep", os.path.join(d, f), "--", "/TP", "/O2"], capture_output=True, cwd=HERE)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "sched_rs_diff.py"), "--logs", d, "--smoke", "-v"],
+                       capture_output=True, text=True, cwd=HERE)
+    if VERBOSE or r.returncode:
+        print((r.stdout + r.stderr)[-3000:])
+    m = re.search(r"^  replay +(\d+)/(\d+) ", r.stdout, re.M)
+    check("schedwant: the replay gives every traced region's order and priorities (4 units)",
+          bool(m) and int(m[2]) > 10 and m[1] == m[2], True)
+    if os.path.exists(os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope")):
+        m = re.search(r"^  x86 want +(\d+)/(\d+) ", r.stdout, re.M)
+        check("schedwant: the Rust engine prints what the Python code does (P6 and Pentium replays)",
+              bool(m) and int(m[2]) > 10 and m[1] == m[2], True)
+
+
+schedwant_exact_tests()
+
+
 def framefields_tests():
     d = os.path.join(HERE, "tests", "data", "framefields")
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "framefields.py"), os.path.join(d, "a.cpp"),

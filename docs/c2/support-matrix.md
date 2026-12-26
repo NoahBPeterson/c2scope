@@ -139,3 +139,5 @@ has no table: every tool was written for it first.
 - 2026-12-25: `c2sched --verify` replays every P6 build from the DAG alone (12.00.8966 /G6, 13.00.9466, 13.10, 14.00, 15.00): no miss
   in tests/data (about 7,000 picks a build) and 227,678 of lifted game code; 15.00's scheduler cost table corrected (510335f0); the pick proved
   against 15.00's machine code (`tools/regsm/schedpick.py`).
+- 2026-12-25: `schedwant` replays with the state machine `c2sched --verify` checks (P6 builds; before, 105 of 4,952 regions
+  started from an order or priority that was not the traced one); tested on 12.00.8966, 13.00.9044 and 13.00.9466 too.

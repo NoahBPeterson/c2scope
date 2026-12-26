@@ -26,9 +26,9 @@ the other way. For each scheduled region whose issue order differs from the orig
      relocated words checked, no data dependence turned round). Anything uncertain is an abstention, printed with
      its reason (`-- region K: abstained: ...`); the original must have our word count;
   2. replays the scheduler with sched.md rules 5-8 (height = 1 + max(successor height + edge latency), priority =
-     (height + successors) << 10 | reads memory << 15 | sets the branch flags << 23, then cycle by cycle the
-     unit / busy / earliest-cycle selection c2sched.simulate_p6 checks; a breakable dependence, read off the trace,
-     does not hold its consumer back). The traced order is replayed first as a check;
+     (height + successors) << 10 | reads memory << 15 | sets the branch flags << 23, then the scheduler state machine
+     c2sched.py --verify checks, c2sched.P6; a breakable dependence does not hold its consumer back, whether it broke
+     in this compile or not). The traced order is replayed first as a check;
   3. tries DAG perturbations and replays each one, keeping those that give the wanted order (or more of its
      prefix than the traced DAG does):
        unalias:X        X loses every memory edge (types 0x20/0x40/0x80): X reads/writes a symbol nothing else in the region
@@ -165,30 +165,6 @@ def _prio(ht, ns, fl, hwt=None):
     return _sh(fl >> 1 & 1, w[0]) + _sh(ht, w[1]) + _sh(ns, w[2]) + _sh(fl & 1, w[3]) + _sh(fl >> 2 & 1, w[5])
 
 
-def breakable_edges(r, N):
-    """{(producer, consumer)}: the traced true edges that did not hold their consumer back (sched.md rule 8:
-    SchmdDepIsBreakable / SchmdBreakDep). A node enters the ready list when only breakable predecessors are left; its
-    predecessor count at SchAddToReadyList (`np`) is then above 0, and those predecessors are the ones not issued
-    before the consumer's cycle. The trace carries no break kind on these builds' edges (13.10's edge +0x16 is 0 on
-    Mount & Blade 0x4ea030, whose `mov eax,[esi]` issues before the `lea esi,[ecx+edx*8+4]` that feeds it), so an
-    edge that could break but did not is not seen; a replay does not need it."""
-    icyc = {}
-    for c, ts in r["issue"]:
-        for t in ts:
-            icyc.setdefault(t, c)
-    preds = {}
-    for a, b, lat, typ, plat, eb in r["edges"]:
-        if a in N and b in N:
-            preds.setdefault(b, set()).add(a)
-    out = set()
-    for t, n in N.items():
-        if n.get("np", 0) <= 0:
-            continue
-        late = sorted((p for p in preds.get(t, ()) if icyc.get(p, 1 << 30) >= n["rdy"]), key=lambda p: -icyc.get(p, 1 << 30))
-        out.update((p, t) for p in late[:n["np"]])
-    return out
-
-
 class Region:
     def __init__(self, r, txt):
         self.N = {t: dict(n) for t, n in r["nodes"].items() if t}
@@ -202,11 +178,13 @@ class Region:
         self.p5_paren = c2sched.P5_PAREN
         self.p5_opmax = c2sched.P5_OPMAX
         self.ekind = {(a, b): eb & 0x1f for a, b, lat, typ, plat, eb in r["edges"]}
-        self.brk = breakable_edges(r, self.N)
-        if self.p5:
-            # 13.00.9044 carries the marked break kind (c2sched hook 6): every breakable edge (kind != 0) is
-            # non-gating, not just the ones that broke in this trace; the address edges (kind >= 0x10) drive AGI
-            self.brk = {(a, b) for (a, b), ty in self.ekind.items() if ty and a in self.N and b in self.N}
+        if not r.get("marked"):         # a log without the marks (c2sched hook 6): the edges this trace broke
+            at = {t: k for k, t in enumerate(self.order)}
+            self.ekind = {(a, b): int(a in at and b in at and at[b] < at[a]) for a, b in self.ekind}
+        # every breakable edge (kind != 0; sched.md rule 8) does not hold its consumer back, not just the ones that broke
+        # in this trace; the address edges (kind >= 0x10, the Pentium model) drive AGI
+        self.brk = {(a, b) for (a, b), ty in self.ekind.items() if ty and a in self.N and b in self.N}
+        self.ns0 = None                 # the successor counts of the unperturbed DAG when the priorities are computed
         # the cycle model needs every node's unit and op (13.00.9044 replays its P5 pairing / AGI model too)
         self.cycles = all("unit" in n and "op" in n for n in self.N.values())
         # Xbox 360: the traced issue rate per cycle (8153 stalls by setting it to 0); a replay of another DAG keeps it
@@ -233,8 +211,16 @@ class Region:
         return r2
 
     def replay(self, edges, nsd=None):
-        """Issue order under rules 5-7 for this edge list (nsd: extra successor counts)."""
+        """Issue order under rules 5-8 for this edge list (nsd: extra successor counts). The P6 builds run c2sched's
+        scheduler state machine (dag_state, P6) on it."""
         N = self.N
+        p6 = self.cycles and not self.p5 and not XENON
+        if p6:
+            edges = self.connected(edges)
+            r = self.dag(edges)
+            nsucc = c2sched.dag_state(r)[2]
+            if self.ns0 is None:
+                self.ns0 = c2sched.dag_state(self.dag(self.edges))[2]
         succ, pred = {}, {}
         for a, b, lat, typ in edges:
             succ.setdefault(a, []).append((b, lat))
@@ -251,21 +237,21 @@ class Region:
             return ht[t]
         prio = {}
         for t, n in N.items():
-            ns = len(succ.get(t, ())) + (nsd or {}).get(t, 0)
+            ns = (nsucc[t] if p6 else len(succ.get(t, ()))) + (nsd or {}).get(t, 0)
             # the static priority's bit the rule does not give (an x87 store's +1, HWT[6]) is kept from the trace
-            p0 = _prio(n["ht"], n["ns"], n["fl"], self.hwt)
+            p0 = _prio(n["ht"], self.ns0[t] if p6 else n["ns"], n["fl"], self.hwt)
             prio[t] = _prio(h(t), ns, n["fl"], self.hwt) + (n["prio"] - p0 if n["prio"] >= p0 else 0)
         if not self.cycles:
             return self._shortcut(pred, prio), prio
+        if p6:
+            return self._simulate(r, prio), prio
         lat_in = {}
         for a, b, lat, typ in edges:
             if a in N and b in N:
                 lat_in.setdefault(b, []).append((a, lat))
         if self.p5:
             return self._simulate_p5(pred, lat_in, prio), prio
-        if XENON:
-            return self._simulate_xenon(pred, lat_in, prio), prio
-        return self._simulate(pred, lat_in, prio), prio
+        return self._simulate_xenon(pred, lat_in, prio), prio
 
     def _simulate_xenon(self, pred, lat_in, prio):
         """The Xbox 360 replay (c2sched.Xenon, the model c2sched.simulate_xenon checks pick by pick): each cycle the
@@ -331,52 +317,49 @@ class Region:
             done.add(t)
         return out
 
-    def _simulate(self, pred, lat_in, prio):
-        """SchSchedGraph / SchSelectInstrs cycle by cycle with the unit model c2sched.simulate_p6 checks against the
-        trace (sched.md rule 7): each cycle walk the ready list (priority descending, lex ascending) and issue the
-        first node whose unit is free (busy < 3, one node per unit and cycle; unit >= 4 = any, counted on unit 0) and
-        whose earliest cycle (the latest of its issued predecessors' cycle + busy + edge latency, below; a node with
-        none: its traced est) is <= cycle + busy; then walk again, up to 3 issues. An issue adds the op's cost to the unit's busy
-        counter; every cycle subtracts 1. Latency and units matter where integer and x87 code interleave (Mount &
-        Blade 0x4dc350) and after imul / idiv, which the shortcut ignores. A successor's est counts from the issue
-        cycle plus the issuing unit's busy counter at the cycle's start (SchSelectInstrs: est = cyc + max(busy, 0) +
-        edge latency; 13.10.3077 107b529d, 13.00.9466 1075fdc1), and the costs of a cycle's issues land after its
-        picks (SchSchedGraph adds them once SchSelectInstrs returns), so an imul (unit "any", counted on unit 0) can
-        follow an integer op in the same cycle only if its est allows it without that op's cost (port-1300-9466.md
-        5: 13.10.3077 kept traces 9580 of 9694 regions replayed exactly, 9395 before)."""
+    def connected(self, edges):
+        """The edge list with what DagBuildGraph adds: a node a perturbation left without a predecessor is ordered after
+        the closest earlier control point (DagMakeControlDep; none: the entry, no edge), one left without a successor
+        before the next control point (DagMakeControlPoint; the exit is 0)."""
         N = self.N
-        issued, eff, out, busy, cyc = {}, {}, [], [0, 0, 0, 0], 0
-        while len(out) < len(N) and cyc < 100000:
-            used, picked = set(), []
-            for _slot in range(3):
-                ready = sorted((t for t in N if t not in issued and pred.get(t, set()) <= issued.keys()),
-                               key=lambda x: (-prio[x], N[x]["lex"]))
-                pick = None
-                for x in ready:
-                    u = N[x]["unit"] & 0xff
-                    if u >= 4:
-                        u = 0 if all(b < 3 for b in busy) else None
-                    elif u in used or busy[u] >= 3:
-                        u = None
-                    if u is None:
-                        continue
-                    ps = [eff[a] + lat for a, lat in lat_in.get(x, ()) if a in issued]
-                    est = max(ps) if ps else N[x]["est"]
-                    if est <= cyc + max(busy[u], 0) and not self._delayed(x, pred, issued):
-                        pick = (x, u)
-                        break
-                if pick is None:
-                    break
-                x, u = pick
-                issued[x] = cyc
-                eff[x] = cyc + max(busy[u], 0)
-                out.append(x)
-                used.add(u)
-                picked.append((x, u))
-            for x, u in picked:            # the costs land after the cycle's picks (SchSchedGraph)
-                busy[u] = max(busy[u], 0) + c2sched.op_cost(N[x]["op"])[1]
-            cyc += 1
-            busy = [b - 1 for b in busy]
+        had = [{e[k] for e in self.edges} - {e[k] for e in edges} for k in (0, 1)]
+        if not (had[0] or had[1]):
+            return edges
+        order = sorted(N, key=lambda t: N[t]["lex"])
+        cps = [t for t in order if N[t]["fl"] & c2sched.CONTROL]
+        out = list(edges)
+        for t in order:
+            if t in had[1]:
+                cp = next((c for c in reversed(cps) if N[c]["lex"] < N[t]["lex"]), None)
+                if cp is not None:
+                    out.append((cp, t, 0, c2sched.K_CONTROL))
+        lead = {e[0] for e in out}
+        for t in order:
+            if t in had[0] and t not in lead:
+                out.append((t, next((c for c in cps if N[c]["lex"] > N[t]["lex"]), 0), 0, c2sched.K_CONTROL))
+        return out
+
+    def dag(self, edges):
+        """The region c2sched.dag_state / c2sched.P6 take, for this edge list."""
+        return dict(nodes=self.N, marked=True, edges=[(a, b, lat, typ, 0, self.ekind.get((a, b), 0)) for a, b, lat, typ in edges])
+
+    def holds(self):
+        """{(producer, consumer)}: the edges that hold the consumer back, those marking a break adds included (the
+        consumer inherits the producer's own predecessors: sched.md rule 8)."""
+        if self.p5 or XENON:
+            return {(a, b) for a, b, _l, _t in self.edges if a in self.N and b in self.N and (a, b) not in self.brk}
+        return {(a, e[1]) for a, es in c2sched.dag_state(self.dag(self.edges))[0].items() for e in es if e[1] and not e[4]}
+
+    def _simulate(self, r, prio):
+        """The state machine c2sched.py --verify checks pick by pick, left alone on this DAG."""
+        m, out = c2sched.P6(r, prio), []
+        while len(out) < len(self.N) and m.cyc < 100000:
+            t = m.pick()
+            if t is None:
+                m.next_cycle()
+            else:
+                m.issue(t)
+                out.append(t)
         return out
 
     def _simulate_p5(self, pred, lat_in, prio):
@@ -455,26 +438,6 @@ class Region:
             busy = [b - 1 for b in busy]
             fdiv -= 1
         return out
-
-    def _delayed(self, x, pred, issued):
-        """cl 15.00 (table key sched_delay_cmp): SchmdShouldDelayCmp keeps a cmp/test whose one successor is a jcc
-        back while that jcc has another unissued predecessor (c2sched.simulate_p6)."""
-        dly = DELAY_CMP
-        N = self.N
-        if not dly or N[x]["op"] not in dly[:2]:
-            return False
-        succ = {b for a, b, _l, _t in self.edges if a == x}
-        if len(succ) != 1:
-            return False
-        j = next(iter(succ))
-        if j not in N or N[j]["op"] != dly[2]:
-            return False
-        xx, jx = N[x].get("x"), N[j].get("x")
-        if xx and jx and not (xx[1] & 0xff == 1 or xx[2] & 0xff == 1):
-            return False
-        if xx and jx and N[x]["op"] == dly[0] and (jx[0] >> 16 & 0x1f) not in (1, 2, 7, 8, 9, 10):
-            return False
-        return len([p for a, p, _l, _t in self.edges if p == j and a in N and a not in issued]) != 1
 
 
 def anchor_map(ours, orig, text=False):
