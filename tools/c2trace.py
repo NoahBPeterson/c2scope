@@ -6345,18 +6345,21 @@ static void fd_dump(DWORD first) {
     for (i = 0; i < fd_nsym; i++) {                    /* the symbol table: kind byte, key, name */
         char c[80]; DWORD s = fd_sym[i];
         out("# F Y h%d %x %x ", i, rb(s + SKIND), rd(s + SNUM));
-        if (rd(s + SNAME) && rstr(rd(rd(s + SNAME) + SNSTR), c, sizeof c)) out("%s", c);
-        else if (rd(s + 4) > 0x10000 && rstr(rd(s + 4), c, sizeof c) && (c[0] == '_' || c[0] == '?' || c[0] == '@' || isalpha((BYTE)c[0]))) out("%s", c);
+        /* a function's symbol: +0 is the next symbol, +4 its own name (read first: +0's name would be the neighbour's) */
+        if (!(rb(s + 4) & 3) && rd(s + 4) > 0x10000 && rstr(rd(s + 4), c, sizeof c) &&
+            (c[0] == '_' || c[0] == '?' || c[0] == '@' || isalpha((BYTE)c[0]))) out("%s", c);
+        else if (rd(s + SNAME) && rstr(rd(rd(s + SNAME) + SNSTR), c, sizeof c)) out("%s", c);
         else out("-");
         {   DWORD r0 = rd(s + 8);                         /* an alias's root symbol (equivalence), when another */
             if (r0 && r0 != s && !fd_inimg(r0) && rd(r0 + SNAME) && rstr(rd(rd(r0 + SNAME) + SNSTR), c, sizeof c))
                 out(" root=%s off=%x", c, rd(s + 0x24) - rd(r0 + 0x24));
-            else if (getenv("C2FEED_SYMDBG") && rb(s + SKIND) == 3 && (out(" W"), 1) && fd_symwords(s))
+            else if (getenv("C2FEED_SYMDBG") && (rb(s + SKIND) == 3 || rb(s + SKIND) == 4 && rd(s + SNUM)) && (out(" W"), 1) && fd_symwords(s))
                 ;
             else if (getenv("C2FEED_SYMDBG") && rb(s + SKIND) == 3)
                 out(" r8=%d o24=%x s20=%x w14=%x w18=%x w1c=%x w28=%x", r0 == s ? -2 : fd_symid(r0, 0), rd(s + 0x24), rd(s + 0x20),
                     rd(s + 0x14) ? 1 : 0, rd(s + 0x18), rd(s + 0x1c), rd(s + 0x28));
         }
+        if ((rb(s + SKIND) == 4 || rb(s + SKIND) == 5) && rd(s + SNUM)) out(" ty=%x", rd(s + 0x10) & 0xffff);   /* a variable's type: its size with it */
         out("\n");
         if (rb(s + SKIND) == 3) out("# F D h%d %d\n", i, rd(s + 0x14) ? fd_oldidx(rd(s + 0x14)) : -1);   /* a temp's def */
     }
@@ -7606,7 +7609,7 @@ static void install(BYTE *base) {
  * c2 VA, registers, the trace's seq) and lets c2's handlers run as before; DllMain's detach writes them, before
  * `# end seq`, as `# exception CODE at c2 VA ...` lines. Faults in this DLL are not recorded: its rd() reads are
  * guarded and fault by design. */
-static char fault_txt[4][256]; static LONG nfault;
+static char fault_txt[4][400]; static LONG nfault;
 static LONG WINAPI fault_log(EXCEPTION_POINTERS *ep) {
     CONTEXT *c = ep->ContextRecord; DWORD a = (DWORD)ep->ExceptionRecord->ExceptionAddress, k;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
@@ -7621,6 +7624,17 @@ static LONG WINAPI fault_log(EXCEPTION_POINTERS *ep) {
                   (ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading") : "info",
                   ep->ExceptionRecord->NumberParameters >= 2 ? (DWORD)ep->ExceptionRecord->ExceptionInformation[1] : 0,
                   c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp, seq);
+    if (k < 4) {                        /* the return addresses into c2 found on the stack (a few may be stale) */
+        DWORD *sp = (DWORD *)c->Esp; int n = 0, i; char *e = strchr(fault_txt[k], '\n');
+        if (e) {
+            e += _snprintf(e, 399 - (e - fault_txt[k]), " callers");
+            for (i = 0; i < 400 && n < 8 && e - fault_txt[k] < 380; i++) {
+                DWORD v = rd((DWORD)(sp + i));    /* (guarded: 0 past the stack's end) */
+                if (v > imgbase + delta + 0x1000 && v < imgbase + delta + 0x200000 && (BYTE)rb(v - 5) == 0xe8) { e += sprintf(e, " %lx", v - delta); n++; }
+            }
+            strcpy(e, "\n");
+        }
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

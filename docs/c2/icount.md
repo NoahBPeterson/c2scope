@@ -244,6 +244,12 @@ other shapes). Five differ:
   global alignment both codes have the reload. **Lever confirmed:** writing the outer test as `if (it->item >= 0)`
   (the field through the pointer) keeps both halves of the inner test (the run disappears;
   `work/icount/mb/ic47_a.cpp`). It moves the register allocation: 210 against 209.
+  **What the fold needs (13.10.3052, 40 spellings probed, 2026-12-26):** the same value and the same constant in both
+  compares; a join between them does not matter. After `x >= 0`, the test folds for `(long)x`, `(__int64)x`, an enum
+  cast, a zero in a local or `static const`. It is kept, with the address of `a[x]` still shared, when the first test is
+  `(x & 0x80000000) == 0` or `(x >> 31) == 0` (`test r, r; js`, no extra instruction), `x != -1` or `x > -1`
+  (`cmp r, -1`). So look whether the original's jump is `js` or `jl`. No spelling found gives `jl` at both tests with
+  one address and no extra `mov`.
 - **F3 0x00422420** (14.00, 62 against 64). `test esi, esi` and its `je` (AddHead's `if (!a_item) return;`) are
   `folded:nonnull`. GdfInsertAssertions puts `_item != 0` right after the dereference `*(Pair42*)item = *src` (one
   line earlier), and sweep 1 decides the test from it. The original's test survives, so in its source the test is

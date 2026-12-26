@@ -90,6 +90,21 @@ Each found by a crash or a wrong result, then confirmed by feeding c2's own IL b
 Not needed: the tuple word at +0x1c (the front end's 0x100 / 0x200 / 1 there) and line numbers; c2's own IL fed back
 without them is identical.
 
+### Mixing two functions' IL (early point, found 2026-12-26)
+
+Tuples of one compile put into another's stream (`C2FEED_AT` = `?ItfBuildInterference@@YIXPAUtagFUNC@@@Z`):
+
+| rule | otherwise |
+|---|---|
+| a tuple taken from another file carries a line number of the file being compiled (or none) | `LiFSetNewFile` crashes |
+| a new local gets the other compile's type (`ty=` on the dump's `Y` line: the size is in it, `607c` = a 0x7c-byte aggregate) | a structure becomes 4 bytes |
+| a narrow view `A~B` of a temp is made with a `V` line, not as a second temp | the allocator crashes (`SbvOr` under `RegBuildGlobalConflict`) |
+| `N .. v`, not `v1`: the points-at tables are not built yet at this point | `ItfAddPasForTmpVar` crashes |
+
+The dump's `Y` lines: `Y hN KIND ID NAME [root=.. off=..] [ty=TYPE]`. A function's symbol has id 0 and its KIND byte
+means nothing (it is part of the name's pointer). A crash inside c2 is logged as `# exception .. callers VA ..`: return
+addresses into c2 found on the stack, innermost first; a few may be stale.
+
 Views (`V` lines) that c2 did not make itself, into a block at an offset, crash later passes
 (`ReachingOccurGenKill`, or outside c2 at Lower): a word of an address-taken block with no symbol of its own is still
 a refusal / crash.

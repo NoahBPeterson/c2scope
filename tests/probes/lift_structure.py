@@ -78,6 +78,12 @@ check("foldtmp.fold", (_ft.fold("int f()\n{\n    int t1;\n    t1 = (int)(g());\n
                        "t1" in _ft.fold("int f(int a4)\n{\n    int t1;\n    t1 = (int)(*(int*)(a4));\n    *(int*)(a4) = 5;\n"
                                         "    h(t1);\n}")),
       ("int f()\n{\n    if (((int)(g())) != 0) {\n        h();\n    }\n}", True))
+# a loop's counter is no constant, though its only other write stands in the loop's head
+_t = ("int f(int a4)\n{\n    int t1;\n    t1 = (int)((int)0);\n    for (; t1 < (int)(a4); t1 = (int)(t1 + (int)1)) {\n"
+      "        g(t1);\n    }\n}")
+check("foldtmp.fold: a counter stepped in the for head stays", _ft.fold(_t), _t)
+_t = "int h(int t1)\n{\n    return t1;\n}\nint f(int a4)\n{\n    int t1;\n    t1 = (int)((int)0);\n    g(t1);\n    h(t1);\n}"
+check("foldtmp.fold: a constant is not written over a helper's parameter of that name", "int h(int t1)" in _ft.fold(_t), True)
 # a load both arms start with goes back under the test of the call before it
 _t = _ft.fold("int f(int a4)\n{\n    int t1;\n    int t2;\n    t1 = (int)(g());\n    t2 = (int)(*(int*)(a4));\n"
               "    if (t1 != 0) {\n        h(t2);\n    } else {\n        k(t2);\n    }\n}", "call")

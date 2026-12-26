@@ -61,9 +61,12 @@ def consts(lines):
         if not m:
             continue
         t, v = m.groups()
-        if any(re.match(r"^\s+%s [-+*/|&^]?= " % t, x) for q, x in enumerate(lines) if q != k) or \
-                any(re.search(r"&\(?%s\b" % t, x) for x in lines):
-            continue
+        # (written anywhere else, also inside a line: `for (; t < n; t = t + 1)`, `(t = f(), t == 1)`)
+        if any(re.search(r"\b%s\b\s*(?:(?:<<|>>|[-+*/%%|&^])?=(?!=)|\+\+|--)|(?:\+\+|--)\s*%s\b" % (t, t), x)
+               for q, x in enumerate(lines) if q != k) or \
+                any(re.search(r"&\(?%s\b" % t, x) for x in lines) or \
+                any(re.search(r"\b(?:int|char|short|bool|float|double|__int64)\b[ *&(]*\b%s\s*[,)]" % t, x) for x in lines):
+            continue                             # (the last: a helper above has a parameter of that name)
         out = [None if q == k or x is None or re.match(r"^\s+(?:int|float) %s;$" % t, x) else
                re.sub(r"\b%s\b" % t, lambda _m: "(" + v + ")", x) for q, x in enumerate(out)]
     return [x for x in out if x is not None]

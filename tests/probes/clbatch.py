@@ -94,11 +94,13 @@ def clbatch_probe():
         texts = ["int FUN_%d(int a) { return a * %d; }" % (k, k) for k in range(40)]
         v = clbatch.Texts(os.path.join(d, "v"), A, lambda t: "clbt%d_%s" % (os.getpid(), t[8:10].strip("(")))
         got = []
+        chunk_s, clbatch.CHUNK_S = clbatch.CHUNK_S, 1e6     # (a loaded machine makes smaller groups: not what is tested)
         for name, t in v.ahead((("n", t) for t in texts), None, {texts[3]}):
             if t != texts[3]:
                 got.append(bool(v.has(t) and w8_score.parse_coff(v.build(t)[0])))
             if len(got) == 10:
                 break
+        clbatch.CHUNK_S = chunk_s
         left = [o for o, _l in v.got.values()]
         v.close()
         check("clbatch: Texts compiles 8, then 20 ahead, skips what the search has seen, and leaves no object behind",

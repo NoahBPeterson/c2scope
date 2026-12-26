@@ -4294,8 +4294,12 @@ def cheapunit_more_tests():
            # (13.00.9044 compiles this file to other code through a pch, 30 instructions against 25: rwsweep must say so
            # and keep the full unit)
            bool(re.search(r"^unit trial: pch +DIFFERENT code .*\nunit: full", o, re.M)) if BUILD == "13.00.9044" else
-           bool(re.search(r"^unit: pch \(pch of \d+ of \d+ bytes, to line 19, /Yc over the whole unit, 1 pch attempt "
-                          r"before failed: line 19 head: .*reproduces the full unit's \d+ instructions", o, re.M)),
+           # (15.00 compiles the bodies before the stop even in the whole unit, so that fails too: an earlier point, line 15)
+           bool(re.search(r"^unit: pch \(pch of \d+ of \d+ bytes, to line " +
+                          (r"15, 3 pch attempts before failed: line 19 head: .*; line 19 whole unit: .*; line 17 head: "
+                           if BUILD.startswith("15.00") else
+                           r"19, /Yc over the whole unit, 1 pch attempt before failed: line 19 head: ") +
+                          r".*reproduces the full unit's \d+ instructions", o, re.M)),
            m and int(m.group(1)) >= 2, m and m.group(2)),
           (True, True, True, "0"))
     o2 = rw("s2", "--cheap", "full", "--budget", "1")

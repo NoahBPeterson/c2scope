@@ -207,7 +207,10 @@ store-to-store edges with the region's other pointer stores: rule 4a's spellings
 `ns:X±1`, and pairs. Spore
 0x00598db0: the original issues the row pointer load before the copy's two loads; `unalias` of both loads is the
 answer, and the copy from the parameters (`k2.instanceID = a0; ..; row = k2`, not from the address-taken `key`) is a
-byte match. When no perturbation helps, the pre-schedule order differs (an operand sort, statement order, or for
+byte match. A memory edge between a local's store and a load through a global can come from the local's address going
+to calls: give **every** callee that takes the address a visible body in the unit (`__declspec(noinline)`); one of two
+changed nothing (M&B 0x482240, 13.10.3052: 8 such edges gone, that region's order exact; reported by that project, not
+re-run here). When no perturbation helps, the pre-schedule order differs (an operand sort, statement order, or for
 reloads the allocator's insertion order; equal priorities fall back to it), or the region has another instruction
 count than the original's: before the search schedwant prints `region has N fewer/more instructions than the
 original's window (ours A, the original's B, between the aligned instructions at its ends; check icount)` when the
