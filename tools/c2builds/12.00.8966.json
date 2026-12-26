@@ -1223,7 +1223,6 @@
  },
  "sched_g6": {
   "model": "p6",
-  "p6_slots": true,
   "hwt": [
    23,
    10,

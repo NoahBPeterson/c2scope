@@ -196,7 +196,7 @@ class Region:
         self.edges = [(a, b, lat, typ) for a, b, lat, typ, plat, eb in r["edges"]]
         self.order = [t for c, ts in r["issue"] for t in ts if t]
         self.bylex = {n["lex"]: t for t, n in self.N.items()}
-        hwt, model, _ = c2sched._region_cfg(r)
+        hwt, model = c2sched._region_cfg(r)
         self.hwt = hwt
         self.p5 = model == "p5"
         self.p5_paren = c2sched.P5_PAREN

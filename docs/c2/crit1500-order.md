@@ -93,7 +93,7 @@ Then for all of them (5123741e..51237504):
 | Condition | Address | Status |
 |---|---|---|
 | `/O1` (`Speed` 51253d10 is 0): no break when the user's address has no symbol and no displacement and the break would give it one | 512373dd..51237405 | probed (`predec /O1`: `sub ecx,4; add eax,[ecx]`) |
-| The edge carries anti or output bits too (the user also writes a register the step reads or writes, or **the user's flags are read later**, D3): not breakable. Exception: a `lea` that does not read its own result is split into a true edge (kinds 6, 8, 10) and a fixed edge, which still holds the user. | 5123741e..51237485 | flags case probed (`flagslive`, `cmplive`: `add eax,4; cmp [eax],ecx; jne`); the lea split read, no effect on order seen or expected |
+| The edge carries anti or output bits too (the user also writes a register the step reads or writes, or **the user's flags are read later**, D3): not breakable. Exception: a `lea` that does not read its own result is split into a true edge (kinds 6, 8, 10) and a fixed edge, which still holds the user. | 5123741e..51237485 | flags case probed (`flagslive`, `cmplive`: `add eax,4; cmp [eax],ecx; jne`); the lea split traced: the lea has one successor more when its priority is computed (tests/data/realize2.cpp `lw__base`) |
 | When breakable, the user inherits the step's own true and control predecessors | 512374a0..51237504 | read |
 
 Step **after** the user in the IL (an anti edge, bit 2, no true bit; the step is issued first and the user's

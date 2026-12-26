@@ -73,6 +73,7 @@ Proved against the machine code of c2.dll 15.00.30729.1 with an SMT solver (z3),
 |---|---|
 | `tools/regsm/lockstep.py` | `ChoosePhysReg`, from the start of the weighing to the stored register, does what section 1 says, for every number of neighbours and copies and every 32-bit value; and the inverse is exact |
 | `tools/regsm/ordering.py` | `InsertInList` keeps the values in colouring order: priority (signed) first, then the later definition, then the later insertion |
+| `tools/regsm/schedpick.py` | the instruction scheduler's pick, readiness and priorities (sched.md "The proof") |
 
 Each has wrong models to run as a control (`lockstep.py '<='`, `ordering.py tie`, ...): they must fail, and do.
 

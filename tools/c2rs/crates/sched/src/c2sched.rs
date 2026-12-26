@@ -14,14 +14,11 @@ pub struct Params {
     pub model: String,
     pub ready: Option<Vec<String>>,
     pub cyc_entry: bool,
-    /// table key sched_p6_slots (cl 13.00.9466): readiness per slot, busy counters updated after the cycle
-    pub p6_slots: bool,
     pub packed_flags: bool,
     pub p5_paren: i64,
     pub p5_opmax: i64,
     pub g6_model: Option<String>,
     pub g6_hwt: Option<Vec<i64>>,
-    pub g6_p6_slots: bool,
 }
 
 impl Params {
@@ -38,23 +35,21 @@ impl Params {
             model: v["model"].as_str().unwrap_or("").to_string(),
             ready: v["ready"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()),
             cyc_entry: v["cyc_entry"].as_bool().unwrap_or(false),
-            p6_slots: v["p6_slots"].as_bool().unwrap_or(false),
             packed_flags: v["packed_flags"].as_bool().unwrap_or(false),
             p5_paren: v["p5_paren"].as_i64().unwrap_or(0x263),
             p5_opmax: v["p5_opmax"].as_i64().unwrap_or(0x246),
             g6_model: g6.and_then(|g| g["model"].as_str()).map(|s| s.to_string()),
             g6_hwt: g6.map(|g| ints(&g["hwt"])).filter(|w| !w.is_empty()),
-            g6_p6_slots: g6.and_then(|g| g["p6_slots"].as_bool()).unwrap_or(false),
         }
     }
 
-    fn region_cfg<'a>(&'a self, r: &Region) -> (&'a [i64], &'a str, bool) {
+    fn region_cfg<'a>(&'a self, r: &Region) -> (&'a [i64], &'a str) {
         if r.cpu == Some(6) {
             if let Some(ref hw) = self.g6_hwt {
-                return (hw.as_slice(), self.g6_model.as_deref().unwrap_or(""), self.g6_p6_slots);
+                return (hw.as_slice(), self.g6_model.as_deref().unwrap_or(""));
             }
         }
-        (&self.hwt, &self.model, self.p6_slots)
+        (&self.hwt, &self.model)
     }
 
     /// c2sched.op_cost
@@ -93,6 +88,8 @@ pub struct Region {
     pub events: Vec<Ev>,
     pub edges: Vec<(i64, i64, i64, i64, i64, i64)>,
     pub cpu: Option<i64>,
+    /// the edges carry SchmdDepIsBreakable's break kinds (hook 6)
+    pub marked: bool,
 }
 
 pub struct Func {
@@ -205,11 +202,16 @@ pub fn parse(log: &str, funcpat: &str, p: &Params) -> Result<Vec<Func>, Fail> {
             for k in 0..3 {
                 x[k] = hq(v.get(k).ok_or_else(|| Fail("ValueError: not enough values to unpack".into()))?)?;
             }
-            pend_marks.get_or_insert_with(HashMap::new).insert((x[0], x[1]), x[2] >> 16 & 0xff);
+            let m = pend_marks.get_or_insert_with(HashMap::new).entry((x[0], x[1])).or_insert(0);
+            if *m == 0 {
+                *m = x[2] >> 16 & 0xff;
+            }
         } else if hk == 1 {
             let mut edges = pend_edges.take().unwrap_or_default();
+            let mut marked = false;
             if let Some(m) = pend_marks.take() {
                 if !m.is_empty() {
+                    marked = true;
                     edges = edges.into_iter().map(|(a, b, lat, typ, plat, eb)| (a, b, lat, typ, plat, *m.get(&(a, b)).unwrap_or(&eb))).collect();
                 }
             }
@@ -218,7 +220,7 @@ pub fn parse(log: &str, funcpat: &str, p: &Params) -> Result<Vec<Func>, Fail> {
                 _ => None,
             };
             let c = cur.unwrap();
-            funcs[c].regions.push(Region { edges, cpu, ..Default::default() });
+            funcs[c].regions.push(Region { edges, cpu, marked, ..Default::default() });
             rptr = Some((c, funcs[c].regions.len() - 1));
             region_on = true;
         } else if hk == 2 && region_on && p.ready.is_some() {
@@ -246,7 +248,7 @@ pub fn parse(log: &str, funcpat: &str, p: &Params) -> Result<Vec<Func>, Fail> {
                 x[k] = hq(v.get(k).ok_or_else(|| Fail("ValueError: not enough values to unpack".into()))?)?;
             }
             let (t, prio, hl, pn, fl, est, cyc, lu, op) = (x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8]);
-            let fl_v = if p.packed_flags { (fl >> 6) & 0xf } else { fl & 0xff };
+            let fl_v = if p.packed_flags { (fl >> 6) & 0xf | (fl >> 11 & 1) << 5 } else { fl & 0xff };
             let unit_v = if p.packed_flags { (lu >> 8) & 7 } else { lu >> 16 };
             let mut n = N { prio, ht: hl & 0xffff, lex: hl >> 16, ns: pn >> 16, np: pn & 0xffff, fl: fl_v, est, rdy: cyc,
                             lat: lu & 0xff, unit: unit_v, op, x: None };
@@ -352,13 +354,14 @@ pub fn verify(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> Re
         for (k, r) in f.regions.iter().enumerate() {
             let w = p.region_cfg(r).0;
             let nn = &r.nodes;
+            let nsucc = Dag::new(r).nsucc;
             for &t in &r.keys {
                 if t == 0 {
                     continue;
                 }
                 let n = &nn[&t];
                 let fl = n.fl;
-                let want = sh(fl >> 1 & 1, w[0]) + sh(n.ht, w[1]) + sh(n.ns, w[2]) + sh(fl & 1, w[3]) + sh(fl >> 2 & 1, w[5]);
+                let want = sh(fl >> 1 & 1, w[0]) + sh(n.ht, w[1]) + sh(*nsucc.get(&t).unwrap_or(&n.ns), w[2]) + sh(fl & 1, w[3]) + sh(fl >> 2 & 1, w[5]);
                 np_ += 1;
                 if n.prio != want && n.prio != want + (1i64 << w[6]) {
                     nbad_p += 1;
@@ -449,14 +452,16 @@ pub fn verify(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> Re
     }
     let _ = writeln!(out, "rule 6 (static priority): {} of {} nodes match", np_ - nbad_p, np_);
     let mut sim = String::new();
-    let (mut a, mut b) = (0i64, 0i64);
+    let (mut a, mut b, mut ends, mut nends) = (0i64, 0i64, 0i64, 0i64);
     for f in funcs {
         for (k, r) in f.regions.iter().enumerate() {
-            let (_, model, p6_slots) = p.region_cfg(r);
-            let (ra, rb) = if model == "p5" {
+            let (ra, rb) = if p.region_cfg(r).1 == "p5" {
                 simulate_region_p5(&f.name, k, r, verbose, p, &mut sim)?
             } else {
-                simulate_region_p6(&f.name, k, r, verbose, p, p6_slots, &mut sim)?
+                let x = simulate_region_p6(&f.name, k, r, verbose, p, &mut sim)?;
+                ends += x[2];
+                nends += x[3];
+                (x[0], x[1])
             };
             a += ra;
             b += rb;
@@ -464,6 +469,9 @@ pub fn verify(funcs: &[Func], verbose: bool, p: &Params, out: &mut String) -> Re
     }
     out.push_str(&sim);
     let _ = writeln!(out, "rule 7 with the unit/busy model (simulate): {} of {} picks match", a, b);
+    if nends > 0 {
+        let _ = writeln!(out, "        (cycles that end where the model has nothing left to issue: {} of {})", ends, nends);
+    }
     let _ = writeln!(out, "rule 7, simplified (pick max (prio, -lex) among ready with est <= cycle): {} of {} picks match", nsel - nbad_sel, nsel);
     let _ = writeln!(out, "        (ignoring est, i.e. latency: {} of {})", nsel - nbad_noest, nsel);
     Ok(())
@@ -657,149 +665,274 @@ fn simulate_region_p5(fname: &str, k: usize, r: &Region, verbose: bool, p: &Para
     Ok((n - bad, n))
 }
 
-/// c2sched.simulate_p6 -> (matches, picks)
-fn simulate_region_p6(fname: &str, k: usize, r: &Region, verbose: bool, p: &Params, p6_slots: bool, out: &mut String) -> Result<(i64, i64), Fail> {
-    let (mut n, mut bad) = (0i64, 0i64);
-    let dly = &p.delay_cmp;
-    {
-        {
-            let nn = &r.nodes;
-            let mut succs: HashMap<i64, HashSet<i64>> = HashMap::new();
-            let mut preds: HashMap<i64, Vec<i64>> = HashMap::new();
-            if !dly.is_empty() {
-                for e in &r.edges {
-                    succs.entry(e.0).or_default().insert(e.1);
-                    preds.entry(e.1).or_default().push(e.0);
+const ISSUE_RATE: usize = 3;
+const CONTROL: i64 = 0x20;
+const K_CONTROL: i64 = 0x80000;
+
+/// One DAG edge: from, to, latency, kind bits, break kind; `on` until it is broken.
+#[derive(Clone)]
+struct Edge {
+    a: i64,
+    b: i64,
+    lat: i64,
+    kind: i64,
+    mark: i64,
+    on: bool,
+}
+
+/// c2sched.dag_state: the DAG after SchComputeStaticPriority (SchmdDepIsBreakable's edits made)
+struct Dag {
+    edges: Vec<Edge>,
+    succs: HashMap<i64, Vec<usize>>,
+    preds: HashMap<i64, Vec<usize>>,
+    nsucc: HashMap<i64, i64>,
+    order: Vec<i64>,
+}
+
+impl Dag {
+    fn edge(&mut self, a: i64, b: i64, lat: i64, kind: i64, mark: i64) {
+        self.edges.push(Edge { a, b, lat, kind, mark, on: true });
+        let k = self.edges.len() - 1;
+        self.succs.entry(a).or_default().push(k);
+        self.preds.entry(b).or_default().push(k);
+    }
+
+    fn succs_of(&self, t: i64) -> Vec<usize> {
+        self.succs.get(&t).map(|v| v.iter().cloned().filter(|&k| self.edges[k].on).collect()).unwrap_or_default()
+    }
+
+    fn preds_of(&self, t: i64) -> Vec<usize> {
+        self.preds.get(&t).map(|v| v.iter().cloned().filter(|&k| self.edges[k].on).collect()).unwrap_or_default()
+    }
+
+    fn update(&mut self, a: i64, b: i64, kind: i64) {
+        match self.preds_of(b).into_iter().find(|&k| self.edges[k].a == a) {
+            Some(k) => self.edges[k].kind |= kind,
+            None => self.edge(a, b, 0, kind, 0),
+        }
+    }
+
+    fn new(r: &Region) -> Dag {
+        let nn = &r.nodes;
+        let mut icyc: HashMap<i64, (usize, usize)> = HashMap::new();
+        if !r.marked {
+            for (k, (_, ts)) in r.issue.iter().enumerate() {
+                for (j, &t) in ts.iter().enumerate() {
+                    icyc.insert(t, (k, j));
                 }
             }
-            // cl 13.00.9466 (c2sched.py simulate_p6, sched_p6_slots): a node first made ready by slot j's issue is
-            // visible to slots j+1.. only, and the busy counters take a cycle's costs after all its picks
-            let mut spreds: HashMap<i64, HashSet<i64>> = HashMap::new();
-            if p6_slots {
-                for e in &r.edges {
-                    if e.5 & 0x1f == 0 {
-                        spreds.entry(e.1).or_default().insert(e.0);
+        }
+        let mut order: Vec<i64> = r.keys.iter().cloned().filter(|&t| t != 0).collect();
+        order.sort_by_key(|t| nn[t].lex);
+        let mut d = Dag { edges: vec![], succs: HashMap::new(), preds: HashMap::new(), nsucc: HashMap::new(), order };
+        for &(a, b, lat, typ, _, eb) in &r.edges {
+            if a != 0 && nn.contains_key(&a) && (b == 0 || nn.contains_key(&b)) {
+                let ic = |t: i64| *icyc.get(&t).unwrap_or(&(0, 0));
+                let m = if r.marked { eb & 0x1f } else { (b != 0 && ic(b) < ic(a)) as i64 };
+                d.edge(a, b, lat, typ, m);
+            }
+        }
+        for i in 0..d.order.len() {
+            let t = d.order[i];
+            for k in d.succs_of(t) {
+                let e = d.edges[k].clone();
+                if e.mark == 0 || e.kind & 1 == 0 || e.mark >= 0x10 {
+                    continue;
+                }
+                if e.kind & 6 != 0 {
+                    d.edge(t, e.b, (e.kind & 4 != 0) as i64, e.kind & !1, 0);
+                    d.edges[k].kind = 1;
+                    continue;
+                }
+                for q in d.preds_of(t) {
+                    let (qa, qk) = (d.edges[q].a, d.edges[q].kind);
+                    if qk & 1 != 0 {
+                        if !d.preds_of(e.b).iter().any(|&x| d.edges[x].a == qa) {
+                            d.edge(qa, e.b, e.lat, 1, 0);
+                        } else if qk & K_CONTROL != 0 {
+                            d.update(qa, e.b, K_CONTROL);
+                        }
+                    } else if qk & K_CONTROL != 0 {
+                        d.update(qa, e.b, K_CONTROL);
                     }
                 }
             }
-            let mut added: HashSet<i64> = HashSet::new();
-            let mut pending: Vec<i64> = vec![];
-            let mut busy = [0i64; 4];
-            let mut ready: Vec<i64> = vec![];
-            let mut issued: HashSet<i64> = HashSet::new();
-            let mut cyc: Option<i64> = None;
-            let mut last: Option<i64> = None;
-            let mut snap: Vec<i64> = vec![];
-            for e in &r.events {
-                match e {
-                    Ev::Add(t) => {
-                        if p6_slots && added.insert(*t) {
-                            pending.push(*t);
-                        }
-                        ready.push(*t)
-                    }
-                    Ev::Sel(c) => {
-                        pending.clear();
-                        if let Some(l) = last {
-                            for _ in l..*c {
-                                for b in busy.iter_mut() {
-                                    *b -= 1;
-                                }
-                            }
-                        }
-                        cyc = Some(*c);
-                        last = Some(*c);
-                        snap = ready.iter().cloned().filter(|t| !issued.contains(t)).collect();
-                    }
-                    Ev::Iss(_, ts0) => {
-                        let c = cyc.ok_or_else(|| Fail("TypeError: cyc is None".into()))?;
-                        let mut used: HashSet<i64> = HashSet::new();
-                        let ts: Vec<i64> = ts0.iter().cloned().filter(|&x| x != 0).collect();
-                        // the highest slot of this cycle that holds a non-breakable predecessor of each pending node
-                        let when: HashMap<i64, i64> = pending.iter().map(|&x| {
-                            let w = ts.iter().enumerate().filter(|(_, s)| spreds.get(&x).map_or(false, |ps| ps.contains(s)))
-                                .map(|(j, _)| j as i64).max().unwrap_or(-1);
-                            (x, w)
-                        }).collect();
-                        let mut late: Vec<i64> = vec![];
-                        for (j, &t) in ts.iter().enumerate() {
-                            let pool: Vec<i64> = if j == 0 { snap.clone() } else {
-                                ready.iter().cloned().filter(|x| !issued.contains(x) && *when.get(x).unwrap_or(&-1) < j as i64).collect()
-                            };
-                            let unit_ok = |x: i64, busy: &[i64; 4], used: &HashSet<i64>| -> Result<Option<i64>, Fail> {
-                                let u = node(nn, x)?.unit & 0xff;
-                                if u >= 4 {
-                                    return Ok(if busy.iter().all(|&b| b < 3) { Some(0) } else { None });
-                                }
-                                Ok(if !used.contains(&u) && busy[u as usize] < 3 { Some(u) } else { None })
-                            };
-                            let delayed = |x: i64, issued: &HashSet<i64>| -> Result<bool, Fail> {
-                                let xn = node(nn, x)?;
-                                if dly.is_empty() || !(xn.op == dly[0] || xn.op == dly[1]) || succs.get(&x).map(|s| s.len()).unwrap_or(0) != 1 {
-                                    return Ok(false);
-                                }
-                                let j = *succs[&x].iter().next().unwrap();
-                                let jn = match nn.get(&j) {
-                                    Some(jn) if jn.op == dly[2] => jn,
-                                    _ => return Ok(false),
-                                };
-                                if let (Some(xx), Some(jx)) = (&xn.x, &jn.x) {
-                                    if !xx.is_empty() && !jx.is_empty() {
-                                        if !(xx[1] & 0xff == 1 || xx[2] & 0xff == 1) {
-                                            return Ok(false);
-                                        }
-                                        if xn.op == dly[0] && ![1, 2, 7, 8, 9, 10].contains(&(jx[0] >> 16 & 0x1f)) {
-                                            return Ok(false);
-                                        }
-                                    }
-                                }
-                                Ok(preds.get(&j).map(|v| v.iter().filter(|&&pp| nn.contains_key(&pp) && pp != 0 && !issued.contains(&pp)).count())
-                                    .unwrap_or(0) != 1)
-                            };
-                            let mut cand = vec![];
-                            for &x in &pool {
-                                if x == 0 {
-                                    continue;
-                                }
-                                if let Some(u) = unit_ok(x, &busy, &used)? {
-                                    if node(nn, x)?.est <= c + busy[u as usize].max(0) && !delayed(x, &issued)? {
-                                        cand.push(x);
-                                    }
-                                }
-                            }
-                            n += 1;
-                            let best = argmin(nn, &cand);
-                            if best != Some(t) {
-                                bad += 1;
-                                if verbose {
-                                    let tn = node(nn, t)?;
-                                    let says = match best {
-                                        Some(b) => format!("lex {} (prio {})", nn[&b].lex, pyhex(nn[&b].prio)),
-                                        None => "nothing".into(),
-                                    };
-                                    let _ = writeln!(out, "SIM  {} r{} cyc {}: issued lex {} (prio {}), model says {}", fname, k, c, tn.lex,
-                                                     pyhex(tn.prio), says);
-                                }
-                            }
-                            let u = unit_ok(t, &busy, &used)?.unwrap_or(0);
-                            used.insert(u);
-                            if p6_slots {
-                                late.push(u);
-                            } else {
-                                busy[u as usize] = busy[u as usize].max(0) + p.op_cost(node(nn, t)?.op).1;
-                            }
-                            issued.insert(t);
-                        }
-                        for (&u, &t) in late.iter().zip(ts.iter()) {
-                            busy[u as usize] = busy[u as usize].max(0) + p.op_cost(node(nn, t)?.op).1;
-                        }
-                        issued.extend(ts0.iter().cloned());
-                    }
+            if d.preds_of(t).iter().all(|&k| d.edges[k].mark != 0) {
+                let cp = d.order[..i].iter().rev().cloned().find(|x| nn[x].fl & CONTROL != 0).unwrap_or(0);
+                if cp != 0 {
+                    d.update(cp, t, K_CONTROL);
+                }
+            }
+            let ns = d.succs_of(t).len() as i64;
+            d.nsucc.insert(t, ns);
+        }
+        d
+    }
+}
+
+/// c2sched.P6: SchSchedGraph / SchSelectInstrs / SchmdBreakDep as a state machine over the DAG alone
+struct P6<'a> {
+    nn: &'a HashMap<i64, N>,
+    p: &'a Params,
+    d: Dag,
+    np: HashMap<i64, i64>,
+    nc: HashMap<i64, i64>,
+    est: HashMap<i64, i64>,
+    ready: Vec<i64>,
+    issued: HashSet<i64>,
+    busy: [i64; 4],
+    cyc: i64,
+    used: Vec<i64>,
+    costs: Vec<(i64, i64)>,
+}
+
+impl<'a> P6<'a> {
+    fn new(r: &'a Region, p: &'a Params) -> P6<'a> {
+        let d = Dag::new(r);
+        let (mut np, mut nc) = (HashMap::new(), HashMap::new());
+        for &t in d.order.iter().chain(std::iter::once(&0)) {
+            let es = d.preds_of(t);
+            np.insert(t, es.len() as i64);
+            nc.insert(t, es.iter().filter(|&&k| d.edges[k].mark != 0).count() as i64);
+        }
+        let ready = d.order.iter().cloned().filter(|t| np[t] == nc[t]).collect();
+        P6 { nn: &r.nodes, p, d, np, nc, est: HashMap::new(), ready, issued: HashSet::new(), busy: [0; 4], cyc: 0, used: vec![], costs: vec![] }
+    }
+
+    /// SchmdShouldDelayCmp (cl 15.00)
+    fn delayed(&self, x: i64) -> bool {
+        let dly = &self.p.delay_cmp;
+        let xn = &self.nn[&x];
+        if dly.is_empty() || !(xn.op == dly[0] || xn.op == dly[1]) {
+            return false;
+        }
+        let out = self.d.succs_of(x);
+        if out.len() != 1 {
+            return false;
+        }
+        let j = self.d.edges[out[0]].b;
+        let jn = match self.nn.get(&j) {
+            Some(jn) if j != 0 && jn.op == dly[2] => jn,
+            _ => return false,
+        };
+        if let (Some(xx), Some(jx)) = (&xn.x, &jn.x) {
+            if !xx.is_empty() && !jx.is_empty() {
+                if !(xx[1] & 0xff == 1 || xx[2] & 0xff == 1) {
+                    return false;
+                }
+                if xn.op == dly[0] && ![1, 2, 7, 8, 9, 10].contains(&(jx[0] >> 16 & 0x1f)) {
+                    return false;
+                }
+            }
+        }
+        self.np[&j] != 1
+    }
+
+    fn unit(&self, x: i64) -> Option<i64> {
+        let u = self.nn[&x].unit & 0xff;
+        if u >= 4 {
+            return if self.busy.iter().all(|&b| b < 3) { Some(0) } else { None };
+        }
+        if !self.used.contains(&u) && self.busy[u as usize] < 3 { Some(u) } else { None }
+    }
+
+    fn pick(&self) -> Option<i64> {
+        if self.costs.len() >= ISSUE_RATE {
+            return None;
+        }
+        let mut l = self.ready.clone();
+        l.sort_by_key(|x| (-self.nn[x].prio, self.nn[x].lex));
+        l.into_iter().find(|&x| match self.unit(x) {
+            Some(u) => *self.est.get(&x).unwrap_or(&0) <= self.cyc + self.busy[u as usize].max(0) && !self.delayed(x),
+            None => false,
+        })
+    }
+
+    fn issue(&mut self, t: i64) {
+        let u = self.unit(t).unwrap_or(0);
+        let at = self.cyc + self.busy[u as usize].max(0);
+        self.used.push(u);
+        self.costs.push((u, self.p.op_cost(self.nn[&t].op).1));
+        self.issued.insert(t);
+        self.ready.retain(|&x| x != t);
+        for k in self.d.preds_of(t) {
+            let a = self.d.edges[k].a;
+            if self.issued.contains(&a) {
+                continue;
+            }
+            self.d.edges[k].on = false;
+            if self.d.succs_of(a).is_empty() {
+                let lex = self.nn[&a].lex;
+                let cp = self.d.order.iter().cloned().find(|x| self.nn[x].lex > lex && self.nn[x].fl & CONTROL != 0).unwrap_or(0);
+                self.d.edge(a, cp, 0, K_CONTROL, 0);
+                *self.np.get_mut(&cp).unwrap() += 1;
+            }
+        }
+        for k in self.d.succs_of(t) {
+            let (b, lat, mark) = (self.d.edges[k].b, self.d.edges[k].lat, self.d.edges[k].mark);
+            let e = self.est.entry(b).or_insert(0);
+            *e = (*e).max(at + lat);
+            let (np, nc) = (self.np[&b], self.nc[&b]);
+            let nc2 = nc - (mark != 0) as i64;
+            self.nc.insert(b, nc2);
+            self.np.insert(b, np - 1);
+            if np != nc && np - 1 == nc2 && b != 0 {
+                self.ready.push(b);
+            }
+        }
+    }
+
+    fn next_cycle(&mut self) {
+        for &(u, c) in &self.costs {
+            self.busy[u as usize] = self.busy[u as usize].max(0) + c;
+        }
+        for b in self.busy.iter_mut() {
+            *b -= 1;
+        }
+        self.cyc += 1;
+        self.used.clear();
+        self.costs.clear();
+    }
+}
+
+/// c2sched._simulate_region_p6 -> (matches, picks, cycles that end as modelled, cycles)
+fn simulate_region_p6(fname: &str, k: usize, r: &Region, verbose: bool, p: &Params, out: &mut String) -> Result<[i64; 4], Fail> {
+    let (mut n, mut bad, mut nend, mut badend) = (0i64, 0i64, 0i64, 0i64);
+    let nn = &r.nodes;
+    let mut m = P6::new(r, p);
+    let says = |best: Option<i64>| match best {
+        Some(b) => format!("lex {} (prio {})", nn[&b].lex, pyhex(nn[&b].prio)),
+        None => "nothing".into(),
+    };
+    for (cyc, ts) in &r.issue {
+        while m.cyc < *cyc {
+            m.next_cycle();
+        }
+        let slots: Vec<i64> = ts.iter().cloned().filter(|&x| x != 0).collect();
+        for &t in &slots {
+            let best = m.pick();
+            n += 1;
+            let tn = node(nn, t)?;
+            if best != Some(t) {
+                bad += 1;
+                if verbose {
+                    let _ = writeln!(out, "SIM  {} r{} cyc {}: issued lex {} (prio {}), model says {}", fname, k, m.cyc, tn.lex, pyhex(tn.prio), says(best));
+                }
+            }
+            m.issue(t);
+        }
+        if slots.len() < ISSUE_RATE {
+            nend += 1;
+            let best = m.pick();
+            if best.is_some() {
+                badend += 1;
+                if verbose {
+                    let _ = writeln!(out, "SIM  {} r{} cyc {}: ends after {} issue(s), model says {}", fname, k, m.cyc, slots.len(), says(best));
                 }
             }
         }
     }
-    Ok((n - bad, n))
+    Ok([n - bad, n, nend - badend, nend])
 }
 
 /// c2sched.report

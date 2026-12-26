@@ -136,3 +136,6 @@ has no table: every tool was written for it first.
   `6/7` (`19.16`), and `7/7` (`19.29`) clean `MATCH` plus scalar/128-bit AVX2/FMA3 VEX lifting (`2/6` `19.16`, `4/6` `19.29`
   `MATCH`); `tools/c2rs` (`c2core` 19.16/19.29 aliases, `ncolsim` `C2_BUILD` `regnames`, `inlinefind` + `codeflow.py` AVX2 VEX)
   and 18-TU `Hostx86/x64` vs `Hostx64/x64` byte-equivalence verified.
+- 2026-12-25: `c2sched --verify` replays every P6 build from the DAG alone (12.00.8966 /G6, 13.00.9466, 13.10, 14.00, 15.00): no miss
+  in tests/data (about 7,000 picks a build) and 227,678 of lifted game code; 15.00's scheduler cost table corrected (510335f0); the pick proved
+  against 15.00's machine code (`tools/regsm/schedpick.py`).

@@ -37,6 +37,7 @@ HOOKS = [
         CCC, CCC, int(ISSUE, 16), int(ISSUE, 16) + 4, int(ISSUE, 16) + 8),                # 3 issue group
     "@MdmSuperHack@4=%s,%s" % (NAME, IL),                                                 # 4 post-schedule IL
     "@SchComputeStaticPriority@4+0x40=esi>0x1c,eax>0xc>0x1c,eax>0x14,eax>0x10,esi>0x3c",  # 5 one DAG edge
+    "@SchComputeStaticPriority@4+0x9b=edi>8>0x1c,edi>0xc>0x1c,edi>0x14",                  # 6 its break kind (after 5)
 ]
 HOOKS = c2trace.c2build.hooks("sched", HOOKS)    # another c2 build: its own table entry (port-1310.md)
 # A build table may give the node-ready event's fields by name (`sched_ready`: t prio ht lex ns np fl est cyc lat unit
@@ -87,18 +88,19 @@ def parse(log, funcpat):
             a, b, lat, typ, plat = ([int(x, 16) if x != "?" else 0 for x in v[:5]] + [0] * 5)[:5]
             pend_edges.append((a, b, lat & 0xffff, typ, plat & 0xff, lat >> 16 & 0xff))
         elif hk == 6:
-            # 13.00.9044 only: the edge's break kind after SchComputeStaticPriority's marking pass (the hk-5 probe
-            # reads it before marking, when it is still 0). Keyed by (from, to): one edge per pair (DagBuildGraph).
+            # the edge's break kind after SchComputeStaticPriority's marking pass (the hk-5 probe reads it before
+            # marking, when it is still 0). Keyed by (from, to): one edge per pair (DagBuildGraph).
             if pend_marks is None:
                 pend_marks = {}
             a, b, lat = [int(x, 16) if x != "?" else 0 for x in v[:3]]
-            pend_marks[(a, b)] = lat >> 16 & 0xff
+            if not pend_marks.get((a, b)):       # (a split lea edge's second half comes later, unmarked)
+                pend_marks[(a, b)] = lat >> 16 & 0xff
         elif hk == 1:
             edges = pend_edges or []
             if pend_marks:
                 edges = [(a, b, lat, typ, plat, pend_marks.get((a, b), eb)) for a, b, lat, typ, plat, eb in edges]
             cpu = int(v[1], 16) if len(v) >= 2 and v[1] != "?" else None
-            region = dict(nodes={}, issue=[], ready=[], events=[], edges=edges, cpu=cpu)
+            region = dict(nodes={}, issue=[], ready=[], events=[], edges=edges, cpu=cpu, marked=bool(pend_marks))
             sel_cyc = None                                    # (a stale cycle of the last region otherwise)
             pend_edges = pend_marks = None
             cur[3].append(region)
@@ -116,7 +118,7 @@ def parse(log, funcpat):
             region["events"].append(("add", t))
         elif hk == 2 and region is not None:
             t, prio, hl, pn, fl, est, cyc, lu, op = [int(x, 16) if x != "?" else 0 for x in v[:9]]
-            fl_v = (fl >> 6) & 0xf if PACKED_FLAGS else (fl & 0xff)
+            fl_v = ((fl >> 6) & 0xf | (fl >> 11 & 1) << 5) if PACKED_FLAGS else (fl & 0xff)
             unit_v = (lu >> 8) & 7 if PACKED_FLAGS else (lu >> 16)
             region["nodes"][t] = dict(prio=prio, ht=hl & 0xffff, lex=hl >> 16, ns=pn >> 16, np=pn & 0xffff,
                                       fl=fl_v, est=est, rdy=cyc, lat=lu & 0xff, unit=unit_v, op=op)
@@ -187,8 +189,8 @@ def _sh(x, n):
 
 def _region_cfg(r):
     if G6_CFG and r.get("cpu") == 6:
-        return tuple(G6_CFG["hwt"]), G6_CFG.get("model", ""), bool(G6_CFG.get("p6_slots"))
-    return HWT, c2trace.c2build.get("sched_model") or "", bool(c2trace.c2build.get("sched_p6_slots"))
+        return tuple(G6_CFG["hwt"]), G6_CFG.get("model", "")
+    return HWT, c2trace.c2build.get("sched_model") or ""
 
 
 def verify(funcs, verbose=False):
@@ -199,11 +201,12 @@ def verify(funcs, verbose=False):
         for k, r in enumerate(regions):
             w = _region_cfg(r)[0]
             N = r["nodes"]
+            nsucc = dag_state(r)[2]
             for t, n in N.items():
                 if not t:
                     continue
                 fl = n["fl"]
-                want = (_sh(fl >> 1 & 1, w[0]) + _sh(n["ht"], w[1]) + _sh(n["ns"], w[2]) + _sh(fl & 1, w[3])
+                want = (_sh(fl >> 1 & 1, w[0]) + _sh(n["ht"], w[1]) + _sh(nsucc.get(t, n["ns"]), w[2]) + _sh(fl & 1, w[3])
                         + _sh(fl >> 2 & 1, w[5]))
                 np_ += 1
                 if n["prio"] not in (want, want + (1 << w[6])):
@@ -262,7 +265,10 @@ def verify(funcs, verbose=False):
     for ty in sorted({a for a, b in lat_by_type}):
         print("   %-12s %s" % (ty, "  ".join("%s:%d" % (b, c) for (a, b), c in sorted(lat_by_type.items()) if a == ty)))
     print("rule 6 (static priority): %d of %d nodes match" % (np_ - nbad_p, np_))
-    print("rule 7 with the unit/busy model (simulate): %d of %d picks match" % simulate_check(funcs, verbose))
+    hit, tot, ends = simulate_check(funcs, verbose)
+    print("rule 7 with the unit/busy model (simulate): %d of %d picks match" % (hit, tot))
+    if ends:
+        print("        (cycles that end where the model has nothing left to issue: %d of %d)" % ends)
     print("rule 7, simplified (pick max (prio, -lex) among ready with est <= cycle): %d of %d picks match" % (
         nsel - nbad_sel, nsel))
     print("        (ignoring est, i.e. latency: %d of %d)" % (nsel - nbad_noest, nsel))
@@ -285,16 +291,19 @@ def op_cost(op):
 
 def simulate_check(funcs, verbose=False):
     if c2trace.c2build.get("sched_model") == "xenon":
-        return simulate_xenon(funcs, verbose)
-    hit = tot = 0
+        return simulate_xenon(funcs, verbose) + (None,)
+    hit = tot = ehit = etot = 0
     for name, pre, post, regions in funcs:
         for k, r in enumerate(regions):
-            _, model, slot_ready = _region_cfg(r)
-            fn = _simulate_region_p5 if model == "p5" else (lambda nm, rk, rg, v: _simulate_region_p6(nm, rk, rg, slot_ready, v))
-            a, b = fn(name, k, r, verbose)
+            if _region_cfg(r)[1] == "p5":
+                a, b = _simulate_region_p5(name, k, r, verbose)
+            else:
+                a, b, c, d = _simulate_region_p6(name, k, r, verbose)
+                ehit += c
+                etot += d
             hit += a
             tot += b
-    return hit, tot
+    return hit, tot, (ehit, etot) if etot else None
 
 
 class Xenon:
@@ -594,108 +603,209 @@ def _simulate_region_p5(name, k, r, verbose=False):
     return n - bad, n
 
 
+ISSUE_RATE = 3       # _SchmdIssueRate for the P6 model
+CONTROL = 0x20       # DAGNODE flags: a control point (DagMakeControlPoint)
+K_CONTROL = 0x80000  # edge kind bit
+
+
+def dag_state(r):
+    """The region's DAG after SchComputeStaticPriority: (succs, preds, nsucc at the priority computation). An edge is
+    [from, to, latency, kind bits, break kind]; the entry node's edges are left out (they are counted off before the first
+    cycle), the exit node is 0. SchmdDepIsBreakable edits the graph while it marks (schedmd.c; crit1500-order.md 4):
+    - a breakable true edge that carries anti / output bits too (a lea step only) is split: the bits move to a new
+      edge that still holds the user, and the step has one successor more when its priority is computed;
+    - otherwise the user inherits the step's own true and control predecessors (their priorities are computed already);
+    a node whose predecessors are all breakable is then ordered after the closest earlier control point."""
+    if "dag" in r:
+        return r["dag"]
+    N = r["nodes"]
+    succs, preds = {t: [] for t in N}, {t: [] for t in N}
+    succs[0], preds[0] = [], []
+    marked = r.get("marked")
+    icyc = {}
+    if not marked:       # a log without the break-kind hook: the edges this trace broke (the user issued first)
+        for k, (c, ts) in enumerate(r["issue"]):
+            for j, t in enumerate(ts):
+                icyc[t] = (k, j)
+
+    def edge(a, b, lat, kind, mark=0):
+        e = [a, b, lat, kind, mark]
+        succs[a].append(e)
+        preds[b].append(e)
+        return e
+
+    def update(a, b, kind):
+        for e in preds[b]:
+            if e[0] == a:
+                e[3] |= kind
+                return
+        edge(a, b, 0, kind)
+
+    for a, b, lat, typ, plat, eb in r["edges"]:
+        if a in N and a and (b in N or not b):
+            m = eb & 0x1f if marked else int(bool(b) and icyc.get(b, (0, 0)) < icyc.get(a, (0, 0)))
+            edge(a, b, lat, typ, m)
+    order = sorted((t for t in N if t), key=lambda t: N[t]["lex"])
+    nsucc = {}
+    for i, t in enumerate(order):
+        for e in list(succs[t]):
+            if not e[4] or not e[3] & 1 or e[4] >= 0x10:
+                continue
+            if e[3] & 6:
+                edge(t, e[1], int(bool(e[3] & 4)), e[3] & ~1)
+                e[3] = 1
+                continue
+            for q in list(preds[t]):
+                if q[3] & 1:
+                    old = [x for x in preds[e[1]] if x[0] == q[0]]
+                    if not old:
+                        edge(q[0], e[1], e[2], 1)
+                    elif q[3] & K_CONTROL:
+                        update(q[0], e[1], K_CONTROL)
+                elif q[3] & K_CONTROL:
+                    update(q[0], e[1], K_CONTROL)
+        if all(e[4] for e in preds[t]):
+            cp = next((x for x in reversed(order[:i]) if N[x]["fl"] & CONTROL), 0)
+            if cp:
+                update(cp, t, K_CONTROL)
+        nsucc[t] = len(succs[t])
+    r["dag"] = succs, preds, nsucc
+    return r["dag"]
+
+
+class P6:
+    """SchSchedGraph / SchSelectInstrs / SchmdBreakDep (14.00 10c720d0, 10c722c0, 10c601e0; 15.00 511da260) as a state
+    machine over the DAG alone: nothing is read from the trace but each node's fixed fields. `pick()` is the node the
+    next slot of the cycle takes (None: the cycle ends), `issue(t)` takes it, `next_cycle()` goes on.
+
+    A cycle has up to 3 slots; each walks the ready list (priority descending, lex ascending) from its head and takes
+    the first node whose unit is free (4 units, one node per unit and cycle, none while busy >= 3; unit >= 4 is `any`,
+    counted on unit 0) and whose est <= cycle + max(busy, 0). A node made ready by one slot is visible to the next.
+    The issued ops' costs reach the busy counters after the cycle. An issue raises its successors' est to cycle +
+    max(busy, 0) + latency; a node is ready when only breakable predecessors are left, and its issue breaks those:
+    a predecessor left without a successor is tied to the next control point (the region's branch then waits for it)."""
+
+    def __init__(self, r, prio=None):
+        self.N = N = r["nodes"]
+        s, p, nsucc = dag_state(r)
+        self.succs = {t: list(v) for t, v in s.items()}
+        self.preds = {t: list(v) for t, v in p.items()}
+        self.prio = prio or {t: N[t]["prio"] for t in N}
+        self.order = sorted((t for t in N if t), key=lambda t: N[t]["lex"])
+        self.np = {t: len(self.preds[t]) for t in self.preds}
+        self.nc = {t: len([e for e in self.preds[t] if e[4]]) for t in self.preds}
+        self.est = {t: 0 for t in self.preds}
+        self.ready = [t for t in self.order if self.np[t] == self.nc[t]]
+        self.issued, self.busy, self.cyc = set(), [0, 0, 0, 0], 0
+        self.used, self.costs = set(), []
+        # cl 15.00 only (table key sched_delay_cmp = [cmp, test, jcc opcodes]): SchmdShouldDelayCmp keeps a cmp/test
+        # whose single successor is a jcc out of the pick while that jcc has another unissued predecessor, so the pair
+        # stays adjacent (port-1500.md)
+        self.dly = [int(x, 16) for x in c2trace.c2build.get("sched_delay_cmp", [])]
+
+    def delayed(self, x):
+        N, dly = self.N, self.dly
+        if not dly or N[x]["op"] not in dly[:2] or len(self.succs[x]) != 1:
+            return False
+        j = self.succs[x][0][1]
+        if not j or N[j]["op"] != dly[2]:
+            return False
+        xx, jx = N[x].get("x"), N[j].get("x")
+        if xx and jx and not (xx[1] & 0xff == 1 or xx[2] & 0xff == 1):
+            return False                           # neither of the first two sources is a register
+        if xx and jx and N[x]["op"] == dly[0] and (jx[0] >> 16 & 0x1f) not in (1, 2, 7, 8, 9, 10):
+            return False                           # cmp: only for these jcc type codes
+        return self.np[j] != 1
+
+    def unit(self, x):
+        u = self.N[x]["unit"] & 0xff
+        if u >= 4:
+            return 0 if all(b < 3 for b in self.busy) else None
+        return u if u not in self.used and self.busy[u] < 3 else None
+
+    def pick(self):
+        if len(self.costs) >= ISSUE_RATE:
+            return None
+        for x in sorted(self.ready, key=lambda x: (-self.prio[x], self.N[x]["lex"])):
+            u = self.unit(x)
+            if u is not None and self.est[x] <= self.cyc + max(self.busy[u], 0) and not self.delayed(x):
+                return x
+        return None
+
+    def issue(self, t):
+        u = self.unit(t) or 0
+        at = self.cyc + max(self.busy[u], 0)
+        self.used.add(u)
+        self.costs.append((u, op_cost(self.N[t]["op"])[1]))
+        self.issued.add(t)
+        if t in self.ready:
+            self.ready.remove(t)
+        for e in [e for e in self.preds[t] if e[0] not in self.issued]:        # SchmdBreakDep
+            a = e[0]
+            self.succs[a].remove(e)
+            self.preds[t].remove(e)
+            if not self.succs[a]:                                              # DagMakeForwardControlDep
+                cp = next((x for x in self.order if self.N[x]["lex"] > self.N[a]["lex"] and self.N[x]["fl"] & CONTROL), 0)
+                f = [a, cp, 0, K_CONTROL, 0]
+                self.succs[a].append(f)
+                self.preds[cp].append(f)
+                self.np[cp] += 1
+        for e in self.succs[t]:
+            b = e[1]
+            self.est[b] = max(self.est[b], at + e[2])
+            np, nc = self.np[b], self.nc[b]
+            self.nc[b] -= bool(e[4])
+            self.np[b] -= 1
+            if np != nc and self.np[b] == self.nc[b] and b:
+                self.ready.append(b)
+
+    def next_cycle(self):
+        for u, c in self.costs:
+            self.busy[u] = max(self.busy[u], 0) + c
+        self.busy = [b - 1 for b in self.busy]
+        self.cyc += 1
+        self.used, self.costs = set(), []
+
+
 def simulate_p6(funcs, verbose=False):
-    slot_ready = c2trace.c2build.get("sched_p6_slots")
-    n = bad = 0
+    """-> (picks that match, picks, cycles that end as modelled, cycles)"""
+    tot = [0, 0, 0, 0]
     for name, pre, post, regions in funcs:
         for k, r in enumerate(regions):
-            a, b = _simulate_region_p6(name, k, r, slot_ready, verbose)
-            n += b
-            bad += b - a
-    return n - bad, n
+            tot = [a + b for a, b in zip(tot, _simulate_region_p6(name, k, r, verbose))]
+    return tuple(tot)
 
 
-def _simulate_region_p6(name, k, r, slot_ready=None, verbose=False):
-    """Replay each region's picks with SchSelectInstrs' unit model: 4 units, each takes one instruction per
-    cycle while its busy counter is below 3; an issue adds the op's cost to its unit's counter, every cycle
-    subtracts 1; a node is eligible once its est <= cycle + max(busy, 0). Units >= 4 mean 'any' (unit 0)."""
-    n = bad = 0
-    if True:
-        if True:
-            N = r["nodes"]
-            # cl 15.00 only (table key sched_delay_cmp = [cmp, test, jcc opcodes]): SchmdShouldDelayCmp keeps a
-            # cmp/test whose single successor is a jcc out of the pick while that jcc has another unissued
-            # predecessor, so the pair stays adjacent (port-1500.md)
-            dly = [int(x, 16) for x in c2trace.c2build.get("sched_delay_cmp", [])]
-            succs, preds = {}, {}
-            for ea, eb_ in ((e_[0], e_[1]) for e_ in r["edges"]) if dly else ():
-                succs.setdefault(ea, set()).add(eb_)
-                preds.setdefault(eb_, []).append(ea)       # one entry per edge: DAGNODE +0x24 counts edges
+def _simulate_region_p6(name, k, r, verbose=False):
+    """Every slot of every cycle: the P6 state machine's pick against the traced one, which it then takes. With no miss the
+    machine left alone issues the whole region as traced, cycle by cycle. Cycles that issue fewer than ISSUE_RATE
+    nodes are counted apart: the machine must have found nothing more to issue."""
+    n = bad = nend = badend = 0
+    N, m = r["nodes"], P6(r)
 
-            def delayed(x):
-                if not dly or N[x]["op"] not in dly[:2] or len(succs.get(x, ())) != 1:
-                    return False
-                j = next(iter(succs[x]))
-                if j not in N or N[j]["op"] != dly[2]:
-                    return False
-                xx, jx = N[x].get("x"), N[j].get("x")
-                if xx and jx and not (xx[1] >> 0 & 0xff == 1 or xx[2] & 0xff == 1):
-                    return False                           # neither of the first two sources is a register
-                if xx and jx and N[x]["op"] == dly[0] and (jx[0] >> 16 & 0x1f) not in (1, 2, 7, 8, 9, 10):
-                    return False                           # cmp: only for these jcc type codes
-                return len([p for p in preds.get(j, ()) if p in N and p and p not in issued]) != 1
+    def miss(what, best):
+        if verbose:
+            print("SIM  %s r%d cyc %d: %s, model says %s" % (
+                name, k, m.cyc, what, "lex %d (prio %x)" % (N[best]["lex"], N[best]["prio"]) if best else "nothing"))
 
-            # cl 13.00.9466 only (table key sched_p6_slots; port-1300-9466.md 5): (1) a node first made ready by the
-            # successor walk of the node issued in slot j is visible to slots j+1.. only (SchSelectInstrs walks the
-            # list again from its head after each issue, 1075fe24 -> 1075f7ea); the trace logs a cycle's adds before
-            # its exit, so each first add is placed at the highest slot of this cycle holding one of its
-            # non-breakable predecessors (the edge marks of hook 6). (2) The busy counters change only after the
-            # cycle (SchSchedGraph adds the issued nodes' costs once SchSelectInstrs returns, 1075f768), so every
-            # slot of a cycle tests the counters the cycle began with.
-            spreds, added, pending = {}, set(), []
-            for ea, eb_, _lat, _typ, _plat, mark in r["edges"] if slot_ready else ():
-                spreds.setdefault(eb_, set()).add((ea, mark & 0x1f))
-
-            busy = [0, 0, 0, 0]
-            ready, issued, cyc, last = [], set(), None, None
-            for e in r["events"]:
-                if e[0] == "add":
-                    if slot_ready and e[1] not in added:
-                        added.add(e[1])
-                        pending.append(e[1])
-                    ready.append(e[1])
-                elif e[0] == "sel":
-                    if last is not None:
-                        for c in range(last, e[1]):
-                            busy = [b - 1 for b in busy]
-                    pending = []
-                    cyc, last, snap = e[1], e[1], [t for t in ready if t not in issued]
-                else:
-                    used, late = set(), []
-                    slots = [x for x in e[2] if x]
-                    when = {x: max([j for j, s in enumerate(slots) if (s, 0) in spreds.get(x, ())] or [-1])
-                            for x in pending}
-                    for j, t in enumerate(slots):
-                        pool = snap if j == 0 else [x for x in ready if x not in issued and when.get(x, -1) < j]
-
-                        def unit_ok(x):
-                            u = N[x]["unit"] & 0xff
-                            if u >= 4:
-                                return 0 if all(b < 3 for b in busy) else None
-                            return u if u not in used and busy[u] < 3 else None
-
-                        cand = [x for x in pool if x and unit_ok(x) is not None and
-                                N[x]["est"] <= cyc + max(busy[unit_ok(x)], 0) and not delayed(x)]
-                        n += 1
-                        best = min(cand, key=lambda x: (-N[x]["prio"], N[x]["lex"])) if cand else None
-                        if best != t:
-                            bad += 1
-                            if verbose:
-                                print("SIM  %s r%d cyc %d: issued lex %d (prio %x), model says %s" % (
-                                    name, k, cyc, N[t]["lex"], N[t]["prio"],
-                                    "lex %d (prio %x)" % (N[best]["lex"], N[best]["prio"]) if best else "nothing"))
-                        u = unit_ok(t)
-                        u = 0 if u is None else u
-                        used.add(u)
-                        if slot_ready:
-                            late.append(u)
-                        else:
-                            busy[u] = max(busy[u], 0) + op_cost(N[t]["op"])[1]
-                        issued.add(t)
-                    for u, t in zip(late, slots):
-                        busy[u] = max(busy[u], 0) + op_cost(N[t]["op"])[1]
-                    issued.update(e[2])
-    return n - bad, n
+    for cyc, ts in r["issue"]:
+        while m.cyc < cyc:
+            m.next_cycle()
+        slots = [x for x in ts if x]
+        for t in slots:
+            best = m.pick()
+            n += 1
+            if best != t:
+                bad += 1
+                miss("issued lex %d (prio %x)" % (N[t]["lex"], N[t]["prio"]), best)
+            m.issue(t)
+        if len(slots) < ISSUE_RATE:
+            nend += 1
+            best = m.pick()
+            if best is not None:
+                badend += 1
+                miss("ends after %d issue(s)" % len(slots), best)
+    return n - bad, n, nend - badend, nend
 
 
 def report(funcs, show_all=False):
@@ -759,7 +869,6 @@ def run_rust(a, log=None):
             json.dump(dict(cost=[list(r) for r in (_COST or [])] if a.verify else [], hwt=list(HWT),
                            delay_cmp=[int(x, 16) for x in c2trace.c2build.get("sched_delay_cmp", [])],
                            model=c2trace.c2build.get("sched_model") or "", ready=READY, cyc_entry=CYC_ENTRY,
-                           p6_slots=bool(c2trace.c2build.get("sched_p6_slots")),
                            packed_flags=PACKED_FLAGS, p5_paren=P5_PAREN, p5_opmax=P5_OPMAX, g6=G6_CFG), fp)
         tmp.append(pp)
         argv = ["sched", "log", path, "--params", pp, "--func", a.func]

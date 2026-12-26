@@ -115,14 +115,17 @@ model 13,795/13,798 picks (section 9).
             + sets_branch_flags << 23            // true-dep predecessor of the region's final jcc / jecxz
             + 1 if it is an x87 store            // (+0x40 bit 3 and type class 5)
 
+   `successors` is the count at that moment: SchComputeStaticPriority first marks the node's own out-edges, and marking a
+   breakable `lea` edge that carries anti / output bits too splits it (one successor more, rule 8). Edges broken or added
+   later do not change a priority, so the DAGNODE count read afterwards can differ from the one used.
+
    The shifts are the table `_SchmdHWT` 0x10cd981c = {23, 10, 10, -1, -2, 15, 0} (the critical-path bit has
-   shift -1, i.e. no weight). **[C code; 13,790/13,798: the 8 misses are nodes that gained a successor after
-   their priority was computed]**
+   shift -1, i.e. no weight). **[C code; proved for 15.00; every node, see "The proof"]**
    The memory bonus is worth 32 height levels and the branch-flag bonus beats everything: in practice **loads
    go as early as their dependencies allow, and the compare goes as early as its operands and the last earlier
    flag writer allow**.
 7. **Selection** (`SchSchedGraph` 0x10c720d0, `SchSelectInstrs` 0x10c722c0, `SchmdGetP6FuncUnit` 0x10c5f710)
-   **[C code; 13,795/13,798 picks]**:
+   **[C code; proved for 15.00; every pick, see "The proof"]**:
    - A node enters the ready list when all its predecessors have been issued (or only breakable ones remain,
      rule 8). The list is sorted by priority, descending; **equal priority goes to the lower lexical index, i.e.
      source/IL order** (`SchAddToReadyList` 0x10c72490).
@@ -130,10 +133,13 @@ model 13,795/13,798 picks (section 9).
      `cycle + busy[unit]`; then walk again from the top, up to 3 issues (`_SchmdIssueRate`). Issuing adds the op's
      cost to `busy[unit]`; every cycle subtracts 1; a unit takes one node per cycle and none while `busy >= 3`.
    - An issue on unit U at cycle C raises each successor's est to `C + max(busy[U], 0) + latency`, with busy as at
-     the start of the cycle: SchSchedGraph adds the cycle's costs after SchSelectInstrs returns (13.10.3077
-     107b529d; 13.00.9466 1075fdc1 / 1075f768). The "any" unit (imul) is unit 0 when every unit's busy is below its
-     limit, with no one-per-cycle test. schedwant's replay follows both since 2026-11-28 (port-1300-9466.md 5:
-     9 580 of 9 694 kept 13.10.3077 regions replayed exactly, 9 395 before).
+     the start of the cycle: SchSchedGraph adds the cycle's costs after SchSelectInstrs returns (every build; 15.00
+     511da182). The "any" unit (imul) is unit 0 when every unit's busy is below its limit, with no one-per-cycle test:
+     two imuls can go in one cycle.
+   - The list is walked again from its head for every slot, so a node made ready by slot 1 can go in slot 2 of the same
+     cycle, never before the node that freed it.
+   - **cl 15.00 holds a `cmp` / `test` back** while its jcc waits for another instruction (`SchmdShouldDelayCmp`,
+     port-1500.md 6.3).
    - Units (low byte of the table's unit field): 0 = every integer instruction, 2 = x87, 4 = mul/imul ("any free
      unit", then counted on unit 0). So **at most one integer and one x87 instruction per cycle**, which is why
      integer instructions interleave with x87 runs (x87.md rule 15) and never with each other.
@@ -153,6 +159,11 @@ model 13,795/13,798 picks (section 9).
    listing shows `[esi+20]` for the IL's `[esi+52]`). Some cases need `_Speed` (`/O2`). A plain loop
    `add edx,4 ... mov ecx,[edx]` did not move (a3: an anti-dependence on ecx held the load), so whether a
    break happens needs the trace. **[C code + trace + listing]**
+   Marking and breaking edit the graph (crit1500-order.md 4 has the conditions): the user of a breakable edge inherits
+   the producer's own true and control predecessors; a `lea` edge with anti / output bits is split, and its second half
+   still holds the user; a node whose predecessors are all breakable is ordered after the closest earlier control point;
+   and a predecessor that loses its last successor to a break is tied to the next control point, so the region's jcc (and
+   on 15.00 the compare before it) waits for it.
 9. **Prolog and epilog** (`SchmdAdjustProEpi` 0x10c5f000, `SchmdRestoreProEpi` 0x10c5f510) **[C code + s6/w
    probes]**:
    - Before scheduling, `OPPROLOGEND` is moved up to just after the last prolog instruction that must stay
@@ -512,6 +523,30 @@ evidence for rules 5-7: on v_gg.cpp (/O2 game flags) and the seven `src/cl` unit
 13,798, priority 13,790, selection with the unit/busy model 13,795 (the 3 misses are at cycle 0 of x87 regions in
 v_gg.cpp), plain "highest (prio, -lex) with est <= cycle" 13,658 of 13,729.
 
+## The proof
+
+`c2sched.py --verify` runs the scheduler as a state machine (class `P6`) that reads only the region's DAG, the break
+marks of `SchmdDepIsBreakable` and each node's fixed fields (op, unit, flags, lexical index). At every slot of every cycle its pick
+is compared with the traced one, and so is the end of every cycle. With no miss the machine reproduces the region alone.
+
+Tested **[M]** (2026-12-25): no miss in the heights, the priorities, the picks or the cycle ends.
+
+| code | builds | picks |
+|---|---|---|
+| tests/data (54 to 62 of 63 files compile), /O2 | 12.00.8966, 13.00.9044, 13.00.9466, 13.10.3052, 13.10.3077, 14.00, 15.00 | 45,361 |
+| the same, /O2 /G6 | 12.00.8966 (55 files) | 5,223 |
+| lifted game functions, /O1, /O2, /arch:SSE2 /fp:fast | 15.00 (717 functions), 14.00 and 13.10.3077 (120 each) | 227,678 |
+
+(12.00.8966 at its default /G5 and 13.00.9044 use the Pentium model `simulate_p5`, which still takes readiness from the
+trace.)
+
+Proved against the machine code of c2.dll 15.00.30729.1 with z3, for every field value: `python3
+tools/regsm/schedpick.py` (25 s). It covers the walk over the ready list with its unit, held-compare and earliest-cycle tests; taking a
+node off the list; a successor edge's est, predecessor counts and readiness; the sorted insert (**priority is compared
+unsigned**, then the lexical index); the costs after a cycle; the height step and the priority formula. Ten wrong models (`schedpick.py
+tie`, ...) must fail, and do. Not proved, only tested: which edges break, what breaking does to the graph
+(`SchmdDepIsBreakable`, `SchmdBreakDep`), and the DAG itself (`DagBuildGraph`).
+
 ## Unknown / not covered
 
 - **The aliasing rule behind rule 4 (when a load may cross a store), read in the code. [C code; probes where
@@ -555,8 +590,6 @@ v_gg.cpp), plain "highest (prio, -lex) with est <= cycle" 13,658 of 13,729.
     (by the code they follow 2 and 3: same pointer value number → range test, otherwise set intersection).
 - When exactly a dependency is breakable (`SchmdDepIsBreakable`'s cases for lea/shl and the `_Speed`
   differences), and how `SchmdBreakDep` chooses which uses to rewrite.
-- The 3 selection misses: x87 regions where the first pick differs from the model (unit 2 busy or
-  `SchmdBadForFPSch` at /O2).
 - `SchmdBuildFPTrueDep` (the x87 stack-order chain) and `SchmdShiftOPParenDep` were not read; x87.md rule 15
   covers their effect.
 - Flag 8 in FUNC+0xac (rule 1) was identified only by outcome.

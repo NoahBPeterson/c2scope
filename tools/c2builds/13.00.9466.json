@@ -1816,7 +1816,6 @@
  "symkeys_sort_ret": "1070ef60",
  "symkeys_wt_op0": "248",
  "symkeys_wt_idx": "both",
- "sched_p6_slots": true,
  "symkeys_tycls": {
   "1": "i",
   "2": "u",

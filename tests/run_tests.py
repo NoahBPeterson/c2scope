@@ -156,6 +156,30 @@ def sched_verify_tests():
 
 sched_verify_tests()
 
+
+def sched_model_tests():
+    """c2sched --verify's state machine (docs/c2/sched.md 7): every pick and every cycle's end of each region, on the
+    sources that once had a miss: a node made ready within the cycle and two imuls in one cycle (bdiff, splitnum,
+    icount), a successor added or taken off after the priorities (loadcse), a split lea edge (realize2), a broken edge
+    that ties its producer to the branch (x87stack), rdtsc's cost (schedtsc; the 15.00 table)."""
+    from concurrent.futures import ThreadPoolExecutor
+    names = ["bdiff.c", "splitnum.c", "icount.cpp", "loadcse.cpp", "realize2.cpp", "x87stack.cpp", "schedtsc.c"]
+
+    def one(n):
+        return script("c2sched.py", os.path.join(HERE, "tests", "data", n), "--func", "", "--verify", "-v", "--",
+                      "/nologo", "/O2", "/TP" if n.endswith("cpp") else "/TC")
+    with ThreadPoolExecutor(4) as ex:
+        for n, out in zip(names, ex.map(one, names)):
+            got = re.findall(r"^(rule [56] |rule 7 with|        \(cycles).*: (\d+) of (\d+)", out, re.M)
+            if not got and re.search(r"error C\d+|not supported", out):
+                skip("sched --verify %s" % n, "this compiler does not take the source")
+                continue
+            check("sched --verify %s: heights, priorities, picks and cycle ends all as traced" % n,
+                  (len(got) >= 3, [g for g in got if g[1] != g[2]]), (True, []))
+
+
+sched_model_tests()
+
 FP = os.path.join(HERE, "tests", "data", "fpclasses.c")
 if lacking("sse2"):
     skip("regs --all-classes: XMM and x87 values (fpclasses.c)", lacking("sse2"))
