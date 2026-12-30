@@ -33,6 +33,17 @@ class Image:
         self.pe = pefile.PE(self.path, fast_load=True)
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
         self.size = self.pe.OPTIONAL_HEADER.SizeOfImage
+        # recorded at load, while C2_BUILD still selects this image. containing() must not
+        # re-read the ambient build later: checkers restore it before the lookup.
+        self.sparse = tbl is not None
+        self.c2_build = c2build.name() if tbl else None
+        for sec in self.pe.sections:
+            raw = sec.Name
+            nm = raw.rstrip(b"\0") if isinstance(raw, bytes) else raw.rstrip("\0")
+            if nm in (b".text", ".text"):
+                self.text_lo = self.base + sec.VirtualAddress
+                self.text_hi = self.text_lo + sec.Misc_VirtualSize
+                break
         import pemem
         self.data = pemem.mapped(self.pe)
         self.rows, self.by_va, self.by_sym = [], {}, {}

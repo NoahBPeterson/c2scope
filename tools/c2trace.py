@@ -8303,9 +8303,18 @@ def containing(img, va):
     import bisect
     k = bisect.bisect_right(img.starts, va) - 1
     r = img.by_va[img.starts[k]] if k >= 0 else None
-    if c2build.table() and not (r and va < r["va"] + r["size"]) and img.base + 0x1000 <= va < img.base + TEXT_HDR_VSIZE + 0x1000:
-        # a build without a PDB (functions scattered by BBT, sizes unknown): any .text address can be hooked;
-        # the caller is responsible for it being an instruction that nothing branches into the middle of
+    # a table build ships a sparse index (no PDB; functions scattered by BBT, sizes unknown): any address in
+    # that image's own .text can be hooked. sparseness and the .text bounds belong to the image, taken when it
+    # was loaded. ambient C2_BUILD and the import-time TEXT_HDR_VSIZE describe whichever build this process
+    # started as, and a checker restores that before the lookup, so they are only the fallback for an image
+    # that recorded neither. the caller still has to check the address is an instruction nothing branches into.
+    sparse = getattr(img, "sparse", None)
+    if sparse is None:
+        sparse = bool(c2build.table())
+    lo, hi = getattr(img, "text_lo", None), getattr(img, "text_hi", None)
+    if lo is None or hi is None:
+        lo, hi = img.base + 0x1000, img.base + TEXT_HDR_VSIZE + 0x1000
+    if sparse and not (r and va < r["va"] + r["size"]) and lo <= va < hi:
         return dict(va=va, size=16, symbol="%08x" % va, flags="address")
     return r if r and va < r["va"] + r["size"] else None
 
