@@ -34,6 +34,7 @@ dependencies = [
  "indexmap",
  "metrics",
  "regex",
+ "serde",
  "serde_json",
 ]
 

@@ -15,6 +15,7 @@
 //! The same through `call` in process: the extension module's `c2force(cmd, text)` (crates/pyext), which
 //! tools/c2force.py prefers (no process per question).
 
+pub mod directive;
 pub mod flow;
 pub mod frame;
 pub mod log;
