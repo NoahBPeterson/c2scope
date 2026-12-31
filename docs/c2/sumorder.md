@@ -1,0 +1,70 @@
+# sumorder: the source edit that turns a sort round
+
+`symkeys.py sites --asm-vs` says which commutative sorts (x87 sums, products) come out in another order than the original's.
+`symkeys.py levers` says which symbol keys would have to move, but not what to write. `tools/sumorder.py` searches for the C++:
+
+```
+uv run tools/sumorder.py SRC --func F --asm-vs orig.s -- /O2 /MT /Gy /TP          # why, then the search
+uv run tools/sumorder.py SRC --func F --asm-vs orig.s --why -- ...                # one traced compile: why only
+uv run tools/sumorder.py SRC --func F --asm-vs orig.s --list                      # the edits it would make, no compile
+```
+
+It is Rust (`tools/c2rs/crates/sumorder`, `c2scope sumorder`); the Python program starts it and makes the traced compiles.
+The builds are those of `symkeys.py sites --asm-vs`.
+
+## 1. Why a sort is wrong
+
+A sort weight is `SU << 24 | count << 16 | hash16` (symkeys.md 2); the larger is evaluated first, the sort is stable and runs
+twice. The report gives, per WRONG sort, each operand's weight in both passes and the part that decides each pair:
+
+| decided by | what turns it round |
+|---|---|
+| SU | the operand's shape: `[p+0]` is SU 1 in pass 1 where `[p+4]` is SU 2; no key does it (`sulever.py`) |
+| count | the number of terms under the operand: grouping |
+| hash | the key of a symbol under the operand |
+| tie | equal weights in pass 2: the order is pass 1's, so either pass 2's hash has to differ or pass 1's order has to change |
+
+Then it gives one symbol's key every value modulo 2048 and prints the values that give every wanted order and break no right
+one. The hash of a memory operand `[base+0]` keeps few bits of the base's key (`8 + (h(base) << 8)`), so the answer is often a
+residue: "key mod 8 = 7". For a variable of an inline helper that is expanded several times it also prints what the same variable of
+the other expansions has to stay at.
+
+## 2. The search
+
+1. Each construct class is applied at every place it fits. No edit adds a line. `--list` prints them.
+2. Each edit is traced alone. An edit whose code differs by more than registers, frame offsets, `fxch` and order is dropped
+   ("new code"); one that leaves the symbol stream as it was too ("no effect"). From the others the tool keeps the difference
+   of their allocation stream from the base's.
+3. Differences made at different places are put into the base's stream together and the allocator model gives every key, so a
+   combination costs no compile. All pairs are predicted; from three edits on, the `--beam` best smaller sets are extended
+   (`--depth`). The operand weights then say whether every wanted order holds and every right one is kept.
+4. The `--verify` best predicted sets are compiled. The best source goes to `--out`, with a patch on stdout.
+
+| class | the edit |
+|---|---|
+| `subscript` | `v[i]` as `(*(v.begin() + (i)))`, `v.begin()[i]`, `(&v[0])[i]` |
+| `helper-params` | one call through a copy of its inline helper with the parameters in the other order, or one taken by value |
+| `helper-body` | the same with a second reference to a parameter, or the result in a named local |
+| `helper-layer` | the call through one more inline function |
+| `arg-local` | an argument named by a reference before the statement |
+| `result-local` | the helper's result in a named local |
+| `target-ref` | the assigned object named by a reference |
+| `ref-twice` | a reference declared twice, one use through the second |
+| `const-name` | a float constant named by a local |
+| `value-name` | an array element passed to a call named by a local |
+| `loop-var` | a loop variable declared before its loop |
+| `names` | N more initialised locals at the start of a block (traced for N = 1, predicted to `--names`) |
+
+A `helper-*` edit writes the copy (`rot__so2_r`) on the line where the helper ends. It says "this call was another helper, or the
+same one written otherwise"; look for the function the original had before keeping it. `names` is likewise a statement about how many
+locals the original had, not about their being unused.
+
+The table the tool prints has, per class, how many edits were made, not tried (`--max-compiles`), did not compile, changed the code,
+had no effect and moved keys. "none found" therefore means: none of these, alone or in sets of up to `--depth`.
+
+## 3. What it does not do
+
+- A tie whose order is pass 1's is not predicted when a key under it changes: such a set is marked open and only a compile tells.
+- Two edits that change the same stretch of the symbol stream are not combined.
+- Edits to header helpers, to other functions of the unit and to declarations of types are not made.
+- It fixes orders. Another difference (a copy, a register) stays: the exit status is 0 only at bdiff 0.

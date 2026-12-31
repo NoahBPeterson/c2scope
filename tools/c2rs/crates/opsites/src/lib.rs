@@ -236,21 +236,9 @@ pub fn swap_lines(m: &Model, an: &Analysis) -> (Vec<(usize, String)>, Vec<(Strin
     (out, cnt.into_iter().collect())
 }
 
-pub fn run(argv: Vec<String>) -> i32 {
-    let Some(path) = argv.first() else {
-        eprintln!("usage: c2scope opsites IN.json|-   (tools/opsites.py writes IN; see crates/opsites/src/lib.rs)");
-        return 2;
-    };
-    let data: Value = if path == "-" {
-        serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|e| c2core::die(&format!("c2scope opsites: stdin: {}", e)))
-    } else {
-        c2core::read_json(path)
-    };
+/// What tools/opsites.py hands over (rust_payload) as the analysis reads it; `m` is the model of its `export`.
+pub fn input<'a>(data: &Value, m: &'a Model<'a>) -> Input<'a> {
     let g = |k: &str| data.get(k).unwrap_or(&Value::Null);
-    let build = c2core::Build::select(g("build").as_str());
-    let funcs = symkeys::model::load(&Value::Array(vec![g("export").clone()]));
-    let Some(f) = funcs.first() else { c2core::die("c2scope opsites: no function in `export`") };
-    let m = Model::new(f, Params::from_build(&build));
     let b = g("bundle");
     let listing: Vec<Listing> = b.get("listing").and_then(|x| x.as_array()).map(|rows| {
         rows.iter().filter_map(|r| r.as_array()).map(|r| {
@@ -267,7 +255,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         }).collect()
     }).unwrap_or_default();
     let addrs: Option<Vec<i128>> = orig.get("addrs").and_then(|x| x.as_array()).map(|a| a.iter().map(int_of).collect());
-    let inp = Input {
+    Input {
         listing,
         final_: lines_of(b.get("final")),
         codegen: lines_of(b.get("codegen")),
@@ -276,8 +264,26 @@ pub fn run(argv: Vec<String>) -> i32 {
         orig: rows,
         orig_addrs: addrs,
         ctx: Ctx { x64: g("x64").as_bool().unwrap_or(false), x87_var_first: g("x87_var_first").as_bool().unwrap_or(false) },
-        m: &m,
+        m,
+    }
+}
+
+pub fn run(argv: Vec<String>) -> i32 {
+    let Some(path) = argv.first() else {
+        eprintln!("usage: c2scope opsites IN.json|-   (tools/opsites.py writes IN; see crates/opsites/src/lib.rs)");
+        return 2;
     };
+    let data: Value = if path == "-" {
+        serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|e| c2core::die(&format!("c2scope opsites: stdin: {}", e)))
+    } else {
+        c2core::read_json(path)
+    };
+    let g = |k: &str| data.get(k).unwrap_or(&Value::Null);
+    let build = c2core::Build::select(g("build").as_str());
+    let funcs = symkeys::model::load(&Value::Array(vec![g("export").clone()]));
+    let Some(f) = funcs.first() else { c2core::die("c2scope opsites: no function in `export`") };
+    let m = Model::new(f, Params::from_build(&build));
+    let inp = input(&data, &m);
     let an = analyse::analyse(&inp);
     let specs = site_specs(&m, &an.recs);
     let (same, swap, fixed, nopen, text) = tally(&m, &an.recs);

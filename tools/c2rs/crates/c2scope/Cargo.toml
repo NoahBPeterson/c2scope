@@ -26,3 +26,4 @@ opsites.workspace = true
 c2force.workspace = true
 neartriage.workspace = true
 toolchain.workspace = true
+sumorder.workspace = true
