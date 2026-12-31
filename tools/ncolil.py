@@ -57,7 +57,6 @@ ILBENCH_USE = (
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _XMM_NAME_RE = re.compile(r"^(?:[dif]?xmm|[yz]mm)(\d+)[hls]?$")
-_ZMM_RE = re.compile(r"^zmm(\d+)(h?)$")
 _NON_ALLOC_REGS = re.compile(r"^(?:k[0-7]|mm[0-7]|bnd[0-3]|tmm[0-7]|cr\d|dr\d|tr\d|[cdefgs]s|ssp[d]?)$")
 _WIN64_XMM_VOL = frozenset("xmm%d" % k for k in range(6))
 _WIN64_XMM_ALL = frozenset("xmm%d" % k for k in range(16))
@@ -108,102 +107,16 @@ def reg_matches_type(reg_name, ty):
 
 
 def normalize_raw_il(lines, build_ver):
-    """Normalize 19.16 / 19.29 raw `R`/`S` IL dump lines to 17.00 leaf/SYM word layout.
-
-    Observed black-box layout differences on 19.16 & 19.29 (zero disassembly):
-    - `SYM` (`S` line): `[sym, type, key, name, flags, 0, root, sub, ..., size, off]` vs 17.00's
-      `[sym, type, name, flags, root, sub, 0, 0, 0, key, size, off]`;
-    - Leaf `R` lines: `OPREG..OPSCALED` shift by `OPREG_BY_BUILD[ver] - 0x4fb`, type word `w[4]` carries
-      upper flags (`& 0xffff`), and `REG` leaf address-component flag bit moved from `0x80` to `0x20`.
-    """
-    if build_ver.startswith("17.00"):
-        return list(lines)
-    opreg = OPREG_BY_BUILD.get(build_ver)
-    delta = (opreg - 0x4FB) if opreg else 0
-    out = []
-    in_leaf = False
-    for ln in lines:
-        k = ln[:1]
-        if k in "BLKI":
-            in_leaf = False
-            out.append(ln)
-        elif k == "R":
-            parts = ln.split()
-            addr = parts[1]
-            w = [int(x, 16) for x in parts[2:]]
-            if build_ver.startswith("19.38"):     # tuples and leaves have no leading vtable word: put a 0 back
-                w.insert(0, 0)
-            if not in_leaf:
-                in_leaf = True
-                out.append("R " + addr + " " + " ".join("%x" % x for x in w))
-            else:
-                if len(w) > 4:
-                    kind = w[3] & 0xFF
-                    if delta and opreg <= w[2] <= opreg + 8:
-                        w[2] -= delta
-                    w[4] &= 0xFFFF
-                    if kind == 1 and len(w) > 7 and (w[7] & 0x20):
-                        w[7] = (w[7] & ~0x20) | 0x80
-                out.append("R " + addr + " " + " ".join("%x" % x for x in w))
-        elif k == "S":
-            parts = ln.split()
-            w = [int(x, 16) for x in parts[1:]]
-            if len(w) >= 12:
-                nw = [w[0], w[1] & 0xFFFF, w[3], w[4], w[6], w[7], 0, 0, 0, w[2], w[10], w[11]]
-                out.append("S " + " ".join("%x" % x for x in nw))
-            else:
-                out.append(ln)
-        else:
-            out.append(ln)
-    return out
+    """A modern build's raw `R` / `S` IL dump lines in 17.00's leaf and SYM word layout (crates/ncol/src/il.rs)."""
+    import c2ncol
+    return c2ncol.normalize_raw_il(lines, build_ver)
 
 
-def normalize_phys_regs(lines, reg_alias):
-    """Normalize AVX-512 `zmmN[h]` physical-register prefixes in `I` lines to 17.00-compatible `ymmN[h]`.
-
-    Preserves 17.00 bank-specific names (`fxmmNs`, `fxmmNl`, `xmmN`, `dxmmN`, `ixmmN`, `ymmN`) and
-    upper-half call-clobber markers (`ymm6h..ymm15h`) so `ncolsim._phys_upper` and `il_prefs_of`
-    retain exact bank membership and Win64 callee-saved xmm6..15 availability across calls.
-    """
-    out = []
-    for ln in lines:
-        if not ln.startswith("I "):
-            out.append(ln)
-            continue
-        head, sep, ops = ln.partition(" | ")
-        if not sep:
-            out.append(ln)
-            continue
-        d, _, s = ops.partition("<-")
-        tail = ""
-        if s.endswith(" ->"):
-            s = s[:-3]
-            tail = " ->"
-
-        def _fix_side(side_s):
-            res = []
-            for tok in ncolsim._ops(side_s):
-                if tok.startswith("[") or ":" not in tok:
-                    res.append(tok)
-                    continue
-                body, ty = tok.rsplit(":", 1)
-                if "=" in body:
-                    a, b = body.split("=", 1)
-                    m = _ZMM_RE.match(a)
-                    if m and int(m.group(1)) < 16:
-                        res.append("ymm%s%s=%s:%s" % (m.group(1), m.group(2), b, ty))
-                        continue
-                else:
-                    m = _ZMM_RE.match(body)
-                    if m and int(m.group(1)) < 16:
-                        res.append("ymm%s%s:%s" % (m.group(1), m.group(2), ty))
-                        continue
-                res.append(tok)
-            return " ".join(res)
-
-        ds, ss = _fix_side(d), _fix_side(s)
-        out.append("%s | %s <- %s%s" % (head, ds, ss, tail) if ds else "%s | <- %s%s" % (head, ss, tail))
-    return out
+def normalize_phys_regs(lines, reg_alias=None):
+    """The `I` lines with AVX-512's `zmmN[h]` as 17.00's `ymmN[h]`; the bank names (`fxmmNs`, ..) and the upper halves a
+    call clobbers stay as they are (crates/ncol/src/il.rs)."""
+    import c2ncol
+    return c2ncol.normalize_phys_regs(lines)
 
 
 def split_disjoint_webs(pre_lines, pre_tups):

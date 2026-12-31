@@ -844,7 +844,7 @@ them on the original stack.
 | 0x1006a348 (BestCoverage) | 6 | per register: ecx = best cluster score (0x80000000 = none), [ebp-0x20] = physreg SYM*, [ebp-0x98] = best so far, [ebp-0x38] = L, [ebp-0x7c] = R |
 | 0x1006aeb3 (BestCoverage) | 9 | new best: ecx = score, edx = cluster, [ebp-0x20] = physreg SYM* |
 | 0x100c69ca (TryToImprove exit) | 6 | eax = stolen physreg SYM* or 0. Displaces the `ret 0x14` |
-| 0x100d7b53 (NColBuildInfo, a REGSET leaf) | 7 | esi = the kind-0xa leaf (+0x24 its register-set sparse BV: {head, pool}, nodes {base, low, high, next}); [esp+0xc] = tup#, [esp+0x1c] = Tuple*. Second displaced instruction is esp-relative. `c2ncol.REGSET_HOOK` (12.4) |
+| 0x100d7b53 (NColBuildInfo, a REGSET leaf) | 7 | esi = the kind-0xa leaf (+0x24 its register-set sparse BV: {head, pool}, nodes {base, low, high, next}); [esp+0xc] = tup#, [esp+0x1c] = Tuple*. Second displaced instruction is esp-relative. `x64::REGSET` in crates/ncol/src/hooks.rs (12.4) |
 | 0x1006a348 (BestCoverage, one register done) | 6 | `c2ncol.COVREG_HOOK` (`--cov`): ecx = the register's best cluster score, [ebp-0x20] = P, [ebp-0x98] = best so far, [ebp-0x4c] = its clusters (+0x10 / +0x14 begin / end, +0x18 / +0x1c benefit / cost, +8 / +0xc blocks). The displaced cmp feeds the jg after it |
 | 0x1006aeb3 (BestCoverage, new best) | 9 | `c2ncol.COVBEST_HOOK`: ecx = score, edx = the cluster |
 | 0x100c7a20 (NColSeparateProcessedRegion entry) | 6 | `c2ncol.SEPARATE_HOOK`: [esp+8] = nRanges, edx = R (+0x24 / +0x28 first / last appearance), TLS+0xf668 the pieces (0x18 bytes each: begin, end, first / last appearance, count, flag) |
@@ -1310,7 +1310,7 @@ adler32-like loop); `ncolsim_ilread_tests`.
 **Calls' clobber sets: the REGSET probe [C].** NColBuildInfo's backward walk (0x100d7b4b) takes every kind-0xa leaf
 (OPREGSET 0x50b, `regset:0` in the dump), walks its register-set sparse BV (+0x24) with SbvNextEx, marks each register
 used (P+9 |= 0x10) and ORs `NColPhysregOverlapsBvs[reg]` into the set that NColStartAvailability splits. `c2ncol.py
---export --il` hooks 0x100d7b53 (`REGSET_HOOK`, defined in the tool like PRE_HOOK: `mov ecx, [esi+0x24]; lea edx,
+--export --il` hooks 0x100d7b53 (`x64::REGSET`, defined in crates/ncol/src/hooks.rs like `x64::BEFORE`: `mov ecx, [esi+0x24]; lea edx,
 [esp+0x38]`, 7 bytes, nothing branches inside) and logs the tuple, its number and the BV's nodes; the record gets
 `regsets` ([] for a function without such a leaf). What the sets say: a call to another unit clobbers rax rcx rdx r8..r11
 (minus the return register, a destination of its own) and **ymm0..15 when the caller has no floating point, ymm0/1..5
@@ -1852,7 +1852,7 @@ uv run tools/ncolsim.py why F.json --func F 'buf$1' ebx                  # what 
 uv run tools/ncolsim.py replay F.json        # the model against the trace (also prio, sim)
 ```
 
-`c2ncol.py` reads the build table (`is_x86()`, `tls()`, `state_export_specs()`): the x86 availability lists (eax..edi
+`c2ncol.py` reads the build table (crates/ncol/src/build.rs `Target`): the x86 availability lists (eax..edi
 and the two xmm banks), the preference windows (eax..edi, ymm0..7) and the one anti-preference set. `--absent`, `--cov`
 and `--dpa`, and `--il`'s extra probes (the IL before NColSubsumption, the REGSET sets, NColMdPerFuncInit's inputs),
 sit inside the x64-target code and are refused or left out on x86; plain `--il` (the IL after prioritization) works.

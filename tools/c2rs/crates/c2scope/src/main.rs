@@ -8,6 +8,7 @@
 //!   c2scope trace regs|scratch|regmap LOG ..   the register reports of c2trace.py from a kept trace log (crates/trace)
 //!   c2scope trace il|merges|loopheads LOG ..   the reports of c2trace.py's commands of these names on a kept trace log
 //!   c2scope ncolsim prio|replay|sim|ilin EXPORT.json..   the NColor model of tools/ncolsim.py (crates/ncolsim)
+//!   c2scope ncol SRC --func F ..   which register NColor gave each candidate, traced: tools/c2ncol.py (crates/ncol)
 //!   c2scope sched want|log ..  schedwant.py's perturbation replays of one region (x86 / x64), c2sched.py on a kept
 //!                             log (--log: the report, --verify); tools/c2rs/crates/sched
 //!   c2scope sched17 check EXPORT.json   c2sched_x64.py EXPORT.json: the x64 replay model against the traced order
@@ -38,6 +39,7 @@ fn main() {
         "metrics" => std::process::exit(metrics::run(args)),
         "trace" => std::process::exit(trace::run(args)),
         "ncolsim" => std::process::exit(ncolsim::run(args)),
+        "ncol" => std::process::exit(ncol::cli::run(args)),
         "slots" => std::process::exit(slots::run(args)),
         "sched" => std::process::exit(sched::run(args)),
         "inlinefind" => std::process::exit(inlinefind::cli::run(args, neartriage::apart)),

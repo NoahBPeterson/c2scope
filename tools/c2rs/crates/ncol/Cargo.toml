@@ -1,0 +1,13 @@
+[package]
+name = "ncol"
+version.workspace = true
+edition.workspace = true
+description = "NColor traced (cl 17.00 x64 / x86, 19.29, 19.38): the hooks, the records and the report of tools/c2ncol.py"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+toolchain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap = { workspace = true, features = ["serde"] }

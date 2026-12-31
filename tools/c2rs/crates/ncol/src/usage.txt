@@ -1,0 +1,34 @@
+The register allocator NColor of cl 17.00 (x64, and x86: 17.00-x86 runs it for every function too), traced:
+which register every candidate got, and in which order.  Doc: docs/c2/ncolor.md (x86: section 15)
+
+usage: c2ncol.py diff LEFT.json RIGHT.json --func F [--watch var other@last] [--fail-on-change]
+       c2ncol.py SRC --func F [--why] [--absent] [--raw] [--keep DIR] [-- <cl args>]   (--c2 17.00 or 17.00-x86)
+       c2ncol.py SRC --export OUT.json [--func F] [--il [--cov] [--dpa]] [--absent] [-- <cl args>]
+
+NColor is not the x86 back end's graph colourer (Color / Spillcosts / ChoosePhysReg, docs/c2/regalloc.md): it takes
+the candidates (lifetimes of temporaries and variables) one at a time in priority order, and gives each the first
+register in its order that is available over the whole lifetime; when none is, the best-covered part becomes a
+region of its own and the rest is processed again. The report lists, in processing order:
+
+  #  candidate (variable or tN)  priority  tuples first..last  ->  register per region  [first choice]  notes
+and, after allocation, the callee-saved registers NColPostspill gave back.
+
+  --func F    the function (--export: optional, empty: all of them)
+  --why       the appearances per block and the priority formula of every candidate
+  --absent    also every local and parameter with NO row, and why: from GrgIdentifyCandidates' leaf walk (the
+              identify-time refusals: volatile, the enregister test, the leaves it turned into candidates that NColor
+              never saw) and the IL at dop2_PreLowerGlobalOpts' entry (the references GlobalOptimize removed, with their
+              def sites and the value's carrier). Needs hooks.regs_cand in the build table (17.00)
+  --raw       the trace log instead
+  --keep DIR  keep the compile's files there
+  --export F  every function's NColor run as JSON (candidates, liveness, initial availability): ncolsim's input
+  --il        with --export: also the IL after prioritization, with raw words (T R: branch targets) and each leaf's symbol
+              (T S: root, size, offset), the IL at NColSubsumption's entry and every REGSET leaf's registers (the calls'
+              clobber sets), for ncolsim's trace-free inputs (docs/c2/ncolor.md 11, 12)
+  --cov       with --export --il: NColBestCoverage's scores and clusters per register, its new bests and the ranges
+              NColSeparateProcessedRegion keeps (candidates get cov, covbest, separate: the pieces, kept and rest;
+              docs/c2/ncolor.md 4.4, 4.5)
+  --dpa       with --export --il --cov: NColDeterminePhysregAvail's order loop per region (candidates get dpa: [event,
+              register ..]; docs/c2/ncolor.md 4.3)
+
+Hook points: tools/c2builds/<build>.json hooks.ncol (candidate, first choice, region store, spill-back, rewrite).

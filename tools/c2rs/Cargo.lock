@@ -45,6 +45,7 @@ dependencies = [
  "c2force",
  "inlinefind",
  "metrics",
+ "ncol",
  "ncolsim",
  "neartriage",
  "opsites",
@@ -63,6 +64,7 @@ dependencies = [
  "c2core",
  "c2force",
  "metrics",
+ "ncol",
  "pyo3",
  "pyo3-build-config",
  "serde",
@@ -206,6 +208,18 @@ dependencies = [
 [[package]]
 name = "metrics"
 version = "0.1.0"
+
+[[package]]
+name = "ncol"
+version = "0.1.0"
+dependencies = [
+ "c2core",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "toolchain",
+ "trace",
+]
 
 [[package]]
 name = "ncolsim"

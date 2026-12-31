@@ -19,6 +19,7 @@ metrics.workspace = true
 c2core.workspace = true
 trace.workspace = true
 ncolsim.workspace = true
+ncol.workspace = true
 slots.workspace = true
 sched.workspace = true
 inlinefind.workspace = true

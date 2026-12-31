@@ -7122,6 +7122,12 @@ def symkeys17_rs_tests():
         print(r.stdout[-3000:], r.stderr[-2000:])
     check("regs, scratch, regmap: the saved reports, snapshots and records (tests/regs_saved.py; nine builds)",
           (m.group(1) == m.group(2) and int(m.group(2)) > 600) if m else r.stderr[-300:], True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "ncol_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^ncol_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("c2ncol: the saved reports and exports on kept logs (tests/ncol_saved.py; 17.00 x64 and x86, 19.38)",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 200) if m else r.stderr[-300:], True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "toolchain_saved.py")], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^toolchain_saved: (\d+) of (\d+) the same", r.stdout, re.M)
     if VERBOSE or not m or m.group(1) != m.group(2):
