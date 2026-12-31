@@ -2,11 +2,18 @@
 name = "slots"
 version.workspace = true
 edition.workspace = true
-description = "The stack-slot packer replay of tools/c2slots.py (Model, what-if edits) and the search loops of c2slots.py search / slotwant.py"
+description = "The stack-slot tools: tools/c2slots.py (the packer replay, the original's slots) and tools/slotwant.py"
 
 [dependencies]
 c2core.workspace = true
-serde_json.workspace = true
+c2force.workspace = true
+inlinefind.workspace = true
+metrics.workspace = true
+neartriage.workspace = true
+toolchain.workspace = true
+trace.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 regex.workspace = true
 rayon.workspace = true
+indexmap = { workspace = true, features = ["serde"] }

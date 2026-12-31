@@ -73,7 +73,11 @@ pub fn disasm(code: &[u8], at: u64, x64: bool) -> Option<Dis> {
     d.decode_out(&mut i);
     let len = first.size as usize;
     let k = if i.is_invalid() { None } else { Some(d.get_constant_offsets(&i)) };
-    let mn = first.mn.as_str().to_string();
+    let mn = match first.mn.as_str() {
+        "fcomip" => "fcompi".to_string(), // capstone's names, as an orig.s has them
+        "fucomip" => "fucompi".to_string(),
+        m => m.to_string(),
+    };
     let branch = (0..i.op_count()).any(|n| matches!(i.op_kind(n), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64));
     let logic = matches!(mn.as_str(), "and" | "or" | "xor" | "test" | "mov" | "movabs");
     let mut bits_of_first = if x64 { 64 } else { 32 };
@@ -107,6 +111,8 @@ pub fn disasm(code: &[u8], at: u64, x64: bool) -> Option<Dis> {
                     if logic {
                         let w = if out.is_empty() { 32 } else { bits_of_first.max(8) };
                         unum(if w >= 64 { full as u64 } else { full as u64 & ((1u64 << w) - 1) })
+                    } else if let Some(w) = full_width(&i).filter(|_| full < 0) {
+                        unum(full as u64 & ((1u64 << w) - 1)) // not sign-extended: capstone writes it unsigned
                     } else if mn.starts_with("ret") || mn == "enter" || mn == "int" || full >= 0 {
                         unum(if full < 0 { v32 as u64 } else { full as u64 })
                     } else {
@@ -134,6 +140,16 @@ pub fn disasm(code: &[u8], at: u64, x64: bool) -> Option<Dis> {
         len,
         disp: k.as_ref().and_then(|k| field(k.has_displacement(), k.displacement_offset(), k.displacement_size())),
         imm: k.as_ref().and_then(|k| field(k.has_immediate(), k.immediate_offset(), k.immediate_size())),
+    })
+}
+
+/// The width of an immediate that fills its operand (no sign extension from a shorter one).
+fn full_width(i: &Instruction) -> Option<u32> {
+    (0..i.op_count()).find_map(|n| match i.op_kind(n) {
+        OpKind::Immediate8 => Some(8),
+        OpKind::Immediate16 => Some(16),
+        OpKind::Immediate32 => Some(32),
+        _ => None,
     })
 }
 

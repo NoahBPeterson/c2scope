@@ -87,7 +87,7 @@ impl Listing {
     }
 }
 
-fn canon_listing(mn: &str, ops: &str) -> (String, String) {
+pub fn canon_listing(mn: &str, ops: &str) -> (String, String) {
     if matches!(mn.to_lowercase().as_str(), "test" | "xchg") {
         let o: Vec<String> = split_ops(ops).iter().map(|x| x.trim().to_string()).collect();
         let reg = |t: &str| rx!(r"(?i)\A(?:r[abcd]x|r[sd]i|r[sb]p|r(?:[89]|1[0-5])[dwb]?|[sd]il|[sb]pl|e?[abcd]x|[abcd][lh]|e?[sd]i|e?[sb]p)\z").is_match(t);
@@ -346,7 +346,7 @@ pub fn proc_names(text: &str) -> Vec<(usize, &str)> {
 }
 
 /// (start, end) of the PROC .. ENDP text of the function selected by `func` (c2trace.listing_proc).
-fn listing_proc(text: &str, func: &str) -> Result<(usize, usize), String> {
+pub fn listing_proc(text: &str, func: &str) -> Result<(usize, usize), String> {
     let pat = c2core::anon_ns(&c2core::func_pat(func));
     let procs = proc_names(text);
     let endp = |at: usize| text[at..].find("ENDP").map(|e| (at, at + e)).ok_or_else(|| "a PROC without ENDP".to_string());

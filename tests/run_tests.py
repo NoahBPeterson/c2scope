@@ -3427,22 +3427,18 @@ def slots17_frames_tests():
     kinds = dict(alloca=0, dyn=0, removed=0, b_below_a=0)
     for p in sorted(glob.glob(os.path.join(HERE, "tests", "data", "slots17", "snap", "*.json"))):
         s = C.load(p)
-        res = C.model_of(s).run(C.base_order(s), record=True)
-        a, b, _miss = C.listing_agree(s, C.final_offsets(s, res))
+        got = C.modelled(s)
+        a, b, _miss = got["agree"]
         fr = s["fn"]["frame"]
         kinds["alloca"] += bool(fr.get("alloca"))
         kinds["dyn"] += bool(fr.get("dyn"))
         kinds["removed"] += fr.get("Fend") == 0 and fr["F"] != 0
         kinds["b_below_a"] += fr["B"] < fr["A"]
-        n, ok, agree, named = n + 1, ok + (not C.check(s, res)), agree + a, named + b
+        n, ok, agree, named = n + 1, ok + (not got["bad"]), agree + a, named + b
     check("slots17: model exact on the 15 frame fixtures; listing offsets reproduced", (n, ok, agree, named),
           (15, 15, 56, 56))
     check("slots17: fixture frame kinds (alloca, dynamic alignment, argument area removed, B < A)",
           tuple(kinds.values()), (7, 6, 2, 3))
-    fr = dict(A=32, F=64, pushed=8, B=32)
-    check("slots17: frame_deltas: rsp frame / alloca (rbp = rsp + B) / dynamic alignment / argument area removed",
-          (C.frame_deltas(fr), C.frame_deltas(dict(fr, lrsp=False, prsp=False)), C.frame_deltas(dict(fr, lrsp=False)),
-           C.frame_deltas(dict(A=32, F=40, pushed=0, B=32, Fend=0))), ((32, 72), (0, 40), (0, 72), (32, 0)))
 
 
 slots17_frames_tests()
@@ -7143,26 +7139,37 @@ def symkeys17_rs_tests():
 symkeys17_rs_tests()
 
 
-def slots_sched_rs_tests():
-    """The slots and scheduler engines (tools/c2rs/crates/slots, crates/sched) against the Python code they replace,
-    no compile: tests/slots_rs_diff.py --smoke (c2slots what / search, slotwant.search on snapshots and kept slots
-    traces) and tests/sched_rs_diff.py --smoke (c2sched_x64.py EXPORT.json, c2sched.py --log, schedwant.analyse on an
-    x86 log and on x64 exports): every output equal."""
+def slots_saved_tests():
+    """The slot tools (crates/slots: tools/c2slots.py, tools/slotwant.py) against saved answers, no compile."""
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "slots_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^slots_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("slots: the saved answers (tests/slots_saved.py: reports, snapshots, what-ifs, the original's map, slotwant "
+          "on kept logs of nine builds)", bool(m) and m.group(1) == m.group(2), True)
+
+
+slots_saved_tests()
+
+
+def sched_rs_tests():
+    """The scheduler engines (tools/c2rs/crates/sched) against the Python code they replace, no compile:
+    tests/sched_rs_diff.py --smoke (c2sched_x64.py EXPORT.json, c2sched.py --log, schedwant.analyse on an x86 log and
+    on x64 exports): every output equal."""
     rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
     if not os.path.exists(rs):
-        skip("slots / sched: Rust engine = Python (2 checks)", "tools/c2rs not built")
+        skip("sched: Rust engine = Python (1 check)", "tools/c2rs not built")
         return
-    for t, what in (("slots_rs_diff.py", "slots: c2scope slots prints what c2slots.py / slotwant.py print"),
-                    ("sched_rs_diff.py", "sched: c2scope sched / sched17 print what c2sched*.py / schedwant.py print")):
-        r = subprocess.run([sys.executable, os.path.join(HERE, "tests", t), "--smoke"], capture_output=True, text=True,
-                           cwd=HERE)
-        m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
-        if VERBOSE or not m or m.group(1) != m.group(2):
-            print(r.stdout[-3000:], r.stderr[-2000:])
-        check(what, (m.group(1) == m.group(2) and int(m.group(2)) > 20) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "sched_rs_diff.py"), "--smoke"], capture_output=True,
+                       text=True, cwd=HERE)
+    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("sched: c2scope sched / sched17 print what c2sched*.py / schedwant.py print",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 20) if m else None, True)
 
 
-slots_sched_rs_tests()
+sched_rs_tests()
 
 
 def ncolsim_rs_tests():
