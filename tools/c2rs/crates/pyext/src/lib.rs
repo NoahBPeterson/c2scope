@@ -3,6 +3,7 @@
 //! (`engine()`), which uses `split` / `split_sval`, the event-line tokenizer every trace parser runs
 //! (tests/test_seqmatch.py, tests/trace_saved.py).
 
+mod sweep;
 mod toolchain;
 
 use pyo3::prelude::*;
@@ -306,6 +307,7 @@ fn trace_call(py: Python<'_>, request: &str, log: &str) -> PyResult<String> {
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     toolchain::add(m)?;
+    sweep::add(m)?;
     m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_drop_worse, m)?)?;

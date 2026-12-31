@@ -55,226 +55,122 @@ and every intermediate step looks like no progress in bytes. Names available in 
   hinge(x, t)        max(0, x - t): 0 once x <= t (e.g. hinge(prio('this',2), 79))
 
 A variant whose metric raises (e.g. a name not found) scores as +inf and its error is shown.
+EXPR is Python's expression syntax, evaluated by the engine: numbers, strings, True / False / None, tuples, lists, the
+arithmetic, bit, comparison (chains, `in`, `is`) and boolean operators, `a if c else b`, the names above, max / min /
+abs, indexing, slicing and the string methods startswith, endswith, find, count, split, strip, lower, upper, replace.
 Example (Fallout 3 0x008e7d40):
   tsweep.py t.cpp --func FUN_00c7e9a0@SceneOwner \\
       --metric "hinge(prio('this',2), 79) + 10*(sat(0xa8)!='eax')" --show "prio('scene',2)" -- /TP /MT /GS /EHsc /Gy
+
+The tool is the Rust crates tools/c2rs/crates/tsweep (the variants and the searches) and crates/listing (the listing
+readers and the scores). This file starts it, and gives the Python tools that import from it the readers and scores.
 """
-import argparse, hashlib, itertools, math, os, re, shutil, sys, time
-from concurrent.futures import ThreadPoolExecutor
+import json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import seqmatch
 from image import ROOT
-import c2trace, c2regs, c2scratch, jumptables, altspots
+import c2trace                  # (takes --c2 and --unit / --f3pack out of sys.argv before the engine reads it)
 
-
-def out_name(path, func=None):
-    """The per-source variant directory name of tsweep, rwsweep, helpersweep and realize: `<stem>-<hash6>`, the hash
-    of the source's directory, so that two agents' v3.cpp in different directories do not share (and rmtree) one
-    directory. A stem with capitals also enters the hash: on a case-insensitive file system (macOS) `r2_D.cpp` and
-    `r2_d.cpp` of one directory would otherwise be one directory. All-lowercase stems keep their old names. Another
-    compiler build than 14.00 enters the hash too, so runs of one source on two builds do not share a directory.
-    `func` (rwsweep, helpersweep, realize: one function per run) enters the hash as well: two functions of one unit
-    swept at the same time overwrote each other's base/ and orig/ ("function not register-allocated", 2026-11-20)."""
-    stem = os.path.splitext(os.path.basename(path))[0]
-    key = os.path.dirname(os.path.abspath(path))
-    if stem != stem.lower():
-        key += "\0" + stem
-    if c2trace.c2build.table():
-        key += "\0" + c2trace.c2build.name()
-    if func:
-        key += "\0f" + func
-    return stem + "-" + hashlib.md5(key.encode()).hexdigest()[:6]
-
-
-
-
-def cl_errors(text, n=300):
-    """The compiler's error lines from a failed compile's output, warnings dropped (a C4288 flood buries the C2143);
-    the plain tail when no line says error."""
-    errs = [l.strip() for l in text.splitlines() if re.search(r"\b(fatal )?error\b", l) and not re.search(r"\bwarning C\d+", l)]
-    return "; ".join(errs)[:n] if errs else text[-n:]
-
-# x64 (a build table with "arch": "x64", cl 17.00 x86_amd64): the 64-bit registers, r8..r15 with their parts, the
-# low bytes sil/dil/bpl/spl; capstone decodes in 64-bit mode; frame slots are rsp-relative (docs/c2/port-1700.md)
+# x64 (a build table with "arch": "x64", cl 17.00 x86_amd64)
 X64 = c2trace.c2build.get("arch") == "x64"
+# the registers of a disassembly's operands, for the tools that search them
 _X64REG = r"r[abcd]x|r[sd]i|r[sb]p|r(?:[89]|1[0-5])[dwb]?|[sd]il|[sb]pl|"
 REG = re.compile(r"\b(" + (_X64REG if X64 else "") + r"e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|st\(\d\)|[xy]mm\d+)\b"
                  if X64 else r"\b(e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|st\(\d\))\b")
 
 
-def listing_offsets(path, func):
-    """{offset: 'mnemonic operands'} for our listing of func."""
-    text = open(path, errors="replace").read()
-    i, j = c2trace.listing_proc(text, func)      # any --func form; `NAME<tab>PROC` (C names, cl 13.10) too
-    out, pend = {}, None
-    for ln in text[i:j].splitlines():
-        m = re.match(r"\s+([0-9a-f]{5})\t[0-9a-f ]+(?:\t+ (\w+)\s*(.*))?$", ln)
-        c = re.match(r"\t[0-9a-f ]+\t+ (\w+)\s*(.*)", ln)       # continuation line of a long instruction
-        if m:
-            if m.group(2):
-                out[int(m.group(1), 16)] = (m.group(2) + " " + re.sub(r"\s*;.*", "", m.group(3))).strip()
-                pend = None
-            else:
-                pend = int(m.group(1), 16)
-        elif c and pend is not None:
-            out[pend] = (c.group(1) + " " + re.sub(r"\s*;.*", "", c.group(2))).strip()
-            pend = None
-    return out
+def _engine():
+    return c2trace.engine()
+
+
+def _ask(call, **args):
+    """One question to crates/listing (api.rs)."""
+    return json.loads(_engine().listing(X64, json.dumps({call: args})))
+
+
+def out_name(path, func=None):
+    """The per-source variant directory name of tsweep, rwsweep, helpersweep and realize: `<stem>-<hash6>`
+    (crates/tsweep, names.rs)."""
+    return _engine().out_name(os.path.abspath(path), c2trace.c2build.name() if c2trace.c2build.table() else None, func)
+
+
+def cl_errors(text, n=300):
+    """The compiler's error lines from a failed compile's output, warnings dropped; the plain tail when no line says
+    error."""
+    return _engine().cl_errors(text, n)
 
 
 class Instrs(list):
-    """listing_instrs' result: [(mnemonic, operands)] as the listing prints them, plus `decoded`: per instruction the
-    capstone text of the listing's code bytes and which fields hold a relocation (bdiff's input; None when the
-    listing has no code bytes)."""
-    decoded = None
+    """A function's instructions [(mnemonic, operands)] as the listing prints them, and what the readers know of them
+    (crates/listing, asm.rs `Listing`)."""
+    decoded = None          # per instruction (capstone mnemonic, operands, immediate relocated, displacement relocated)
     addrs = None
     va0 = None
-    relocs = False          # True: decoded's relocation flags come from the object, so a field without one is a constant
+    relocs = False          # True: the relocation flags come from the object, so a field without one is a constant
     listing = False         # True: our /FAsc listing (MASM operand order), not capstone text of the original
     jt = bt = None          # the jump tables' and byte index tables' contents where known: {address: target / byte}
-    tabref = None           # {index: address of the table the instruction reads} (listing, object: relocated operands)
+    tabref = None           # {index: address of the table the instruction reads}
     labels = None           # {local label: address} (our listing)
-    cold = None             # index of the first row of a cold part (our listing, an object), or None
-    dropped = None          # what the reader left out behind a jump table (jumptables.Strip.note), or None
-    symat = None            # {address: (the immediate's symbol, the displacement's symbol)} of the instructions with a
-    #                         relocated data field (x86; our listing, an object): bdiff's addend check (_addend_diffs)
+    cold = None             # index of the first row of a cold part, or None
+    dropped = None          # what the reader left out behind a jump table, or None
+    symat = None            # {address: (the immediate's symbol, the displacement's symbol)} of relocated data fields
 
     def __init__(self, *a):
         super().__init__(*a)
         self.jt, self.bt, self.tabref, self.labels = {}, {}, {}, {}
 
 
-def listing_instrs(path, func):
-    """Our /FAsc listing's instructions of func (Instrs). A cold part (a profile-split function: `counts` or `layout`
-    lines, /LTCG:PGO) follows the hot part and its tables in the same PROC with offsets from 0 again; its rows get
-    addresses behind the hot part and the jumps between the parts their targets. EH funclets, whose offsets restart as
-    well, keep them: no jump of the function reaches one."""
-    text = open(path, errors="replace").read()
-    i, j = c2trace.listing_proc(text, func)
-    body = text[i:j]
-    out, dec, buf, off = Instrs(), [], [], 0
-    labels, pend = {}, []                   # label -> index of the row behind it
-    for ln in body.splitlines():
-        m = re.match(r"(?:\s+([0-9a-f]{5}))?\t([0-9a-f]{2}(?: [0-9a-f]{2})*) *(?:\t+ (\w+)\s*(.*))?$", ln)
-        if not m:
-            m = re.match(r"(\$[\w@?$]+):", ln)
-            if m:
-                pend.append(m.group(1))
-            continue
-        if m.group(1):
-            buf, off = [], int(m.group(1), 16)
-        buf += m.group(2).split()
-        if m.group(3):
-            ops = re.sub(r"\s*;.*", "", m.group(4))
-            labels.update((x, len(out)) for x in pend)
-            pend = []
-            out.append((m.group(3), ops))
-            dec.append((off, bytes.fromhex("".join(buf)), m.group(3), ops))
-            buf = []
-    if out and all(d[1] for d in dec):
-        name = re.match(r"(\S+)", text[i:]).group(1)
-        rel = _obj_relocs(path, name)
-        part = [0] * len(dec)                                  # offsets start again: EH funclets, or a cold part
-        for k in range(1, len(dec)):
-            part[k] = part[k - 1] + (dec[k][0] < dec[k - 1][0])
-        ref = [_label_ref(*d[2:]) for d in dec]
-        cold = _cold_parts(dec, part, [labels.get(x) for x in ref]) if part[-1] else []
-        base, end = {0: 0}, max(d[0] + len(d[1]) for k, d in enumerate(dec) if not part[k])
-        crel = _obj_cold_relocs(path, name) if cold and rel is not None else {}
-        for q, p in enumerate(cold):
-            base[p] = (end + 15) & ~15
-            end = base[p] + max(d[0] + len(d[1]) for k, d in enumerate(dec) if part[k] == p)
-        rels = {p: (rel if not p else {o + base[p] for o in crel[cold.index(p)]} if cold.index(p) < len(crel) else None)
-                for p in base}
-        out.decoded = [_decode(d[0] + base.get(p, 0), *d[1:], rel=rels.get(p)) for d, p in zip(dec, part)]
-        out.addrs = [d[0] + base.get(p, 0) for d, p in zip(dec, part)]
-        out.labels = {x: out.addrs[k] for x, k in labels.items()}
-        out.cold = next((k for k, p in enumerate(part) if p in cold), None)
-        for k, x in enumerate(ref):
-            t = labels.get(x)
-            if t is None:
-                continue
-            mn = dec[k][2].lower()
-            if mn == "dd":
-                out.jt[out.addrs[k]] = out.addrs[t]
-            elif jumptables.is_jump(mn) and "[" not in dec[k][3]:
-                if part[k] != part[t]:                         # relocated: the bytes hold 0
-                    out.decoded[k] = (out.decoded[k][0], "0x%x" % out.addrs[t]) + out.decoded[k][2:]
-            elif "[" in dec[k][3]:
-                out.tabref[k] = out.addrs[t]
-        for k, d in enumerate(dec):
-            if d[2].lower() == "db":
-                out.bt.update((out.addrs[k] + q, b) for q, b in enumerate(d[1]))
-        out.relocs = rel is not None
-        if not X64:
-            out.symat = {a: n for a, d, x in zip(out.addrs, dec, out.decoded) if x[0] not in ("npad", "db")
-                         for n in [_field_syms(d[2], d[3])] if n != (None, None)}
-    out.listing = True
+def to_listing(x):
+    """An Instrs (or a plain list of (mnemonic, operands)) as the crates' Listing in JSON."""
+    def get(k, default=None):
+        return getattr(x, k, default)
+    symat, decoded = get("symat"), get("decoded")
+    return dict(rows=[[t[0], t[1]] for t in x], decoded=decoded and [list(t[:4]) for t in decoded],
+                addrs=get("addrs") and list(x.addrs), va0=get("va0"), relocs=bool(get("relocs")), listing=bool(get("listing")),
+                jt=get("jt") or {}, bt=get("bt") or {}, tabref=get("tabref") or {}, labels=get("labels") or {},
+                cold=get("cold"), dropped=get("dropped"), notes=list(get("notes") or []),
+                symat=None if symat is None else [[a, n[0], n[1]] for a, n in symat.items()], walked=bool(get("walked")),
+                frame_reg=get("frame_reg"))
+
+
+def from_listing(d):
+    """The crates' Listing as an Instrs."""
+    out = Instrs(tuple(r) for r in d["rows"])
+    out.decoded = None if d["decoded"] is None else [tuple(t) for t in d["decoded"]]
+    for k in ("addrs", "va0", "relocs", "listing", "cold", "dropped", "notes", "walked", "frame_reg"):
+        setattr(out, k, d[k])
+    for k in ("jt", "bt", "tabref"):
+        setattr(out, k, {int(a): b for a, b in d[k].items()})
+    out.labels = d["labels"]
+    out.symat = None if d["symat"] is None else {a: (i, m) for a, i, m in d["symat"]}
     return out
 
 
-def _label_ref(mn, ops):
-    """The local label a jump, a table entry (DD) or a table lookup names, or None."""
-    m = re.search(r"(?:^|[\s:])(?:imagerel\s+)?(\$L[\w@?$]+)", ops)
-    return m.group(1) if m else None
+def listing_offsets(path, func):
+    """{offset: 'mnemonic operands'} for our listing of func, the listing's text."""
+    return dict(_ask("listing_offsets", path=path, func=func or ""))
 
 
-def _cold_parts(dec, part, target):
-    """The restarted parts of a PROC the function's own code jumps to (or names in a jump table): its cold code."""
-    found, grew = [0], True
-    while grew:
-        grew = False
-        for k, t in enumerate(target):
-            if t is not None and part[k] in found and part[t] not in found and (
-                    dec[k][2].lower() == "dd" or jumptables.is_jump(dec[k][2].lower())):
-                found.append(part[t])
-                grew = True
-    return sorted(found[1:])
-
-
-# The listing (MASM) and capstone write some instructions' operands in another order for the same bytes: `test` and
-# `xchg` are `test reg, r/m` in the listing and `test r/m, reg` in capstone (85 c2 is the listing's `test eax, edx`,
-# capstone's `test edx, eax`). Comparing the listing's text position by position with the original's capstone text
-# then pairs eax with edx: false WANTS in regmap (Mount & Blade 0x46bc70: 4 of 5), false scratch phases. Checked on
-# 14.00 and 13.10 listings: imul (2 and 3 operand), cmpxchg, xadd, shld/shrd, bt/bsf and the x87 two-stack forms
-# (regmap.norm) keep the order; fcomip/fucomip are capstone's fcompi/fucompi (CS_MNEMONIC).
-_SWAPPED = ("test", "xchg")
-_REGOP = re.compile(r"(?:" + (_X64REG if X64 else "") + r"e?[abcd]x|[abcd][lh]|e?[sd]i|e?[sb]p)", re.I)
+def listing_instrs(path, func):
+    """Our /FAsc listing's instructions of func (Instrs). KeyError: the listing has no such function."""
+    return from_listing(_ask("listing_instrs", path=path, func=func or ""))
 
 
 def canon_listing(mn, ops):
-    """(mnemonic, operands) of one listing instruction in capstone's operand order and mnemonic (text only: for a
-    listing without code bytes, or where the operands' symbol names are needed). Prefer cs_text: the bytes."""
-    if mn.lower() in _SWAPPED:
-        o = [x.strip() for x in _split_ops(ops)]
-        if len(o) == 2 and _REGOP.fullmatch(o[0]) and (_REGOP.fullmatch(o[1]) or re.search(r"\[|\bPTR\b", o[1], re.I)):
-            return (mn, "%s, %s" % (o[1], o[0]))
-    return ({v: k for k, v in CS_MNEMONIC.items()}.get(mn.lower(), mn), ops)
+    """(mnemonic, operands) of one listing instruction in capstone's operand order and mnemonic (text only)."""
+    return tuple(_ask("canon", mn=mn, ops=ops))
 
 
 def cs_text(lst):
     """[(mnemonic, operands)] of a listing_instrs result as capstone writes the listing's code bytes (the form of the
-    original's orig.s), split like orig_instrs splits a line (`rep movsd ...` is ("rep", "movsd ...")). Alignment
-    pads and data (a jump table) keep the listing's text; a listing without code bytes is canonicalised from its text
-    (canon_listing). Any other list (capstone text already) is returned as it is."""
+    original's orig.s). Any other list (capstone text already) is returned as it is."""
     if not getattr(lst, "listing", False):
         return list(lst)
-    dec = lst.decoded
-    out = []
-    for k, x in enumerate(lst):
-        d = dec[k] if dec else None
-        if d is None or d[0] in ("npad", "db"):
-            out.append(tuple(x) if d is not None else canon_listing(*x))
-        else:
-            t = (d[0] + " " + d[1]).split(None, 1)
-            out.append((t[0], t[1].strip() if len(t) > 1 else ""))
-    return out
+    return [tuple(x) for x in _ask("cs_text", listing=to_listing(lst))]
 
 
 def listing_cs_offsets(path, func):
-    """{offset: 'mnemonic operands'} like listing_offsets, but the text is capstone's of the listing's code bytes
-    (cs_text): what regmap, scratch --phase and every other position-by-position register comparison with the
-    original's orig.s reads. Without code bytes (a /FAs listing), the listing's text in capstone's operand order."""
+    """{offset: 'mnemonic operands'} like listing_offsets, in capstone's text (cs_text): what every position-by-position
+    register comparison with the original's orig.s reads."""
     lst = listing_instrs(path, func)
     if lst and lst.addrs:
         return {a: (mn + " " + ops).strip() for a, (mn, ops) in zip(lst.addrs, cs_text(lst))}
@@ -287,260 +183,77 @@ def listing_cs_offsets(path, func):
 
 
 def _obj_relocs(asm, name):
-    """Function-relative byte offsets covered by a relocation in the object next to the listing (same stem), or
-    None without one: a relocated field reads 0 (or its addend) whatever the listing text shows."""
-    obj = os.path.splitext(asm)[0] + ".obj"
-    if not os.path.exists(obj):
-        return None
-    import coff
-    secs, syms, _ = coff.parse_coff(obj)
-    if name not in syms:
-        return None
-    si, val = syms[name]
-    return {o + k - val for o, _s, typ in secs[si]["relocs"] for k in range(coff.REL_SIZES.get(typ, 4))}
-
-
-def _obj_cold_relocs(asm, name):
-    """[the same per cold part of the function] (coff.Object.cold), in section order."""
-    try:
-        import coff
-        ob = coff.Object(os.path.splitext(asm)[0] + ".obj")
-        return [{r[0] + k - lo for r in ob.sections[si]["relocs"] if lo <= r[0] < hi for k in range(ob.sizes.get(r[2], 4))}
-                for si, lo, hi in ob.cold(name)[0]]
-    except Exception:
-        return []
-
-
-_CS = None
-
-
-def _decode(off, code, mn, ops, rel=None):
-    """(capstone mnemonic, capstone operands, imm_sym, mem_sym) of one listing instruction's bytes: the listing's
-    text says which fields hold a relocation (`OFFSET sym` an immediate; a symbol that is not a frame variable a
-    displacement), since a relocated field is 0 (or the addend) in an object."""
-    global _CS
-    if mn == "npad":
-        return ("npad", "", False, False)
-    if mn.lower() == "db":       # data the source put in the code (`__asm _emit`): a one-byte DB 87 decodes as `push
-        return ("db", code.hex(), False, False)   # edi`, but it is data (M&B WinMain 0x4d9450's WinLicense markers)
-    if _CS is None:
-        import capstone
-        _CS = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if X64 else capstone.CS_MODE_32)
-        _CS.detail = True
-    ins = list(_CS.disasm(code, off))
-    if len(ins) != 1 or ins[0].size != len(code):
-        return ("db", code.hex(), False, False)         # data in the procedure (a jump table) or a decode failure
-    imm_sym = bool(re.search(r"\bOFFSET\b", ops))
-    mem_sym = False
-    if mn in ("lock", "rep", "repe", "repne", "repz", "repnz"):
-        ops = re.sub(r"^\s*\w+\s*", "", ops)            # the listing's `lock inc DWORD PTR [rax+8]`: operands after
-        #                                                 the instruction's own mnemonic
-    if rel:                                             # the object's relocations, where there is one
-        x = ins[0]
-        imm_sym |= bool(x.imm_size and off + x.imm_offset in rel)
-        mem_sym |= bool(x.disp_size and off + x.disp_offset in rel)
-    imm_name, mem_name = _field_syms("", ops, offset=False)
-    mem_sym |= mem_name is not None                     # a global, constant, import or jump table
-    imm_sym |= imm_name is not None                     # a bare symbol as an immediate (`push __ehhandler$f`)
-    return (ins[0].mnemonic, ins[0].op_str, imm_sym, mem_sym)
-
-
-def _field_syms(mn, ops, offset=True):
-    """(the immediate's symbol, the displacement's symbol) one listing instruction's text names, None where it names
-    none (a register, a number, a frame variable: `_x$[esp+8]`, whose offset is in the bytes). offset: `OFFSET sym`
-    counts as the immediate's symbol."""
-    if mn in ("lock", "rep", "repe", "repne", "repz", "repnz"):
-        ops = re.sub(r"^\s*\w+\s*", "", ops)
-    imm = mem = None
-    for o in _split_ops(ops):
-        is_mem = bool(re.search(r"\bPTR\b|\[|^\s*[cdefgs]s:", o))
-        o = re.sub(r"^(?:BYTE|WORD|DWORD|QWORD|TBYTE|FWORD|XMMWORD|MMWORD|OWORD)\s+PTR\s+", "", o.strip())
-        o = re.sub(r"^FLAT:", "", re.sub(r"^[cdefgs]s:", "", o))
-        if "OFFSET" in o:
-            m = re.search(r"\bOFFSET\s+(?:FLAT:)?([A-Za-z_?@$][\w?@$.]*)", o)
-            if offset and m:
-                imm = m.group(1)
-            continue
-        m = re.match(r"([\w?@$.]+)\s*(\[[^\]]*\])?", o)
-        if not m or re.fullmatch(r"(?:" + (_X64REG if X64 else "") +
-                                 r"e?[a-d]x|[a-d][lh]|e?[sd]i|e?[sb]p|st|st\(\d\)|xmm\d+|mm\d|"
-                                 r"-?[0-9][0-9a-f]*h?)", m.group(1).lower()):
-            continue
-        if m.group(2) and re.match(r"\[\s*[er][sb]p\b", m.group(2)):
-            continue                                    # a frame variable: _x$[esp+8], the bytes have its offset
-        if is_mem:
-            mem = m.group(1)
-        else:
-            imm = m.group(1)
-    return imm, mem
-
-
-def _split_ops(ops):
-    out, depth, cur = [], 0, ""
-    for ch in ops:
-        if ch == "," and depth == 0:
-            out.append(cur)
-            cur = ""
-            continue
-        depth += ch == "["
-        depth -= ch == "]"
-        cur += ch
-    return out + [cur] if cur.strip() else out
-
-
-# capstone's names for instructions the listing (MASM) spells otherwise: DF F0+i is `fcomip` in the listing and
-# `fcompi` in capstone (the same for fucomip, DF E8+i). For regdiff's keys of a plain list of listing text (regdiff
-# itself reads our side through cs_text: capstone of the listing's bytes); bdiff decodes both sides with capstone.
-CS_MNEMONIC = {"fcompi": "fcomip", "fucompi": "fucomip"}
+    """Function-relative byte offsets covered by a relocation in the object next to the listing, or None without one."""
+    got = _ask("obj_relocs", path=asm, name=name)
+    return None if got is None else set(got)
 
 
 _OVERRUN_SAID = set()
 
 
 def orig_instrs(path):
-    """The original's listing (see _orig_instrs), with a warning when it runs past the function's end."""
-    out = _orig_instrs(path)
-    if path not in _OVERRUN_SAID:
-        if out.dropped:
-            _OVERRUN_SAID.add(path)
-            sys.stderr.write("warning: %s: %s\n" % (path, out.dropped))
-            return out
-        k = listing_overrun(out)
-        if k is not None:
-            _OVERRUN_SAID.add(path)
-            sys.stderr.write("warning: %s runs past the function's end: a ret at instruction %d is followed by %s "
-                             "(%d of %d instructions are another function or padding; bdiff and alignment score "
-                             "against them). Regenerate the listing for this function's size.\n"
-                             % (path, k, out[k + 1][0] if out[k + 1][0] != "push" else "a new prologue",
-                                len(out) - k - 1, len(out)))
-    return out
-
-
-def listing_overrun(ins):
-    """Index of a `ret` followed by inter-function padding (int3) or a new `push ebp; mov ebp, esp` prologue: the
-    listing ran into the next function (M&B 0x4b9110: a 4000-byte cached listing of a 1464-byte function). Mid-
-    function alignment pads are nop/lea/npad and never follow with int3, so they don't trigger it."""
-    for k in range(len(ins) - 1):
-        if ins[k][0] != "ret":
-            continue
-        nx = ins[k + 1]
-        if nx[0] == "int3" or (nx[0] == "push" and nx[1] == "ebp" and k + 2 < len(ins) and
-                               ins[k + 2][0] == "mov" and ins[k + 2][1].replace(" ", "") == "ebp,esp"):
-            return k
-    return None
+    """The original's listing (lines 'VA mnemonic operands'), with a warning when it holds more than the function."""
+    d, warning = _ask("orig_text", path=path)
+    if warning and path not in _OVERRUN_SAID:
+        _OVERRUN_SAID.add(path)
+        sys.stderr.write(warning + "\n")
+    return from_listing(d)
 
 
 def _orig_instrs(path):
-    """Lines 'VA  mnemonic  operands' (capstone-style disassembly of the original function)."""
-    out, va, offs, separated = [], [], False, False
-    jt, bt = {}, {}
-    for ln in open(path):
-        if ln.startswith(("#table ", "#btable ")):
-            separated = True
-            w = ln.split()
-            if w[0] == "#table":
-                jt.update((int(w[1], 16) + 4 * k, int(x, 16)) for k, x in enumerate(w[2:]))
-            else:
-                bt.update((int(w[1], 16) + k, int(x)) for k, x in enumerate(w[2:]))
-            continue
-        if ";" in ln and not ln.startswith("#"):       # a trailing ` ; comment` (a value, a note) is no operand text
-            ln = re.sub(r"\s+;(?! -> ).*$", "", ln.rstrip("\n"))
-        p = ln.split(None, 2)
-        if len(p) >= 2 and p[0].startswith("+0x"):     # offset form: "+0xOFF  mn  ops", jumps to "+0xOFF"
-            p[0] = p[0][1:]
-            offs = True
-            if len(p) > 2:
-                p[2] = re.sub(r"(?<![\w\]])\+(0x[0-9a-f]+)\b", r"\1", p[2]) if p[1].startswith(("j", "loop")) else p[2]
-        elif len(p) >= 2 and not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+:?", p[0]):
-            continue                                    # a header line ("FUN_<va>  (N bytes, ...)")
-        if len(p) >= 2:
-            out.append((p[1], p[2].strip() if len(p) > 2 else ""))
-            va.append(p[0].lower().rstrip(":"))
-    # a long alignment pad is `jmp` over the padding (the listing's npad 5..): `jmp X; lea r, [r]; X:` is one npad,
-    # also in several parts (npad 14: `jmp X; lea esp, [esp]; jmp X; lea ecx, [ecx]; X:`): a jmp followed by pad
-    # instructions and further jmps, each jmp landing at or before the end X of the run, X the first jmp's target
-    def _va(t):
-        t = t.lower().strip()
-        return int(t, 16) if re.fullmatch(r"(?:0x)?[0-9a-f]+", t) else None
-    vn = [_va(v) for v in va]
-    for i in range(len(out) - 2):
-        if out[i][0] != "jmp" or _key(out[i + 1]) != ("npad", ()):
-            continue
-        x = _va(out[i][1])
-        k = i + 1
-        while k < len(out) and vn[k] != x and (_key(out[k]) == ("npad", ()) or (
-                out[k][0] == "jmp" and _va(out[k][1]) is not None and vn[k] is not None and x is not None and
-                vn[k] < _va(out[k][1]) <= x)):
-            k += 1
-        if x is not None and k < len(out) and vn[k] == x:
-            for q in range(i, k):
-                if out[q][0] == "jmp":
-                    out[q] = ("npad", "")
-    # an inline data marker the source emits (`__asm _emit`): a WinLicense / Themida SDK region marker is `jmp short`
-    # over "WL  ", an id, a zero dword and "WL  " (M&B src/platform/wl_marker.h, 18 or 23 bytes). Our listing shows
-    # its bytes as DB lines (data); disassembled here they were a jmp and garbage instructions (M&B WinMain 0x4d9450:
-    # 4 markers). They are data on this side too, the jmp with them (our listing has it as a DB byte)
-    for i in range(len(out) - 2):
-        x = _va(out[i][1]) if out[i][0] == "jmp" else None
-        if x is None or vn[i] is None or x - vn[i] not in (0x12, 0x17) or out[i + 1] != ("push", "edi") or \
-                out[i + 2] != ("dec", "esp"):
-            continue
-        k = next((q for q in range(i + 1, min(len(out), i + 24)) if vn[q] is not None and vn[q] >= x), None)
-        if k is not None and vn[k] == x:
-            for q in range(i, k):
-                out[q] = ("db", "")
-    out = Instrs(out)
-    out.jt, out.bt = jt, bt
-    out.decoded = [x + (False, False) for x in out]
-    if X64:   # a TLS variable: `mov rax, gs:[0x58]` (the TLS array) then `mov r32, OFFSET var` (SECREL in ours, the
-        #       resolved offset here): the immediate is a relocation
-        for i, (mn, ops) in enumerate(out):
-            if mn == "mov" and re.fullmatch(r"\w+, (?:0x[0-9a-f]+|\d+)", ops) and \
-                    any("gs:[0x58]" in out[k][1] for k in range(max(0, i - 4), i)):
-                out.decoded[i] = (mn, ops, True, False)
-    try:
-        vas = [int(v, 16) for v in va]
-    except ValueError:
-        return out
-    out.va0 = vas[0] if vas else None
-    out.addrs = vas
-    # a jump table (or byte index table) inside the range decodes as garbage (our listing's table entries are data, not
-    # instructions): its rows are left out, and so is code behind it that is no part of the function (a listing that
-    # ran on into the next one, M&B 0x4b9110). Code behind it that is part of the function, a profile-split function's
-    # cold part, stays (jumptables.strip)
-    # (not in the offset form: there a table's address is no offset, and a small displacement such as the byte
-    # field `movzx r10d, byte ptr [rcx + 0x10]` falls inside 0..size and would cut the listing at 0x10)
-    # a listing with `#table` / `#btable` lines (c2judge.orig_listing, splice.py) has its tables out of the code
-    # already; a table's address is then no end of the code (biased byte tables, callees copied in after the tables)
-    if not offs and not separated and any(mn == "jmp" and (X64 or "*4" in ops) for mn, ops in out):
-        rows = [(v,) + tuple(x) for v, x in zip(vas, out)]
-        s = jumptables.strip(rows, jumptables.ranges(jumptables.uses(rows, X64)))
-        if len(s.keep) < len(rows):
-            out[:] = [out[k] for k in s.keep]
-            out.decoded, out.addrs = [out.decoded[k] for k in s.keep], [vas[k] for k in s.keep]
-        out.dropped = s.note()
-    return out
+    """orig_instrs without the warning."""
+    return from_listing(_ask("orig_text", path=path)[0])
+
+
+def listing_overrun(ins):
+    """Index of a `ret` behind which the listing runs into the next function, or None."""
+    return _ask("overrun", rows=[[x[0], x[1]] for x in ins])
 
 
 def _key(ins):
-    if ins[0] in ("rep", "repe", "repne"):          # capstone spells out the implicit operands of rep movsd/stosd
-        return (ins[0], ins[1].split()[0].lower() if ins[1] else "")
-    if re.fullmatch(r"(movs|stos|lods|scas|cmps)[bwd]", ins[0]) and "xmm" not in ins[1].lower():
-        return (ins[0], ())                         # ... and of a bare movsb/movsw (the listing writes none)
-    regs = tuple(REG.findall(re.sub(r"[\w?@$]*[?@$][\w?@$]*", " ", ins[1]).lower()))   # not inside symbol names
-    if ins[0] == "imul" and len(regs) == 2 and regs[0] == regs[1] and ins[1].count(",") == 2:
-        regs = regs[:1]                             # capstone `imul r, r, imm` is the listing's `imul r, imm`
-    if ins[0] == "npad" or (ins[0] == "lea" and len(regs) == 2 and regs[0] == regs[1] and
-                            re.fullmatch(r"\s*\w+\s*,\s*(?:dword ptr\s*)?\[\s*\w+\s*(?:\+\s*0x0*0?\s*|\+\s*0\s*)?\]\s*",
-                                         ins[1].lower())):
-        return ("npad", ())                         # alignment padding: the listing's npad, decoded as lea r, [r]
-    if ins[0] == "nop" or ins[0] == "mov" and regs == ("edi", "edi") and "[" not in ins[1]:
-        return ("npad", ())                         # npad 2 (`mov edi, edi`; `mov edi, [edi]` is a load)
-    return (CS_MNEMONIC.get(ins[0], ins[0]), regs)
+    """(mnemonic, registers) of one instruction; ("npad", ()) for an alignment pad."""
+    m, regs = _engine().listing_key(X64, ins[0], ins[1])
+    return (m, regs[0] if m in ("rep", "repe", "repne") else tuple(regs))
+
+
+def _bshape(k):
+    """bdiff's alignment shape of a key: the mnemonic and the registers of each operand."""
+    m, regs = _engine().listing_shape(X64, list(k))
+    return (m,) + tuple(tuple(r) for r in regs)
+
+
+def address_range(ours, va0):
+    """What bdiff masks as an image address: (low, high, constants). constants: the numbers of that range which our
+    side holds in a field without a relocation."""
+    lo, hi, known = _ask("address_range", listing=to_listing(ours), va0=va0)
+    return lo, hi, frozenset(known)
+
+
+def _addr_range(va0):
+    return address_range([], va0)[:2]
+
+
+def _bkey(d, rng):
+    """bdiff's key of one decoded instruction under an address range."""
+    return tuple(_engine().listing_bkey(X64, (d[0], d[1], bool(d[2]), bool(d[3])), rng[0], rng[1],
+                                        set(rng[2]) if len(rng) > 2 else set()))
+
+
+def _bside(lst, va0=None, rng=None):
+    """(keys, {address: key index}, {key index: jump target address}) of one side."""
+    rng = rng and [rng[0], rng[1], list(rng[2]) if len(rng) > 2 else []]
+    keys, at, tg = _ask("bside", listing=to_listing(lst), va0=va0, range=rng)
+    return [tuple(k) for k in keys], {int(a): b for a, b in at.items()}, {int(a): b for a, b in tg.items()}
+
+
+def bkeys(lst, va0=None):
+    """bdiff's keys of one side: instructions as normalised capstone text with the masked fields replaced (`A` an
+    address, `T` a call target, `L` a jump target), a run of alignment pads as one ("npad",)."""
+    return _bside(lst, va0)[0]
 
 
 def _rs_side(lst, cs=None):
-    """One listing as score.rs reads it (crates/c2force); cs: its capstone text, for regdiff."""
+    """One listing as score.rs reads it (crates/listing); cs: its capstone text, for regdiff."""
     dec = getattr(lst, "decoded", None)
     has = dec is not None
     if dec is None:
@@ -553,8 +266,8 @@ def _rs_side(lst, cs=None):
 
 
 def _rs_score(ours, orig, want, win=8):
-    """The Rust engine's answer (tools/c2rs/crates/c2force/src/score.rs) for two listings: {b: _bparts and its why
-    rows, r: _rparts, reg: regdiff}, those in `want`."""
+    """The engine's answer (crates/listing, score.rs) for two listings: {b: _bparts and its why rows, r: _rparts,
+    reg: regdiff}, those in `want`."""
     reg = "reg" in want
     return _score(dict(va0=getattr(orig, "va0", None), win=win, want=list(want),
                        ours=_rs_side(ours, cs_text(ours) if reg else None),
@@ -562,8 +275,7 @@ def _rs_score(ours, orig, want, win=8):
 
 
 def _score(q):
-    import json
-    return json.loads(c2trace.engine().c2force("score", json.dumps(dict(q, x64=X64))))
+    return json.loads(_engine().c2force("score", json.dumps(dict(q, x64=X64))))
 
 
 def _tup(x):
@@ -571,322 +283,47 @@ def _tup(x):
 
 
 def regdiff(ours, orig):
-    """Aligned difference: instructions (mnemonic + registers) not matched by a longest-common-subsequence style
-    alignment, counted on both sides (a substitution counts 2, an insertion 1). Our trailing lines past the last
-    match are ignored: our listing may carry EH funclets the original's function range lacks."""
-    r = _rs_score(ours, orig, ("reg",))
-    return r["reg"]
-
-
-# bdiff: the byte-faithful score. Both sides are capstone text (the original's orig.s; ours decoded from the
-# listing's code bytes), so displacements, immediates, operand order and operand sizes compare exactly; masked:
-# relocated fields (by the listing's symbols on our side, by image-address range on both), call and jump targets,
-# alignment padding. A relocated data field's addend is not masked away: `mov edx, [g+0x84]` against `[g+0x88]` is
-# another field of g (_addend_diffs: the original's address minus our addend is one number per symbol of ours).
-ADDR_LO, ADDR_HI = 0x00400000, 0x04000000       # image addresses for a function below 0x04000000; else see _addr_range
-
-
-def _addr_range(va0):
-    if va0 is None or va0 < ADDR_HI:
-        return ADDR_LO, ADDR_HI
-    return va0 & 0xff000000, (va0 & 0xff000000) + 0x04000000
-
-
-def address_range(ours, va0):
-    """What bkeys / _bside mask as an image address: (low, high, constants). constants: the numbers of that range which
-    our side holds in a field without a relocation. They are constants (100 << 19 is 0x3200000), so the same number in
-    the original is one too, and another number there is a difference; without them two such constants compared equal.
-    Empty when our side does not know its relocations (a .s file)."""
-    lo, hi = _addr_range(va0)[:2]
-    known = set()
-    if getattr(ours, "relocs", False):
-        for mn, ops, imm_sym, mem_sym in (d[:4] for d in ours.decoded):
-            if mn == "db" or mn.startswith(("j", "call", "loop")):
-                continue
-            mem = re.search(r"\[(.*)\]", ops)
-            for text, sym in ((mem.group(1) if mem else "", mem_sym), (re.sub(r"\[.*\]", "", ops), imm_sym)):
-                if not sym:
-                    known |= {v for v in map(_num, re.findall(r"\b0x[0-9a-f]+\b", text)) if lo <= v < hi}
-    return lo, hi, frozenset(known)
-
-
-def _is_addr(v, rng):
-    return rng[0] <= v < rng[1] and not (len(rng) > 2 and v in rng[2])
-
-
-def _num(t):
-    t = t.strip().lower()
-    neg = t.startswith("-")
-    t = t.lstrip("+-").strip()
-    v = int(t, 16) if t.startswith("0x") else int(t[:-1], 16) if t.endswith("h") else int(t)
-    return (-v if neg else v) & 0xffffffff
-
-
-def _bop(o, mn, imm_sym, mem_sym, rng):
-    o = o.strip()
-    m = re.match(r"((?:\w+ ptr )?(?:[cdefgs]s:)?)\[(.*)\]$", o)
-    if m:
-        regs, disp = [], 0
-        for sign, t in re.findall(r"([+-]?)\s*([^+-]+)", m.group(2)):
-            t = t.strip()
-            if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", t):
-                disp = (disp + (-_num(t) if sign == "-" else _num(t))) & 0xffffffff
-            else:
-                regs.append(t.replace(" ", ""))
-        if "rip" in regs or any(re.search(r"[A-Za-z_?@$][\w?@$]*", r) and not REG.fullmatch(r) and
-                                not re.fullmatch(r"\w+\*\d", r) for r in regs):
-            regs = [r for r in regs if r != "rip" and (REG.fullmatch(r) or re.fullmatch(r"\w+\*\d", r))]
-            mem_sym = True                              # x64: rip-relative (a global), or a name the disassembler printed
-        if mem_sym or not regs or _is_addr(disp, rng):
-            d = "+A" if regs else "A"
-        else:
-            d = "%+d" % (disp - (1 << 32) if disp & 0x80000000 else disp) if disp else ""
-        return "%s[%s%s]" % (m.group(1), "+".join(regs), d)
-    if mn in ("call", "jmp") and re.fullmatch(r"[A-Za-z_?@$][\w?@$:<>.]*", o) and not REG.fullmatch(o):
-        return "T"                                      # a call (or tail-jump) target printed by name
-    if re.fullmatch(r"-?(?:0x[0-9a-f]+|\d+)", o):
-        if mn == "call":
-            return "T"                                  # a call target (relocated in ours)
-        if mn.startswith(("j", "loop")):
-            return "L"                                  # a jump target: the instruction stream shows the layout
-        v = _num(o)
-        return "A" if imm_sym or _is_addr(v, rng) else "%#x" % v
-    return o
-
-
-def _bkey(d, rng):
-    mn, ops, imm_sym, mem_sym = d[:4]
-    if mn in ("rep", "repe", "repne", "repz", "repnz", "lock") and ops:     # capstone prints a prefix either way
-        w, _, ops = ops.partition(" ")
-        mn += " " + w
-    if re.fullmatch(r"(?:rep\w* )?(?:movs|stos|lods|scas|cmps)[bwd]", mn):
-        return (mn,)                                    # implicit operands: printed by capstone, not the listing
-    k = _key((mn, ops))
-    if k == ("npad", ()) or (mn == "add" and re.fullmatch(r"eax,\s*0(?:x0+)?", ops)):
-        return ("npad",)
-    return (mn,) + tuple(_bop(o, mn, imm_sym, mem_sym, rng) for o in _split_ops(ops))
-
-
-def bkeys(lst, va0=None):
-    """bdiff's keys of one side: instructions as normalised capstone text with the masked fields replaced (`A` an
-    address, `T` a call target, `L` a jump target), a run of alignment pads as one ("npad",).  `lst` is a
-    listing_instrs or orig_instrs result; a plain [(mnemonic, operands)] list is read as capstone text."""
-    return _bside(lst, va0)[0]
-
-
-def _bside(lst, va0=None, rng=None):
-    """(keys, {address: key index}, {key index: jump target address}) of one side. rng: address_range(our side, va0),
-    the same for both sides (default: every number of the image's range is an address)."""
-    dec = getattr(lst, "decoded", None)
-    if dec is None:
-        dec = [tuple(x) + (False, False) for x in lst]
-    addrs = getattr(lst, "addrs", None) or [None] * len(dec)
-    rng = rng or _addr_range(va0 if va0 is not None else getattr(lst, "va0", None))
-    out, at, tg = [], {}, {}
-    for d, va in zip(dec, addrs):
-        if d[0] == "db":
-            continue                                    # data in our procedure (a jump table)
-        k = _bkey(d, rng)
-        if not (k == ("npad",) and out and out[-1] == k):
-            out.append(k)
-        if va is not None:
-            at.setdefault(va, len(out) - 1)
-            if k[-1:] == ("L",):
-                try:
-                    tg[len(out) - 1] = _num(d[1]) if not X64 else int(d[1], 0)      # (_num keeps 32 bits: an image
-                except ValueError:                                                  # at 0x140000000 found none)
-                    pass
-    while out and out[-1] == ("npad",) and len(out) > 1:    # fill after the last instruction (a linker that pads
-        out.pop()                                           # functions with nop, VC7.1 link.exe): not code
-    return out, at, tg
-
-
-def _lcs_count(a, b):
-    """Both sides' unmatched count of an LCS-style alignment; a's lines past its last match are ignored (our listing
-    may carry EH funclets the original's function range lacks)."""
-    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
-    blocks = [m for m in sm.get_matching_blocks() if m.size]
-    if not blocks:
-        return len(a) + len(b)
-    last = blocks[-1]
-    matched = sum(m.size for m in blocks)
-    return (last.a + last.size - matched) + (len(b) - matched)
-
-
-def _bshape(k):
-    return (k[0],) + tuple(tuple(REG.findall(o)) for o in k[1:])
+    """Aligned difference over mnemonic + registers: instructions not matched, counted on both sides. Our trailing lines
+    past the last match are ignored."""
+    return _rs_score(ours, orig, ("reg",))["reg"]
 
 
 def bdiff(ours, orig):
-    """The default score: instructions as the bytes encode them (mnemonic, registers, displacements, immediates,
-    operand order and size), relocated addresses, call targets and padding masked. Aligned like regdiff, on the
-    instruction shapes (mnemonic + registers per operand, so a moved stack slot does not break the alignment);
-    unmatched instructions count 1 per side, an aligned pair that differs in a displacement or immediate 1, an
-    aligned jump to another (aligned) instruction than the original's 1, and each change of the byte offset between
-    consecutive aligned pairs 1 (where the code moves against the original's: a longer or shorter encoding, an
-    inserted or dropped instruction). 0 means the same instruction stream as the original up to those masks. Needs listing code bytes (/FAsc) on our side; without them it falls back to
-    regdiff."""
+    """The default score: instructions as the bytes encode them, relocated addresses, call targets and padding masked
+    (docs/c2/tracer.md, `bdiff`). Needs listing code bytes (/FAsc) on our side; without them it is regdiff."""
     if getattr(ours, "decoded", None) is None and isinstance(ours, Instrs):
         return regdiff(ours, orig)
     return _bparts(ours, orig)["n"]
 
 
-def _bfields(d):
-    """(immediate, displacement) of a decoded instruction as capstone prints them, None each: the numbers bkeys
-    masks where they are addresses. A call's or jump's own target is no immediate here."""
-    mn, ops = d[0], d[1]
-    if mn in ("rep", "repe", "repne", "repz", "repnz", "lock") and ops:
-        mn, _, ops = ops.partition(" ")
-    imm = disp = None
-    for o in _split_ops(ops):
-        o = o.strip()
-        m = re.match(r"(?:\w+ ptr )?(?:[cdefgs]s:)?\[(.*)\]$", o)
-        if m:
-            disp = 0
-            for sign, t in re.findall(r"([+-]?)\s*([^+-]+)", m.group(1)):
-                t = t.strip()
-                if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", t):
-                    disp = (disp + (-_num(t) if sign == "-" else _num(t))) & 0xffffffff
-        elif re.fullmatch(r"-?(?:0x[0-9a-f]+|\d+)", o) and not mn.startswith(("j", "call", "loop")):
-            imm = _num(o)
-    return imm, disp
-
-
-def _addend_diffs(ours, orig, a, b, amap, ka, kb):
-    """The relocated data fields of ours that read another offset of their symbol than the original's field does:
-    [(symbol, our address, the original's address, our addend, the original's addend or None, exchanged)].
-
-    Our side has symbol + addend per relocated field (the listing's text or the object's relocation names the symbol,
-    the field's bytes are the addend); the original's field is an absolute address (or, a listing or object too, an
-    addend, with its own symbol where known). Over the aligned pairs whose keys are equal (so the field is masked as
-    an address on both sides), the original's number minus our addend is the symbol's address: one number per symbol
-    of ours over the function. The pairs that disagree with their symbol's most frequent number (ties: the first
-    seen) are returned. x86 only, where our side knows its relocations (`relocs`) and the symbol's name (`symat`);
-    call and jump targets are not looked at; a symbol with one field cannot disagree. Not done: x64 (rip-relative
-    fields), a side without relocation names on our side (two orig.s listings).
-
-    The original's addend in a row is measured from that most frequent number. With no majority (each number once)
-    and the original's addends a rearrangement of ours under one base, every field that differs is returned with
-    that base's addend and exchanged True (two loads of one global the other way round)."""
-    sym = getattr(ours, "symat", None)
-    if X64 or not sym or not getattr(ours, "relocs", False) or getattr(orig, "decoded", None) is None or \
-            not getattr(orig, "addrs", None):
-        return []
-    da, db = dict(zip(ours.addrs, ours.decoded)), dict(zip(orig.addrs, orig.decoded))
-    osym = getattr(orig, "symat", None) or {}
-    seen = {}                                           # our symbol -> [(base, our va, original va, addend, number)]
-    for i in sorted(amap):
-        j = amap[i]
-        va, vb = ka.get(i), kb.get(j)
-        names = sym.get(va)
-        if not names or a[i] != b[j] or va not in da or vb not in db:
-            continue
-        fa, fb, nb = _bfields(da[va]), _bfields(db[vb]), osym.get(vb) or (None, None)
-        for q in (0, 1):
-            if names[q] is not None and fa[q] is not None and fb[q] is not None:
-                seen.setdefault(names[q], []).append(((nb[q], (fb[q] - fa[q]) & 0xffffffff), va, vb, fa[q], fb[q]))
-
-    def signed(v):
-        return v - (1 << 32) if v & 0x80000000 else v
-    out = []
-    for name, rows in seen.items():
-        count = {}
-        for r in rows:
-            count[r[0]] = count.get(r[0], 0) + 1
-        if len(count) < 2:
-            continue
-        top = max(count.values())
-        base = next(r[0] for r in rows if count[r[0]] == top)
-        if top == 1 and len({r[0][0] for r in rows}) == 1:
-            d, rem = divmod(sum(r[4] for r in rows) - sum(signed(r[3]) for r in rows), len(rows))
-            if not rem and sorted(signed((r[4] - d) & 0xffffffff) for r in rows) == sorted(signed(r[3]) for r in rows):
-                out += [(name, r[1], r[2], signed(r[3]), signed((r[4] - d) & 0xffffffff), True) for r in rows
-                        if (r[4] - d - r[3]) & 0xffffffff]
-                continue
-        for r in rows:
-            if r[0] != base:
-                out.append((name, r[1], r[2], signed(r[3]),
-                            signed((r[4] - base[1]) & 0xffffffff) if r[0][0] == base[0] else None, False))
-    return sorted(out, key=lambda r: r[1])
-
-
 def addend_diffs(ours, orig):
-    """_addend_diffs of two listings (ours: a listing_instrs result or an object's; orig: orig_instrs or the same)."""
+    """The relocated data fields of ours that read another offset of their symbol than the original's: [(symbol, our
+    address, the original's address, our addend, the original's addend or None, exchanged)]."""
     why = []
     _bparts(ours, orig, why)
     return why
 
 
-def addend_text(rows, limit=4):
-    """One clause per symbol of addend_diffs' rows: `?g@@3UG@@A +132/+136 against the original's +136/+132
-    (exchanged) at 0xd/0x15`."""
-    by = {}
-    for r in rows:
-        by.setdefault(r[0], []).append(r)
-    out = []
-    for name, rs in list(by.items())[:limit]:
-        out.append("%s %s against the original's %s%s at %s" % (
-            name, "/".join("%+d" % r[3] for r in rs),
-            "/".join("%+d" % r[4] if r[4] is not None else "another symbol" for r in rs),
-            " (exchanged)" if rs[0][5] else "", "/".join("%#x" % r[1] for r in rs)))
-    if len(by) > limit:
-        out.append("%d more symbol(s)" % (len(by) - limit))
-    return out
-
-
 def _bparts(ours, orig, why=None):
-    """bdiff and its parts: n (the score), fields (aligned pairs differing in a field), jumps (aligned jumps to
-    another target), shifts (changes of the byte offset between aligned pairs: where the code moves), moved
-    (aligned pairs at another byte offset than the original's), addends (aligned pairs whose relocated field reads
-    another offset of the same symbol than the original's: _addend_diffs; they are among fields; `why`, a list, gets
-    its rows). n = unmatched + fields + jumps + shifts; moved is not part of n."""
-    r = _rs_score(ours, orig, ("b",))
-    r = r["b"]
+    """bdiff and its parts: n, fields, jumps, shifts, moved, addends; `why`, a list, gets addend_diffs' rows."""
+    r = _rs_score(ours, orig, ("b",))["b"]
     if why is not None:
         why[:] = [tuple(x) for x in r["why"]]
     return {k: r[k] for k in ("n", "fields", "jumps", "shifts", "moved", "addends")}
 
 
-# rdiff: bdiff's keys with register allocation and scheduling factored out. The registers of the general families
-# (eax..ebp and their parts; esp stays literal) are replaced by their width in the alignment key, so a renamed
-# register no longer unmatches an instruction; register agreement is then checked per value: at an aligned pair that
-# writes a new value (mov/lea/movzx/movsx/pop/setcc into a full register, xor r,r) the two registers are bound to
-# each other, and a later read that disagrees with the binding counts 1. A call ends ecx/edx and binds eax to eax.
-_RFAM = {n: f for f, names in dict(a="eax ax al ah", c="ecx cx cl ch", d="edx dx dl dh", b="ebx bx bl bh",
-                                   si="esi si", di="edi di", bp="ebp bp").items() for n in names.split()}
-_RREG = re.compile(r"\b(e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp)\b")
-if X64:   # x64: rax eax ax al ah, rsi esi si sil, r8 r8d r8w r8b, ...; rsp stays literal
-    _RFAM = {n: f for f, names in dict(a="rax eax ax al ah", c="rcx ecx cx cl ch", d="rdx edx dx dl dh",
-                                       b="rbx ebx bx bl bh", si="rsi esi si sil", di="rdi edi di dil",
-                                       bp="rbp ebp bp bpl").items() for n in names.split()}
-    _RFAM.update({"r%d%s" % (k, w): "r%d" % k for k in range(8, 16) for w in ("", "d", "w", "b")})
-    _RREG = re.compile(r"\b(r[abcd]x|e?[abcd]x|[abcd][lh]|r[sd]i|e?[sd]i|[sd]il|r[b]p|e?bp|bpl|r(?:[89]|1[0-5])[dwb]?)\b")
-
-
-_RPURE = {"mov", "lea", "movzx", "movsx", "movsxd", "pop"}
-_RSTORE = {"mov", "fstp", "fst", "fistp", "fist", "movss", "movsd", "movq", "movd", "movaps", "movups", "movapd", "movupd",
-           "vmovss", "vmovsd", "vmovq", "vmovd", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovdqa", "vmovdqu"}
-_RNUM = re.compile(r"[+-]?(?:0x[0-9a-f]+|\d+)\b")
-_RSLOT = re.compile(r"\[(esp|ebp|rsp|rbp)([+-]\d+)?\]")
-_SAVED = ("b", "si", "di", "bp") + (("r12", "r13", "r14", "r15") if X64 else ())   # callee-saved families
-
-
 def rdiff(ours, orig):
-    """bdiff up to register renaming and scheduling (the comment above _rshape): unmatched instructions 1 per side,
-    an instruction the scheduler moved (an unmatched pair of one key within 8 positions) 1, a pair differing only in
-    a displacement or immediate 1, a read of a register that disagrees with the value binding 1. 0: the original's
-    instruction stream up to register choice and the order of independent instructions."""
+    """bdiff up to register renaming and scheduling: 0 is the original's instruction stream up to register choice and
+    the order of independent instructions."""
     if getattr(ours, "decoded", None) is None and isinstance(ours, Instrs):
         return regdiff(ours, orig)
     return _rparts(ours, orig)["n"]
 
 
 def _rparts(ours, orig, win=8, why=None):
-    """rdiff and its parts: unmatched, moved, fields, reads (register and frame-slot reads that disagree with the
-    value binding), renamed (aligned value definitions in another register or slot: not part of n). `why`, a list,
-    gets (ours index, original index, ours name, original name, ours bound to, original bound to) per counted read."""
-    r = _rs_score(ours, orig, ("r",), win)
-    r = r["r"]
+    """rdiff and its parts: unmatched, moved, fields, reads, order, renamed. `why`, a list, gets (ours index, original
+    index, ours name, original name, ours bound to, original bound to) per counted read."""
+    r = _rs_score(ours, orig, ("r",), win)["r"]
     if why is not None:
         why.extend(_tup(x) for x in r["why"])
     return {k: r[k] for k in ("n", "unmatched", "moved", "fields", "reads", "order", "renamed")}
@@ -900,371 +337,23 @@ def _rscore(ka, kb, win=8, why=None):
     return {k: r[k] for k in ("n", "unmatched", "moved", "fields", "reads", "order", "renamed")}
 
 
-def posdiff(ours, orig):
-    """Positional difference over the common length (the old regdiff)."""
-    return sum(1 for x, y in zip(cs_text(ours), orig) if _key(x) != _key(y))
-
-
-def inplace(asm, func, orig_path):
-    """The number of the original's instructions paired in place with the draft's, after masking registers, frame
-    slots and targets: the `in place: N of M` figure of `neartriage.py --regions`, by neartriage's own code."""
-    import neartriage as NT             # (it reads both listings itself: its tsweep is the imported module)
-    A, B = NT.sides(NT.read_orig(orig_path), NT.tsweep.listing_instrs(asm, func))
-    return NT.regions(A, B)["in_place"]
-
-
-class Ctx:
-    def __init__(self, src, func, cl, need_regs, need_scratch, orig, asm_func, work, orig_path=None, want_inplace=False):
-        self.func = func
-        self.regs = self.picks = None
-        self.ns = {}
-        if need_regs:
-            _, _, rc, out, log = c2trace.run_trace(src, c2regs.HOOKS, cl, keep=os.path.join(work, "r"), quiet=True)
-            fns = c2regs.parse(log, func)
-            if not fns:
-                raise RuntimeError("function not register-allocated (compile error?): " + cl_errors(out))
-            self.regs = fns[0]
-        if need_scratch or orig:
-            _, _, rc, out, log = c2trace.run_trace(src, c2scratch.HOOKS, cl, keep=os.path.join(work, "s"), quiet=True)
-            picks, final = c2scratch.parse(log, func)
-            pos = c2scratch.offsets(final)
-            for p in picks:
-                at = pos.get(p["instr"])
-                p["off"] = at[0] if at else None
-            self.picks = picks
-            stem = os.path.splitext(os.path.basename(src))[0]
-            asm = os.path.join(work, "s", stem + ".asm")
-            if orig:
-                ours = listing_instrs(asm, asm_func)
-                self.ns["regdiff"] = regdiff(ours, orig)
-                self.ns["bdiff"] = bdiff(ours, orig)
-                self.ns["rdiff"] = rdiff(ours, orig)
-                self.ns["posdiff"] = posdiff(ours, orig)
-                if want_inplace:                # the original's instructions paired in place (neartriage --regions)
-                    self.ns["inplace"] = inplace(asm, asm_func, orig_path)
-                    self.ns["notinplace"] = len(orig) - self.ns["inplace"]
-                self.ns["ninstr"] = len(ours)              # the variant's instruction count, the original's
-                self.ns["ninstr_orig"] = len(orig)
-                self.ns["frame"] = next((_num(d[1].split(",")[1].strip()) for d in list(ours)[:24]
-                                         if d[0] == "sub" and d[1].replace(" ", "").startswith(("esp,", "rsp,"))
-                                         and re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", d[1].split(",")[1].strip())), 0)
-            self.lst = listing_offsets(asm, asm_func) if asm_func else {}
-        self.ns.update(prio=self.prio, reg=self.reg, pops=self.pops, cur=self.cur, sreg=self.sreg, rot=self.rot,
-                       off=self.off, gone=self.gone, sat=self.sat, ins=self.ins, dst=self.dst, hinge=lambda x, t: max(0, x - t),
-                       max=max, min=min, abs=abs, inf=math.inf)
-
-    def _rows(self, var):
-        return [r for r in self.regs["rows"] if r["name"] == (var[1:] if var.startswith("_") else var)]
-
-    def prio(self, var, k=None):
-        if k is None:
-            rows = self._rows(var)
-            if not rows:
-                raise KeyError("no globreg %r" % var)
-            return rows[0]["prio"]
-        passes = self.regs.get("passes", {})
-        for kk in range(k, 0, -1):          # later passes only re-cost new pieces: fall back to the latest earlier one
-            vals = [t for (nm, g), t in passes.get(kk, {}).items() if nm == (var[1:] if var.startswith("_") else var)]
-            if vals:
-                return max(vals)
-        return None
-
-    def reg(self, var, n=1):
-        rows = self._rows(var)
-        return rows[n - 1]["out"] if len(rows) >= n else None
-
-    def pops(self, var):
-        return len(self._rows(var))
-
-    def _pick(self, n):
-        return self.picks[n - 1]
-
-    def cur(self, n):
-        return self._pick(n)["cur"]
-
-    def sreg(self, n):
-        return self._pick(n)["reg"]
-
-    def rot(self, n):
-        return int(self._pick(n)["rot"])
-
-    def off(self, n):
-        return self._pick(n)["off"]
-
-    def gone(self):
-        return sum(1 for p in self.picks if p["off"] is None)
-
-    def ins(self, o):
-        return self.lst.get(o)
-
-    def dst(self, o):
-        t = self.lst.get(o)
-        m = REG.search(t.split(None, 1)[1].lower()) if t and " " in t else None
-        return m.group(1) if m else None
-
-    def sat(self, o):
-        for p in self.picks:
-            if p["off"] == o:
-                return p["reg"]
-        return None
-
-
-def table(a, spots, ok, metric_name):
-    print("metric %s" % (a.metric if metric_name == a.metric else "%s = %s" % (metric_name, a.metric)) +
-          "".join("  | %s" % s for s in a.show))
-    for m, (p, combo, d), vals in ok[:a.top]:
-        print("%8s%s  %s  %s" % (m, "".join("  | %s" % (x,) for x in vals[1:]), os.path.basename(p),
-              " | ".join("%d:%s" % (i, spots[i][c].strip().replace("\n", " ")[:40]) for i, c in enumerate(combo))))
-
-
-def hill(a, spots, make, run, first, exprs, metric_name, t0):
-    """--search hill: from the start combination, every single-alternative change of the best so far is compiled
-    (a round); the best improvement is kept, and the improving changes of the round are also tried together. A round
-    without an improvement is followed by one round of random two- and three-alternative changes (--seed); when that
-    finds none either, the search ends. --budget SEC / --trials N end it earlier (no new round is started)."""
-    import random
-    rng = random.Random(a.seed)
-    done = {}                           # combo -> (value or None, job, vals, error)
-
-    def note(r):
-        job, vals, err = r
-        v = vals[0] if vals is not None else None
-        done[job[1]] = (v, job, vals, err)
-
-    def evaluate(combos):
-        todo = [c for c in dict.fromkeys(combos) if c not in done]
-        if a.trials is not None:
-            todo = todo[:max(0, a.trials - len(done))]
-        with ThreadPoolExecutor(a.jobs) as ex:
-            for r in ex.map(run, [make(c) for c in todo]):
-                note(r)
-        return todo
-
-    def val(c):
-        return done[c][0] if c in done else None
-
-    def better(x, y):
-        return x is not None and (y is None or x < y)
-
-    def over():
-        return (a.budget is not None and time.time() - t0 >= a.budget) or \
-            (a.trials is not None and len(done) >= a.trials)
-    note(first)
-    cur = first[0][1]
-    if val(cur) is None:
-        sys.exit("tsweep --search hill: the start combination has no score (%s): pick another with --start" % first[2])
-    start, rounds, why = cur, 0, "a full round found no improvement"
-    singles = lambda c: [c[:i] + (k,) + c[i + 1:] for i, sp in enumerate(spots) for k in range(len(sp)) if k != c[i]]
-    zero = lambda v: v == 0 or (isinstance(v, tuple) and not any(v))
-    while True:
-        if zero(val(cur)):
-            why = "the metric is 0"
-            break
-        if over():
-            why = "the budget (--budget / --trials) ended it"
-            break
-        rounds += 1
-        cand = singles(cur)
-        evaluate(cand)
-        good = sorted((c for c in cand if better(val(c), val(cur))), key=lambda c: (val(c), c))
-        if len(good) > 1 and not over():            # the improving changes of this round together, and the best two
-            joint = list(cur)
-            for c in good:
-                i = next(q for q in range(len(cur)) if c[q] != cur[q])
-                if joint[i] == cur[i]:
-                    joint[i] = c[i]
-            two = list(cur)
-            for c in good[:2]:
-                i = next(q for q in range(len(cur)) if c[q] != cur[q])
-                two[i] = c[i]
-            evaluate([tuple(joint), tuple(two)])
-            good = sorted((c for c in good + [tuple(joint), tuple(two)] if better(val(c), val(cur))),
-                          key=lambda c: (val(c), c))
-        if not good and len(spots) > 1 and not over():   # nothing alone: a few changed at once, at random
-            multi = set()
-            for _ in range(4 * len(spots)):
-                c = list(cur)
-                for i in rng.sample(range(len(spots)), min(len(spots), rng.choice((2, 2, 3)))):
-                    c[i] = rng.choice([k for k in range(len(spots[i])) if k != cur[i]] or [cur[i]])
-                multi.add(tuple(c))
-            multi = sorted(multi)
-            rng.shuffle(multi)
-            evaluate(multi[:2 * len(spots)])
-            good = sorted((c for c in multi if better(val(c), val(cur))), key=lambda c: (val(c), c))
-        print("  [round %d, %4.0fs, %d compiled] best %s%s" % (
-            rounds, time.time() - t0, len(done), val(good[0] if good else cur),
-            " (was %s)" % (val(cur),) if good else ": no improvement"), file=sys.stderr, flush=True)
-        if not good:
-            break
-        cur = good[0]
-    # which alternatives mattered: the best combination with one spot put back to the start's alternative
-    back = [cur[:i] + (start[i],) + cur[i + 1:] for i in range(len(spots)) if cur[i] != start[i]]
-    if a.trials is None or len(done) < a.trials:
-        evaluate(back)
-    ok = sorted(((v, job, vals) for v, job, vals, err in done.values() if v is not None), key=lambda t: (t[0], t[1][1]))
-    bad = [(job, err) for v, job, vals, err in done.values() if v is None]
-    print("hill search: %d round(s), %d of %d combinations compiled in %.0f s; stopped: %s" % (
-        rounds, len(done), math.prod(len(sp) for sp in spots), time.time() - t0, why))
-    table(a, spots, ok, metric_name)
-    if bad:
-        print("%d variants unscored, e.g. %s: %s" % (len(bad), os.path.basename(bad[0][0][0]), bad[0][1]))
-    print("best: %s  (start %s: %s)\n  source: %s\n  alternatives: %s" % (
-        val(cur), ",".join(map(str, start)), val(start), done[cur][1][0], ",".join(map(str, cur))))
-    if back:
-        print("which alternatives mattered (the best with that one spot back at the start's alternative):")
-        for c in back:
-            i = next(q for q in range(len(cur)) if c[q] != cur[q])
-            print("  spot %d: %s -> %s   %s with the start's, %s with the best's%s" % (
-                i, spots[i][start[i]].strip().replace("\n", " ")[:40], spots[i][cur[i]].strip().replace("\n", " ")[:40],
-                val(c) if c in done else "(not compiled: --trials)", val(cur),
-                "   (no change: this spot is not needed)" if c in done and val(c) == val(cur) else ""))
-    else:
-        print("the start combination is the best found")
-    v0 = val(cur)
-    if v0 == 0 or (isinstance(v0, tuple) and not any(v0)):
-        print("METRIC 0: %s" % done[cur][1][0])
-    return 0
-
-
 def main():
+    """`c2scope tsweep` with this command line. A caller that compiles another way (c2ltcg.py puts its link in place of
+    c2trace.run_tool; C2TRACE_LTCG) gets the same code in this process, with its way of compiling."""
     argv = sys.argv[1:]
-    cl = []
-    if "--" in argv:
-        k = argv.index("--")
-        argv, cl = argv[:k], argv[k + 1:]
-    ap = argparse.ArgumentParser(usage=__doc__)
-    ap.add_argument("template")
-    ap.add_argument("--func", required=True)
-    ap.add_argument("--metric", default="(rdiff, bdiff)")
-    ap.add_argument("--show", action="append", default=[])
-    ap.add_argument("--asm-vs", help="the original function's disassembly ('VA mnemonic operands' lines)")
-    ap.add_argument("--asm-func", help="the function in our listing (for bdiff/regdiff/ins/dst; default --func)")
-    ap.add_argument("--jobs", type=int, default=8)
-    ap.add_argument("--max", type=int, default=256)
-    ap.add_argument("--top", type=int, default=10)
-    ap.add_argument("--search", choices=("grid", "hill"), default="grid",
-                    help="grid: every combination (refused over --max). hill: from --start, one alternative changed "
-                         "at a time, the best improvement kept, until a round finds none (or --budget / --trials)")
-    ap.add_argument("--start", help="--search hill: the alternative of each spot to start from, `0,2,1,..` (default: "
-                                    "the first of each)")
-    ap.add_argument("--budget", type=float, metavar="SEC", help="--search hill: no new round after SEC seconds")
-    ap.add_argument("--trials", type=int, metavar="N", help="--search hill: at most N variants compiled")
-    ap.add_argument("--seed", type=int, default=0, help="--search hill: the order of the random multi-change trials")
-    a = ap.parse_args(argv)
-    a.asm_func = a.asm_func or a.func
-    metric_name = a.metric
-    if a.metric.strip() == "inplace":   # the original's instructions NOT paired in place, then bdiff: 0 = all in place
-        a.metric = "(notinplace, bdiff)"
-        if not a.show:
-            a.show = ["inplace", "rdiff", "bdiff", "ninstr", "frame"]
-    if a.asm_vs and not a.show:         # the table a search wants without asking: closeness, count, frame
-        a.show = ["ninstr", "frame"]
-    exprs = [a.metric] + a.show
-    need_regs = any(re.search(r"\b(prio|reg|pops)\(", e) for e in exprs)
-    need_scratch = any(re.search(r"\b(cur|sreg|rot|off|gone|sat|ins|dst)\(", e) for e in exprs)
-    want_inplace = bool(re.search(r"\b(inplace|notinplace)\b", " ".join(exprs)))
-    if re.search(r"\b(bdiff|rdiff|regdiff|posdiff|ninstr|ninstr_orig|frame|inplace|notinplace)\b", " ".join(exprs)) and not a.asm_vs:
-        sys.exit("bdiff/rdiff/regdiff need --asm-vs (the original's disassembly); give --metric for a trace-only score")
-    orig = orig_instrs(a.asm_vs) if a.asm_vs else None
-
-    text = open(a.template).read()
-    if any("{{" in m.group(1) and "<|>" in m.group(1) for m in altspots.finditer(text)):
-        sys.exit("nested {{..}} alternatives are not supported: flatten the grid (every variant would fail to compile)")
-    # a `{{..}}` without `<|>` is code, not a spot: a nested brace initialiser (`int f[2][2]={{0,1},{2,3}};`) in a
-    # pack unit used to be taken as a one-way spot and lost its outer braces in every variant
-    spots = [m.group(1).split("<|>") for m in altspots.finditer(text) if "<|>" in m.group(1)]
-    # a `{{a|b}}` (one bar) is a mistyped spot, not code: it would run as one variant with the braces reaching cl
-    for m in altspots.finditer(text):
-        if "<|>" not in m.group(1) and re.search(r"(?<![|<])\|(?![|>])", m.group(1)) and "{" not in m.group(1):
-            print("warning: line %d: {{%s}} has a `|` but no `<|>`: alternatives are separated by `<|>`; it stays code"
-                  % (text.count("\n", 0, m.start()) + 1, m.group(1)[:60]), file=sys.stderr, flush=True)
-    ncomb = 1
-    for sp in spots:
-        ncomb *= len(sp)
-    # the template's directory enters the name: two templates called tmpl.cpp elsewhere (two agents) must not share,
-    # and rmtree, one variant directory
-    out = os.path.join(ROOT, "work", "tsweep", out_name(a.template))
-    if c2trace.c2build.table():       # another c2 build (--c2 / C2_BUILD): its own variant directory
-        out += "@" + c2trace.c2build.name()
-    shutil.rmtree(out, ignore_errors=True)      # also when this run refuses: an earlier run's variants are not this
-    #                                             run's result (a script that read the directory took them for it)
-    if a.search == "grid" and ncomb > a.max:
-        sys.exit("%d combinations (> --max %d): split the grid, or `--search hill` (one alternative changed at a "
-                 "time from the best so far; --budget SEC / --trials N). The variant directory of an earlier run, %s, "
-                 "was removed: nothing was compiled" % (ncomb, a.max, out))
-    os.makedirs(out)
-    hdr_dir = os.path.dirname(os.path.abspath(a.template))
-    made = {}
-
-    def make(combo):
-        """The job (source path, combo, directory) of one combination, written once."""
-        if combo not in made:
-            k = len(made)
-            it = iter(combo)
-            body = altspots.sub(lambda m: m.group(1).split("<|>")[next(it)] if "<|>" in m.group(1) else m.group(0), text)
-            body = re.sub(r'#include "([^"]+)"', lambda m: '#include "%s"' % os.path.join(hdr_dir, m.group(1))
-                          if os.path.exists(os.path.join(hdr_dir, m.group(1))) else m.group(0), body)
-            d = os.path.join(out, "v%03d" % k)
-            os.makedirs(d)
-            p = os.path.join(d, "v%03d.cpp" % k)
-            open(p, "w").write(body)
-            made[combo] = (p, combo, d)
-        return made[combo]
-    if a.search == "hill":
-        start = tuple(int(x) for x in a.start.split(",")) if a.start else tuple(0 for _ in spots)
-        if len(start) != len(spots) or any(not 0 <= x < len(sp) for x, sp in zip(start, spots)):
-            sys.exit("--start: %d numbers, one per spot, each the index of an alternative (from 0)" % len(spots))
-        combos = [start]
-    else:
-        combos = list(itertools.product(*[range(len(s)) for s in spots]))
-    jobs = [make(c) for c in combos]
-    print("%d spots, %d combinations%s, %d jobs (traces: %s)" % (
-        len(spots), ncomb, " (hill search from %s)" % ",".join(map(str, combos[0])) if a.search == "hill" else "",
-        a.jobs, "+".join(n for n, f in (("regs", need_regs), ("scratch", need_scratch or orig)) if f)), flush=True)
-
-    def run(job):
-        p, combo, d = job
-        try:
-            ctx = Ctx(p, a.func, cl, need_regs, need_scratch, orig, a.asm_func, d, a.asm_vs, want_inplace)
-            vals = [eval(e, {"__builtins__": {}}, ctx.ns) for e in exprs]
-            return job, vals, None
-        except SystemExit as e:
-            return job, None, "trace failed: %s" % cl_errors(str(e), 200)
-        except Exception as e:
-            return job, None, "%s: %s" % (type(e).__name__, e)
-
-    # the first variant alone, before the rest: a source that does not compile with this compiler (the default is
-    # cl 14.00) stops here with the compiler's words, not after every variant has failed the same way
-    t0 = time.time()
-    first = run(jobs[0])
-    if first[1] is None and re.search(r"trace failed|compile error|No such file|error C\d+|fatal error", first[2] or ""):
-        import c2build as _cb
-        sys.exit("tsweep: the first variant (%s) does not compile, so no variant was run: %s\n  compiler: cl %s%s\n"
-                 "  flags: %s" % (first[0][0], first[2], _cb.name() if _cb.table() else "14.00.50727.762",
-                                  "" if _cb.table() else " (the default: pass --c2 BUILD or set C2_BUILD for "
-                                  "another, e.g. --c2 15.00)", " ".join(cl) or "(none)"))
-    if a.search == "hill":
-        return hill(a, spots, make, run, first, exprs, metric_name, t0)
-    # one line per finished combination: n/N, elapsed, its metric, the best so far (a long sweep is not silent)
-    res, best = [], None
-    with ThreadPoolExecutor(a.jobs) as ex:
-        for n, r in enumerate(itertools.chain([first], ex.map(run, jobs[1:])), 1):
-            res.append(r)
-            v = r[1][0] if r[1] is not None else None
-            if v is not None and (best is None or v < best[0]):
-                best = (v, os.path.basename(r[0][0]))
-            print("  [%d/%d %4.0fs] %s: %s   best %s" % (n, len(jobs), time.time() - t0, os.path.basename(r[0][0]),
-                  v if v is not None else (r[2] or "?")[:60], "%s (%s)" % best if best else "-"), file=sys.stderr,
-                  flush=True)
-    ok = sorted(((v[0], j) + (v,) for j, v, err in res if v is not None and v[0] is not None),
-                key=lambda t: t[0])
-    bad = [(j, err) for j, v, err in res if v is None or v[0] is None]
-    table(a, spots, ok, metric_name)
-    if bad:
-        print("%d variants unscored, e.g. %s: %s" % (len(bad), os.path.basename(bad[0][0][0]), bad[0][1]))
-    if ok and (ok[0][0] == 0 or (isinstance(ok[0][0], tuple) and not any(ok[0][0]))):
-        print("METRIC 0: %s" % ok[0][1][0])
+    cut = argv.index("--") if "--" in argv else len(argv)
+    if "-h" in argv[:cut] or "--help" in argv[:cut]:
+        print(__doc__)
+        return 0
+    sys.stdout.flush()
+    sys.stderr.flush()
+    ltcg = c2trace._Ltcg if os.environ.get("C2TRACE_LTCG", "") not in ("", "0") else None
+    runners = c2trace._runners()
+    if ltcg or any(runners.values()):
+        return _engine().tsweep(ROOT, sys.executable, argv, runners["local"], runners["remote"], ltcg)
+    return subprocess.call([c2trace.engine_exe(), "tsweep"] + argv,
+                           env=dict(os.environ, C2SCOPE_PYTHON=sys.executable, C2_ROOT=ROOT))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

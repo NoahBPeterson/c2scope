@@ -1,0 +1,14 @@
+[package]
+name = "tsweep"
+version.workspace = true
+edition.workspace = true
+description = "Every combination of a template's alternatives compiled and ranked (tools/tsweep.py)"
+
+[dependencies]
+c2core.workspace = true
+listing.workspace = true
+neartriage.workspace = true
+toolchain.workspace = true
+trace.workspace = true
+indexmap.workspace = true
+regex.workspace = true

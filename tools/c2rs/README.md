@@ -19,6 +19,8 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
 | `crates/inlinefind` | lib | tools/inlinefind.py: machine code as values, the image index, the search for inlined functions, the project library, the lists: `c2scope inlinefind index`, `lib`, `scan`, `find`, `leads`, `expanded` |
 | `crates/neartriage` | lib | tools/neartriage.py and neartriage_cases.py, the whole tool: listing / object / image readers, the verdict, --regions, --by-case, batch, perturb, listing: `c2scope neartriage`; the Python files start it and give other tools its functions through `c2scope neartriage api` |
+| `crates/listing` | lib | two functions' code as the tools compare it, the one version every crate uses: the original's `VA mnemonic operands` text and our /FAsc listing (`asm`), objects and jump tables (`coff`, `jumptables`), capstone's spelling (`decode`), bdiff / rdiff / regdiff (`score`); the Python tools ask it through `c2scope_py.listing` (`api`) |
+| `crates/tsweep` | lib | tools/tsweep.py: the `{{a<\|>b}}` variants, `--metric` / `--show` expressions, the grid and `--search hill`: `c2scope tsweep` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
 | `crates/pyext` (package `c2scope-py`) | cdylib `c2scope_py` | what the Python tools call in their own process (pyo3, abi3; loaded by tools/engine.py). `src/toolchain.rs`: its `Toolchain`, `Image` and unit map |
 
@@ -30,8 +32,8 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 
 ## How the Python tools use it
 
-`tools/neartriage.py` is only a start of the binary. Everything that compiles (tools/msvc.py, tools/c2trace.py), every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s alignment, `x64metrics.py` and `tsweep.py`'s
-scores (bdiff, rdiff, regdiff: every tool that ranks a variant) need the engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
+`tools/neartriage.py` is only a start of the binary. Everything that compiles (tools/msvc.py, tools/c2trace.py), every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s alignment, `x64metrics.py` and `tsweep.py` (with its listing readers and
+the scores bdiff, rdiff, regdiff: every tool that ranks a variant) need the engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
 it, which runs when the engine is not built.
 
 - `tools/c2trace.py` (`run_trace`, `run_tool`, `parse_hook`, `force_hooks`, `write_cfg`, .. and the command without a

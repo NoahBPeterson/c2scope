@@ -1,11 +1,9 @@
-//! The listings: the original's `VA mnemonic operands` text (tsweep._orig_instrs), our /FAsc listing
-//! (tsweep.listing_instrs), a COFF object (neartriage.read_obj) and a PE image (c2judge.orig_listing).
-//! tools/tsweep.py still has its own readers of the first two for the tools that are not ported.
+//! The text listings: the original's `VA mnemonic operands` lines (tools/tsweep.py's orig_instrs) and our /FAsc
+//! listing (listing_instrs, listing_offsets). crates/neartriage reads COFF objects and PE images into the same type.
 use crate::coff::{self, Object};
 use crate::decode::disasm;
-use crate::ins::rx;
 use crate::jumptables as jt;
-use c2force::score;
+use crate::score;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -87,7 +85,7 @@ impl Listing {
     }
 }
 
-fn canon_listing(mn: &str, ops: &str) -> (String, String) {
+pub fn canon_listing(mn: &str, ops: &str) -> (String, String) {
     if matches!(mn.to_lowercase().as_str(), "test" | "xchg") {
         let o: Vec<String> = split_ops(ops).iter().map(|x| x.trim().to_string()).collect();
         let reg = |t: &str| rx!(r"(?i)\A(?:r[abcd]x|r[sd]i|r[sb]p|r(?:[89]|1[0-5])[dwb]?|[sd]il|[sb]pl|e?[abcd]x|[abcd][lh]|e?[sd]i|e?[sb]p)\z").is_match(t);
@@ -346,7 +344,7 @@ pub fn proc_names(text: &str) -> Vec<(usize, &str)> {
 }
 
 /// (start, end) of the PROC .. ENDP text of the function selected by `func` (c2trace.listing_proc).
-fn listing_proc(text: &str, func: &str) -> Result<(usize, usize), String> {
+pub fn listing_proc(text: &str, func: &str) -> Result<(usize, usize), String> {
     let pat = c2core::anon_ns(&c2core::func_pat(func));
     let procs = proc_names(text);
     let endp = |at: usize| text[at..].find("ENDP").map(|e| (at, at + e)).ok_or_else(|| "a PROC without ENDP".to_string());
@@ -357,6 +355,52 @@ fn listing_proc(text: &str, func: &str) -> Result<(usize, usize), String> {
         Some(p) => endp(p.0),
         None => Err(format!("{} PROC not in the listing", func)),
     }
+}
+
+/// [(offset, "mnemonic operands")] of one function's PROC .. ENDP text, as the listing prints them.
+pub fn listing_offsets(body: &str) -> Vec<(i64, String)> {
+    let (mut out, mut pend): (indexmap::IndexMap<i64, String>, Option<i64>) = (Default::default(), None);
+    let line = |mn: &str, ops: &str| format!("{} {}", mn, rx!(r"\s*;.*").replace_all(ops, "")).trim().to_string();
+    for ln in body.lines() {
+        if let Some(m) = rx!(r"\A\s+([0-9a-f]{5})\t[0-9a-f ]+(?:\t+ (\w+)\s*(.*))?\z").captures(ln) {
+            let Ok(at) = i64::from_str_radix(&m[1], 16) else { continue };
+            match m.get(2) {
+                Some(mn) => {
+                    out.insert(at, line(mn.as_str(), m.get(3).map_or("", |g| g.as_str())));
+                    pend = None;
+                }
+                None => pend = Some(at),
+            }
+        } else if let (Some(at), Some(c)) = (pend, rx!(r"\A\t[0-9a-f ]+\t+ (\w+)\s*(.*)").captures(ln)) {
+            out.insert(at, line(&c[1], &c[2])); // a continuation line of a long instruction
+            pend = None;
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Index of a `ret` followed by inter-function padding (int3) or a new `push ebp; mov ebp, esp` prologue: the listing
+/// ran into the next function. Mid-function alignment pads are nop / lea / npad and never follow with int3.
+pub fn listing_overrun(ins: &[(String, String)]) -> Option<usize> {
+    (0..ins.len().saturating_sub(1)).find(|&k| {
+        let next = &ins[k + 1];
+        ins[k].0 == "ret"
+            && (next.0 == "int3"
+                || next.0 == "push" && next.1 == "ebp" && ins.get(k + 2).is_some_and(|i| i.0 == "mov" && i.1.replace(' ', "") == "ebp,esp"))
+    })
+}
+
+/// What to say once about an original's listing that holds more than the function: what was left out behind a jump
+/// table, or that it runs into the next function.
+pub fn orig_warning(path: &str, l: &Listing) -> Option<String> {
+    if let Some(d) = l.dropped.as_ref().filter(|d| !d.is_empty()) {
+        return Some(format!("warning: {path}: {d}"));
+    }
+    let k = listing_overrun(&l.rows)?;
+    let next = &l.rows[k + 1].0;
+    Some(format!("warning: {path} runs past the function's end: a ret at instruction {k} is followed by {} ({} of {} instructions are another \
+        function or padding; bdiff and alignment score against them). Regenerate the listing for this function's size.",
+        if next == "push" { "a new prologue" } else { next }, l.rows.len() - k - 1, l.rows.len()))
 }
 
 /// (the immediate's symbol, the displacement's symbol) one listing instruction's text names.
@@ -440,7 +484,7 @@ fn sibling_obj(asm: &str) -> String {
 }
 
 /// Function-relative byte offsets covered by a relocation in the object next to the listing.
-fn obj_relocs(asm: &str, name: &str) -> Result<Option<HashSet<i64>>, String> {
+pub fn obj_relocs(asm: &str, name: &str) -> Result<Option<HashSet<i64>>, String> {
     let obj = sibling_obj(asm);
     if !std::path::Path::new(&obj).exists() {
         return Ok(None);

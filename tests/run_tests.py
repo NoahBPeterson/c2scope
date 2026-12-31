@@ -6383,6 +6383,22 @@ def neartriage_saved_tests():
 neartriage_saved_tests()
 
 
+def tsweep_saved_tests():
+    """tools/tsweep.py (crates/tsweep and crates/listing) against saved answers."""
+    if _c2b.table() is not None:
+        skip("tsweep: the saved answers", "they name their builds: run with the default one")
+        return
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "tsweep_saved.py")], capture_output=True, text=True, cwd=HERE)
+    got = re.findall(r"^tsweep_saved \w+: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or r.returncode:
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("tsweep: the saved answers (tests/tsweep_saved.py: listing readers and scores on 4 builds' listings, and the "
+          "command lines' tables, hill searches and messages)", (len(got), [a == b for a, b in got]), (2, [True, True]))
+
+
+tsweep_saved_tests()
+
+
 def opsites_sse_nary_tests():
     """opsites.nary on a sum whose steps are SSE instructions (no linear result to follow): a status, not a KeyError
     (Spore 0x00d6b020, reported by the spore-decomp session). tests/data/opsites/sse_nary.cpp against the listing of

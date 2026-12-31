@@ -50,26 +50,7 @@ impl<K: Eq + Hash + Clone> Counter<K> {
     }
 }
 
-/// Python's int(t, 0) of a number as listings write it ('' is 0).
-pub fn pyint(t: &str) -> Option<i64> {
-    let t = t.trim();
-    if t.is_empty() {
-        return Some(0);
-    }
-    let (neg, b) = match t.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
-    let v = if let Some(h) = b.strip_prefix("0x").or_else(|| b.strip_prefix("0X")) {
-        u64::from_str_radix(h, 16).ok()? as i64
-    } else {
-        if b.len() > 1 && b.starts_with('0') && b.bytes().any(|c| c != b'0') {
-            return None;
-        }
-        b.parse::<i64>().ok()?
-    };
-    Some(if neg { v.wrapping_neg() } else { v })
-}
+pub use listing::pyint;
 
 /// An immediate or displacement as a signed 32-bit number; None when it is masked.
 pub fn signed(t: &str) -> Option<i64> {

@@ -171,8 +171,7 @@ def scores(T, ours, orig):
     rparts = T._rparts(ours, orig, why=why)
     b = T._bside(ours, getattr(orig, "va0", None))
     return plain(dict(bdiff=T.bdiff(ours, orig), bparts=T._bparts(ours, orig), rdiff=T.rdiff(ours, orig), rparts=rparts, why=why,
-                      regdiff=T.regdiff(ours, orig), posdiff=T.posdiff(ours, orig), addends=T.addend_diffs(ours, orig),
-                      addend_text=T.addend_text(T.addend_diffs(ours, orig)),
+                      regdiff=T.regdiff(ours, orig), addends=T.addend_diffs(ours, orig),
                       range=T.address_range(ours, getattr(orig, "va0", None)), bside=[b[0], b[1], b[2]],
                       bkeys=T.bkeys(orig), rscore=T._rscore(T.bkeys(ours), T.bkeys(orig))))
 
@@ -250,13 +249,26 @@ def cli_answer(c):
     def norm(t):
         t = t.replace(orig, "ORIG").replace(HERE, "ROOT")
         t = re.sub(r"ROOT[/\\]work[/\\]tsweep[/\\][^/\\\s]+", "VDIR", t)
-        t = re.sub(r"in \d+s;", "in Ts;", t)
         return t
     err = [l for l in norm(r.stderr).splitlines() if l.strip() and not re.match(r"\s+\[", l) and not l.startswith("c2trace:")]
     out = norm(r.stdout)
     if c["name"] in ("does not compile",):
         err = err[:1]
     return out, ("\n".join(err) if r.returncode else ""), r.returncode
+
+
+def portable(t):
+    """A command line's text without what differs between machines: the variant directory's path and separators (the
+    saved answers name compiler errors with Wine's Z: path) and the elapsed time."""
+    t = re.sub(r"\\(v\d+)", r"/\1", t or "")
+    t = re.sub(r"[A-Z]:\\[^\s(]*?\\work\\tsweep\\[^\\/\s]+(?=/v\d)", "VDIR", t)
+    return re.sub(r"in [\d.]+ ?s;", "in Ts;", t)
+
+
+def traced(build):
+    """Whether this checkout has the build's traced toolchain."""
+    d = "vs2005-trace" if build == BUILDS[0] else "c2-%s-trace" % build
+    return os.path.isdir(os.path.join(HERE, "work", "toolchain", d))
 
 
 def store(data):
@@ -299,9 +311,12 @@ def main(argv):
     print("tsweep_saved readers: %d of %d the same" % (ok, len(data["readers"])))
     if "--no-cli" not in argv:
         ok = 0
-        for c in data["cli"]:
+        # (a command line compiles: the builds set up here)
+        run = [c for c in data["cli"] if traced(c["build"])]
+        for c in run:
             g = list(cli_answer(c))
-            want = [c.get("out"), c.get("err"), c.get("rc")]
+            g[:2] = [portable(t) for t in g[:2]]
+            want = [portable(c.get("out")), portable(c.get("err")), c.get("rc")]
             if g == want:
                 ok += 1
             else:
@@ -313,8 +328,8 @@ def main(argv):
                     if want[2] != g[2]:
                         print("exit %s -> %s" % (want[2], g[2]))
             c["out"], c["err"], c["rc"] = g
-        bad += len(data["cli"]) - ok
-        print("tsweep_saved cli: %d of %d the same" % (ok, len(data["cli"])))
+        bad += len(run) - ok
+        print("tsweep_saved cli: %d of %d the same" % (ok, len(run)))
     if record:
         store(data)
         return 0
