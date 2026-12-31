@@ -850,6 +850,7 @@ def main(argv):
                     help="build each region's DAG and static priorities from its IL (predict_dag) and measure them "
                          "and the schedule against the trace")
     ap.add_argument("--keep")
+    ap.add_argument("--log")
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
     if a.src.endswith(".json"):       # an export: no compile
@@ -873,7 +874,10 @@ def main(argv):
                  "pass-level scheduling diff)" % (c2build.name(), c2build.cli_name(), c2build.cli_name()))
     if a.il or a.predict:   # memory leaves print their points-at-set index (leaf +0x28; ItfPasInterf's input)
         os.environ.setdefault("C2TRACE_ILPAS", "1")
-    img, hk, rc, out, text = c2trace.run_trace(a.src, hooks(a.ready, a.il or a.predict), cl or ["/O2"], keep=a.keep, func=a.func)
+    if a.log:
+        rc, out, text = 0, "", open(a.log, errors="replace").read()
+    else:
+        img, hk, rc, out, text = c2trace.run_trace(a.src, hooks(a.ready, a.il or a.predict), cl or ["/O2"], keep=a.keep, func=a.func)
     if rc:
         sys.stdout.write(out)
         return rc
