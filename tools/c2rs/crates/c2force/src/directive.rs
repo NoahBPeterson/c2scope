@@ -2,9 +2,11 @@
 //! (`str::parse`) and one writer (`Display`): a line read and written again is the same line, its blanks collapsed, its
 //! numbers in decimal and its source lines as `L<n>`.
 //!
-//!     let d: Directive = "reg ?f@@YAHH@Z i#2 esi".parse()?;
-//!     let d = Directive::from_force("order:0:3<5", "?f@@YAHH@Z")?;      // the command line's --force KIND:ARGS
-//!     let l = read(&text)?;                                             // a whole file, comments left out
+//! ```text
+//! let d: Directive = "reg ?f@@YAHH@Z i#2 esi".parse()?;
+//! let d = Directive::from_force("order:0:3<5", "?f@@YAHH@Z")?;      // the command line's --force KIND:ARGS
+//! let l = read(&text)?;                                             // a whole file, comments left out
+//! ```
 
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;

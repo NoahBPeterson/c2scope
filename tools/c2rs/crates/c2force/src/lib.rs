@@ -30,7 +30,7 @@ pub mod text;
 /// One question: `cmd` and its input text (JSON; for `log` the log itself) -> the answer as JSON text.
 pub fn call(cmd: &str, text: &str) -> Result<String, String> {
     if cmd == "log" {
-        return Ok(log::parse(text).to_string());
+        return serde_json::to_string(&log::parse(text)).map_err(|e| e.to_string());
     }
     let inp: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("bad JSON: {}", e))?;
     match cmd {
@@ -105,21 +105,17 @@ pub(crate) fn flow_truthy(v: &serde_json::Value) -> bool {
 /// chain that forced no pick and held nothing. Directives are numbered in the kinds' order.
 /// IN {log, kinds: [[kind, count]]}
 fn noops(inp: &serde_json::Value) -> serde_json::Value {
-    let t = log::parse(inp["log"].as_str().unwrap_or(""));
-    let evs = |name: &str, i: u64| -> Vec<String> {
-        t[name].as_array().into_iter().flatten().filter(|r| r[0].as_u64() == Some(i))
-            .flat_map(|r| r[1].as_array().cloned().unwrap_or_default()).map(|e| e["what"].as_str().unwrap_or("").to_string()).collect()
-    };
+    let a = log::parse(inp["log"].as_str().unwrap_or(""));
     let mut out = vec![];
-    let mut base = 0u64;
+    let mut base = 0usize;
     for kc in inp["kinds"].as_array().into_iter().flatten() {
-        let (kind, n) = (kc[0].as_str().unwrap_or(""), kc[1].as_u64().unwrap_or(0));
+        let (kind, n) = (kc[0].as_str().unwrap_or(""), kc[1].as_u64().unwrap_or(0) as usize);
         for i in base..base + n {
             let nop = match kind {
-                "reg" => evs("force", i).iter().all(|w| w == "same" || w == "refused"),
-                "slot" => evs("slot", i).iter().all(|w| w == "same" || w == "refused"),
-                "scratch" => evs("scratch", i).iter().all(|w| w == "refused"),
-                "order" => !evs("order", i).iter().any(|w| w == "applied" || w == "held"),
+                "reg" => a.force.of(i).iter().all(|e| e.what != log::What::Applied),
+                "slot" => a.slot.of(i).iter().all(|e| e.what != log::What::Applied),
+                "scratch" => a.scratch.of(i).iter().all(|e| e.what == log::What::Refused),
+                "order" => !a.order.of(i).iter().any(|e| matches!(e.what, log::What::Applied | log::What::Held)),
                 _ => false,
             };
             if nop {
