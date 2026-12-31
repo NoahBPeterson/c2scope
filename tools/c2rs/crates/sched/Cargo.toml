@@ -2,9 +2,15 @@
 name = "sched"
 version.workspace = true
 edition.workspace = true
-description = "The list-scheduler replays of tools/c2sched_x64.py (simulate, check) and tools/schedwant.py (Region replay, analyse)"
+description = "The list-scheduler tools: c2sched.py, c2sched_x64.py, schedwant.py and schedil.py (docs/c2/sched.md, sched17.md)"
 
 [dependencies]
 c2core.workspace = true
+toolchain.workspace = true
+trace.workspace = true
+neartriage.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+regex.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
 rayon.workspace = true

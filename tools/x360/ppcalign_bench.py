@@ -307,7 +307,7 @@ def traced_case(src, func, cl, keep=None, orig=None, base=0):
     """Compile src traced (c2sched's hooks + EncEmitFunc as hook 6). -> (Case, log, name). orig: the original's
     words (None: our own)."""
     import tempfile, shutil, c2trace, c2sched
-    assert len(c2sched.HOOKS) == 6
+    assert len(c2sched.HOOKS) == 6, "the Xbox 360 build tables have six c2sched hooks"
     kd = keep or tempfile.mkdtemp(prefix="ppcalign_")
     try:
         _img, _hk, rc, out, log = c2trace.run_trace(src, [A.extended(c2sched.HOOKS[0])] + c2sched.HOOKS[1:] + [A.emit_hook()], cl, keep=kd, quiet=True,
