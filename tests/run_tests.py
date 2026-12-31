@@ -1779,7 +1779,8 @@ def neartriage_split_checks(d, emit):
                                         env=dict(os.environ, C2_BUILD="17.00-x86"))
         tl = os.path.dirname(N.__file__)
         x = run(os.path.join(tl, "neartriage.py"), q, q)
-        y = run("-c", "import sys; sys.path.insert(0, %r); import neartriage" % tl)
+        # (c2regs builds hook lists at import; neartriage and tsweep, which read listings only, no longer load it)
+        y = run("-c", "import sys; sys.path.insert(0, %r); import neartriage, c2regs" % tl)
         check("neartriage: no note about events a build has no hooks for; a tool that imports it keeps them",
               ("match" in x.stdout, x.stderr, "events are not ported" in y.stderr), (True, "", True))
     # --by-case: the cases of a switch, placed in another order in the draft
