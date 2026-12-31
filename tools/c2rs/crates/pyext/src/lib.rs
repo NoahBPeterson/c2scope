@@ -273,7 +273,7 @@ fn il_hooks(root: &str, build: &str) -> PyResult<String> {
 /// il_dumps(log, func) -> [(hook number, [IL line], function)] of the functions a --func value selects.
 #[pyfunction]
 fn il_dumps(log: &str, func: &str) -> PyResult<Vec<(usize, Vec<String>, String)>> {
-    let d = trace::eventlog::dumps(log, func).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let d = trace::events::dumps(log, func).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     Ok(d.into_iter().map(|d| (d.hook, d.lines.into_iter().map(String::from).collect(), d.func.to_string())).collect())
 }
 

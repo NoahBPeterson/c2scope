@@ -1,9 +1,11 @@
 //! The lines of a c2trace.log as typed records: what every reader of a trace starts from.
 //!
 //! A log line is an event (`E` a hook reached, `X` its function's exit), a line of the IL dump that follows an event
-//! (`T B` a block, `T I` a tuple, ..) or a note (`# ..`). A reader gives each hook number a role and takes the values
-//! of its events with `Values`, which names the line in every error.
+//! (`T B` a block, `T I` a tuple, ..) or a note (`# ..`; `# thread N` says whose lines follow: cl 17.00 compiles functions
+//! on worker threads). A reader gives each hook number a role and takes the values of its events with `Values`, which names
+//! the line in every error. `dumps`: the IL dumps in a log, per event.
 
+use crate::il::{Arch, Stream};
 use crate::{py_space, split};
 use serde::Serialize;
 use std::fmt;
@@ -21,6 +23,8 @@ impl fmt::Display for LogError {
         if self.line == 0 { write!(f, "{}", self.what) } else { write!(f, "trace log line {}: {}", self.line, self.what) }
     }
 }
+
+impl std::error::Error for LogError {}
 
 /// An address c2 had at run time (a globreg record, a block, a tuple, a symbol): hexadecimal in the log and in JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -140,28 +144,40 @@ pub enum Phase {
     Exit { eax: i64 },
 }
 
-/// One event line.
-#[derive(Clone, Debug)]
+/// One event line: `E|X SEQ DEPTH HOOK REGISTERS | VALUES`.
+#[derive(Clone, Copy, Debug)]
 pub struct Event<'a> {
     pub line: usize,
+    /// how many hooked calls it is inside of
+    pub depth: u32,
     pub phase: Phase,
     /// the hook's number in the list the compile was traced with
     pub hook: usize,
-    rest: &'a str,
+    /// the values as they stand in the log
+    pub text: &'a str,
 }
 
 /// One line of a log.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Line<'a> {
     Event(Event<'a>),
-    /// a dump line without its `T `
+    /// a line of the IL dump of the event before it, without its `T `
     Dump(&'a str),
+    /// the lines from here on are this thread's
+    Thread(u32),
+    /// where c2.dll is loaded
+    Base(u32),
+    /// any other `# ..` line
     Note(&'a str),
 }
 
 impl<'a> Event<'a> {
     pub fn values(&self) -> Values {
-        Values { line: self.line, w: split(self.rest).iter().map(|t| Word::of(t)).collect() }
+        Values { line: self.line, w: split(self.text).iter().map(|t| Word::of(t)).collect() }
+    }
+    /// The first string among the values: the function a pass hook names (`?`: it could not be read).
+    pub fn func(&self) -> &'a str {
+        self.text.split('"').nth(1).unwrap_or("?")
     }
 }
 
@@ -170,9 +186,9 @@ pub fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(py_space).filter(|x| !x.is_empty())
 }
 
-/// The lines of a log; a line that is none of the three kinds is left out.
-pub fn lines(log: &str) -> impl Iterator<Item = Result<Line<'_>, LogError>> {
-    log.lines().enumerate().filter_map(|(k, ln)| line_of(k + 1, ln).transpose())
+/// The lines of a log with their numbers (from 1); a line that is none of the kinds is left out.
+pub fn lines(log: &str) -> impl Iterator<Item = Result<(usize, Line<'_>), LogError>> {
+    log.lines().enumerate().filter_map(|(k, ln)| line_of(k + 1, ln).transpose().map(|r| r.map(|l| (k + 1, l))))
 }
 
 fn line_of(line: usize, ln: &str) -> Result<Option<Line<'_>>, LogError> {
@@ -180,19 +196,80 @@ fn line_of(line: usize, ln: &str) -> Result<Option<Line<'_>>, LogError> {
         return Ok(Some(Line::Dump(d)));
     }
     if ln.starts_with('#') {
-        return Ok(Some(Line::Note(ln)));
+        let after = |p: &str| ln.strip_prefix(p).and_then(|r| words(r).next());
+        return Ok(Some(if let Some(n) = after("# thread ").and_then(|n| n.parse().ok()) {
+            Line::Thread(n)
+        } else if let Some(b) = after("# c2trace base ").and_then(|x| u32::from_str_radix(x, 16).ok()) {
+            Line::Base(b)
+        } else {
+            Line::Note(ln)
+        }));
     }
-    let Some((head, rest)) = ln.split_once('|') else { return Ok(None) };
+    let Some((head, text)) = ln.split_once('|') else { return Ok(None) };
     let bad = |what: String| LogError { line, what };
     let mut f = words(head);
     let ev = f.next().unwrap_or("");
-    let hook = f.nth(2).and_then(|x| x.parse().ok()).ok_or_else(|| bad(format!("no hook number: {:.80}", ln)))?;
+    let mut number = || f.nth(0).and_then(|x| x.parse::<u32>().ok()).ok_or_else(|| bad(format!("an event without its numbers: {:.80}", ln)));
+    let (_seq, depth, hook) = (number()?, number()?, number()? as usize);
     let phase = match ev {
         "E" => Phase::Enter,
         "X" => Phase::Exit { eax: f.next().and_then(crate::py_hex).ok_or_else(|| bad("an exit event without eax".into()))? },
         _ => return Err(bad(format!("neither E nor X: {:.80}", ln))),
     };
-    Ok(Some(Line::Event(Event { line, phase, hook, rest })))
+    Ok(Some(Line::Event(Event { line, depth, phase, hook, text })))
+}
+
+/// The lines one thread after the other, in the order the threads appear: a function's events, from its first pass to its
+/// last, are on one thread.
+pub fn by_thread(log: &str) -> Result<Vec<(usize, Line<'_>)>, LogError> {
+    let mut per: indexmap::IndexMap<u32, Vec<(usize, Line)>> = [(0, vec![])].into();
+    let mut at = 0;
+    for l in lines(log) {
+        match l? {
+            (_, Line::Thread(t)) => at = t,
+            l => per.entry(at).or_default().push(l),
+        }
+    }
+    Ok(per.into_values().flatten().collect())
+}
+
+/// One event with the IL dump that follows it.
+#[derive(Clone, Debug)]
+pub struct DumpText<'a> {
+    pub hook: usize,
+    pub func: &'a str,
+    /// The event's values.
+    pub values: &'a str,
+    pub first_line: usize,
+    pub lines: Vec<&'a str>,
+}
+
+impl DumpText<'_> {
+    pub fn parse(&self, arch: Arch) -> Result<Stream, LogError> {
+        let line = |(k, l): (usize, &&str)| crate::il::Line::parse(l, arch).map_err(|e| LogError { line: self.first_line + k, what: e.to_string() });
+        self.lines.iter().enumerate().map(line).collect::<Result<_, _>>().map(Stream)
+    }
+}
+
+/// Every event of a function `func` selects (a --func value; "": all), in event order.
+pub fn dumps<'a>(log: &'a str, func: &str) -> Result<Vec<DumpText<'a>>, LogError> {
+    let mut out: Vec<DumpText> = vec![];
+    let mut on = false;
+    for l in lines(log) {
+        match l? {
+            (_, Line::Dump(l)) => if let Some(d) = out.last_mut().filter(|_| on) {
+                d.lines.push(l);
+            },
+            (n, Line::Event(e)) if e.phase == Phase::Enter => {
+                on = c2core::func_match(func, e.func());
+                if on {
+                    out.push(DumpText { hook: e.hook, func: e.func(), values: e.text, first_line: n + 1, lines: vec![] });
+                }
+            }
+            (_, Line::Event(_) | Line::Thread(_) | Line::Base(_) | Line::Note(_)) => {}
+        }
+    }
+    Ok(out)
 }
 
 /// The values of one event, by position; an error names the line.
@@ -218,6 +295,10 @@ impl Values {
     /// Value i, None also when the event is shorter.
     pub fn opt(&self, i: usize) -> Option<&Word> {
         self.w.get(i)
+    }
+    /// Value i as a 32-bit word, None when the event is shorter or it is something else.
+    pub fn word(&self, i: usize) -> Option<u32> {
+        self.opt(i).and_then(Word::int).and_then(|n| u32::try_from(n).ok())
     }
     pub fn int(&self, i: usize) -> Result<i64, LogError> {
         match self.at(i)? {

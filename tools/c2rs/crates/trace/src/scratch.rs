@@ -788,13 +788,10 @@ pub fn parse(log: &str, func: &str, extra: &Extra, target: Target) -> Result<Tra
                          colour_of: Current::default(), colours: vec![], popped: HashMap::new(), origin_of: Current::default(), origins: vec![],
                          origin_names: HashMap::new(), dump: None };
     for ln in lines(log) {
-        match ln? {
+        match ln?.1 {
             Line::Dump(d) => r.dump_line(d),
-            Line::Note(n) => if let Some(b) = n.strip_prefix("# c2trace base ") {
-                if let Some(base) = b.split_whitespace().next().and_then(crate::py_hex) {
-                    r.reg_sym = target.reg_sym - target.image_base + base;        // where _RegSym is in this run
-                }
-            },
+            Line::Base(b) => r.reg_sym = target.reg_sym - target.image_base + i64::from(b),    // where _RegSym is in this run
+            Line::Note(_) | Line::Thread(_) => {}
             Line::Event(e) => {
                 r.dump = None;
                 match extra.hook(e.hook) {

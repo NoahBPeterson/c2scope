@@ -3,10 +3,10 @@
 //! - `split` = c2trace._split (the value list after `|` of an event line: blank-separated, with `[..]` and `".."`
 //!   kept whole), the tokenizer every model's parser runs on every event line (c2regs, c2ncol, c2sched, c2slots, ..);
 //! - `Val` / `sval` = c2regs.sval (a hex word, or the string forms `"..."`, `?`, `IL`, `FP`, `GV`);
-//! - `events`: a log's lines as typed records, what every reader starts from;
+//! - `events`: a log's lines as typed records and the IL dumps in it, what every reader starts from;
 //! - `regs*`: the register report and rasim's snapshot (`c2trace.py regs`; `c2scope trace regs LOG`).
 //!
-//! - `il`: c2's IL as the tracer dumps it, typed; `eventlog`: the log's lines as records and the dumps in it;
+//! - `il`: c2's IL as the tracer dumps it, typed;
 //! - `ilcmd` (with `symtab`), `merges`, `loops` (with `listing`, `respell`): the reports of `c2trace.py il`, `merges` and
 //!   `loopheads`; their commands: `flowcmd`.
 //!
@@ -15,7 +15,6 @@
 
 pub mod api;
 pub mod cmd;
-pub mod eventlog;
 pub mod flowcmd;
 pub mod il;
 pub mod ilcmd;
