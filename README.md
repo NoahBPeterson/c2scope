@@ -166,8 +166,8 @@ went from 98 differing instructions to byte-exact, and `helpersweep` finds that 
 
 The models that searches run thousands of times are also written in Rust, in one Cargo workspace (`tools/c2rs`) that
 builds one program, `c2scope`, with a subcommand per model: `rasim` (register allocation), `symkeys` (symbol keys and
-the commutative operand sorts: `keys`, `whatif`, `levers`, `compare`), `slots` (the stack-frame packer), `sched` and
-`sched17` (the schedulers), `ncolsim` (the x64 allocator NColor), `trace` (reading the tracer's logs) and `metrics`
+the commutative operand sorts: `keys`, `whatif`, `levers`, `compare`), `slots` and `slotwant` (the stack-frame tools),
+`sched` and `sched17` (the schedulers), `ncolsim` (the x64 allocator NColor), `trace` (reading the tracer's logs) and `metrics`
 (the edit distances x64 comparisons use). Setup builds it; to rebuild after an update:
 
 ```sh
@@ -175,7 +175,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml
 ```
 
 You rarely call it directly: `symkeys.py`, `c2slots.py`, `slotwant.py`, `c2sched.py`, `c2sched_x64.py`, `schedwant.py`,
-`ncolsim.py`, `c2trace.py` and `x64metrics.py` run it. `c2force.py`, `opsites.py` and the scores of `tsweep.py` need it
+`ncolsim.py`, `c2trace.py` and `x64metrics.py` run it. `c2slots.py`, `slotwant.py`, `c2force.py`, `opsites.py` and the scores of `tsweep.py` need it
 (they stop and say how to build it), and so does everything that compiles, traced or not (`msvc.py`, `c2trace.py`, the
 compile caches); the others still have slower Python code that gives the same output without it. What it changes is speed, mostly in searches: `symkeys whatif --batch` 25-34x faster,
 `levers` 15-65x (a 58-minute search takes 53 s), `schedwant --depth 2` up to 37x, reading a large trace about 4x.

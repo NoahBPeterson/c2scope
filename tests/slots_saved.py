@@ -65,6 +65,8 @@ class Run:
         out = re.sub(r"(\.\./)+[^ )\n]*slots_saved_\w+", "D", out)          # a work directory named relative to the checkout
         for a, b in [(self.work, "D"), (HERE, "R")] + list(clean):
             out = out.replace(a, b)
+        if os.sep != "/":                                                  # Windows: the same paths, its separator
+            out = out.replace(os.sep, "/")
         self.out[key] = "exit %d\n%s" % (rc, out)
         return rc
 

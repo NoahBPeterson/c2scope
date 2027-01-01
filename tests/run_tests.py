@@ -3448,7 +3448,7 @@ def slots17_orig_tests():
     """The x64 original-side frame walk (docs/c2/slots.md 6.2), no compile: our own 17.00 compile as "the original"
     (tests/data/slots17orig/NAME.s: capstone of its listing's bytes), the perturbed source's snapshot and listing
     (NAME.json, NAME.lst) as ours. `c2slots.py search` runs under C2_BUILD=17.00 (the listing's bytes decode as x64)
-    whatever the build of this run. Plus orig_slots64 on hand-written prologues."""
+    whatever the build of this run. Plus the x64 walk (c2slots.orig_slots under 17.00) on hand-written prologues."""
     import c2slots as C
     D = os.path.join(HERE, "tests", "data", "slots17orig")
     env = dict(os.environ, C2_BUILD="17.00")
@@ -3483,15 +3483,20 @@ def slots17_orig_tests():
 
     def ins(lines):
         return [(4 * k, l.split(" ", 1)[0], l.split(" ", 1)[1] if " " in l else "") for k, l in enumerate(lines)]
-    a = C.orig_slots64(ins(["mov qword ptr [rsp + 8], rbx", "push rdi", "sub rsp, 0x30", "mov dword ptr [rsp + 0x20], eax",
-                            "mov dword ptr [rsp + 0x50], ecx", "add rsp, 0x30", "pop rdi", "ret"]))
-    b = C.orig_slots64(ins(["push rbp", "mov eax, 0x1010", "call 0x100", "sub rsp, rax", "lea rbp, [rsp + 0x20]",
-                            "mov dword ptr [rbp + 0x10], eax", "lea rsp, [rbp + 0xff0]", "pop rbp", "ret"]))
-    c = C.orig_slots64(ins(["push rbp", "sub rsp, 0x80", "lea rbp, [rsp + 0x5f]", "and rbp, 0xffffffffffffffc0",
-                            "mov dword ptr [rbp + 4], eax", "mov dword ptr [rsp + 0x98], ecx", "add rsp, 0x80", "pop rbp", "ret"]))
-    check("slots17 orig_slots64: home save / push + sub; __chkstk + rbp = rsp + 0x20; aligned rbp",
+    build = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = "17.00"
+    try:
+        a = C.orig_slots(ins(["mov qword ptr [rsp + 8], rbx", "push rdi", "sub rsp, 0x30", "mov dword ptr [rsp + 0x20], eax",
+                                "mov dword ptr [rsp + 0x50], ecx", "add rsp, 0x30", "pop rdi", "ret"]))
+        b = C.orig_slots(ins(["push rbp", "mov eax, 0x1010", "call 0x100", "sub rsp, rax", "lea rbp, [rsp + 0x20]",
+                                "mov dword ptr [rbp + 0x10], eax", "lea rsp, [rbp + 0xff0]", "pop rbp", "ret"]))
+        c = C.orig_slots(ins(["push rbp", "sub rsp, 0x80", "lea rbp, [rsp + 0x5f]", "and rbp, 0xffffffffffffffc0",
+                                "mov dword ptr [rbp + 4], eax", "mov dword ptr [rsp + 0x98], ecx", "add rsp, 0x80", "pop rbp", "ret"]))
+    finally:
+        os.environ.pop("C2_BUILD") if build is None else os.environ.update(C2_BUILD=build)
+    check("slots17 orig_slots (x64): home save / push + sub; __chkstk + rbp = rsp + 0x20; aligned rbp",
           ([k for _, k in a[0]], a[1]["body"], dict(b[0]).get(5), b[1]["body"], dict(c[0]).get(4), dict(c[0]).get(5)),
-          ([[8], [-24], [24]], 56, [-4072], 4120, [C.ALIGNED + 4], [16]))
+          ([[8], [-24], [24]], 56, [-4072], 4120, [4 - (1 << 20)], [16]))
 
 
 slots17_orig_tests()

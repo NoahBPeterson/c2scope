@@ -3,7 +3,7 @@
 Scope: which frame slot each memory-resident local, temporary and parameter gets, on all four c2 builds the tools
 support (14.00.50727.762 default, 13.10.3077, 13.10.3052, 15.00.30729.1; the x64 cl 17.00.61030 is section 6). `docs/c2/frame.md` section 4 is the
 14.00 reading of the same code in detail (data layout, liveness, conflicts, param homes, /GS levels); this file
-adds the other three builds, the tool (`c2trace.py slots`, code `tools/c2slots.py`), the replay model and how it was
+adds the other three builds, the tool (`c2trace.py slots`, code `tools/c2rs/crates/slots`), the replay model and how it was
 validated. Rules carry **[C]** (read in the code at the cited address, or seen in a traced or probed compile) or
 **[I]** (inferred) or **[M]** (measured: a probe in `tests/data/rules/RX_*.cpp`, checked on all four builds by `tests/probes/misc.py`).
 
@@ -255,7 +255,7 @@ conflict the recorded sets do not show, the pair (element, member whose set or t
 other's number) is added and listed as inferred; members that end in the same colour are known compatible and never
 added. On the M&B function this makes the replay exact.
 
-**Model** (`Model` in c2slots.py): the parameter colours, the param-home pass, colorElemental, the undo, the sort and
+**Model** (`Model`, crates/slots/src/model.rs): the parameter colours, the param-home pass, colorElemental, the undo, the sort and
 the offsets of section 1, fed only with the recorded elements (size, uses, alignment, GS level, flags) and their
 LiveOnDef sets. `check()` compares every decision (colours tried, the one joined), the sorted colour list, every base
 and every member offset with the trace; `model:` prints the differences (none on every function so far, section 5).
@@ -466,7 +466,7 @@ FrameChain frame variants cannot run in this build.
 Same use as on x86 (section 3): ORIG.s is the original function as `VA mnemonic operands` lines (capstone text, e.g.
 an image's disassembly; jump targets in the same VA space), or `--image EXE --va VA` (capstone 64-bit, x64 jump
 tables `lea rB, [rip+d]` = the image base, `mov r32, [rB + rI*4 + T]` RVAs, followed; not yet run on a real image).
-What differs is the walk, `c2slots.orig_slots64` (chosen by the build table's `arch: x64`):
+What differs is the walk, `walk64` in orig.rs (chosen by the build table's `arch: x64`):
 
 - **Keys** are relative to the return-address slot at entry, as on x86: the four register arguments' homes are
   +8 .. +32, stack arguments from +40, locals negative. Depth = entry rsp - rsp: `push` +8, `pop` -8, `sub/add
@@ -584,30 +584,25 @@ Probe: `tests/probes/slots17home.py` (two traced compiles, skipped without the 1
 against a parameter that is only an argument, unused, in arithmetic, stored, dereferenced; the hidden return slot;
 8-byte against 4-byte order; the shrink-wrap saves; /GS with and without a cookie.
 
-## 7. The Rust engine (tools/c2rs, `c2scope slots`)
+## 7. The code (tools/c2rs/crates/slots)
 
-The packer replay (Model.run, apply_edits / run_edits, the what-if report) has a second implementation in
-tools/c2rs/crates/slots. c2slots.py and slotwant.py use it when tools/c2rs/target/release/c2scope is built
-(tools/c2rs/README.md); `C2SCOPE_PY=1`, or no build, keeps the Python code.
+The tools are one Rust crate. `tools/c2slots.py` starts `c2scope slots`, `tools/slotwant.py` starts `c2scope slotwant`;
+c2force.py, realize.py, framefields.py, effectmine.py and x87round.py ask the same code in their own process through
+the extension module (`c2scope_py.slots`, crates/slots/src/api.rs).
 
-- `c2slots.py what SNAP EDIT..` runs `c2scope slots what SNAP EDIT..` (the whole command, sys.exit messages included).
-- c2slots.search() (`c2slots.py search`, `c2trace.py slots --search`) runs `c2scope slots search SNAP --target T.json`
-  with the snapshot and orig_map's offsets in temporary files; orig_map, side_by_side and the original's walk stay
-  Python.
-- slotwant.search() (step 3) sends its candidates (slotwant.model_edits, Python), wants, ORIG_PART and frame to
-  `c2scope slots wantsearch -` and gets the rows back as JSON; the replay / score loop over singles, pairs and
-  `--depth 3` triples runs in Rust. The levers and the verifying compiles are unchanged.
-- The element order of the snapshot's `elems` object is read as written (c2slots.resolve walks it: the order of a
-  `what-if: 'x' names N elements` message).
+| file | what |
+|---|---|
+| `types.rs` | the snapshot's records; its JSON is the `--export` file |
+| `build.rs`, `parse.rs` | the hooks per build; trace log -> snapshot |
+| `model.rs`, `ebpadj.rs` | the packer replay, the what-if edits, TryEbpAdjust |
+| `listing.rs`, `orig.rs` | our /FAsc listing; the original's frame walk (x86, x64) and the map onto our elements |
+| `report.rs`, `cli.rs` | the reports and the commands |
+| `want/` | slotwant: wants, model search, the source model and the levers, the compiles |
 
-`tests/slots_rs_diff.py` diffs the two. Run over everything on disk (2026-11-28): 231 snapshots (71 snapshot files
-under tests/data and work/, 160 made from the slots traces of work/slotwant and work/effectmine), 10879 of 10879
-what-if edit sets (uses / size with and without ^, pos, conf+ / conf-, add with conflicts and a position, listing and
-L<line> names, unknown names and edits), 38 of 38 searches (the 34 slotwant bases with orig.s, the 4
-tests/data/slots17orig cases), 102 of 102 slotwant searches (depth 1, 2, 3) and the whole-command cases equal.
-`--smoke` runs in run_tests (`slots_sched_rs_tests`).
+Two commands need no compile: `c2slots.py log LOG --asm OUR.asm` gives the report from a kept trace log, and
+`slotwant.py --replay LOG OUR.asm SRC ..` runs slotwant on one (no lever is compiled then). A compile that goes through
+/LTCG (c2ltcg.py) runs in Python, and its log is read this way.
 
-Measured, wall clock (Rust: process start and JSON included): slotwant.search on the work/slotwant bases
-agent_logic-e921324d92 (154 elements) 1.7 s against 0.2-0.5 s, the six largest bases at depth 2 4.6 s against 0.9 s,
-depth 3 5.3 s against 0.7 s; c2slots.search on them 1.4 s against 0.4 s. `c2slots.py what` gains nothing: one model
-run is milliseconds even on M&B's 1,144-element snapshot (0.24 s either way, interpreter start-up).
+`tests/slots_saved.py` holds saved answers (1,323: reports and snapshots from logs of nine builds, what-ifs, the
+original's map, slotwant), recorded from the Python code the crate replaced on 2026-12-31. On 98 traced functions kept
+under work/slotwant the two gave the same reports, snapshots, what-ifs, searches and slotwant output.

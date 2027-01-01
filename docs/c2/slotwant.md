@@ -59,7 +59,7 @@ Two consequences the tool's "why" line prints when they apply:
    all of them agree, and 16 more elements (the `$T`s) get an address.
 3. **Why** (each unmet `with`): the later-visited element's decision against the other's colour: not made yet,
    refused for size, refused for a conflict with members M..., or a newer colour joined first.
-4. **The model inverse.** c2slots.Model replays single edits, then pairs of the 40 most promising (`--depth 3`:
+4. **The model inverse.** The packer model (crates/slots) replays single edits, then pairs of the 40 most promising (`--depth 3`:
    the 10 best pairs with a third edit): `size:X=N`
    (halved, doubled, quartered; `^`: at the front of its new run), `uses:X=N` (+-1..3), `conf-:X,M` for each refusal
    on X's way, the composite join (every conflict between X and the wanted colour removed at once), `conf+` with the
