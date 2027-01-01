@@ -136,7 +136,7 @@ pub struct Shape {
 impl Shape {
     /// A two-address operation on two registers whose operands can be written in either order for the same value:
     /// `add ebp, eax` and `add eax, ebp` differ only in where the result goes.
-    fn commutes(&self) -> bool {
+    pub fn commutes(&self) -> bool {
         matches!(self.mnemonic.as_str(), "add" | "adc" | "and" | "or" | "xor" | "imul" | "test") && self.operands == [Operand::Register, Operand::Register]
     }
 }

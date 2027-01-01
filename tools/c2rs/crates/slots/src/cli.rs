@@ -25,7 +25,7 @@ pub const HELP: &str = "usage: c2trace.py slots <src> --func F [--export SNAP.js
        c2slots.py orig (--orig ORIG.s | --image EXE --va VA)   the original's frame slots alone (push depth removed)
        c2slots.py ebpadj [--ebpadj trace|model] SNAP.json ...   the traced EBP adjustment against the model's
        c2slots.py log LOG --asm OUR.asm [--func F] [..]   the report from a kept trace log and listing (no compile)
-EDIT: uses:NAME=N[^]  size:NAME=N  pos:NAME=P  conf+:A,B  conf-:A,B  add:NAME,SIZE,USES[,POS][,conf=A;B;...]
+EDIT: uses:NAME=N[^]  size:NAME=N  pos:NAME=P  conf+:A,B  conf-:A,B  add:NAME,SIZE,USES[,POS][,conf=A;B;...]  del:NAME
 Doc: docs/c2/slots.md";
 
 const SEARCH_HELP: &str = "search needs the snapshot (--export), our listing (--asm) and the original (--orig or --image/--va). The listing \

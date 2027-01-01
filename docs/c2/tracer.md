@@ -855,6 +855,70 @@ have shows as an unreadable `.`; which identical tails cross-jump (and so which 
 modelled, so a re-alignment that changes code size or tails must be confirmed by a compile; the what-if holds
 Color's result fixed, which a real edit (a value made a variable) does not.
 
+### `scratch --cases`: which cases of a big switch are wrong in themselves, and which only follow
+
+`--phase` says by how much each case is off. `--cases` says where to start: one row per case in the original's order, with
+what differs in it and whether that is its own fault.
+
+```sh
+uv run tools/c2trace.py scratch tu.cpp --func 'Operation::execute' --cases orig.s [--asm-func DEC] [--image GAME.exe] \
+    [--json OUT.json] [--keep DIR] [--all] -- /O2 /MT /Gy /TP ...
+uv run tools/c2trace.py scratch tu.cpp --func F --cases orig.s --from DIR      # again from the kept compile, no compile
+```
+
+The original is `VA mnemonic operands` lines, another compile's `/FAsc` listing (`--asm-func`: its function), or
+`--cases image --image EXE --va VA --size N`. Its jump tables are read from `--image EXE` or from `#table ADDR T1 T2 ..` /
+`#btable ADDR B1 B2 ..` lines in orig.s (neartriage.md 1.2): without them the switch is not cut and the function is one row.
+
+Example (tests/data/caseframe.c, cl 14.00; the original has `h[1] = g[2]; { int y; take(&y, b); }` more in case 3; cut):
+
+```
+# 29 rows: 17 without a difference, 1 own, 11 inherited, 0 unclear
+
+## places to fix, in the original's order, with the rows that hang on them (`alone`: on nothing else)
+case     line hanging  alone  shown by  what
+case 3     13       7      5  replay    rotation cursor at edx before pick 20 (21 pick(s) read off the original right only with it, ..); `ins:20`
+case 3     13       6      4  replay    frame: 3 elements at the original's offset only with the edit (#5 is _x$2554); `uses:#5=2`
+
+first: case 3 (line 13): uv run tools/lift.py ...
+
+case     line     orig  differs           verdict   why / from
+outside     8        0  slots             inherited from case 3 (frame, replayed)
+case 3     13       f1  instructions      own       structure
+case 4     14      122  slots + registers inherited from case 3 (cursor, replayed), case 3 (frame, replayed)
+case 5     15      13c  registers         inherited from case 3 (cursor, replayed)
+```
+
+`outside` is the code in no case: prologue, dispatch, epilogue. `differs`: none, slots, registers, both, operand order (a
+commutative instruction or an address), issue order, instructions.
+
+- **own**: its instructions or operand order differ; or a pick of it has another register than the rule gives with every
+  earlier shift; or a slot only it names is off and no edit explains it.
+- **inherited**: every difference follows from the places named, and no difference is left over. `replayed`: c2's rule was
+  run again with the change at that place and gives the original's registers or offsets. `inferred`: only for a different
+  number of saved registers, which moves every slot by 4.
+- **unclear**: it cannot be shown, with the reason: a variable's register (Color, not the rotation: `regmap`), an x87 or XMM
+  register, a slot no edit explains, a shift that only one pick shows, or an issue order, a copy between registers or a
+  load folded into its use that may follow from a shift in force there (cl 13.10 does the last two).
+
+How the two are followed:
+
+- *Cursor.* The original's picks are read off its code at the aligned instructions. Behind a case with other instructions
+  its cursor can be at any of eax, ecx, edx: all three are replayed (rasim's pick rule on our picks) and the original's
+  registers rule the wrong ones out. A shift counts when two picks are right only with it, or one pick and the case's own
+  count of loads more or fewer. The edit printed (`ins:N`, `drop:N`, or `cur:N:REG`: the cursor at REG before pick N) can be
+  given to `rasim scratch SNAP`. On cl 13.10 Riscify's registers are replayed with the shifted picks live.
+- *Frame.* Each element's offset is compared with the original's. Edits to the packer's input (an element more, fewer, of
+  another size or use count, at the cases whose code differs; another size for any element) are replayed by the slots
+  model (slots.md); the one that leaves the fewest neighbouring slots at a wrong distance is kept, then the next, up to 12.
+  They are believed only when they put 80% of the compared elements at the original's offset; else such rows are unclear.
+  The edit is an equivalent for the packer, not the source change: others may do the same (the report says how many). `c2slots.py what SNAP EDIT` shows it (new edit there: `del:NAME`).
+
+What it cannot tell: two neighbouring cases with other instructions and no readable pick between them are named together
+(`case 7 or case 9`); an original built from other declarations can differ in operand order all over the function through
+the symbol keys (`symkeys.py sites`), which shows here as each such case's own; Color's registers are taken as they are.
+Builds: those with both the scratch and the slots hooks (support-matrix.md). Tests: `case_report_tests`.
+
 ## `tsweep.py`: sweep variants scored by trace numbers
 
 In plain words: try N one-line source variants and tabulate how close each one's code is to the original. Write the

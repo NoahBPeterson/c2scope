@@ -212,6 +212,11 @@ fn cases(proc_text: &str) -> (Vec<Case>, BTreeMap<i64, (String, String)>) {
     (starts.into_iter().map(|(off, ks)| Case { off, name: format!("case[{}]", ranges(&ks.into_iter().collect::<Vec<_>>())) }).collect(), sources)
 }
 
+/// {offset: (line number, its text)}: where the code of each source line starts in a function's /FAsc listing.
+pub fn source_lines(proc_text: &str) -> BTreeMap<i64, (String, String)> {
+    cases(proc_text).1
+}
+
 /// `0-3,7,9`, at most four parts.
 fn ranges(ks: &[usize]) -> String {
     let parts: Vec<(usize, usize)> = ks.iter().fold(vec![], |mut v, k| {

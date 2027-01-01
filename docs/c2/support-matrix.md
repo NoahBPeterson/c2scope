@@ -28,6 +28,7 @@ has no table: every tool was written for it first.
 | **`slots` / `slotwant`**: stack-slot layout | ✅ (no /GS) | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ (incl. `c2ltcg slots`) | — (fails cleanly) | ✅ as `c2slots` (19 hooks, SBV `next=0`, `std::sort`, `>0x80` 2x rule; incl. `c2ltcg slots`, `--obj`/`--nongl`/`--snap`) | ✅ (`c2trace slots`, `c2slots what`, `slotwant`; `/GS`, `QSortColors`, pushed regs, `_alloca` verified) | — | — |
 | **`regback`**: the condition each of the original's registers needs, and which draft variables it did not have | ✅ (int) | ✅ (int) | ✅ (int) | ✅ (int + XMM class 6) | ✅ (int + XMM class 6) | ✅ (int + XMM class 6) | — | n/a | n/a | n/a | n/a | n/a | n/a |
 | **`scratch`**: scratch-register picks (eax / ecx / edx, and x87 GF on 14.00/15.00) | ✅ | ✅ | ✅ | ✅ | ✅ (int + x87 GF class 5) | ✅ (int + x87 GF class 5) | — | n/a | n/a | n/a | n/a | n/a | n/a |
+| **`scratch --cases`**: a big switch: which cases differ in themselves, which inherit a cursor or frame shift | ? | ? | ? | ✅ (tested on 3052) | ✅ | ? | — | n/a | n/a | n/a | n/a | n/a | n/a |
 | **Lifter x86** (`il2c_lift.py`, `lift2il.py`) — [detailed matrix](lift2il-matrix.md) | ? | — | — | ✅ (Havok) | ✅ | ✅ | — | — | — | — | — | — | — |
 | **Lifter x64** (`lift2il64.py`, `x64check.py`) — [detailed matrix](lift2il64-matrix.md) | — | — | — | — | — | — | — | ✅ (`lift2il64`) | ◐ `6/7` clean fixture; scalar/128-bit `2/6`, 256-bit `2/6` `MATCH` (`port-1916.md`) | ◐ `7/7` clean fixture; 128-bit `4/6`, 256-bit `4/6` `MATCH` (`port-1929.md`) | ✅ 19.38 `/O2` 27/27, `/arch:AVX2` 7/7 (128/256-bit VEX/FMA), TLS 2/2, `/O1` 6/6 `MATCH`; `tests/data/lift1938/`, `lift1938_x64_tests` | — | — |
 | **`judge`**: is a non-matching draft still equivalent? | ? | ? | ? | ? | ✅ | ✅ | ? | — (x86 only) | — (x86 only) | — (x86 only) | — (x86 only, refuses cleanly) | — | — |
@@ -47,6 +48,7 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2027-01-01: new `scratch --cases` (13.10.3052, 14.00): the cases of a big switch, own / inherited / unclear; `rasim scratch` takes `cur:N:REG`, `c2slots.py what` takes `del:NAME`.
 - 2027-01-01: new `sumorder` (13.10.3052, 14.00): the C++ edit that turns a wrong commutative sort round.
 - 2026-12-22: `symkeys levers` searches once more with hash keys when frame, tmp and glob give no answer, and names the source line of a
   hash answer; `addrwhy` traces one function (Mount & Blade 0x44df30: over 280 s to 16 s). Reported by Mount & Blade.

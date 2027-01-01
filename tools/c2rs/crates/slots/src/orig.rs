@@ -202,12 +202,12 @@ pub struct OrigInfo {
 /// (index into the instructions, the keys of its frame operands)
 pub type Keys = Vec<(usize, Vec<i64>)>;
 
-static FRAMEOP: LazyLock<Regex> = LazyLock::new(|| {
+pub static FRAMEOP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[(esp|ebp)(?:\s*\+\s*e[a-z]{2}(?:\s*\*\s*\d)?)?(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\]").unwrap()
 });
 
 /// The signed displacement of a FRAMEOP / FRAMEOP64 match.
-fn disp(m: &regex::Captures) -> i64 {
+pub fn disp(m: &regex::Captures) -> i64 {
     let v = m.get(3).and_then(|x| hexnum(x.as_str())).unwrap_or(0);
     if m.get(2).is_some_and(|x| x.as_str() == "-") { -v } else { v }
 }

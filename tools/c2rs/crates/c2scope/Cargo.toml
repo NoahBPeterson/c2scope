@@ -31,3 +31,4 @@ neartriage.workspace = true
 toolchain.workspace = true
 tsweep.workspace = true
 sumorder.workspace = true
+casereport.workspace = true

@@ -45,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "c2core",
  "c2force",
+ "casereport",
  "force17",
  "forcerun",
  "inlinefind",
@@ -82,6 +83,23 @@ dependencies = [
  "toolchain",
  "trace",
  "tsweep",
+]
+
+[[package]]
+name = "casereport"
+version = "0.1.0"
+dependencies = [
+ "c2core",
+ "indexmap",
+ "neartriage",
+ "rasim",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "slots",
+ "toolchain",
+ "trace",
 ]
 
 [[package]]

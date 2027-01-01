@@ -120,6 +120,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `tools/c2trace.py` | patched-c2 tracer: hook any c2 function by PDB name or address, log registers/stack/IL | docs/c2/tracer.md |
 | `c2trace.py regs` | register allocation report: candidates, priorities with per-block terms, colouring order, registers | docs/c2/regalloc.md |
 | `c2trace.py scratch` | scratch-register picks with the rotation cursor, mapped to listing offsets | docs/c2/regalloc.md §6 |
+| `c2trace.py scratch --cases` | one big switch: which cases differ in themselves, which only follow from an earlier one | docs/c2/tracer.md "scratch --cases" |
 | `c2trace.py il` | IL dump at any pass | docs/c2/il*.md |
 | `c2trace.py regmap` | which register each variable should have, from the original's code (inverse constraints) | tracer.md |
 | `tools/c2rs` (`c2scope`) | the Rust engine: `c2scope rasim` (c2's priority formula and colouring order: `check`, `order`, `blocks`, `need`; also as `rasim`), and the fast paths of symkeys, slots, the schedulers, NColor and the trace reader | tools/c2rs/README.md |

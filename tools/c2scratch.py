@@ -4,6 +4,8 @@
 usage: c2trace.py scratch <src> --func SUBSTR [--why] [--all] [--color] [--export snap.json] [--keep DIR] [-- <cl args>]
        c2trace.py scratch <src> --func SUBSTR --phase ORIG.s [--asm-func DEC] [--by case|block] [--top K]
                       [--no-scan] [--brief] [-- <cl args>]
+       c2trace.py scratch <src> --func SUBSTR --cases ORIG.s [--asm-func DEC] [--image EXE [--va VA --size N]]
+                      [--json OUT] [--keep DIR | --from DIR] [--all] [-- <cl args>]
 
 regasg's RegSimpleAssignBody runs after Color and gives every short-lived temporary a register, one RegAssign call
 per tmpreg operand (regalloc.md §6): its preferred register (a copy from / lea of a register) if free, else at /O2 the
@@ -53,6 +55,10 @@ next in our layout; --by block: an IL block) it prints our picks against the ori
 rotation steps the original is ahead of us: 0, +1, -1) and the first pick where they differ; then the runs of cases
 in one phase, and (unless --no-scan) every single inserted / removed pick ranked by how many groups it re-aligns
 (`rasim scratch SNAP --target`: the pick rule replayed with drop:N / ins:N).
+
+--cases ORIG.s: one row per switch case in the original's order: what differs in it, and whether the case is wrong in
+itself (own), follows from a cursor or frame shift that starts in an earlier, named case (inherited), or cannot be
+told (unclear); on top the places to fix, each with the number of cases that hang on it. tracer.md "scratch --cases".
 
 This file compiles and starts the engine: the hooks, the reading of the log, the report and the snapshot are
 tools/c2rs/crates/trace (scratch*.rs). The functions below hand its records to the Python tools that import them.
@@ -183,6 +189,10 @@ def phase(a, picks, pos, asm, snap, body, final):
 
 
 def main(argv):
+    if any(x.split("=")[0] == "--cases" for x in c2trace.split_cl(argv)[0]):
+        import c2slots
+        sys.stdout.flush()
+        return subprocess.call([c2trace.engine_exe(), "casereport"] + argv, env=c2slots.engine_env())
     if c2trace.c2build.get("arch") == "x64" or "ncol" in (c2trace.c2build.get("hooks") or {}):
         # Color / RegAssign only: cl 17.00 (x64 and x86) allocates with NColor (docs/c2/port-1700.md, tool status)
         sys.exit("c2trace.py scratch: %s has no RegAssign scratch path (temporaries are NColor candidates): "

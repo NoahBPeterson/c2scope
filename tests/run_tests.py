@@ -139,6 +139,62 @@ m = re.search(r"^edit (?:ins|drop):\d+ group case\[(\d+)\] \S+\s+net \+(\d+)", o
 check("scratch --phase scan: the best single pick edit is at case 3 / the first differing case and re-aligns cases",
       (m is not None and int(m.group(1)) in (3, first), m is not None and int(m.group(2)) >= 1), (True, True))
 
+def case_report_tests():
+    """scratch --cases (tracer.md "scratch --cases"): the original is a variant of our source with a known change in case 3.
+    That case must be the only place to fix, and every other case that differs must be inherited from it (or unclear where
+    the order of instructions or a copy changed with the registers), by replay. tests/data/scratchphase.c: one more
+    temporary shifts the eax / ecx / edx rotation; caseframe.c: an array of another size, with the same instructions, and
+    one more local move the frame slots of the other cases; then both at once."""
+    import json
+    o2 = ["--", "/TP", "/O2", "/MT", "/EHsc", "/Gy"]
+    d = tempfile.mkdtemp()
+
+    def report(tag, src, func, subs, *more):
+        text = open(os.path.join(HERE, "tests", "data", src)).read()
+        for a, b in subs:
+            assert a in text
+            text = text.replace(a, b)
+        v, out = os.path.join(d, tag + ".c"), os.path.join(d, tag + ".json")
+        open(v, "w").write(text)
+        tool("scratch", v, "--func", func, "--keep", os.path.join(d, tag), *o2)
+        said = tool("scratch", os.path.join(HERE, "tests", "data", src), "--func", func, "--cases", os.path.join(d, tag, tag + ".asm"), "--asm-func", func, "--json", out,
+                    *(list(more) + o2))
+        if not os.path.exists(out):
+            print(said[-2000:])
+            return said, {"rows": [], "origins": []}
+        return said, json.load(open(out))
+
+    def summary(j):
+        """(the own cases, where the inherited ones come from, are they all replayed, cases that are unclear for another
+        reason than a changed order or copy)"""
+        inherited = [r for r in j["rows"] if r["verdict"] == "inherited"]
+        return ([r["case"] for r in j["rows"] if r["verdict"] == "own"], sorted(set(c for r in inherited for k in r["from"] for c in j["origins"][k]["cases"])),
+                all(r["replayed"] for r in inherited), [r["case"] for r in j["rows"] if r["verdict"] == "unclear" and "the cursor is shifted here" not in r["why"]])
+
+    def hanging(j, kind):
+        return sum(len(o["hanging"]) for o in j["origins"] if o["kind"] == kind)
+
+    known, line = (["case 3"], ["case 3"], True, []), "case 3: g[a + 12] = p[b + 19] + h[2];"
+    _, j = report("same", "scratchphase.c", "big", [])
+    check("scratch --cases: against our own listing nothing differs", (len(j["rows"]) >= 41, set(r["verdict"] for r in j["rows"])), (True, {"none"}))
+    keep = os.path.join(d, "kept")
+    first, j = report("temp", "scratchphase.c", "big", [(line, line + " h[1] = g[2];")], "--keep", keep)
+    check("scratch --cases: a temporary more in case 3: the rotation of the next cases is inherited", (summary(j), hanging(j, "cursor") >= 1, hanging(j, "frame")), (known, True, 0))
+    again, k = report("temp", "scratchphase.c", "big", [(line, line + " h[1] = g[2];")], "--from", keep)
+    check("scratch --cases --from: the same report without a compile", (again == first, k["rows"] == j["rows"]), (True, True))
+    _, j = report("size", "caseframe.c", "frames", [("int x[2]", "int x[3]")])
+    check("scratch --cases: a larger array in case 3, no instruction differs: every slot is inherited",
+          (summary(j), hanging(j, "frame") >= 20, hanging(j, "cursor"), set(r["differs"] for r in j["rows"])), (known, True, 0, {"slots"}))
+    _, j = report("local", "caseframe.c", "frames", [("/*one more*/", "{ int y; take(&y, b); }")])
+    check("scratch --cases: a local more in case 3: the slots that moved are inherited", (summary(j), hanging(j, "frame") >= 5, hanging(j, "cursor")), (known, True, 0))
+    _, j = report("both", "caseframe.c", "frames", [("/*one more*/", "h[1] = g[2]; { int y; take(&y, b); }")])
+    both = [r["case"] for r in j["rows"] if r["verdict"] == "inherited" and len(r["from"]) == 2]
+    check("scratch --cases: both: two origins in case 3, and a case that hangs on both", (summary(j), hanging(j, "frame") >= 5, hanging(j, "cursor") >= 5, both[:1]),
+          (known, True, True, ["case 4"]))
+
+
+case_report_tests()
+
 # scheduler, FP/XMM classes and LTCG: the same checks on every c2 build (C2_BUILD), docs/c2/port-1310.md section 10
 def script(name, *args):
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", name)] + list(args), capture_output=True, text=True, cwd=HERE)

@@ -25,6 +25,7 @@
 //!   pref:N:REG      pick N prefers REG (as a copy from / lea of that register would)
 //!   rdrop:N         (cl 13.10) Riscify's GetReg call N does not happen (riscify.rs)
 //!   rins:N          (cl 13.10) one more GetReg call just before call N, in its block, with its busy set
+//!   cur:N:REG       the cursor stands at REG (eax, ecx, edx) before pick N, whatever came before
 //!   want:TEMP=REG   how TEMP (a pick, a Riscify temp or another temp of the final code) got its register, and the
 //!                   single edits above that give it REG (also --want REGMAP.txt: every WANTS row of regmap output)
 //! N is a pick number of the chosen run (default: the body, the run with the most picks).
@@ -100,6 +101,8 @@ enum Edit {
     Ins(usize, usize),
     NoPref(usize),
     Pref(usize, String),
+    /// the cursor (index into SCR) before the pick
+    Cur(usize, usize),
 }
 
 struct Out {
@@ -218,99 +221,119 @@ fn assign_gf(p: &Pick, pref: Option<&str>, busy: &HashMap<String, String>) -> (S
     (p.reg.clone(), "fit", why.join("; "), false)
 }
 
+/// The simulation between two picks.
+#[derive(Clone, Default)]
+struct State {
+    /// index into SCR
+    cur: usize,
+    /// temp -> register the simulation gave it (kept after death)
+    place: HashMap<String, String>,
+    dropped: Vec<String>,
+    /// inserted temps: (register, picks left to live)
+    extra: Vec<(String, usize)>,
+}
+
 /// Replay a run. With `resync`, a missed prediction is corrected to the traced register and cursor before going on.
 fn replay(run: &Run, edits: &[Edit], resync: bool) -> Vec<Out> {
     let speed = run.speed.unwrap_or(1) != 0;
-    let mut cur = 0usize;
-    let mut place: HashMap<String, String> = HashMap::new(); // temp -> register the simulation gave it (kept after death)
-    let mut dropped: Vec<String> = vec![];
-    let mut extra: Vec<(String, usize)> = vec![]; // inserted temps: (register, picks left to live)
-    let mut out = vec![];
+    let (mut st, mut out) = (State::default(), vec![]);
     for p in &run.picks {
-        for e in edits {
-            if let Edit::Ins(n, life) = e {
-                if *n == p.n {
-                    let mut busy = sim_busy(p, &place, &dropped, &extra).0;
-                    busy.retain(|_, o| o != &p.tmp);
-                    let ghost = Pick { conf: Some(vec![]), pref: None, pref_src: None, tmp: "new".into(), ..p.clone() };
-                    let (reg, how, c2, why, m) = assign(&ghost, None, &busy, cur, speed);
-                    out.push(Out { n: 0, reg: reg.clone(), how, cur, cur_after: c2, why, modelled: m, collide: None });
-                    cur = c2;
-                    if *life > 0 {
-                        extra.push((reg, *life));
-                    }
+        step(p, edits, speed, resync, &mut st, &mut out);
+    }
+    out
+}
+
+/// One pick of a replay, with the edits at it: what happens is appended to `out`.
+fn step(p: &Pick, edits: &[Edit], speed: bool, resync: bool, st: &mut State, out: &mut Vec<Out>) {
+    for e in edits {
+        if let Edit::Cur(n, c) = e {
+            if *n == p.n {
+                st.cur = *c;
+            }
+        }
+    }
+    for e in edits {
+        if let Edit::Ins(n, life) = e {
+            if *n == p.n {
+                let mut busy = sim_busy(p, &st.place, &st.dropped, &st.extra).0;
+                busy.retain(|_, o| o != &p.tmp);
+                let ghost = Pick { conf: Some(vec![]), pref: None, pref_src: None, tmp: "new".into(), ..p.clone() };
+                let (reg, how, c2, why, m) = assign(&ghost, None, &busy, st.cur, speed);
+                out.push(Out { n: 0, reg: reg.clone(), how, cur: st.cur, cur_after: c2, why, modelled: m, collide: None });
+                st.cur = c2;
+                if *life > 0 {
+                    st.extra.push((reg, *life));
                 }
             }
         }
-        if edits.iter().any(|e| matches!(e, Edit::Drop(n) if *n == p.n)) {
-            dropped.push(p.tmp.clone());
-            place.remove(&p.tmp);
-            continue;
-        }
-        let (mut busy, collide) = sim_busy(p, &place, &dropped, &extra);
-        busy.retain(|_, o| o != &p.tmp);
-        if p.cls == "c5" && p.opnum.is_some() {
-            let mut pref: Option<String> = p.pref.clone();
-            if let Some(t) = &p.pref_src {
-                pref = if dropped.contains(t) { None } else { place.get(t).cloned().or(pref) };
-            }
-            let (mut reg, how, why, mut m) = assign_gf(p, pref.as_deref(), &busy);
-            if p.spill {
-                m = false;
-            }
-            let o_cur = cur;
-            if resync && (reg != p.reg || !m) {
-                out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: cur, why, modelled: m, collide });
-                reg = p.reg.clone();
-            } else {
-                out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: cur, why, modelled: m, collide });
-            }
-            place.insert(p.tmp.clone(), reg);
-            for x in extra.iter_mut() {
-                x.1 = x.1.saturating_sub(1);
-            }
-            extra.retain(|x| x.1 > 0);
-            continue;
-        }
-        if p.cls != "int" {
-            out.push(Out { n: p.n, reg: p.reg.clone(), how: "fit", cur, cur_after: cur, why: "not an integer temp".into(), modelled: false, collide });
-            for x in extra.iter_mut() {
-                x.1 = x.1.saturating_sub(1);
-            }
-            extra.retain(|x| x.1 > 0);
-            continue;
-        }
+    }
+    if edits.iter().any(|e| matches!(e, Edit::Drop(n) if *n == p.n)) {
+        st.dropped.push(p.tmp.clone());
+        st.place.remove(&p.tmp);
+        return;
+    }
+    let (mut busy, collide) = sim_busy(p, &st.place, &st.dropped, &st.extra);
+    busy.retain(|_, o| o != &p.tmp);
+    if p.cls == "c5" && p.opnum.is_some() {
         let mut pref: Option<String> = p.pref.clone();
         if let Some(t) = &p.pref_src {
-            pref = if dropped.contains(t) { None } else { place.get(t).cloned().or(pref) };
+            pref = if st.dropped.contains(t) { None } else { st.place.get(t).cloned().or(pref) };
         }
-        for e in edits {
-            match e {
-                Edit::NoPref(n) if *n == p.n => pref = None,
-                Edit::Pref(n, r) if *n == p.n => pref = Some(r.clone()),
-                _ => {}
-            }
-        }
-        let (mut reg, how, mut c2, why, mut m) = assign(p, pref.as_deref(), &busy, cur, speed);
+        let (mut reg, how, why, mut m) = assign_gf(p, pref.as_deref(), &busy);
         if p.spill {
             m = false;
         }
-        let o_cur = cur;
+        let o_cur = st.cur;
         if resync && (reg != p.reg || !m) {
-            out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: c2, why, modelled: m, collide });
+            out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: st.cur, why, modelled: m, collide });
             reg = p.reg.clone();
-            c2 = p.cur_after.as_deref().map(idx).unwrap_or(c2);
         } else {
-            out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: c2, why, modelled: m, collide });
+            out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: st.cur, why, modelled: m, collide });
         }
-        place.insert(p.tmp.clone(), reg);
-        cur = c2;
-        for x in extra.iter_mut() {
+        st.place.insert(p.tmp.clone(), reg);
+        for x in st.extra.iter_mut() {
             x.1 = x.1.saturating_sub(1);
         }
-        extra.retain(|x| x.1 > 0);
+        st.extra.retain(|x| x.1 > 0);
+        return;
     }
-    out
+    if p.cls != "int" {
+        out.push(Out { n: p.n, reg: p.reg.clone(), how: "fit", cur: st.cur, cur_after: st.cur, why: "not an integer temp".into(), modelled: false, collide });
+        for x in st.extra.iter_mut() {
+            x.1 = x.1.saturating_sub(1);
+        }
+        st.extra.retain(|x| x.1 > 0);
+        return;
+    }
+    let mut pref: Option<String> = p.pref.clone();
+    if let Some(t) = &p.pref_src {
+        pref = if st.dropped.contains(t) { None } else { st.place.get(t).cloned().or(pref) };
+    }
+    for e in edits {
+        match e {
+            Edit::NoPref(n) if *n == p.n => pref = None,
+            Edit::Pref(n, r) if *n == p.n => pref = Some(r.clone()),
+            _ => {}
+        }
+    }
+    let (mut reg, how, mut c2, why, mut m) = assign(p, pref.as_deref(), &busy, st.cur, speed);
+    if p.spill {
+        m = false;
+    }
+    let o_cur = st.cur;
+    if resync && (reg != p.reg || !m) {
+        out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: c2, why, modelled: m, collide });
+        reg = p.reg.clone();
+        c2 = p.cur_after.as_deref().map(idx).unwrap_or(c2);
+    } else {
+        out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: c2, why, modelled: m, collide });
+    }
+    st.place.insert(p.tmp.clone(), reg);
+    st.cur = c2;
+    for x in st.extra.iter_mut() {
+        x.1 = x.1.saturating_sub(1);
+    }
+    st.extra.retain(|x| x.1 > 0);
 }
 
 /// The registers busy at pick p in the simulation: the traced coloured ones, the temps the trace shows live (in the
@@ -354,12 +377,13 @@ fn parse_edit(s: &str) -> Edit {
     let f: Vec<&str> = s.split(':').collect();
     let n = |k: usize| -> usize { f.get(k).and_then(|x| x.parse().ok()).unwrap_or_else(|| crate::die(&format!("bad edit {:?}", s))) };
     match (f[0], f.len()) {
+        ("cur", 3) if SCR.contains(&f[2]) => Edit::Cur(n(1), idx(f[2])),
         ("drop", 2) => Edit::Drop(n(1)),
         ("ins", 2) => Edit::Ins(n(1), 0),
         ("ins", 3) => Edit::Ins(n(1), n(2)),
         ("nopref", 2) => Edit::NoPref(n(1)),
         ("pref", 3) if ["eax", "ecx", "edx", "esi", "edi", "ebx", "ebp"].contains(&f[2]) => Edit::Pref(n(1), f[2].into()),
-        _ => crate::die(&format!("bad edit {:?} (drop:N ins:N[:LIFE] nopref:N pref:N:REG rdrop:N rins:N want:TEMP=REG)", s)),
+        _ => crate::die(&format!("bad edit {:?} (drop:N ins:N[:LIFE] nopref:N pref:N:REG cur:N:REG rdrop:N rins:N want:TEMP=REG)", s)),
     }
 }
 
@@ -482,6 +506,7 @@ fn je_label(e: &JE) -> String {
         JE::S(Edit::Ins(n, l)) => format!("ins:{}:{}", n, l),
         JE::S(Edit::NoPref(n)) => format!("nopref:{}", n),
         JE::S(Edit::Pref(n, r)) => format!("pref:{}:{}", n, r),
+        JE::S(Edit::Cur(n, c)) => format!("cur:{}:{}", n, SCR[*c]),
         JE::R(n, true) => format!("rdrop:{}", n),
         JE::R(n, false) => format!("rins:{}", n),
     }
@@ -809,11 +834,89 @@ fn check(s: &Snap, only: Option<usize>, verbose: bool) {
     }
 }
 
+/// The pick rule for another crate (crates/casereport): one run of a snapshot replayed pick by pick, or whole with edits.
+pub struct Replayer {
+    run: Run,
+    riscify: Vec<crate::riscify::RCall>,
+}
+
+/// What a replay gives a pick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Given {
+    pub reg: String,
+    /// the cursor before and after, as indices into eax, ecx, edx
+    pub cur: usize,
+    pub cur_after: usize,
+    /// "ROT": the next free one from the cursor
+    pub rotation: bool,
+    /// false: the rule does not cover this pick and the traced register stands
+    pub modelled: bool,
+}
+
+impl Given {
+    fn of(o: &Out) -> Given {
+        Given { reg: o.reg.clone(), cur: o.cur, cur_after: o.cur_after, rotation: o.how == "ROT", modelled: o.modelled }
+    }
+}
+
+/// A replay between two picks.
+#[derive(Clone)]
+pub struct Position(State);
+
+impl Position {
+    pub fn cursor(&self) -> usize {
+        self.0.cur
+    }
+    pub fn with_cursor(&self, cur: usize) -> Position {
+        let mut p = self.clone();
+        p.0.cur = cur;
+        p
+    }
+}
+
+impl Replayer {
+    /// Run `run` (from 0) of a `c2trace.py scratch --export` snapshot.
+    pub fn new(snapshot: &str, run: usize) -> Result<Replayer, String> {
+        let mut s: Snap = serde_json::from_str(snapshot).map_err(|e| format!("not a scratch snapshot: {e}"))?;
+        if run >= s.runs.len() {
+            return Err(format!("the scratch snapshot has no run {run}"));
+        }
+        Ok(Replayer { run: s.runs.swap_remove(run), riscify: s.riscify })
+    }
+    pub fn start(&self) -> Position {
+        Position(State::default())
+    }
+    /// Pick `k` (its index in the run) from this position on.
+    pub fn step(&self, k: usize, at: &mut Position) -> Given {
+        let mut out = vec![];
+        step(&self.run.picks[k], &[], self.run.speed.unwrap_or(1) != 0, false, &mut at.0, &mut out);
+        Given::of(&out[0])
+    }
+    /// The temp of pick `k` sits in `reg` from here on, whatever the rule says.
+    pub fn place(&self, k: usize, at: &mut Position, reg: &str) {
+        at.0.place.insert(self.run.picks[k].tmp.clone(), reg.to_string());
+    }
+    /// cl 13.10: the register of every GetReg call of Riscify, by call number, when the registers live at it are `busy`
+    /// (the call's number, a register live there in ours -> the one live instead).
+    pub fn riscify(&self, busy: impl Fn(usize, &str) -> String) -> HashMap<usize, Option<String>> {
+        let calls: Vec<crate::riscify::RCall> = self.riscify.iter().map(|c| {
+            crate::riscify::RCall { busy: c.busy.iter().map(|r| busy(c.n, r)).collect(), ..c.clone() }
+        }).collect();
+        crate::riscify::replay(&calls, &[], false).into_iter().map(|o| (o.n, o.reg)).collect()
+    }
+    /// Every pick after these edits (the command's spelling), by index in the run; None: a dropped pick.
+    pub fn replay(&self, edits: &[String]) -> Vec<Option<Given>> {
+        let edits: Vec<Edit> = edits.iter().map(|e| parse_edit(e)).collect();
+        let by: HashMap<usize, Given> = replay(&self.run, &edits, false).iter().filter(|o| o.n > 0).map(|o| (o.n, Given::of(o))).collect();
+        self.run.picks.iter().map(|p| by.get(&p.n).cloned()).collect()
+    }
+}
+
 fn whatif(s: &Snap, k: usize, edits: &[Edit]) {
     let r = &s.runs[k];
     for e in edits {
         let n = match e {
-            Edit::Drop(n) | Edit::Ins(n, _) | Edit::NoPref(n) | Edit::Pref(n, _) => *n,
+            Edit::Drop(n) | Edit::Ins(n, _) | Edit::NoPref(n) | Edit::Pref(n, _) | Edit::Cur(n, _) => *n,
         };
         if !r.picks.iter().any(|p| p.n == n) {
             crate::die(&format!("run {} has no pick {}", k + 1, n));
@@ -908,6 +1011,7 @@ struct FEdits {
     ins: Vec<Vec<usize>>,
     nopref: Vec<bool>,
     pref: Vec<Option<u8>>,
+    cur: Vec<Option<u8>>,
 }
 
 fn fast_picks(run: &Run) -> (Vec<FP>, usize) {
@@ -1021,6 +1125,9 @@ fn freplay(ps: &[FP], ntmp: usize, e: &FEdits, speed: bool) -> Vec<u8> {
         extra.retain(|x| x.1 > 0);
     };
     for (i, p) in ps.iter().enumerate() {
+        if let Some(c) = e.cur[i] {
+            cur = c;
+        }
         for &life in &e.ins[i] {
             let occ = busy(p, &place, &dropped, &extra);
             let g = FP { int: true, tmp: u32::MAX, phys: 0, live: vec![], conf: 0, avail: p.avail, pref: None, pref_src: None, spill: false, reg: p.reg };
@@ -1083,13 +1190,14 @@ fn scan(s: &Snap, k: usize, path: &str, given: &[Edit], top: usize) {
     let np = ps.len();
     let pos: HashMap<usize, usize> = run.picks.iter().enumerate().map(|(i, p)| (p.n, i)).collect();
     let at = |n: usize| -> usize { *pos.get(&n).unwrap_or_else(|| crate::die(&format!("run {} has no pick {}", k + 1, n))) };
-    let mut base_e = FEdits { drop: vec![false; np], ins: vec![vec![]; np], nopref: vec![false; np], pref: vec![None; np] };
+    let mut base_e = FEdits { drop: vec![false; np], ins: vec![vec![]; np], nopref: vec![false; np], pref: vec![None; np], cur: vec![None; np] };
     for e in given {
         match e {
             Edit::Drop(n) => base_e.drop[at(*n)] = true,
             Edit::Ins(n, l) => base_e.ins[at(*n)].push(*l),
             Edit::NoPref(n) => base_e.nopref[at(*n)] = true,
             Edit::Pref(n, r) => base_e.pref[at(*n)] = Some(ri(r)),
+            Edit::Cur(n, c) => base_e.cur[at(*n)] = Some(*c as u8),
         }
     }
     // the fast replay must agree with the reference one (replay) before any answer is trusted

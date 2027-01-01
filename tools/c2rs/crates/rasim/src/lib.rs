@@ -50,7 +50,7 @@
 //!   rasim fold SNAP VAR                    does a reload (OPENTERLOAD web, a split piece) fold into VAR, and the
 //!                                          single edit that would make it fold (fold.rs, regalloc.md 3.6.10)
 //!
-//!   rasim scratch SSNAP [--run K] [-v] [drop:N ins:N[:LIFE] nopref:N pref:N:REG rdrop:N rins:N ...]
+//!   rasim scratch SSNAP [--run K] [-v] [drop:N ins:N[:LIFE] nopref:N pref:N:REG cur:N:REG rdrop:N rins:N ...]
 //!                                          scratch-register picks (scratch.rs): predict them from a
 //!                                          `c2trace.py scratch --export` snapshot; with edits, which picks change;
 //!                                          on cl 13.10 also Riscify's GetReg calls (riscify.rs; rdrop/rins)
@@ -94,7 +94,7 @@ mod fold;
 mod pieces;
 mod predict;
 mod riscify;
-mod scratch;
+pub mod scratch;
 mod x87stack;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::exit;

@@ -1,0 +1,18 @@
+[package]
+name = "casereport"
+version.workspace = true
+edition.workspace = true
+description = "c2trace.py scratch --cases: the cases of one big switch, which differ in themselves and which inherit a shift"
+
+[dependencies]
+c2core.workspace = true
+neartriage.workspace = true
+rasim.workspace = true
+slots.workspace = true
+toolchain.workspace = true
+trace.workspace = true
+indexmap.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

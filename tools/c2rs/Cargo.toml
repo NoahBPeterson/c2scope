@@ -3,8 +3,8 @@
 # register masks: the Xbox 360 vector class) and the Python extension.
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/inlinefind", "crates/opsites", "crates/c2force", "crates/neartriage", "crates/toolchain", "crates/listing", "crates/tsweep", "crates/forcerun", "crates/ncol", "crates/force17", "crates/sumorder"]
-default-members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/inlinefind", "crates/opsites", "crates/c2force", "crates/neartriage", "crates/toolchain", "crates/listing", "crates/tsweep", "crates/forcerun", "crates/ncol", "crates/force17", "crates/sumorder"]
+members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/inlinefind", "crates/opsites", "crates/c2force", "crates/neartriage", "crates/toolchain", "crates/listing", "crates/tsweep", "crates/forcerun", "crates/ncol", "crates/force17", "crates/sumorder", "crates/casereport"]
+default-members = ["crates/core", "crates/rasim", "crates/rasim128", "crates/symkeys", "crates/metrics", "crates/slots", "crates/sched", "crates/c2scope", "crates/pyext", "crates/trace", "crates/ncolsim", "crates/inlinefind", "crates/opsites", "crates/c2force", "crates/neartriage", "crates/toolchain", "crates/listing", "crates/tsweep", "crates/forcerun", "crates/ncol", "crates/force17", "crates/sumorder", "crates/casereport"]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,6 +34,7 @@ neartriage = { path = "crates/neartriage" }
 toolchain = { path = "crates/toolchain" }
 listing = { path = "crates/listing" }
 tsweep = { path = "crates/tsweep" }
+casereport = { path = "crates/casereport" }
 sumorder = { path = "crates/sumorder" }
 
 [profile.release]

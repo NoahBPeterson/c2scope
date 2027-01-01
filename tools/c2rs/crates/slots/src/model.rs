@@ -646,7 +646,7 @@ pub fn base_run(s: &Snapshot) -> R<Res> {
 }
 
 /// One what-if edit (usage: `uses:NAME=N[^]`, `size:`, `pos:NAME=P`, `conf+:A,B`, `conf-:A,B`,
-/// `add:NAME,SIZE,USES[,POS][,conf=A;B]`), with its names resolved.
+/// `add:NAME,SIZE,USES[,POS][,conf=A;B]`, `del:NAME`), with its names resolved.
 #[derive(Clone, Debug)]
 pub enum Edit {
     Uses { i: ElemId, n: i64, front: bool },
@@ -654,6 +654,7 @@ pub enum Edit {
     Pos { i: ElemId, at: i64 },
     Conf { add: bool, a: ElemId, b: ElemId },
     Add { name: String, size: i64, uses: i64, pos: Option<i64>, conf: Vec<ElemId> },
+    Del { i: ElemId },
 }
 
 impl Edit {
@@ -692,7 +693,8 @@ impl Edit {
                 }
                 Ok(Edit::Add { name: parts[0].to_string(), size: py_int(parts[1])?, uses: py_int(parts[2])?, pos, conf })
             }
-            _ => err(format!("unknown edit '{ed}' (uses: size: pos: conf+: conf-: add:)")),
+            "del" => Ok(Edit::Del { i: s.resolve(arg)? }),
+            _ => err(format!("unknown edit '{ed}' (uses: size: pos: conf+: conf-: add: del:)")),
         }
     }
 }
@@ -748,6 +750,12 @@ pub fn apply_edits(s: &Snapshot, edits: &[String]) -> R<Edited> {
                         l.retain(|&z| z != y);
                     }
                 }
+            }
+            Edit::Del { i } => {
+                take(&mut e.order, i)?;
+                e.elems.shift_remove(&i);
+                e.lod.shift_remove(&i);
+                e.lod.values_mut().for_each(|l| l.retain(|&z| z != i));
             }
             Edit::Add { name, size, uses, pos, conf } => {
                 let i = e.elems.keys().max().map_or(0, |m| m + 1);

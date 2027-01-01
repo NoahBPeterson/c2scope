@@ -197,10 +197,12 @@ impl<'a> Code<'a> {
         self.switches[i].entries = out;
     }
 
-    /// The rows walked from `start` as a listing of their own, and the rows it left to.
+    /// The rows walked from `start` as a listing of their own, the rows it left to, and the row each of its instructions is
+    /// (None: a jump the walk wrote).
     #[allow(clippy::too_many_arguments)]
-    fn piece(&mut self, start: usize, stop: &HashSet<usize>, own: usize, frame: Option<&str>, base: i64, through: bool) -> (Listing, Vec<usize>) {
+    fn piece(&mut self, start: usize, stop: &HashSet<usize>, own: usize, frame: Option<&str>, base: i64, through: bool) -> (Listing, Vec<usize>, Vec<Option<usize>>) {
         let mut out: Vec<(String, String, bool, bool)> = vec![];
+        let mut from: Vec<Option<usize>> = vec![];
         let mut at: HashMap<usize, usize> = HashMap::new();
         let mut exits = vec![];
         let mut todo = vec![start];
@@ -219,6 +221,7 @@ impl<'a> Code<'a> {
                     if fell || out.last().is_none_or(|d| !matches!(d.0.as_str(), "ret" | "jmp")) {
                         jumps.push((out.len(), q));
                         out.push(jmp(String::new()));
+                        from.push(None);
                     }
                     break;
                 }
@@ -226,9 +229,11 @@ impl<'a> Code<'a> {
                 if stop.contains(&q) || heads.contains(&q) {
                     exits.push(q);
                     out.push(jmp(format!("{:#x}", OUTSIDE)));
+                    from.push(None);
                     break;
                 }
                 self.used.insert(q);
+                from.push(Some(q));
                 let d = self.dec[q].clone();
                 let nx = self.next(q);
                 if let Some(s) = self.switches.iter().find(|s| s.row == q) {
@@ -271,7 +276,7 @@ impl<'a> Code<'a> {
             walked: true, // a jmp of its own is where the walk met rows it had written
             ..Listing::default()
         };
-        (l, exits)
+        (l, exits, from)
     }
 
     /// What stands at row k, by mnemonics.
@@ -447,6 +452,9 @@ pub struct CaseRow {
     pub orig: Listing,
     pub draft: Listing,
     pub note: Option<String>,
+    /// per instruction of `orig` / `draft`: its row in the whole listing (None: a jump of the walk's own)
+    pub orig_rows: Vec<Option<usize>>,
+    pub draft_rows: Vec<Option<usize>>,
 }
 
 pub struct Rows {
@@ -511,17 +519,17 @@ pub fn rows(x64: bool, orig: &Listing, draft: &Listing, read: Option<Read>) -> R
         };
         let mut got = None;
         for through in [false, true] {
-            let (pa, ea_) = a.piece(k, &ja, k, fr[0].as_deref(), va0, through && s.is_some());
-            let (pb, eb_) = b.piece(m, &jb, m, fr[1].as_deref(), 0, through && t.is_some());
+            let (pa, ea_, fa) = a.piece(k, &ja, k, fr[0].as_deref(), va0, through && s.is_some());
+            let (pb, eb_, fb) = b.piece(m, &jb, m, fr[1].as_deref(), 0, through && t.is_some());
             let ea: Vec<Option<i64>> = ea_.iter().map(|&x| case_of(a, s, x)).collect();
             let eb: Vec<Option<i64>> = eb_.iter().map(|&y| case_of(b, t, y)).collect();
             let same = ea.iter().flatten().collect::<BTreeSet<_>>() == eb.iter().flatten().collect::<BTreeSet<_>>();
-            got = Some((pa, pb, ea_, eb_, ea, eb));
+            got = Some(((pa, fa), (pb, fb), ea_, eb_, ea, eb));
             if same {
                 break; // else one side goes on into another case's code where the other has a copy: walk both
             }
         }
-        let Some((pa, pb, ea_, eb_, ea, eb)) = got else { return };
+        let Some(((pa, orig_rows), (pb, draft_rows), ea_, eb_, ea, eb)) = got else { return };
         let mut note = None;
         for (((&x, &y), va), vb) in ea_.iter().zip(&eb_).zip(&ea).zip(&eb) {
             let (u, w) = (a.looks(x), b.looks(y));
@@ -530,7 +538,7 @@ pub fn rows(x64: bool, orig: &Listing, draft: &Listing, read: Option<Read>) -> R
                 break;
             }
         }
-        out.push(CaseRow { name, values, orig: pa, draft: pb, note });
+        out.push(CaseRow { name, values, orig: pa, draft: pb, note, orig_rows, draft_rows });
     };
     if !a.dec.is_empty() && !b.dec.is_empty() {
         add(&mut a, &mut b, &mut out, "outside".into(), None, 0, None, 0, None);
@@ -652,7 +660,12 @@ pub fn structure_next(text: &str, ctx: &Ctx) -> String {
 /// The triaged rows.
 pub fn run(t: &Target, orig: &Listing, draft: &Listing, ctx: &Ctx, read: Option<Read>) -> (Vec<Res>, Vec<String>, usize) {
     let got = rows(t.x64, orig, draft, read);
-    let out = got.rows.iter().map(|r| {
+    (triaged(t, &got.rows, ctx), got.notes, got.switches)
+}
+
+/// Every row's triage.
+pub fn triaged(t: &Target, rows: &[CaseRow], ctx: &Ctx) -> Vec<Res> {
+    rows.iter().map(|r| {
         let mut v = crate::triage(t, &r.orig, &r.draft, ctx);
         v.name = Some(r.name.clone());
         v.values = Some(r.values.clone());
@@ -670,8 +683,7 @@ pub fn run(t: &Target, orig: &Listing, draft: &Listing, ctx: &Ctx, read: Option<
             }
         }
         v
-    }).collect();
-    (out, got.notes, got.switches)
+    }).collect()
 }
 
 pub fn show(out: &[Res], notes: &[String], verbose: bool) {

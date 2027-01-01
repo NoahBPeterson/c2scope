@@ -261,7 +261,7 @@ LiveOnDef sets. `check()` compares every decision (colours tried, the one joined
 and every member offset with the trace; `model:` prints the differences (none on every function so far, section 5).
 
 **What-if** (`--what` or `c2slots.py what`): `uses:NAME=N[^]`, `size:NAME=N`, `pos:NAME=P`, `conf+:A,B`, `conf-:A,B`,
-`add:NAME,SIZE,USES[,POS][,conf=A;B]`. A changed use count or size re-sorts the element to the end (`^`: the front)
+`add:NAME,SIZE,USES[,POS][,conf=A;B]`, `del:NAME`. A changed use count or size re-sorts the element to the end (`^`: the front)
 of its new run, which is where AddStackElement puts an element that reaches the count last (first). Output: the new T,
 colour count, the colour sort (`(sorted False)` when it stays as it was, `(sorted False -> True)` when the edit flips
 it: T past 128, or /GS), for every kind of edit, `add:` included, and every element whose offset moves.
