@@ -57,6 +57,25 @@ def neartriage_cases_more_tests():
     check("neartriage --by-case: bodies laid out in another order with none shared: the reorder note, no share note",
           (len([x for x in notes if "another order" in x and "reorder the `case` labels" in x]),
            len([x for x in notes if "share one body" in x])), (1, 0))
+    # a switch on a 64-bit value: the lowest case is subtracted behind both range checks (M&B 0x4ac2af); the table's four
+    # entries are cases 1..4, read from the image bytes as given
+    q = os.path.join(d, "s64.s")
+    t64 = ["mov eax, dword ptr [esp + 8]", "mov esi, dword ptr [esp + 4]", "test eax, eax", "jl 0x401050", "jg 0x401018",
+           "cmp esi, 1", "jb 0x401050", "nop", "test eax, eax", "jg 0x401050", "jl 0x401030", "cmp esi, 4", "ja 0x401050",
+           "dec esi", "jmp dword ptr [esi*4 + 0x402000]", "mov eax, 1", "ret", "mov eax, 2", "ret", "mov eax, 3", "xor eax, eax", "ret"]
+    t64[10] = "jl 0x401034"
+    open(q, "w").write("".join("%08x  %s\n" % (0x401000 + 4 * k, t) for k, t in enumerate(t64)) +
+                       "#table 00402000 0040103c 00401044 0040104c 0040103c\n")
+    rs, notes, n = NC.run(N.read_orig(q), N.read_draft(q)[0], {})
+    check("neartriage --by-case: a 64-bit switch (the lowest case subtracted behind the checks): cases 1..4 from its four entries",
+          (n, sorted(r["name"] for r in rs if "case" in r["name"] or r["name"] == "default"), [x for x in notes if "not known" in x]),
+          (1, ["case 1,4", "case 2", "case 3", "default"], []))
+    try:
+        N.read_draft(os.path.join(HERE, "tests", "data", "scratchphase.c"))
+        said = "read"
+    except (Exception, SystemExit) as e:
+        said = str(e)
+    check("neartriage: a source file as the draft is refused with what to give instead", "is a source file" in said and "listing" in said, True)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         N.main([o, os.path.join(d, "m4.s"), "--by-case"])

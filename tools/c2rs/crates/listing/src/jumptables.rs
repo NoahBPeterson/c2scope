@@ -128,7 +128,20 @@ fn guard(rows: &[Row], u: &mut Use, k: usize, idx: &str) {
         return;
     }
     u.n = Some(n);
-    bias(rows, u, c, fam(&m[1]), idx)
+    bias(rows, u, c, fam(&m[1]), idx);
+    // a 64-bit switch value: both halves are checked against the lowest and the highest case, and the lowest is
+    // subtracted behind the checks (`cmp esi, 4; ja DEFAULT; dec esi; jmp [esi*4+T]`)
+    if fam(&m[1]) == idx && matches!(rows[jcc].1, "ja" | "jae") {
+        let late: i64 = rows[jcc + 1..u.row].iter().filter(|r| reg_def(r.2) == idx).map(|r| match r.1 {
+            "dec" => 1,
+            "sub" => r.2.split(',').nth(1).and_then(number).unwrap_or(0),
+            _ => 0,
+        }).sum();
+        if 0 < late && late < n {
+            u.n = Some(n - late);
+            u.bias += late;
+        }
+    }
 }
 
 /// u's bias / first from what was subtracted from the switch value before row c (r: the family it is in).

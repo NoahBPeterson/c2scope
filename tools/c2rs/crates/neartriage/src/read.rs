@@ -558,6 +558,10 @@ pub fn read_orig(x64: bool, path: &str, func: Option<&str>) -> Result<Listing, S
 
 /// Our compile: an object, a /FAsc listing or an orig.s; (listing, the function read).
 pub fn read_draft(x64: bool, path: &str, w: &Want) -> Result<(Listing, Option<String>), String> {
+    if rx!(r"(?i)\.(?:c|cc|cpp|cxx|h|hpp|inl)\z").is_match(path) {
+        return Err(format!("neartriage: {path} is a source file, and neartriage compiles nothing: give its .obj or /FAsc listing, or make \
+one with `neartriage.py listing {path} --func F -o my.s -- FLAGS`"));
+    }
     if coff::is_object(path) {
         return read_obj(x64, path, w).map(|(l, n)| (l, Some(n)));
     }
