@@ -62,11 +62,13 @@ class Run:
     def ask(self, key, args, build, clean=()):
         env = dict(os.environ, C2_BUILD=build)
         rc, out, _err = self.runner(args, env)
-        out = re.sub(r"(\.\./)+[^ )\n]*slots_saved_\w+", "D", out)          # a work directory named relative to the checkout
-        for a, b in [(self.work, "D"), (HERE, "R")] + list(clean):
-            out = out.replace(a, b)
+        swaps = [(self.work, "D"), (HERE, "R")] + list(clean)
         if os.sep != "/":                                                  # Windows: the same paths, its separator
             out = out.replace(os.sep, "/")
+            swaps = [(a.replace(os.sep, "/"), b) for a, b in swaps]
+        out = re.sub(r"(\.\./)+[^ )\n]*slots_saved_\w+", "D", out)          # a work directory named relative to the checkout
+        for a, b in swaps:
+            out = out.replace(a, b)
         self.out[key] = "exit %d\n%s" % (rc, out)
         return rc
 
