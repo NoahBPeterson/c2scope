@@ -696,8 +696,8 @@ pub fn parse(log: &str, pat: &str, l: &Layout, pieces: bool) -> Result<Vec<Func>
     let mut early: Option<Candidates> = None;
     let mut in_early = false;
     for line in lines(log) {
-        let e = match line? {
-            Line::Note(_) => {
+        let e = match line?.1 {
+            Line::Note(_) | Line::Thread(_) | Line::Base(_) => {
                 in_early = false;
                 continue;
             }

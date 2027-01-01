@@ -222,12 +222,13 @@ def votes_of(orig, mine):
     import x64metrics as xm
     a, b = xm.keys(orig), xm.keys(mine)
     sa, sb = xm.shape(a), xm.shape(b)
+    ra, rb = xm.registers(a), xm.registers(b)
     out = collections.Counter()
     for op, i1, i2, j1, j2 in xm.opcodes(sa, sb):
         if op != "equal":
             continue
         for k in range(i2 - i1):
-            for x, y in zip(xm.operands(a[i1 + k])[0], xm.operands(b[j1 + k])[0]):
+            for x, y in zip(ra[i1 + k], rb[j1 + k]):
                 out[(y, x)] += 1
     return out
 

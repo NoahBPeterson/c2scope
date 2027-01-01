@@ -1,7 +1,7 @@
 //! `c2trace.py il` on a kept trace log: one function's IL at each traced pass, what the passes changed, and the hooks
 //! such a trace needs. Usage: cmd.rs.
 
-use crate::eventlog::{dumps, DumpText, LogError};
+use crate::events::{dumps, DumpText, LogError};
 use crate::il::{Arch, Line, Stream};
 use crate::symtab;
 use c2core::Build;

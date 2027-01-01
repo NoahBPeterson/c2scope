@@ -680,20 +680,9 @@ class Msvc1916And1929Tests(unittest.TestCase):
                 self.assertEqual(c2sched_x64._opsched_k8_meta(), exp)
 
     def test_c2ncol_1938_normalization_and_parse(self):
+        """The register maps, TLS offsets and FUNC flag words themselves: cargo test -p ncol (build.rs)."""
         import c2ncol
         with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
-            self.assertTrue(c2ncol.is_1938())
-            self.assertEqual(c2ncol.tls(0xF640), 0xEE50)
-            self.assertEqual(c2ncol.tls(0xF65C), 0xEE6C)
-            self.assertEqual(c2ncol.tls(0xF6A0), 0xEEB0)
-            self.assertEqual(c2ncol._norm_1938_reg(1), 1)
-            self.assertEqual(c2ncol._norm_1938_reg(120), 112)
-            self.assertEqual(c2ncol._norm_1938_reg(152), 112)
-            self.assertEqual(c2ncol._norm_1938_reg(200), 144)
-            self.assertEqual(c2ncol._norm_1938_reg(360), 320)
-            self.assertEqual(c2ncol._norm_1938_reg(392), 336)
-            # SparseBitVector node [next, base, lo, hi]: 19.38 fxmm0l (360 = 320+40) -> 17.00 320
-            self.assertEqual(c2ncol._norm_1938_bv([0, 320, 0, 1 << 8]), [320, 1, 0, 0])
             # 31-dword blockInfo (depth=2 at +29) packed to 13-dword (depth=2 at +11),
             # 0x88 lifetime stride, and # c2trace base relocated anti-pref globals
             blk_words = ["0"] * 31
@@ -3680,16 +3669,6 @@ class Msvc1916And1929Tests(unittest.TestCase):
     def test_r10d_c2ncol_1929_byname_flags_and_why_markers(self):
         import c2ncol
         with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
-            c2ncol._BYNAME_CACHE.clear()
-            # 19.29 ixmm0 / fxmm0l / zmm0 map by name to 17.00 canonical numbers; unmapped reg -> None
-            rn29 = json.loads((ROOT / "tools" / "c2builds" / "19.29.30159-x64.json").read_text(encoding="utf-8"))["regnames"]
-            rn17 = json.loads((ROOT / "tools" / "c2builds" / "17.00.61030-x64.json").read_text(encoding="utf-8"))["regnames"]
-            inv17 = {v: int(k) for k, v in rn17.items()}
-            inv29 = {v: int(k) for k, v in rn29.items()}
-            if "ixmm0" in inv29 and "ixmm0" in inv17:
-                self.assertEqual(c2ncol._norm_reg(inv29["ixmm0"]), inv17["ixmm0"])
-            self.assertEqual(c2ncol._norm_reg(inv29["zmm0"]), inv17["ymm0"])
-            self.assertIsNone(c2ncol._norm_reg(99999))
             # Unmapped bit in REGSET & bitvector is dropped cleanly (not passed through raw)
             trace = "\n".join([
                 'E 0 0 6 0 0 0 0 0 0 0 0 | "?f@@YAHH@Z" 2000',
@@ -3699,16 +3678,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
             fns = c2ncol.parse_all(trace, fn_flags=True)
             self.assertEqual(fns[0]["fflags"], 0x2080)
             self.assertEqual(fns[0]["perfunc"]["e4"], 0x2080)
-            self.assertEqual(c2ncol._translate_func_flag_word(0x80, "e4"), 0x0)
             self.assertEqual(fns[0]["perfunc"]["e8"], 0x0)
             self.assertEqual(fns[0]["regsets"][0]["regs"], [1, 320])
-            # Bitvector with one valid (552 -> 320) and one unmapped bit (552+50) keeps only mapped
-            self.assertEqual(c2ncol._norm_bv([0, 552, 1, 1 << 18]), [320, 1, 0, 0])
-
-        # 19.38 flags remain untranslated (unverified)
-        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
-            self.assertEqual(c2ncol._translate_func_flag_word(0x2000, "e4"), 0x2000)
-            self.assertEqual(c2ncol._translate_func_flag_word(0x1000, "e8"), 0x1000)
 
         # --why report marks GIVEBACK candidate (by reg family) as not in reg, and rbp frame pointer via useable/avail
         cands_fp = [

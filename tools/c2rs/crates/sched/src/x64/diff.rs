@@ -220,7 +220,7 @@ fn func_row(t: &K8Table, func: &str, pre: &[&str], post: &[&str]) -> FuncRow {
 /// (the text, the report as JSON) from a log with the dumps of @Schedule@8 (hook 0) and @Encode@4 (hook 1).
 pub fn diff(tables: &Tables, log: &str, func: &str, src: &str, verbose: bool) -> Result<(String, String)> {
     let table = tables.k8_table()?;
-    let passes = trace::eventlog::dumps(log, func).map_err(|e| e.to_string())?;
+    let passes = trace::events::dumps(log, func).map_err(|e| e.to_string())?;
     if passes.is_empty() {
         return Err(format!("c2sched_x64 diff: no functions matched '{}' at @Schedule@8 / @Encode@4", func));
     }

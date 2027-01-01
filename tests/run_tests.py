@@ -4485,64 +4485,30 @@ def glob_any(pat):
 incsnap_tests()
 
 
-def prove_layout_orders_tests():
-    """prove_layout.orders: a block without a place between two cold blocks (the `ret` of a __try's filter) is tried in the
-    cold part first, one between hot blocks stays hot (MSVC-2012-Decomp 0x100f7350)."""
-    import types, prove_layout as P
-    f = types.SimpleNamespace(va=0x100, size=0x50, cold=[(0x900, 0x40)])
-    first = lambda at: next(P.orders(f, at))
-    check("prove_layout orders: a placeless block between two cold ones goes to the cold part, else to the hot one",
-          (first([0x100, 0x130, 0x110, 0x900, None, 0x920, 0x120]), first([0x100, 0x130, None, 0x900, 0x910, 0x920, 0x120]),
-           "0,2,4,6,1/3,5" in list(P.orders(f, [0x100, 0x130, 0x110, 0x900, None, 0x920, 0x120]))),
-          ("0,2,6,1/3,4,5", "0,6,1,2/3,4,5", True))
-
-
-prove_layout_orders_tests()
-
-
 def prove_layout_lineup_tests():
-    """prove_layout lines our blocks up with code that holds a jump table with a hole, a `jmp` over a long pad, or a copy
-    of a small block that jumps on (MSVC-2012-Decomp 0x10100610, 0x10148220, 0x1005bb60). The project's own compare
-    module is not here: a stand-in with the few names prove_layout takes from it."""
-    import types, capstone, c2force17, prove_layout as P
-    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    """prove_layout.whole_table: a jump table with a hole in it is read to its end (MSVC-2012-Decomp 0x10100610). The
+    project's own compare module is not here: a stand-in with the few names whole_table takes from it. How blocks are lined
+    up with code, and the orders tried, are Rust: the same cases are crates/force17's unit tests (prove/code.rs, order.rs)."""
+    import types, prove_layout as P
 
     class Mine:
-        def __init__(self, code, _names):
-            self.c, self.b, self.start = code, code.bytes, 0
+        def __init__(self, b, rel):
+            self.c, self.b, self.start = types.SimpleNamespace(rel=rel), b, 0
 
         def inside(self, a):
             return 0 <= a < len(self.b)
 
-        def insn(self, a):
-            i = next(md.disasm(self.b[a:a + 16], a), None)
-            return i and (i.address, i.size, bytes(i.bytes), i.mnemonic, i.op_str)
-
-        def rels(self, a, n):
-            return {o - a: self.c.rel[o] for o in range(a, a + n) if o in self.c.rel}
-
         def local(self, _t, _sym, addend):
             return addend
-    old = {k: getattr(P, k, None) for k in ("compare", "c2force17")}
-    P.compare = types.SimpleNamespace(Mine=Mine, Names=lambda _i: None, NOPS=(b"\x90",), DIR32=6)
-    P.c2force17 = c2force17
-    code = lambda h, *rel: types.SimpleNamespace(bytes=bytes.fromhex(h), rel={a: (6, types.SimpleNamespace(name="$L")) for a in rel})
+    old = getattr(P, "compare", None)
+    P.compare = types.SimpleNamespace(Mine=Mine, DIR32=6)
     try:
         # jmp [eax*4+16]; xor eax, eax; ret; mov eax, 1; ret; the table: 7, a hole (`default: __assume(0)`), 10
-        sw = code("ff248510000000" "33c0c3" "b801000000c3" "07000000" "00000000" "0a000000", 3, 16, 24)
-        got = [[x[:2] for x in P.code_rows(sw)], P.whole_table(Mine(sw, None), 16),
-               P.lineups(sw, [(1, "jmp"), (2, "ends"), (2, "ends")]),
-               P.code_rows(code("eb059090909090c3"))]
-        # block 1's `jmp` to block 3 came out as a copy of block 3 (`mov byte [ecx], 0; jmp 17`)
-        cp = P.lineups_by_jumps(code("85c97406" "40c60100eb07" "48" "c60100eb01" "42" "c3"),
-                                [(2, "jcc"), (2, "jmp"), (1, "falls"), (2, "jmp"), (1, "falls"), (1, "ends")], {0: 2, 1: 3, 3: 5})
+        sw = Mine(bytes.fromhex("ff248510000000" "33c0c3" "b801000000c3" "07000000" "00000000" "0a000000"), {a: (6, "$L") for a in (3, 16, 24)})
+        got = P.whole_table(sw, 16)
     finally:
-        for k, v in old.items():
-            setattr(P, k, v)
-    check("prove_layout: a jump table is no code, a hole in it does not end it, a jmp over padding is no block's",
-          got, [[(0, "jmp"), (7, "xor"), (9, "ret"), (10, "mov"), (15, "ret")], [7, 0, 10], [[0, 7, 10]], [(7, "ret", None)]])
-    check("prove_layout: a jmp that came out as a copy of the block it goes to, which jumps on",
-          [0, 4, 10, 11, 16, 17] in cp, True)
+        P.compare = old
+    check("prove_layout: a hole in a jump table does not end it", got, [7, 0, 10])
 
 
 prove_layout_lineup_tests()
@@ -7071,6 +7037,25 @@ def symkeys17_rs_tests():
         print(r.stdout[-3000:], r.stderr[-2000:])
     check("regs, scratch, regmap: the saved reports, snapshots and records (tests/regs_saved.py; nine builds)",
           (m.group(1) == m.group(2) and int(m.group(2)) > 600) if m else r.stderr[-300:], True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "ncol_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^ncol_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("c2ncol: the saved reports and exports on kept logs (tests/ncol_saved.py; 17.00 x64 and x86, 19.38)",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 200) if m else r.stderr[-300:], True)
+    for name, least, what in (("c2force17", 150, "c2force on cl 17.00: the saved reports, records and directive files (17.00 x86 and x64)"),
+                              ("prove_layout", 45, "prove_layout: the saved verdicts, orders, markers and records (MSVC-2012-Decomp)")):
+        if name == "c2force17" and not all(os.path.isdir(os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x)) for x in ("x86", "x64")):
+            skip("c2force17: saved answers", "the traced 17.00 toolchains are not set up (c2build.py setup --c2 17.00-x86 / 17.00)")
+            continue
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tests", name + "_saved.py")], capture_output=True, text=True, cwd=HERE)
+        if "_saved: skipped:" in r.stdout:
+            skip("%s: saved answers" % name, r.stdout.split("skipped: ")[1].strip())
+            continue
+        m = re.search(r"_saved: (\d+) of (\d+) the same", r.stdout)
+        if VERBOSE or r.returncode or not m:
+            print(r.stdout[-3000:], r.stderr[-2000:])
+        check("%s (tests/%s_saved.py)" % (what, name), (r.returncode == 0 and int(m.group(2)) >= least) if m else r.stderr[-300:], True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "toolchain_saved.py")], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^toolchain_saved: (\d+) of (\d+) the same", r.stdout, re.M)
     if VERBOSE or not m or m.group(1) != m.group(2):

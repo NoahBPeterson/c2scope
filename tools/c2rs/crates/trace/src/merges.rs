@@ -1,7 +1,7 @@
 //! `c2trace.py merges`: every tail and head merge the late flow optimiser tried, and why each stopped
 //! (docs/c2/il_fg.md 7.5). The hooks of each build, the events of a trace log as a tree, the verdicts, the report.
 
-use crate::eventlog::{by_thread, LogError, Record};
+use crate::events::{by_thread, Line as LogLine, LogError, Phase, Word};
 use crate::il::{Arch, Instr, Line, Name, Operand, Part, Reg, Stream, TupleId, VecWidth};
 use c2core::Build;
 use serde::Serialize;
@@ -258,13 +258,13 @@ pub fn parse(log: &str, arch: Arch) -> Result<Vec<Run>, LogError> {
     }
 
     for (n, r) in by_thread(log)? {
-        let bad = |why: &str| LogError { line: n, why: why.to_string() };
+        let bad = |why: &str| LogError { line: n, what: why.to_string() };
         let kind = |k: usize| HOOKS.get(k).copied().ok_or_else(|| bad(&format!(
             "this log was not traced with merges' hooks (event hook {} is not one of its {}): a c2force or other tool's \
 c2trace.log cannot be read with --from. Trace the merges instead: `c2trace.py merges SRC --func F [--keep DIR] -- FLAGS`, with \
 C2FORCE=FILE.c2force in the environment for the forced build", k, HOOKS.len())));
         match r {
-            Record::Il(l) => {
+            LogLine::Dump(l) => {
                 let line = || Line::parse(l, arch).map_err(|e| bad(&e.to_string()));
                 match il {
                     Il::No => {}
@@ -276,23 +276,22 @@ C2FORCE=FILE.c2force in the environment for the forced build", k, HOOKS.len())))
                     Il::Final(k) => finals.entry(k).or_default().0.push(line()?),
                 }
             }
-            Record::Enter { head, values } => {
-                let hook = kind(head.hook)?;
-                let v = crate::split(values);
+            LogLine::Event(e) if e.phase == Phase::Enter => {
+                let hook = kind(e.hook)?;
+                let v = e.values();
                 il = Il::No;
-                let word = |i: usize| v.get(i).and_then(|x| u32::from_str_radix(x, 16).ok());
+                let word = |i: usize| v.word(i);
                 let tuple = |i: usize| word(i).map(TupleId).ok_or_else(|| bad(&format!("value {} of {:?} is no tuple address", i + 1, hook)));
                 let what = match hook {
                     Hook::Late => {
                         while !stack.is_empty() {
                             close(&mut stack, &mut runs);
                         }
-                        let func = v.get(1).ok_or_else(|| bad("FgDoLateFlowOpts without its function"))?;
-                        runs.push(Run { func: func.trim_matches('"').to_string(), mode: word(0).ok_or_else(|| bad("FgDoLateFlowOpts without its mode"))?, ..Run::default() });
+                        runs.push(Run { func: v.name(1)?.to_string(), mode: word(0).ok_or_else(|| bad("FgDoLateFlowOpts without its mode"))?, ..Run::default() });
                         continue;
                     }
                     Hook::Final => {
-                        let name = v.first().map_or("", |x| x.trim_matches('"'));
+                        let name = e.func();
                         if let Some(k) = runs.iter().rposition(|r| r.func == name) {
                             finals.insert(k, Stream::default());
                             il = Il::Final(k);
@@ -309,7 +308,7 @@ C2FORCE=FILE.c2force in the environment for the forced build", k, HOOKS.len())))
                     }
                     Hook::Walk | Hook::Size => {
                         // a probe inside the innermost open FgDoCommonTailMerge
-                        while stack.last().is_some_and(|o| o.depth >= head.depth) && stack.last().is_some_and(|o| o.hook != Hook::DoTail) {
+                        while stack.last().is_some_and(|o| o.depth >= e.depth) && stack.last().is_some_and(|o| o.hook != Hook::DoTail) {
                             close(&mut stack, &mut runs);
                         }
                         let open = stack.iter_mut().rev().find_map(|o| match &mut o.event.what {
@@ -328,7 +327,7 @@ C2FORCE=FILE.c2force in the environment for the forced build", k, HOOKS.len())))
                     Hook::TryTail => Attempt::TryTail { label: tuple(0)? },
                     Hook::DoTail => Attempt::DoTail { j1: tuple(0)?, j2: tuple(1)?, walk: None, size: None, swapped: false },
                     Hook::Match => {
-                        let name = |i: usize| v.get(i).and_then(|x| x.strip_prefix('"')).map(|x| x.trim_matches('"')).filter(|x| !x.is_empty()).map(Name::new);
+                        let name = |i: usize| v.opt(i).and_then(Word::text).map(Name::new);
                         Attempt::Match { a: tuple(0)?, b: tuple(1)?, names: [name(2), name(3)] }
                     }
                     Hook::FTail => Attempt::FallTail { jump: tuple(0)? },
@@ -337,30 +336,30 @@ C2FORCE=FILE.c2force in the environment for the forced build", k, HOOKS.len())))
                     Hook::DoHead => Attempt::DoHead { a: tuple(0)?, b: tuple(1)? },
                     Hook::JccHead => Attempt::JccHead { jcc: tuple(0)? },
                 };
-                while stack.last().is_some_and(|o| o.depth >= head.depth) {
+                while stack.last().is_some_and(|o| o.depth >= e.depth) {
                     close(&mut stack, &mut runs);
                 }
                 let iteration = runs.last().map_or(0, |r| r.dumps.len());
-                stack.push(Open { hook, depth: head.depth, event: Event { what, ret: None, iteration, sub: vec![] } });
+                stack.push(Open { hook, depth: e.depth, event: Event { what, ret: None, iteration, sub: vec![] } });
             }
-            Record::Exit { head, values } => {
-                let hook = kind(head.hook)?;
+            LogLine::Event(e) => {
+                let hook = kind(e.hook)?;
                 if runs.is_empty() {
                     continue;
                 }
-                while stack.last().is_some_and(|o| o.depth > head.depth) {
+                while stack.last().is_some_and(|o| o.depth > e.depth) {
                     close(&mut stack, &mut runs);
                 }
-                if let Some(o) = stack.last_mut().filter(|o| o.depth == head.depth && o.hook == hook) {
-                    let v = crate::split(values);
-                    o.event.ret = v.first().and_then(|x| u32::from_str_radix(x, 16).ok());
+                if let Some(o) = stack.last_mut().filter(|o| o.depth == e.depth && o.hook == hook) {
+                    let v = e.values();
+                    o.event.ret = v.word(0);
                     if let Attempt::DoTail { swapped, .. } = &mut o.event.what {
-                        *swapped = v.get(1).is_some_and(|x| x == "1");
+                        *swapped = v.word(1) == Some(1);
                     }
                     close(&mut stack, &mut runs);
                 }
             }
-            Record::Thread(_) | Record::Base(_) | Record::Other(_) => {}
+            LogLine::Thread(_) | LogLine::Base(_) | LogLine::Note(_) => {}
         }
     }
     while !stack.is_empty() {

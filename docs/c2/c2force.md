@@ -197,7 +197,7 @@ elements.
   Run it on the source the file still matches, or on a renumbered one whose names pair up by order.
 - Limits: k counts the elements of the unforced packing with the file's swap / spill / prio lines; a `reg` or
   inline line that makes a same-named local a frame element (or takes one away) shifts k. Temporaries (`$T123`,
-  `tv45`) have no stem and no `#k`. Not for x64 or cl 17.00 (`c2force17.names` lists those frames).
+  `tv45`) have no stem and no `#k`. Not for x64 or cl 17.00 (`--force names:` lists those frames).
 
 **One `#k` rule for every kind that takes it** (reg, x64 reg (NColor regions), scratch, fpreg, spill / unspill, prio; since
 2026-12-01, audit B3): `VAR#k` is the k-th *sighting* of VAR in the function at that kind's decision point, counted
@@ -3523,6 +3523,14 @@ below) and `tools/derive17.py` (registers, x86) derive lines from an original. d
 it derives a `# why VAR:` comment: what NColor's model says kept VAR out of that register in the unforced compile (the
 candidate holding it, a preference window, ebx / ebp as the x86 walk's last resort) and the levers (ncolor.md 15).
 
+The three tools are one Rust crate, `tools/c2rs/crates/force17` (`c2scope force17`, `prove-layout`, `derive17`); the
+Python files start it. What a project's own Python modules decide (how a file is built, which compiled function stands for
+an address, what is byte-exact, how a marker reads) is asked of them in a process of their own, `prove_layout.py --host
+REPO`. The register search (`derive/search.rs`) is also the one c2force.py's x64 derive and `derive_prio.py --then-reg`
+run. Saved answers: tests/c2force17_saved.py, prove_layout_saved.py (it needs MSVC-2012-Decomp beside this
+checkout or at `MSVC2012`, and says so when it is not there). tests/derive17_saved.py is written, its answers are not
+recorded yet: derive17 and the search have unit tests only.
+
 ```
 tools/c2force.py --c2 17.00-x86 SRC.cpp --func F --force blocks: -- /O2            # list F's blocks
 tools/c2force.py --c2 17.00 SRC.cpp --func F --force 'layout:0,2,4,3/1,5' --run DRIVER.cpp -- /O2
@@ -4452,11 +4460,11 @@ instruction list at that point. The log has them in that order (`web` rows, `ele
 Both listings say so under their notes: after a `layout` line refused `no such block`, `# note: layout F: N block(s)
 where the layout is read, which is after the registers, the frame and the tail merges ..`, and after a slot line
 refused for a missing element, `# note: slot: a value's home .. is an element only in a build whose reg / prio / spill
-lines leave it without a register ..` (`c2force17.stage_notes`). A `layout` line is therefore renamed last (step 4):
+lines leave it without a register ..` (crates/force17/src/cli.rs). A `layout` line is therefore renamed last (step 4):
 list `numbers` with every other line applied and without the layout line, on both trees; equal block rows (LINE,
 INSTRS, END, TARGET) mean the old ORDER still holds, and rows that differ are renumbered from those columns.
 
-It is not a kind of the DLL: `c2force17.names(fn, lines, compile_fn)` adds two lines the DLL refuses before it changes
+It is not a kind of the DLL: the driver (crates/force17/src/names.rs) adds two lines the DLL refuses before it changes
 anything, `slot F no!such!element 0` (answered with the element list) and `reg F * no!such` (answered once per
 region no other reg line named; the regions a marker's own `reg * ecx` takes are read from that line's events, which
 is where a scrape of `reg * esi` came back empty), and, when the frame has elements, compiles once more with
@@ -4510,7 +4518,7 @@ c2 came to it. These are `flowlog:`'s rows; what c2 chose at each visit is there
 The `# note:` lines about lines that did not apply are the same as in `names`; others say what is missing (`more than
 N scheduling regions`, `more than 4096 KIND sites`, `no counters`).
 
-Like `names` it is not a kind of the DLL and needs no newer one: `c2force17.numbers(fn, lines, compile_fn)` adds list
+Like `names` it is not a kind of the DLL and needs no newer one: the driver (crates/force17/src/numbers.rs) adds list
 lines the DLL has (`blocks F` unless a `layout` line is there, `flowlog F`, `countslog *`) and, for the regions, one
 `order F R 65001 < 65002` per region number: the DLL logs every pick of a region an order line names, and a chain of
 two lex numbers no region has changes no pick. 512 order / hold lines fit in a compile, so a function with more regions

@@ -201,5 +201,6 @@ has no table: every tool was written for it first.
   profile counters with owner, copy and L key, scheduling regions with their issue order, flow sites) in a fixed form, beside
   `names:`; `names` and `numbers` add a `# note:` per given line that was refused or not reached and for a dropped profile
   (c2force.md "names", "numbers"). No DLL change.
+- 2026-12-31: c2ncol, c2force on 17.00 with given lines (c2force17), prove_layout and derive17 are Rust (`tools/c2rs/crates/ncol`, `force17`); same command lines, files and exit codes, checked against saved answers for the first three; derive17 and the register search of c2force's x64 derive have unit tests only so far. `ncolsim`'s part in derive17 (`# why`) is still Python.
 - 2026-12-31: traced compiles run in the Rust engine (`tools/c2rs/crates/toolchain`: hooks, trace configs, caches, Wine, composed units), on every build as before; `c2trace.py install` and `c2build.py setup` stay in Python (tracer.md "Rust: the traced-compile runner").
 - 2026-12-31: `slots` / `slotwant` are one Rust crate (`tools/c2rs/crates/slots`); the Python files start it. Its answers equal the Python's on 1,323 saved questions (logs of 12.00.8966, 13.00.9466, 13.10, 14.00, 15.00 and 17.00 x64) and on 98 traced functions under work/; 19.29 and 19.38 toolchains were not re-run.

@@ -2,7 +2,7 @@
 //! its symbol carries the loop-head flag and AlignmentWins says yes for its offset; this follows the flag through
 //! every pass that sets, moves, copies or clears it, and explains each pad difference against an original.
 
-use crate::eventlog::{records, LogError, Record};
+use crate::events::{lines, Line, LogError, Phase};
 use crate::listing::{Listing, Row};
 use c2core::Build;
 use serde::{Deserialize, Serialize};
@@ -202,35 +202,34 @@ pub fn parse(log: &str, hooks: &[(Site, String)], names: &[String], img: &C2Imag
         out.push((name.to_string(), vec![]));
         out.len() - 1
     });
-    for r in records(log) {
-        let (n, r) = r?;
-        let (head, values) = match r {
-            Record::Base(b) => {
+    for l in lines(log) {
+        let e = match l?.1 {
+            Line::Base(b) => {
                 delta = b.wrapping_sub(img.base);
                 continue;
             }
-            Record::Exit { head, .. } => {
-                if let (Some((Site::Align, _)), Some((f, e))) = (hooks.get(head.hook), open.remove(&head.hook)) {
-                    if let What::Aligned { pad, .. } = &mut out[f].1[e].what {
-                        *pad = Some(head.eax.unwrap_or(0) & 0xff != 0);
-                    }
+            Line::Event(e) => e,
+            Line::Dump(_) | Line::Thread(_) | Line::Note(_) => continue,
+        };
+        if let Phase::Exit { eax } = e.phase {
+            if let (Some((Site::Align, _)), Some((f, k))) = (hooks.get(e.hook), open.remove(&e.hook)) {
+                if let What::Aligned { pad, .. } = &mut out[f].1[k].what {
+                    *pad = Some(eax & 0xff != 0);
                 }
-                continue;
             }
-            Record::Enter { head, values } => (head, values),
-            Record::Il(_) | Record::Thread(_) | Record::Other(_) => continue,
-        };
-        let Some((site, _)) = hooks.get(head.hook) else {
-            return Err(LogError { line: n, why: format!("hook {} is none of loopheads'", head.hook) });
-        };
-        let v = crate::split(values);
-        if *site == Site::Pass {
-            at = Some(find(&mut out, v.first().map_or("?", |x| x.trim_matches('"'))));
-            pass = names.get(head.hook).cloned().unwrap_or_else(|| "?".into());
             continue;
         }
-        let word = |i: usize| v.get(i).and_then(|x| u32::from_str_radix(x, 16).ok());
-        let need = |i: usize| word(i).ok_or_else(|| LogError { line: n, why: format!("value {} of {:?} is no number", i + 1, site) });
+        let Some((site, _)) = hooks.get(e.hook) else {
+            return Err(LogError { line: e.line, what: format!("hook {} is none of loopheads'", e.hook) });
+        };
+        if *site == Site::Pass {
+            at = Some(find(&mut out, e.func()));
+            pass = names.get(e.hook).cloned().unwrap_or_else(|| "?".into());
+            continue;
+        }
+        let v = e.values();
+        let word = |i: usize| v.word(i);
+        let need = |i: usize| word(i).ok_or_else(|| LogError { line: e.line, what: format!("value {} of {:?} is no number", i + 1, site) });
         let caller = |i: usize| word(i).filter(|x| *x != 0).and_then(|x| img.containing(x.wrapping_sub(delta)));
         // an unflagged label coalesced or removed: nothing moves
         let flagged = |i: usize| word(i).is_some_and(|x| x & FLAG != 0);
@@ -255,7 +254,7 @@ pub fn parse(log: &str, hooks: &[(Site, String)], names: &[String], img: &C2Imag
         };
         let f = *at.get_or_insert_with(|| find(&mut out, "?"));
         if *site == Site::Align {
-            open.insert(head.hook, (f, out[f].1.len()));
+            open.insert(e.hook, (f, out[f].1.len()));
         }
         out[f].1.push(Event { what, pass: pass.clone() });
     }

@@ -1,0 +1,16 @@
+usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--line "KIND FUNC ..."] [--directives FILE]
+                  [--asm-vs ORIG.txt] [--run DRIVER.c[pp]] [--write-directives FILE] [--keep DIR] [--json FILE] [-- <cl args>]
+  --force reg:VAR=REG slot:VAR=OFF corder:A<B cwidth:VAR=N csplit:VAR cjoin:A=B prio:VAR=first|last|N spill:VAR
+          unspill:VAR fpreg:VAR=st|mem swap:K order:R:L1<L2 hold:R:L1<L2 tailmerge|codemotion|blockmove|headmerge|
+          ftail|crossjump|copyprop|cse:SITE=on|off inline:CALLEE[#k]=yes|no sswap:A=B conv:CALLEE=dead=K[,K]|sse|align|params
+          recalc:VAR=on|off (a region rebuilt at its uses or kept in its register; VAR may be a constant, k0, k0x54d)
+          recalcload:VAR[#k|@POS]=on|off (a spilled value's load rebuilt from its definition, or loaded; x86)
+          what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]' (x86: speed:on,ncolor=off,
+          size or speed for the register allocator NColor alone, with or without the on|off); what the whole link decides (x86):
+          frame:align=on|off|pad|pad+callee|pad-callee; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
+          shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncolsteps: (read by ncolsteps.py) ncollog: (NColor's regions: name,
+          constant, register, benefit, cost) names: (every frame element and register candidate of the build the
+          other lines give, in a fixed form: `frame NAME OFFSET SIZE @INDEX`, `cand NAME WEB FIRST LAST REG|spilled #K`)
+          numbers: (what lines name by number, in the same build: `block N LINE INSTRS END TARGET`, `counter OWNER COPY
+          KIND KEY IDS TAKEN FALLS`, `region R NODES FIRST LAST ISSUE-ORDER`, `site KIND SITE VISITS`)
+  --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)

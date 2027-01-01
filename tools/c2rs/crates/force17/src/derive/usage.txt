@@ -1,0 +1,10 @@
+usage: derive17.py --repo REPO VA [--max-compiles N] [--write FILE] [--keep DIR] [--record] [--no-why]
+
+The registers of a function of MSVC-2012-Decomp (c2.dll at VA, cl 17.00 x86) read off the original, by trial compiles, as
+`reg FUNC VAR[#k] REG` lines. Exit status: 0 when the project's comparison says byte-exact with them, else 5.
+
+  --max-compiles N  trial compiles in all (30)
+  --write FILE      the lines
+  --keep DIR        keep the compiles there
+  --record          write a byte-exact set into the marker (`forced reg ...`)
+  --no-why          skip the `# why` lines (one more traced compile: what NColor's model says decided each derived register)

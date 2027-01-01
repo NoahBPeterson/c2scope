@@ -78,7 +78,7 @@ fn il_at(job: &Job, name: &str, fname: &str, pass: &str, all: &[Directive]) -> R
     let hook = format!("@{pass}@4{}", trace::ilcmd::IlHooks::of(&job.table)?.spec);
     let o = job.trace(&dir, &[hook], force.as_deref(), Some(fname)).map_err(|e| e.text())?;
     let base = |n: &str| n.trim_matches('"').trim_start_matches(['?', '_', '@']).split('@').next().unwrap_or("").to_string();
-    let got = trace::eventlog::dumps(&o.log, fname).map_err(|e| e.to_string())?;
+    let got = trace::events::dumps(&o.log, fname).map_err(|e| e.to_string())?;
     let d = got.iter().find(|d| d.func.trim_matches('"') == fname || base(d.func) == base(fname)).or(got.first());
     d.map(|d| d.lines.iter().map(|l| l.to_string()).collect()).ok_or(format!("function not seen at @{pass}@4 (rc {})", o.status))
 }

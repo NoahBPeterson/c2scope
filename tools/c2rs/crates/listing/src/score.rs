@@ -1246,7 +1246,7 @@ pub fn shape_of(x64: bool, k: &[String]) -> (String, Vec<Vec<String>>) {
 pub fn rdiff_of(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> i64 {
     let (cx, a, b) = (Cx::new(x64), typed(ours), typed(orig));
     let rng = address_range(&a, va0);
-    rscore(&cx, &bside(&cx, &a, &rng).0, &bside(&cx, &b, &rng).0, 8)["n"].as_i64().unwrap_or(0)
+    rscore(&cx, &bside(&cx, &a, &rng).0, &bside(&cx, &b, &rng).0, 8).n as i64
 }
 
 /// Where our code differs: the key's index per instruction of ours (None: data), and the keys the alignment leaves alone or

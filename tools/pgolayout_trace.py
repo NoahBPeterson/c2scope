@@ -322,7 +322,6 @@ def mapfuncs(exe):
     end = base + text.VirtualAddress + text.Misc_VirtualSize
     data = [(base + x.VirtualAddress, base + x.VirtualAddress + x.Misc_VirtualSize) for x in pe.sections
             if x.Name.rstrip(b"\0") != b".text"]
-    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
     pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]])
     fix = sorted(base + e.rva for b in getattr(pe, "DIRECTORY_ENTRY_BASERELOC", []) for e in b.entries if e.type == 3)
     sys.path.insert(0, HERE)
@@ -337,7 +336,7 @@ def mapfuncs(exe):
         rel = {a: "" for a in fix[bisect.bisect_left(fix, va):bisect.bisect_left(fix, hi)]}
         relto = {a: (struct.unpack_from("<I", code, a - va)[0] if a + 4 <= hi else 0) for a in rel}
         relto = {a: (v if va <= v < hi else None) for a, v in relto.items()}
-        for _o, t in sweep(md, code, va, rel, relto, va):
+        for _o, t in sweep(False, code, va, rel, relto, va):
             if t.startswith(("dd ", "db ")):          # table data: entries as offsets in the function
                 rows.append(t)
                 continue
@@ -514,7 +513,7 @@ def one(args):
             return dict(va="%08x" % va, error="no function")
         lines = ["%s %s %s" % (x.split()[0], code.name, x.split(None, 1)[1] if " " in x else "") for x in extra]
         log, _ = PL.compile_(repo, path, lines + ["blocks " + code.name], os.path.join(keep, "blocks"))
-        rows = [x for x in PL.c2force17.events(log)[1] if x.startswith("block ")]
+        rows = [x for x in PL.c2force17.said([], log)["lists"] if x.startswith("block ")]
         out = []
         for x in rows:
             w = x.split()

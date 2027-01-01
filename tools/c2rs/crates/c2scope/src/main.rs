@@ -10,6 +10,10 @@
 //!   c2scope ncolsim prio|replay|sim|ilin EXPORT.json..   the NColor model of tools/ncolsim.py (crates/ncolsim)
 //!   c2scope c2sched|c2sched64|schedwant|schedil ARGS   tools/c2sched.py, c2sched_x64.py, schedwant.py, schedil.py
 //!                             (tools/c2rs/crates/sched)
+//!   c2scope ncol SRC --func F ..   which register NColor gave each candidate, traced: tools/c2ncol.py (crates/ncol)
+//!   c2scope force17 SRC --func F --force KIND:ARGS ..   directives forced on cl 17.00: tools/c2force17.py (crates/force17)
+//!   c2scope prove-layout [VA ..]   a function of MSVC-2012-Decomp differs by its block order only: tools/prove_layout.py
+//!   c2scope derive17 --repo REPO VA   the registers of a function of MSVC-2012-Decomp read off the original: tools/derive17.py
 //!   c2scope inlinefind ..       which known functions are inlined where: the engine of tools/inlinefind.py
 //!   c2scope inlinefind-dump ..  what tools/inlinefind.py's engine computes, for its tests (crates/inlinefind)
 //!   c2scope opsites IN.json|-  operand orders read off the original's code: tools/opsites.py's analysis, report and
@@ -46,6 +50,10 @@ fn main() {
         "c2sched64" => std::process::exit(sched::cli::c2sched64::run(args)),
         "schedwant" => std::process::exit(sched::cli::schedwant::run(args)),
         "schedil" => std::process::exit(sched::cli::schedwant::run_schedil(args)),
+        "ncol" => std::process::exit(ncol::cli::run(args)),
+        "prove-layout" => std::process::exit(force17::prove::main(args)),
+        "derive17" => std::process::exit(force17::derive::main(args)),
+        "force17" => std::process::exit(force17::cli::main(args)),
         "inlinefind" => std::process::exit(inlinefind::cli::run(args, neartriage::apart)),
         "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),
         "opsites" => std::process::exit(opsites::run(args)),

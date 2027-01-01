@@ -5,3 +5,5 @@ edition.workspace = true
 description = "x64metrics' hot loops: Levenshtein distance and difflib.SequenceMatcher opcodes over interned sequences"
 
 [dependencies]
+regex.workspace = true
+serde.workspace = true

@@ -164,7 +164,7 @@ fn il_hooks(root: &str, build: &str) -> PyResult<String> {
 /// il_dumps(log, func) -> [(hook number, [IL line], function)] of the functions a --func value selects.
 #[pyfunction]
 fn il_dumps(log: &str, func: &str) -> PyResult<Vec<(usize, Vec<String>, String)>> {
-    let d = trace::eventlog::dumps(log, func).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let d = trace::events::dumps(log, func).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     Ok(d.into_iter().map(|d| (d.hook, d.lines.into_iter().map(String::from).collect(), d.func.to_string())).collect())
 }
 
@@ -200,6 +200,52 @@ fn sched_call(py: Python<'_>, root: &str, build: &str, request: &str) -> PyResul
     py.allow_threads(|| sched::cli::api::call(root, build, request)).map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+/// One call of the NColor reports (crates/ncol, api.rs): a JSON request and the log's text in, JSON out.
+#[pyfunction]
+fn ncol_call(py: Python<'_>, request: &str, log: &str) -> PyResult<String> {
+    py.allow_threads(|| ncol::api::call(request, log)).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// tools/c2force17.py's calls (crates/force17 api.rs): JSON in, JSON out.
+#[pyfunction]
+fn force17_call(py: Python<'_>, request: &str) -> PyResult<String> {
+    py.allow_threads(|| force17::api::call(request)).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// An exception of a callback, or this engine's own message as a ValueError.
+struct Raised(PyErr);
+
+impl From<String> for Raised {
+    fn from(s: String) -> Raised {
+        Raised(pyo3::exceptions::PyValueError::new_err(s))
+    }
+}
+
+/// force17_search(request, ask) -> text: the register search of tools/c2force.py's x64 driver (crates/force17
+/// derive/search.rs `call`). ask(what, JSON) -> JSON compiles and prints; its exception ends the search and is raised here.
+#[pyfunction]
+fn force17_search(request: &str, ask: Bound<'_, PyAny>) -> PyResult<String> {
+    force17::derive::search::call(request, &mut |what: &str, arg: String| {
+        ask.call1((what, arg)).and_then(|r| r.extract::<String>()).map_err(Raised)
+    }).map_err(|e| e.0)
+}
+
+/// x64_metrics(orig, mine) -> JSON: tools/x64metrics.py's metrics of two listings (crates/metrics x64.rs).
+#[pyfunction]
+fn x64_metrics(orig: Vec<String>, mine: Vec<String>) -> PyResult<String> {
+    serde_json::to_string(&metrics::x64::metrics(&orig, &mine)).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+/// x64_view(rows) -> (keys, shapes, [(registers, slots)]): how a listing's rows are compared (crates/metrics x64.rs).
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn x64_view(rows: Vec<String>) -> (Vec<String>, Vec<String>, Vec<(Vec<String>, Vec<(String, i128)>)>) {
+    let keys = metrics::x64::keys(&rows);
+    let shapes = metrics::x64::shape(&keys);
+    let operands = keys.iter().map(|k| metrics::x64::operands(k)).collect();
+    (keys, shapes, operands)
+}
+
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     toolchain::add(m)?;
@@ -214,6 +260,11 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(icount_events, m)?)?;
     m.add_function(wrap_pyfunction!(split, m)?)?;
     m.add_function(wrap_pyfunction!(trace_call, m)?)?;
+    m.add_function(wrap_pyfunction!(ncol_call, m)?)?;
+    m.add_function(wrap_pyfunction!(force17_call, m)?)?;
+    m.add_function(wrap_pyfunction!(force17_search, m)?)?;
+    m.add_function(wrap_pyfunction!(x64_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(x64_view, m)?)?;
     m.add_function(wrap_pyfunction!(split_sval, m)?)?;
     m.add_function(wrap_pyfunction!(il_hooks, m)?)?;
     m.add_function(wrap_pyfunction!(sched_call, m)?)?;

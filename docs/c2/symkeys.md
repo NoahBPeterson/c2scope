@@ -1231,8 +1231,9 @@ uv run tools/symkeys.py levers --from a.json --site ...           # runs tools/c
   tests/trace_saved.py, opsites' tests/opsites_saved.py.
 - Python code that is left: the key model (replay, edits, flips) under the Xbox 360 orders against an original
   (tools/ppcorders.py, 14.7), realize.py and sulever.py. A change to the model goes into both.
-- tools/x64metrics.py takes `lev` and the difflib opcodes `metrics()` uses from the extension module `c2scope_py`
-  (tools/c2rs/crates/pyext); metrics() is 12.5x faster than with difflib (10.2 s against 0.81 s on 581 pairs).
+- tools/x64metrics.py takes `metrics()`, `lev` and the difflib opcodes from the extension module `c2scope_py`
+  (tools/c2rs/crates/pyext; metrics is crates/metrics/src/x64.rs). With only the
+  opcodes in Rust, metrics() was 12.5x faster than with difflib (10.2 s against 0.81 s on 581 pairs).
 
 Measured (M-series laptop with 10 cores, wall clock, one process each, Python with its fork pool of 8, Rust 8 threads):
 

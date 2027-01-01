@@ -5,7 +5,10 @@
 //! - `opcodes`: difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() as CPython 3.11 computes it
 //!   (find_longest_match, get_matching_blocks, get_opcodes ported line by line: the same blocks, the same ties).
 //!
-//! `c2scope metrics lev A B` / `c2scope metrics opcodes A B` run them on two files' lines.
+//! `c2scope metrics lev A B` / `c2scope metrics opcodes A B` run them on two files' lines. `x64::metrics` is the whole of
+//! x64metrics.metrics, over two listings.
+
+pub mod x64;
 
 /// x64metrics.lev: Levenshtein distance (insert / delete / substitute, cost 1).
 pub fn lev<T: PartialEq>(a: &[T], b: &[T]) -> usize {

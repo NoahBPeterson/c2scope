@@ -82,6 +82,8 @@ pub struct Force {
     pub conv_align: Option<Vec<Hex>>,
     /// x86: RdrEntry, RdrFunction, and what the DLL reads there
     pub conv_params: Option<Vec<Hex>>,
+    /// _InvokeCompilerPassW's entry, in a build proven for several files in one process
+    pub invoke: Option<Hex>,
     /// (address, value) pairs written over c2's code: one code-generation thread
     pub onethread: Option<Vec<Hex>>,
 }
