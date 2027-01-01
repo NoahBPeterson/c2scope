@@ -12,11 +12,12 @@
 //!   hold_pairs {chains: [[func, region, chain, is a hold]], refused: [[chain index, [[a, b, [waits on]]]]],
 //!               dags: [[region, pred | null]]} -> [[func, region, [a, b]]]
 
-use indexmap::IndexMap;
+use crate::directive::OrderLine;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-type Pred = HashMap<i64, Vec<i64>>;
+/// What each node (its lex number) waits on in our DAG.
+pub type Pred = HashMap<i64, Vec<i64>>;
 
 fn ints(v: &Value) -> Vec<i64> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default()
@@ -126,102 +127,108 @@ pub fn dag_after(pred: &Pred, x: i64) -> HashSet<i64> {
     seen
 }
 
-fn derive_orders(inp: &Value) -> Value {
-    let fname = inp["fname"].as_str().unwrap_or("");
-    let mut out = vec![];
-    for r in inp["regions"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-        let (lexo, want) = (ints(&r[1]), ints(&r[2]));
-        if want.is_empty() || want == lexo {
-            continue;
-        }
-        let ch = chain_of(&want, &lexo);
-        if ch.len() < 2 {
-            continue;
-        }
-        let mut fix = Value::Null;
-        if r[4].is_object() {
-            let pred = pred_of(&r[4]);
-            let waits = chain_waits(&ch, &pred);
-            if !waits.is_empty() {
-                let fch = chain_of(&dag_close(&want, &pred), &lexo);
-                if fch.len() >= 2 && fch != ch {
-                    fix = json!([fch, waits.iter().map(|(x, l)| json!([x, l])).collect::<Vec<_>>()]);
-                }
-            }
-        }
-        out.push(json!([fname, r[0], ch, r[3], fix]));
-    }
-    json!(out)
+/// The issue order the original has in a region, if it was read.
+#[derive(Clone, Debug, Default)]
+pub struct Wanted {
+    pub region: i64,
+    /// the order c2 issued
+    pub issued: Vec<i64>,
+    pub want: Option<Vec<i64>>,
+    pub how: String,
+    pub pred: Option<Pred>,
 }
 
-fn hold_pairs(inp: &Value) -> Value {
-    let mut refused: HashMap<usize, &Value> = HashMap::new();
-    for x in inp["refused"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-        refused.insert(x[0].as_u64().unwrap_or(0) as usize, &x[1]);
-    }
-    let dags: Vec<(&Value, Option<Pred>)> = inp["dags"].as_array().map(|a| a.iter().map(|x| (&x[0], if x[1].is_object() { Some(pred_of(&x[1])) } else { None })).collect()).unwrap_or_default();
-    let mut out: IndexMap<String, Value> = IndexMap::new();
-    for (k, c) in inp["chains"].as_array().map(|a| a.as_slice()).unwrap_or(&[]).iter().enumerate() {
-        let Some(pairs) = refused.get(&k) else { continue };
-        if c[3].as_bool().unwrap_or(false) {
-            continue;
+/// An `order` chain that gives a region the original's order.
+#[derive(Clone, Debug)]
+pub struct Chain {
+    pub region: i64,
+    pub chain: Vec<i64>,
+    pub how: String,
+    /// a node stands before one it waits on: the chain closed over our DAG, and (node, what it waits on)
+    pub closed: Option<(Vec<i64>, Vec<(i64, Vec<i64>)>)>,
+}
+
+/// A chain per region whose order differs.
+pub fn derive_orders(regions: &[Wanted]) -> Vec<Chain> {
+    regions.iter().filter_map(|r| {
+        let want = r.want.as_ref().filter(|w| !w.is_empty() && **w != r.issued)?;
+        let chain = chain_of(want, &r.issued);
+        if chain.len() < 2 {
+            return None;
         }
-        let d = dags.iter().find(|(r, _)| **r == c[1]).and_then(|(_, p)| p.as_ref());
-        for p in pairs.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-            let (a, b, ps) = (p[0].as_i64().unwrap_or(0), p[1].as_i64().unwrap_or(0), ints(&p[2]));
-            if ps.contains(&b) {
-                continue;
-            }
-            if let Some(pred) = d {
-                let after = dag_after(pred, b);
-                if after.contains(&a) || ps.iter().any(|x| after.contains(x)) {
+        let closed = r.pred.as_ref().and_then(|pred| {
+            let waits = chain_waits(&chain, pred);
+            let ch = if waits.is_empty() { vec![] } else { chain_of(&dag_close(want, pred), &r.issued) };
+            (ch.len() >= 2 && ch != chain).then_some((ch, waits))
+        });
+        Some(Chain { region: r.region, chain, how: r.how.clone(), closed })
+    }).collect()
+}
+
+/// A pair of an order chain refused not-ready: `before` waits on nodes c2 has not issued.
+#[derive(Clone, Debug)]
+pub struct NotReady {
+    pub before: i64,
+    pub after: i64,
+    pub waits: Vec<i64>,
+}
+
+fn order(func: &str, region: i64, chain: &[i64], hold: bool) -> OrderLine {
+    OrderLine { func: func.into(), region: region as u32, chain: chain.iter().map(|x| *x as u32).collect(), hold }
+}
+
+/// `hold` lines for the refused pairs whose blocking nodes do not wait on the later node themselves.
+pub fn hold_pairs(refused: &[(&OrderLine, &[NotReady])], pred: impl Fn(i64) -> Option<Pred>) -> Vec<OrderLine> {
+    let mut out: Vec<OrderLine> = vec![];
+    for (line, pairs) in refused.iter().filter(|x| !x.0.hold) {
+        let pred = pred(line.region as i64);
+        for p in pairs.iter().filter(|p| !p.waits.contains(&p.after)) {
+            if let Some(pred) = &pred {
+                let after = dag_after(pred, p.after);
+                if after.contains(&p.before) || p.waits.iter().any(|x| after.contains(x)) {
                     continue;
                 }
             }
-            let h = json!([c[0], c[1], [a, b]]);
-            out.entry(h.to_string()).or_insert(h);
+            let h = order(&line.func, line.region as i64, &[p.before, p.after], true);
+            if !out.contains(&h) {
+                out.push(h);
+            }
         }
     }
-    json!(out.into_values().collect::<Vec<_>>())
+    out
 }
 
-/// remap_orders (c2force.py): order / hold lines named against one compile's scheduling regions, renamed to the
-/// regions of another compile. IN odirs [[func, region, [lex], hold]], before / after [[region, {lex: text}]].
-/// -> {"out": [[func, region, [lex], hold]], "gone": [[func, region, [lex], hold, why]], "say": [line]}
-fn remap_orders(inp: &Value) -> Value {
-    use std::collections::BTreeMap;
-    static NONE: Vec<Value> = Vec::new();
-    let regions = |v: &Value| -> Vec<(i64, BTreeMap<i64, String>)> {
-        v.as_array().unwrap_or(&NONE).iter().map(|x| (x[0].as_i64().unwrap_or(0), x[1].as_object().map(|o| o.iter().map(|(k, t)| (k.parse().unwrap_or(0), t.as_str().unwrap_or("").to_string())).collect()).unwrap_or_default())).collect()
-    };
-    let sig = |t: &BTreeMap<i64, String>| -> BTreeMap<String, usize> {
+/// A scheduling region's nodes: lex number -> instruction.
+pub type Texts = BTreeMap<i64, String>;
+
+/// Order lines named on one compile's scheduling regions, renamed to another compile's.
+#[derive(Clone, Debug, Default)]
+pub struct Renamed {
+    pub lines: Vec<OrderLine>,
+    pub gone: Vec<(OrderLine, &'static str)>,
+    pub said: Vec<String>,
+}
+
+/// A region is found by its instructions (the nearest number among equals), a node by its text and its rank among the
+/// region's nodes of that text.
+pub fn remap_orders(lines: &[OrderLine], before: &[(i64, Texts)], after: &[(i64, Texts)]) -> Renamed {
+    let sig = |t: &Texts| -> BTreeMap<String, usize> {
         let mut c = BTreeMap::new();
-        for v in t.values() {
-            *c.entry(v.clone()).or_insert(0) += 1;
-        }
+        t.values().for_each(|v| *c.entry(v.clone()).or_insert(0) += 1);
         c
     };
-    let mut old: BTreeMap<i64, BTreeMap<i64, String>> = BTreeMap::new();
-    for (r, t) in regions(&inp["before"]) {
-        old.insert(r, t);
-    }
-    let new = regions(&inp["after"]);
-    let (mut out, mut gone, mut say) = (vec![], vec![], vec![]);
-    let word = |h: bool| if h { "hold" } else { "order" };
-    let chain = |c: &[i64]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" < ");
-    for d in inp["odirs"].as_array().unwrap_or(&NONE) {
-        let (f, r, ch, hold) = (&d[0], d[1].as_i64().unwrap_or(0), ints(&d[2]), d[3].as_bool().unwrap_or(false));
-        let tx = match old.get(&r) {
-            Some(tx) if ch.iter().all(|q| tx.contains_key(q)) => tx,
-            _ => {
-                gone.push(json!([f, r, ch, hold, "not in the compile the lines were named on"]));
-                continue;
-            }
+    let old: BTreeMap<i64, &Texts> = before.iter().map(|(r, t)| (*r, t)).collect();
+    let mut out = Renamed::default();
+    for l in lines {
+        let r = l.region as i64;
+        let ch: Vec<i64> = l.chain.iter().map(|x| *x as i64).collect();
+        let Some(tx) = old.get(&r).filter(|tx| ch.iter().all(|q| tx.contains_key(q))) else {
+            out.gone.push((l.clone(), "not in the compile the lines were named on"));
+            continue;
         };
         let want = sig(tx);
-        let hit = new.iter().filter(|(_, t)| sig(t) == want).min_by_key(|(k, _)| ((k - r).abs(), *k));
-        let Some((k, t)) = hit else {
-            gone.push(json!([f, r, ch, hold, "no region of the flow lines' compile has its instructions"]));
+        let Some((k, t)) = after.iter().filter(|(_, t)| sig(t) == want).min_by_key(|(k, _)| ((k - r).abs(), *k)) else {
+            out.gone.push((l.clone(), "no region of the flow lines' compile has its instructions"));
             continue;
         };
         let ch2: Vec<i64> = ch.iter().map(|q| {
@@ -229,20 +236,57 @@ fn remap_orders(inp: &Value) -> Value {
             let rank = tx.iter().filter(|(_, y)| *y == text).position(|(x, _)| x == q).unwrap_or(0);
             t.iter().filter(|(_, y)| *y == text).map(|(x, _)| *x).nth(rank).unwrap_or(*q)
         }).collect();
-        if (*k, &ch2) != (r, &ch) {
-            say.push(format!("#   {} {} {} -> {} {} {}   (the flow lines' regions)", word(hold), r, chain(&ch), word(hold), k, chain(&ch2)));
+        let new = order(&l.func, *k, &ch2, l.hold);
+        if new != *l {
+            out.said.push(format!("#   {} -> {}   (the flow lines' regions)", short(l), short(&new)));
         }
-        out.push(json!([f, k, ch2, hold]));
+        out.lines.push(new);
     }
-    for g in &gone {
-        say.push(format!("#   {} {} {} dropped: {}", word(g[3].as_bool().unwrap_or(false)), g[1], chain(&ints(&g[2])), g[4].as_str().unwrap_or("")));
+    for (g, why) in &out.gone {
+        out.said.push(format!("#   {} dropped: {why}", short(g)));
     }
-    json!({"out": out, "gone": gone, "say": say})
+    out
+}
+
+/// `order R a < b`: the line without its function.
+fn short(l: &OrderLine) -> String {
+    format!("{} {} {}", if l.hold { "hold" } else { "order" }, l.region, l.chain.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" < "))
+}
+
+/// The saved questions' form of the three above.
+fn asked(op: &str, inp: &Value) -> Value {
+    static NONE: Vec<Value> = Vec::new();
+    let rows = |v: &'_ Value| -> Vec<Value> { v.as_array().unwrap_or(&NONE).clone() };
+    let int = |v: &Value| v.as_i64().unwrap_or(0);
+    let line = |v: &Value| order(v[0].as_str().unwrap_or(""), int(&v[1]), &ints(&v[2]), v[3].as_bool().unwrap_or(false));
+    let pred = |v: &Value| v.is_object().then(|| pred_of(v));
+    match op {
+        "derive_orders" => {
+            let regions: Vec<Wanted> = rows(&inp["regions"]).iter().map(|r| Wanted { region: int(&r[0]), issued: ints(&r[1]), want: r[2].is_array().then(|| ints(&r[2])),
+                how: r[3].as_str().unwrap_or("").into(), pred: pred(&r[4]) }).collect();
+            json!(derive_orders(&regions).iter().map(|c| json!([inp["fname"], c.region, c.chain, c.how, c.closed])).collect::<Vec<_>>())
+        }
+        "hold_pairs" => {
+            let chains: Vec<OrderLine> = rows(&inp["chains"]).iter().map(line).collect();
+            let refused: HashMap<usize, Vec<NotReady>> = rows(&inp["refused"]).iter().map(|x| (int(&x[0]) as usize,
+                rows(&x[1]).iter().map(|p| NotReady { before: int(&p[0]), after: int(&p[1]), waits: ints(&p[2]) }).collect())).collect();
+            let dags = rows(&inp["dags"]);
+            let of: Vec<(&OrderLine, &[NotReady])> = chains.iter().enumerate().filter_map(|(k, c)| Some((c, refused.get(&k)?.as_slice()))).collect();
+            json!(hold_pairs(&of, |r| dags.iter().find(|d| int(&d[0]) == r).and_then(|d| pred(&d[1]))).iter().map(|h| json!([h.func, h.region, h.chain])).collect::<Vec<_>>())
+        }
+        _ => {
+            let regions = |k: &str| -> Vec<(i64, Texts)> {
+                rows(&inp[k]).iter().map(|x| (int(&x[0]), x[1].as_object().map(|o| o.iter().map(|(k, t)| (k.parse().unwrap_or(0), t.as_str().unwrap_or("").to_string())).collect()).unwrap_or_default())).collect()
+            };
+            let r = remap_orders(&rows(&inp["odirs"]).iter().map(line).collect::<Vec<_>>(), &regions("before"), &regions("after"));
+            json!({"out": r.lines.iter().map(|l| json!([l.func, l.region, l.chain, l.hold])).collect::<Vec<_>>(),
+                "gone": r.gone.iter().map(|(l, w)| json!([l.func, l.region, l.chain, l.hold, w])).collect::<Vec<_>>(), "say": r.said})
+        }
+    }
 }
 
 pub fn answer(inp: &Value) -> Result<Value, String> {
     Ok(match inp["op"].as_str().unwrap_or("") {
-        "remap_orders" => remap_orders(inp),
         "chain_of" => json!(chain_of(&ints(&inp["want"]), &ints(&inp["lexo"]))),
         "chain_runs" => {
             let bad: HashSet<(i64, i64)> = inp["bad"].as_array().map(|a| a.iter().map(|x| (x[0].as_i64().unwrap_or(0), x[1].as_i64().unwrap_or(0))).collect()).unwrap_or_default();
@@ -255,8 +299,7 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
             v.sort();
             json!(v)
         }
-        "derive_orders" => derive_orders(inp),
-        "hold_pairs" => hold_pairs(inp),
+        op @ ("derive_orders" | "hold_pairs" | "remap_orders") => asked(op, inp),
         op => return Err(format!("sched: unknown op {}", op)),
     })
 }

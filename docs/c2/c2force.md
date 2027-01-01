@@ -79,7 +79,7 @@ tools/c2rs/README.md). They run in the Python process (the extension module `c2s
 | `flow` | the flow derive's candidate flips from the sites c2 met |
 | `text` | a directive file's lines as the DLLs read them, a `--target`'s limits, the call census of two listings (inline derive), a schedwant lever in words |
 | `report` | the report's rows, one per directive from its events: reg (x86 and x64), slot, scratch, order / hold (the pairs that hold, each refused pair's reason), colour, pad, spill / unspill, fpreg, prio, riscify, dest, swap, the flow kinds and inline; which lines did nothing; the counts |
-| `search` | the `--minimize` loop (which lines can go), the check that leaves out derived lines that make the forced code worse, the pair trials (moves that only help together), the flow derive's loop (which flip next, when to stop), the scratch cascade's rounds, the inline derive's rounds, the trimming of lines applied in part, the reg cascade's trials, the batched greedy scan every search uses and the x64 slot and colour searches' greedy loop; each trial compile is a call back into Python |
+| `search` | the `--minimize` loop (which lines can go), the pair trials (moves that only help together) and the x64 slot and colour searches' greedy loop; each trial compile is a call back (x64: into Python). The x86 derive's other searches are crates/forcerun's `derive/` |
 | `score` | tsweep.py's scores of two listings, used by every tool that ranks a variant: bdiff and its parts with the addend check, rdiff and its parts, regdiff |
 | `score` (want `pads`, `diffkeys`, `residual`), `namemap`, regs op `mixed_note` | c2force's pad differences, the positions where our code differs, the report of what is left after forcing with its class, the frame element names of a directive file (`STEM#k`, renumbering), the note on a value with mixed votes |
 | `report` ops `derive64`, `holder64`, `frame_desc64`, `frame_cmp64` | x64: the reg lines a register pairing gives, who holds a refused register, the frame read from the unwind codes and the comparison of two frames |
@@ -92,12 +92,23 @@ tools/c2rs/README.md). They run in the Python process (the extension module `c2s
 | `noops`, `inlinecands`, `resolvepad` | which directives did nothing in a compile (read from its log), the inline derive's candidate order, the colour a `pad` line grows |
 | `c2scope opsites` | the swap derive's reading of the original's operand orders |
 
+The x86 run itself is the engine's too (crates/forcerun; `tools/c2force.py` starts `c2scope c2force run`): the base and
+the forced compile, what became of each line, `--write-directives`, the trimming of lines applied in part, `--minimize`,
+`--stable-names`, `--run`, `--target`, both reviews, the pads and what is left, the verdict, the exit status and `--json`;
+the derive (`derive/`: one file per group of kinds, `search.rs` the greedy and the pair search, `check.rs` what leaves out
+derived lines that make the code worse, `regions.rs` the score by region); and the runs made of runs: `--rounds` and the prio
+guard (`c2force::kinds` has the names `--derive` takes).
+
+What an x86 run still starts in Python, each a tool of its own: tools/c2fask.py for a derive's reading of the original's frame
+(c2slots), issue order (schedwant) and operand sorts (opsites); tools/c2ffollow.py after a derive that ends short; the helper
+for `--ltcg`. `--cheap` has no effect there: a trial compiles the whole unit. The x64 run (cl 17.00) and `--hookchk` are Python
+(tools/c2force.py), over the analyses above.
+
 There is no other code for these: without the engine c2force.py stops and says how to build it. tests/c2force_saved.py
 asks the engine the saved questions of tests/data/c2force/saved.json.gz, tests/opsites_saved.py the saved bundles;
-after a wanted change of an answer, `--update` takes the new ones (read what it prints first). Python keeps the
-compiles and the searches around them (each step of a derive is a traced compile and a score from tools/tsweep.py, so
-the loops gain nothing from another language), the frame-pointer note of a `reg ... ebp` line (it reads two listings)
-and schedwant's dagdiff under a refused order chain.
+after a wanted change of an answer, `--update` takes the new ones (read what it prints first). tests/c2force_e2e_saved.py
+runs the tool on 166 cases of five builds (derives, replays, minimize, reviews, refusals) and compares the exit status, the
+verdict line, the written file, the report's rows and the record with the saved ones.
 
 ## Where the hook sits, per build, and why **[C]**
 
@@ -1285,7 +1296,9 @@ Tests: tests/probes/c2force_derive.py (99 checks on 14.00, offline and compiled 
 Mount & Blade Agent::move_step (5,758 bytes, 1,794 instructions, 200 basic blocks) took 55 minutes and 155 compiles to end
 STUCK at bdiff 1,244 with nothing to act on. Four changes, each behind an option; small functions behave as before.
 
-**Cheap units (`--cheap auto|full|pch|trim|pch+trim`, tools/c2fcheap.py).** Trial compiles of a derive use a cheapunit
+**Cheap units (`--cheap auto|full|pch|trim|pch+trim`, tools/c2fcheap.py).** (Not in the derive since 2026-12-31, when it moved
+to the engine: every trial compiles the full unit, `# unit: full`. The front end runs once for all of them. What follows
+describes the Python derive.) Trial compiles of a derive use a cheapunit
 unit (the one rwsweep's `--cheap` uses): a precompiled header of the text before the function and / or the definitions
 it does not reach removed. A unit is taken only after its compile of the base matches the full unit's: the function's
 code bytes, the offsets of its relocations, the registered values' names, and the frame elements' and temporaries'

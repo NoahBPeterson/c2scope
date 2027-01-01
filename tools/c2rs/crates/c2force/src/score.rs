@@ -706,7 +706,7 @@ fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<
     let same_fields = |x: &[String], y: &[String]| -> bool {
         x.len() == y.len() && x[0] == y[0] && x[1..].iter().zip(y[1..].iter()).all(|(p, q)| rnum.replace_all(p, "#") == rnum.replace_all(q, "#"))
     };
-    let mut pair = |exact: bool, ua: &mut Vec<usize>, ub: &mut Vec<usize>, amap: &mut BTreeMap<usize, usize>| -> usize {
+    let pair = |exact: bool, ua: &mut Vec<usize>, ub: &mut Vec<usize>, amap: &mut BTreeMap<usize, usize>| -> usize {
         let mut n = 0;
         for i in ua.clone() {
             let p = keys.partition_point(|x| *x < i);
@@ -763,7 +763,6 @@ fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<
                     pairs.push((r(x0), r(&y0)));
                     pairs.push((r(x1), r(&y1)));
                 }
-                (N::P(x0, _), N::P(..)) => pairs.push((r(x0), y.clone())),
                 (N::P(x0, _), y) => pairs.push((r(x0), y.clone())),
                 (x, N::P(y0, _)) => pairs.push((x.clone(), r(y0))),
                 (x, y) => pairs.push((x.clone(), y.clone())),
@@ -941,7 +940,7 @@ fn pad_alignment(cx: &Cx, ours: &Side, orig: &Side) -> PadAlignment {
 
 /// c2force.py's diff_keys: our bdiff key index per listing instruction (null: data), and the key indices of ours
 /// that bdiff's alignment leaves unmatched or pairs with a differing instruction.
-fn diff_keys(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
+fn diff_keys(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> (Vec<Option<usize>>, Vec<i64>) {
     let (lo, hi) = addr_range(va0);
     let rng = Rng { lo, hi, known: HashSet::new() };
     let pad = vec!["npad".to_string()];
@@ -969,7 +968,7 @@ fn diff_keys(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
             bad.insert((i1 as i64).min(a.len() as i64 - 1));
         }
     }
-    json!({"kidx": kidx, "bad": bad.into_iter().filter(|x| *x >= 0).collect::<Vec<_>>()})
+    (kidx, bad.into_iter().filter(|x| *x >= 0).collect())
 }
 
 const RESIDUAL_CLASSES: [&str; 9] = ["frame", "frame-kind", "icount", "layout", "order", "register", "slot", "fields", "pad"];
@@ -1178,6 +1177,55 @@ pub fn bdiff_of(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> 
     (v["n"].as_i64().unwrap_or(0), why)
 }
 
+/// tsweep.rdiff: bdiff up to register and frame-slot choice and the scheduler's moves.
+pub fn rdiff_of(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> i64 {
+    let (cx, a, b) = (Cx::new(x64), typed(ours), typed(orig));
+    let rng = address_range(&a, va0);
+    rscore(&cx, &bside(&cx, &a, &rng).0, &bside(&cx, &b, &rng).0, 8)["n"].as_i64().unwrap_or(0)
+}
+
+/// Where our code differs: the key's index per instruction of ours (None: data), and the keys the alignment leaves alone or
+/// pairs with another instruction (the original's extra ones by where they would sit), sorted.
+pub fn differing(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> (Vec<Option<usize>>, Vec<i64>) {
+    diff_keys(&Cx::new(x64), &typed(ours), &typed(orig), va0)
+}
+
+/// What kind of difference is left between two listings.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Residual {
+    /// the first of RESIDUAL_CLASSES that applies, `other`, or None at bdiff 0
+    pub class: Option<String>,
+    pub classes: Vec<String>,
+    /// one line per class, with the tool for it
+    pub detail: Vec<String>,
+    /// the lines a report prints: `detail` without what only the class says (registers only, slots only)
+    #[serde(skip)]
+    pub lines: Vec<String>,
+}
+
+/// cs: each side's instructions as text (regdiff's rows); frame_point: the build can force a frame's alignment.
+pub fn residual_of(x64: bool, ours: (&Listing, &[(String, String)]), orig: (&Listing, &[(String, String)]), va0: Option<i64>, frame_point: bool) -> Residual {
+    let with = |s: (&Listing, &[(String, String)])| Side { cs: s.1.to_vec(), ..typed(s.0) };
+    let v = residual(&Cx::new(x64), &with(ours), &with(orig), va0, 8, frame_point);
+    let strs = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
+    let c = &v["class"];
+    Residual {
+        class: c["class"].as_str().map(String::from),
+        classes: strs(&c["classes"]),
+        detail: strs(&c["detail"]),
+        lines: v["lines"].as_array().into_iter().flatten().filter_map(|x| x[1].as_str().map(String::from)).collect(),
+    }
+}
+
+/// An alignment pad one side has: (our offset, our bytes, the original's bytes).
+pub type Pad = (i64, i64, i64);
+/// The pads that differ, and the number of other differing stretches.
+pub fn pads_of(x64: bool, ours: &Listing, orig: &Listing) -> (Vec<Pad>, i64) {
+    let v = pad_diffs(&Cx::new(x64), &typed(ours), &typed(orig));
+    let n = |v: &Value| v.as_i64().unwrap_or(0);
+    (v["pads"].as_array().into_iter().flatten().map(|p| (n(&p[0]), n(&p[1]), n(&p[2]))).collect(), n(&v["other"]))
+}
+
 /// IN {x64, va0, win, want: [b | r | reg ..], ours: SIDE, orig: SIDE} or {x64, win, ka: [[key ..]], kb} (_rscore)
 /// SIDE {dec: [[mnemonic, operands, imm_sym, mem_sym]], addrs: [..] | null, relocs, has_dec, symat: [[address, imm
 /// symbol, disp symbol]] | null, cs: [[mnemonic, operands]] (regdiff's rows)}
@@ -1205,7 +1253,8 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
         out["pads"] = pad_diffs(&cx, &ours, &orig);
     }
     if want.contains(&"diffkeys") {
-        out["diffkeys"] = diff_keys(&cx, &ours, &orig, va0);
+        let (kidx, bad) = diff_keys(&cx, &ours, &orig, va0);
+        out["diffkeys"] = json!({"kidx": kidx, "bad": bad});
     }
     if want.contains(&"b") {
         out["b"] = bparts(&cx, &ours, &orig, va0);

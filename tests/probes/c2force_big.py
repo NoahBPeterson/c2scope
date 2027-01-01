@@ -11,44 +11,7 @@ def c2force_big_offline_tests():
     saved = (list(C.PAIRS), dict(C.PAIRSTAT), C.DEADLINE[0], C.progress, list(C.JOBS))
     C.progress = lambda what: None
     try:
-        # (1) spec_scan: the same result as the serial loop, whatever --jobs
-        def run(jobs, gain):
-            C.JOBS[0] = jobs
-            kept, said, calls = [], [], []
-
-            def ev(x):
-                calls.append(x)
-                _time.sleep(0.01)
-                return 0 if kept else gain[x]
-
-            def take(x, sc):
-                if sc is None or sc <= 0:
-                    return False
-                kept.append(x)
-                return True
-            C.spec_scan(list("abcdefgh"), ev, take)
-            return kept
-        gain = dict(a=0, b=3, c=0, d=2, e=0, f=0, g=5, h=0)
-        # (the score of an item is the gain while nothing is kept, 0 after: the first positive item is the only keep)
-        check("c2force spec_scan: --jobs 1 and 4 keep the same moves (offline)", (run(1, gain), run(4, gain)),
-              (["b"], ["b"]))
-
-        def run2(jobs):
-            C.JOBS[0] = jobs
-            kept = []
-
-            def ev(x):
-                return {"a": 1, "b": 1, "c": 0, "d": 1}[x] - (1 if kept and x == "b" else 0)
-
-            def take(x, sc):
-                if sc > 0:
-                    kept.append(x)
-                    return True
-                return False
-            C.spec_scan(list("abcd"), ev, take)
-            return kept
-        check("c2force spec_scan: a move kept makes the batch's later results stale, they are evaluated again (offline)",
-              (run2(1), run2(3)), (["a", "d"], ["a", "d"]))
+        # (1) a search's --jobs: cargo test -p forcerun (batches_keep_what_one_by_one_keeps)
         # (2) pair_stage with --jobs: the pairs kept and the trial count are the serial ones
         C.set_pairs(6)
         tab = {frozenset("A"): 12, frozenset("B"): 10, frozenset("C"): 11, frozenset("AB"): 0, frozenset("AC"): 14,

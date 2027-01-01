@@ -18,6 +18,8 @@
 //!   c2scope neartriage ..     the class of a near miss between two listings: tools/neartriage.py (crates/neartriage)
 //!   c2scope c2trace [-H HOOK].. SRC [-- CL_ARG..]   a traced compile and its log (tools/c2trace.py without a
 //!                             subcommand); also msvc, ccache, unitcompose: tools/NAME.py (crates/toolchain)
+//!   c2scope c2force run ..    a compile with c2's choices forced: tools/c2force.py (crates/forcerun); without `run`, one
+//!                             question to its analyses (crates/c2force)
 //!   c2scope metrics lev A B   Levenshtein distance of two files' lines (x64metrics.lev; mostly used from Python)
 
 fn usage() -> ! {
@@ -44,6 +46,7 @@ fn main() {
         "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),
         "sched17" => std::process::exit(sched::run17(args)),
         "opsites" => std::process::exit(opsites::run(args)),
+        "c2force" if args.first().is_some_and(|a| a == "run") => std::process::exit(forcerun::main(args.split_off(1))),
         "c2force" => std::process::exit(c2force::run(args)),
         "neartriage" => std::process::exit(neartriage::run(args)),
         "c2trace" | "msvc" | "ccache" | "unitcompose" => std::process::exit(toolchain::cli::main(&cmd, args)),

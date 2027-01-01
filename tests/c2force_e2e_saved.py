@@ -213,6 +213,10 @@ def main():
         bad = [k for k in KEYS if c[k] != g[k]]
         ok += not bad
         for k in bad:
+            if k == "json" and c[k] and g[k]:           # the fields that differ
+                x, y = ({q: v for q, v in a[k].items() if q not in b[k] or b[k][q] != v} for a, b in ((c, g), (g, c)))
+                print("DIFF %s: json\n  saved %s\n  now   %s" % (c["name"], json.dumps(x)[:1500], json.dumps(y)[:1500]))
+                continue
             print("DIFF %s: %s\n  saved %s\n  now   %s" % (c["name"], k, json.dumps(c[k])[:1500], json.dumps(g[k])[:1500]))
         if bad and "-v" in sys.argv:
             print("--- the saved report\n%s\n--- the present one\n%s" % (c["out"], g["out"]))

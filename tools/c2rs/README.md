@@ -57,7 +57,10 @@ it, which runs when the engine is not built.
   `c2scope opsites -` (crates/opsites: a value graph over both listings, one typed record per site kind) and reads
   the records, `--site` specs, tally and report back. tests/opsites_saved.py: its answers on saved bundles of
   cl 13.10, 14.00, 15.00 and 17.00 x64.
-- `tools/c2force.py`: the analyses that need no compile run in crates/c2force, in the Python process through the
+- `tools/c2force.py`: the x86 run is crates/forcerun (`c2scope c2force run`; docs/c2/c2force.md "What runs in Rust"): `job.rs`
+  compiles and reads the trace, `set.rs` holds the lines by kind, `report.rs` says what became of each, `run.rs` is the run,
+  `derive/` finds the lines, `rounds.rs` the runs made of runs, `record.rs` the record and the verdict. x64 is still Python.
+  The analyses that need no compile run in crates/c2force, in the Python process through the
   extension module (`c2scope_py.c2force(cmd, text)`; no process per question) or as `c2scope c2force CMD IN|-`; the
   compiles and the searches around them stay in Python. `review`: the return-value and the register-argument review of a
   forced compile (review.rs). `log`: every `# c2force` line of a trace log in one pass, all eleven tables

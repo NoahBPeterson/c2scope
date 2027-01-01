@@ -309,6 +309,9 @@ pub struct Answers {
     pub inlinedirs: Vec<(i64, String)>,
     pub inlineev: Vec<(i64, What, String, String)>,
     pub nbad: usize,
+    /// (number, text) of every line as the DLL read it
+    #[serde(skip)]
+    pub directives: Vec<(i64, String)>,
 }
 
 impl Answers {
@@ -419,6 +422,9 @@ pub fn parse(log: &str) -> Answers {
             };
             if let (Some(k), Some(w)) = (f.next().and_then(|k| k.parse().ok()), f.next().and_then(word)) {
                 a.echo.insert(k, w);
+                if w == Echo::Directive {
+                    a.directives.push((k, f.collect::<Vec<_>>().join(" ")));
+                }
             }
         }
         let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -501,4 +507,17 @@ pub fn parse(log: &str) -> Answers {
     }
     a.picks = picks.into_iter().map(|((f, r), v)| (f, r, v)).collect();
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held() {
+        let a = parse("# c2force 0 applied _f x web 1 gr 2 #1 esi -> ebx avail eax,ebx\n# c2force 1 same _f y web 3 gr 4 #1 edi avail edi\n\
+# c2force 2 refused _f z web 5 gr 6 #1 ebx want esi avail ebx fl5 0: interferes (x holds it)\n# c2force 3 applied _f r 0 lex 4 < 2\n");
+        assert_eq!([0, 1, 2, 3, 4].map(|k| a.held(k, true)), [true, true, false, true, false]);
+        assert!(!a.held(1, false));
+    }
 }

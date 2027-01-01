@@ -110,15 +110,7 @@ def c2force_pairs_offline_tests():
         C.DEADLINE[0] = None
         check("c2force pair_stage: past the --budget deadline no pair is compiled (offline)",
               (order6, "the rest of the pair trials (t)" in buf.getvalue()), ([], True))
-        # (7) did_apply / dll_order: a line's DLL number (reg lines first) and its outcome in a log
-        log = ("# c2force 0 applied _f x web 1 gr 2 #1 esi -> ebx avail eax,ebx\n"
-               "# c2force 1 same _f y web 3 gr 4 #1 edi avail edi\n"
-               "# c2force 2 refused _f z web 5 gr 6 #1 ebx want esi avail ebx fl5 0: interferes (x holds it)\n"
-               "# c2force 3 applied _f r 0 lex 4 < 2\n")
-        check("c2force did_apply: applied and c2's own choice hold, refused and not reached do not; reg lines first "
-              "(offline)", ([C.did_apply(log, i) for i in range(5)], C.did_apply(log, 1, same=False),
-                            C.dll_order(["order _f 0 4 < 2", "reg _f x ebx"])),
-              ([True, True, False, True, False], False, ["reg _f x ebx", "order _f 0 4 < 2"]))
+        # (a line's outcome in a log by its DLL number: cargo test -p c2force, log.rs)
     finally:
         C.PAIRS[:] = saved[0]
         C.PAIRSTAT.clear()

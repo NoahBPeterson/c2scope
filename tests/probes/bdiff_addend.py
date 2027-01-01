@@ -97,10 +97,6 @@ def bdiff_addend_tests():
            r2["addends"], "addend_text" in r2),
           ("values", 2, True, True, "match", 0, [], "values", 1, [], False))
     # c2force: the residual's class and line; no MATCH for a draft reading another member (a traced compile)
-    import c2force as C
-    rc = C.residual_class(L3, o3)
-    check("c2force residual: the addend difference is class `fields`, its line names the symbol",
-          (rc["class"], any("_g" in x and "relocated field" in x for x in rc["detail"])), ("fields", True))
     js = os.path.join(d, "j.json")
     _addend_orig(obj, "_ad_three", os.path.join(d, "o3.s"), base, third)
     q = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", "_ad_three", "--asm-vs",
@@ -116,6 +112,9 @@ def bdiff_addend_tests():
     check("c2force: a draft that reads another member of the global than the original is no MATCH (it was, exit 0)",
           (q.returncode != 0, j.get("verdict") != "MATCH", (j.get("bdiff") or 0) > 0, "# verdict: MATCH" in q.stdout),
           (True, True, True, False))
+    rc = j.get("residual") or {}
+    check("c2force residual: the addend difference is class `fields`, its line names the symbol",
+          (rc.get("class"), any("_g" in x and "relocated field" in x for x in rc.get("detail") or [])), ("fields", True))
 
 
 bdiff_addend_tests()

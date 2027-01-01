@@ -702,9 +702,35 @@ fn triples(v: Vec<(String, String, String)>) -> Value {
     json!(v.into_iter().map(|(a, b, c)| json!([a, b, c])).collect::<Vec<_>>())
 }
 
+/// What there is to review in the forced code: a ret that leaves an output register written, its calls, a call with an
+/// argument register written before it.
+pub struct Pre {
+    pub ret: bool,
+    pub sites: usize,
+    pub call: bool,
+}
+
+pub fn pre(x64: bool, f: &Rows) -> Pre {
+    let a = Arch { x64 };
+    let ret = a.ret_regs().iter().any(|(r, fam)| ret_writers(f, fam, *r == "edx" || *r == "rdx").iter().any(|x| is_set(&x.1)));
+    let sites = call_sites(f).len();
+    let call = sites > 0 && a.arg_regs().iter().any(|(r, fam, _)| {
+        call_writers(f, fam, *r == "edx" || *r == "rdx", *r == "ecx" || *r == "rcx").values().any(is_set)
+    });
+    Pre { ret, sites, call }
+}
+
+/// (the callees of calls c2 added after lowering, the IL's calls that pair with none of the listing)
+pub fn call_pairs(f: &Rows, calls: &[Call]) -> (Vec<String>, Vec<String>) {
+    let kf = occurrences(f, &call_sites(f));
+    let passed = call_passed(calls, &kf);
+    let helpers: BTreeSet<String> = kf.iter().filter(|(k, _)| passed[k].is_none())
+        .map(|(_, (key, _))| key.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "?".into())).collect();
+    (helpers.into_iter().collect(), unpaired_calls(calls, &kf))
+}
+
 pub fn answer(inp: &Value) -> Value {
     let arch = Arch_ { x64: inp["arch"] == "x64" };
-    let a = Arch { x64: arch.x64 };
     let forced = load_rows(&inp["forced"]);
     let orig = load_rows(&inp["orig"]);
     let unforced = load_rows(&inp["unforced"]);
@@ -712,12 +738,8 @@ pub fn answer(inp: &Value) -> Value {
     match inp["op"].as_str().unwrap_or("") {
         "pre" => {
             let Some(f) = &forced else { return json!({"ret": false, "sites": 0, "call": false}) };
-            let ret = a.ret_regs().iter().any(|(r, fam)| ret_writers(f, fam, *r == "edx" || *r == "rdx").iter().any(|x| is_set(&x.1)));
-            let sites = call_sites(f).len();
-            let call = sites > 0 && a.arg_regs().iter().any(|(r, fam, _)| {
-                call_writers(f, fam, *r == "edx" || *r == "rdx", *r == "ecx" || *r == "rcx").values().any(is_set)
-            });
-            json!({"ret": ret, "sites": sites, "call": call})
+            let p = pre(arch.x64, f);
+            json!({"ret": p.ret, "sites": p.sites, "call": p.call})
         }
         "il_return" => {
             let (k, h) = il_return(&strs(&inp["il"]));
@@ -731,12 +753,9 @@ pub fn answer(inp: &Value) -> Value {
                 (x[0].as_str().unwrap_or("").to_string(), x[1].as_array().map(|s| s.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default(), strs(&x[2]))
             }).collect()).unwrap_or_default();
             let Some(f) = &forced else { return json!({"review": [], "helpers": [], "lost": []}) };
-            let kf = occurrences(f, &call_sites(f));
-            let passed = call_passed(&calls, &kf);
-            let helpers: BTreeSet<String> = kf.iter().filter(|(k, _)| passed[k].is_none())
-                .map(|(_, (key, _))| key.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "?".into())).collect();
+            let (helpers, lost) = call_pairs(f, &calls);
             json!({"review": triples(call_review(&arch, &calls, inp["how"].as_str().unwrap_or(""), Some(f), orig.as_ref(), unforced.as_ref(), &lines)),
-                   "helpers": helpers.into_iter().collect::<Vec<_>>(), "lost": unpaired_calls(&calls, &kf)})
+                   "helpers": helpers, "lost": lost})
         }
         op => json!({"error": format!("unknown op {}", op)}),
     }
