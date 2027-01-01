@@ -438,7 +438,7 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
     tool's own --func; False: all): log only while that function is compiled. byfunc: (--func value, k, j) for a trace that
     needs a function's events from before _CurFunc names it: hooks[k] is SymInit, hooks[j] the IL reader."""
     text = _tc().config(_native(img), hooks, maxn, exit_all, func, None if forced is None else bool(forced), byfunc)
-    with open(cfg, "w") as f:
+    with open(cfg, "w", newline="\n") as f:
         f.write(text)
 
 

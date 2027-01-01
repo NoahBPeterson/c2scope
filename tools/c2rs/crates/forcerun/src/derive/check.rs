@@ -201,7 +201,9 @@ impl Check<'_, '_, '_> {
         }
         let mut ways = vec![];
         if !new.is_empty() {
-            ways.push(("hold lines for the refused pairs", sorted(self.cur.iter().chain(&new).cloned()), new));
+            // (a hold line of a whole chain stands for its order line)
+            let cur = self.cur.iter().filter(|d| !new.contains(&as_hold(d)));
+            ways.push(("hold lines for the refused pairs", sorted(cur.chain(&new).cloned()), new));
         }
         if !whole.is_empty() {
             ways.push(("the refused chains as hold", Self::swapped(&self.cur, &whole, &held), held.clone()));
@@ -368,7 +370,12 @@ impl Pass<'_, '_> {
         let mut c = Check { memo: RefCell::new([(cur.clone(), best.clone())].into()), cur, best, der: self.der.clone(), notes: vec![], stopped: vec![], p: self };
         c.closed(fixes, hold, nohold)?;
         c.holds(hold, nohold)?;
+        let with_all = c.cur.clone();
         c.kinds()?;
+        if c.cur != with_all {
+            // a line that made the code worse can hide what a hold line gives: tried again without it
+            c.holds(hold, nohold)?;
+        }
         if self.a.pairs > 0 {
             c.pairs()?;
         }

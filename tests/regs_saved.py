@@ -122,8 +122,8 @@ def run_main(mod, argv, c, d):
             os.close(keep1)
             c2trace.run_trace = old
         fo.seek(0)
-        so = re.sub(r"\S*%s/" % re.escape(os.path.basename(d)), "D/", fo.read())
-        so = re.sub(r"\S*/(?=(?:regmap|scratch_phase)_)", "", so)
+        so = re.sub(r"\S*%s[/\\]" % re.escape(os.path.basename(d)), "D/", fo.read())
+        so = re.sub(r"\S*[/\\](?=(?:regmap|scratch_phase)_)", "", so)
     files = {}
     for f in sorted(os.listdir(ex)):
         if f.endswith(".json"):

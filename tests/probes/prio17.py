@@ -12,7 +12,7 @@ import derive_prio as _dp
 def prio17_offline_tests():
     n = same = 0
     for p in sorted(_glob.glob(os.path.join(HERE, "tests", "data", "ncol", "**", "*.json*"), recursive=True)):
-        if "/il/" in p or "/ilpre/" in p:
+        if {"il", "ilpre"} & set(os.path.normpath(p).split(os.sep)):
             continue
         d = _json.load(_gzip.open(p) if p.endswith(".gz") else open(p))
         for f in d["functions"]:

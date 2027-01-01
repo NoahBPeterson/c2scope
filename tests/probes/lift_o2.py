@@ -13,10 +13,18 @@ except Exception:
 check("lift /O2: a movsx load is a signed char", next((v for k, v in _got.items() if k.startswith("?o2_sx@@")), "?"),
       "MATCH")
 import glob as _glob, hashlib as _hl
-_g = os.path.join(HERE, "work", "scratch", "il2c_od", "gen_%s.cpp" % _hl.md5(b"?o2_fsel@@YAHPAUP@@HH@Z").hexdigest()[:8])
+
+
+def _gen(name):
+    """The generated source of this run for a decorated name (the newest: gen_<name's md5>_<text's md5>.cpp)."""
+    return max(_glob.glob(os.path.join(HERE, "work", "scratch", "il2c_od", "gen_%s_*.cpp" % _hl.md5(name).hexdigest()[:8])),
+               key=os.path.getmtime, default="")
+
+
+_g = _gen(b"?o2_fsel@@YAHPAUP@@HH@Z")
 check("lift /O2: comiss + jbe skips the code that runs when a > b",
       bool(os.path.exists(_g) and re.search(r"if \([^\n]* > \(float\)", open(_g).read())), True)
-_g = os.path.join(HERE, "work", "scratch", "il2c_od", "gen_%s.cpp" % _hl.md5(b"?o2_fcomip@@YAHPANH@Z").hexdigest()[:8])
+_g = _gen(b"?o2_fcomip@@YAHPANH@Z")
 check("lift /O2: fucomip / fcomip pop the x87 stack (an int function, no float left for the ret)",
       bool(os.path.exists(_g) and 'int __cdecl FUN_' in open(_g).read() and "return (float)" not in open(_g).read()),
       True)

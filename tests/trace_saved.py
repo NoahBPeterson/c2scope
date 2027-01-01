@@ -54,7 +54,7 @@ def answers():
             for f in sorted(os.listdir(d)):
                 with open(os.path.join(d, f), "rb") as fp:
                     files.append([f, digest(fp.read())])
-            out["regs " + b] = digest([r.returncode, r.stdout.replace(d, "D"), files])
+            out["regs " + b] = digest([r.returncode, r.stdout.replace(d + os.sep, "D/").replace(d, "D"), files])
     logs = {}
     for p in sorted(glob.glob(os.path.join(DATA, "symkeys", "parse", "*.log.gz"))):
         logs.setdefault(os.path.basename(p).split("__")[0], []).append(p)

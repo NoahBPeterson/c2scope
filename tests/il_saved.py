@@ -162,7 +162,10 @@ def build_answers(paths, dump=None):
                         rc = fn()
                     except SystemExit as e:
                         rc = e.code
-                text = "exit %s\n%s" % (rc, re.sub(r"/[^\s:]*il_saved_\w+", "D", buf.getvalue()).replace(HERE + "/", ""))
+                text = "exit %s\n%s" % (rc, re.sub(r"(?:/|[A-Za-z]:\\)[^\s:]*il_saved_\w+[/\\]?", lambda m: "D" + "/" * (m.group()[-1] in "/\\"),
+                                                      buf.getvalue()).replace(HERE + os.sep, ""))
+                if os.sep != "/" and name.endswith("__loops"):      # these print paths, and no other backslash
+                    text = text.replace(os.sep, "/")
                 text = "\n".join(x.rstrip() for x in text.splitlines()) + "\n"
                 key = (name + " " + cmd).strip()
                 out[key] = hashlib.sha256(text.encode()).hexdigest()[:16]
