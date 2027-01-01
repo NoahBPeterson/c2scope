@@ -1,0 +1,15 @@
+[package]
+name = "force17"
+version.workspace = true
+edition.workspace = true
+description = "c2force on cl 17.00: directives of every kind in one forced compile, many files per cl process, the lists of names and numbers, the proof of a block order, and the registers an original asks for (tools/c2force17.py, prove_layout.py, derive17.py)"
+
+[dependencies]
+c2force.workspace = true
+metrics.workspace = true
+ncol.workspace = true
+neartriage.workspace = true
+toolchain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true

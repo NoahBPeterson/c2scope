@@ -173,10 +173,7 @@ def main(argv):
             lines = c2force17.expand_sswaps(lines, src, cl, os.path.join(keep, "frame"), hit[0])
         log, _ = c2force17.compile17(src, cl, os.path.join(keep, "forced"), lines + ["ncolsteps " + hit[0]])
         a.func = hit[0]
-        ev, _ = c2force17.events(log)
-        for x in c2force17.summary([dict(line=x, status=c2force17.status(x.split()[0], ev.get(k, [])),
-                                         events=[" ".join(e) for e in ev.get(k, [])])
-                                    for k, x in enumerate(lines) if x.split()[0] not in c2force17.LISTS], log):
+        for x in c2force17.said(lines, log)["summary"]:
             print(x)
     blocks, ev, notes = read(log, a.func)
     print("# %d steps, %d values, %d blocks" % (sum(e[0] == "step" for e in ev), len({e[1] for e in ev if e[0] == "step"}),

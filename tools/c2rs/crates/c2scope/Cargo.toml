@@ -20,6 +20,7 @@ c2core.workspace = true
 trace.workspace = true
 ncolsim.workspace = true
 ncol.workspace = true
+force17.workspace = true
 slots.workspace = true
 sched.workspace = true
 inlinefind.workspace = true

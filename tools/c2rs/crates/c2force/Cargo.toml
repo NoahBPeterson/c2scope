@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 c2core.workspace = true
 metrics.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
 indexmap.workspace = true

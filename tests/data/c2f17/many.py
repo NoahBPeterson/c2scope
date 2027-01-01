@@ -78,14 +78,12 @@ def main():
         for seed in (1, 2):                                                       # two orders
             order = list(range(len(js)))
             random.Random(seed).shuffle(order)
-            took = [k for k in order if not c.BATCH_NOT & {x.split()[0] for x in js[k][1]}]
             n0 = c2trace.STATS["compiles"] + c2trace.STATS["cached"]
             res = c.compile_many([js[k] + (os.path.join(tmp, "b%d_%d_%d" % (g, seed, k)),) for k in order], list(cl), 2)
-            processes += c2trace.STATS["compiles"] + c2trace.STATS["cached"] - n0 - (len(js) - len(took))
+            processes += c2trace.STATS["compiles"] + c2trace.STATS["cached"] - n0
             for k, r in zip(order, res):
                 runs += 1
-                if k in took:
-                    kinds |= {x.split()[0] for x in js[k][1]}
+                kinds |= {x.split()[0] for x in js[k][1]}
                 if not same(one[k], r):
                     differ.append([os.path.basename(js[k][0]), js[k][1]])
     out.update(differ=differ, runs=runs, processes=processes, kinds=sorted(kinds))
