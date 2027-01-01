@@ -38,7 +38,8 @@ the other expansions has to stay at.
 3. Differences made at different places are put into the base's stream together and the allocator model gives every key, so a
    combination costs no compile. All pairs are predicted; from three edits on, the `--beam` best smaller sets are extended
    (`--depth`). The operand weights then say whether every wanted order holds and every right one is kept.
-4. The `--verify` best predicted sets are compiled. The best source goes to `--out`, with a patch on stdout.
+4. The `--verify` best predicted sets are compiled; places left over go to sets that miss no order for certain but leave a wrong
+   sort open (section 3). The best source goes to `--out`, with a patch on stdout.
 
 | class | the edit |
 |---|---|
@@ -81,9 +82,30 @@ Three Mount & Blade functions, cl 13.10.3052, `/O2 /MT /Gy /TP`, 2026-12-31; bdi
 
 | function | WRONG before | predicted sets that gave the predicted orders | bdiff | WRONG after |
 |---|---|---|---|---|
-| `mesh::set_part` 0x495ba0 | 2 of 67 | 3 of 3 (two of them at bdiff 0) | 14 -> 0 | 0 |
+| `mesh::set_part` 0x495ba0 | 2 of 67 | 3 of 3 (and 0 of 21 open sets) | 14 -> 0 | 0 |
 | `PolyMesh::build_ribbons` 0x4e6a70 | 1 of 125 | 24 of 24 (all at bdiff 0) | 10 -> 0 | 0 |
 | `capsule::draw` 0x40a640 | 1 of 15 | 22 of 24 | 26 -> 24 | 0 |
 
-`capsule::draw` has another difference, which is no sort. The `build_ribbons` row is from before the classes `op-swap` and `op-layer`
-and from the first version of the symbol matching.
+Measured again on 2027-01-01 with all 14 classes and two workers: 178 s, 954 s and 89 s. (`build_ribbons` ran before step 4 above
+took open sets into its free places; its 24 sets left none free.)
+
+What is left of `capsule::draw` is no operand order. Both sides have 155 instructions, `icount.py` finds none extra or missing, and the
+difference lies in the scheduling region that fills the matrix (75 instructions). `schedwant.py` replays our order there, but
+none of its 18,024 changes to the dependence graph gives the original's. A hand-written `tsweep.py` grid (84 combinations of seven
+spellings of `half`, four of the cross product's body, three of its call) got no lower than bdiff 24. No source edit is known.
+
+The same search on `tests/data/sumorder/sum.cpp` (own source), the original being a variant of it; bdiff before -> after:
+
+| original | 13.10.3052 | 14.00.50727.762 |
+|---|---|---|
+| one call's helper with its parameters reversed | 4 -> 0 | 10 -> 0 |
+| the first call's result in a named local | 24 -> 0 | 28 -> 0 |
+| the second call's result in a named local | 24 -> 0 | 28 -> 0 |
+| the third call's argument named by a reference | 8 -> 0 | 41 -> 0 |
+| one element reached through `begin()` | 18 -> 0 | 0, nothing wrong |
+| 3 unused initialised locals | 70 -> 0 | 69 -> 0, by another edit |
+| 5 unused initialised locals | 49 -> 0 | 51 -> 0 |
+
+An edit at bdiff 0 is not always the original's own spelling: for the second call's result the tool named the first call's, and for
+the 3 locals on 14.00 a reference and a named result. On these units most predictions are left open by equal weights (31 of 41 constructs on
+13.10.3052, 19 or 20 of 41 on 14.00), so the compiles of the best sets decide.
