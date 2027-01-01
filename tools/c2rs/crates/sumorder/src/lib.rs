@@ -289,6 +289,8 @@ struct Cover {
 struct Pick {
     items: Vec<usize>,
     wrong: usize,
+    /// of `wrong`: the wrong sorts left open, which most often keep their order
+    unsure: usize,
     broken: usize,
     open: usize,
     cost: usize,
@@ -315,24 +317,30 @@ impl Search<'_> {
     fn predict(&self, pick: &[usize]) -> Option<Pick> {
         let es: Vec<&Effect> = pick.iter().map(|&i| &self.items[i].effect).collect();
         let key = keys(&self.m.p, &self.base.t.stream, &es)?;
-        let mut p = Pick { items: pick.to_vec(), wrong: 0, broken: 0, open: 0, cost: pick.iter().map(|&i| self.items[i].cost).sum(),
+        let mut p = Pick { items: pick.to_vec(), wrong: 0, unsure: 0, broken: 0, open: 0, cost: pick.iter().map(|&i| self.items[i].cost).sum(),
                            sig: self.syms.iter().map(|&s| key[s].unwrap_or(-1)).collect() };
         for w in &self.base.wants {
             match judge(self.m, w, &key) {
                 Verdict::Right => {}
                 Verdict::Wrong => if w.wrong { p.wrong += 1 } else { p.broken += 1 },
                 // the tie that is wrong now, made again: most often the same order
-                Verdict::Open => if w.wrong { p.wrong += 1 } else { p.open += 1 },
+                Verdict::Open => if w.wrong {
+                    p.wrong += 1;
+                    p.unsure += 1;
+                } else {
+                    p.open += 1;
+                },
             }
         }
         Some(p)
     }
 
     /// Combinations of up to `depth` items: all singles and pairs, then the best `beam` of each size taken further.
-    /// Returns the ones that solve it (at most a few per set of keys), how many were predicted and the best others.
-    fn run(&self, depth: usize, beam: usize) -> (Vec<Pick>, usize, Vec<Pick>) {
-        let (mut solved, mut n, mut near) = (vec![], 0, vec![]);
-        let mut level: Vec<Pick> = vec![Pick { items: vec![], wrong: 0, broken: 0, open: 0, cost: 0, sig: vec![] }];
+    /// Returns the ones that solve it (at most a few per set of keys), how many were predicted, the best others, and the
+    /// ones that may solve it: no order they are known to miss, but a wrong sort they leave open.
+    fn run(&self, depth: usize, beam: usize) -> (Vec<Pick>, usize, Vec<Pick>, Vec<Pick>) {
+        let (mut solved, mut n, mut near, mut maybe) = (vec![], 0, vec![], vec![]);
+        let mut level: Vec<Pick> = vec![Pick { items: vec![], wrong: 0, unsure: 0, broken: 0, open: 0, cost: 0, sig: vec![] }];
         for d in 1..=depth {
             let grown: Vec<Pick> = level.par_iter().flat_map_iter(|p| {
                 let last = p.items.last().map_or(0, |i| i + 1);
@@ -357,7 +365,12 @@ impl Search<'_> {
                     if *c <= 4 {
                         solved.push(p);
                     }
-                } else if *c == 1 && (d == 1 || level.len() < beam) {
+                    continue;
+                }
+                if *c == 1 && p.broken == 0 && p.wrong == p.unsure {
+                    maybe.push(p.clone());
+                }
+                if *c == 1 && (d == 1 || level.len() < beam) {
                     level.push(p);
                 }
             }
@@ -365,7 +378,8 @@ impl Search<'_> {
         }
         solved.sort_by_key(|p| (p.open, p.cost, p.items.len()));
         near.sort_by_key(|p| p.rank());
-        (solved, n, near)
+        maybe.sort_by_key(|p| (p.unsure, p.open, p.cost, p.items.len()));
+        (solved, n, near, maybe)
     }
 
     fn fits(&self, a: usize, b: usize) -> bool {
@@ -475,7 +489,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     syms.dedup();
     let s = Search { m: &m, base: &base, items: &items, syms };
     let t0 = std::time::Instant::now();
-    let (solved, tried, near) = s.run(a.depth, a.beam);
+    let (solved, tried, near, maybe) = s.run(a.depth, a.beam);
     eprintln!("sumorder: {} sets predicted in {:.0} s", tried, t0.elapsed().as_secs_f64());
     println!("# constructs (one traced compile each)");
     println!("  {:<14} {:>5} {:>7} {:>9} {:>9} {:>8} {:>9}  what", "class", "made", "untried", "no-compile", "new code", "no effect", "moves keys");
@@ -494,6 +508,7 @@ pub fn run(argv: Vec<String>) -> i32 {
             picks.push(p);
         }
     }
+    picks.extend(maybe.iter().take(a.verify.saturating_sub(picks.len())));
     let units: Vec<String> = picks.iter().map(|p| source::apply(&text, &p.items.iter().map(|&i| &items[i].edits[..]).collect::<Vec<_>>())).collect();
     // (sets without an open sort, sets with one): compiled, as predicted
     let mut held = [(0, 0); 2];
@@ -501,11 +516,11 @@ pub fn run(argv: Vec<String>) -> i32 {
         let what = describe(&items, &p.items);
         match t {
             Ok(t) => {
-                let h = &mut held[usize::from(p.open > 0)];
+                let h = &mut held[usize::from(p.open + p.unsure > 0)];
                 h.0 += 1;
                 h.1 += usize::from(t.wrong == 0 && t.right >= base.t.right + base.t.wrong);
                 println!("  bdiff {:>4}, {} right, {} WRONG, {} not compared{}: {}", t.bdiff, t.right, t.wrong, t.open,
-                         if p.open > 0 { format!(" ({} predicted open)", p.open) } else { String::new() }, what);
+                         if p.open + p.unsure > 0 { format!(" ({} predicted open)", p.open + p.unsure) } else { String::new() }, what);
                 hits.push((t.bdiff, t.wrong, p.cost, what, u.clone()));
             }
             Err(e) => println!("  no compile ({}): {}", e.lines().next().unwrap_or(""), what),
