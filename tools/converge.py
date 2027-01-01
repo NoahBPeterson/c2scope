@@ -53,7 +53,7 @@ READABLE = ["swap", "split", "cmp", "cflow", "subst", "unalias", "reread", "mix"
 
 def project_root(path):
     d = os.path.dirname(os.path.abspath(path))
-    while d != "/" and not os.path.exists(os.path.join(d, ".git")):      # a worktree's .git is a file
+    while d != os.path.dirname(d) and not os.path.exists(os.path.join(d, ".git")):      # a worktree's .git is a file
         d = os.path.dirname(d)
     return d
 
