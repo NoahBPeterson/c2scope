@@ -196,7 +196,10 @@ impl<'a> Tracer<'a> {
         if !done.get_or_insert_with(HashSet::new).contains(&bin) {
             // (two whole DLLs, compared once per process)
             let (mine, own) = (std::fs::read(join(&bin, "c2.dll")).ok(), std::fs::read(ws.original_c2(&build.id)).ok());
-            if mine.is_none() || own.is_none() || mine == own || !is_file(&join(&bin, "c2trace.dll")) {
+            if own.is_none() {
+                return refused(format!("the original c2.dll is missing: {} (the set-up puts it there)", ws.original_c2(&build.id)));
+            }
+            if mine.is_none() || mine == own || !is_file(&join(&bin, "c2trace.dll")) {
                 return refused("traced toolchain not installed: uv run tools/c2trace.py install");
             }
             done.get_or_insert_with(HashSet::new).insert(bin.clone());
