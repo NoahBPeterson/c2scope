@@ -1,91 +1,13 @@
-//! The packer replay of tools/c2slots.py: snapshot, Model.run, apply_edits / run_edits (docs/c2/slots.md 1).
-//! Every rule here is a line of c2slots.py's Model; the comments name the Python they follow.
+//! The packer replay (docs/c2/slots.md 1): ColorStackElements / colorElemental / QSortColors / the offset loop for one
+//! function, and the what-if edits on its inputs.
 
-use serde_json::{Map, Value};
+use crate::types::*;
+use indexmap::IndexMap;
 use std::collections::HashMap;
-
-/// An error of a what-if edit: `Exit` is c2slots.py's sys.exit (a message for the user), `Crash` an exception of the
-/// Python code (KeyError, ValueError, ...), which the search loops skip as they do.
-#[derive(Debug, Clone)]
-pub enum Err {
-    Exit(String),
-    Crash(String),
-}
-
-pub type R<T> = Result<T, Err>;
-
-fn crash<T>(m: &str) -> R<T> {
-    Err(Err::Crash(m.to_string()))
-}
-
-/// Python truthiness of a JSON value.
-pub fn truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
-}
-
-pub fn int(v: Option<&Value>) -> Option<i64> {
-    match v {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|x| x as i64)),
-        Some(Value::Bool(b)) => Some(*b as i64),
-        _ => None,
-    }
-}
-
-/// Python's str() of a JSON scalar.
-pub fn py_str(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "None".into(),
-        Some(Value::Bool(b)) => if *b { "True".into() } else { "False".into() },
-        Some(Value::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else {
-                let f = n.as_f64().unwrap_or(0.0);
-                if f == f.trunc() { format!("{:.1}", f) } else { format!("{}", f) }
-            }
-        }
-        Some(Value::String(s)) => s.clone(),
-        Some(x) => x.to_string(),
-    }
-}
-
-pub fn opt(o: Option<i64>) -> String {
-    o.map(|x| x.to_string()).unwrap_or_else(|| "None".into())
-}
-
-/// Python's repr() of a str.
-pub fn py_repr(s: &str) -> String {
-    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    let mut o = String::new();
-    o.push(q);
-    for c in s.chars() {
-        match c {
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if c == q => {
-                o.push('\\');
-                o.push(c)
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\x{:02x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push(q);
-    o
-}
 
 pub fn floordiv(a: i64, b: i64) -> R<i64> {
     if b == 0 {
-        return crash("integer division or modulo by zero");
+        return err("a colour of size 0");
     }
     let q = a / b;
     Ok(if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q })
@@ -101,252 +23,6 @@ pub fn roundup(v: i64, a: i64) -> i64 {
 
 fn shl(code: i64) -> i64 {
     if (0..63).contains(&(code - 1)) { 1i64 << (code - 1) } else { 0 }
-}
-
-/// One frame element (snapshot `elems`).
-#[derive(Clone, Debug)]
-pub struct Elem {
-    pub size: i64,
-    pub uses: i64,
-    pub param: bool,
-    pub never: bool,
-    /// None: the key is missing (x.get("align", default)); a null align is an error where it is used
-    pub align: Option<Option<i64>>,
-    pub ssize: Option<i64>,
-    pub poff: Option<i64>,
-    pub gs: i64,
-    pub fl7: Option<i64>,
-    pub ty: Option<i64>,
-    pub name: Option<String>,
-    pub key: String,
-}
-
-impl Elem {
-    fn align_or(&self, d: i64) -> R<i64> {
-        match self.align {
-            None => Ok(d),
-            Some(Some(a)) => Ok(a),
-            Some(None) => crash("align is None"),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ListEntry {
-    pub lname: Option<String>,
-    pub line: Value,
-    pub nonempty: bool,
-}
-
-/// A c2slots snapshot (c2slots.load): elements in their JSON order, LiveOnDef lists, the listing names, `fn`.
-#[derive(Clone, Debug)]
-pub struct Snap {
-    pub order: Vec<i64>,
-    pub elems: HashMap<i64, Elem>,
-    pub lod: HashMap<i64, Vec<i64>>,
-    pub listing: HashMap<i64, ListEntry>,
-    pub func: Map<String, Value>,
-    pub nstack: Option<i64>,
-}
-
-fn elem_of(x: &Value) -> Elem {
-    let g = |k: &str| x.get(k);
-    Elem {
-        size: int(g("size")).unwrap_or(0),
-        uses: int(g("uses")).unwrap_or(0),
-        param: truthy(g("param")),
-        never: truthy(g("never")),
-        align: match g("align") {
-            None => None,
-            Some(v) => Some(int(Some(v))),
-        },
-        ssize: int(g("ssize")),
-        poff: int(g("poff")),
-        gs: int(g("gs")).unwrap_or(0),
-        fl7: match g("fl7") {
-            None => Some(0),
-            Some(v) => int(Some(v)),
-        },
-        ty: int(g("ty")),
-        name: g("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        key: py_str(g("key")),
-    }
-}
-
-impl Snap {
-    /// `order`: the elements' keys in the JSON's order (serde_json's Map sorts them; c2slots.resolve walks the
-    /// dict's order), else `_order` in the value, else the Map's order
-    pub fn from_value_ordered(s: &Value, order: Option<Vec<i64>>) -> Snap {
-        let order = order.or_else(|| s.get("_order").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()));
-        let mut sn = Snap {
-            order: vec![],
-            elems: HashMap::new(),
-            lod: HashMap::new(),
-            listing: HashMap::new(),
-            func: s.get("fn").and_then(|v| v.as_object()).cloned().unwrap_or_default(),
-            nstack: int(s.get("nstack")),
-        };
-        if let Some(es) = s.get("elems").and_then(|v| v.as_object()) {
-            for (k, x) in es {
-                let i: i64 = k.parse().unwrap_or_else(|_| c2core::die(&format!("snapshot: element key {:?}", k)));
-                if order.is_none() {
-                    sn.order.push(i);
-                }
-                sn.elems.insert(i, elem_of(x));
-                let l = x.get("lod").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|b| b.as_i64()).collect())
-                    .unwrap_or_default();
-                sn.lod.insert(i, l);
-            }
-        }
-        if let Some(o) = order {
-            sn.order = o.into_iter().filter(|i| sn.elems.contains_key(i)).collect();
-        }
-        if let Some(ls) = s.get("listing").and_then(|v| v.as_object()) {
-            for (k, x) in ls {
-                if let Ok(i) = k.parse::<i64>() {
-                    sn.listing.insert(i, ListEntry {
-                        lname: x.get("lname").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        line: x.get("line").cloned().unwrap_or(Value::Null),
-                        nonempty: x.as_object().map(|o| !o.is_empty()).unwrap_or(false),
-                    });
-                }
-            }
-        }
-        sn
-    }
-
-    pub fn from_value(s: &Value) -> Snap {
-        Snap::from_value_ordered(s, None)
-    }
-
-    pub fn load(path: &str) -> Snap {
-        let text = std::fs::read(path).unwrap_or_else(|e| c2core::die(&format!("{}: {}", path, e)));
-        let v: Value = serde_json::from_slice(&text).unwrap_or_else(|e| c2core::die(&format!("{}: {}", path, e)));
-        let o: ElemOrder = serde_json::from_slice(&text).unwrap_or(ElemOrder { elems: None });
-        let order = o.elems.map(|k| k.0.iter().filter_map(|x| x.parse().ok()).collect());
-        Snap::from_value_ordered(&v, order)
-    }
-
-    pub fn fget(&self, k: &str) -> Option<&Value> {
-        self.func.get(k)
-    }
-    pub fn ftrue(&self, k: &str) -> bool {
-        truthy(self.func.get(k))
-    }
-    pub fn fint(&self, k: &str) -> Option<i64> {
-        int(self.func.get(k))
-    }
-
-    /// c2slots.ename
-    pub fn ename(&self, i: i64) -> String {
-        if let Some(l) = self.listing.get(&i) {
-            if l.nonempty {
-                return l.lname.clone().unwrap_or_else(|| "None".into());
-            }
-        }
-        match self.elems.get(&i) {
-            Some(e) => match &e.name {
-                Some(n) if !n.is_empty() => n.clone(),
-                _ => format!("tv{}", e.key),
-            },
-            None => format!("#{}", i),
-        }
-    }
-
-    /// c2slots.eline (no composed unit: unitcompose.label is str())
-    pub fn eline(&self, i: i64) -> String {
-        match self.listing.get(&i) {
-            Some(l) if l.nonempty && truthy(Some(&l.line)) => format!("L{}", py_str(Some(&l.line))),
-            _ => String::new(),
-        }
-    }
-
-    /// c2slots.base_order
-    pub fn base_order(&self) -> Vec<i64> {
-        let mut o = self.order.clone();
-        o.sort();
-        o
-    }
-
-    pub fn max_elem(&self) -> i64 {
-        self.order.iter().cloned().max().unwrap_or(-1)
-    }
-
-    /// c2slots.resolve
-    pub fn resolve(&self, name: &str) -> R<i64> {
-        if let Some(n) = name.strip_prefix('#') {
-            return py_int(n);
-        }
-        let mut hits: Vec<i64> = self.order.iter().cloned().filter(|&i| self.ename(i) == name).collect();
-        if hits.is_empty() {
-            hits = self.order.iter().cloned().filter(|&i| {
-                self.elems[&i].name.as_deref().unwrap_or("") == name || self.ename(i).split('$').next() == Some(name)
-            }).collect();
-        }
-        if hits.is_empty() && name.len() >= 2 && name.starts_with('L') && !name.chars().any(|c| c.is_whitespace()) {
-            hits = self.order.iter().cloned().filter(|&i| self.eline(i) == name).collect();
-        }
-        if hits.len() != 1 {
-            let mut hint = "";
-            if hits.is_empty() && name.starts_with("$T") {
-                hint = " ($T numbers can change between compiles of the same source: name the element by its idx column, #N, or by its source line, L<line>)";
-            }
-            let lst = if hits.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", hits.iter().take(8).map(|&i| format!("#{}={}", i, self.ename(i))).collect::<Vec<_>>().join(", "))
-            };
-            return Err(Err::Exit(format!("what-if: {} names {} elements{}{}", py_repr(name), hits.len(), lst, hint)));
-        }
-        Ok(hits[0])
-    }
-}
-
-/// Python int() of a decimal string (surrounding blanks, a sign and `_` separators allowed).
-pub fn py_int(t: &str) -> R<i64> {
-    let s = t.trim();
-    let (neg, body) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    if body.is_empty() || body.starts_with('_') || body.ends_with('_') || body.contains("__")
-        || !body.chars().all(|c| c.is_ascii_digit() || c == '_')
-    {
-        return crash(&format!("invalid literal for int() with base 10: {:?}", t));
-    }
-    let v: i64 = body.replace('_', "").parse().map_err(|_| Err::Crash("int".into()))?;
-    Ok(if neg { -v } else { v })
-}
-
-/// The keys of a JSON object in their order (serde_json's Map does not keep it without its preserve_order feature,
-/// which would change the other crates of the workspace).
-struct Keys(Vec<String>);
-
-impl<'de> serde::Deserialize<'de> for Keys {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Keys, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = Keys;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Keys, A::Error> {
-                let mut out = vec![];
-                while let Some((k, _)) = m.next_entry::<String, serde::de::IgnoredAny>()? {
-                    out.push(k);
-                }
-                Ok(Keys(out))
-            }
-        }
-        d.deserialize_map(V)
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct ElemOrder {
-    #[serde(default)]
-    elems: Option<Keys>,
 }
 
 // ------------------------------------------------------------------------------------------------ bit sets
@@ -394,7 +70,7 @@ pub enum Why {
     Size,
     Align,
     Gs,
-    Conf(i64),
+    Conf(ElemId),
 }
 
 #[derive(Clone, Debug)]
@@ -406,7 +82,7 @@ pub struct LogE {
 
 #[derive(Clone, Debug)]
 pub struct Col {
-    pub members: Vec<i64>,
+    pub members: Vec<ElemId>,
     pub mask: Bits,
     pub interf: Bits,
     pub size: i64,
@@ -426,37 +102,42 @@ pub struct Res {
     pub undo: bool,
     pub sort: bool,
     pub bases: Vec<Option<i64>>,
-    pub offs: HashMap<i64, Option<i64>>,
-    pub log: HashMap<i64, LogE>,
+    pub offs: HashMap<ElemId, Option<i64>>,
+    pub log: HashMap<ElemId, LogE>,
     pub nfixed: usize,
     pub joins: i64,
 }
 
 impl Res {
-    pub fn off(&self, i: i64) -> Option<i64> {
+    pub fn off(&self, i: ElemId) -> Option<i64> {
         self.offs.get(&i).cloned().flatten()
     }
     pub fn ncols(&self) -> usize {
         self.perm.len()
     }
+    /// The colour at sorted position k.
+    pub fn col(&self, k: usize) -> &Col {
+        &self.arena[self.perm[k]]
+    }
+    pub fn cols(&self) -> impl Iterator<Item = &Col> {
+        self.perm.iter().map(|&k| &self.arena[k])
+    }
 }
 
 pub struct Model<'a> {
-    pub e: &'a HashMap<i64, Elem>,
-    pub snap: &'a Snap,
-    pub lod: HashMap<i64, Bits>,
+    pub e: &'a IndexMap<ElemId, Elem>,
+    pub f: &'a FnInfo,
+    pub lod: HashMap<ElemId, Bits>,
 }
 
 impl<'a> Model<'a> {
-    pub fn new(elems: &'a HashMap<i64, Elem>, lod: &HashMap<i64, Vec<i64>>, snap: &'a Snap, nall: i64) -> Model<'a> {
+    pub fn new(elems: &'a IndexMap<ElemId, Elem>, lod: &Lod, f: &'a FnInfo, nall: i64) -> Model<'a> {
         let w = ((nall.max(0) as usize) + 63) / 64;
         let mut out = HashMap::new();
         for (i, x) in elems {
             let mut m = Bits::new(w);
             for &b in lod.get(i).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if b >= 0 {
-                    m.set(b);
-                }
+                m.set(b as i64);
             }
             if x.never {
                 for b in 0..nall {
@@ -465,20 +146,20 @@ impl<'a> Model<'a> {
             }
             out.insert(*i, m);
         }
-        Model { e: elems, snap, lod: out }
+        Model { e: elems, f, lod: out }
     }
 
-    fn lodb(&self, i: i64) -> R<&Bits> {
-        self.lod.get(&i).ok_or_else(|| Err::Crash(format!("KeyError: {}", i)))
+    pub fn lodb(&self, i: ElemId) -> R<&Bits> {
+        self.lod.get(&i).ok_or_else(|| Error(format!("no element #{i}")))
     }
-    fn el(&self, i: i64) -> R<&Elem> {
-        self.e.get(&i).ok_or_else(|| Err::Crash(format!("KeyError: {}", i)))
+    fn el(&self, i: ElemId) -> R<&'a Elem> {
+        self.e.get(&i).ok_or_else(|| Error(format!("no element #{i}")))
     }
 
-    fn conflict_member(&self, e: i64, members: &[i64]) -> R<Option<i64>> {
+    fn conflict_member(&self, e: ElemId, members: &[ElemId]) -> R<Option<ElemId>> {
         let le = self.lodb(e)?;
         for &m in members {
-            if le.test(m) || self.lodb(m)?.test(e) {
+            if le.test(m as i64) || self.lodb(m)?.test(e as i64) {
                 return Ok(Some(m));
             }
         }
@@ -489,13 +170,13 @@ impl<'a> Model<'a> {
         let a = if code >= 1 { shl(code) } else { 0 };
         let c = match cap.filter(|&c| c != 0) {
             Some(c) => c,
-            None => self.snap.fint("capdef").filter(|&c| c != 0).unwrap_or(4),
+            None => Some(self.f.rules().capdef).filter(|&c| c != 0).unwrap_or(4),
         };
         if a < c { a } else { c }
     }
 
-    fn cf(&self, e: i64, c: &Col) -> R<Option<i64>> {
-        if c.interf.test(e) || self.lodb(e)?.meets(&c.mask) {
+    fn cf(&self, e: ElemId, c: &Col) -> R<Option<ElemId>> {
+        if c.interf.test(e as i64) || self.lodb(e)?.meets(&c.mask) {
             let m = self.conflict_member(e, &c.members)?;
             return Ok(Some(m.unwrap_or(c.members[0])));
         }
@@ -503,25 +184,25 @@ impl<'a> Model<'a> {
     }
 
     fn tr(&self, n: i64) -> i64 {
-        roundup(n, self.snap.fint("tround").filter(|&x| x != 0).unwrap_or(4))
+        roundup(n, Some(self.f.rules().tround).filter(|&x| x != 0).unwrap_or(4))
     }
 
-    fn single(&self, e: i64) -> R<Bits> {
+    fn single(&self, e: ElemId) -> R<Bits> {
         let mut b = Bits::new(self.lodb(e)?.0.len());
-        b.set(e);
+        b.set(e as i64);
         Ok(b)
     }
 
-    fn elemental(&self, ei: i64, cols: &mut Vec<Col>, npar: usize, mut t: i64, mut tries: Vec<(usize, Why)>,
-                 log: &mut Option<HashMap<i64, LogE>>) -> R<i64> {
+    fn elemental(&self, ei: ElemId, cols: &mut Vec<Col>, npar: usize, mut t: i64, mut tries: Vec<(usize, Why)>,
+                 log: &mut Option<HashMap<ElemId, LogE>>) -> R<i64> {
         let x = self.el(ei)?;
-        let cap = self.snap.fint("cap");
+        let cap = self.f.cap;
         let n = cols.len();
         let mut c = n as i64 - 1;
         while c >= npar as i64 {
             let cu = c as usize;
             if x.size > 2 * cols[cu].size
-                && !(self.snap.ftrue("size_over_80") && x.size > 0x80 && cols[cu].size > 0x80)
+                && !(self.f.rules().size_over_80 && x.size > 0x80 && cols[cu].size > 0x80)
             {
                 tries.push((cu, Why::Size));
                 c -= 1;
@@ -533,11 +214,11 @@ impl<'a> Model<'a> {
                 continue;
             }
             let le = self.lodb(ei)?.clone();
-            let al = self.amin(x.align_or(3)?, cap);
+            let al = self.amin(x.align_or(3), cap);
             let tr = self.tr(x.size);
             let col = &mut cols[cu];
             col.members.push(ei);
-            col.mask.set(ei);
+            col.mask.set(ei as i64);
             col.interf.or(&le);
             col.uses += x.uses;
             if x.size > col.size {
@@ -560,7 +241,7 @@ impl<'a> Model<'a> {
             size: x.size,
             uses: x.uses,
             poff: None,
-            align: self.amin(x.align_or(3)?, cap),
+            align: self.amin(x.align_or(3), cap),
             gs: x.gs,
         });
         if let Some(l) = log {
@@ -699,7 +380,7 @@ impl<'a> Model<'a> {
     fn stdsort_range(&self, arena: &[Col], a: &mut [usize], mut f: usize, mut l: usize, mut ideal: i64, d: bool) -> R<()> {
         while l - f > 32 {
             if ideal <= 0 {
-                return Err(Err::Exit("c2slots: std::sort heap fallback not modelled".into()));
+                return err("c2slots: std::sort heap fallback not modelled");
             }
             let (x, y) = self.stdsort_part(arena, a, f, l, d)?;
             ideal = (ideal >> 1) + (ideal >> 2);
@@ -745,13 +426,13 @@ impl<'a> Model<'a> {
     }
 
     fn allotemp(&self, alloc: i64, mut size: i64, mut align: i64) -> i64 {
-        let cap = self.snap.fint("cap").filter(|&c| c != 0).unwrap_or(4);
+        let cap = self.f.cap_or(4);
         if align != 0 {
             align = align.min(cap);
             size = roundup(size, align);
         }
-        if self.snap.ftrue("v13") {
-            let d = if align != 0 { align } else { self.snap.fint("dalign").filter(|&c| c != 0).unwrap_or(4) };
+        if self.f.v13 {
+            let d = if align != 0 { align } else { self.f.dalign.filter(|&c| c != 0).unwrap_or(4) };
             let mut v = size - alloc;
             if size == 2 {
                 v = if d <= 1 { roundup(v, d) } else { (v + 1) & !1 };
@@ -765,41 +446,42 @@ impl<'a> Model<'a> {
     }
 
     fn member_off(&self, c: &Col, k: usize, nfixed: usize, base: Option<i64>, m: &Elem) -> R<Option<i64>> {
-        let sn = self.snap;
-        if !sn.ftrue("ebp") || sn.ftrue("up") {
+        let f = self.f;
+        if !f.is_ebp() || f.rules().up {
             return Ok(base);
         }
-        let base = base.ok_or_else(|| Err::Crash("unsupported operand type(s): None".into()))?;
-        let al = m.align_or(3)?;
+        let base = base.ok_or_else(|| Error("a colour without a base".into()))?;
+        let al = m.align_or(3);
         let a0 = if al >= 1 { shl(al) } else { 0 };
         let a = if k < nfixed {
             if a0 < 4 { a0 } else { 4 }
         } else {
-            let cap = sn.fint("cap").filter(|&c| c != 0).unwrap_or(4);
+            let cap = f.cap_or(4);
             if a0 < cap { a0 } else { cap }
         };
-        let a = if a == 0 && sn.ftrue("malign_def") { sn.fint("dalign").filter(|&d| d != 0).unwrap_or(4) } else { a };
+        let a = if a == 0 && f.rules().malign_def { f.dalign.filter(|&d| d != 0).unwrap_or(4) } else { a };
         let mut t = m.size - c.size - base;
-        if sn.ftrue("v13") {
+        if f.v13 {
             if m.size == 2 {
                 t = if a <= 1 { roundup(t, a) } else { (t + 1) & !1 };
             } else if m.size != 1 {
                 t = roundup(t, a);
             }
-            return Ok(Some(sn.fint("ebpadj").unwrap_or(0) - t));
+            return Ok(Some(f.ebpadj.unwrap_or(0) - t));
         }
         Ok(Some(-roundup(t, a)))
     }
 
     /// Model.run
-    pub fn run(&self, order: &[i64], record: bool) -> R<Res> {
-        let sn = self.snap;
+    pub fn run(&self, order: &[ElemId], record: bool) -> R<Res> {
+        let sn = self.f;
+        let rules = sn.rules();
         let mut params = vec![];
         let mut locs = vec![];
         for &i in order {
             if self.el(i)?.param { params.push(i) } else { locs.push(i) }
         }
-        let mut log: Option<HashMap<i64, LogE>> = if record { Some(HashMap::new()) } else { None };
+        let mut log: Option<HashMap<ElemId, LogE>> = if record { Some(HashMap::new()) } else { None };
         let mut cols: Vec<Col> = vec![];
         for &p in &params {
             let x = self.el(p)?;
@@ -815,25 +497,22 @@ impl<'a> Model<'a> {
             });
         }
         let mut npar = params.len();
-        let npc = match sn.fget("npc") {
-            Some(v) if !v.is_null() => int(Some(v)).unwrap_or(0),
-            _ => npar as i64,
-        };
+        let npc = sn.npc.unwrap_or(npar as i64);
         let (mut t, mut joins) = (0i64, 0i64);
-        let gsfunc = sn.ftrue("gs") || sn.ftrue("gscopies");
-        let (palign, v13, gs) = (sn.ftrue("palign"), sn.ftrue("v13"), sn.ftrue("gs"));
+        let gsfunc = sn.is_gs() || sn.is_gscopies();
+        let (palign, v13, gs) = (rules.palign, sn.v13, sn.is_gs());
         for &ei in &locs {
             let x = self.el(ei)?;
             let mut tries = vec![];
             let mut done = false;
             for c in 0..npc.max(0) as usize {
-                let col = cols.get(c).ok_or_else(|| Err::Crash("IndexError: list index out of range".into()))?;
+                let col = cols.get(c).ok_or_else(|| Error("more parameter colours than parameters".into()))?;
                 if x.size > col.size {
                     tries.push((c, Why::Size));
                     continue;
                 }
                 if palign {
-                    let al = x.align_or(1)?;
+                    let al = x.align_or(1);
                     let a = if al >= 1 { shl(al) } else { 1 };
                     match col.poff {
                         None => {
@@ -842,7 +521,7 @@ impl<'a> Model<'a> {
                         }
                         Some(p) => {
                             if a == 0 {
-                                return crash("integer division or modulo by zero");
+                                return err("an alignment of 0");
                             }
                             if (p - 8).abs().rem_euclid(a) != 0 {
                                 tries.push((c, Why::Align));
@@ -852,7 +531,7 @@ impl<'a> Model<'a> {
                     }
                 }
                 if v13 {
-                    let fl7 = x.fl7.ok_or_else(|| Err::Crash("fl7 is None".into()))?;
+                    let fl7 = x.fl7.unwrap_or(0);
                     if gs && (fl7 & 0x20 != 0 || (x.size > 4 && x.ty != Some(0x4008))) {
                         tries.push((c, Why::Gs));
                         continue;
@@ -868,7 +547,7 @@ impl<'a> Model<'a> {
                 let le = self.lodb(ei)?.clone();
                 let col = &mut cols[c];
                 col.members.push(ei);
-                col.mask.set(ei);
+                col.mask.set(ei as i64);
                 col.interf.or(&le);
                 col.uses += x.uses;
                 joins += 1;
@@ -883,11 +562,7 @@ impl<'a> Model<'a> {
             }
         }
         let mut undo = false;
-        let undo_rule = match sn.fget("undo") {
-            None => true,
-            v => truthy(v),
-        };
-        if undo_rule && !sn.ftrue("ebp") && joins > 0 && t >= 0x70 {
+        if rules.undo && !sn.is_ebp() && joins > 0 && t >= 0x70 {
             undo = true;
             cols.clear();
             npar = 0;
@@ -900,18 +575,18 @@ impl<'a> Model<'a> {
             }
         }
         let nfixed = npar;
-        let sort = t > 0x80 || gs || (sn.ftrue("gscopies") && !v13);
+        let sort = t > 0x80 || gs || (sn.is_gscopies() && !v13);
         let mut perm: Vec<usize> = (0..cols.len()).collect();
         if sort {
-            if sn.fget("sort").and_then(|v| v.as_str()) == Some("stdsort") {
-                self.stdsort(&cols, &mut perm, nfixed, sn.ftrue("ebp"))?;
+            if rules.sort == SortKind::Stdsort {
+                self.stdsort(&cols, &mut perm, nfixed, sn.is_ebp())?;
             } else {
-                self.qsort(&cols, &mut perm, nfixed as i64, cols.len() as i64 - 1, sn.ftrue("ebp"))?;
+                self.qsort(&cols, &mut perm, nfixed as i64, cols.len() as i64 - 1, sn.is_ebp())?;
             }
         }
-        let mut offs: HashMap<i64, Option<i64>> = HashMap::new();
-        let mut alloc = sn.fint("alloc").unwrap_or(0);
-        let (ebp, up) = (sn.ftrue("ebp"), sn.ftrue("up"));
+        let mut offs: HashMap<ElemId, Option<i64>> = HashMap::new();
+        let mut alloc = sn.alloc.unwrap_or(0);
+        let (ebp, up) = (sn.is_ebp(), rules.up);
         let n = cols.len();
         let idxs: Vec<usize> = if ebp || up { (0..n).collect() } else { (0..n).rev().collect() };
         let mut bases = vec![None; n];
@@ -929,7 +604,7 @@ impl<'a> Model<'a> {
                 base = Some(alloc);
             }
             bases[k] = if ebp && v13 {
-                base.map(|b| b + sn.fint("ebpadj").unwrap_or(0))
+                base.map(|b| b + sn.ebpadj.unwrap_or(0))
             } else {
                 base
             };
@@ -949,254 +624,186 @@ impl<'a> Model<'a> {
     }
 }
 
-/// c2slots.model_of(s).run(base_order(s), record=True)
-pub fn base_run(s: &Snap) -> R<Res> {
-    let n = s.max_elem().max(s.nstack.unwrap_or(0)) + 1;
-    let nall = n.max(s.nstack.unwrap_or(0));
-    Model::new(&s.elems, &s.lod, s, nall).run(&s.base_order(), true)
+/// LiveOnDef per element.
+pub type Lod = IndexMap<ElemId, Vec<ElemId>>;
+
+pub fn lod_of(elems: &IndexMap<ElemId, Elem>) -> Lod {
+    elems.iter().map(|(i, x)| (*i, x.lod.clone().unwrap_or_default())).collect()
 }
 
-/// The edited inputs (apply_edits): elements, LiveOnDef lists, visiting order, and the listing names `add:` gives.
-pub struct Edited {
-    pub elems: HashMap<i64, Elem>,
-    pub lod: HashMap<i64, Vec<i64>>,
-    pub order: Vec<i64>,
-    pub added: Vec<(i64, String)>,
+fn nall(elems: &IndexMap<ElemId, Elem>, nstack: Option<i64>) -> i64 {
+    (elems.keys().max().map_or(-1, |m| *m as i64) + 1).max(nstack.unwrap_or(0))
 }
 
-fn slot_for(order: &[i64], elems: &HashMap<i64, Elem>, i: i64, front: bool) -> usize {
-    let x = &elems[&i];
-    let kx = (x.size, -x.uses);
-    for (k, j) in order.iter().enumerate() {
-        let y = &elems[j];
-        let ky = (y.size, -y.uses);
-        if ky > kx || (front && ky == kx) {
-            return k;
+/// The snapshot's own model.
+pub fn model_of<'a>(s: &'a Snapshot) -> Model<'a> {
+    Model::new(&s.elems, &lod_of(&s.elems), &s.f, nall(&s.elems, s.nstack))
+}
+
+/// The model of the snapshot as it is, with the tries logged.
+pub fn base_run(s: &Snapshot) -> R<Res> {
+    model_of(s).run(&s.base_order(), true)
+}
+
+/// One what-if edit (usage: `uses:NAME=N[^]`, `size:`, `pos:NAME=P`, `conf+:A,B`, `conf-:A,B`,
+/// `add:NAME,SIZE,USES[,POS][,conf=A;B]`), with its names resolved.
+#[derive(Clone, Debug)]
+pub enum Edit {
+    Uses { i: ElemId, n: i64, front: bool },
+    Size { i: ElemId, n: i64, front: bool },
+    Pos { i: ElemId, at: i64 },
+    Conf { add: bool, a: ElemId, b: ElemId },
+    Add { name: String, size: i64, uses: i64, pos: Option<i64>, conf: Vec<ElemId> },
+}
+
+impl Edit {
+    pub fn parse(s: &Snapshot, ed: &str) -> R<Edit> {
+        let (kind, arg) = ed.split_once(':').unwrap_or((ed, ""));
+        let short = || err(format!("edit '{ed}': too few parts"));
+        match kind {
+            "uses" | "size" => {
+                let (nm, val) = arg.split_once('=').unwrap_or((arg, ""));
+                let front = val.ends_with('^');
+                let i = s.resolve(nm)?;
+                let n = py_int(val.trim_end_matches('^'))?;
+                Ok(if kind == "uses" { Edit::Uses { i, n, front } } else { Edit::Size { i, n, front } })
+            }
+            "pos" => {
+                let (nm, val) = arg.split_once('=').unwrap_or((arg, ""));
+                Ok(Edit::Pos { i: s.resolve(nm)?, at: py_int(val)? })
+            }
+            "conf+" | "conf-" => {
+                let parts: Vec<&str> = arg.split(',').collect();
+                let [a, b] = parts[..] else { return err(format!("edit '{ed}': want two names, A,B")) };
+                Ok(Edit::Conf { add: kind == "conf+", a: s.resolve(a)?, b: s.resolve(b)? })
+            }
+            "add" => {
+                let parts: Vec<&str> = arg.split(',').collect();
+                if parts.len() < 3 {
+                    return short();
+                }
+                let (mut pos, mut conf) = (None, vec![]);
+                for p in &parts[3..] {
+                    if let Some(c) = p.strip_prefix("conf=") {
+                        conf = c.split(';').filter(|q| !q.is_empty()).map(|q| s.resolve(q)).collect::<R<_>>()?;
+                    } else {
+                        pos = Some(py_int(p)?);
+                    }
+                }
+                Ok(Edit::Add { name: parts[0].to_string(), size: py_int(parts[1])?, uses: py_int(parts[2])?, pos, conf })
+            }
+            _ => err(format!("unknown edit '{ed}' (uses: size: pos: conf+: conf-: add:)")),
         }
     }
-    order.len()
 }
 
-fn py_insert(v: &mut Vec<i64>, k: i64, x: i64) {
+/// The edited inputs: elements, LiveOnDef lists, visiting order, and the elements `add:` made.
+pub struct Edited {
+    pub elems: IndexMap<ElemId, Elem>,
+    pub lod: Lod,
+    pub order: Vec<ElemId>,
+    pub added: Vec<(ElemId, String)>,
+}
+
+/// Where AddStackElement's order puts i: size ascending, uses descending; among equals at the end (or front).
+fn slot_for(order: &[ElemId], elems: &IndexMap<ElemId, Elem>, i: ElemId, front: bool) -> usize {
+    let x = &elems[&i];
+    let kx = (x.size, -x.uses);
+    order.iter().position(|j| {
+        let y = &elems[j];
+        let ky = (y.size, -y.uses);
+        ky > kx || (front && ky == kx)
+    }).unwrap_or(order.len())
+}
+
+/// Python's list.insert.
+fn insert_at(v: &mut Vec<ElemId>, k: i64, x: ElemId) {
     let n = v.len() as i64;
     let k = if k < 0 { (k + n).max(0) } else { k.min(n) };
     v.insert(k as usize, x);
 }
 
-fn lod_mut(lod: &mut HashMap<i64, Vec<i64>>, a: i64) -> R<&mut Vec<i64>> {
-    lod.get_mut(&a).ok_or_else(|| Err::Crash(format!("KeyError: {}", a)))
-}
-
-fn set_add(v: &mut Vec<i64>, b: i64) {
+fn set_add(v: &mut Vec<ElemId>, b: ElemId) {
     if !v.contains(&b) {
         v.push(b);
     }
 }
 
-/// c2slots.apply_edits
-pub fn apply_edits(s: &Snap, edits: &[String]) -> R<Edited> {
-    let mut elems = s.elems.clone();
-    let mut lod = s.lod.clone();
-    let mut order = s.base_order();
-    let mut added = vec![];
-    for ed in edits {
-        let (kind, arg) = match ed.find(':') {
-            Some(k) => (&ed[..k], &ed[k + 1..]),
-            None => (ed.as_str(), ""),
-        };
-        match kind {
-            "uses" | "size" => {
-                let (nm, val) = match arg.find('=') {
-                    Some(k) => (&arg[..k], &arg[k + 1..]),
-                    None => (arg, ""),
-                };
-                let front = val.ends_with('^');
-                let i = s.resolve(nm)?;
-                let v = py_int(val.trim_end_matches('^'))?;
-                let e = elems.get_mut(&i).ok_or_else(|| Err::Crash(format!("KeyError: {}", i)))?;
-                if kind == "uses" { e.uses = v } else { e.size = v }
-                let p = order.iter().position(|&j| j == i).ok_or_else(|| Err::Crash("ValueError: remove".into()))?;
-                order.remove(p);
-                let k = slot_for(&order, &elems, i, front);
-                order.insert(k, i);
+pub fn apply_edits(s: &Snapshot, edits: &[String]) -> R<Edited> {
+    let mut e = Edited { elems: s.elems.clone(), lod: lod_of(&s.elems), order: s.base_order(), added: vec![] };
+    for text in edits {
+        match Edit::parse(s, text)? {
+            Edit::Uses { i, n, front } => resort(&mut e, i, front, |x| x.uses = n)?,
+            Edit::Size { i, n, front } => resort(&mut e, i, front, |x| x.size = n)?,
+            Edit::Pos { i, at } => {
+                take(&mut e.order, i)?;
+                insert_at(&mut e.order, at, i);
             }
-            "pos" => {
-                let (nm, val) = match arg.find('=') {
-                    Some(k) => (&arg[..k], &arg[k + 1..]),
-                    None => (arg, ""),
-                };
-                let i = s.resolve(nm)?;
-                let p = order.iter().position(|&j| j == i).ok_or_else(|| Err::Crash("ValueError: remove".into()))?;
-                order.remove(p);
-                let k = py_int(val)?;
-                py_insert(&mut order, k, i);
-            }
-            "conf+" | "conf-" => {
-                let parts: Vec<&str> = arg.split(',').collect();
-                let mut r = vec![];
-                for p in &parts {
-                    r.push(s.resolve(p)?);
-                    if r.len() > 2 {
-                        return crash("ValueError: too many values to unpack");
-                    }
-                }
-                if r.len() != 2 {
-                    return crash("ValueError: not enough values to unpack");
-                }
-                let (a, b) = (r[0], r[1]);
-                if kind == "conf+" {
-                    set_add(lod_mut(&mut lod, a)?, b);
-                    set_add(lod_mut(&mut lod, b)?, a);
-                } else {
-                    lod_mut(&mut lod, a)?.retain(|&x| x != b);
-                    lod_mut(&mut lod, b)?.retain(|&x| x != a);
-                }
-            }
-            "add" => {
-                let parts: Vec<&str> = arg.split(',').collect();
-                if parts.len() < 3 {
-                    return crash("IndexError: list index out of range");
-                }
-                let nm = parts[0].to_string();
-                let size = py_int(parts[1])?;
-                let uses = py_int(parts[2])?;
-                let mut pos = None;
-                let mut confs = vec![];
-                for p in &parts[3..] {
-                    if let Some(c) = p.strip_prefix("conf=") {
-                        confs.clear();
-                        for q in c.split(';').filter(|q| !q.is_empty()) {
-                            confs.push(s.resolve(q)?);
-                        }
+            Edit::Conf { add, a, b } => {
+                for (x, y) in [(a, b), (b, a)] {
+                    let l = e.lod.get_mut(&x).ok_or_else(|| Error(format!("no element #{x}")))?;
+                    if add {
+                        set_add(l, y);
                     } else {
-                        pos = Some(py_int(p)?);
-                    }
-                }
-                let i = elems.keys().cloned().max().ok_or_else(|| Err::Crash("ValueError: max() arg is an empty sequence".into()))? + 1;
-                elems.insert(i, Elem {
-                    size,
-                    uses,
-                    param: false,
-                    never: false,
-                    align: Some(Some(if size >= 4 { 3 } else if size == 1 { 1 } else { 2 })),
-                    ssize: None,
-                    poff: None,
-                    gs: 0,
-                    fl7: Some(0),
-                    ty: None,
-                    name: Some(nm.clone()),
-                    key: "None".into(),
-                });
-                let mut l = vec![];
-                for &c in &confs {
-                    set_add(&mut l, c);
-                }
-                lod.insert(i, l);
-                for &c in &confs {
-                    set_add(lod_mut(&mut lod, c)?, i);
-                }
-                added.push((i, nm));
-                match pos {
-                    Some(p) => py_insert(&mut order, p, i),
-                    None => {
-                        let k = slot_for(&order, &elems, i, false);
-                        order.insert(k, i);
+                        l.retain(|&z| z != y);
                     }
                 }
             }
-            _ => return Err(Err::Exit(format!("unknown edit {} (uses: size: pos: conf+: conf-: add:)", py_repr(ed)))),
+            Edit::Add { name, size, uses, pos, conf } => {
+                let i = e.elems.keys().max().map_or(0, |m| m + 1);
+                let align = Some(if size >= 4 { 3 } else if size == 1 { 1 } else { 2 });
+                e.elems.insert(i, Elem { idx: i, size, uses, name: Some(name.clone()), align, fl7: Some(0), ..Default::default() });
+                let mut l = vec![];
+                conf.iter().for_each(|&c| set_add(&mut l, c));
+                e.lod.insert(i, l);
+                for &c in &conf {
+                    set_add(e.lod.get_mut(&c).ok_or_else(|| Error(format!("no element #{c}")))?, i);
+                }
+                e.added.push((i, name));
+                match pos {
+                    Some(p) => insert_at(&mut e.order, p, i),
+                    None => {
+                        let k = slot_for(&e.order, &e.elems, i, false);
+                        e.order.insert(k, i);
+                    }
+                }
+            }
         }
     }
-    Ok(Edited { elems, lod, order, added })
+    Ok(e)
 }
 
-/// c2slots.run_edits -> (result, edited elements)
-pub fn run_edits(s: &Snap, edits: &[String]) -> R<(Res, Edited)> {
+fn take(order: &mut Vec<ElemId>, i: ElemId) -> R<()> {
+    let p = order.iter().position(|&j| j == i).ok_or_else(|| Error(format!("no element #{i}")))?;
+    order.remove(p);
+    Ok(())
+}
+
+/// Change an element's size or uses and move it to its new run in the visiting order.
+fn resort(e: &mut Edited, i: ElemId, front: bool, change: impl FnOnce(&mut Elem)) -> R<()> {
+    change(e.elems.get_mut(&i).ok_or_else(|| Error(format!("no element #{i}")))?);
+    take(&mut e.order, i)?;
+    let k = slot_for(&e.order, &e.elems, i, front);
+    e.order.insert(k, i);
+    Ok(())
+}
+
+/// The model on the edited inputs, and those.
+pub fn run_edits(s: &Snapshot, edits: &[String]) -> R<(Res, Edited)> {
     let ed = apply_edits(s, edits)?;
-    let mx = ed.elems.keys().cloned().max().unwrap_or(-1);
-    let nall = (mx + 1).max(s.nstack.unwrap_or(0));
-    let res = Model::new(&ed.elems, &ed.lod, s, nall).run(&ed.order, true)?;
+    let res = Model::new(&ed.elems, &ed.lod, &s.f, nall(&ed.elems, s.nstack)).run(&ed.order, true)?;
     Ok((res, ed))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn size_over_80_rule_merges_only_when_enabled() {
-        let mk = |so80: bool| {
-            let v = json!({
-                "fn": { "size_over_80": so80, "up": true, "tround": 8, "cap": 16, "undo": false, "ebp": false },
-                "elems": {
-                    "0": { "idx": 0, "size": 0x90, "uses": 1, "param": false, "align": 3 },
-                    "1": { "idx": 1, "size": 0x200, "uses": 1, "param": false, "align": 3 }
-                },
-                "lod": { "0": [], "1": [] },
-                "order": [0, 1],
-                "listing": {}
-            });
-            Snap::from_value(&v)
-        };
-        let r_off = base_run(&mk(false)).unwrap();
-        let r_on = base_run(&mk(true)).unwrap();
-        assert_eq!(r_off.ncols(), 2);
-        assert_eq!(r_on.ncols(), 1);
+/// The snapshot with the listing names of the elements `add:` made (what a report names them by).
+pub fn with_added(s: &Snapshot, ed: &Edited) -> Snapshot {
+    let mut s2 = s.clone();
+    for (i, nm) in &ed.added {
+        s2.listing.insert(*i, Listed { lname: nm.clone(), lsize: ed.elems.get(i).map(|e| e.size), ..Default::default() });
     }
-
-    #[test]
-    fn stdsort_differs_from_qsort_and_preserves_ties_below_32() {
-        // 1) <= 32 colours: insertion sort is stable on equal keys, whereas qsort swaps around mid pivot
-        let mk_small = |sort_kind: &str| {
-            let mut elems = serde_json::Map::new();
-            let mut order = Vec::new();
-            for i in 0..8i64 {
-                let uses = if i == 4 { 9 } else { 1 };
-                let conf: Vec<i64> = (0..8i64).filter(|&j| j != i).collect();
-                elems.insert(i.to_string(), json!({ "idx": i, "size": 4, "uses": uses, "param": false, "align": 3, "lod": conf }));
-                order.push(i);
-            }
-            let v = json!({
-                "fn": { "sort": sort_kind, "up": true, "tround": 8, "cap": 16, "undo": false, "ebp": false, "gs": true },
-                "elems": elems,
-                "_order": order,
-                "listing": {}
-            });
-            Snap::from_value(&v)
-        };
-        let r_q = base_run(&mk_small("qsort")).unwrap();
-        let r_s = base_run(&mk_small("stdsort")).unwrap();
-        assert_eq!(r_s.perm, vec![4, 0, 1, 2, 3, 5, 6, 7]);
-        assert_ne!(r_q.perm, r_s.perm);
-
-        // 2) > 40 colours: ninther three-way partition sorts descending by key and differs from qsort on ties
-        let mk_big = |sort_kind: &str| {
-            let n = 45i64;
-            let mut elems = serde_json::Map::new();
-            let mut order = Vec::new();
-            for i in 0..n {
-                let uses = (i * 7) % 11 + 1;
-                let conf: Vec<i64> = (0..n).filter(|&j| j != i).collect();
-                elems.insert(i.to_string(), json!({ "idx": i, "size": 4, "uses": uses, "param": false, "align": 3, "lod": conf }));
-                order.push(i);
-            }
-            let v = json!({
-                "fn": { "sort": sort_kind, "up": true, "tround": 8, "cap": 16, "undo": false, "ebp": false, "gs": true },
-                "elems": elems,
-                "_order": order,
-                "listing": {}
-            });
-            Snap::from_value(&v)
-        };
-        let b_q = base_run(&mk_big("qsort")).unwrap();
-        let b_s = base_run(&mk_big("stdsort")).unwrap();
-        assert_eq!(b_s.perm.len(), 45);
-        for w in b_s.perm.windows(2) {
-            let kp = 1000 * b_s.arena[w[0]].uses / b_s.arena[w[0]].size;
-            let kx = 1000 * b_s.arena[w[1]].uses / b_s.arena[w[1]].size;
-            assert!(kp >= kx);
-        }
-        assert_ne!(b_q.perm, b_s.perm);
-    }
+    s2
 }
+
+#[cfg(test)]
+#[path = "model_tests.rs"]
+mod tests;

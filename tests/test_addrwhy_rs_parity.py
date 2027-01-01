@@ -60,13 +60,6 @@ class AddrwhyAndRsParityTests(unittest.TestCase):
             self.assertFalse(any("ncol_x86" in p for p in exps))
             self.assertFalse(any("\\" in p for p in exps))
 
-        with mock.patch.object(shutil, "which", return_value=None), \
-                mock.patch.object(sys, "argv", ["slots_rs_diff.py"]):
-            slots_mod = _load_module("slots_rs_diff_test", ROOT / "tests" / "slots_rs_diff.py")
-            snaps = slots_mod.snapshots_on_disk()
-            self.assertGreater(len(snaps), 0)
-            self.assertTrue(all(os.path.isfile(s["snap"]) for s in snaps))
-
 
 if __name__ == "__main__":
     unittest.main()

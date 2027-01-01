@@ -1729,8 +1729,8 @@ uv run tools/c2slots.py what SNAP.json 'uses:_i$=3' 'conf+:_a,_b'
 docs/c2/slots.md section 2) record each element (size, uses, alignment, GS level, its LiveOnDef set as up to 12
 bit-vector nodes), every colour it tried, where it went, the sort and every offset. The report lists the colours in
 final order (creation number, offset, size, summed uses, key 1000*uses/size, members with the listing's reference
-count and first source line) and the elements in visiting order with each refusal (`size`, `gs`, `conf X`). A Python
-model (`c2slots.Model`) replays the packing from the recorded elements and conflicts and must reproduce the trace
+count and first source line) and the elements in visiting order with each refusal (`size`, `gs`, `conf X`). A
+model (crates/slots) replays the packing from the recorded elements and conflicts and must reproduce the trace
 exactly (`model:` line); LiveOnDef sets cut at 12 nodes are completed from the trace's own refusals. `--what` edits
 (uses, size, visiting position, conflicts, a new element) print every element that moves; `--orig` aligns our
 listing with the original's frame operands (push depth removed) and prints both offsets per element; `--search`

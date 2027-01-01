@@ -3,8 +3,8 @@
 //!   c2scope rasim ARGS..      the register-allocation simulator (also built as `rasim`; tools/c2rs/crates/rasim)
 //!   c2scope symkeys ARGS..    symbol keys from a `symkeys.py export` file: keys, whatif [--batch], levers, compare
 //!                             (the same arguments and output as tools/symkeys.py with --from; docs/c2/symkeys.md 12)
-//!   c2scope slots what|search|wantsearch ..   the stack-slot packer of tools/c2slots.py (what-if, the search loops of
-//!                             c2slots.py search and slotwant.py; tools/c2rs/crates/slots)
+//!   c2scope slots ..           tools/c2slots.py (`c2trace.py slots`): the stack-slot packer, what-if, the original's
+//!                             slots; c2scope slotwant ..: tools/slotwant.py (crates/slots)
 //!   c2scope trace regs|scratch|regmap LOG ..   the register reports of c2trace.py from a kept trace log (crates/trace)
 //!   c2scope trace il|merges|loopheads LOG ..   the reports of c2trace.py's commands of these names on a kept trace log
 //!   c2scope ncolsim prio|replay|sim|ilin EXPORT.json..   the NColor model of tools/ncolsim.py (crates/ncolsim)
@@ -38,7 +38,8 @@ fn main() {
         "metrics" => std::process::exit(metrics::run(args)),
         "trace" => std::process::exit(trace::run(args)),
         "ncolsim" => std::process::exit(ncolsim::run(args)),
-        "slots" => std::process::exit(slots::run(args)),
+        "slots" => std::process::exit(slots::cli::slots(args)),
+        "slotwant" => std::process::exit(slots::cli::slotwant(args)),
         "sched" => std::process::exit(sched::run(args)),
         "inlinefind" => std::process::exit(inlinefind::cli::run(args, neartriage::apart)),
         "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),

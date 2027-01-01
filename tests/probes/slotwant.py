@@ -1,60 +1,22 @@
 # slotwant.py (docs/c2/slotwant.md): the frame-colouring inverse. Run by run_tests.py's probe_modules() in its namespace
 # (check, orig_from_listing, HERE, VERBOSE). Offline: the source model and the levers' text on fixtures; compiled:
 # our own compile of a variant is "the original" and the tool must name the edit that undoes the perturbation.
-import os, re, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile
 
 
 def slotwant_offline_tests():
-    sys.path.insert(0, os.path.join(HERE, "tools"))
-    import slotwant as SW
-    D = os.path.join(HERE, "tests", "data", "slotwant")
-    src = SW.Source(os.path.join(D, "scope.cpp"))
-    body = src.body(5)
-    sts = [src.text[a:b].strip().split("\n")[0] for a, b in src.statements(*body)]
-    check("slotwant source: the body's statements (an if with its block is one)",
-          sts, ["char a[64];", "ext(a);", "g = a[0];", "if (n) {", "g += n;"])
-    da, db = SW.find_decl(src, body, "a", 8), SW.find_decl(src, body, "b", 12)
-    check("slotwant source: declarations found by name and line (type, dims, initializer)",
-          (da.type, da.dims, da.init, db.type, src.line_of(db.st)), ("char", "[64]", False, "char", 11))
-    n = SW.lever_narrow(src, da)
-    out = n.apply(src.text).split("\n")
-    check("slotwant lever narrow: `{` on the declaration's line, `}` after the last use; no line moves",
-          (out[6].strip(), out[8].strip(), len(out) == len(src.text.split("\n"))),
-          ("{ char a[64];", "g = a[0]; }", True))
-    w = SW.lever_widen(src, body, db)
-    out = w.apply(src.text).split("\n")
-    check("slotwant lever widen: the block's declaration moved to the function body's first line",
-          (out[5].strip(), out[10].strip()), ("{ char b[64];", ""))
-    sh = SW.lever_share(src, body, da, db)
-    out = sh.apply(src.text)
-    check("slotwant lever share: b's declaration gone, its uses renamed to a (a already in the enclosing block)",
-          (out.count("char b[64]"), "ext(a);\n        g += a[1];" in out, out.split("\n")[6].strip()),
-          (0, True, "char a[64];"))
-    src3 = SW.Source(os.path.join(D, "samename.cpp"))
-    b3 = src3.body(5)
-    d1, d2 = SW.find_decl(src3, b3, "q", 9), SW.find_decl(src3, b3, "q", 12)
-    out = SW.lever_share(src3, b3, d1, d2).apply(src3.text)
-    check("slotwant lever share: the enclosing block already declares that name and type: it is reused, no second "
-          "declaration is written (C2086)", (src3.line_of(d1.st), src3.line_of(d2.st), out.count("char q[16];"),
-                                             out.split("\n")[5].strip()), (8, 11, 1, "char q[16];"))
-    import c2slots as CS
-    sy = lambda off: dict(off=off, size=16, refs=1, line=1)
-    got = CS.attach_listing(dict(cols=[dict(c=0, members=[(1, -140), (2, -140), (3, -112)])], params=[], elems={
-        1: dict(name="_q", key=5, tnum=300), 2: dict(name="_q", key=6, tnum=100), 3: dict(name="_q", key=7, tnum=200)}),
-        {"_q$100": sy(-140), "_q$200": sy(-112), "_q$300": sy(-140)})
-    check("c2slots: several locals of one name are paired with the listing's names by number (the element's tnum), "
-          "not by order", {i: L["lname"] for i, L in got.items()}, {1: "_q$300", 2: "_q$100", 3: "_q$200"})
-    fs = dict(elems={i: dict(size=4, param=False) for i in (1, 2, 3, 4)})
-    fo = {1: (20, 3, 3), 2: (20, 2, 2), 3: (16, 2, 2), 4: (16, 2, 2)}
-    check("slotwant: no 8-byte element paired differently: the 4-byte ones' pairs are derived instead (min size 1)",
-          SW.derive_auto(fs, dict(offs={1: 16, 2: 24, 3: 24, 4: 16}), fo, 8),
-          ([("with", 1, 2, 4), ("apart", 1, 4, 4), ("apart", 2, 3, 4), ("with", 3, 4, 4)], 1))
-    src2 = SW.Source(os.path.join(D, "size.cpp"))
-    b2 = src2.body(9)
-    dh = SW.find_decl(src2, b2, "h", 13)
-    z = SW.lever_size(src2, dh, 64, 256)
-    check("slotwant lever size: an array's dimension from the element's byte size", (z.name, z.what),
-          ("size:h@L12=64", "`h[256]` -> `h[64]`"))
+    """The source model, the levers' text on tests/data/slotwant, element naming, the derived wants and the packer
+    model: the unit tests of crates/slots."""
+    if not shutil.which("cargo"):
+        skip("slots: the crate's unit tests", "cargo not on PATH")
+        return
+    r = subprocess.run(["cargo", "test", "--release", "--manifest-path", os.path.join(HERE, "tools", "c2rs", "Cargo.toml"),
+                        "-p", "slots"], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^test result: (\w+)\. (\d+) passed; (\d+) failed", r.stdout, re.M)
+    if VERBOSE or not m or r.returncode:
+        print(r.stdout[-3000:], r.stderr[-3000:])
+    check("slots: the crate's unit tests (source model and levers, listing names, derived wants, packer rules)",
+          (r.returncode, m.group(1), int(m.group(2)) >= 10, m.group(3)) if m else None, (0, "ok", True, "0"))
 
 
 slotwant_offline_tests()

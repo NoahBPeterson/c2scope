@@ -324,14 +324,6 @@ class Msvc1916And1929Tests(unittest.TestCase):
                     self.assertNotIn("Traceback", combined)
                     self.assertIn(needle, combined)
 
-    def test_c2slots_1938_sbv_and_frame(self):
-        import c2slots
-        # 19.38 SparseBitVectorBase nodes are {+0 next, +4 base, +8 lo, +0xc hi}
-        bits, trunc = c2slots.lod_bits([[0x1000, 0, 0x5, 0x1], [0, 64, 0x2, 0]],
-                                       {"bits": 64, "next": 0, "words": 4})
-        self.assertEqual(bits, {0, 2, 32, 65})
-        self.assertFalse(trunc)
-
     def test_c2merges_1938_build_entry(self):
         import c2merges
         b = c2merges.BUILDS.get("19.38.33145-x64")
@@ -3675,43 +3667,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
 
     def test_r10c_c2slots_1929_table_rules(self):
         import c2slots
-        # 1. lod_bits next=0 node layout ([next, base, lo, hi]) vs 17.00 next=12 ([base, lo, hi, next])
-        bits_1929, tr_1929 = c2slots.lod_bits([[0, 64, 0b101, 0b10]], {"bits": 64, "next": 0, "words": 4})
-        self.assertEqual(bits_1929, {64, 66, 97})
-        self.assertFalse(tr_1929)
-        bits_1700, tr_1700 = c2slots.lod_bits([[64, 0b101, 0b10, 0]], {"bits": 64, "next": 12, "words": 4})
-        self.assertEqual(bits_1700, {64, 66, 97})
-        self.assertFalse(tr_1700)
-
-        # 2. size_over_80 skips the 2x limit only when BOTH element and colour are > 0x80
-        elems = {
-            0: {"idx": 0, "size": 64, "uses": 10, "param": False, "never": False, "align": 4, "gs": 0, "lod": [2, 3]},
-            1: {"idx": 1, "size": 200, "uses": 5, "param": False, "never": False, "align": 4, "gs": 0, "lod": [2, 3]},
-            2: {"idx": 2, "size": 200, "uses": 10, "param": False, "never": False, "align": 4, "gs": 0, "lod": [0, 1]},
-            3: {"idx": 3, "size": 500, "uses": 5, "param": False, "never": False, "align": 4, "gs": 0, "lod": [0, 1]},
-        }
-        base_fn = {"npc": 0, "ebp": False, "nparams": 0, "gs": 0, "gscopies": 0, "alloc": 0, "cap": 16,
-                   "tround": 16, "undo": False, "up": True, "palign": True}
-        m_new = c2slots.Model(elems, {i: elems[i]["lod"] for i in elems}, dict(base_fn, size_over_80=True), 4).run([0, 1, 2, 3])
-        m_old = c2slots.Model(elems, {i: elems[i]["lod"] for i in elems}, dict(base_fn, size_over_80=False), 4).run([0, 1, 2, 3])
-        self.assertEqual(len(m_new["cols"]), 3)  # (200+500) share; (64+200) does not
-        self.assertEqual(len(m_old["cols"]), 4)  # old rule also splits 500 from 200
-
-        # 3. stdsort vs qsort produces exact MSVC std::sort ordering for > 32 colours
-        big_elems = {
-            i: {"idx": i, "size": 16, "uses": (i % 7) + 1, "param": False, "never": False,
-                "align": 4, "gs": 0, "lod": [j for j in range(40) if j != i]}
-            for i in range(40)
-        }
-        r_std = c2slots.Model(big_elems, {i: big_elems[i]["lod"] for i in big_elems},
-                              dict(base_fn, sort="stdsort"), 40).run(list(range(40)))
-        r_qs = c2slots.Model(big_elems, {i: big_elems[i]["lod"] for i in big_elems},
-                             dict(base_fn, sort="qsort"), 40).run(list(range(40)))
-        # Both must be non-increasing by 1000*uses//size, while tie order differs between std::sort and qsort
-        keys_std = [1000 * c["uses"] // c["size"] for c in r_std["cols"]]
-        self.assertEqual(keys_std, sorted(keys_std, reverse=True))
-        self.assertNotEqual([c["created"] for c in r_std["cols"]], [c["created"] for c in r_qs["cols"]])
-
+        # lod_bits' node layouts, size_over_80 and std::sort are Rust tests of crates/slots (model_tests.rs)
         # 4. build_info exposes 19.29 regsym_stride and alloca_bits
         with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
             info = c2slots.build_info()

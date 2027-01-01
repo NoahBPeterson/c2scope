@@ -9,6 +9,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 use std::collections::HashMap;
 
+/// slots(root, request) -> str: one question of tools/c2slots.py or tools/slotwant.py (crates/slots api.rs), JSON in and
+/// out. The GIL is released while it runs.
+#[pyfunction]
+#[pyo3(name = "slots")]
+fn slots_call(py: Python<'_>, root: &str, request: &str) -> String {
+    py.allow_threads(|| ::slots::api::call(root, request))
+}
+
 /// c2force(cmd, text) -> str: one question of tools/c2force.py's Rust parts (crates/c2force `call`: review, frame,
 /// log), answered as JSON text. The GIL is released while it runs (the derive asks from several threads).
 #[pyfunction]
@@ -306,6 +314,7 @@ fn trace_call(py: Python<'_>, request: &str, log: &str) -> PyResult<String> {
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     toolchain::add(m)?;
+    m.add_function(wrap_pyfunction!(slots_call, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_drop_worse, m)?)?;

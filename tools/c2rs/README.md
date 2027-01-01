@@ -13,7 +13,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/rasim` | lib | the register-allocation simulator (docs/c2/tracer.md, regalloc.md), moved here unchanged |
 | `crates/symkeys` | lib | the symbol-key model of tools/symkeys.py: allocator replay, edits, OptHashNode weights, pass-2 sort prediction, `keys`, `whatif` (`--batch`), `levers` (`--var`, `--match`, `--site`), `compare` |
 | `crates/metrics` | lib | tools/x64metrics.py's hot loops: Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
-| `crates/slots` | lib | tools/c2slots.py's packer replay (Model, what-if edits): `what`, the `## search` loop of c2slots.py search, slotwant.py's model search (`wantsearch`) |
+| `crates/slots` | lib | tools/c2slots.py and tools/slotwant.py: the slots trace reader, the packer replay and what-if edits, the original's frame walk, the reports, slotwant (docs/c2/slots.md 7) |
 | `crates/sched` | lib | the scheduler replays: c2sched_x64.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
 | `crates/trace` | lib | reading c2trace.dll's logs as typed records, the register reports made from them: `c2scope trace regs`, `scratch`, `regmap`; c2's IL as types (il.rs) and the IL reports: `il`, `merges`, `loopheads` (docs/c2/tracer.md "Rust: the trace reader and the register reports") |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
@@ -73,10 +73,9 @@ it, which runs when the engine is not built.
   their answers (docs/c2/c2force.md "What runs in Rust").
 - `tools/x64metrics.py` loads `target/release/libc2scope_py.{dylib,so}` (`c2scope_py.dll`) for `lev` and the
   difflib opcodes `metrics()` uses (tests/test_seqmatch.py).
-- `tools/c2slots.py what` runs `c2scope slots what`; c2slots.search() (the `search` command and `--search`) runs
-  `c2scope slots search` with the snapshot and the original's offsets in temporary files; slotwant.search() hands
-  its replay / score loop to `c2scope slots wantsearch` (JSON on stdin and stdout; the candidate edits are still
-  slotwant.model_edits'). docs/c2/slots.md section 7.
+- `tools/c2slots.py` starts `c2scope slots` and `tools/slotwant.py` starts `c2scope slotwant`; the functions other
+  Python tools import from them are asked of crates/slots through the extension module (`c2scope_py.slots`, JSON).
+  `c2scope slots log LOG --asm ASM` reads a kept log. tests/slots_saved.py holds saved answers.
 - `tools/c2sched_x64.py EXPORT.json` runs `c2scope sched17 check` (exit 3, silently, when the export lacks the decoder /
   Atom classes: then Python computes them from c2.dll); `tools/c2sched.py` runs `c2scope sched log` on the traced
   log (a compile's, or a kept one with the new `--log LOG`), with the build's OpSchedInfo rows in a parameter file;
@@ -92,9 +91,9 @@ it, which runs when the engine is not built.
   tests/trace_saved.py and tests/regs_saved.py hold saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader and the register reports", docs/c2/ncolor.md section 14.
 - `tools/inlinefind.py` starts `c2scope inlinefind`; in Python is only the compile of `lib`'s units. `c2scope inlinefind-dump` prints what
   `crates/inlinefind` computes; tests/inlinefind_saved.py holds saved answers of it and of every command.
-- For the tools with Python code beside the engine (slots, scheduler, ncolsim), `C2SCOPE_PY=1` picks it. The
-  outputs are the same: `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` diff the two on every snapshot, export and
-  kept trace on disk (`slots_sched_rs_tests` runs their `--smoke` subsets).
+- For the tools with Python code beside the engine (scheduler, ncolsim), `C2SCOPE_PY=1` picks it. The
+  outputs are the same: `tests/sched_rs_diff.py` diffs the two on every export and kept trace on disk
+  (`sched_rs_tests` runs its `--smoke` subset).
 - symkeys' text constants (the constructs behind an edit, a temporary's creator) are in `crates/symkeys/src/text.rs`.
   tests/symkeys_saved.py holds the answers of every command.
 

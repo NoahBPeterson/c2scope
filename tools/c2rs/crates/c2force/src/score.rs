@@ -1164,6 +1164,16 @@ pub struct Addend {
     pub exchanged: bool,
 }
 
+/// tsweep.regdiff of two listings as capstone writes them: (mnemonic, operands) each.
+pub fn regdiff_of(x64: bool, ours: &[(String, String)], orig: &[(String, String)]) -> usize {
+    let side = |rows: &[(String, String)]| {
+        let mut s = typed(&Listing { dec: &[], addrs: None, relocs: false, symat: None });
+        s.cs = rows.to_vec();
+        s
+    };
+    regdiff(&Cx::new(x64), &side(ours), &side(orig))
+}
+
 /// (bdiff, its addend rows).
 pub fn bdiff_of(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> (i64, Vec<Addend>) {
     let v = bparts(&Cx::new(x64), &typed(ours), &typed(orig), va0);
