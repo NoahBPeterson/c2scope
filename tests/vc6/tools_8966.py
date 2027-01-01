@@ -2,7 +2,7 @@
 """Targeted regression suite for VC6 SP5 Stock (C2.DLL 12.00.8966).
 
 Covers synthetic fixtures only: il, regs + rasim --predict, slots (ESP /O2 /Oy
-and EBP /O2 /Oy-) + slotwant, sched (/G5 and /G6, Rust & Python) + schedwant,
+and EBP /O2 /Oy-) + slotwant, sched (/G5 and /G6) + schedwant,
 scratch + rasim scratch, and symkeys (keys + levers).
 """
 import os
@@ -78,15 +78,12 @@ def main():
            bool(re.search(r"conf\+:#\d+,#\d+\s+\(_a\S*, _b\S*\)", sw.stdout))),
           (0, True, True))
 
-    # 4. sched (/G5 and /G6, Rust & Python) + schedwant
+    # 4. sched (/G5 and /G6) + schedwant
     for cpu_tag, flags in (("G5", ["/TP", "/MT", "/GX", "/O2"]),
                            ("G6", ["/TP", "/MT", "/GX", "/O2", "/Oy", "/G6"])):
         rs = run_tool([sys.executable, os.path.join(TOOLS, "c2sched.py"), EH, "--func", "?eA@@", "--verify", "--", *flags])
-        py = run_tool([sys.executable, os.path.join(TOOLS, "c2sched.py"), EH, "--func", "?eA@@", "--verify", "--", *flags],
-                      extra_env={"C2SCOPE_PY": "1"})
         ok_44 = ("44 of 44 nodes match" in rs.stdout and "44 of 44 picks match" in rs.stdout)
-        check(f"sched ({cpu_tag}): rule 5/6/7 44/44 and Rust == Python",
-              (rs.returncode, py.returncode, ok_44, rs.stdout == py.stdout), (0, 0, True, True))
+        check(f"sched ({cpu_tag}): rule 5/6/7 44/44", (rs.returncode, ok_44), (0, True))
 
     for label, src, func, fl in (
         ("schedwant.cpp", os.path.join(HERE, "tests", "data", "schedwant.cpp"), "?kcopy@", ["/TP", "/O2"]),

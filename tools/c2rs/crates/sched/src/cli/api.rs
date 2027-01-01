@@ -5,7 +5,7 @@ use crate::build::{short, Result, Sched};
 use crate::matching::{anchor_map, final_offsets, want_from_listing, want_from_orig, Ins, Keys, Matchable, Ours};
 use crate::models::Xenon;
 use crate::ppc;
-use crate::replay::Graph;
+use crate::replay::{Graph, E4};
 use crate::want::{dagdiff, etype, Reg};
 use crate::x64;
 use crate::x86log::{instr_text, parse, Func, Region, Tid};
@@ -59,6 +59,9 @@ pub enum Request {
     /// schedwant.py's probes of this build (under /LTCG)
     SchedwantHooks,
     Have1700,
+    /// (OpSchedInfoK8, the opcode name table, the opcode count) of this build
+    OpschedK8,
+    ParseX64 { log: String },
     Parse { log: String, func: String },
     InstrText { pre: Vec<String>, #[serde(default)] regions: Vec<Region> },
     Short { text: String },
@@ -66,6 +69,10 @@ pub enum Request {
     Etype { t: i64 },
     /// the region's nodes, issued order and holding edges
     Region(RegionIn),
+    /// the replay of the traced DAG gives the traced order and priorities
+    ReplayExact { region: Region },
+    /// the issued order of the region's nodes under another DAG (tools/dagreplay.py)
+    Replay { region: Region, edges: Vec<E4> },
     AnchorMap { ours: Vec<Ins>, orig: Vec<Ins>, #[serde(default)] text: bool },
     WantFromOrig { region: Region, #[serde(default)] txt: HashMap<Tid, String>, orig: Vec<Ins>, ours: Option<Vec<Ins>>, amap: Option<BTreeMap<usize, usize>> },
     WantFromListing {
@@ -156,11 +163,23 @@ pub fn call(root: &str, build: &str, request: &str) -> Result<String> {
         Request::Hooks64 { ready, il } => json(&x64::log::hooks(&b, ready, il)?),
         Request::SchedwantHooks => json(&super::schedwant::probes(&b)?),
         Request::Have1700 => json(&tables.c2_1700_path().is_some()),
+        Request::OpschedK8 => json(&b.opsched_k8()?),
+        Request::ParseX64 { log } => json(&x64::log::parse(&tables, &log)?),
         Request::Parse { log, func } => json::<Vec<Func>>(&parse(&log, &func, &b)?),
         Request::InstrText { pre, regions } => json(&instr_text(&pre, &regions, &b)),
         Request::Short { text } => json(&short(&text)),
         Request::OpCost { op } => json(&b.op_cost(op)?),
         Request::Etype { t } => json(&etype(t)),
+        Request::ReplayExact { region } => {
+            let xenon = if b.model == crate::build::Model::Xenon { Some(Arc::new(Xenon::of(&b)?)) } else { None };
+            let g = Graph::new(&b, &region, xenon)?;
+            let got = g.replay(&g.edges, &HashMap::new())?;
+            json(&(got.order == g.order && g.nodes.iter().all(|(t, n)| got.prio.get(t) == Some(&n.prio))))
+        }
+        Request::Replay { region, edges } => {
+            let xenon = if b.model == crate::build::Model::Xenon { Some(Arc::new(Xenon::of(&b)?)) } else { None };
+            json(&Graph::new(&b, &region, xenon)?.replay(&edges, &HashMap::new())?.order)
+        }
         Request::Region(r) => {
             let reg = x86reg(&b, &r)?;
             #[derive(Serialize)]

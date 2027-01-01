@@ -303,6 +303,12 @@ fn trace_call(py: Python<'_>, request: &str, log: &str) -> PyResult<String> {
     py.allow_threads(|| trace::api::call(request, log)).map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+/// sched_call(root, build, request JSON) -> answer JSON (crates/sched cli/api.rs).
+#[pyfunction]
+fn sched_call(py: Python<'_>, root: &str, build: &str, request: &str) -> PyResult<String> {
+    py.allow_threads(|| sched::cli::api::call(root, build, request)).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     toolchain::add(m)?;
@@ -326,6 +332,7 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trace_call, m)?)?;
     m.add_function(wrap_pyfunction!(split_sval, m)?)?;
     m.add_function(wrap_pyfunction!(il_hooks, m)?)?;
+    m.add_function(wrap_pyfunction!(sched_call, m)?)?;
     m.add_function(wrap_pyfunction!(il_dumps, m)?)?;
     m.add_function(wrap_pyfunction!(merges_sites, m)?)?;
     m.add_function(wrap_pyfunction!(merges_hooks, m)?)?;

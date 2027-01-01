@@ -14,7 +14,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/symkeys` | lib | the symbol-key model of tools/symkeys.py: allocator replay, edits, OptHashNode weights, pass-2 sort prediction, `keys`, `whatif` (`--batch`), `levers` (`--var`, `--match`, `--site`), `compare` |
 | `crates/metrics` | lib | tools/x64metrics.py's hot loops: Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
 | `crates/slots` | lib | tools/c2slots.py's packer replay (Model, what-if edits): `what`, the `## search` loop of c2slots.py search, slotwant.py's model search (`wantsearch`) |
-| `crates/sched` | lib | the scheduler replays: c2sched_x64.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
+| `crates/sched` | lib | the scheduler tools, only here: `c2scope c2sched`, `c2sched64`, `schedwant`, `schedil` (tools/c2sched.py, c2sched_x64.py, schedwant.py, schedil.py start them): the P6, Pentium, Xenon, K8 and Atom issue models, the x64 DAG predicted from IL, the PowerPC aligner; `cli/api.rs` answers the Python modules that import from them |
 | `crates/trace` | lib | reading c2trace.dll's logs as typed records, the register reports made from them: `c2scope trace regs`, `scratch`, `regmap`; c2's IL as types (il.rs) and the IL reports: `il`, `merges`, `loopheads` (docs/c2/tracer.md "Rust: the trace reader and the register reports") |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
 | `crates/inlinefind` | lib | tools/inlinefind.py: machine code as values, the image index, the search for inlined functions, the project library, the lists: `c2scope inlinefind index`, `lib`, `scan`, `find`, `leads`, `expanded` |
@@ -77,11 +77,9 @@ it, which runs when the engine is not built.
   `c2scope slots search` with the snapshot and the original's offsets in temporary files; slotwant.search() hands
   its replay / score loop to `c2scope slots wantsearch` (JSON on stdin and stdout; the candidate edits are still
   slotwant.model_edits'). docs/c2/slots.md section 7.
-- `tools/c2sched_x64.py EXPORT.json` runs `c2scope sched17 check` (exit 3, silently, when the export lacks the decoder /
-  Atom classes: then Python computes them from c2.dll); `tools/c2sched.py` runs `c2scope sched log` on the traced
-  log (a compile's, or a kept one with the new `--log LOG`), with the build's OpSchedInfo rows in a parameter file;
-  schedwant.analyse() writes the region to `c2scope sched want -` (the x64 statement moves are still computed in
-  Python: each is a DAG predicted from moved IL). docs/c2/sched.md "The Rust engine", sched17.md section 8.
+- `tools/c2sched.py`, `c2sched_x64.py`, `schedwant.py` and `schedil.py` start `c2scope c2sched`, `c2sched64`,
+  `schedwant` and `schedil`. The Python modules that import from them (c2force.py, effectmine.py, dagsim.py,
+  c2ltcg.py, tools/x360/ppcalign.py) call `sched_call` of the extension module (crates/sched/src/cli/api.rs).
 - `tools/c2il.py`, `c2merges.py`, `c2loops.py` run the traced compiles and pass the log to `c2scope trace il`, `merges`,
   `loopheads`. Tools that read dumps or merge events themselves call `c2il.parse`, `c2il.SPEC` / `DEFAULT`, `c2merges.parse`,
   `BUILDS` and `hooks_for`, thin forms of `il_dumps`, `il_hooks`, `merges_events`, `merges_sites` and `merges_hooks` in the
@@ -92,9 +90,9 @@ it, which runs when the engine is not built.
   tests/trace_saved.py and tests/regs_saved.py hold saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader and the register reports", docs/c2/ncolor.md section 14.
 - `tools/inlinefind.py` starts `c2scope inlinefind`; in Python is only the compile of `lib`'s units. `c2scope inlinefind-dump` prints what
   `crates/inlinefind` computes; tests/inlinefind_saved.py holds saved answers of it and of every command.
-- For the tools with Python code beside the engine (slots, scheduler, ncolsim), `C2SCOPE_PY=1` picks it. The
-  outputs are the same: `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` diff the two on every snapshot, export and
-  kept trace on disk (`slots_sched_rs_tests` runs their `--smoke` subsets).
+- For the tools with Python code beside the engine (slots, ncolsim), `C2SCOPE_PY=1` picks it. The outputs are the
+  same: `tests/slots_rs_diff.py` diffs the two on every snapshot (`slots_sched_rs_tests` runs its `--smoke` subset).
+  The scheduler tools have no Python code left; tests/sched_saved.py holds their saved answers.
 - symkeys' text constants (the constructs behind an edit, a temporary's creator) are in `crates/symkeys/src/text.rs`.
   tests/symkeys_saved.py holds the answers of every command.
 

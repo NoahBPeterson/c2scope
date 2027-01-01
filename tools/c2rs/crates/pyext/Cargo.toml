@@ -16,6 +16,7 @@ metrics.workspace = true
 trace.workspace = true
 c2force.workspace = true
 toolchain.workspace = true
+sched.workspace = true
 # abi3: one build serves every CPython >= 3.8 (the project uses 3.11); extension-module: no libpython link
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py38"] }
 

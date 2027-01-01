@@ -3,7 +3,7 @@
 Additions to [port-x360-6251.md](port-x360-6251.md), which describes the build table `14.00.6251-xbox360`; read that
 first. Contributed from the LSC4 project (a GTA IV decompilation built with this compiler). This page covers:
 - **Section 1:** `c2trace regs` checked on 11 matched GTA IV functions.
-- **Section 2:** the scheduler's helpers and globals, and the DAG-edge probe. `tools/x360sched/replay.py` replays both
+- **Section 2:** the scheduler's helpers and globals, and the DAG-edge probe. `c2sched.py --verify` replays both
   issue slots, and `tools/x360sched/edges.py` dumps a region's DAG edges.
 - **Section 3:** the replay measured on a 126-build synthetic corpus.
 - **Section 4:** what we learned trying to fix instruction order from the source.
@@ -118,7 +118,7 @@ Schedule runs, only the named function:
 | total | | | **728/728** | **728/728 (100%)** | **533/533 (100%)** |
 
 `--verify`'s selection rule is upstream's (the max (prio, -lex) among ready nodes with est <= cycle, checked on the
-first node of each cycle). `tools/x360sched/replay.py` replays both slots with the model of 2.1 (re-key, unit
+first node of each cycle). `c2sched.py --verify` (crates/sched/src/models.rs, `Xenon`) replays both slots with the model of 2.1 (re-key, unit
 conflict, unit limit, est <= cycle + busy, costs from OpSchedInfo): **728 of 728 picks** (533 slot 0, 195 slot 1).
 On zlib adler32 (the stage 1 file): height 112/112, priority 112/112, selection 87/88, replay 111/112 (one slot-1 pick:
 a node released by slot 0's issue in the same cycle). `--verify`'s "unit/busy model (simulate)" line is the x86 P6
@@ -128,14 +128,13 @@ model and does not apply to Xenon (`sched_model` is not set). **[C: traces]**
 
     export MSYS_NO_PATHCONV=1 C2TRACE_REMOTE=0 CCACHE=0
     uv run tools/c2sched.py --c2 6251 SRC.cpp --func NAME --keep K --verify -- /c /O2
-    C2_BUILD=6251 uv run python tools/x360sched/replay.py K/c2trace.log:NAME
+    C2_BUILD=6251 uv run tools/c2sched.py --log K/c2trace.log --func NAME --verify
     C2_BUILD=6251 uv run python tools/x360sched/edges.py LOG NAME RUN REGION [LEX..]           # a region's DAG edges
 
 Not verified: the dynamic bonus never decided a pick in these 10 functions (no tie of prio between eligible nodes on
 units of different busy), so its formula is read, not seen; SchNeedSchedule's and DagBuildGraph's insides; the edge
 type bits beyond what 8153 / x86 use; dependency breaking (break kind +0x16) and whether the region cut at 81
-tuples behaves as x86's (825050F8's region 0 has 81); the Rust engine (`c2scope sched log`) on this build's logs
-(not built here: the Python path ran).
+tuples behaves as x86's (825050F8's region 0 has 81).
 
 ## 3. Lab corpus
 
@@ -149,7 +148,7 @@ public), traced with this port. The corpus was only compiled; none of its script
 | builds traced (c2sched `--func '' --all`, one compile logging every function; plus one `c2trace regs --all-classes` compile) | 126 of 126, no failure |
 | pairs with equal hashes ("identical" in both columns) | 525 |
 | pairs with different hashes, traced | **883** |
-| `replay.py` on every function of every log (both Schedule runs of each), picks replayed / total | **177,403 / 177,565 (99.91%)**: slot 0 131,430 / 131,430, slot 1 45,973 / 46,135 (162 misses, the same kind as 2.2's adler32 pick: a slot-1 node released by slot 0's issue) |
+| the both-slot replay (now `--verify`) on every function of every log (both Schedule runs of each), picks replayed / total | **177,403 / 177,565 (99.91%)**: slot 0 131,430 / 131,430, slot 1 45,973 / 46,135 (162 misses, the same kind as 2.2's adler32 pick: a slot-1 node released by slot 0's issue) |
 
 First scheduler divergence, by kind. Each side's last Schedule run (CodegenFinish) is aligned region by region by the
 position of each instruction (lex). A region with another instruction count is `structure`; otherwise the first pick

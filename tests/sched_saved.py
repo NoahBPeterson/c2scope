@@ -154,12 +154,13 @@ def export_cases(tmp):
 
 def one(case, build, tmp):
     name, tool, args = case
-    env = dict(os.environ, C2_BUILD=build, C2SCOPE_PY="1", PYTHONHASHSEED="0")
+    env = dict(os.environ, C2_BUILD=build)
     r = subprocess.run([sys.executable, os.path.join(TOOLS, tool)] + args, capture_output=True, text=True, env=env,
                        cwd=HERE, timeout=900)
     text = r.stdout
     for p in (os.path.realpath(tmp), tmp):
         text = text.replace(p, "D")
+    text = re.sub(r"D\\[^ \n]*", lambda m: m[0].replace("\\", "/"), text)
     ans = dict(rc=r.returncode, out=text)
     if r.returncode and not text:
         ans["err"] = (r.stderr.strip().splitlines() or [""])[-1].replace(tmp, "D").replace(HERE, "R")[:300]
@@ -213,7 +214,7 @@ def main():
         print("  DIFF %s" % k)
         if "-v" in sys.argv:
             import difflib
-            a, b = (json.dumps(x, indent=1).replace("\\n", "\n").splitlines() for x in (want.get(k), got.get(k)))
+            a, b = (json.dumps(x, indent=1, sort_keys=True).replace("\\n", "\n").splitlines() for x in (want.get(k), got.get(k)))
             print("\n".join(list(difflib.unified_diff(a, b, "saved", "now", lineterm="", n=2))[:40]))
     for b in left:
         print("  left out: c2 %s is not set up here" % b)

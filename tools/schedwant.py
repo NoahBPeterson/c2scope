@@ -36,6 +36,15 @@ class Region:
         """{(producer, consumer)}: the edges that hold the consumer back."""
         return self._holds
 
+    @property
+    def edges(self):
+        """[(from, to, latency, type)] of the traced DAG."""
+        return [(e["from"], e["to"], e["lat"], e["typ"]) for e in self.raw["edges"]]
+
+    def replay(self, edges):
+        """The tuples in the order the model issues them under this DAG."""
+        return c2sched.call("replay", region=self.raw, edges=[list(e) for e in edges])
+
 
 def anchor_map(ours, orig, text=False):
     """{our listing index: orig index} over the aligned instructions."""
@@ -71,8 +80,11 @@ def dagdiff(reg, want, name=None, region=None, say=print):
     return block
 
 
-def main(argv, ltcg=False):
-    if not ltcg:
+LTCG = False    # set by c2ltcg.py: the compile goes through its c2trace.run_tool
+
+
+def main(argv):
+    if not LTCG:
         return c2sched.start("schedwant", argv)
     tool, cl = c2trace.split_cl(list(argv))
     import argparse
@@ -84,7 +96,7 @@ def main(argv, ltcg=False):
     src = next((x for x in rest if not x.startswith("-")), None)
     if a.from_keep or not src:
         return c2sched.start("schedwant", argv)
-    with tempfile.TemporaryDirectory(prefix="schedwant_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="schedwant_", ignore_cleanup_errors=True) as tmp:
         d = a.keep or tmp
         if c2trace.c2build.get("arch") == "x64":
             os.environ.setdefault("C2TRACE_ILPAS", "1")

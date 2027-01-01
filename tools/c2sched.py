@@ -11,7 +11,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace   # noqa: E402  (c2build takes --c2 out of argv)
@@ -39,14 +38,17 @@ def traced_for_ltcg(src, hooks, cl, keep, **kw):
     return rc, out, log
 
 
-def _hooks():
+def __getattr__(name):
+    """HOOKS, the probes of the selected build, read at first use (a build without them says so only to a caller
+    that wants them)."""
+    if name != "HOOKS":
+        raise AttributeError(name)
     try:
-        return call("hooks")
+        hooks = call("hooks")
     except ValueError:               # a partial build table: c2build's note or exit
-        return c2trace.c2build.hooks("sched", [])
-
-
-HOOKS = _hooks()
+        hooks = c2trace.c2build.hooks("sched", [])
+    globals()["HOOKS"] = hooks
+    return hooks
 
 
 def parse(log, funcpat):
@@ -87,27 +89,6 @@ def op_cost(op):
     if op not in _COST:
         _COST[op] = tuple(call("op_cost", op=op))
     return _COST[op]
-
-
-def main(argv, ltcg=False):
-    if not ltcg:
-        return start("c2sched", argv)
-    tool, cl = c2trace.split_cl(list(argv))
-    import argparse
-    ap = argparse.ArgumentParser(prog="c2sched.py", add_help=False)
-    for o in ("--func", "--keep", "--log"):
-        ap.add_argument(o)
-    a, rest = ap.parse_known_args(tool)
-    src = next((x for x in rest if not x.startswith("-")), None)
-    if a.log or not src:
-        return start("c2sched", argv)
-    with tempfile.TemporaryDirectory(prefix="c2sched_") as tmp:
-        d = a.keep or tmp
-        rc, out, _log = traced_for_ltcg(src, HOOKS, cl, d)
-        if rc:
-            sys.stdout.write(out)
-        return start("c2sched", ["--log", os.path.join(d, "c2trace.log"), "--func", a.func or ""]
-                     + [x for x in rest if x != src]) or rc
 
 
 if __name__ == "__main__":
