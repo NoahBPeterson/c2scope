@@ -169,6 +169,31 @@ impl<'a> Cache<'a> {
         serde_json::from_slice(&std::fs::read(join(entry, "meta.json")).ok()?).ok()
     }
 
+    /// Copies an entry's files (name, to; those it has). false: another process replaced or removed the entry meanwhile.
+    pub fn replay(&self, entry: &str, files: &[(&str, &str)]) -> std::io::Result<bool> {
+        let mut without = vec![];
+        for (name, to) in files {
+            let from = join(entry, name);
+            if !exists(&from) {
+                without.push(from);
+            } else if let Err(e) = std::fs::copy(&from, to) {
+                return if exists(&from) { Err(e) } else { Ok(false) };
+            }
+        }
+        Ok(exists(&join(entry, "meta.json")) && !without.iter().any(|f| exists(f)))
+    }
+
+    /// Takes an entry away in one step: a reader finds all of its files or none. false: it is still there (Windows: a file of
+    /// it is open).
+    fn take_away(&self, entry: &str) -> bool {
+        let gone = format!("{}.old{}", entry, crate::paths::basename(&crate::paths::temp_name("")));
+        if std::fs::rename(entry, &gone).is_err() {
+            return !exists(entry);
+        }
+        let _ = std::fs::remove_dir_all(&gone);
+        true
+    }
+
     pub fn put(&self, k: &str, files: &[(String, String)], info: &impl Serialize, out: &str, notes: &Notes) -> Result<Option<String>> {
         let json = serde_json::to_string(info).map_err(|e| Error::Refused(e.to_string()))?;
         self.put_text(k, files, Info { json: &json, out: Some(out) }, notes)
@@ -195,7 +220,7 @@ impl<'a> Cache<'a> {
             self.disk_guard(&[&d], "storing a cache entry", notes)?;
             return Ok(None);
         }
-        let _ = std::fs::remove_dir_all(&d);
+        self.take_away(&d);
         if std::fs::rename(&tmp, &d).is_err() {
             let _ = std::fs::remove_dir_all(&tmp); // another process stored the same key first
         }
@@ -274,8 +299,9 @@ impl<'a> Cache<'a> {
                 if total as f64 <= 0.8 * limit {
                     break;
                 }
-                let _ = std::fs::remove_dir_all(&e.path);
-                total -= e.size;
+                if self.take_away(&e.path) {
+                    total -= e.size;
+                }
             }
         }
         (before, total)

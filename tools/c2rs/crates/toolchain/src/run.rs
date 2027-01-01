@@ -293,18 +293,21 @@ impl<'a> Tracer<'a> {
         let hit = cache.get(&k).filter(|h| !whole(&join(h, "log"))).and_then(|h| cache.meta::<Meta>(&h).map(|m| (h, m)));
         cache.disk_guard(&[&d], "before a compile", notes)?; // a full disk cuts output short without an error
         let t0 = Instant::now();
+        let hit = match hit {
+            Some((h, m)) => {
+                // (an entry another process replaces or prunes meanwhile is no hit)
+                let whole = cache.replay(&h, &[("log", &log), ("asm", &asm), ("obj", &obj)]).map_err(|e| Error::Refused(format!("{h}: {e}")))? && exists(&log);
+                if !whole {
+                    clean();
+                }
+                whole.then_some(m)
+            }
+            None => None,
+        };
         let cached = hit.is_some();
         let mut front_end = FrontEnd::Ran;
         let ran = match hit {
-            Some((h, m)) => {
-                for (name, to) in [("log", &log), ("asm", &asm), ("obj", &obj)] {
-                    let from = join(&h, name);
-                    if exists(&from) {
-                        io(to, std::fs::copy(&from, to))?;
-                    }
-                }
-                Ran { status: m.rc, text: m.out }
-            }
+            Some(m) => Ran { status: m.rc, text: m.out },
             None => {
                 let ran;
                 (ran, front_end) = self.compile(req, &src, &args, &yu, &d, &cfg, &cfg_text, &log, ff.as_deref())?;
