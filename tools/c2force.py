@@ -4705,123 +4705,47 @@ def _rs64(op, **kw):
     return rs_call("report", dict(kw, op=op))
 
 
-def derive64(rec, pairs, fname, have=None):
-    """Directives from x64metrics' regpairs {our register: the original's}: every candidate region whose register's
-    master maps to another register. have: {(VAR, k): REG} directives so far (kept unless re-derived).
-    (Rust: tools/c2rs/crates/c2force/src/report.rs.)"""
-    got = _rs64("derive64", rec={"cands": [{"name": c["name"], "regions": [{"reg": r["reg"]} for r in c["regions"]]}
-                                           for c in rec["cands"]]},
-                pairs={k: v for k, v in pairs.items() if type(k) is str and type(v) is str})
-    out = dict(have or {})
-    for nm, k, w in got:
-        out[(nm, k)] = w
-    return out
-
-
 def search64(src, cl, keep, fname, rec0, m0, score, max_compiles=30, say=print):
-    """Directives from the original, by trial (a forced choice moves other candidates, and a register pair of
-    x64metrics' map is shared by every candidate that had the register, of which often only one differs). Each step
-    takes the moves derive64 reads off the current compile's map (every candidate region whose register maps to
-    another), tries them all at once and then each one alone on top of the directives kept so far, and keeps the
-    trial closest to the original (edits, then mapcost, then the byte compare); it stops at the original, when no
-    trial is closer, or after max_compiles compiles. -> ({(VAR, k): REG}, metrics, compiles)."""
-    cache, n = {}, [0]
+    """Directives from the original, by trial: tools/c2rs/crates/force17/src/derive/search.rs, whose compiles are these.
+    -> ({(VAR, k): REG}, metrics, compiles)."""
+    done = {0: m0}                                  # trial -> its metrics
 
-    def trial(d):
-        t = tuple(sorted(d.items()))
-        if t not in cache:
-            if n[0] >= max_compiles:
-                return None
-            n[0] += 1
-            log, obj = compile64(src, cl, os.path.join(keep, "try%d" % n[0]), dirs_of(fname, d))
-            rec, f = ncol_rec(log, fname), obj_func64(obj, fname)
-            cache[t] = (score(f), rec, log) if f and rec else (None, None, log)
-        return cache[t]
-    trial.cache = cache
+    def code(m, rec):
+        return dict(score=dict(edits=m["edits"], mapcost=m["mapcost"], errors=len(m.get("errors") or []),
+                               regpairs={k: v for k, v in m["regpairs"].items() if type(k) is str and type(v) is str}),
+                    cands=[dict(name=c["name"], regions=[dict(reg=r["reg"], first=r["first"], last=r["last"])
+                                                         for r in c["regions"]]) for c in rec["cands"]])
 
-    def k(m):
-        return (m["edits"], m["mapcost"], len(m.get("errors") or []))
-    cur, cm, crec = {}, m0, rec0
-    seen = {}                                       # every move a step proposed: (key, REG) -> its step's order
-    for _round in range(3):                         # the greedy steps, then the pair trials, then the steps again
-        while cm["edits"] or cm.get("errors"):
-            moves = {kk: v for kk, v in derive64(crec, cm["regpairs"], fname).items() if cur.get(kk) != v}
-            if not moves:
-                break
-            for u in sorted(moves.items()):
-                seen.setdefault(u, len(seen))
-            best = None
-            for d in [{**cur, **moves}] + [{**cur, kk: v} for kk, v in sorted(moves.items())]:
-                r = trial(d)
-                if r is None:
-                    break
-                m, rec, _log = r
-                if m is not None and (best is None or k(m) < k(best[1])):
-                    best = (d, m, rec)
-                if m is not None and not m["edits"] and not m.get("errors"):
-                    break
-            if best is None or k(best[1]) >= k(cm):
-                break
-            cur, cm, crec = best
-            say("# search: %s" % " ".join("%s=%s" % (v, r) for _, v, r in dirs_of(fname, cur)))
-            say(cm)
-        if not (cm["edits"] or cm.get("errors")) or PAIRS[0] <= 0 or n[0] >= max_compiles:
-            break
-        kept, cm2, rec2 = pairs64(cur, cm, crec, seen, trial, k, fname, say)
-        if not kept:
-            break
-        cur = {**cur, **dict(kept)}
-        cm, crec = cm2, rec2 or crec
-        say("# search (with the pair): %s" % " ".join("%s=%s" % (v, r) for _, v, r in dirs_of(fname, cur)))
-        say(cm)
-    return cur, cm, n[0]
+    def trial(t):
+        n, regs = t
+        log, obj = compile64(src, cl, os.path.join(keep, "try%d" % n), [(fname, v, r) for v, r in regs])
+        rec, f = ncol_rec(log, fname), obj_func64(obj, fname)
+        m = score(f) if f and rec else None
+        if m is not None:
+            done[n] = m
+        return dict(code=code(m, rec) if m is not None else None, events=force_log64(log)[0])
 
-
-def pairs64(cur, cm, crec, seen, trial, k, fname, say=print):
-    """search64's pair trials: the moves its steps proposed that are not kept (the last step's first, each ranked by
-    its trial alone on top of cur when one was compiled), in pairs on top of cur, and a move refused `interferes`
-    with the move of the candidate that holds its register (holder64) to the register the refused one kept: two
-    moves that only help together (the all-at-once trial spoiled by a move a shared register pair names, each alone
-    refused or worse). -> ([(key, REG)] kept, metrics, ncol record of the kept set)."""
-    last = {kk: v for kk, v in derive64(crec, cm["regpairs"], fname).items() if cur.get(kk) != v}
-    pool = [u for u in seen if cur.get(u[0]) != u[1]]
-    alone = {u: trial.cache.get(tuple(sorted({**cur, u[0]: u[1]}.items()))) for u in pool}
-    rank = sorted(pool, key=lambda u: (u not in last.items(), alone[u] is None or alone[u][0] is None,
-                                       k(alone[u][0]) if alone[u] and alone[u][0] else (), seen[u]))
-    nm = lambda kk: kk[0] + ("#%d" % kk[1] if kk[1] else "")      # noqa: E731
-    partners = []
-    for u in rank:
-        r = alone[u]
-        if not r or r[1] is None:
-            continue
-        ix = [x[1] for x in dirs_of(fname, {**cur, u[0]: u[1]})].index(nm(u[0]))
-        for e in force_log64(r[2])[0].get(ix, []):
-            hm = re.match(r"(\S+) holds (\S+) over ([0-9a-f]+)\.\.([0-9a-f]+)", holder64(r[1], e)) \
-                if e["what"] == "refused" and (e["why"] or "").startswith("interferes") else None
-            c = next((c for c in r[1]["cands"] if c["name"] == hm.group(1)), None) if hm else None
-            if c is None:
-                continue
-            j = next((j for j, g in enumerate(c["regions"]) if g["reg"] == hm.group(2) and
-                      "%x" % g["first"] == hm.group(3)), 0)
-            hk = (c["name"], j + 1 if len(c["regions"]) > 1 else 0)
-            mv = (hk, master64(e["had"]))
-            if mv[1] and hk not in cur and hk != u[0] and (u, mv) not in partners:
-                partners.append((u, mv))
-    got = {}
-
-    def ptrial(units):
-        d = {**cur, **dict(units)}
-        r = trial(d)
-        if r is None:
-            return None
-        m, rec, log = r
-        got[tuple(sorted(d.items()))] = rec
-        names = [x[1] for x in dirs_of(fname, d)]
-        ev, _ = force_log64(log)
-        return m, lambda u: any(e["what"] in ("applied", "same") for e in ev.get(names.index(nm(u[0])), []))
-    kept, best = pair_stage("x64 register search", rank, cm, ptrial, say=say, partners=partners, key=k,
-                            text=lambda u: "%s=%s" % (nm(u[0]), u[1]), compat=lambda a_, b_: a_[0] != b_[0])
-    return kept, best, got.get(tuple(sorted({**cur, **dict(kept)}.items())))
+    def ask(what, arg):
+        arg = json.loads(arg)
+        if what == "compile":
+            return json.dumps(pmap(trial, arg))
+        if what == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        if what == "paired":
+            PAIRSTAT["stages"] += 1
+            PAIRSTAT["tried"] += arg["tried"]
+            PAIRSTAT["kept"].extend(arg["kept"])
+            pairs_json()
+            if arg["budget"]:
+                skip_for_budget("the rest of the pair trials (x64 register search)")
+        elif what == "progress":
+            progress(arg)
+        else:
+            say(done[arg] if what == "state" else arg)
+        return "null"
+    r = json.loads(c2trace.engine().force17_search(json.dumps(dict(start=code(m0, rec0), options=dict(
+        most=max(max_compiles, 0), pairs=max(PAIRS[0], 0), pair_cap=PAIR_CAP, jobs=JOBS[0], no_frame=False))), ask))
+    return {(v, k): w for v, k, w in r["set"]}, done[r["at"] or 0], r["compiles"]
 
 
 def dirs_of(fname, d):

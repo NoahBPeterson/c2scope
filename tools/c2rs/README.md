@@ -12,12 +12,13 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/toolchain` | lib | the traced-compile runner behind tools/c2trace.py, msvc.py, ccache.py, fecache.py, image.py and unitcompose.py: build tables and toolchain paths, c2.dll's image and index, hooks, trace configs, compile and front-end caches, compile clients, Wine, composed units. `TraceRequest` -> `Tracer::run` -> `TraceOutput` (run.rs) |
 | `crates/rasim` | lib | the register-allocation simulator (docs/c2/tracer.md, regalloc.md), moved here unchanged |
 | `crates/symkeys` | lib | the symbol-key model of tools/symkeys.py: allocator replay, edits, OptHashNode weights, pass-2 sort prediction, `keys`, `whatif` (`--batch`), `levers` (`--var`, `--match`, `--site`), `compare` |
-| `crates/metrics` | lib | tools/x64metrics.py's hot loops: Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
+| `crates/metrics` | lib | tools/x64metrics.py: how far two listings are apart (`x64::metrics`), Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
 | `crates/slots` | lib | tools/c2slots.py's packer replay (Model, what-if edits): `what`, the `## search` loop of c2slots.py search, slotwant.py's model search (`wantsearch`) |
 | `crates/sched` | lib | the scheduler replays: c2sched_x64.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
 | `crates/trace` | lib | reading c2trace.dll's logs as typed records, the register reports made from them: `c2scope trace regs`, `scratch`, `regmap`; c2's IL as types (il.rs) and the IL reports: `il`, `merges`, `loopheads` (docs/c2/tracer.md "Rust: the trace reader and the register reports") |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
 | `crates/ncol` | lib | tools/c2ncol.py: NColor traced (17.00 x64 / x86, 19.29, 19.38): what each build's probes are (`Target`, `Plan` with a `Role` per hook), a log's typed records (`parse::functions` -> `Function`, `Candidate`, `State`; the `--export` file), the report and --absent: `c2scope ncol`. tools/c2ncol.py starts it and gives ncolsim, derive_prio, c2force and realize the hook texts and the reader (`c2scope_py.ncol_call`) |
+| `crates/force17` | lib | tools/c2force17.py, prove_layout.py, derive17.py (cl 17.00): directives of every kind in one forced compile (`Compiler::compile`; `many`: up to 64 files per cl process), what c2 answered (`Said`), the lists `names` and `numbers`, the proof of a block order (`prove`), the registers an original asks for (`derive`; `derive::search` over a `Trials`): `c2scope force17`, `prove-layout`, `derive17`. MSVC-2012-Decomp's own modules answer through `prove::host::Host` (`prove_layout.py --host`) |
 | `crates/inlinefind` | lib | tools/inlinefind.py: machine code as values, the image index, the search for inlined functions, the project library, the lists: `c2scope inlinefind index`, `lib`, `scan`, `find`, `leads`, `expanded` |
 | `crates/neartriage` | lib | tools/neartriage.py and neartriage_cases.py, the whole tool: listing / object / image readers, the verdict, --regions, --by-case, batch, perturb, listing: `c2scope neartriage`; the Python files start it and give other tools its functions through `c2scope neartriage api` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
@@ -72,8 +73,8 @@ it, which runs when the engine is not built.
   (search.rs). The swap
   derive's lines come with the opsites answer (`swaps`, `swap_counts`). tests/c2force_saved.py: saved questions and
   their answers (docs/c2/c2force.md "What runs in Rust").
-- `tools/x64metrics.py` loads `target/release/libc2scope_py.{dylib,so}` (`c2scope_py.dll`) for `lev` and the
-  difflib opcodes `metrics()` uses (tests/test_seqmatch.py).
+- `tools/x64metrics.py` loads `target/release/libc2scope_py.{dylib,so}` (`c2scope_py.dll`) for `metrics`, `lev` and the
+  difflib opcodes (tests/test_seqmatch.py).
 - `tools/c2slots.py what` runs `c2scope slots what`; c2slots.search() (the `search` command and `--search`) runs
   `c2scope slots search` with the snapshot and the original's offsets in temporary files; slotwant.search() hands
   its replay / score loop to `c2scope slots wantsearch` (JSON on stdin and stdout; the candidate edits are still
