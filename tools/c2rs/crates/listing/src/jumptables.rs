@@ -1,6 +1,6 @@
 //! tools/jumptables.py: which instructions read a jump table, where it lies, and which rows of a disassembly are table
 //! bytes read as code.
-use crate::ins::{fam, rx};
+use crate::fam;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -44,7 +44,7 @@ pub fn number(t: &str) -> Option<i64> {
     if !rx!(r"\A-?(?:0x[0-9a-f]+|0|[1-9]\d*)\z").is_match(t) {
         return None;
     }
-    crate::util::pyint(t)
+    crate::pyint(t)
 }
 
 pub fn is_jump(mn: &str) -> bool {
@@ -145,7 +145,7 @@ fn bias(rows: &[Row], u: &mut Use, c: usize, r: &str, idx: &str) {
             continue;
         }
         let m = rxn!(r"\A\w+(?:, (-?NUM))?\z").captures(ops);
-        let val = m.as_ref().and_then(|m| m.get(1)).and_then(|g| crate::util::pyint(g.as_str()));
+        let val = m.as_ref().and_then(|m| m.get(1)).and_then(|g| crate::pyint(g.as_str()));
         if mn == "dec" {
             low += 1;
         } else if mn == "inc" {
@@ -159,7 +159,7 @@ fn bias(rows: &[Row], u: &mut Use, c: usize, r: &str, idx: &str) {
         } else {
             let m = if mn == "lea" { rxn!(r"\A\w+, \[(\w+) ([+-]) (NUM)\]\z").captures(ops) } else { None };
             if let Some(m) = m {
-                let v = crate::util::pyint(&m[3]).unwrap_or(0);
+                let v = crate::pyint(&m[3]).unwrap_or(0);
                 low += v * if &m[2] == "-" { 1 } else { -1 };
                 if fam(&m[1]) == idx && idx != r {
                     u.first = low;
@@ -182,7 +182,7 @@ fn image_base(rows: &[Row], k: usize, reg: &str) -> Option<i64> {
         }
         if let Some(m) = rxn!(r"\A(\w+), \[rip ([+-]) (NUM)\]\z").captures(rows[q].2) {
             if let (true, Some(_), Some(Some(next))) = (&m[1] == reg, rows[q].0, rows.get(q + 1).map(|r| r.0)) {
-                let d = crate::util::pyint(&m[3]).unwrap_or(0);
+                let d = crate::pyint(&m[3]).unwrap_or(0);
                 let v = next + d * if &m[2] == "+" { 1 } else { -1 };
                 if v.rem_euclid(0x10000) == 0 {
                     return Some(v);
@@ -205,7 +205,7 @@ pub fn uses(rows: &[Row], x64: bool, refs: &HashMap<usize, i64>) -> Vec<Use> {
         let new = |row, jt, bt_rows: usize| Use { row, jt, bt: None, rows: vec![bt_rows], n: None, default: None, first: 0, bias: 0, base: Some(0) };
         if !x64 {
             let Some(m) = rxn!(r"\A(?:dword ptr )?(?:[cd]s:)?\[(\w+)\*4(?: \+ (NUM))?\]\z").captures(ops) else { continue };
-            let jt = refs.get(&k).copied().or_else(|| m.get(2).and_then(|g| crate::util::pyint(g.as_str())));
+            let jt = refs.get(&k).copied().or_else(|| m.get(2).and_then(|g| crate::pyint(g.as_str())));
             let Some(jt) = jt else { continue };
             let mut u = new(k, jt, k);
             let (mut first, mut idx) = (k, fam(&m[1]).to_string());
@@ -218,7 +218,7 @@ pub fn uses(rows: &[Row], x64: bool, refs: &HashMap<usize, i64>) -> Vec<Use> {
                     None
                 };
                 if let Some(b) = b {
-                    let disp = b.get(3).and_then(|g| crate::util::pyint(g.as_str()));
+                    let disp = b.get(3).and_then(|g| crate::pyint(g.as_str()));
                     if fam(&b[1]) == idx && (refs.contains_key(&qu) || disp.is_some_and(|d| (d - jt).abs() < 0x10000)) {
                         u.bt = refs.get(&qu).copied().or(disp);
                         first = qu;
@@ -258,7 +258,7 @@ pub fn uses(rows: &[Row], x64: bool, refs: &HashMap<usize, i64>) -> Vec<Use> {
                 *base = image_base(rows, q, breg);
                 Some((*base)? + disp?)
             };
-            let disp = m.get(4).and_then(|g| crate::util::pyint(g.as_str()));
+            let disp = m.get(4).and_then(|g| crate::pyint(g.as_str()));
             let Some(jt) = rva(j, disp, &m[2], &mut base) else { continue };
             let mut u = new(k, jt, j);
             u.base = base;
@@ -278,7 +278,7 @@ pub fn uses(rows: &[Row], x64: bool, refs: &HashMap<usize, i64>) -> Vec<Use> {
                         if breg != m[2] && ireg == m[2] {
                             std::mem::swap(&mut breg, &mut ireg);
                         }
-                        let d = b.get(4).and_then(|g| crate::util::pyint(g.as_str()));
+                        let d = b.get(4).and_then(|g| crate::pyint(g.as_str()));
                         let mut tmp = None;
                         u.bt = rva(qu, d, &breg, &mut tmp);
                         if u.bt.is_some() {

@@ -1779,7 +1779,8 @@ def neartriage_split_checks(d, emit):
                                         env=dict(os.environ, C2_BUILD="17.00-x86"))
         tl = os.path.dirname(N.__file__)
         x = run(os.path.join(tl, "neartriage.py"), q, q)
-        y = run("-c", "import sys; sys.path.insert(0, %r); import neartriage" % tl)
+        # (c2regs builds hook lists at import; neartriage and tsweep, which read listings only, no longer load it)
+        y = run("-c", "import sys; sys.path.insert(0, %r); import neartriage, c2regs" % tl)
         check("neartriage: no note about events a build has no hooks for; a tool that imports it keeps them",
               ("match" in x.stdout, x.stderr, "events are not ported" in y.stderr), (True, "", True))
     # --by-case: the cases of a switch, placed in another order in the draft
@@ -6313,6 +6314,22 @@ def neartriage_saved_tests():
 
 
 neartriage_saved_tests()
+
+
+def tsweep_saved_tests():
+    """tools/tsweep.py (crates/tsweep and crates/listing) against saved answers."""
+    if _c2b.table() is not None:
+        skip("tsweep: the saved answers", "they name their builds: run with the default one")
+        return
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "tsweep_saved.py")], capture_output=True, text=True, cwd=HERE)
+    got = re.findall(r"^tsweep_saved \w+: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or r.returncode:
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("tsweep: the saved answers (tests/tsweep_saved.py: listing readers and scores on 4 builds' listings, and the "
+          "command lines' tables, hill searches and messages)", (len(got), [a == b for a, b in got]), (2, [True, True]))
+
+
+tsweep_saved_tests()
 
 
 def opsites_sse_nary_tests():

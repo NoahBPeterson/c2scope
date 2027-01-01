@@ -22,7 +22,7 @@ pub mod regs;
 pub mod report;
 pub mod review;
 pub mod sched;
-pub mod score;
+pub use listing::score;
 pub mod search;
 pub mod text;
 

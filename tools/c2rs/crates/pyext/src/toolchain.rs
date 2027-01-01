@@ -273,6 +273,21 @@ fn runners<'a>(cb: &'a Callbacks, local: &'a run::LocalRun<'a>, remote: &'a run:
     Runners { local: cb.local.as_ref().map(|_| local), remote: cb.remote.as_ref().map(|_| remote) }
 }
 
+/// One traced compile whose local or compile-server run, or /LTCG link, is a Python callable's (tsweep, sweep.rs).
+pub(crate) fn compile_through(ws: &Workspace, req: TraceRequest, notes: &Notes, local: Option<PyObject>, remote: Option<PyObject>,
+    ltcg: Option<PyObject>) -> tc::Result<run::TraceOutput> {
+    let cb = Callbacks { local, remote, ltcg, raised: RefCell::default() };
+    let (l, r) = (|a: &[String], e: &[(&str, String)]| cb.local(a, e), |a: &[String], c: &str, g: &str| cb.remote(a, c, g));
+    let mut req = req;
+    req.ltcg = cb.ltcg.as_ref().map(|_| &cb as &dyn LtcgLink);
+    let out = Tracer::new(ws, runners(&cb, &l, &r), notes)?.run(&req);
+    let raised = cb.raised.borrow_mut().take();
+    match raised {
+        Some(e) => Err(Error::Refused(e.to_string())),
+        None => out,
+    }
+}
+
 /// GIL-free work on values that hold Python objects: they are only used under with_gil.
 struct Sendable<T>(T);
 // SAFETY: `allow_threads` runs its closure on the calling thread, so nothing in it changes threads

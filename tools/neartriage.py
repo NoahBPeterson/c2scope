@@ -137,29 +137,11 @@ def api(cmd, **args):
 
 
 def to_listing(x):
-    """A tsweep.Instrs (or a plain list of (mnemonic, operands)) as the crate's Listing."""
-    def get(k, default=None):
-        return getattr(x, k, default)
-    symat = get("symat")
-    d = dict(rows=[[t[0], t[1]] for t in x], decoded=get("decoded") and [list(t[:4]) for t in x.decoded],
-             addrs=get("addrs") and list(x.addrs), va0=get("va0"), relocs=bool(get("relocs")), listing=bool(get("listing")),
-             jt=get("jt") or {}, bt=get("bt") or {}, tabref=get("tabref") or {}, labels=get("labels") or {},
-             cold=get("cold"), dropped=get("dropped"), notes=list(get("notes") or []),
-             symat=None if symat is None else [[a, n[0], n[1]] for a, n in symat.items()], walked=bool(get("walked")),
-             frame_reg=get("frame_reg"))
-    return d
+    return tsweep.to_listing(x)
 
 
 def from_listing(d):
-    out = tsweep.Instrs(tuple(r) for r in d["rows"])
-    out.decoded = None if d["decoded"] is None else [tuple(t) for t in d["decoded"]]
-    for k in ("addrs", "va0", "relocs", "listing", "cold", "dropped", "notes", "walked", "frame_reg"):
-        setattr(out, k, d[k])
-    for k in ("jt", "bt", "tabref"):
-        setattr(out, k, {int(a): b for a, b in d[k].items()})
-    out.labels = d["labels"]
-    out.symat = None if d["symat"] is None else {a: (i, m) for a, i, m in d["symat"]}
-    return out
+    return tsweep.from_listing(d)
 
 
 def read_orig(path=None, image=None, va=None, size=None, func=None, cold=()):

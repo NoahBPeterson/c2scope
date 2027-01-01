@@ -73,10 +73,12 @@ pub fn disasm(code: &[u8], at: u64, x64: bool) -> Option<Dis> {
     d.decode_out(&mut i);
     let len = first.size as usize;
     let k = if i.is_invalid() { None } else { Some(d.get_constant_offsets(&i)) };
+    // capstone's name of `f3 c3`, the two-byte return
     let mn = match first.mn.as_str() {
-        "fcomip" => "fcompi".to_string(), // capstone's names, as an orig.s has them
+        "ret" if bytes[0] == 0xf3 => "repz ret".to_string(),
+        "fcomip" => "fcompi".to_string(),
         "fucomip" => "fucompi".to_string(),
-        m => m.to_string(),
+        other => other.to_string(),
     };
     let branch = (0..i.op_count()).any(|n| matches!(i.op_kind(n), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64));
     let logic = matches!(mn.as_str(), "and" | "or" | "xor" | "test" | "mov" | "movabs");
@@ -194,7 +196,7 @@ fn memory(i: &Instruction, m: &inlinefind::code::Mem, mn: &str) -> String {
     if body.is_empty() {
         let v = if wide { i.memory_displacement64() } else { i.memory_displacement32() as u64 };
         body = unum(v);
-    } else if disp != 0 || base == Register::RIP {
+    } else if disp != 0 {
         body.push_str(if disp < 0 { " - " } else { " + " });
         body.push_str(&unum(disp.unsigned_abs()));
     }

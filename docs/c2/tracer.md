@@ -870,6 +870,10 @@ uv run tools/tsweep.py tmpl.cpp --func FUN_00c7e9a0@SceneOwner \
     --asm-vs orig.s --asm-func 'FUN_00c7e9a0@SceneOwner@@QAEXPAUArgument@@PBD@Z' -- /TP /MT /GS /EHsc /Gy
 ```
 
+`tools/tsweep.py` starts `c2scope tsweep` (crates/tsweep; the listing readers and the scores are crates/listing,
+which the Python tools that import `tsweep` also use through it). `--metric` / `--show` are read by the engine: the
+operators, literals, names and string methods the script's `--help` lists, not arbitrary Python.
+
 The template uses `sweep.py`'s `{{a<|>b}}` alternatives. Every combination is traced (the `regs` hooks, the
 `scratch` hooks, or both, chosen from the names the expressions use) and ranked by `--metric`, lower first. Use it
 when the fix is "make X outrank Y" or "get eax at +0xa8", where most steps toward the fix look like no progress in
@@ -905,7 +909,7 @@ bytes. The names available are listed in the script's docstring:
   address. Over the aligned pairs with equal keys, the original's number minus our addend is the symbol's address:
   one number per symbol of ours over the function. Each pair that disagrees with its symbol's most frequent number
   (ties: the first seen) counts 1, in `fields` and in the part `addends`; `tsweep.addend_diffs(ours, orig)` returns
-  the rows (symbol, both addresses, both addends), `addend_text` one clause per symbol. With every number seen once
+  the rows (symbol, both addresses, both addends); neartriage's `addend_text` says one clause per symbol. With every number seen once
   and the original's addends a rearrangement of ours (two loads of one global the other way round), every field that
   differs counts and the rows say `exchanged`. What it leaves out: call and jump targets; a symbol with one field in
   the function (nothing to compare it with); our side without relocation names (a listing with no `.obj` beside it,

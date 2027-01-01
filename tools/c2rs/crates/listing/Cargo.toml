@@ -1,0 +1,15 @@
+[package]
+name = "listing"
+version.workspace = true
+edition.workspace = true
+description = "Listings of a function's code and the scores that compare two of them"
+
+[dependencies]
+c2core.workspace = true
+indexmap.workspace = true
+inlinefind.workspace = true
+metrics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }

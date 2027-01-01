@@ -848,7 +848,7 @@ def _rs_residual(ours, orig):
 
 
 def residual(ours, orig, fname=None):
-    """rest_kinds' lines with their class (RESIDUAL_CLASSES): [(class, line)]. (Rust: tools/c2rs/crates/c2force/src/score.rs.)"""
+    """rest_kinds' lines with their class (RESIDUAL_CLASSES): [(class, line)]. (Rust: tools/c2rs/crates/listing/src/score.rs.)"""
     r = _rs_residual(ours, orig)
     return [tuple(x) for x in r["lines"]]
 
@@ -858,7 +858,7 @@ def residual_class(ours, orig):
     them, detail: rest_kinds' lines}; class None at bdiff 0. bdiff above 0 at rdiff 0 is `register` (the same
     instructions in the same order, other registers: a choice not forced, or refused), and a difference none of the
     classes covers (bdiff counts relocations, call targets or a range past the function's end) is `other`.
-    (Rust: tools/c2rs/crates/c2force/src/score.rs.)"""
+    (Rust: tools/c2rs/crates/listing/src/score.rs.)"""
     r = _rs_residual(ours, orig)
     c = r["class"]
     return {"class": c["class"], "classes": c["classes"], "detail": c["detail"]}
@@ -1539,7 +1539,7 @@ def pad_diffs(ours, orig):
     number of other differing stretches; those past the last match on one side only are not counted: our EH
     funclets, the original's range running into its neighbour). M&B 0x40dc50: forced aligned 8 from one `npad 1`
     before a loop's tail label the original does not have.
-    (Rust: tools/c2rs/crates/c2force/src/score.rs.)"""
+    (Rust: tools/c2rs/crates/listing/src/score.rs.)"""
     r = tsweep._rs_score(ours, orig, ("reg", "pads"))
     return [tuple(x) for x in r["pads"]["pads"]], r["pads"]["other"]
 
@@ -2691,7 +2691,7 @@ def diff_keys(ours, orig):
     """(our bdiff key index per listing instruction (None: not a key), the sorted key indices of ours that bdiff's
     alignment leaves unmatched or pairs with a differing instruction, and where the original's unmatched
     instructions sit in ours): where our code differs from the original.
-    (Rust: tools/c2rs/crates/c2force/src/score.rs.)"""
+    (Rust: tools/c2rs/crates/listing/src/score.rs.)"""
     r = tsweep._rs_score(ours, orig, ("diffkeys",))
     return r["diffkeys"]["kidx"], r["diffkeys"]["bad"]
 

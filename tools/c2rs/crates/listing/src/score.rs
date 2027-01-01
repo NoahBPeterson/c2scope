@@ -1,18 +1,10 @@
-//! tools/tsweep.py's scores of two listings: bdiff and its parts (_bparts, with the addend check), rdiff and its
-//! parts (_rparts / _rscore) and regdiff. Python reads the listings (capstone text of each instruction, which
-//! fields hold a relocation, the addresses) and hands them over; the keys, the alignment and the counts are made
-//! here.
+//! bdiff and its parts (with the addend check), rdiff and its parts and regdiff: the scores every tool that ranks a
+//! variant uses (tools/tsweep.py's). Also c2force's readings of two listings that are made of them.
 use regex::Regex;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
-
-macro_rules! rx {
-    ($p:expr) => {{
-        static R: OnceLock<Regex> = OnceLock::new();
-        R.get_or_init(|| Regex::new($p).unwrap())
-    }};
-}
 
 const X64REG: &str = r"r[abcd]x|r[sd]i|r[sb]p|r(?:[89]|1[0-5])[dwb]?|[sd]il|[sb]pl|";
 
@@ -264,6 +256,70 @@ fn bkey(cx: &Cx, d: &(String, String, bool, bool), rng: &Rng) -> Vec<String> {
 
 type Keys = Vec<Vec<String>>;
 
+/// A relocated field that reads another offset of its symbol than the original's. In JSON a list:
+/// [symbol, our address, the original's, our addend, the original's or null, exchanged].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addend {
+    pub symbol: String,
+    pub our_va: i64,
+    pub orig_va: i64,
+    pub ours: i64,
+    pub orig: Option<i64>,
+    pub exchanged: bool,
+}
+
+impl Serialize for Addend {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (&self.symbol, self.our_va, self.orig_va, self.ours, self.orig, self.exchanged).serialize(s)
+    }
+}
+
+/// bdiff and its parts: n (the score), fields (aligned pairs differing in a field), jumps (aligned jumps to another
+/// target), shifts (changes of the byte offset between aligned pairs), moved (aligned pairs at another byte offset than
+/// the original's; not part of n), addends (among fields), why (their rows).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BParts {
+    pub n: usize,
+    pub fields: usize,
+    pub jumps: usize,
+    pub shifts: usize,
+    pub moved: usize,
+    pub addends: usize,
+    pub why: Vec<Addend>,
+}
+
+/// A read that disagrees with the value binding: (our index, the original's, our name, the original's, what ours was
+/// bound to, what the original's was bound to). In JSON a list.
+#[derive(Clone, Debug)]
+pub struct Why {
+    ours: usize,
+    orig: usize,
+    x: N,
+    y: N,
+    fw: Option<N>,
+    bw: Option<N>,
+}
+
+impl Serialize for Why {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (self.ours, self.orig, &self.x, &self.y, &self.fw, &self.bw).serialize(s)
+    }
+}
+
+/// rdiff and its parts: unmatched, moved, fields, reads (register and frame-slot reads that disagree with the value
+/// binding), order, renamed (aligned value definitions in another register or slot: not part of n).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RParts {
+    pub n: usize,
+    pub unmatched: usize,
+    pub moved: usize,
+    pub fields: usize,
+    pub reads: usize,
+    pub order: usize,
+    pub renamed: usize,
+    pub why: Vec<Why>,
+}
+
 /// tsweep._bside: (keys, {address: key index}, {key index: jump target address})
 fn bside(cx: &Cx, s: &Side, rng: &Rng) -> (Keys, BTreeMap<i64, usize>, HashMap<usize, i64>) {
     let (mut out, mut at, mut tg): (Keys, BTreeMap<i64, usize>, HashMap<usize, i64>) = (vec![], BTreeMap::new(), HashMap::new());
@@ -361,7 +417,7 @@ fn bfields(d: &(String, String, bool, bool)) -> [Option<i64>; 2] {
 
 #[allow(clippy::too_many_arguments)]
 fn addend_diffs(cx: &Cx, ours: &Side, orig: &Side, a: &Keys, b: &Keys, amap: &BTreeMap<usize, usize>, ka: &HashMap<usize, i64>,
-                kb: &HashMap<usize, i64>) -> Vec<Value> {
+                kb: &HashMap<usize, i64>) -> Vec<Addend> {
     let Some(sym) = &ours.symat else { return vec![] };
     if cx.x64 || sym.is_empty() || !ours.relocs || !orig.has_dec || !orig.has_addrs {
         return vec![];
@@ -393,7 +449,7 @@ fn addend_diffs(cx: &Cx, ours: &Side, orig: &Side, a: &Keys, b: &Keys, amap: &BT
             }
         }
     }
-    let mut out: Vec<(i64, Value)> = vec![];
+    let mut out: Vec<Addend> = vec![];
     for name in &names {
         let rows = &seen[name];
         let mut count: HashMap<&(Option<String>, i64), usize> = HashMap::new();
@@ -416,7 +472,7 @@ fn addend_diffs(cx: &Cx, ours: &Side, orig: &Side, a: &Keys, b: &Keys, amap: &BT
             if rem == 0 && x == y {
                 for r in rows {
                     if (r.4 - d - r.3) & 0xffff_ffff != 0 {
-                        out.push((r.1, json!([name, r.1, r.2, signed(r.3), signed((r.4 - d) & 0xffff_ffff), true])));
+                        out.push(Addend { symbol: name.clone(), our_va: r.1, orig_va: r.2, ours: signed(r.3), orig: Some(signed((r.4 - d) & 0xffff_ffff)), exchanged: true });
                     }
                 }
                 continue;
@@ -424,16 +480,16 @@ fn addend_diffs(cx: &Cx, ours: &Side, orig: &Side, a: &Keys, b: &Keys, amap: &BT
         }
         for r in rows {
             if &r.0 != base {
-                let o = if r.0 .0 == base.0 { json!(signed((r.4 - base.1) & 0xffff_ffff)) } else { Value::Null };
-                out.push((r.1, json!([name, r.1, r.2, signed(r.3), o, false])));
+                let o = (r.0 .0 == base.0).then(|| signed((r.4 - base.1) & 0xffff_ffff));
+                out.push(Addend { symbol: name.clone(), our_va: r.1, orig_va: r.2, ours: signed(r.3), orig: o, exchanged: false });
             }
         }
     }
-    out.sort_by_key(|r| r.0);
-    out.into_iter().map(|r| r.1).collect()
+    out.sort_by_key(|r| r.our_va);
+    out
 }
 
-fn bparts(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
+fn bparts(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> BParts {
     let rng = address_range(ours, va0);
     let (a, at_a, tg_a) = bside(cx, ours, &rng);
     let (b, at_b, tg_b) = bside(cx, orig, &rng);
@@ -441,7 +497,7 @@ fn bparts(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
     let sb: Vec<String> = b.iter().map(|k| bshape(cx, k)).collect();
     let bl = blocks(&sa, &sb);
     if bl.is_empty() {
-        return json!({"n": a.len() + b.len(), "fields": 0, "jumps": 0, "shifts": 0, "moved": 0, "addends": 0, "why": []});
+        return BParts { n: a.len() + b.len(), ..BParts::default() };
     }
     let last = bl[bl.len() - 1];
     let matched: usize = bl.iter().map(|m| m.2).sum();
@@ -476,14 +532,17 @@ fn bparts(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
             prev = Some(dlt);
         }
     }
-    let rows = addend_diffs(cx, ours, orig, &a, &b, &amap, &ka, &kb);
-    let addends = rows.iter().map(|r| r[1].as_i64().unwrap_or(0)).collect::<HashSet<_>>().len();
+    let why = addend_diffs(cx, ours, orig, &a, &b, &amap, &ka, &kb);
+    let addends = why.iter().map(|r| r.our_va).collect::<HashSet<_>>().len();
     let fields = amap.iter().filter(|(i, j)| a[**i] != b[**j]).count() + addends;
-    json!({"n": n + fields + jumps + shifts, "fields": fields, "jumps": jumps, "shifts": shifts, "moved": moved, "addends": addends,
-           "why": rows})
+    BParts { n: n + fields + jumps + shifts, fields, jumps, shifts, moved, addends, why }
 }
 
 fn regdiff(cx: &Cx, ours: &Side, orig: &Side) -> usize {
+    regdiff_rows(cx, &ours.cs, &orig.cs)
+}
+
+fn regdiff_rows(cx: &Cx, ours: &[(String, String)], orig: &[(String, String)]) -> usize {
     let keys = |rows: &[(String, String)]| -> Vec<String> {
         let mut out: Vec<String> = vec![];
         for (mn, ops) in rows {
@@ -495,7 +554,7 @@ fn regdiff(cx: &Cx, ours: &Side, orig: &Side) -> usize {
         }
         out
     };
-    let (a, b) = (keys(&ours.cs), keys(&orig.cs));
+    let (a, b) = (keys(ours), keys(orig));
     let bl = blocks(&a, &b);
     if bl.is_empty() {
         return a.len() + b.len();
@@ -515,11 +574,13 @@ enum N {
     S(char, i64),
 }
 
-fn nj(n: &N) -> Value {
-    match n {
-        N::R(r) => json!(r),
-        N::P(a, b) => json!([a, b]),
-        N::S(c, d) => json!([c.to_string(), d]),
+impl Serialize for N {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            N::R(r) => r.serialize(s),
+            N::P(a, b) => (a, b).serialize(s),
+            N::S(c, d) => (c, d).serialize(s),
+        }
     }
 }
 
@@ -681,7 +742,7 @@ fn rview(cx: &Cx, keys: &Keys) -> Vec<View> {
     out
 }
 
-fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<Value>) {
+fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> RParts {
     let (va, vb) = (rview(cx, ka), rview(cx, kb));
     let sa: Vec<String> = va.iter().map(|x| joined(&x.shape)).collect();
     let sb: Vec<String> = vb.iter().map(|x| joined(&x.shape)).collect();
@@ -692,7 +753,7 @@ fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<
     };
     if bl.is_empty() {
         let n = sa.len() + sb.len();
-        return (json!({"n": n, "unmatched": n, "moved": 0, "fields": 0, "reads": 0, "order": 0, "renamed": 0}), vec![]);
+        return RParts { n, unmatched: n, ..RParts::default() };
     }
     let last = bl[bl.len() - 1];
     let mut amap: BTreeMap<usize, usize> = bl.iter().flat_map(|m| (0..m.2).map(move |k| (m.0 + k, m.1 + k))).collect();
@@ -706,7 +767,7 @@ fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<
     let same_fields = |x: &[String], y: &[String]| -> bool {
         x.len() == y.len() && x[0] == y[0] && x[1..].iter().zip(y[1..].iter()).all(|(p, q)| rnum.replace_all(p, "#") == rnum.replace_all(q, "#"))
     };
-    let mut pair = |exact: bool, ua: &mut Vec<usize>, ub: &mut Vec<usize>, amap: &mut BTreeMap<usize, usize>| -> usize {
+    let pair = |exact: bool, ua: &mut Vec<usize>, ub: &mut Vec<usize>, amap: &mut BTreeMap<usize, usize>| -> usize {
         let mut n = 0;
         for i in ua.clone() {
             let p = keys.partition_point(|x| *x < i);
@@ -763,7 +824,6 @@ fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<
                     pairs.push((r(x0), r(&y0)));
                     pairs.push((r(x1), r(&y1)));
                 }
-                (N::P(x0, _), N::P(..)) => pairs.push((r(x0), y.clone())),
                 (N::P(x0, _), y) => pairs.push((r(x0), y.clone())),
                 (x, N::P(y0, _)) => pairs.push((x.clone(), r(y0))),
                 (x, y) => pairs.push((x.clone(), y.clone())),
@@ -777,7 +837,7 @@ fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<
                 continue;
             }
             reads += 1;
-            why.push(json!([i, j, nj(x), nj(y), fw.get(x).map(nj), bw.get(y).map(nj)]));
+            why.push(Why { ours: i, orig: j, x: x.clone(), y: y.clone(), fw: fw.get(x).cloned(), bw: bw.get(y).cloned() });
             bind(&mut fw, &mut bw, x, y);
         }
         for (x, y) in [(&a.wreg, &b.wreg), (&a.wslot, &b.wslot)] {
@@ -793,17 +853,14 @@ fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<
         }
     }
     let unmatched = ua.len() + ub.len();
-    (json!({"n": unmatched + moved + fields + reads + order, "unmatched": unmatched, "moved": moved, "fields": fields, "reads": reads,
-            "order": order, "renamed": renamed}), why)
+    RParts { n: unmatched + moved + fields + reads + order, unmatched, moved, fields, reads, order, renamed, why }
 }
 
-/// tsweep._rscore: aligned register-blind, and as bdiff aligns: the lower score.
-fn rscore(cx: &Cx, ka: &Keys, kb: &Keys, win: i64) -> Value {
-    let (r0, w0) = rparts1(cx, ka, kb, win, false);
-    let (r1, w1) = rparts1(cx, ka, kb, win, true);
-    let (mut r, w) = if r1["n"].as_u64() < r0["n"].as_u64() { (r1, w1) } else { (r0, w0) };
-    r["why"] = json!(w);
-    r
+/// Aligned register-blind, and as bdiff aligns: the lower score.
+fn rscore(cx: &Cx, ka: &Keys, kb: &Keys, win: i64) -> RParts {
+    let r0 = rparts1(cx, ka, kb, win, false);
+    let r1 = rparts1(cx, ka, kb, win, true);
+    if r1.n < r0.n { r1 } else { r0 }
 }
 
 /// c2force.py's pad_diffs: the alignment pads one listing has and the other not (or of another length).
@@ -854,7 +911,7 @@ pub fn compare(text: &str) -> Result<Compared, String> {
     let cx = Cx::new(inp["x64"].as_bool().unwrap_or(false));
     let (ours, orig) = (side(&inp["ours"]), side(&inp["orig"]));
     let bdiff = if ours.has_dec {
-        bparts(&cx, &ours, &orig, inp["va0"].as_i64())["n"].as_u64().unwrap_or(0) as usize
+        bparts(&cx, &ours, &orig, inp["va0"].as_i64()).n
     } else {
         regdiff(&cx, &ours, &orig)
     };
@@ -1030,50 +1087,48 @@ elements c2 made but coloured apart or together are `csplit` / `cjoin` (`--deriv
     let rng = address_range(ours, va0);
     let rp = rscore(cx, &bside(cx, ours, &rng).0, &bside(cx, orig, &rng).0, win);
     let pads = pad_diffs(cx, ours, orig);
-    let n = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0);
-    if n(&rp, "unmatched") != 0 {
+    if rp.unmatched != 0 {
         out.push(("icount", format!("{} instruction(s) on one side only (instruction selection, an extra or missing load / \
 store / compare, a hoisted or sunk value, a value kept in memory in one stretch: a spill split): \
 `icount.py SRC --func F --asm-vs ORIG` names each one's pass and lever; a dead store kept or \
-dropped: `realize.py edit SRC --func F keep:VAR`; a split: `c2trace.py regs` / `rasim want`", n(&rp, "unmatched"))));
+dropped: `realize.py edit SRC --func F keep:VAR`; a split: `c2trace.py regs` / `rasim want`", rp.unmatched)));
     }
-    if n(&bp, "jumps") != 0 {
+    if bp.jumps != 0 {
         out.push(("layout", format!("block layout: {} aligned jump(s) to another target (the block order, a tail merged or \
 copied, jump threading): `c2trace.py il --diff` for the pass, docs/c2/layout.md; post-allocation \
-merges and copies: `--derive ...,flow`, `c2trace.py merges SRC --func F --pairs`", n(&bp, "jumps"))));
+merges and copies: `--derive ...,flow`, `c2trace.py merges SRC --func F --pairs`", bp.jumps)));
     }
-    if n(&rp, "moved") != 0 {
+    if rp.moved != 0 {
         out.push(("order", format!("issue order: {} instruction(s) moved within a region and no order line applies: \
 `schedwant.py SRC --func F --asm-vs ORIG` (the original's order per region, and --dagdiff for \
-the edge that blocks it)", n(&rp, "moved"))));
+the edge that blocks it)", rp.moved)));
     }
-    if n(&rp, "reads") != 0 {
+    if rp.reads != 0 {
         out.push(("register", format!("registers: {} read(s) of another register than the value's binding, no reg / \
 scratch line derived for them (the `skip` lines above say why per value): `c2trace.py regmap`, \
-`rasim want`; eax/ecx/edx picks: `c2trace.py scratch --why`", n(&rp, "reads"))));
+`rasim want`; eax/ecx/edx picks: `c2trace.py scratch --why`", rp.reads)));
     }
-    if n(&rp, "fields") != 0 && fa == fb {
+    if rp.fields != 0 && fa == fb {
         out.push(("fields", format!("{} aligned instruction(s) differ in a displacement or immediate (a frame offset: \
 `c2trace.py slots SRC --func F --orig ORIG`; a constant or a member offset: the source's types, \
-`framefields.py`)", n(&rp, "fields"))));
+`framefields.py`)", rp.fields)));
     }
-    if n(&bp, "addends") != 0 {
-        let rows: Vec<&Value> = bp["why"].as_array().into_iter().flatten().collect();
+    if bp.addends != 0 {
         let mut names: Vec<&str> = vec![];
-        for r in &rows {
-            let nm = r[0].as_str().unwrap_or("");
+        for r in &bp.why {
+            let nm = r.symbol.as_str();
             if !names.contains(&nm) {
                 names.push(nm);
             }
         }
         let sg = |v: i64| format!("{}{}", if v < 0 { "-" } else { "+" }, v.abs());
         let mut cl: Vec<String> = names.iter().take(4).map(|nm| {
-            let rs: Vec<&&Value> = rows.iter().filter(|r| r[0].as_str().unwrap_or("") == *nm).collect();
+            let rs: Vec<&Addend> = bp.why.iter().filter(|r| r.symbol == *nm).collect();
             format!("{} {} against the original's {}{} at {}", nm,
-                rs.iter().map(|r| sg(r[3].as_i64().unwrap_or(0))).collect::<Vec<_>>().join("/"),
-                rs.iter().map(|r| r[4].as_i64().map_or("another symbol".to_string(), sg)).collect::<Vec<_>>().join("/"),
-                if rs[0][5].as_bool().unwrap_or(false) || rs[0][5].as_i64().unwrap_or(0) != 0 { " (exchanged)" } else { "" },
-                rs.iter().map(|r| { let v = r[1].as_i64().unwrap_or(0); if v < 0 { format!("-{:#x}", -v) } else { format!("{:#x}", v) } }).collect::<Vec<_>>().join("/"))
+                rs.iter().map(|r| sg(r.ours)).collect::<Vec<_>>().join("/"),
+                rs.iter().map(|r| r.orig.map_or("another symbol".to_string(), sg)).collect::<Vec<_>>().join("/"),
+                if rs[0].exchanged { " (exchanged)" } else { "" },
+                rs.iter().map(|r| { let v = r.our_va; if v < 0 { format!("-{:#x}", -v) } else { format!("{:#x}", v) } }).collect::<Vec<_>>().join("/"))
         }).collect();
         if names.len() > 4 {
             cl.push(format!("{} more symbol(s)", names.len() - 4));
@@ -1081,7 +1136,7 @@ scratch line derived for them (the `skip` lines above say why per value): `c2tra
         out.push(("fields", format!("{} relocated field(s) read another offset of the same symbol than the original's: {} \
 (another member of the global in the source; exchanged: two loads of one global the other way \
 round, their registers traded: two `scratch` / `reg` lines, or the order the source mentions \
-the members in)", n(&bp, "addends"), cl.join("; "))));
+the members in)", bp.addends, cl.join("; "))));
     }
     let pl: Vec<String> = pads["pads"].as_array().into_iter().flatten().take(4).map(|p| {
         let o = p[0].as_i64().unwrap_or(0);
@@ -1092,11 +1147,11 @@ the members in)", n(&bp, "addends"), cl.join("; "))));
     }
     let lines: Vec<Value> = out.iter().map(|(c, l)| json!([c, l])).collect();
     // residual_class
-    let class = if n(&bp, "n") == 0 {
+    let class = if bp.n == 0 {
         json!({"class": null, "classes": [], "detail": []})
     } else {
         let mut ks = out.clone();
-        if n(&rp, "n") == 0 && !ks.iter().any(|x| x.0 == "register") && n(&bp, "addends") == 0 {
+        if rp.n == 0 && !ks.iter().any(|x| x.0 == "register") && bp.addends == 0 {
             if regdiff(cx, ours, orig) == 0 {
                 ks.push(("slot", "frame slots only (rdiff 0, regdiff 0): the same instructions and registers, other \
 [esp+N] / [ebp+N] offsets: elements paired or ordered another way: `slotwant.py SRC --func F \
@@ -1142,50 +1197,49 @@ fn typed(s: &Listing) -> Side {
     }
 }
 
-/// tsweep.address_range: the image addresses (low, high) and the constants of that range `ours` holds.
+/// The image addresses (low, high) and the constants of that range `ours` holds (tsweep.address_range).
 pub fn range_of(x64: bool, ours: &Listing, va0: Option<i64>) -> (i64, i64, HashSet<i64>) {
     let r = address_range(&typed(ours), va0);
     let _ = x64;
     (r.lo, r.hi, r.known)
 }
 
-/// tsweep._bside: (keys, {address: key index}, {key index: jump target address}).
+/// (keys, {address: key index}, {key index: jump target address}) of one side (tsweep._bside).
 pub fn keys_of(x64: bool, s: &Listing, lo: i64, hi: i64, known: &HashSet<i64>) -> (Vec<Vec<String>>, BTreeMap<i64, usize>, HashMap<usize, i64>) {
     bside(&Cx::new(x64), &typed(s), &Rng { lo, hi, known: known.clone() })
 }
 
-/// A relocated field that reads another offset of its symbol (tsweep._addend_diffs).
-pub struct Addend {
-    pub symbol: String,
-    pub our_va: i64,
-    pub orig_va: i64,
-    pub ours: i64,
-    pub orig: Option<i64>,
-    pub exchanged: bool,
-}
-
-/// tsweep.regdiff of two listings as capstone writes them: (mnemonic, operands) each.
-pub fn regdiff_of(x64: bool, ours: &[(String, String)], orig: &[(String, String)]) -> usize {
-    let side = |rows: &[(String, String)]| {
-        let mut s = typed(&Listing { dec: &[], addrs: None, relocs: false, symat: None });
-        s.cs = rows.to_vec();
-        s
-    };
-    regdiff(&Cx::new(x64), &side(ours), &side(orig))
-}
-
 /// (bdiff, its addend rows).
 pub fn bdiff_of(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> (i64, Vec<Addend>) {
-    let v = bparts(&Cx::new(x64), &typed(ours), &typed(orig), va0);
-    let why = v["why"].as_array().into_iter().flatten().map(|r| Addend {
-        symbol: r[0].as_str().unwrap_or("").to_string(),
-        our_va: r[1].as_i64().unwrap_or(0),
-        orig_va: r[2].as_i64().unwrap_or(0),
-        ours: r[3].as_i64().unwrap_or(0),
-        orig: r[4].as_i64(),
-        exchanged: r[5].as_bool().unwrap_or(false),
-    }).collect();
-    (v["n"].as_i64().unwrap_or(0), why)
+    let p = bparts_of(x64, ours, orig, va0);
+    (p.n as i64, p.why)
+}
+
+/// bdiff and its parts of two listings.
+pub fn bparts_of(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> BParts {
+    bparts(&Cx::new(x64), &typed(ours), &typed(orig), va0)
+}
+
+/// rdiff and its parts of two listings' keys (`keys_of` under one address range).
+pub fn rparts_of(x64: bool, ka: &[Vec<String>], kb: &[Vec<String>], win: i64) -> RParts {
+    rscore(&Cx::new(x64), &ka.to_vec(), &kb.to_vec(), win)
+}
+
+/// regdiff: (mnemonic, operands) rows in capstone's form, aligned on mnemonic and registers.
+pub fn regdiff_of(x64: bool, ours: &[(String, String)], orig: &[(String, String)]) -> usize {
+    regdiff_rows(&Cx::new(x64), ours, orig)
+}
+
+/// (mnemonic, registers) of one instruction, ("npad", []) for an alignment pad (tsweep._key).
+pub fn key_of(x64: bool, mn: &str, ops: &str) -> (String, Vec<String>) {
+    static CX: [OnceLock<Cx>; 2] = [OnceLock::new(), OnceLock::new()];
+    key(CX[usize::from(x64)].get_or_init(|| Cx::new(x64)), mn, ops)
+}
+
+/// The registers each operand of a bdiff key names (tsweep._bshape).
+pub fn shape_of(x64: bool, k: &[String]) -> (String, Vec<Vec<String>>) {
+    let cx = Cx::new(x64);
+    (k.first().cloned().unwrap_or_default(), k.iter().skip(1).map(|o| cx.regs(o)).collect())
 }
 
 /// IN {x64, va0, win, want: [b | r | reg ..], ours: SIDE, orig: SIDE} or {x64, win, ka: [[key ..]], kb} (_rscore)
@@ -1218,11 +1272,11 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
         out["diffkeys"] = diff_keys(&cx, &ours, &orig, va0);
     }
     if want.contains(&"b") {
-        out["b"] = bparts(&cx, &ours, &orig, va0);
+        out["b"] = json!(bparts(&cx, &ours, &orig, va0));
     }
     if want.contains(&"r") {
         let rng = address_range(&ours, va0);
-        out["r"] = rscore(&cx, &bside(&cx, &ours, &rng).0, &bside(&cx, &orig, &rng).0, win);
+        out["r"] = json!(rscore(&cx, &bside(&cx, &ours, &rng).0, &bside(&cx, &orig, &rng).0, win));
     }
     if want.contains(&"reg") {
         out["reg"] = json!(regdiff(&cx, &ours, &orig));

@@ -1,7 +1,7 @@
 # tsweep.bdiff's addend check: a relocated data field is masked in bdiff's keys, addend included, so a draft that reads
 # another member of one global than the original (`mov edx, [g+0x84]` against `[g+0x88]`) scored bdiff 0: c2force said
 # MATCH, neartriage `match`. The original's address minus our addend must be one number per symbol of ours over the
-# function (tsweep._addend_diffs). Compiled: tests/data/addend.c; the originals are its own object with the relocated
+# function (tsweep.addend_diffs). Compiled: tests/data/addend.c; the originals are its own object with the relocated
 # fields given addresses, some of them moved.
 import subprocess as _sp, sys as _sys, tempfile as _tf
 

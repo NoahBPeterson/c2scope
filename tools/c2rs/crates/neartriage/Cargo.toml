@@ -9,6 +9,7 @@ c2core.workspace = true
 c2force.workspace = true
 inlinefind.workspace = true
 metrics.workspace = true
+listing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
