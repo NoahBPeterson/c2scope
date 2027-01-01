@@ -37,7 +37,7 @@ the skipped variants per family). A function whose body is not in
 its unit (a template member instantiated from a header) is SKIP with where the body is, without a compile. rwsweep's
 unit / estimate / progress / CUT OFF lines are relayed while a row runs (docs/c2/tracer.md "converge").
 """
-import argparse, collections, glob, json, os, re, subprocess, sys, time
+import argparse, collections, difflib, glob, json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -215,7 +215,9 @@ def verify(x, outdir, table, cis, stage=None, vdir=None):
             continue
         with open(os.path.join(outdir, x["va"] + ".cpp"), "w") as f:
             f.write(open(p).read())
-        d = subprocess.run(["diff", "-u", x["src"], p], capture_output=True, text=True).stdout
+        was, now = (open(q, errors="replace").read().splitlines(True) for q in (x["src"], p))
+        d = "".join(ln if ln.endswith("\n") else ln + "\n\\ No newline at end of file\n"
+                    for ln in difflib.unified_diff(was, now, x["src"], p))         # Windows has no `diff`
         with open(os.path.join(outdir, x["va"] + ".diff"), "w") as f:
             f.write(d)
         d = described(table, vdir, v)

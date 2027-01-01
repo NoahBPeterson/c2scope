@@ -4713,7 +4713,7 @@ def cheapunit_tests():
                         "alias", "--", "/TP"], capture_output=True, text=True, cwd=HERE)
     why = converge.not_rewritable(dict(src=tu, sym=sym, flags="/O2 /TP"))
     check("cheapunit: a template member from a header: `not rewritable here: body in tmpl.h`, before any compile",
-          (bool(re.search(r"not rewritable here: body in \S*tests/data/cheapunit/tmpl\.h \(template class Box",
+          (bool(re.search(r"not rewritable here: body in \S*tests[\\/]data[\\/]cheapunit[\\/]tmpl\.h \(template class Box",
                           r.stdout + r.stderr)), "include snapshot" in r.stdout, why and why.startswith(
                               "not rewritable here: body in ") and why.split()[5].endswith("tmpl.h")),
           (True, False, True))
