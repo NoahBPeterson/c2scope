@@ -6298,6 +6298,34 @@ def tsweep_saved_tests():
 tsweep_saved_tests()
 
 
+def sumorder_tests():
+    """tools/sumorder.py on tests/data/sumorder/sum.cpp (own source): the original is the same function with one helper
+    call's parameters reversed. The search finds that edit (bdiff 0) and leaves nothing but the best source behind."""
+    if ARCH or not BUILD.startswith(("13.10", "14.00")):
+        return
+    src, fn = os.path.join(HERE, "tests", "data", "sumorder", "sum.cpp"), "?turn_all@Shape@@QAEXABUM@@H@Z"
+    with tempfile.TemporaryDirectory(prefix="sumorder_") as d:
+        s = open(src).read()
+        h = s[s.index("inline V turn("):s.index("struct Shape")]
+        s = s.replace("struct Shape", h.replace("turn(const M& m, const V& p)", "turn_r(const V& p, const M& m)") +
+                      "struct Shape").replace("recs[i].p = turn(m, recs[i].p)", "recs[i].p = turn_r(recs[i].p, m)")
+        o_src, o, out = (os.path.join(d, x) for x in ("orig.cpp", "orig.s", "out"))
+        open(o_src, "w").write(s)
+        run = lambda t, *a: subprocess.run([sys.executable, os.path.join(HERE, "tools", t)] + list(a) + ["--", "/O2"],
+                                           capture_output=True, text=True, cwd=HERE)
+        run("opsites.py", "orig", o_src, "--func", fn, "--out", o)
+        r = run("sumorder.py", src, "--func", fn, "--asm-vs", o, "--out", out, "--classes", "helper-params,op-swap",
+                "--depth", "1")
+        if VERBOSE:
+            print(r.stdout[-2000:], r.stderr[-800:])
+        check("sumorder: the reversed-parameter copy is found (bdiff 0), only the best source is left",
+              (r.returncode, bool(re.search(r"# best: bdiff \d+ -> 0, WRONG \d+ -> 0: helper-params at line 24", r.stdout)),
+               sorted(os.listdir(out)) if os.path.isdir(out) else None), (0, True, ["best_sum.cpp"]))
+
+
+sumorder_tests()
+
+
 def opsites_sse_nary_tests():
     """opsites.nary on a sum whose steps are SSE instructions (no linear result to follow): a status, not a KeyError
     (Spore 0x00d6b020, reported by the spore-decomp session). tests/data/opsites/sse_nary.cpp against the listing of
@@ -6842,7 +6870,7 @@ def opsites_nary_tests():
     13, the Mount & Blade light_mesh report). tests/data/opsites/nary.cpp (x86, this build): the base against compiles
     of the same source with other keys (/DSWAP: first references the other way round, /DPAD=n: n dead locals), whose
     traced sorts are the truth."""
-    if not _c2b.name().startswith(("13.10", "14.00.5", "15.00.3")):
+    if ARCH or not BUILD.startswith(("13.10", "14.00", "15.00.3")):
         skip("opsites n-ary (6 checks)", "13.10, 14.00 and 15.00 x86")
         return
     src = os.path.join(HERE, "tests", "data", "opsites", "nary.cpp")

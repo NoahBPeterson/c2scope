@@ -1,0 +1,14 @@
+[package]
+name = "sumorder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c2core.workspace = true
+symkeys.workspace = true
+opsites.workspace = true
+c2force.workspace = true
+metrics.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+rayon.workspace = true
