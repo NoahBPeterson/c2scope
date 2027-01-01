@@ -20,6 +20,7 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           KIND KEY IDS TAKEN FALLS`, `region R NODES FIRST LAST ISSUE-ORDER`, `site KIND SITE VISITS`)
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
+import atexit
 import collections
 import difflib
 import glob
@@ -961,6 +962,8 @@ def main(argv):
     a = ap.parse_args(tool)
     arch = c2trace.c2build.get("arch")
     keep = c2trace.keep_path(a.keep) if a.keep else tempfile.mkdtemp(prefix="c2force17_")
+    if not a.keep:
+        atexit.register(shutil.rmtree, keep, ignore_errors=True)
     src = os.path.abspath(a.src)
     _, obj0 = compile17(src, cl, os.path.join(keep, "base"), [])
     f0 = functions(obj0)

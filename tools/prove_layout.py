@@ -47,11 +47,13 @@ built as the project builds it, its /LTCG link run by the traced toolchain's lin
 is not true. Needs the 17.00-x86 compiler set up (docs/c2/c2force.md "cl 17.00", "Setup").
 """
 import argparse
+import atexit
 import concurrent.futures as cf
 import itertools
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -744,6 +746,8 @@ def main():
     image, (marks, _p) = target.Image(), markers.read()
     want = [int(x, 16) for x in a.va] or sorted(v for v, m in marks.items() if m[0] in ("layout", "forced"))
     keep = a.keep or tempfile.mkdtemp(prefix="prove_layout_")
+    if not a.keep:
+        atexit.register(shutil.rmtree, keep, ignore_errors=True)
     if a.names or a.numbers:
         if not a.va or (a.force and len(want) != 1) or any(v not in marks for v in want):
             sys.exit("prove_layout: --names / --numbers take addresses that have a marker in src/ (one with --force)")

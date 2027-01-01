@@ -51,6 +51,7 @@ dependencies = [
  "rasim",
  "sched",
  "slots",
+ "sumorder",
  "symkeys",
  "toolchain",
  "trace",
@@ -468,6 +469,20 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sumorder"
+version = "0.1.0"
+dependencies = [
+ "c2core",
+ "c2force",
+ "metrics",
+ "opsites",
+ "rayon",
+ "regex",
+ "serde_json",
+ "symkeys",
 ]
 
 [[package]]
