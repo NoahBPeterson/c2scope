@@ -32,10 +32,21 @@ fn decides(a: &Op, b: &Op) -> &'static str {
 }
 
 /// The pass-1 sort of the same tuple.
-fn first_pass(m: &Model, ptrs: &[Option<u64>], si: usize) -> Option<usize> {
+pub fn first_pass(m: &Model, ptrs: &[Option<u64>], si: usize) -> Option<usize> {
     let p = ptrs.get(si).copied().flatten()?;
     let of = |i: usize| &m.f.sorts[i];
     (0..si).rev().find(|&i| of(i).pass == 1 && of(i).ops.len() == of(si).ops.len() && of(i).opn == of(si).opn && ptrs[i] == Some(p))
+}
+
+/// A wanted order's `first` (stream::Want).
+pub fn in_first(m: &Model, ptrs: &[Option<u64>], si: usize) -> Option<(usize, Vec<Option<usize>>)> {
+    let one = first_pass(m, ptrs, si)?;
+    let names: Vec<String> = m.f.sorts[one].ops.iter().map(|o| m.opname(o)).collect();
+    let place = |o: &Op| {
+        let n = m.opname(o);
+        names.iter().position(|x| *x == n).filter(|_| names.iter().filter(|x| **x == n).count() == 1)
+    };
+    Some((one, m.f.sorts[si].ops.iter().map(place).collect()))
 }
 
 /// A set of keys 0..2048 in words: a residue where it is one, else the ranges.

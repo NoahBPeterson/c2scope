@@ -124,6 +124,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `c2trace.py regmap` | which register each variable should have, from the original's code (inverse constraints) | tracer.md |
 | `tools/c2rs` (`c2scope`) | the Rust engine: `c2scope rasim` (c2's priority formula and colouring order: `check`, `order`, `blocks`, `need`; also as `rasim`), and the fast paths of symkeys, slots, the schedulers, NColor and the trace reader | tools/c2rs/README.md |
 | `tools/ncolsteps.py` | cl 17.00 x86: NColor step by step: who holds which register at a tuple, who lost one to whom, the flow graph | docs/c2/c2force.md "NColor step by step" |
+| `tools/sumorder.py` | from a commutative sort in the wrong order (`symkeys.py sites`) to the C++ edit that turns it round: why it is wrong, and a search over source constructs predicted without compiling | docs/c2/sumorder.md |
 | `tools/calleevis.py` | does it matter that a callee has no body in the unit: each direct callee gets a clean stand-in body, the function is scored against the original with it | docs/c2/calleevis.md |
 | `tools/c2ncol.py` | the x64 allocator NColor traced: candidates, priority order, regions, registers (`--export` for the model) | docs/c2/ncolor.md |
 | `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs. On 60 generated functions made after its last change it gives c2's register for every value (1241 of 1241 on VS2012 x64, 1263 of 1263 on VS2022 x64) | docs/c2/ncolor.md, measured in 12.8 |

@@ -2,7 +2,7 @@
 """sumorder: the C++ edit that turns a commutative sort (an x87 sum, a product) round.  Doc: docs/c2/sumorder.md
 
 usage: sumorder.py SRC --func F --asm-vs ORIG.s [--why | --list] [--classes A,B] [--depth 3] [--names 24] [--beam 400]
-                   [--max-compiles 400] [--verify 24] [--jobs 6] [--out DIR] [--json FILE] [--c2 BUILD] [-- <cl args>]
+                   [--max-compiles 400] [--verify 24] [--jobs 2, the most] [--out DIR] [--json FILE] [--c2 BUILD] [-- <cl args>]
 
 `symkeys.py sites --asm-vs` says which sorts are WRONG; this says why each one is and searches the source for an edit.
   1. per WRONG sort: both passes' weights, the part that decides (SU, count, hash, a tie), and the keys that would give
@@ -11,6 +11,7 @@ usage: sumorder.py SRC --func F --asm-vs ORIG.s [--why | --list] [--classes A,B]
      does the code stay, and what does it do to the symbol stream;
   3. all combinations of up to --depth of them, predicted from those effects without a compile (all pairs; from three
      on the --beam best); the --verify best that give every wanted order and keep the right ones are compiled.
+A candidate's files (source, log, listing) are removed when it is scored, and none goes into the compile cache.
 The best source is written to --out (work/sumorder/<unit>-<hash>) and printed as a patch.
 Exit status: 0 an edit gives bdiff 0 (or nothing was WRONG), 3 an edit is nearer, 4 none found (the table says what was
 tried), 2 usage. The search is Rust (`c2scope sumorder`); this program starts it, and it starts this one for the traces.
@@ -21,16 +22,18 @@ import c2trace
 
 
 def worker(func, orig_s, cl):
-    """{"src", "out"} lines on stdin; each unit's trace goes to `out` as opsites' engine reads it, {} or {"error"} back."""
-    import shutil, tempfile
+    """{"src", "out", "keep"} lines on stdin; each unit's trace goes to `out` as opsites' engine reads it, the compile's files
+    to `keep`; {} or {"error"} back. The engine removes them."""
+    import io
     import opsites, tsweep
-    say, sys.stdout = sys.stdout, sys.stderr
+    say = sys.stdout
     orig = tsweep.orig_instrs(orig_s)
     for line in sys.stdin:
         q = json.loads(line)
-        keep = tempfile.mkdtemp(prefix="sumorder_")
+        os.makedirs(q["keep"])
+        sys.stdout = said = io.StringIO()               # the compiler's messages
         try:
-            funcs, b = opsites.trace_bundle(q["src"], cl, keep=keep, func=func)
+            funcs, b = opsites.trace_bundle(q["src"], cl, keep=q["keep"], func=func)
             sel = [f for f in funcs if f.name and c2trace.func_match(func, f.name)]
             sel = [f for f in sel if f.name == func] or sel
             if len(sel) != 1:
@@ -41,9 +44,8 @@ def worker(func, orig_s, cl):
                 json.dump(opsites.rust_payload(sel[0].export_rec, b["funcs"][sel[0].name], orig), fp)
             ans = {}
         except (SystemExit, OSError, ValueError, KeyError, RuntimeError) as e:
-            ans = {"error": str(e) or type(e).__name__}
-        finally:
-            shutil.rmtree(keep, ignore_errors=True)
+            cl_says = [x.split(" : ", 1)[-1] for x in said.getvalue().splitlines() if ": error " in x or ": fatal error " in x]
+            ans = {"error": cl_says[0] if cl_says else str(e) or type(e).__name__}
         say.write(json.dumps(ans) + "\n")
         say.flush()
 

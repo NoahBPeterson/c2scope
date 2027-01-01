@@ -44,6 +44,9 @@ struct Args {
     json: Option<String>,
 }
 
+/// Traced compiles at once: each has its whole trace on the disk (up to a few hundred MB) until it is scored.
+const MAX_JOBS: usize = 2;
+
 fn fail(msg: &str) -> ! {
     eprintln!("sumorder: {msg}");
     std::process::exit(2)
@@ -51,7 +54,7 @@ fn fail(msg: &str) -> ! {
 
 fn parse(argv: Vec<String>) -> Args {
     let mut a = Args { src: String::new(), func: String::new(), orig: String::new(), out: PathBuf::new(), worker: vec![], flags: vec![],
-                       classes: CLASSES.to_vec(), jobs: 6, depth: 3, beam: 400, max_names: 24, max_compiles: 400, verify: 24, why_only: false,
+                       classes: CLASSES.to_vec(), jobs: MAX_JOBS, depth: 3, beam: 400, max_names: 24, max_compiles: 400, verify: 24, why_only: false,
                        list: false, json: None };
     let mut it = argv.into_iter();
     while let Some(x) = it.next() {
@@ -76,11 +79,11 @@ fn parse(argv: Vec<String>) -> Args {
         match x.as_str() {
             "--func" => a.func = v,
             "--asm-vs" => a.orig = v,
-            "--out" => a.out = PathBuf::from(v),
+            "--out" => a.out = std::path::absolute(&v).unwrap_or_else(|e| fail(&format!("--out {v}: {e}"))),
             "--worker-cmd" => a.worker = serde_json::from_str(&v).unwrap_or_else(|e| fail(&format!("--worker-cmd: {e}"))),
             "--classes" => a.classes = v.split(',').map(|c| Class::parse(c).unwrap_or_else(|| fail(&format!("--classes: unknown class {c} ({})",
                 CLASSES.iter().map(|c| c.name()).collect::<Vec<_>>().join(", "))))).collect(),
-            "--jobs" => a.jobs = num(&v).max(1),
+            "--jobs" => a.jobs = num(&v).clamp(1, MAX_JOBS),
             "--depth" => a.depth = num(&v),
             "--beam" => a.beam = num(&v),
             "--names" => a.max_names = num(&v),
@@ -96,11 +99,8 @@ fn parse(argv: Vec<String>) -> Args {
     a
 }
 
-/// One traced compile, read: the original's verdicts, the code's distance, the symbol stream.
+/// What one traced compile says: the original's verdicts counted, the code's distance, the symbol stream.
 struct Trace {
-    f: &'static Func,
-    wants: Vec<Want>,
-    ptrs: Vec<Option<u64>>,
     tally: String,
     right: usize,
     wrong: usize,
@@ -110,9 +110,18 @@ struct Trace {
     stream: Stream,
 }
 
-fn wants(recs: &[Rec]) -> Vec<Want> {
+/// The source's own trace, with what the predictions need of it.
+struct Base {
+    t: Trace,
+    f: &'static Func,
+    wants: Vec<Want>,
+    ptrs: Vec<Option<u64>>,
+}
+
+fn wants(m: &Model, ptrs: &[Option<u64>], recs: &[Rec]) -> Vec<Want> {
     recs.iter().filter_map(|r| match r.status {
-        Status::Same | Status::Swap => Some(Want { si: r.si, want: r.want.clone()?, loose: r.loose.is_some(), wrong: r.status == Status::Swap }),
+        Status::Same | Status::Swap => Some(Want { si: r.si, want: r.want.clone()?, loose: r.loose.is_some(), wrong: r.status == Status::Swap,
+                                                     first: why::in_first(m, ptrs, r.si) }),
         Status::Unknown | Status::Fixed | Status::Nary | Status::Forced | Status::Gone | Status::Ambiguous | Status::Equal | Status::Hidden
         | Status::Memory | Status::Either | Status::Unpaired | Status::Part => None,
     }).collect()
@@ -139,14 +148,38 @@ fn shape(rows: &[(String, String)]) -> BTreeMap<String, i64> {
     m
 }
 
-fn read_trace(path: &Path) -> Trace {
+/// How many instructions two shapes differ in; an edit up to NEAR away is kept (a turned sort can cost a copy or two).
+fn apart(a: &BTreeMap<String, i64>, b: &BTreeMap<String, i64>) -> i64 {
+    let keys: HashSet<&String> = a.keys().chain(b.keys()).collect();
+    keys.into_iter().map(|k| (a.get(k).unwrap_or(&0) - b.get(k).unwrap_or(&0)).abs()).sum()
+}
+const NEAR: i64 = 4;
+
+fn load(path: &Path) -> (Value, Func, Params) {
     let data = c2core::read_json(&path.to_string_lossy());
-    let build = c2core::Build::select(data["build"].as_str());
-    let f: &'static Func = Box::leak(Box::new(symkeys::model::load(&json!([data["export"]])).pop().unwrap_or_else(|| fail("no function in the trace"))));
-    let m = Model::new(f, Params::from_build(&build));
-    let inp = opsites::input(&data, &m);
+    let p = Params::from_build(&c2core::Build::select(data["build"].as_str()));
+    let f = symkeys::model::load(&json!([data["export"]])).pop().unwrap_or_else(|| fail("no function in the trace"));
+    (data, f, p)
+}
+
+fn read_base(path: &Path) -> Base {
+    let (data, f, p) = load(path);
+    let f: &'static Func = Box::leak(Box::new(f));
+    let m = Model::new(f, p);
+    let (t, wants, ptrs) = read(&data, &m);
+    Base { t, f, wants, ptrs }
+}
+
+/// (a candidate's trace is not kept: a big unit has a few hundred of them)
+fn read_trace(path: &Path) -> Trace {
+    let (data, f, p) = load(path);
+    read(&data, &Model::new(&f, p)).0
+}
+
+fn read(data: &Value, m: &Model) -> (Trace, Vec<Want>, Vec<Option<u64>>) {
+    let inp = opsites::input(data, m);
     let an = opsites::analyse::analyse(&inp);
-    let (right, wrong, _, open, tally) = opsites::tally(&m, &an.recs);
+    let (right, wrong, _, open, tally) = opsites::tally(m, &an.recs);
     let dec: Vec<(String, String, bool, bool)> = inp.listing.iter().map(|l| (l.mn.clone(), l.ops.clone(), l.ir, l.mr)).collect();
     let addrs: Vec<i64> = inp.listing.iter().map(|l| l.off as i64).collect();
     let od: Vec<(String, String, bool, bool)> = inp.orig.iter().map(|(a, b)| (a.clone(), b.clone(), false, false)).collect();
@@ -155,18 +188,49 @@ fn read_trace(path: &Path) -> Trace {
     let orig = c2force::score::Listing { dec: &od, addrs: oa.as_deref(), relocs: false, symat: None };
     let bdiff = c2force::score::bdiff_of(inp.ctx.x64, &ours, &orig, oa.as_ref().and_then(|a| a.first().copied())).0;
     let rows: Vec<(String, String)> = dec.iter().map(|d| (d.0.clone(), d.1.clone())).collect();
-    Trace { f, wants: wants(&an.recs), ptrs: inp.ptrs.clone(), tally, right, wrong, open, bdiff, shape: shape(&rows), stream: Stream::new(f) }
+    let t = Trace { tally, right, wrong, open, bdiff, shape: shape(&rows), stream: Stream::new(m.f) };
+    (t, wants(m, &inp.ptrs, &an.recs), inp.ptrs)
 }
 
-/// Traces of the units, in order: Err says why one has none. `jobs` workers, each a tools/sumorder.py that stays up.
-fn trace_all(a: &Args, units: &[String], tag: &str) -> Vec<Result<Trace, String>> {
+/// A folder that goes away with everything in it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(p: PathBuf) -> std::io::Result<Scratch> {
+        let _ = std::fs::remove_dir_all(&p);            // (a run that was stopped leaves its own)
+        std::fs::create_dir_all(&p)?;
+        Ok(Scratch(p))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("sumorder: {} not removed: {e}", self.0.display());
+        }
+    }
+}
+
+/// Traces of the units, in order: Err says why one has none. `jobs` workers, each a tools/sumorder.py that stays up. A
+/// unit's files (source, log, listing, trace) are in one folder, removed when it is read; `cached`: also kept in the
+/// compile cache, which is for a source that comes again and not for a candidate.
+fn trace_all<T: Send>(a: &Args, units: &[String], tag: &str, cached: bool, read: impl Fn(&Path) -> T + Sync) -> Vec<Result<T, String>> {
     let name = Path::new(&a.src).file_name().map(|x| x.to_os_string()).unwrap_or_default();
     let next = Mutex::new(0);
-    let out: Vec<Mutex<Option<Result<Trace, String>>>> = units.iter().map(|_| Mutex::new(None)).collect();
+    let out: Vec<Mutex<Option<Result<T, String>>>> = units.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
-        for _ in 0..a.jobs.min(units.len()) {
-            sc.spawn(|| {
-                let mut child = Command::new(&a.worker[0]).args(&a.worker[1..]).args(["--worker", "--func", &a.func, "--asm-vs", &a.orig, "--"])
+        for w in 0..a.jobs.min(units.len()) {
+            let (next, out, name, read) = (&next, &out, &name, &read);
+            sc.spawn(move || {
+                let tmp = Scratch::new(a.out.join(format!("tmp{w}"))).unwrap_or_else(|e| fail(&format!("{}: {e}", a.out.display())));
+                let mut cmd = Command::new(&a.worker[0]);
+                for v in ["TMPDIR", "TEMP", "TMP"] {
+                    cmd.env(v, &tmp.0);
+                }
+                if !cached {
+                    cmd.env("CCACHE", "0");
+                }
+                let mut child = cmd.args(&a.worker[1..]).args(["--worker", "--func", &a.func, "--asm-vs", &a.orig, "--"])
                     .args(&a.flags).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap_or_else(|e| fail(&format!("{}: {e}", a.worker[0])));
                 let mut to = child.stdin.take().unwrap();
                 let mut from = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -179,18 +243,17 @@ fn trace_all(a: &Args, units: &[String], tag: &str) -> Vec<Result<Trace, String>
                     if i >= units.len() {
                         break;
                     }
-                    let d = a.out.join(format!("{tag}{i}"));
-                    let (src, ans) = (d.join(&name), d.join("trace.json"));
-                    let r = std::fs::create_dir_all(&d).and_then(|()| std::fs::write(&src, &units[i])).map_err(|e| e.to_string()).and_then(|()| {
-                        writeln!(to, "{}", json!({"src": src, "out": ans})).map_err(|e| e.to_string())?;
+                    let r = Scratch::new(a.out.join(format!("{tag}{i}"))).map_err(|e| e.to_string()).and_then(|d| {
+                        let (src, ans) = (d.0.join(name), d.0.join("trace.json"));
+                        std::fs::write(&src, &units[i]).map_err(|e| e.to_string())?;
+                        writeln!(to, "{}", json!({"src": src, "out": ans, "keep": d.0.join("keep")})).map_err(|e| e.to_string())?;
                         let l = from.next().and_then(Result::ok).ok_or("the tracing worker ended")?;
                         let v: Value = serde_json::from_str(&l).map_err(|e| format!("the tracing worker said {l:?}: {e}"))?;
                         match v["error"].as_str() {
                             Some(e) => Err(e.to_string()),
-                            None => Ok(read_trace(&ans)),
+                            None => Ok(read(&ans)),
                         }
                     });
-                    let _ = std::fs::remove_file(&ans);
                     *out[i].lock().unwrap() = Some(r);
                 }
                 drop(to);
@@ -243,7 +306,7 @@ impl Pick {
 
 struct Search<'a> {
     m: &'a Model<'a>,
-    base: &'a Trace,
+    base: &'a Base,
     items: &'a [Item],
     syms: Vec<usize>,
 }
@@ -251,21 +314,22 @@ struct Search<'a> {
 impl Search<'_> {
     fn predict(&self, pick: &[usize]) -> Option<Pick> {
         let es: Vec<&Effect> = pick.iter().map(|&i| &self.items[i].effect).collect();
-        let key = keys(&self.m.p, &self.base.stream, &es)?;
+        let key = keys(&self.m.p, &self.base.t.stream, &es)?;
         let mut p = Pick { items: pick.to_vec(), wrong: 0, broken: 0, open: 0, cost: pick.iter().map(|&i| self.items[i].cost).sum(),
                            sig: self.syms.iter().map(|&s| key[s].unwrap_or(-1)).collect() };
         for w in &self.base.wants {
             match judge(self.m, w, &key) {
                 Verdict::Right => {}
                 Verdict::Wrong => if w.wrong { p.wrong += 1 } else { p.broken += 1 },
-                Verdict::Open => p.open += 1,
+                // the tie that is wrong now, made again: most often the same order
+                Verdict::Open => if w.wrong { p.wrong += 1 } else { p.open += 1 },
             }
         }
         Some(p)
     }
 
     /// Combinations of up to `depth` items: all singles and pairs, then the best `beam` of each size taken further.
-    /// Returns the ones that solve it (at most a few per set of keys), how many were predicted, and the best others.
+    /// Returns the ones that solve it (at most a few per set of keys), how many were predicted and the best others.
     fn run(&self, depth: usize, beam: usize) -> (Vec<Pick>, usize, Vec<Pick>) {
         let (mut solved, mut n, mut near) = (vec![], 0, vec![]);
         let mut level: Vec<Pick> = vec![Pick { items: vec![], wrong: 0, broken: 0, open: 0, cost: 0, sig: vec![] }];
@@ -323,14 +387,14 @@ pub fn run(argv: Vec<String>) -> i32 {
         insts.iter().for_each(|i| println!("{:<14} line {:>5}  {}", i.class.name(), i.line, i.what));
         return 0;
     }
-    let base = match trace_all(&a, std::slice::from_ref(&text), "base").pop().unwrap() {
+    let base = match trace_all(&a, std::slice::from_ref(&text), "base", true, read_base).pop().unwrap() {
         Ok(t) => t,
         Err(e) => fail(&format!("the source does not compile or trace: {e}")),
     };
     let build = c2core::Build::select(None);
     let m = Model::new(base.f, Params::from_build(&build));
-    println!("#### {}: {}; bdiff {}", base.f.name.as_deref().unwrap_or("?"), base.tally, base.bdiff);
-    if base.wrong == 0 {
+    println!("#### {}: {}; bdiff {}", base.f.name.as_deref().unwrap_or("?"), base.t.tally, base.t.bdiff);
+    if base.t.wrong == 0 {
         println!("# no sort is in the wrong order: nothing for this tool to do");
         return 0;
     }
@@ -354,10 +418,14 @@ pub fn run(argv: Vec<String>) -> i32 {
     order.truncate(a.max_compiles);
     eprintln!("sumorder: {} constructs, one traced compile each", order.len());
     let units: Vec<String> = order.iter().map(|i| source::apply(&text, &[&i.edits])).collect();
-    let traces = trace_all(&a, &units, "one");
+    let traces = trace_all(&a, &units, "one", false, read_trace);
     let mut items: Vec<Item> = vec![];
-    let mut hits: Vec<(i64, usize, String, String)> = vec![];     // (bdiff, wrong, what, unit)
-    for ((i, t), u) in order.iter().zip(&traces).zip(&units) {
+    let mut check = (0, 0, 0);                  // constructs predicted, as their trace has it, left open
+    let mut hits: Vec<(i64, usize, usize, String, String)> = vec![];     // (bdiff, wrong, cost, what, unit)
+    let t0 = std::time::Instant::now();
+    let diffs: Vec<Option<(Vec<stream::Hunk>, usize)>> = traces.par_iter().map(|t| t.as_ref().ok().map(|t| base.t.stream.diff(&t.stream))).collect();
+    eprintln!("sumorder: {} symbol streams compared in {:.0} s", diffs.len(), t0.elapsed().as_secs_f64());
+    for (((i, t), u), d) in order.iter().zip(&traces).zip(&units).zip(diffs) {
         let c = cover.get_mut(&i.class).unwrap();
         let t = match t {
             Ok(t) => t,
@@ -367,20 +435,29 @@ pub fn run(argv: Vec<String>) -> i32 {
                 continue;
             }
         };
-        if t.wrong + t.open < base.wrong + base.open || t.bdiff < base.bdiff {
-            hits.push((t.bdiff, t.wrong, format!("{} at line {}: {}", i.class.name(), i.line, i.what), u.clone()));
+        if t.wrong + t.open < base.t.wrong + base.t.open || t.bdiff < base.t.bdiff {
+            hits.push((t.bdiff, t.wrong, i.class.cost(), format!("{} at line {}: {}", i.class.name(), i.line, i.what), u.clone()));
         }
-        if t.shape != base.shape {
+        // dead locals make no code: what differs then is the sorts they turn
+        let far = if i.class == Class::Names { 0 } else { apart(&t.shape, &base.t.shape) };
+        if far > NEAR {
             c.code += 1;
             continue;
         }
-        let (hunks, new) = base.stream.diff(&t.stream);
+        let (hunks, new) = d.unwrap_or_default();
         if hunks.is_empty() {
             c.still += 1;
             continue;
         }
         c.moves += 1;
         let one = Effect { hunks, new };
+        if let Some(k) = keys(&m.p, &base.t.stream, &[&one]) {
+            let v: Vec<Verdict> = base.wants.iter().map(|w| judge(&m, w, &k)).collect();
+            let (bad, open) = (v.iter().filter(|v| **v == Verdict::Wrong).count(), v.iter().filter(|v| **v == Verdict::Open).count());
+            check.0 += 1;
+            check.1 += usize::from(open == 0 && bad == t.wrong);
+            check.2 += usize::from(open > 0);
+        }
         if i.class == Class::Names {
             let block = i.edits[0].text.trim_start_matches(" int so_n").split('_').next().and_then(|n| n.parse().ok()).unwrap_or(0);
             for n in 1..=a.max_names {
@@ -388,7 +465,7 @@ pub fn run(argv: Vec<String>) -> i32 {
                                   edits: vec![Edit { text: source::name_decls(block, n), ..i.edits[0].clone() }], effect: one.times(n), cost: 2 + n });
             }
         } else {
-            items.push(Item { class: i.class, line: i.line, what: i.what.clone(), edits: i.edits.clone(), effect: one, cost: 1 });
+            items.push(Item { class: i.class, line: i.line, what: i.what.clone(), edits: i.edits.clone(), effect: one, cost: i.class.cost() + far as usize });
         }
     }
 
@@ -397,12 +474,15 @@ pub fn run(argv: Vec<String>) -> i32 {
     syms.sort_unstable();
     syms.dedup();
     let s = Search { m: &m, base: &base, items: &items, syms };
+    let t0 = std::time::Instant::now();
     let (solved, tried, near) = s.run(a.depth, a.beam);
+    eprintln!("sumorder: {} sets predicted in {:.0} s", tried, t0.elapsed().as_secs_f64());
     println!("# constructs (one traced compile each)");
     println!("  {:<14} {:>5} {:>7} {:>9} {:>9} {:>8} {:>9}  what", "class", "made", "untried", "no-compile", "new code", "no effect", "moves keys");
     for (c, v) in &cover {
         println!("  {:<14} {:>5} {:>7} {:>9} {:>9} {:>8} {:>9}  {}", c.name(), v.made, v.untried, v.errors, v.code, v.still, v.moves, c.what());
     }
+    println!("# the prediction against the constructs' own traces: {} of {} right, {} left open", check.1, check.0, check.2);
     println!("# {} combinations of up to {} predicted without a compile: {} give every wanted order and keep the right ones", tried, a.depth, solved.len());
 
     // ---- the predicted ones, compiled
@@ -415,31 +495,33 @@ pub fn run(argv: Vec<String>) -> i32 {
         }
     }
     let units: Vec<String> = picks.iter().map(|p| source::apply(&text, &p.items.iter().map(|&i| &items[i].edits[..]).collect::<Vec<_>>())).collect();
-    let (mut asked, mut held) = (0, 0);
-    for ((p, u), t) in picks.iter().zip(&units).zip(trace_all(&a, &units, "set")) {
+    // (sets without an open sort, sets with one): compiled, as predicted
+    let mut held = [(0, 0); 2];
+    for ((p, u), t) in picks.iter().zip(&units).zip(trace_all(&a, &units, "set", false, read_trace)) {
         let what = describe(&items, &p.items);
         match t {
             Ok(t) => {
-                asked += 1;
-                held += usize::from(t.wrong == 0 && t.right >= base.right + base.wrong);
-                println!("  bdiff {:>4}, {} right, {} WRONG, {} not compared: {}", t.bdiff, t.right, t.wrong, t.open, what);
-                hits.push((t.bdiff, t.wrong, what, u.clone()));
+                let h = &mut held[usize::from(p.open > 0)];
+                h.0 += 1;
+                h.1 += usize::from(t.wrong == 0 && t.right >= base.t.right + base.t.wrong);
+                println!("  bdiff {:>4}, {} right, {} WRONG, {} not compared{}: {}", t.bdiff, t.right, t.wrong, t.open,
+                         if p.open > 0 { format!(" ({} predicted open)", p.open) } else { String::new() }, what);
+                hits.push((t.bdiff, t.wrong, p.cost, what, u.clone()));
             }
             Err(e) => println!("  no compile ({}): {}", e.lines().next().unwrap_or(""), what),
         }
     }
-    if asked > 0 {
-        println!("# {held} of {asked} compiles gave the predicted orders");
-    }
-    hits.sort_by_key(|h| (h.0, h.1, h.2.len()));
-    let best = hits.first().filter(|h| h.0 < base.bdiff || h.1 < base.wrong);
+    println!("# the predicted orders came out in {} of {} compiles; of the sets with an open sort (equal weights) in {} of {}",
+             held[0].1, held[0].0, held[1].1, held[1].0);
+    hits.sort_by_key(|h| (h.0, h.1, h.2));
+    let best = hits.first().filter(|h| h.0 < base.t.bdiff || h.1 < base.t.wrong);
     let code = match best {
-        Some((d, w, what, u)) => {
+        Some((d, w, _, what, u)) => {
             let to = a.out.join(format!("best_{}", Path::new(&a.src).file_name().unwrap_or_default().to_string_lossy()));
             if let Err(e) = std::fs::write(&to, u) {
                 fail(&format!("{}: {e}", to.display()));
             }
-            println!("# best: bdiff {} -> {d}, WRONG {} -> {w}: {what}\n# written to {}", base.bdiff, base.wrong, to.display());
+            println!("# best: bdiff {} -> {d}, WRONG {} -> {w}: {what}\n# written to {}", base.t.bdiff, base.t.wrong, to.display());
             print!("{}", source::patch(&a.src.replace('\\', "/"), &text, u));
             if *d == 0 { 0 } else { 3 }
         }
@@ -452,9 +534,9 @@ pub fn run(argv: Vec<String>) -> i32 {
         }
     };
     if let Some(p) = &a.json {
-        let v = json!({"func": base.f.name, "bdiff": base.bdiff, "wrong": base.wrong, "right": base.right, "predicted": tried, "solved": solved.len(),
-                       "verified": asked, "held": held, "status": code,
-                       "best": best.map(|(d, w, what, _)| json!({"bdiff": d, "wrong": w, "what": what})),
+        let v = json!({"func": base.f.name, "bdiff": base.t.bdiff, "wrong": base.t.wrong, "right": base.t.right, "predicted": tried, "solved": solved.len(),
+                       "verified": held[0].0 + held[1].0, "held": held[0].1 + held[1].1, "status": code,
+                       "best": best.map(|(d, w, _, what, _)| json!({"bdiff": d, "wrong": w, "what": what})),
                        "classes": cover.iter().map(|(c, v)| (c.name().to_string(), json!({"made": v.made, "untried": v.untried, "errors": v.errors,
                                   "new_code": v.code, "no_effect": v.still, "moves": v.moves}))).collect::<serde_json::Map<_, _>>()});
         if let Err(e) = std::fs::write(p, v.to_string()) {

@@ -53,6 +53,8 @@ the other expansions has to stay at.
 | `const-name` | a float constant named by a local |
 | `value-name` | an array element passed to a call named by a local |
 | `loop-var` | a loop variable declared before its loop |
+| `op-swap` | the operands of a `+` or `*` exchanged |
+| `op-layer` | a `+`, `-` or `*` through an inline function template: parameters in order, reversed, or one by value |
 | `names` | N more initialised locals at the start of a block (traced for N = 1, predicted to `--names`) |
 
 A `helper-*` edit writes the copy (`rot__so2_r`) on the line where the helper ends. It says "this call was another helper, or the
@@ -62,9 +64,26 @@ locals the original had, not about their being unused.
 The table the tool prints has, per class, how many edits were made, not tried (`--max-compiles`), did not compile, changed the code,
 had no effect and moved keys. "none found" therefore means: none of these, alone or in sets of up to `--depth`.
 
+A candidate's trace can be a few hundred MB. Its files lie in one folder under `--out` that is removed as soon as it is scored,
+at most two candidates are compiled at once, and only the unchanged source's trace goes into the compile cache.
+
 ## 3. What it does not do
 
-- A tie whose order is pass 1's is not predicted when a key under it changes: such a set is marked open and only a compile tells.
+- A tie whose order is pass 1's is predicted from pass 1's sort where both passes have the operand under one name. Elsewhere such
+  a set is marked open and only a compile tells.
 - Two edits that change the same stretch of the symbol stream are not combined.
 - Edits to header helpers, to other functions of the unit and to declarations of types are not made.
 - It fixes orders. Another difference (a copy, a register) stays: the exit status is 0 only at bdiff 0.
+
+## 4. Measured
+
+Three Mount & Blade functions, cl 13.10.3052, `/O2 /MT /Gy /TP`, 2026-12-31; bdiff as in tracer.md:
+
+| function | WRONG before | predicted sets that gave the predicted orders | bdiff | WRONG after |
+|---|---|---|---|---|
+| `mesh::set_part` 0x495ba0 | 2 of 67 | 3 of 3 (two of them at bdiff 0) | 14 -> 0 | 0 |
+| `PolyMesh::build_ribbons` 0x4e6a70 | 1 of 125 | 24 of 24 (all at bdiff 0) | 10 -> 0 | 0 |
+| `capsule::draw` 0x40a640 | 1 of 15 | 22 of 24 | 26 -> 24 | 0 |
+
+`capsule::draw` has another difference, which is no sort. The `build_ribbons` row is from before the classes `op-swap` and `op-layer`
+and from the first version of the symbol matching.

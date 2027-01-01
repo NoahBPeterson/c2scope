@@ -70,7 +70,11 @@ fn token(alloc: bool, cls: Option<Cls>, f: &Func, s: Option<usize>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (alloc, cls.map(|c| c as u8)).hash(&mut h);
     if let Some(s) = s.map(|s| &f.syms[s]) {
-        (s.kind, plain(&s.name), s.line, &s.phase, &s.hph, s.inl_base.as_deref().map(plain), &s.creator).hash(&mut h);
+        // a copy of a helper is another function (its decorated name has its parameter types) on one line, and may take as
+        // a local what was a parameter: an inlined symbol is known by its name and the helper's
+        let (kind, line) = if s.inl_base.is_none() && s.cls == Cls::Frame { (s.kind, s.line) } else { (0, 0) };
+        let helper = s.inl_base.as_deref().map(|n| plain(n.split("@@").next().unwrap_or(n)));
+        (kind, plain(&s.name), line, &s.phase, &s.hph, helper, plain(&s.creator)).hash(&mut h);
     }
     h.finish()
 }
@@ -224,6 +228,20 @@ pub struct Want {
     pub want: Vec<usize>,
     pub loose: bool,
     pub wrong: bool,
+    /// the same tuple's pass-1 sort and, per operand, its place there where it is the same operand
+    pub first: Option<(usize, Vec<Option<usize>>)>,
+}
+
+impl Want {
+    /// Does operand a stand before b in the list the sort gets? None where the trace does not tell.
+    fn comes_first(&self, m: &Model, nk: &NK, a: usize, b: usize) -> Option<bool> {
+        let (si, at) = self.first.as_ref()?;
+        let (x, y) = (at[a]?, at[b]?);
+        let ops = &m.f.sorts[*si].ops;
+        let (wx, wy) = (m.op_weight(&ops[x], nk)?, m.op_weight(&ops[y], nk)?);
+        // two that pass 1 made equal stand as the source has them; the trace shows that only if they were equal there
+        if wx == wy { (ops[x].w == ops[y].w).then_some(x < y) } else { Some(wx > wy) }
+    }
 }
 
 pub fn judge(m: &Model, w: &Want, key: &[Option<i64>]) -> Verdict {
@@ -246,6 +264,11 @@ pub fn judge_keys(m: &Model, w: &Want, nk: &NK) -> Verdict {
     for (a, b) in pairs {
         match (ws[a], ws[b]) {
             (Some(x), Some(y)) if x > y => {}
+            (Some(x), Some(y)) if x == y && w.comes_first(m, nk, a, b).is_some() => {
+                if w.comes_first(m, nk, a, b) == Some(false) {
+                    return Verdict::Wrong;
+                }
+            }
             // equal before and now: the sort is stable, the traced order is the list's
             (Some(x), Some(y)) if x == y && ops[a].w == ops[b].w => {
                 if a > b {

@@ -27,11 +27,14 @@ pub enum Class {
     ConstName,
     ValueName,
     LoopVar,
+    OpSwap,
+    OpLayer,
     Names,
 }
 
-pub const CLASSES: [Class; 12] = [Class::Subscript, Class::HelperParams, Class::HelperBody, Class::HelperLayer, Class::ArgLocal,
-    Class::ResultLocal, Class::TargetRef, Class::RefTwice, Class::ConstName, Class::ValueName, Class::LoopVar, Class::Names];
+pub const CLASSES: [Class; 14] = [Class::Subscript, Class::HelperParams, Class::HelperBody, Class::HelperLayer, Class::ArgLocal,
+    Class::ResultLocal, Class::TargetRef, Class::RefTwice, Class::ConstName, Class::ValueName, Class::LoopVar, Class::OpSwap,
+    Class::OpLayer, Class::Names];
 
 impl Class {
     pub fn name(self) -> &'static str {
@@ -47,6 +50,8 @@ impl Class {
             Class::ConstName => "const-name",
             Class::ValueName => "value-name",
             Class::LoopVar => "loop-var",
+            Class::OpSwap => "op-swap",
+            Class::OpLayer => "op-layer",
             Class::Names => "names",
         }
     }
@@ -63,7 +68,17 @@ impl Class {
             Class::ConstName => "a float constant named by a local",
             Class::ValueName => "an array element passed to a call named by a local",
             Class::LoopVar => "a loop variable declared before its loop",
+            Class::OpSwap => "the operands of a + or * exchanged",
+            Class::OpLayer => "a + - * through an inline function: its parameters in order, reversed, or by value",
             Class::Names => "N more initialised locals at the start of a block",
+        }
+    }
+    /// How far from ordinary source an edit is: sets are ranked by the sum.
+    pub fn cost(self) -> usize {
+        match self {
+            Class::ArgLocal | Class::ResultLocal | Class::ConstName | Class::ValueName | Class::LoopVar | Class::OpSwap => 1,
+            Class::Subscript | Class::TargetRef | Class::RefTwice | Class::Names => 2,
+            Class::HelperParams | Class::HelperBody | Class::HelperLayer | Class::OpLayer => 3,
         }
     }
     pub fn parse(s: &str) -> Option<Class> {
@@ -89,6 +104,8 @@ pub struct Helper {
     /// the return type without static / inline
     pub ret: String,
     pub params: Vec<Param>,
+    /// the offset of its first word
+    pub start: usize,
     pub body: (usize, usize),
 }
 
@@ -252,7 +269,7 @@ impl Unit {
         let head = self.code_str(start, a).split_whitespace().collect::<Vec<_>>().join(" ");
         let ret = head.split(' ').filter(|w| !matches!(*w, "static" | "inline" | "__forceinline" | "__inline")).collect::<Vec<_>>().join(" ");
         let params = split_args(&self.code_str(p + 1, z - 1)).iter().filter_map(|t| param(t)).collect();
-        Some(Helper { name, head, ret, params, body: (open, end) })
+        Some(Helper { name, head, ret, params, start: self.skip_ws(start), body: (open, end) })
     }
 
     /// The definition `func` names: a decorated name or `Class::method`.
@@ -279,9 +296,9 @@ pub fn name_path(func: &str) -> Vec<String> {
     };
     let q = rest.split("@@").next().unwrap_or("");
     let mut v: Vec<String> = q.split('@').map(str::to_string).collect();
-    if let Some(c) = v[0].strip_prefix("?0") {
-        v[0] = c.to_string();
-        v.insert(1, c.to_string());
+    if let Some(c) = v[0].strip_prefix("?0").map(str::to_string) {
+        v[0] = c.clone();
+        v.insert(1, c);
     }
     v.reverse();
     v
@@ -353,6 +370,7 @@ impl<'a> Gen<'a> {
         self.constants(&blocks);
         self.values(&stmts);
         self.loops();
+        self.operators(&stmts);
         self.names(&blocks);
         let mut v = std::mem::take(&mut self.out);
         v.retain(|i| classes.contains(&i.class));
@@ -609,10 +627,11 @@ impl<'a> Gen<'a> {
             let end = b0 + m.get(0).unwrap().end();
             let at = b0 + m.get(1).unwrap().start();
             let init = self.src(b0 + m.get(3).unwrap().start(), b0 + m.get(3).unwrap().end());
-            let decl = Edit { at: end, end, text: format!(" {} {}_2 = {};", ty, name, init) };
+            let twin = (2..).map(|n| format!("{name}_{n}")).find(|t| self.uses(t, self.f.body.0 + 1, self.f.body.1).is_empty()).unwrap();
+            let decl = Edit { at: end, end, text: format!(" {} {} = {};", ty, twin, init) };
             let z = Self::block_of(blocks, at).1;
             for (k, u) in self.uses(&name, end, z).into_iter().take(8).enumerate() {
-                let e = Edit { at: u, end: u + name.len(), text: format!("{name}_2") };
+                let e = Edit { at: u, end: u + name.len(), text: twin.clone() };
                 self.add(Class::RefTwice, at, format!("`{name}` declared twice, use {} (line {}) through the second", k + 1, self.u.line(u)), vec![decl.clone(), e]);
             }
         }
@@ -672,6 +691,74 @@ impl<'a> Gen<'a> {
             self.add(Class::LoopVar, at, format!("`{} {}` declared before its loop", ty.as_str().trim(), &m[2]), vec![
                 Edit { at, end: at, text: format!("{} {}; ", ty.as_str().trim(), &m[2]) },
                 Edit { at: self.f.body.0 + ty.start(), end: self.f.body.0 + ty.end(), text: String::new() }]);
+        }
+    }
+
+    /// The end of the postfix expression (or number) that starts at i; None where none does.
+    fn postfix_end(&self, mut i: usize) -> Option<usize> {
+        let c = &self.u.code;
+        let first = i;
+        if c[i] == b'(' {
+            i = self.u.close(i)?;
+        }
+        loop {
+            match c[i] {
+                x if is_word(x) => i += 1,
+                b'.' => i += 1,
+                b'-' if c[i + 1] == b'>' => i += 2,
+                b':' if c[i + 1] == b':' => i += 2,
+                b'(' | b'[' if i > first => i = self.u.close(i)?,
+                _ => return (i > first).then_some(i),
+            }
+        }
+    }
+
+    /// Binary + - * between two postfix expressions, where the operator binds exactly those two.
+    fn operators(&mut self, stmts: &[Stmt]) {
+        static NUM: OnceLock<Regex> = OnceLock::new();
+        let num = rx(&NUM, r"^[\d.]");
+        let c = &self.u.code;
+        let back = |i: usize| c[..i].iter().rposition(|x| !x.is_ascii_whitespace()).unwrap_or(0);
+        let mut n = 0;
+        for s in stmts {
+            for i in s.at + 1..s.end {
+                let op = c[i];
+                if !matches!(op, b'+' | b'-' | b'*') || matches!(c[i + 1], b'=' | b'>') || c[i + 1] == op || c[i - 1] == op {
+                    continue;
+                }
+                let l1 = back(i) + 1;
+                let l0 = self.postfix_start(l1);
+                let r0 = self.u.skip_ws(i + 1);
+                let Some(r1) = self.postfix_end(r0) else { continue };
+                if l0 >= l1 || l0 < s.at {
+                    continue;
+                }
+                let (before, after) = (c[back(l0)], c[self.u.skip_ws(r1)]);
+                let word = self.word_before(l0);
+                let tight = |x: u8| matches!(x, b'*' | b'/' | b'%');
+                // `T* p`, `-a * b`, `a - b + c`, `a * b + c` at the `+`
+                if (l0 > s.at && is_word(before) && word != "return") || tight(before) || before == b'-' || (op != b'*' && tight(after)) || (op == b'*' && l0 == s.at) {
+                    continue;
+                }
+                let (a, b) = (self.src(l0, l1), self.src(r0, r1));
+                if num.is_match(a) && num.is_match(b) {
+                    continue;
+                }
+                n += 1;
+                let (o, whole) = (op as char, self.src(l0, r1));
+                if op != b'-' {
+                    self.add(Class::OpSwap, l0, format!("`{whole}` as `{b} {o} {a}`"), vec![Edit { at: l0, end: r1, text: format!("{b} {o} {a}") }]);
+                }
+                for (k, sig, flip, what) in [("s", "const A& a, const B& b", false, "parameters in order"), ("r", "const B& b, const A& a", true, "parameters reversed"),
+                                             ("v", "A a, const B& b", false, "the left one by value"), ("w", "const A& a, B b", false, "the right one by value")] {
+                    let (pre, ty) = if flip { ("class B, class A", "A") } else { ("class A, class B", "A") };
+                    let def = format!("template<{pre}> static inline {ty} so_op{n}{k}({sig}) {{ return a {o} b; }} ");
+                    let call = if flip { format!("so_op{n}{k}({b}, {a})") } else { format!("so_op{n}{k}({a}, {b})") };
+                    let at = self.f.start;
+                    self.add(Class::OpLayer, l0, format!("`{whole}` through an inline function, {what}"),
+                             vec![Edit { at, end: at, text: def }, Edit { at: l0, end: r1, text: call }]);
+                }
+            }
         }
     }
 
@@ -743,6 +830,8 @@ void A::f(const V& m)\n{\n    for (int i = 0; i < n; i++)\n        q[i].v = rot(
         assert!(made(Class::RefTwice)[0].contains("V& r_2 = q[0].v;\n    g(r_2.x"));
         assert!(made(Class::ConstName)[0].contains("g(r.x * so_c0 - so_c0);"));
         assert!(made(Class::LoopVar)[0].contains("int i; for (i = 0;"));
+        assert!(made(Class::OpSwap).iter().any(|t| t.contains("g(0.5f * r.x - 0.5f);")));
+        assert!(made(Class::OpLayer).iter().any(|t| t.contains("return a * b; } void A::f(") && t.contains("g(so_op1r(0.5f, r.x) - 0.5f);")));
         for i in &v {
             assert_eq!(apply(SRC, &[&i.edits]).lines().count(), SRC.lines().count(), "{}", i.what);
         }
