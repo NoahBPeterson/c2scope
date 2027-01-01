@@ -2889,7 +2889,7 @@ def engine(argv):
     p = subprocess.Popen([c2trace.engine_exe(), "c2force", "run"] + list(argv), stdout=subprocess.PIPE, env=env)
     try:
         for ln in iter(p.stdout.readline, b""):
-            sys.stdout.write(ln.decode("utf-8", "replace"))
+            sys.stdout.write(ln.decode("utf-8", "replace").rstrip("\r\n") + ("\n" if ln.endswith(b"\n") else ""))
             sys.stdout.flush()
     except BaseException:
         p.kill()

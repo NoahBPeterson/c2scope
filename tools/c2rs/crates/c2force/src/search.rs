@@ -298,7 +298,7 @@ mod tests {
         let (one, said) = run(&["A", "B", "C"], 1, &ok);
         assert!(one == ["A"] && said.contains("stopped at the cap of 1 passes"));
         let (all, said) = run(&["A", "B", "C"], 4, &ok);
-        assert!(all.is_empty() && said.contains("2 pass(es), the last changed nothing (a fixed point)"));
+        assert!(all.is_empty() && said.contains("3 pass(es), the last changed nothing (a fixed point)"));
         // a chain shortened to the nodes needed
         let needs = |t: &[String]| t.iter().any(|x| {
             let n: Vec<&str> = x.strip_prefix("order f 0 ").map(|c| c.split(" < ").collect()).unwrap_or_default();

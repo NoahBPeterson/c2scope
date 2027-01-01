@@ -103,12 +103,18 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
     match inp["op"].as_str().unwrap_or("") {
         "candidates" => {
             let int = |v: &Value| v.as_i64();
-            let sites: Vec<FlowSite> = inp["sites"].as_array().unwrap_or(&NONE).iter().map(|x| {
+            // a question may give what the walk and the size test said of one site together: the log has an event for each
+            let sites: Vec<FlowSite> = inp["sites"].as_array().unwrap_or(&NONE).iter().flat_map(|x| {
                 let i = &x[2];
-                let info = if i.get("walk").is_some() { FlowInfo::Walk { walk: int(&i["walk"]) } } else if i.get("ret").is_some() { FlowInfo::Call { ret: i["ret"].as_u64() } } else {
-                    FlowInfo::Size { size: int(&i["size"]), limit: int(&i["limit"]) }
+                let has = |k: &str| i.get(k).is_some();
+                let size = || FlowInfo::Size { size: int(&i["size"]), limit: int(&i["limit"]) };
+                let infos = match () {
+                    _ if has("walk") && has("size") => vec![FlowInfo::Walk { walk: int(&i["walk"]) }, size()],
+                    _ if has("walk") => vec![FlowInfo::Walk { walk: int(&i["walk"]) }],
+                    _ if has("ret") => vec![FlowInfo::Call { ret: i["ret"].as_u64() }],
+                    _ => vec![size()],
                 };
-                (String::new(), x[0].as_str().unwrap_or("").into(), x[1].as_str().unwrap_or("").into(), info)
+                infos.into_iter().map(|info| (String::new(), x[0].as_str().unwrap_or("").into(), x[1].as_str().unwrap_or("").into(), info)).collect::<Vec<FlowSite>>()
             }).collect();
             let text = |l: &FlowLine| format!("{} {} {}", l.kind.name(), l.site, if l.on { "on" } else { "off" });
             Ok(json!(candidates("f", &sites)?.iter().map(|f| json!([f.lines.iter().map(text).collect::<Vec<_>>(), f.why])).collect::<Vec<_>>()))

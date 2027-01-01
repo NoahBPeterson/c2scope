@@ -90,7 +90,11 @@ def record_of(path, clean):
         if isinstance(x, dict):
             for k in ("seconds", "compiles", "cached"):
                 x.pop(k, None)
-    return json.loads(clean(json.dumps(r)))
+
+    def walk(x):
+        return clean(x) if isinstance(x, str) else [walk(y) for y in x] if isinstance(x, list) else \
+            {clean(k): walk(y) for k, y in x.items()} if isinstance(x, dict) else x
+    return walk(r)
 
 
 def answer(c):
@@ -101,10 +105,14 @@ def answer(c):
                 with open(p[k], "w") as f:
                     f.write(c[k])
 
+        slash = (lambda t: t.replace("\\", "/")) if os.name == "nt" else (lambda t: t)      # (the answers were saved on a Mac)
+        home = slash(HERE)
+
         def clean(t):
+            t = slash(t)
             for k, x in p.items():
-                t = t.replace(os.path.realpath(x), "{%s}" % k).replace(x, "{%s}" % k)
-            return re.sub(r"[^\s\"',;()]*/c2force_[a-z0-9_]{8,}(/[^\s\"',;()]*)?", "{tmp}", t.replace(HERE + "/", "").replace(HERE, "."))
+                t = t.replace(slash(os.path.realpath(x)), "{%s}" % k).replace(slash(x), "{%s}" % k)
+            return re.sub(r"[^\s\"',;()]*/c2force_[a-z0-9_]{8,}(/[^\s\"',;()]*)?", "{tmp}", t.replace(home + "/", "").replace(home, "."))
         r = run(c["build"], [a.format(**p) if a.startswith("{") else a for a in c["args"]])
         out = clean(r.stdout + r.stderr)
         text = None
@@ -116,6 +124,11 @@ def answer(c):
 
 
 KEYS = ("rc", "verdict", "file", "json", "rows")
+
+
+def heap(x):
+    """An answer without the address c2 had for a callee with no name (`L168b558`), which no two machines share."""
+    return json.loads(re.sub(r'("callee": ")L[0-9a-f]{5,8}"', r'\1L*"', json.dumps(x)))
 
 
 def listing(obj, func, x64):
@@ -210,7 +223,7 @@ def main():
         got = list(ex.map(answer, mine))
     ok = 0
     for c, g in zip(mine, got):
-        bad = [k for k in KEYS if c[k] != g[k]]
+        bad = [k for k in KEYS if heap(c[k]) != heap(g[k])]
         ok += not bad
         for k in bad:
             if k == "json" and c[k] and g[k]:           # the fields that differ
