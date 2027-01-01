@@ -1,317 +1,411 @@
-//! schedwant.analyse: the DAG perturbations of one region replayed and ranked against the wanted order (sched.md,
-//! sched17.md 6.3). The region comes from Python (schedwant.analyse_rust): an x86 Region (its replay is x86.rs) or
-//! an x64 Region17 (replay17 + sim17.rs); the moves of a Region17 (a DAG rebuilt from moved IL each) are computed in
-//! Python and passed in. The text is analyse()'s, line for line.
+//! schedwant.py's analysis of one region whose original order differs: the DAG edits replayed and ranked against the
+//! wanted order (sched.md, sched17.md 6.3), and --dagdiff.
 
-use crate::sim17::{simulate_max, Sel};
-use crate::x86::{Edge, Fail, Node, Region};
+use crate::build::{short, Result, Sched};
+use crate::region64::Graph64;
+use crate::replay::{Graph, E4, PSEUDO, Replay};
+use crate::x64::tables::Tables;
+use crate::x86log::Tid;
 use rayon::prelude::*;
-use serde_json::Value;
+use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::LazyLock;
 
-const LATE: i64 = 1 << 30;
-const FWD: i64 = 1 << 29;
-const MEM: i64 = 0xe0;
 const ETYPE: [(i64, &str); 8] = [(1, "true"), (2, "anti"), (4, "output"), (0x20, "mem-true"), (0x40, "mem-anti"),
                                  (0x80, "mem-output"), (0x2000, "volatile"), (0x80000, "control")];
+/// DAG edge type bits of the memory dependences
+pub const MEM: i64 = 0xe0;
 
 pub fn etype(t: i64) -> String {
     let v: Vec<&str> = ETYPE.iter().filter(|(b, _)| t & b != 0).map(|(_, n)| *n).collect();
     if v.is_empty() { format!("{:x}", t) } else { v.join("+") }
 }
 
-fn int(v: Option<&Value>) -> Option<i64> {
-    v.and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| b as i64)))
+fn meaning(kind: &str, x64: bool) -> &'static str {
+    match (kind, x64) {
+        ("unalias", false) => "X stops aliasing the region's other memory accesses: read/write a stack parameter or a local whose \
+            address is not taken instead (e.g. copy from the parameters, not from an address-taken struct local built from them), \
+            or reach both accesses through the same base register at disjoint offsets (sched.md rule 4)",
+        ("unalias", true) => "X stops interfering with the region's other memory accesses (x64: their points-at sets do not meet, \
+            sched17.md 6.1 / 6.2): reach both through the same base pointer at disjoint offsets, read a local whose address is \
+            never taken, or memory through a pointer argument against a local",
+        ("alias", false) => "X becomes a store the scheduler cannot separate from the object's other stores, which pins the earlier \
+            stores above it and the later ones below it (sched.md rule 4a). Natural spellings: an index that is not a literal \
+            before the global optimiser, e.g. VC8's `s->buf[s->size = 0] = 0` (R1270; 14.00/15.00), `int n = 0; s->size = n; \
+            s->buf[n] = 0;`, `s->buf[s->size] = 0` after `s->size = 0`; a store through a pointer copy `char* q = s->buf; q[0] = 0;`; \
+            or, for a vtable store in a constructor, a member subobject with its own (inlined) constructor, `struct Handle { \
+            unsigned v; Handle() : v(0) {} };` (R1275: the inlinee's `this` is another pointer symbol)",
+        ("alias", true) => "X becomes a store whose points-at set meets the region's other stores: through another pointer variable \
+            (a copy loaded from memory, a pointer advanced in a loop) or an index that is not a constant, which pins the earlier \
+            stores above it and the later ones below it",
+        ("cut-memory", _) => "as unalias, for this pair only",
+        ("cut-anti", _) => "a register reuse: another allocation (c2trace regs / scratch), not a source edit as such",
+        ("cut-output", _) => "a register reuse: another allocation",
+        ("cut-true", _) => "X does not feed Y: Y computes from another value",
+        ("lat0", _) => "the reload Y of X's store gets latency 0 instead of the store's 1: the stored variable is also referenced \
+            through its address (DagChkMemrefDefs, not DagChkSymDefs; puzzle 1oA5o, cl 13.00.9466: a partial aggregate initializer \
+            `unsigned char r[4] = {0};`, whose tail is a memset of &r[1], gives every r[1..3] reload latency 0)",
+        ("ns+1", _) => "one more use of X's result inside the region (or X feeding a push)",
+        ("ns-1", _) => "one use fewer of X's result inside the region",
+        ("dep", _) => "(Xbox 360) Y waits for X: a memory dependence the disambiguation cannot rule out (both through one pointer \
+            it cannot place, a volatile access, an operand of a call), latency 0",
+        ("barrier", _) => "(Xbox 360) `_ReadWriteBarrier();` after X's statement: a code-less pseudo-op (op2f5) every earlier \
+            memory operation of the region precedes and every later one waits for",
+        ("slot", _) => "(Xbox 360) a code-less pseudo-op after X with no predecessor (>Y: Y waits for it, which gives it Y's \
+            height): unit 0 has no capacity in a region's first cycle, so it issues in the second and takes a slot a later node of \
+            another unit would have had there (port-x360-6251.md 5.1). In source: an unused C label after X's statement (`skip:` \
+            with no goto; its OPUSERLABEL marker is such a node, GTA IV 829F9A40 72/72); a slot too many in ours: remove an unused \
+            label (82696690 343/343)",
+        ("noslot", _) => "(Xbox 360) the code-less OPUSERLABEL node X removed: delete the unused C label it marks (a label whose \
+            goto is gone; a tail merge can carry its marker into another block). GTA IV 82696690: 341 -> 343 of 343 words (LSC4)",
+        ("move", _) => "(x64) the statement of X moved to just before (<) / after (>) Y in the source: the DAG is rebuilt from the \
+            moved IL; only moves that cross none of X's register dependences are tried",
+        _ => "",
+    }
 }
 
-fn ints(v: Option<&Value>) -> Vec<i64> {
-    v.and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|y| int(Some(y))).collect()).unwrap_or_default()
+/// A region with its scheduler.
+pub enum Reg<'a> {
+    X86(Graph, HashMap<Tid, String>),
+    X64(Box<Graph64>, &'a Tables<'a>),
 }
 
-fn edge(v: &Value) -> Edge {
-    let a = ints(Some(v));
-    (a[0], a[1], a[2], a[3])
+#[derive(Clone, Copy)]
+pub struct WantOpts {
+    pub depth: i64,
+    pub top: usize,
+    pub edges: bool,
 }
 
-/// An x64 region (Region17): sel entries by lexical index, nn
-pub struct R17 {
-    pub sel: Vec<(i64, Sel, i64)>,
-    pub nn: i64,
-    pub model: String,
-    pub fusion: bool,
-    pub prolog: crate::sim17::Prolog,
-    pub prolog_max: i64,
+impl Default for WantOpts {
+    fn default() -> WantOpts {
+        WantOpts { depth: 2, top: 12, edges: false }
+    }
 }
 
-impl R17 {
-    /// schedwant.replay17 -> (order, {lex: static})
-    pub fn replay(&self, edges: &[Edge], nsd: &HashMap<i64, i64>) -> (Vec<i64>, HashMap<i64, i64>) {
-        let ex = self.nn + 1;
-        let mut succ: HashMap<i64, Vec<(i64, i64, i64)>> = HashMap::new();
-        for &(a, b, lat, ty) in edges {
-            succ.entry(a).or_default().push((b, lat, ty));
+impl Reg<'_> {
+    pub fn x64(&self) -> bool {
+        matches!(self, Reg::X64(..))
+    }
+
+    /// The nodes in the region's own order (readiness on x86, lex on x64).
+    pub fn keys(&self) -> Vec<Tid> {
+        match self {
+            Reg::X86(g, _) => g.nodes.keys().copied().collect(),
+            Reg::X64(g, _) => g.nodes.keys().copied().collect(),
         }
-        let mut keys: Vec<i64> = self.sel.iter().map(|x| x.0).collect();
-        if !keys.contains(&0) {
-            keys.push(0);
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Reg::X86(g, _) => g.nodes.len(),
+            Reg::X64(g, _) => g.nodes.len(),
         }
-        keys.sort();
-        keys.dedup();
-        let mut ht: HashMap<i64, i64> = HashMap::new();
-        ht.insert(ex, 0);
-        for &t in keys.iter().rev() {
-            let m = succ.get(&t).map(|v| v.iter().filter(|e| e.2 & FWD == 0).map(|e| ht.get(&e.0).cloned().unwrap_or(0) + (e.1 & 0xffff))
-                .max()).flatten().unwrap_or(0);
-            ht.insert(t, 1 + m);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn has(&self, t: Tid) -> bool {
+        match self {
+            Reg::X86(g, _) => g.nodes.contains_key(&t),
+            Reg::X64(g, _) => g.nodes.contains_key(&t),
         }
-        let mut crit: HashSet<i64> = HashSet::new();
-        crit.insert(0);
-        for &t in &keys {
-            if crit.contains(&t) {
-                if let Some(v) = succ.get(&t) {
-                    for &(b, lat, ty) in v {
-                        if ty & LATE == 0 && ht[&t] == ht.get(&b).cloned().unwrap_or(0) + (lat & 0xffff) + 1 {
-                            crit.insert(b);
-                        }
-                    }
-                }
+    }
+
+    pub fn lex(&self, t: Tid) -> i64 {
+        match self {
+            Reg::X86(g, _) => g.nodes.get(&t).map_or(t, |n| n.lex),
+            Reg::X64(..) => t,
+        }
+    }
+
+    fn fl(&self, t: Tid) -> i64 {
+        match self {
+            Reg::X86(g, _) => g.nodes.get(&t).map_or(0, |n| n.fl),
+            Reg::X64(g, _) => g.nodes.get(&t).map_or(0, |n| n.fl),
+        }
+    }
+
+    /// (ht, ns, fl, prio) as the report's rows show them.
+    pub fn facts(&self, t: Tid) -> (i64, i64, i64, i64) {
+        match self {
+            Reg::X86(g, _) => g.nodes.get(&t).map(|n| (n.ht, n.ns, n.fl, n.prio)).unwrap_or_default(),
+            Reg::X64(g, _) => g.nodes.get(&t).map(|n| (n.ht, n.ns, n.fl, n.prio)).unwrap_or_default(),
+        }
+    }
+
+    pub fn txt(&self) -> &HashMap<Tid, String> {
+        match self {
+            Reg::X86(_, t) => t,
+            Reg::X64(g, _) => &g.txt,
+        }
+    }
+
+    pub fn text(&self, t: Tid) -> &str {
+        self.txt().get(&t).map_or("?", String::as_str)
+    }
+
+    pub fn edges(&self) -> &[E4] {
+        match self {
+            Reg::X86(g, _) => &g.edges,
+            Reg::X64(g, _) => &g.edges,
+        }
+    }
+
+    pub fn order(&self) -> &[Tid] {
+        match self {
+            Reg::X86(g, _) => &g.order,
+            Reg::X64(g, _) => &g.order,
+        }
+    }
+
+    fn breakable(&self, e: &E4) -> bool {
+        match self {
+            Reg::X86(g, _) => g.brk.contains(&(e.0, e.1)),
+            Reg::X64(..) => false,
+        }
+    }
+
+    pub fn name(&self, t: Tid) -> String {
+        let s = short(self.text(t));
+        let s = s.split("<-").next().unwrap_or("").trim();
+        format!("{}:{}", self.lex(t), s.chars().take(28).collect::<String>())
+    }
+
+    pub fn replay(&self, edges: &[E4], nsd: &HashMap<Tid, i64>) -> Result<Replay> {
+        match self {
+            Reg::X86(g, _) => g.replay(edges, nsd),
+            Reg::X64(g, _) => Ok(g.replay(edges, nsd)),
+        }
+    }
+
+    pub fn by_lex(&self) -> Vec<Tid> {
+        let mut v = self.keys();
+        v.sort_by_key(|&t| self.lex(t));
+        v
+    }
+}
+
+pub fn prefix(a: &[Tid], b: &[Tid]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+#[derive(Default)]
+struct Edit {
+    label: String,
+    kind: &'static str,
+    drop: Vec<E4>,
+    nsd: Vec<(Tid, i64)>,
+    extra: Vec<E4>,
+    /// an extra or a removed node (Xbox 360): replayed on this copy; the removed node is left out of the comparison
+    copy: Option<(std::sync::Arc<Graph>, Option<Tid>)>,
+}
+
+/// The Xbox 360 perturbations, single edits only:
+///   dep:X>Y     one more memory edge (latency 0) between two memory operations X before Y (loads, stores, calls)
+///   barrier@X   `_ReadWriteBarrier()` after X's statement: the pseudo-op op2f5 (unit 0, no code), with memory edges from
+///               every memory operation up to X and to every one after it
+///   slot@X[>Y]  a pseudo-op (unit 0, no code) after X with no predecessor (and Y waiting for it): it cannot issue in the
+///               region's first cycle (unit 0 has no capacity there) and takes the first free slot after it, so a later
+///               node of another unit goes a cycle later; Y gives it the height of Y's path
+///   noslot:X    the code-less node X (an OPUSERLABEL: an unused C label) removed: the label deleted
+fn xenon_edits(g: &Graph, b: &Sched, nodes: &[Tid], istore: &dyn Fn(Tid) -> bool) -> Vec<Edit> {
+    let lex = |t: Tid| g.nodes.get(&t).map_or(0, |n| n.lex);
+    let memop = |t: Tid| g.edges.iter().any(|e| (e.0 == t || e.1 == t) && e.3 & MEM != 0) || istore(t);
+    let have: HashSet<(Tid, Tid)> = g.edges.iter().map(|e| (e.0, e.1)).collect();
+    let mut out = vec![];
+    let mem: Vec<Tid> = nodes.iter().copied().filter(|&t| memop(t)).collect();
+    for (i, &x) in mem.iter().enumerate() {
+        for &y in &mem[i + 1..] {
+            if !have.contains(&(x, y)) {
+                out.push(Edit { label: format!("dep:{}>{}", lex(x), lex(y)), kind: "dep", extra: vec![(x, y, 0, 0x80)], ..Default::default() });
             }
         }
-        let mut prio = HashMap::new();
-        let mut out: Vec<Sel> = vec![];
-        for (t, x0, flags) in &self.sel {
-            let t = *t;
-            let ss = succ.get(&t).cloned().unwrap_or_default();
-            let ns = (ss.iter().filter(|e| e.2 & LATE == 0).count() as i64 + nsd.get(&t).cloned().unwrap_or(0)).max(0);
-            let f = *flags;
-            let c = crit.contains(&t) as i64;
-            let p = ((f >> 1 & 1) << 23) + ((f >> 2 & 1) << 15) + (x0.stat & 1) + (ht[&t].min(0xffff) << 5) + (ns << 10) + (c << 1);
-            prio.insert(t, p);
-            let mut x = x0.clone();
-            x.stat = p;
-            x.dyn_ = Some(p);
-            x.node = Some(t);
-            x.flags = (f & !1) | c;
-            x.succ = ss.iter().map(|e| (e.0, e.1)).collect();
-            out.push(x);
+    }
+    let starts = std::iter::once(None).chain(nodes[..nodes.len().saturating_sub(1)].iter().map(|&x| Some(x)));
+    for x in starts {
+        let pos = x.map_or(0, lex);
+        let name = x.map_or("start".to_string(), |_| pos.to_string());
+        let r2 = std::sync::Arc::new(g.with_pseudo(pos));
+        let copy = Some((r2, None));
+        let bar: Vec<E4> = mem.iter().filter(|&&t| lex(t) <= pos).map(|&t| (t, PSEUDO, 0, 0x80))
+            .chain(mem.iter().filter(|&&t| lex(t) > pos).map(|&t| (PSEUDO, t, 0, 0x80))).collect();
+        let alone = vec![(PSEUDO, 0, 0, 0x80000)];
+        out.push(Edit { label: format!("barrier@{}", name), kind: "barrier", extra: if bar.is_empty() { alone.clone() } else { bar }, copy: copy.clone(), ..Default::default() });
+        out.push(Edit { label: format!("slot@{}", name), kind: "slot", extra: alone, copy: copy.clone(), ..Default::default() });
+        for &y in nodes.iter().filter(|&&y| lex(y) > pos) {
+            out.push(Edit { label: format!("slot@{}>{}", name, lex(y)), kind: "slot", extra: vec![(PSEUDO, y, 0, 0x80000)], copy: copy.clone(), ..Default::default() });
         }
-        out.sort_by_key(|x| x.lex);
-        (simulate_max(&out, 3, false, true, &self.model, self.fusion, self.prolog, self.prolog_max)
-            .unwrap_or_default(), prio)
+    }
+    for &x in nodes {
+        if b.codeless.get(&g.nodes[&x].op).is_some_and(|n| n == "OPUSERLABEL") {
+            out.push(Edit { label: format!("noslot:{}", lex(x)), kind: "noslot",
+                            drop: g.edges.iter().copied().filter(|e| e.0 == x || e.1 == x).collect(),
+                            copy: Some((std::sync::Arc::new(g.without(x)), Some(x))), ..Default::default() });
+        }
+    }
+    out
+}
+
+static LOCAL_STORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^_?(?:mov|fstp?)\s+(?:s\d+|_\w+)[:+ ]").expect("a constant pattern"));
+
+/// Under the answers: a WANTED unalias:X whose X is a store to a local, or a load such a store pins.
+fn local_store_note(reg: &Reg, lexes: &[i64], out: &mut String) {
+    let bylex: HashMap<i64, Tid> = reg.keys().into_iter().map(|t| (reg.lex(t), t)).collect();
+    let store = |t: Tid| reg.txt().get(&t).is_some_and(|x| !x.is_empty() && LOCAL_STORE.is_match(&short(x)));
+    let mut loc: Vec<i64> = vec![];
+    for x in lexes {
+        let Some(&t) = bylex.get(x) else { continue };
+        let us: Vec<Tid> = if store(t) {
+            vec![t]
+        } else {
+            reg.edges().iter().filter(|e| e.1 == t && e.3 & MEM != 0 && reg.has(e.0) && store(e.0)).map(|e| e.0).collect()
+        };
+        for u in us {
+            if !loc.contains(&reg.lex(u)) {
+                loc.push(reg.lex(u));
+            }
+        }
+    }
+    if !loc.is_empty() {
+        let l: Vec<String> = loc.iter().map(i64::to_string).collect();
+        let _ = writeln!(out, "   node {} is a store to a local with memory edges to loads through pointers because the local's scope holds an address-taken variable that escaped (points-at sets count scopes, not variables: sched.md). If the local's address is the next call's argument, the original most likely called an inline wrapper that takes the value by value: `f(K)` with `inline void f(T v) {{ real_f(&v); }}` (the store then belongs to the wrapper's scope; M&B 0x49bbb0). A `const T&` parameter or a block in the caller does not do it.", l.join(", "));
     }
 }
 
-pub enum Reg {
-    X86(Region),
-    X64(R17),
-}
-
-impl Reg {
-    fn replay(&self, edges: &[Edge], nsd: &HashMap<i64, i64>) -> Result<(Vec<i64>, HashMap<i64, i64>), Fail> {
-        match self {
-            Reg::X86(r) => r.replay(edges, nsd),
-            Reg::X64(r) => Ok(r.replay(edges, nsd)),
-        }
-    }
-}
-
-fn prefix(a: &[i64], b: &[i64]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
-struct Single {
-    label: String,
-    kind: String,
-    drop: Vec<Edge>,
-    nsd: Vec<(i64, i64)>,
-    extra: Vec<Edge>,
-}
-
-/// The request schedwant.analyse_rust writes; prints what analyse() prints.
-pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
-    let is64 = req["arch"].as_str() == Some("x64");
-    let mut keys = vec![];
-    let mut lexof: HashMap<i64, i64> = HashMap::new();
-    let mut names: HashMap<i64, String> = HashMap::new();
-    let mut istore: HashSet<i64> = HashSet::new();
-    let reg: Reg;
-    let edges: Vec<Edge> = req["edges"].as_array().map(|a| a.iter().map(edge).collect()).unwrap_or_default();
-    for nd in req["nodes"].as_array().cloned().unwrap_or_default() {
-        let t = int(nd.get("t")).unwrap();
-        keys.push(t);
-        lexof.insert(t, int(nd.get("lex")).unwrap_or(0));
-        names.insert(t, nd["name"].as_str().unwrap_or("").to_string());
-        if nd["istore"].as_bool() == Some(true) {
-            istore.insert(t);
-        }
-    }
-    if is64 {
-        let sel = req["sel"].as_array().cloned().unwrap_or_default().iter()
-            .map(|x| (int(x.get("lex")).unwrap_or(0), Sel::from_value(x), int(x.get("flags")).unwrap_or(0))).collect();
-        reg = Reg::X64(R17 { sel, nn: int(req.get("nn")).unwrap_or(0), model: req["model"].as_str().unwrap_or("k8").to_string(),
-                              fusion: req.get("fusion").and_then(|v| v.as_bool()).unwrap_or(false),
-                              prolog: crate::sim17::prolog(req.get("prolog")),
-                              prolog_max: crate::sim17::prolog_max(req.get("prolog_max")) });
+/// The perturbation search of one region.
+pub fn analyse(b: &Sched, reg: &Reg, want: &[Tid], o: WantOpts, out: &mut String) -> Result<()> {
+    let l = |t: Tid| reg.lex(t);
+    let lj = |v: &[Tid]| v.iter().map(|&t| l(t).to_string()).collect::<Vec<_>>().join(" ");
+    let none = HashMap::new();
+    let Replay { order: base, prio } = reg.replay(reg.edges(), &none)?;
+    let _ = writeln!(out, "   traced order : {}", lj(reg.order()));
+    let _ = writeln!(out, "   replayed     : {}{}", lj(&base), if base == reg.order() {
+        "  (= traced)"
     } else {
-        let mut n = HashMap::new();
-        for nd in req["nodes"].as_array().cloned().unwrap_or_default() {
-            let g = |k: &str| int(nd.get(k)).unwrap_or(0);
-            n.insert(int(nd.get("t")).unwrap(), Node {
-                lex: g("lex"), ht: g("ht"), ns: g("ns"), prio: g("prio"), fl: g("fl"), est: g("est"), unit: g("unit"),
-                op: g("op"), x: nd.get("x").filter(|v| v.is_array()).map(|v| ints(Some(v))),
-            });
-        }
-        let cost: HashMap<i64, (i64, i64, i64)> = req["cost"].as_array().cloned().unwrap_or_default().iter().map(|r| {
-            let v = ints(Some(r));
-            (v[0], (v[1], v[2], v[3]))
-        }).collect();
-        let mut rows = vec![(0, 0, 0x300); cost.keys().max().map(|&m| m as usize + 1).unwrap_or(0)];
-        for (&op, &r) in &cost {
-            rows[op as usize] = r;
-        }
-        let mut params = crate::c2sched::Params::from_value(req);
-        params.cost = rows;
-        reg = Reg::X86(Region {
-            keys: keys.clone(),
-            n,
-            edges: edges.clone(),
-            brk: req["brk"].as_array().cloned().unwrap_or_default().iter().map(|p| {
-                let v = ints(Some(p));
-                (v[0], v[1])
-            }).collect(),
-            ekind: req["ekind"].as_array().cloned().unwrap_or_default().iter().map(|p| {
-                let v = ints(Some(p));
-                ((v[0], v[1]), v[2])
-            }).collect(),
-            p5: req["p5"].as_bool().unwrap_or(false),
-            p5_paren: req["p5_paren"].as_i64().unwrap_or(0x263),
-            p5_opmax: req["p5_opmax"].as_i64().unwrap_or(0x246),
-            cycles: req["cycles"].as_bool().unwrap_or(true),
-            cost,
-            hwt: ints(req.get("hwt")),
-            params,
-        });
-    }
-    let inn: HashSet<i64> = keys.iter().cloned().collect();
-    let order = ints(req.get("order"));
-    let want = ints(req.get("want"));
-    let depth = int(req.get("depth")).unwrap_or(2);
-    let top = int(req.get("top")).unwrap_or(12);
-    let cycles = req["cycles"].as_bool().unwrap_or(true);
-    let l = |t: i64| lexof.get(&t).cloned().unwrap_or(t);
-    let lj = |v: &[i64]| v.iter().map(|&t| l(t).to_string()).collect::<Vec<_>>().join(" ");
-    let nsd0 = HashMap::new();
-    let (base, prio) = reg.replay(&edges, &nsd0)?;
-    let _ = writeln!(out, "   traced order : {}", lj(&order));
-    let _ = writeln!(out, "   replayed     : {}{}", lj(&base), if base == order {
-        "  (= traced)".to_string()
-    } else {
-        format!("  (model differs from the trace{}: its answers are not reliable)", if cycles { "" } else {
-            "; replayed by the priority shortcut, the build's P5 pairing / AGI model is not" })
+        "  (model differs from the trace: its answers are not reliable)"
     });
-    let _ = writeln!(out, "   wanted       : {}", lj(&want));
-    let p0 = prefix(&base, &want);
+    let _ = writeln!(out, "   wanted       : {}", lj(want));
+    let p0 = prefix(&base, want);
     if base == want {
-        let _ = writeln!(out, "   the replay already gives the wanted order");
+        out.push_str("   the replay already gives the wanted order\n");
         return Ok(());
     }
-    if p0 >= base.len() {
+    if p0 >= base.len() || p0 >= want.len() {
         let _ = writeln!(out, "   the replay stops after {} of {} nodes", base.len(), want.len());
         return Ok(());
     }
     let (x, y) = (base[p0], want[p0]);
-    let nm = |t: i64| names.get(&t).cloned().unwrap_or_default();
-    let pr = |t: i64| prio.get(&t).cloned().ok_or_else(|| Fail(format!("KeyError: {}", t)));
+    let pr = |t: Tid| prio.get(&t).copied().unwrap_or(0);
     let _ = writeln!(out, "   first difference at position {}: the scheduler issues {} (prio {:x}), the original {} (prio {:x})",
-                     p0, nm(x), pr(x)?, nm(y), pr(y)?);
-    if pr(x)? == pr(y)? {
-        let _ = writeln!(out, "   equal priority: the lexical (pre-schedule) order decides. Besides the perturbations below, the fix is\n   that order itself: statement order, or for register-allocator reloads / spill stores (operands like\n   `t883` with no source name) the order the allocator inserts them (regalloc.md 3.6.9, rasim --predict)");
+                     p0, reg.name(x), pr(x), reg.name(y), pr(y));
+    if pr(x) == pr(y) {
+        out.push_str("   equal priority: the lexical (pre-schedule) order decides. Besides the perturbations below, the fix is\n   that order itself: statement order, or for register-allocator reloads / spill stores (operands like\n   `t883` with no source name) the order the allocator inserts them (regalloc.md 3.6.9, rasim --predict)\n");
     }
-    let mut nodes = keys.clone();
-    nodes.sort_by_key(|&t| l(t));
-    let mut edits: Vec<Single> = vec![];
+    let nodes = reg.by_lex();
+    let istore = |t: Tid| reg.fl(t) >> 3 & 1 != 0 && reg.txt().get(&t).is_some_and(|x| x.split("<-").next().unwrap_or("").contains('['));
+    let es = reg.edges();
+    let mut edits: Vec<Edit> = vec![];
     for &t in &nodes {
-        let mem: Vec<Edge> = edges.iter().cloned().filter(|e| (e.0 == t || e.1 == t) && e.3 & MEM != 0).collect();
+        let mem: Vec<E4> = es.iter().copied().filter(|e| (e.0 == t || e.1 == t) && e.3 & MEM != 0).collect();
         if !mem.is_empty() {
-            edits.push(Single { label: format!("unalias:{}", l(t)), kind: "unalias".into(), drop: mem, nsd: vec![], extra: vec![] });
+            edits.push(Edit { label: format!("unalias:{}", l(t)), kind: "unalias", drop: mem, ..Default::default() });
         }
-        if istore.contains(&t) {
-            let have: HashSet<(i64, i64)> = edges.iter().map(|e| (e.0, e.1)).collect();
-            let add: Vec<Edge> = nodes.iter().cloned().filter(|&o| o != t && istore.contains(&o))
+        if istore(t) {
+            // a store through a pointer: pinned against the others
+            let have: HashSet<(Tid, Tid)> = es.iter().map(|e| (e.0, e.1)).collect();
+            let add: Vec<E4> = nodes.iter().copied().filter(|&o| o != t && istore(o))
                 .map(|o| if l(o) < l(t) { (o, t, 0, 0x80) } else { (t, o, 0, 0x80) })
                 .filter(|e| !have.contains(&(e.0, e.1))).collect();
             if !add.is_empty() {
-                edits.push(Single { label: format!("alias:{}", l(t)), kind: "alias".into(), drop: vec![], nsd: vec![], extra: add });
+                edits.push(Edit { label: format!("alias:{}", l(t)), kind: "alias", extra: add, ..Default::default() });
             }
         }
-        edits.push(Single { label: format!("ns:{}+1", l(t)), kind: "ns+1".into(), drop: vec![], nsd: vec![(t, 1)], extra: vec![] });
-        edits.push(Single { label: format!("ns:{}-1", l(t)), kind: "ns-1".into(), drop: vec![], nsd: vec![(t, -1)], extra: vec![] });
+        edits.push(Edit { label: format!("ns:{}+1", l(t)), kind: "ns+1", nsd: vec![(t, 1)], ..Default::default() });
+        edits.push(Edit { label: format!("ns:{}-1", l(t)), kind: "ns-1", nsd: vec![(t, -1)], ..Default::default() });
     }
     let nsingles = edits.len();
-    for e in &edges {
-        if inn.contains(&e.0) && inn.contains(&e.1) {
-            let kind = format!("cut-{}", if e.3 & MEM != 0 { "memory" } else if e.3 & 1 != 0 { "true" } else if e.3 & 2 != 0 { "anti" } else { "output" });
-            edits.push(Single { label: format!("cut:{}>{}({})", l(e.0), l(e.1), etype(e.3)), kind, drop: vec![*e], nsd: vec![], extra: vec![] });
-            if e.3 & 0x20 != 0 && e.2 > 0 && !is64 {
-                // a store -> reload edge with latency 0 (schedwant.py `lat0`)
-                edits.push(Single { label: format!("lat0:{}>{}", l(e.0), l(e.1)), kind: "lat0".into(), drop: vec![*e], nsd: vec![],
-                                    extra: vec![(e.0, e.1, 0, e.3)] });
-            }
+    for e in es.iter().filter(|e| reg.has(e.0) && reg.has(e.1)) {
+        let kind = if e.3 & MEM != 0 { "cut-memory" } else if e.3 & 1 != 0 { "cut-true" } else if e.3 & 2 != 0 { "cut-anti" } else { "cut-output" };
+        edits.push(Edit { label: format!("cut:{}>{}({})", l(e.0), l(e.1), etype(e.3)), kind, drop: vec![*e], ..Default::default() });
+        if e.3 & 0x20 != 0 && e.2 > 0 && !reg.x64() {
+            // a store -> reload edge with latency 0 (a variable also referenced through its address)
+            edits.push(Edit { label: format!("lat0:{}>{}", l(e.0), l(e.1)), kind: "lat0", drop: vec![*e], extra: vec![(e.0, e.1, 0, e.3)], ..Default::default() });
+        }
+    }
+    if let Reg::X86(g, _) = reg {
+        if g.model == crate::build::Model::Xenon {
+            edits.extend(xenon_edits(g, b, &nodes, &istore));
         }
     }
     let mut combos: Vec<Vec<usize>> = (0..edits.len()).map(|k| vec![k]).collect();
-    if depth >= 2 {
-        let after = |s: &str| s.find(':').map(|k| s[k + 1..].to_string()).unwrap_or_default();
+    if o.depth >= 2 {
+        let after = |s: &str| s.split_once(':').map_or(String::new(), |x| x.1.to_string());
         for a in 0..nsingles {
-            for b in a + 1..nsingles {
-                let (x, y) = (&edits[a], &edits[b]);
-                let ks: HashSet<&str> = [x.kind.as_str(), y.kind.as_str()].into_iter().collect();
-                let au: HashSet<&str> = ["alias", "unalias"].into_iter().collect();
-                if ks != au || after(&x.label) != after(&y.label) {
-                    combos.push(vec![a, b]);
+            for c in a + 1..nsingles {
+                let (x, y) = (&edits[a], &edits[c]);
+                let pair = [x.kind, y.kind];
+                let alias_unalias = pair.contains(&"alias") && pair.contains(&"unalias");
+                if !alias_unalias || after(&x.label) != after(&y.label) {
+                    combos.push(vec![a, c]);
                 }
             }
         }
     }
-    // (ok, prefix, -len, labels, kinds, order)
-    let replays: Vec<Result<Vec<i64>, Fail>> = combos.par_iter().map(|c| {
-        let mut drop: HashSet<Edge> = HashSet::new();
-        let mut nsd: HashMap<i64, i64> = HashMap::new();
-        let mut extra: Vec<Edge> = vec![];
-        for &k in c {
-            let x = &edits[k];
-            drop.extend(x.drop.iter().cloned());
-            extra.extend(x.extra.iter().cloned());
-            for &(t, v) in &x.nsd {
-                *nsd.entry(t).or_insert(0) += v;
+    // (ok, prefix, edits, order)
+    let replays: Vec<Result<(bool, usize, Vec<Tid>)>> = combos
+        .par_iter()
+        .map(|c| {
+            let mut drop: HashSet<E4> = HashSet::new();
+            let mut nsd: HashMap<Tid, i64> = HashMap::new();
+            let mut extra: Vec<E4> = vec![];
+            for &k in c {
+                let x = &edits[k];
+                drop.extend(x.drop.iter().copied());
+                extra.extend(x.extra.iter().copied());
+                for &(t, v) in &x.nsd {
+                    *nsd.entry(t).or_insert(0) += v;
+                }
+            }
+            let mut new: Vec<E4> = reg.edges().iter().copied().filter(|e| !drop.contains(e)).collect();
+            new.extend(extra);
+            let copy = c.iter().find_map(|&k| edits[k].copy.as_ref());
+            let (order, gone) = match copy {
+                Some((g, gone)) => {
+                    let got = g.replay(&new, &nsd)?.order;
+                    (got.into_iter().filter(|&t| t != PSEUDO).collect::<Vec<_>>(), *gone)
+                }
+                None => (reg.replay(&new, &nsd)?.order, None),
+            };
+            let w: Vec<Tid> = want.iter().copied().filter(|&t| Some(t) != gone).collect();
+            Ok((order == w, prefix(&order, &w), order))
+        })
+        .collect();
+    let mut res: Vec<(bool, usize, usize, Vec<String>, Vec<&'static str>, Vec<Tid>)> = vec![];
+    for (c, r) in combos.iter().zip(replays) {
+        let (ok, pf, order) = r?;
+        res.push((ok, pf, c.len(), c.iter().map(|&k| edits[k].label.clone()).collect(), c.iter().map(|&k| edits[k].kind).collect(), order));
+    }
+    if let Reg::X64(g, tables) = reg {
+        if base != want && p0 < base.len() {
+            for (label, order) in g.moves(tables)? {
+                res.push((order == want, prefix(&order, want), 1, vec![label], vec!["move"], order));
             }
         }
-        let mut es: Vec<Edge> = edges.iter().cloned().filter(|e| !drop.contains(e)).collect();
-        es.extend(extra);
-        reg.replay(&es, &nsd).map(|r| r.0)
-    }).collect();
-    let mut res: Vec<(bool, usize, i64, Vec<String>, Vec<String>, Vec<i64>)> = vec![];
-    for (c, o) in combos.iter().zip(replays) {
-        let o = o?;
-        res.push((o == want, prefix(&o, &want), -(c.len() as i64), c.iter().map(|&k| edits[k].label.clone()).collect(),
-                  c.iter().map(|&k| edits[k].kind.clone()).collect(), o));
     }
-    for m in req["moves"].as_array().cloned().unwrap_or_default() {
-        let label = m[0].as_str().unwrap_or("").to_string();
-        let o = ints(m.get(1));
-        res.push((o == want, prefix(&o, &want), -1, vec![label], vec!["move".into()], o));
-    }
-    res.sort_by_key(|r| (!r.0, -(r.1 as i64), -r.2));
+    res.sort_by_key(|r| (!r.0, std::cmp::Reverse(r.1), r.2));
     let nfull = res.iter().filter(|r| r.0).count();
     let _ = writeln!(out, "   {} of {} perturbations give the wanted order; best partial: {} of {} positions (traced DAG: {})",
                      nfull, res.len(), res.iter().map(|r| r.1).max().unwrap_or(0), want.len(), p0);
     if nfull == 0 {
-        let _ = writeln!(out, "   (no DAG change of this size explains it: the pre-schedule order itself may differ, i.e. an operand sort\n    (symkeys.py sites, sulever.py) or the front end's statement order; compare c2trace.py il --at @Schedule@8)");
+        out.push_str("   (no DAG change of this size explains it: the pre-schedule order itself may differ, i.e. an operand sort\n    (symkeys.py sites, sulever.py) or the front end's statement order; compare c2trace.py il --at @Schedule@8)\n");
     }
     let mut shown = 0;
     for r in &res {
-        if shown >= top || (!r.0 && r.1 <= p0) {
+        if shown >= o.top || (!r.0 && r.1 <= p0) {
             break;
         }
         shown += 1;
@@ -319,29 +413,112 @@ pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
         let tail = if r.0 { String::new() } else { format!("-> {}", lj(&r.5)) };
         let _ = writeln!(out, "   {} {:<40} {}", tag, r.3.join(" + "), tail);
     }
-    let mut kinds: Vec<String> = vec![];
-    for r in res.iter().take(shown as usize) {
+    let mut kinds: Vec<&str> = vec![];
+    for r in res.iter().take(shown) {
         for k in &r.4 {
             if !kinds.contains(k) {
-                kinds.push(k.clone());
+                kinds.push(k);
             }
         }
     }
     if !kinds.is_empty() {
-        let _ = writeln!(out, "   meaning:");
+        out.push_str("   meaning:\n");
         for k in &kinds {
-            let m = req["meaning"].get(k.as_str()).and_then(|v| v.as_str()).ok_or_else(|| Fail(format!("KeyError: {:?}", k)))?;
-            let _ = writeln!(out, "     {:<11} {}", k, m);
+            let _ = writeln!(out, "     {:<11} {}", k, meaning(k, reg.x64()));
         }
     }
-    if req["show_edges"].as_bool() == Some(true) {
-        let _ = writeln!(out, "   edges (from > to: type, latency):");
-        for e in &edges {
-            if inn.contains(&e.0) {
-                let to = if inn.contains(&e.1) { nm(e.1) } else { "exit".to_string() };
-                let _ = writeln!(out, "     {} > {}: {}, {}", nm(e.0), to, etype(e.3), e.2);
-            }
+    if o.edges {
+        out.push_str("   edges (from > to: type, latency):\n");
+        for e in reg.edges().iter().filter(|e| reg.has(e.0)) {
+            let to = if reg.has(e.1) { reg.name(e.1) } else { "exit".to_string() };
+            let _ = writeln!(out, "     {} > {}: {}, {}", reg.name(e.0), to, etype(e.3), e.2);
         }
     }
+    let lexes: Vec<i64> = res.iter().take(shown).filter(|r| r.0).flat_map(|r| r.3.iter())
+        .filter_map(|x| x.strip_prefix("unalias:")?.parse().ok()).collect();
+    local_store_note(reg, &lexes, out);
     Ok(())
 }
+
+/// Our DAG against the original's order (--dagdiff). The original issues `want`; every edge of ours from X to Y where
+/// the original issues Y before X is an edge the original's DAG does not have, so these are exactly the edges that block
+/// its order: a memory edge is an alias the original's source did not have, a register edge (anti / output) a register
+/// reuse, i.e. allocation, a true edge a different value. A breakable true edge (rule 8) does not hold its consumer back
+/// and is marked. Then the replay with the blocking edges cut. -> the blocking edges
+pub fn dagdiff(reg: &Reg, want: &[Tid], at: Option<(&str, usize)>, out: &mut String) -> Result<Vec<E4>> {
+    let l = |t: Tid| reg.lex(t);
+    let lj = |v: &[Tid]| v.iter().map(|&t| l(t).to_string()).collect::<Vec<_>>().join(" ");
+    let pos: HashMap<Tid, usize> = want.iter().enumerate().map(|(k, &t)| (t, k)).collect();
+    let at_of = |t: Tid| pos.get(&t).copied().unwrap_or(1 << 30);
+    let edges: Vec<E4> = reg.edges().iter().copied().filter(|e| reg.has(e.0) && reg.has(e.1)).collect();
+    let back: Vec<E4> = edges.iter().copied().filter(|e| at_of(e.1) < at_of(e.0)).collect();
+    let mut block: Vec<E4> = back.iter().copied().filter(|e| !reg.breakable(e)).collect();
+    block.sort_by_key(|e| (e.3 & MEM == 0, l(e.0), l(e.1)));
+    let brk: Vec<E4> = back.iter().copied().filter(|e| reg.breakable(e)).collect();
+    let _ = writeln!(out, "   traced order : {}", lj(reg.order()));
+    let _ = writeln!(out, "   wanted       : {}", lj(want));
+    let mem_note = if block.is_empty() { String::new() } else { format!(" (memory: {})", block.iter().filter(|e| e.3 & MEM != 0).count()) };
+    let brk_note = if brk.is_empty() {
+        String::new()
+    } else {
+        format!("; {} more point backwards but are breakable (rule 8: they do not hold the consumer)", brk.len())
+    };
+    let _ = writeln!(out, "   DAG diff: {} edges of ours, {} consistent with the original's order, {} block it{}{}", edges.len(),
+                     edges.len() - back.len(), block.len(), mem_note, brk_note);
+    for (tag, es) in [("BLOCKS ", &block), ("breaks ", &brk)] {
+        for e in es {
+            let _ = writeln!(out, "     {} cut:{}>{}  {:<11} lat {}   {}  ->  {}", tag, l(e.0), l(e.1), etype(e.3), e.2,
+                             short(reg.text(e.0)), short(reg.text(e.1)));
+        }
+    }
+    let mem: Vec<&E4> = edges.iter().filter(|e| e.3 & MEM != 0 && !back.contains(e)).collect();
+    if !mem.is_empty() {
+        let row: Vec<String> = mem.iter().take(16).map(|e| format!("{}>{}({})", l(e.0), l(e.1), etype(e.3))).collect();
+        let _ = writeln!(out, "   memory edges the original's order keeps ({}): {}{}", mem.len(), row.join(" "), if mem.len() > 16 { " .." } else { "" });
+    }
+    let none = HashMap::new();
+    if block.is_empty() {
+        let o = reg.replay(&edges, &none)?.order;
+        let p = prefix(&o, want);
+        let why = if p >= want.len() || p >= o.len() {
+            String::new()
+        } else {
+            format!(" (replay first differs at position {}: {}, the original {})", p, reg.name(o[p]), reg.name(want[p]))
+        };
+        let _ = writeln!(out, "   no edge of ours blocks the original's order: the difference is priority or the lexical order{}", why);
+        if let Some((name, region)) = at.filter(|_| p < want.len()) {
+            // want is a topological order of our DAG (no edge points backwards), so an order chain holds every pair
+            out.push_str("   priority only: no DAG change is needed; force it with\n");
+            let _ = writeln!(out, "     order {} {} {}", name, region, want.iter().map(|&t| l(t).to_string()).collect::<Vec<_>>().join(" < "));
+            out.push_str("     (c2force --minimize shortens it)\n");
+        }
+        return Ok(block);
+    }
+    if reg.replay(reg.edges(), &none)?.order != reg.order() {
+        out.push_str("   (the replay of our DAG differs from the trace: the verdict below is the model's)\n");
+    }
+    let rest: Vec<E4> = reg.edges().iter().copied().filter(|e| !block.contains(e)).collect();
+    let o = reg.replay(&rest, &none)?.order;
+    if o == want {
+        let _ = writeln!(out, "   cutting the {} blocking edge(s) gives the original's order: they are the whole difference", block.len());
+    } else {
+        let p = prefix(&o, want);
+        let n = |v: &[Tid]| v.get(p).map_or("-".to_string(), |&t| reg.name(t));
+        let _ = writeln!(out, "   cutting them: {} of {} positions in the original's order; then {} where the original has {} (priority)",
+                         p, want.len(), n(&o), n(want));
+    }
+    Ok(block)
+}
+
+/// The x86 DAG's holding edges, for c2force's order derive.
+pub fn holds_of(reg: &Reg) -> Vec<(Tid, Tid)> {
+    match reg {
+        Reg::X86(g, _) => {
+            let mut v: Vec<(Tid, Tid)> = g.holds().into_iter().collect();
+            v.sort();
+            v
+        }
+        Reg::X64(..) => vec![],
+    }
+}
+

@@ -304,6 +304,8 @@ def main(argv):
     if sub in ("tsweep", "rwsweep", "helpersweep"):      # these read sys.argv themselves
         sys.argv = [sub + ".py"] + rest + tail
         return mod.main()
+    if sub in ("sched", "schedwant"):     # the Rust tools: their wrappers then compile through the run_tool set above
+        mod.LTCG = True
     return mod.main(rest + tail)
 
 

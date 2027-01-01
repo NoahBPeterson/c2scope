@@ -8,9 +8,8 @@
 //!   c2scope trace regs|scratch|regmap LOG ..   the register reports of c2trace.py from a kept trace log (crates/trace)
 //!   c2scope trace il|merges|loopheads LOG ..   the reports of c2trace.py's commands of these names on a kept trace log
 //!   c2scope ncolsim prio|replay|sim|ilin EXPORT.json..   the NColor model of tools/ncolsim.py (crates/ncolsim)
-//!   c2scope sched want|log ..  schedwant.py's perturbation replays of one region (x86 / x64), c2sched.py on a kept
-//!                             log (--log: the report, --verify); tools/c2rs/crates/sched
-//!   c2scope sched17 check EXPORT.json   c2sched_x64.py EXPORT.json: the x64 replay model against the traced order
+//!   c2scope c2sched|c2sched64|schedwant|schedil ARGS   tools/c2sched.py, c2sched_x64.py, schedwant.py, schedil.py
+//!                             (tools/c2rs/crates/sched)
 //!   c2scope inlinefind ..       which known functions are inlined where: the engine of tools/inlinefind.py
 //!   c2scope inlinefind-dump ..  what tools/inlinefind.py's engine computes, for its tests (crates/inlinefind)
 //!   c2scope opsites IN.json|-  operand orders read off the original's code: tools/opsites.py's analysis, report and
@@ -40,10 +39,12 @@ fn main() {
         "ncolsim" => std::process::exit(ncolsim::run(args)),
         "slots" => std::process::exit(slots::cli::slots(args)),
         "slotwant" => std::process::exit(slots::cli::slotwant(args)),
-        "sched" => std::process::exit(sched::run(args)),
+        "c2sched" => std::process::exit(sched::cli::c2sched::run(args)),
+        "c2sched64" => std::process::exit(sched::cli::c2sched64::run(args)),
+        "schedwant" => std::process::exit(sched::cli::schedwant::run(args)),
+        "schedil" => std::process::exit(sched::cli::schedwant::run_schedil(args)),
         "inlinefind" => std::process::exit(inlinefind::cli::run(args, neartriage::apart)),
         "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),
-        "sched17" => std::process::exit(sched::run17(args)),
         "opsites" => std::process::exit(opsites::run(args)),
         "c2force" => std::process::exit(c2force::run(args)),
         "neartriage" => std::process::exit(neartriage::run(args)),

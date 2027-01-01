@@ -15,7 +15,7 @@ for f in sorted(files):
         if len(R.N) < 2:
             continue
         want = R.order
-        base, _ = R.replay(R.edges)
+        base = R.replay(R.edges)
         got = D.build(ins)
         N = R.N
         edges = []
@@ -33,7 +33,7 @@ for f in sorted(files):
             else:
                 lat = 0
             edges.append((a, b, lat, typ))
-        mine, _ = R.replay(edges)
+        mine = R.replay(edges)
         c['regions'] += 1
         c['base ok'] += base == want
         c['model ok'] += mine == want

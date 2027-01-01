@@ -65,6 +65,7 @@ dependencies = [
  "metrics",
  "pyo3",
  "pyo3-build-config",
+ "sched",
  "serde",
  "serde_json",
  "slots",
@@ -413,8 +414,14 @@ name = "sched"
 version = "0.1.0"
 dependencies = [
  "c2core",
+ "indexmap",
+ "neartriage",
  "rayon",
+ "regex",
+ "serde",
  "serde_json",
+ "toolchain",
+ "trace",
 ]
 
 [[package]]
