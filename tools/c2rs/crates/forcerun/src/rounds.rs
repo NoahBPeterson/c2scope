@@ -4,6 +4,7 @@
 use crate::job::{stop, Out, Stop, R};
 use crate::options::Options;
 use crate::record::{Round, Verdict};
+use crate::run::{kept_or_temporary, Temporary, IN_TEMPORARY};
 use c2force::directive;
 use c2force::kinds::{self, Kind};
 use serde::{Deserialize, Serialize};
@@ -70,7 +71,7 @@ pub fn drive(ws: &Workspace, a: &Options) -> Option<i32> {
     }
     let e = match go(ws, a) {
         Ok(r) => return r,
-        Err(Stop::Error(e) | Stop::CompileFailed(e)) => e,
+        Err(e) => e.text(),
     };
     eprintln!("{e}");
     if let Some(p) = &a.json {
@@ -146,22 +147,20 @@ impl Driver<'_> {
     fn run(&self, args: &[(String, Vec<String>)], env: &[(&str, &str)], log: Option<&str>) -> R<i32> {
         let mut c = command(&[self.ws.python.clone(), join(&self.ws.root, "tools/c2force.py")], &self.ws.env);
         c.args(args.iter().flat_map(|(_, w)| w)).arg("--").args(&self.a.cl).envs(env.iter().copied());
+        if self.a.keep.is_none() {
+            c.env(IN_TEMPORARY, "1");
+        }
         if let Some(p) = log {
             let f = std::fs::File::create(p).map_err(|e| format!("c2force: {p}: {e}"))?;
             c.stderr(Stdio::from(f.try_clone().map_err(|e| format!("c2force: {p}: {e}"))?)).stdout(Stdio::from(f));
         }
         Ok(status(c.status().map_err(|e| format!("c2force: {}: {e}", self.ws.python))?))
     }
-    fn keep(&self) -> String {
-        match &self.a.keep {
-            Some(k) => {
-                let notes = Notes::default();
-                let k = toolchain::run::keep_path(self.ws, k, &notes);
-                notes.print();
-                k
-            }
-            None => crate::run::temporary(),
-        }
+    fn keep(&self) -> R<(String, Option<Temporary>)> {
+        let notes = Notes::default();
+        let k = kept_or_temporary(self.ws, &notes, self.a.keep.as_deref());
+        notes.print();
+        k
     }
     /// Seconds left of --budget.
     fn left(&self) -> Option<f64> {
@@ -182,7 +181,7 @@ impl Driver<'_> {
             round: Round,
             ok: bool,
         }
-        let work = self.keep();
+        let (work, _temporary) = self.keep()?;
         let base = without(&self.a.args, &["--write-directives", "--json", "--keep", "--rounds", "--budget"]);
         let later = without(&base, &["--force", "--directives", "--derive", "--revise"]);
         let mut all: Vec<Done> = vec![];
@@ -259,6 +258,9 @@ impl Driver<'_> {
                 file = Some(w.clone());
             }
             self.out.say(format!("# best: round {} (bdiff {bd} rdiff {rd}), its file {}{}", b.round.round, if self.a.write.is_some() { "written to " } else { "" }, file.as_deref().unwrap_or("")));
+            if let (None, None, Some(f)) = (&self.a.write, &self.a.keep, &file) {
+                self.out.say(format!("# (the file goes with the temporary directory; --write-directives FILE or --keep DIR keeps it)\n{}", read(f)?.trim_end()));
+            }
         }
         let (verdict, exit) = result.map_or((Verdict::Error, 1), |r| (r.round.verdict, r.round.exit));
         #[derive(Serialize)]
@@ -314,7 +316,7 @@ impl Driver<'_> {
             file: Option<&'a str>,
             exit: i32,
         }
-        let keep = self.keep();
+        let (keep, _temporary) = self.keep()?;
         let g = join(&keep, "prio-guard");
         std::fs::create_dir_all(&g).map_err(|e| format!("c2force: {g}: {e}"))?;
         let base = without(&self.a.args, &["--write-directives", "--json", "--keep", "--derive"]);

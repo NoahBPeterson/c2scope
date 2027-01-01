@@ -184,10 +184,12 @@ pub fn run(ws: &Workspace, c: &Compiler, a: &Args, notes: &Notes) -> Result<Done
     }
     let build = ws.build()?;
     let arch = build.arch().unwrap_or(Arch::X86);
-    let keep = match &a.keep {
-        Some(k) => keep_path(ws, k, notes),
-        None => io("temporary directory", TempDir::new("c2force17_"))?.keep(),
+    // without --keep the directory goes when the command ends
+    let temporary = match &a.keep {
+        Some(_) => None,
+        None => Some(io("temporary directory", TempDir::new("c2force17_"))?),
     };
+    let keep = a.keep.as_ref().map(|k| keep_path(ws, k, notes)).or_else(|| temporary.as_ref().map(|t| t.path.clone())).unwrap_or_default();
     let src = abspath(&a.src);
     let at = |d: &str| join(&keep, d);
     let base = c.compile(&src, &a.cl, &at("base"), &[])?;

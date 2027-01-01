@@ -159,10 +159,12 @@ fn run(mut ws: Workspace, argv: &[String], notes: &Notes) -> Result<i32> {
     let marks = host.marks()?;
     let Some(mark) = marks.get(&va) else { return stop(format!("derive17: no marker for 0x{va:08x} in {}/src", a.repo)) };
     let path = if mark.path.starts_with("src") { mark.path.clone() } else { join("src", &mark.path) };
-    let keep = match &a.keep {
-        Some(k) => abspath(k),
-        None => io("temporary directory", TempDir::new("derive17_"))?.keep(),
+    // without --keep the directory goes when the command ends
+    let temporary = match &a.keep {
+        Some(_) => None,
+        None => Some(io("temporary directory", TempDir::new("derive17_"))?),
     };
+    let keep = a.keep.as_ref().map(|k| abspath(k)).or_else(|| temporary.as_ref().map(|t| t.path.clone())).unwrap_or_default();
     let (cl, orig) = (host.source(&path)?.cl, rows(&host.original_lines(va)?));
     let c = Compiler::new(&ws, notes);
     let target = Target::load(Path::new(&ws.root), ws.build_id().as_str())?;

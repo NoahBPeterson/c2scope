@@ -136,10 +136,12 @@ fn run(mut ws: Workspace, argv: &[String], notes: &Notes) -> Result<i32> {
     let repo = abspath(&a.repo.clone().unwrap_or_else(|| ws.path("../MSVC-2012-Decomp")));
     let mut host = Host::start(&ws, &repo)?;
     let marks = host.marks()?;
-    let keep = match &a.keep {
-        Some(k) => abspath(k),
-        None => io("temporary directory", TempDir::new("prove_layout_"))?.keep(),
+    // without --keep the directory goes when the command ends
+    let temporary = match &a.keep {
+        Some(_) => None,
+        None => Some(io("temporary directory", TempDir::new("prove_layout_"))?),
     };
+    let keep = a.keep.as_ref().map(|k| abspath(k)).or_else(|| temporary.as_ref().map(|t| t.path.clone())).unwrap_or_default();
     let known = a.vas.iter().all(|v| marks.contains_key(v));
     let lists = a.names || a.numbers;
     if lists && (a.vas.is_empty() || !a.force.is_empty() && a.vas.len() != 1 || !known) {

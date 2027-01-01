@@ -96,6 +96,8 @@ struct Pass<'r, 'j> {
     avoided: Mutex<Vec<Directive>>,
     /// lines left out on purpose, with why
     notes: Vec<(String, Vec<String>)>,
+    /// the check has judged lines
+    judged: bool,
     pairs: Mutex<Pairs>,
     /// the compile the kinds are named on
     base: Arc<Regs>,
@@ -170,7 +172,7 @@ pub fn pass(job: &mut Job, a: &Options, force: &Force, rec: &mut Record) -> R<Do
 
     let mut p = Pass {
         a, force, orig, asm_vs, scorer: None, on: asked.clone(), ran: vec![], set: run::given(a, &fname)?, der: vec![], avoid: HashMap::new(), avoided: Mutex::default(),
-        notes: vec![], pairs: Mutex::new(Pairs { n: a.pairs, ..Default::default() }), base: base_regs, asm0: base.asm.clone(), count: AtomicUsize::new(0), wants: vec![],
+        notes: vec![], judged: false, pairs: Mutex::new(Pairs { n: a.pairs, ..Default::default() }), base: base_regs, asm0: base.asm.clone(), count: AtomicUsize::new(0), wants: vec![],
         regions: vec![], fname, job,
     };
     let out: Vec<Kind> = asked.iter().copied().filter(|k| !targeted(*k)).collect();
@@ -480,6 +482,7 @@ score (a block worse than unforced counts double)", n - s));
             self.der = self.all();
         }
         if !self.der.is_empty() {
+            self.judged = true;
             self.check(&fixes)?;
         }
         Ok(())
@@ -541,7 +544,7 @@ score (a block worse than unforced counts double)", n - s));
         let text: String = self.set.upstream().iter().chain(&self.set.written()).chain(&self.set.flow).map(|d| format!("{d}\n")).collect();
         let path = self.job.dir("finish.c2force");
         run::write(&path, &text)?;
-        Ok(Done::Set(path, Finish { notes: self.notes, skipped: vec![], left: None, crashes: self.job.crashes.lock().unwrap().clone(), deriving: true, dags, wants: self.wants,
+        Ok(Done::Set(path, Finish { judged: self.judged, notes: self.notes, skipped: vec![], left: None, crashes: self.job.crashes.lock().unwrap().clone(), deriving: true, dags, wants: self.wants,
             nothing: Some(nothing), by_regions: self.scorer.is_some() }))
     }
     fn seconds_left(&self) -> Option<f64> {

@@ -416,7 +416,12 @@ impl Pass<'_, '_> {
                 let e = t.c.answers.force.of(n);
                 !e.is_empty() && e.iter().all(|e| e.what == What::Same)
             });
-            st.reg.retain(|x| x != d && !same(x));
+            st.reg.retain(|x| x != d);
+            let (own, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut st.reg).into_iter().partition(|x| same(x));
+            st.reg = rest;
+            if !own.is_empty() {
+                self.say(format!("#     (now c2's own choice, left out: {})", own.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")));
+            }
             Ok(true)
         })?;
         if late {

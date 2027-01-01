@@ -45,6 +45,8 @@ pub struct Finish {
     pub left: Option<f64>,
     /// the directive files of trials that crashed c2
     pub crashes: Vec<String>,
+    /// there were lines, derived or given: an empty set is one whose every line the check dropped, not one nothing was derived for
+    pub judged: bool,
     /// kinds were derived (the reports on what is left are for a derive)
     pub deriving: bool,
     /// schedwant's dagdiff per region

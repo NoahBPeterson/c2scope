@@ -77,8 +77,9 @@ impl Frame {
         cmd.extend(job.cl.iter().cloned());
         let (st, said, err) = toolchain::process::capture(&cmd, &env)?;
         let Ok(t) = std::fs::read_to_string(&out) else {
-            if st != 0 && !(said.clone() + &err).contains("no function") {
-                return stop(format!("c2force: the slots trace failed (exit {st}): {}", (said + &err).trim_end()));
+            let said = said + &err;
+            if st != 0 && !said.contains("no function") && !said.contains("no stack packing seen") {
+                return stop(format!("c2force: the slots trace failed (exit {st}): {}", said.trim_end()));
             }
             return Ok(None);
         };

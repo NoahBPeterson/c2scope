@@ -1,0 +1,114 @@
+{
+ "exact already": {
+  "marker": null,
+  "out": [
+   "# ?LiPrintInit@@YIJPAUinitil@@@Z (src/list/liprintinit_b229.cpp): 39 NColor candidates; unforced: edits 28 shape 28 mapcost 0, differs",
+   "# derived in 0 compile(s): edits 28 shape 28 mapcost 0, differs"
+  ],
+  "rc": 5,
+  "wrote": null
+ },
+ "few compiles": {
+  "marker": null,
+  "out": [
+   "# ??$_Insert_at@AAU?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAU?$_Tree_node@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAX@2@@?$_Tree@V?$_Tmap_traits@PAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@U?$less@PAUtagSYMBOL@@@3@V?$UTCPoolAllocator@$03U?$pair@PAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@@@$0A@@std@@@std@@IAE?AV?$_Tree_iterator@V?$_Tree_val@U?$_Tree_simple_types@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@@std@@@std@@@1@_NPAU?$_Tree_node@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAX@1@AAU?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@1@1@Z (src/dbg/subq_101be1b0.cpp): 36 NColor candidates; unforced: edits 36 shape 12 mapcost 4, differs",
+   "# search: __Node$1=rdi _this$1=rbx",
+   "#   edits 5 shape 5 mapcost 0 exact",
+   "# derived in 3 compile(s): edits 5 shape 5 mapcost 0, exact",
+   "reg ??$_Insert_at@AAU?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAU?$_Tree_node@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAX@2@@?$_Tree@V?$_Tmap_traits@PAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@U?$less@PAUtagSYMBOL@@@3@V?$UTCPoolAllocator@$03U?$pair@PAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@@@$0A@@std@@@std@@IAE?AV?$_Tree_iterator@V?$_Tree_val@U?$_Tree_simple_types@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@@std@@@std@@@1@_NPAU?$_Tree_node@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAX@1@AAU?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@1@1@Z __Node$1 edi",
+   "reg ??$_Insert_at@AAU?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAU?$_Tree_node@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAX@2@@?$_Tree@V?$_Tmap_traits@PAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@U?$less@PAUtagSYMBOL@@@3@V?$UTCPoolAllocator@$03U?$pair@PAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@@@$0A@@std@@@std@@IAE?AV?$_Tree_iterator@V?$_Tree_val@U?$_Tree_simple_types@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@@std@@@std@@@1@_NPAU?$_Tree_node@U?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@std@@PAX@1@AAU?$pair@QAUtagSYMBOL@@V?$vector@KV?$allocator@K@std@@@std@@@1@1@Z _this$1 ebx"
+  ],
+  "rc": 0,
+  "wrote": null
+ },
+ "many": {
+  "marker": null,
+  "out": [
+   "# ?PogoLabelNeedsExceptProbe@@YIHPAVTuple@@@Z (src/pogo/module.cpp): 7 NColor candidates; unforced: edits 8 shape 0 mapcost 9, differs",
+   "# search: _u$1=rcx",
+   "#   edits 3 shape 0 mapcost 1 differs",
+   "# search: _u$1=rcx _v$1=rdx",
+   "#   edits 0 shape 0 mapcost 0 exact",
+   "# derived in 10 compile(s): edits 0 shape 0 mapcost 0, exact",
+   "reg ?PogoLabelNeedsExceptProbe@@YIHPAVTuple@@@Z _u$1 ecx",
+   "reg ?PogoLabelNeedsExceptProbe@@YIHPAVTuple@@@Z _v$1 edx"
+  ],
+  "rc": 0,
+  "wrote": null
+ },
+ "no function": {
+  "marker": null,
+  "out": [],
+  "rc": 1,
+  "wrote": null
+ },
+ "not only registers": {
+  "marker": "// @ 0x101af0e0 forced 0,1,3,2",
+  "out": [
+   "# ?CgiGcpuMemcpyToLoopWorthIt@@YIHPAVTuple@@QAPAV1@H_KHH@Z (src/cgintrin/copycost.cpp): 7 NColor candidates; unforced: edits 5 shape 5 mapcost 0, layout",
+   "# derived in 0 compile(s): edits 5 shape 5 mapcost 0, layout"
+  ],
+  "rc": 1,
+  "wrote": null
+ },
+ "one": {
+  "marker": "// @ 0x10222350 forced reg t240 ecx",
+  "out": [
+   "# ?NColMakePhysregAvail@@YIPAUtagSYM@@PAU1@PAUtagNCOLREGION@@PAUtagBV@@@Z (src/ncolor/physreg.cpp): 17 NColor candidates; unforced: edits 4 shape 3 mapcost 1, differs",
+   "# derived in 0 compile(s): edits 4 shape 3 mapcost 1, differs"
+  ],
+  "rc": 1,
+  "wrote": null
+ },
+ "swap": {
+  "marker": null,
+  "out": [
+   "# ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z (src/vect/loop_dependence_b163.cpp): 16 NColor candidates; unforced: edits 36 shape 14 mapcost 16, differs",
+   "# search: _before$1=rbx _d$1=rsi _here$1=rdx _isLoad$1#1=rbx _t$1=rdi s24=rdx t270=rbx t274=rsi",
+   "#   edits 33 shape 15 mapcost 20 differs",
+   "# derived in 9 compile(s): edits 33 shape 15 mapcost 20, differs",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z _before$1 ebx",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z _d$1 esi",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z _here$1 edx",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z _isLoad$1#1 ebx",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z _t$1 edi",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z s24 edx",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z t270 ebx",
+   "reg ?sub_101a3ef0@@YI_NPAVTuple@@0_N@Z t274 esi"
+  ],
+  "rc": 5,
+  "wrote": null
+ },
+ "three": {
+  "marker": null,
+  "out": [
+   "# ?getArcMatchingFirstIdx@btopt@@AAEPAUtagARC@@KK@Z (src/btopt/btopt.cpp): 10 NColor candidates; unforced: edits 8 shape 2 mapcost 5, differs",
+   "# search: t139=rdx",
+   "#   edits 7 shape 1 mapcost 9 differs",
+   "# pair kept (x64 register search): t140=rax (edits 7 mapcost 9 -> edits 4 mapcost 6) (of the pair _p$1=rsi + t140=rax, this one alone is as close)",
+   "# pair trials (x64 register search): 4 move(s) not kept alone, 6 pair(s) (1 of them a refused move with its register's holder), 8 trial compile(s); kept: t140=rax",
+   "# search (with the pair): t139=rdx t140=rax",
+   "#   edits 4 shape 0 mapcost 6 differs",
+   "# pair trials (x64 register search): 4 move(s) not kept alone, 5 pair(s) (0 of them a refused move with its register's holder), 5 trial compile(s); none kept",
+   "# derived in 14 compile(s): edits 4 shape 0 mapcost 6, differs",
+   "reg ?getArcMatchingFirstIdx@btopt@@AAEPAUtagARC@@KK@Z t139 edx",
+   "reg ?getArcMatchingFirstIdx@btopt@@AAEPAUtagARC@@KK@Z t140 eax",
+   "#   why t139: t139 (tuples 0xb..0xc, ranges 0xb..0xc, priority 34, index 6): the model gives eax",
+   "#     edx  free, but after eax in the order (x86 NColor takes the first register that covers, with no gap rule)",
+   "#   why t140: t140 (tuples 0xa..0xe, ranges 0xa..0xe, priority 31, index 5): the model gives edx",
+   "#     eax  held by t139 over 0xb..0xc",
+   "#     lever: t139 holds eax over the range: processed before t140 (priority / index), or its range moved (+app / -app / before:)"
+  ],
+  "rc": 5,
+  "wrote": "reg ?getArcMatchingFirstIdx@btopt@@AAEPAUtagARC@@KK@Z t139 edx\nreg ?getArcMatchingFirstIdx@btopt@@AAEPAUtagARC@@KK@Z t140 eax\n"
+ },
+ "two": {
+  "marker": null,
+  "out": [
+   "# ?VECT_ScalarDependenceDistributable@@YI_NPAVTuple@@PAUtagBLOCK@@1@Z (src/vect/dep.cpp): 36 NColor candidates; unforced: edits 57 shape 33 mapcost 37, differs",
+   "# derived in 0 compile(s): edits 57 shape 33 mapcost 37, differs"
+  ],
+  "rc": 5,
+  "wrote": null
+ }
+}

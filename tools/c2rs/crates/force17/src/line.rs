@@ -36,6 +36,9 @@ pub const KINDS: &str = "csplit spill unspill swap reg slot cwidth cjoin prio fp
     crossjump copyprop cse frame recalc recalcload blocks flowlog inlinelog countslog countsmap ncollog ncolsteps names numbers layout speed \
     counts scratch corder order hold conv sswap shrinkwrap";
 
+/// The kinds whose argument is A=B.
+const TWO: &str = "reg slot cwidth cjoin prio fpreg inline tailmerge codemotion blockmove headmerge ftail crossjump copyprop cse frame recalc recalcload";
+
 pub fn known(kind: &str) -> bool {
     KINDS.split(' ').any(|k| k == kind)
 }
@@ -62,7 +65,15 @@ impl Line {
             _ if !known(kind) => return Err(format!("c2force: --force '{text}': want one of {KINDS}")),
             _ => {}
         }
-        Directive::from_force(text, func).map(Line::from).map_err(|e| format!("c2force: --force {e}"))
+        Directive::from_force(text, func).map(Line::from).or_else(|e| {
+            // a word no directive has (a register that does not exist): the line goes to the DLL, which answers it
+            let arg = text.split_once(':').map_or("", |x| x.1);
+            let two = TWO.split(' ').any(|k| k == kind).then(|| arg.rsplit_once('=')).flatten().filter(|(a, b)| !a.is_empty() && !b.is_empty());
+            match two {
+                Some((a, b)) => Ok(Line::read(&format!("{kind} {func} {a} {b}"))),
+                None => Err(format!("c2force: --force {e}")),
+            }
+        })
     }
 
     pub fn kind(&self) -> &str {
@@ -133,6 +144,7 @@ mod tests {
         assert!(Line::read("names _f").is_ours() && Line::read("blocks _f").is_list());
         assert_eq!(Line::from_force("corder:a<b", "_f").unwrap().text, "corder _f a < b");
         assert!(Line::from_force("wat:1", "_f").is_err() && Line::from_force("scratch:t1=eax", "_f").is_err() && Line::from_force("pad:1=4", "_f").is_err());
+        assert_eq!(Line::from_force("reg:n=nosuch", "_f").unwrap().text, "reg _f n nosuch");
         assert!(has(&[Line::read("layout f 0")], "_f", &["layout"]));
     }
 }

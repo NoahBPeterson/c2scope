@@ -253,7 +253,7 @@ def pair_stage(what, cands, best, trial, say=print, partners=(), text=None, comp
             return json.dumps(bool(out_of_time()))
         (say if q == "say" else progress)(arg)
         return "null"
-    r = json.loads(sys.modules["c2scope_py"].c2force_pair_stage(inp, call))
+    r = json.loads(c2trace.engine().c2force_pair_stage(inp, call))
     if not r["pairs"]:
         return [], best
     PAIRSTAT["stages"] += 1
@@ -736,7 +736,7 @@ def rs_call(cmd, payload):
 def rs_text(cmd, text):
     """One question to the Rust engine (c2scope_py, loaded by tools/c2trace.py), answered as JSON text."""
     try:
-        return sys.modules["c2scope_py"].c2force(cmd, text)
+        return c2trace.engine().c2force(cmd, text)
     except ValueError as e:
         raise SystemExit("c2force: the Rust %s code failed (%s)" % (cmd, e))
 
@@ -2091,7 +2091,7 @@ def _grow64(n, trial, k0, done0, slots, capped=None, step=None):
             return json.dumps(bool(capped()))
         step(arg)
         return "null"
-    r = json.loads(sys.modules["c2scope_py"].c2force_grow64(json.dumps({"n": n, "k0": None if k0 is None else list(k0), "done0": bool(done0),
+    r = json.loads(c2trace.engine().c2force_grow64(json.dumps({"n": n, "k0": None if k0 is None else list(k0), "done0": bool(done0),
                                                 "slots": bool(slots)}), call))
     return r["cur"], r["moved"]
 

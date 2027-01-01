@@ -260,10 +260,10 @@ impl Report<'_, '_> {
         self.located(&json!({"op": "flow", "dirs": lines, "flowdirs": a.flowdirs, "flowev": a.flowev, "frameev": a.frameev, "nbad": a.nbad}), lines.len())
     }
 
-    /// The inline lines; calls: what our listing calls.
-    pub fn inlines(&mut self, lines: &[Directive], calls: &[String]) -> R<Vec<Row>> {
+    /// The inline lines; calls: what a function of our listing calls.
+    pub fn inlines(&mut self, lines: &[Directive], calls: impl Fn(&str) -> Vec<String>) -> R<Vec<Row>> {
         let a = self.ans;
-        let calls: serde_json::Map<String, Value> = lines.iter().map(|d| (d.func().to_string(), if d.func() == self.fname { json!(calls) } else { json!([]) })).collect();
+        let calls: serde_json::Map<String, Value> = lines.iter().map(|d| (d.func().to_string(), json!(calls(d.func())))).collect();
         self.located(&json!({"op": "inline", "dirs": lines, "inlinedirs": a.inlinedirs, "inlineev": a.inlineev, "sites": a.inlinesites, "calls": calls}), lines.len())
     }
 }

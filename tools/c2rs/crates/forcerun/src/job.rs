@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use toolchain::builds::Build;
-use toolchain::paths::{abspath, basename, join};
+use toolchain::paths::{abspath, basename, join, TempDir};
 use toolchain::config::FuncFilter;
 use toolchain::force::ForceSource;
 use toolchain::run::{Runners, LOGCAP_STATUS, TraceOutput, TraceRequest, Tracer};
@@ -25,6 +25,8 @@ pub enum Stop {
     Error(String),
     /// a compile failed (exit status 2): said already
     CompileFailed(String),
+    /// the disk guard stopped a compile (exit status 28): said already
+    DiskFull(String),
 }
 
 impl From<String> for Stop {
@@ -34,17 +36,23 @@ impl From<String> for Stop {
 }
 impl From<Error> for Stop {
     fn from(e: Error) -> Stop {
-        Stop::Error(e.to_string())
+        match e {
+            Error::DiskFull(s) => Stop::DiskFull(s),
+            e => Stop::Error(e.to_string()),
+        }
     }
 }
 impl Stop {
     pub fn text(self) -> String {
         match self {
-            Stop::Error(e) | Stop::CompileFailed(e) => e,
+            Stop::Error(e) | Stop::CompileFailed(e) | Stop::DiskFull(e) => e,
         }
     }
 }
 pub type R<T> = Result<T, Stop>;
+
+/// The command's temporary directory (run.rs `Temporary`): also removed where `Out::say` ends the process.
+pub(crate) static TEMPORARY: Mutex<Option<TempDir>> = Mutex::new(None);
 
 pub fn stop<T>(why: impl Into<String>) -> R<T> {
     Err(Stop::Error(why.into()))
@@ -65,6 +73,7 @@ impl Out {
         let shown = if s.contains('`') { self.named(s) } else { s.to_string() };
         let mut o = std::io::stdout().lock();
         if writeln!(o, "{shown}").and_then(|_| o.flush()).is_err() {
+            drop(TEMPORARY.lock().map(|mut t| t.take()));
             std::process::exit(141);        // the reader went away
         }
     }
@@ -98,7 +107,7 @@ impl Regs {
             _ => None,
         }).collect();
         let fp = f.fp.as_ref().map(|fp| json!({"ev": fp.events.iter().map(|e| {
-            json!({"t": e.tag(), "name": e.web().and_then(|w| w.1), "gr": e.web().map(|w| w.0 .0)})
+            json!({"t": e.tag(), "name": e.web().and_then(|w| w.1), "gr": e.web().map(|w| format!("{:x}", w.0 .0))})
         }).collect::<Vec<_>>()}));
         let immof: Vec<Value> = f.passes.iter().flat_map(|(n, p)| p.imm.iter().map(move |(g, i)| json!([n, g.0, i]))).collect();
         let json = json!({"name": f.name, "rows": rows, "dec": dec, "fp": fp, "immof": immof, "_fields": f.fields});

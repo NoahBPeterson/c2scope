@@ -151,7 +151,7 @@ def c2force_prio_tests():
           "stands; --slim: only base/ and forced/ (of each run) keep a trace log",
           (bool(_re.search(r"# prio guard: without prio bdiff 1 rdiff \d+ \(exit 5\): the prio run's result stands",
                            out)), g.get("kept"), (g.get("twin") or {}).get("verdict"), logs),
-          (True, "prio", "STUCK", ["base/c2trace.log", "forced/c2trace.log", os.path.join("noprio", "base", "c2trace.log"),
+          (True, "prio", "STUCK", [os.path.join("base", "c2trace.log"), os.path.join("forced", "c2trace.log"), os.path.join("noprio", "base", "c2trace.log"),
                                    os.path.join("noprio", "forced", "c2trace.log")]))
     # killed during the no-prio run (an outside time limit): --json already holds the prio run's record
     import signal as _sig
@@ -168,10 +168,13 @@ def c2force_prio_tests():
                 seen = True
                 break
     finally:
-        try:
-            os.killpg(p.pid, _sig.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if os.name == "nt":
+            _sp.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        else:
+            try:
+                os.killpg(p.pid, _sig.SIGKILL)
+            except ProcessLookupError:
+                pass
         p.stdout.close()
         p.wait()
     k = _json.load(open(jk)) if os.path.exists(jk) else {}

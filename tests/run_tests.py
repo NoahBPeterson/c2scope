@@ -7044,7 +7044,8 @@ def symkeys17_rs_tests():
     check("c2ncol: the saved reports and exports on kept logs (tests/ncol_saved.py; 17.00 x64 and x86, 19.38)",
           (m.group(1) == m.group(2) and int(m.group(2)) > 200) if m else r.stderr[-300:], True)
     for name, least, what in (("c2force17", 150, "c2force on cl 17.00: the saved reports, records and directive files (17.00 x86 and x64)"),
-                              ("prove_layout", 45, "prove_layout: the saved verdicts, orders, markers and records (MSVC-2012-Decomp)")):
+                              ("prove_layout", 45, "prove_layout: the saved verdicts, orders, markers and records (MSVC-2012-Decomp)"),
+                              ("derive17", 9, "derive17: the saved verdicts, lines, files and markers (MSVC-2012-Decomp)")):
         if name == "c2force17" and not all(os.path.isdir(os.path.join(HERE, "work", "toolchain", "c2-17.00.61030-%s-trace" % x)) for x in ("x86", "x64")):
             skip("c2force17: saved answers", "the traced 17.00 toolchains are not set up (c2build.py setup --c2 17.00-x86 / 17.00)")
             continue

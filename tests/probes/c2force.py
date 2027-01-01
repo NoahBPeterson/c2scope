@@ -1015,7 +1015,7 @@ def c2force_flow_tests():
     o = _c2force(src, "--func", "skips", "--force", "crossjump:L5=on")
     o2 = _c2force(src, "--func", "skips", "--force", "headmerge:L3=on")
     check("c2force flow: `crossjump on` / `headmerge on` refused (no size or profitability rule in FgCrossJumpRemove / "
-          "FgTryHeadMerge)", ("refused: FgCrossJumpRemove has no size" in o, "refused: FgTryHeadMerge" in o2),
+          "FgTryHeadMerge)", ("crossjump:L5=on: refused: c2 has no size rule there" in o, "headmerge:L3=on: refused: c2 has no size rule there" in o2),
           (True, True))
     # c2trace.py merges --pairs: every cross jump c2 did not make and every jcc head with nothing matched says why
     r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "merges", "--func", "tshort", "--pairs",

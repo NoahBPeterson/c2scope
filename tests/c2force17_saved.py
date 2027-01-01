@@ -61,11 +61,12 @@ def runs():
 
 
 def heap(x):
-    """An answer's text with its addresses numbered anew (`gr 1419164`: one of digits alone, which clean() leaves; a
+    """An answer's text with its addresses numbered anew (`gr 1419164`, `lab 1369350`: one of digits alone, which clean() leaves; a
     trained call's callee is a heap address in the DLL's record of a line)."""
     m = {}
     text = re.sub(r'"L[0-9a-f]{6,8}"', '"L*"', json.dumps(x, sort_keys=True))
-    return re.sub(r"(?<=\bgr )[0-9a-f]{5,8}\b|\bA\d+\b", lambda a: m.setdefault(a[0], "A%d" % len(m)), text)
+    text = re.sub(r"\bD\\+(?=[\w.])", "D/", text)   # (cl's own messages under Wine: `D\bad.c(1)`)
+    return re.sub(r"(?<=\bgr )[0-9a-f]{5,8}\b|(?<=\blab )[0-9a-f]{5,8}\b|\bA\d+\b", lambda a: m.setdefault(a[0], "A%d" % len(m)), text)
 
 
 def clean(text, d):

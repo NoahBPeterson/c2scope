@@ -269,7 +269,7 @@ def source_levers(src, cl, func, asm_vs, asm_func=None, timeout=None, keep=None)
 def meaning(label):
     """What one perturbation of the DAG is in the source."""
     import c2trace                                  # (loads the engine)
-    return json.loads(sys.modules["c2scope_py"].c2force("text", json.dumps({"op": "lever_meaning", "label": label})))
+    return json.loads(c2trace.engine().c2force("text", json.dumps({"op": "lever_meaning", "label": label})))
 
 
 def report_levers(levers, cap=4, regions=8):

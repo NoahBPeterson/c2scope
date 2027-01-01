@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use toolchain::paths::{abspath, basename, join};
+use toolchain::paths::{abspath, basename, join, TempDir};
 use toolchain::points::Force;
 use toolchain::workspace::Workspace;
 use toolchain::Notes;
@@ -45,6 +45,10 @@ pub fn main(ws: Workspace, a: &Options) -> i32 {
             eprintln!("{e}");
             rec.error = Some(Some(e));
             1
+        }
+        Err(Stop::DiskFull(e)) => {             // (said already)
+            rec.error = Some(Some(e));
+            toolchain::Error::DiskFull(String::new()).exit_code()
         }
         Err(Stop::CompileFailed(e)) => {
             (rec.error, rec.compile_failed) = (Some(Some(e)), Some(true));
@@ -510,18 +514,34 @@ fn rewrite(run: &Run, path: &str, set: &Set, j: &Judged, up: &[Row], flow: &[Row
     Ok(())
 }
 
-/// A directory for a run without --keep.
-pub fn temporary() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u32);
-    std::env::temp_dir().join(format!("c2force_{:08x}{now:08x}", std::process::id())).to_string_lossy().into_owned()
+/// The directory of a run without --keep: gone when this is dropped, at the end of the command.
+pub(crate) struct Temporary;
+
+/// Set for the runs a command starts with a --keep in its own temporary directory.
+pub(crate) const IN_TEMPORARY: &str = "C2FORCE_IN_TEMPORARY";
+
+/// `--keep` as an absolute path, or a temporary directory.
+pub(crate) fn kept_or_temporary(ws: &Workspace, notes: &Notes, keep: Option<&str>) -> R<(String, Option<Temporary>)> {
+    if let Some(k) = keep {
+        return Ok((toolchain::run::keep_path(ws, k, notes), None));
+    }
+    let t = TempDir::new("c2force_").map_err(|e| format!("c2force: temporary directory: {e}"))?;
+    let path = t.path.clone();
+    *job::TEMPORARY.lock().unwrap() = Some(t);
+    Ok((path, Some(Temporary)))
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let Ok(mut t) = job::TEMPORARY.lock() {
+            t.take();
+        }
+    }
 }
 
 fn go(ws: &Workspace, notes: &Notes, a: &Options, rec: &mut Record, counts: &mut (usize, usize)) -> R<i32> {
     let src = abspath(&a.src);
-    let keep = match &a.keep {
-        Some(k) => toolchain::run::keep_path(ws, k, notes),
-        None => temporary(),
-    };
+    let (keep, _temporary) = kept_or_temporary(ws, notes, a.keep.as_deref())?;
     let build = ws.build()?;
     let c2 = build.id.as_str().to_string();
     let mut func = a.func.clone();
@@ -680,7 +700,7 @@ register, slot, scratch or order choice adds or removes one)", e.calls[1], e.cal
 
     let up = set.upstream();
     let flow = set.flow_real();
-    if set.written().is_empty() && up.is_empty() && flow.is_empty() && fin.notes.is_empty() {
+    if set.written().is_empty() && up.is_empty() && flow.is_empty() && !fin.judged {
         if let (Some(o), Some(p)) = (&orig, &a.asm_vs) {
             return nothing(job, a, &fin, rec, &l_inline, o, p, force);
         }
@@ -780,8 +800,11 @@ impl Run<'_, '_> {
         let inl: Vec<Directive> = up.iter().filter(|d| matches!(d, Directive::Inline(_))).cloned().collect();
         let mut dest_rows = rp.dests(&set.dest)?;
         let mut up_rows = if inl.is_empty() { vec![] } else {
-            let calls: Vec<String> = l1.rows.iter().filter(|r| r.0 == "call").filter_map(|r| r.1.split_whitespace().last().map(String::from)).collect();
-            rp.inlines(&inl, &calls)?
+            let calls = |func: &str| -> Vec<String> {
+                let rows = job::listing(&c1.asm, func).map(|l| l.rows).unwrap_or_default();     // (no such function in the listing: no call)
+                rows.iter().filter(|r| r.0 == "call").filter_map(|r| r.1.split_whitespace().last().map(String::from)).collect()
+            };
+            rp.inlines(&inl, calls)?
         };
         up_rows.append(&mut dest_rows);
         for l in c1.log.lines().filter(|l| l.starts_with("# c2force ") && l.contains(" renumbered ")) {
@@ -925,7 +948,9 @@ refused)", score::bdiff(&v, &l1), a.write.as_deref().unwrap_or("")));
         }
         rec.verdict = Some(verdict.unwrap_or(Verdict::Done));
         job.progress("done");
-        self.say(format!("# kept {} (base/, forced/: logs, listings, objects; forced/c2force.txt: the directives)", job.keep));
+        if a.keep.is_some() && job.ws.env.some(IN_TEMPORARY).is_none() {
+            self.say(format!("# kept {} (base/, forced/: logs, listings, objects; forced/c2force.txt: the directives)", job.keep));
+        }
         self.say(NOTE);
         if padded {
             self.say(format!("# {PADNOTE}"));
