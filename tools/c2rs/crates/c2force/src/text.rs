@@ -118,12 +118,20 @@ fn wrap_comments(text: &str, width: usize) -> String {
     out.join("\n") + if text.ends_with('\n') { "\n" } else { "" }
 }
 
-fn call_stretches(inp: &Value) -> Value {
-    let strs = |k: &str| -> Vec<String> { inp[k].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default() };
-    let (a, b) = (strs("a"), strs("b"));
-    let srcl = inp["srcl"].as_array().cloned().unwrap_or_default();
-    let targets = inp["targets"].as_array().cloned().unwrap_or_default();
-    let x64 = inp["x64"].as_bool().unwrap_or(false);
+/// Where our code and the original's differ around calls. A source line stands with each stretch of ours.
+#[derive(Clone, Debug, Default)]
+pub struct Calls {
+    /// a call only the original makes, and how many more instructions ours has there
+    pub near: Vec<(Option<i64>, i64)>,
+    /// the instructions of ours that call what the original does not
+    pub mine: Vec<usize>,
+    /// stretches where ours has two or more instructions more, fewer
+    pub more: Vec<(Option<i64>, i64)>,
+    pub less: Vec<(Option<i64>, i64)>,
+}
+
+/// a, b: `mnemonic operands`; srcl: the source line of each instruction of ours. Calls match whatever they call.
+pub fn calls(a: &[String], b: &[String], srcl: &[Option<i64>], x64: bool) -> Calls {
     let reg = if x64 {
         rx!(r"\b(?:[re]?[abcd]x|[abcd][lh]|[re]?[sd]i|[sd]il|[re]?[sb]p|[sb]pl|r(?:[89]|1[0-5])[dwb]?|x?mm\d+)\b")
     } else {
@@ -137,28 +145,35 @@ fn call_stretches(inp: &Value) -> Value {
     };
     let (sa, sb): (Vec<String>, Vec<String>) = (a.iter().map(sh).collect(), b.iter().map(sh).collect());
     let (x, y) = metrics::intern(&sa, &sb);
-    let (mut near, mut mine, mut more, mut less) = (vec![], vec![], vec![], vec![]);
+    let mut out = Calls::default();
     for (tag, i1, i2, j1, j2) in metrics::opcodes(&x, &y) {
         if tag.name() == "equal" {
             continue;
         }
-        let line = if srcl.is_empty() { Value::Null } else { srcl[i1.min(srcl.len() - 1)].clone() };
+        let line = if srcl.is_empty() { None } else { srcl[i1.min(srcl.len() - 1)] };
         let nb = b[j1..j2].iter().filter(|t| t.starts_with("call")).count() as i64;
         let na: Vec<usize> = (i1..i2).filter(|&i| a[i].starts_with("call")).collect();
         let d = (i2 - i1) as i64 - (j2 - j1) as i64;
         for _ in 0..(nb - na.len() as i64).max(0) {
-            near.push(json!([line, (d + nb).max(1)]));
+            out.near.push((line, (d + nb).max(1)));
         }
         if na.len() as i64 > nb {
-            mine.extend(na[nb as usize..].iter().map(|&i| json!([i, targets.get(i).cloned().unwrap_or(Value::Null)])));
+            out.mine.extend(&na[nb as usize..]);
         }
         if d >= 2 {
-            more.push(json!([line, d]));
+            out.more.push((line, d));
         } else if d <= -2 {
-            less.push(json!([line, -d]));
+            out.less.push((line, -d));
         }
     }
-    json!([near, mine, more, less])
+    out
+}
+
+fn call_stretches(inp: &Value) -> Value {
+    let strs = |k: &str| -> Vec<String> { inp[k].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default() };
+    let srcl: Vec<Option<i64>> = inp["srcl"].as_array().into_iter().flatten().map(Value::as_i64).collect();
+    let r = calls(&strs("a"), &strs("b"), &srcl, inp["x64"].as_bool().unwrap_or(false));
+    json!([r.near, r.mine.iter().map(|&i| json!([i, inp["targets"][i]])).collect::<Vec<_>>(), r.more, r.less])
 }
 
 fn lever_meaning(label: &str) -> String {
@@ -201,6 +216,10 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
         "wrap_comments" => json!(wrap_comments(inp["text"].as_str().unwrap_or(""), inp["width"].as_u64().unwrap_or(0) as usize)),
         "call_stretches" => call_stretches(inp),
         "lever_meaning" => json!(lever_meaning(inp["label"].as_str().unwrap_or(""))),
+        "derive_kinds" => match crate::kinds::parse(inp["text"].as_str(), inp["dest"] == true) {
+            Ok(k) => json!({"kinds": k.iter().map(|k| k.name()).collect::<Vec<_>>()}),
+            Err(e) => json!({"error": e}),
+        },
         op => return Err(format!("text: unknown op {}", op)),
     })
 }

@@ -33,11 +33,7 @@ def _orig_ra(obj, sym, path):
 
 def c2force_regarg_offline_tests():
     import c2force as C
-    keys = [C.callee_key(x) for x in ("_h", "@hf@4", "?m@C@@QAEXH@Z", "DWORD PTR __imp__f@4", "DWORD PTR [eax+8]",
-                                      "eax", "DWORD PTR ?fp@@3P6IXHH@ZA", "<target>")]
-    check("c2force call review: callee_key names a direct callee, a named pointer (mem:), and indirect calls (offline)",
-          keys, ["_h", "@hf@4", "?m@C@@QAEXH@Z", "mem:__imp__f@4", "indirect", "indirect", "mem:?fp@@3P6IXHH@ZA",
-                 "indirect"])
+    # (a call's callee as the listing names it: cargo test -p forcerun, tests.rs)
     # c2's IL after lowering (13.10.3052 and 17.00, tests' rb.cpp): a thiscall method, a virtual call, a fastcall
     # function pointer, a cdecl one, a fastcall static with an __int64 in the middle (it goes on the stack)
     il86 = ["I dce9c4 call 2 0 | pas5:6000 esp:1004 regset:0 cc:8000 <- ?m@C@@QAEXH@Z:1004 ecx=t64:1004 pas5:6000 "

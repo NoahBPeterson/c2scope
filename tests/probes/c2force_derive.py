@@ -17,21 +17,9 @@ def _c2f(*args):
 def c2force_kind_names_tests():
     """C3: an unknown --derive kind (a typo) is an error before any compile, not a false "nothing derived"; the
     default kinds; the kinds a build lacks are named."""
-    import c2force as C
-    try:
-        C.derive_kinds("reg,scrach")
-        got = None
-    except SystemExit as e:
-        got = str(e.code)
-    check("c2force --derive: an unknown kind is an error naming it and the kinds (offline)",
-          (bool(got and "unknown kind scrach" in got and "reg,prio,slot" in got), C.derive_kinds(None),
-           C.derive_kinds(" reg, scratch,order,reg")),
-          (True, [k for k in C.DERIVE_DEFAULT if k != "dest" or C.c2trace.force_point("dest")], ["reg", "scratch", "order"]))
-    lk = C.kinds_lacking(list(C.DERIVE_KINDS))
-    check("c2force --derive: the kinds this build lacks each say which decision point is missing (offline)",
-          all("decision point" in w for w in lk.values()) and set(lk) <= set(C.DERIVE_KINDS), True)
+    # (the names, the default kinds: cargo test -p c2force, kinds.rs)
     if lacking("regs") or X64 or ARCH:
-        skip("c2force --derive typo (1 check)", lacking("regs") or "x86 only")
+        skip("c2force --derive typo, lacking kinds (2 checks)", lacking("regs") or "x86 only")
         return
     src = os.path.join(HERE, "tests", "data", "c2force", "sched.c")
     rc, out = _c2f(src, "--func", "args", "--asm-vs", src, "--derive", "scrach")
@@ -39,9 +27,17 @@ def c2force_kind_names_tests():
     check("c2force --derive scrach: exit 1 before any compile, naming the kind; --derive without --asm-vs: exit 1",
           (rc, "unknown kind scrach" in out, "compile(s)" in out, rc2, "--derive needs --asm-vs" in out2),
           (1, True, False, 1, True))
-
-
-c2force_kind_names_tests()
+    every = "inline,dest,swap,reg,prio,slot,colour,unspill,scratch,riscify,flow,order,fpreg,spill".split(",")
+    d = _tf.mkdtemp(prefix="c2force_kinds_")
+    orig = os.path.join(d, "o.s")
+    with open(orig, "w") as f:
+        f.write("00000000 ret \n")            # (another shape: stopped before any derive)
+    rc, out = _c2f(src, "--func", "args", "--asm-vs", orig, "--derive", ",".join(every), "--json", os.path.join(d, "l.json"))
+    lk = _json_of(os.path.join(d, "l.json")).get("kinds_not_run")
+    points = _c2b.get("force") or {}
+    check("c2force --derive: the kinds this build lacks each say which decision point is missing",
+          (isinstance(lk, dict) and all("decision point" in w for w in lk.values()) and set(lk) <= set(every),
+           "dest" in (lk or {}), "riscify" in (lk or {})), (True, not points.get("dest"), not points.get("riscify")))
 
 
 def _orig_of(obj, sym, path, drop=()):
@@ -68,31 +64,15 @@ def _json_of(path):
         return {}
 
 
+c2force_kind_names_tests()
+
+
 def c2force_verdict_tests():
     """C2: eligibility (instruction counts and shape against --asm-vs, before deriving), the residual class, --json and
     the exit statuses (0 match, 4 not eligible, 5 stuck; 1 a usage error, with the record still written)."""
-    import c2force as C
-    ours = [("push", "esi"), ("mov", "esi, ecx"), ("call", "0x10"), ("test", "eax, eax"), ("je", "0x20"),
-            ("mov", "eax, dword ptr [esi + 4]"), ("pop", "esi"), ("ret", "")]
-    more = ours[:5] + [("mov", "ecx, esi")] + ours[5:]          # one more instruction, the same shape
-    nocall = [x for x in ours if x[0] != "call"]                 # one call fewer: another shape
-    e1, e2, e3 = C.eligibility(ours, ours), C.eligibility(more, ours), C.eligibility(nocall, ours)
-    check("c2force eligibility: the same code; one more instruction (a count warning, same shape); one call fewer "
-          "(not eligible) (offline)",
-          ((e1["shape_same"], e1["count_same"], e1["n_orig"], e1["calls"], e1["jcc"]),
-           (e2["shape_same"], e2["count_same"], e2["n_ours"]), (e3["shape_same"], e3["calls"])),
-          ((True, True, 8, [1, 1], [1, 1]), (True, False, 9), (False, [0, 1])))
-    framed = [("sub", "esp, 8")] + ours[:-1] + [("add", "esp, 8"), ("ret", "")]
-    renamed = ours[:5] + [("mov", "ecx, dword ptr [esi + 4]")] + ours[6:]     # a value in another register
-    r1, r2, r3 = C.residual_class(ours, ours), C.residual_class(framed, ours), C.residual_class(renamed, ours)
-    check("c2force residual class: none at bdiff 0; a frame size difference is `frame` first; renamed registers only "
-          "(rdiff 0) are `register` (offline)",
-          (r1["class"], r2["class"], "icount" in r2["classes"], r3["class"]), (None, "frame", True, "register"))
-    check("c2force exit statuses: the verdicts and c2force's earlier statuses are distinct numbers (offline)",
-          (sorted(set(C.EXIT.values())), C.EXIT["MATCH"], C.EXIT["STUCK"], C.EXIT["NOTHING_DERIVED"]),
-          ([0, 1, 2, 3, 4, 5, 6, 7], 0, 5, 5))
+    # (eligibility, the residual's class and the verdicts' numbers: cargo test -p forcerun, tests.rs)
     if BUILD.startswith("17.") and not X64:
-        skip("c2force verdicts (4 checks)", "cl 17.00 x86 has c2force17.py's options, no --derive")
+        skip("c2force verdicts (3 checks)", "cl 17.00 x86 has c2force17.py's options, no --derive")
         return
     d = _tf.mkdtemp(prefix="c2force_verdict_")
     src = os.path.join(HERE, "tests", "data", "c2force", "sched.c")
@@ -152,21 +132,23 @@ def c2force_target_tests():
     good = "# c2force derive\nreg f a esi\nscratch f 3 ecx\nslot f b 8\norder f 0 2 < 1\n# REFUSED: hold f 0 5 < 6\n"
     bad = ("reg f a esi\nhold f 0 5 < 6\ncolour f a k1\n# " + "x" * 520 + "\nreg " + "g" * 256 + " a esi\n" +
            "".join("reg f v%d esi\n" % k for k in range(61)))
-    tp = C.target_problems(bad, "upstream4")
+    limits = dict(target="upstream4", kinds=list(t["kinds"]), lines=t["lines"], line_bytes=t["line_bytes"], func=t["func"])
+    problems = lambda text: C.rs_call("text", dict(limits, op="target_problems", text=text))
+    tp = problems(bad)
     check("c2force target_problems: a clean file passes (a comment may name hold); hold, colour, a 522-byte comment, a "
           "256-character FUNC and 65 directive lines are each named (offline)",
-          (C.target_problems(good, "upstream4"), len(tp), [bool(_re.search(p, " | ".join(tp))) for p in (
+          (problems(good), len(tp), [bool(_re.search(p, " | ".join(tp))) for p in (
               r"line 2: kind hold", r"line 3: kind colour", r"line 4: 522 bytes", r"line 5: FUNC of 256",
               r"65 directive lines \(upstream4's DLL reads 64\)")]),
           ([], 5, [True, True, True, True, True]))
     long_ = "# trimmed (why): " + " ".join("word%d" % k for k in range(150))
-    w = C.wrap_comments("reg f a esi\n" + long_ + "\n", 511)
+    w = C.rs_call("text", dict(op="wrap_comments", text="reg f a esi\n" + long_ + "\n", width=511))
     wl = w.splitlines()
     check("c2force wrap_comments: a long comment becomes `#   ` lines of at most 511 bytes, every word kept in order; "
           "directive lines untouched (offline)",
           (wl[0], all(len(x.encode()) <= 511 for x in wl), all(x.startswith("#") for x in wl[1:]),
            " ".join(x.lstrip("# ") if k else x for k, x in enumerate(wl[1:])).split() == long_.split(),
-           C.target_problems(w, "upstream4")),
+           problems(w)),
           ("reg f a esi", True, True, True, []))
     if lacking("regs") or X64 or ARCH:
         skip("c2force --target (3 compiled checks)", lacking("regs") or "x86 only")
@@ -179,25 +161,16 @@ def c2force_target_tests():
     # the "original": args forced with `hold 5<6` (test (3) of c2force_written_set_tests: the derive keeps hold)
     _c2f(src, "--func", "args", "--force", "hold:0:5<6", "--keep", os.path.join(d, "k"))
     orig = _orig_of(os.path.join(d, "k", "forced", "sched.obj"), "_args", os.path.join(d, "o.s"))
-    code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force\n"
-            "regs = c2force.sched_regions(%r, [], %r, '_args', %r, '_args')\n"
-            "dags = {x[0]: x[5] for x in regs}\n"
-            "o = [('_args', 0, [5, 6])]\n"
-            "dropped = []\n"
-            "out = c2force.drop_worse(%r, [], %r, '_args', '_args', %r, [], [], [], o, {'order': list(o)}, dags=dags,"
-            " hold=False, dropped=dropped)\n"
-            "print(json.dumps([c2force.order_lines(out[3]), [x for x, _ in dropped]]))"
-            % (HERE, src, os.path.join(d, "h", "sched"), orig, src, os.path.join(d, "h"), orig))
-    r = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
-    try:
-        kept, dropped = _json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        kept = dropped = None
-        print(r.stdout[-2000:], r.stderr[-2000:])
-    check("c2force drop_worse hold=False (--target upstream4): the refused `order 5<6` is not turned into hold; the "
-          "hold line it would have tried is noted as dropped, and said so",
-          (any(x.startswith("hold ") for x in kept or ["hold"]), "hold _args 0 5 < 6" in (dropped or []),
-           bool(_re.search(r"hold lines for the refused pairs: not tried \(--target upstream4", r.stdout))),
+    h, hw = os.path.join(d, "h.c2force"), os.path.join(d, "hw.c2force")
+    with open(h, "w") as f:
+        f.write("order _args 0 5 < 6\n")
+    _rc, out = _c2f(src, "--func", "args", "--asm-vs", orig, "--directives", h, "--derive", "scratch", "--revise",
+                    "--target", "upstream4", "--write-directives", hw)
+    text = open(hw).read() if os.path.exists(hw) else ""
+    check("c2force --target upstream4: the refused `order 5<6` is not turned into hold; the hold line it would have "
+          "tried is noted as dropped, and said so",
+          (any(x.startswith("hold ") for x in text.splitlines() or ["hold "]), "# dropped: hold _args 0 5 < 6" in text,
+           bool(_re.search(r"hold lines for the refused pairs: not tried \(--target upstream4", out))),
           (False, True, True))
     # the CLI: swap is outside the target (named, not derived); the written file has only the target's kinds (on
     # 15.00 the derive finds the order chain 4<3<5<6<7, the original's code without hold: exit 0)
@@ -235,31 +208,8 @@ def c2force_rounds_tests():
     """C1: --rounds N (each round its own process on the previous round's file, with --revise; stop at bdiff 0, when
     bdiff does not fall or the directive set repeats; the best round's file written) and --revise (the given lines
     judged with the derived ones; a given order chain whose region still differs derived again without it)."""
-    import argparse as _ap
     import c2force as C
-    p = _ap.ArgumentParser()
-    p.add_argument("src")
-    for o in ("--func", "--json", "--write-directives", "--derive"):
-        p.add_argument(o)
-    p.add_argument("--force", action="append", default=[])
-    p.add_argument("--minimize", action="store_true")
-    argv = ["s.c", "--func", "f", "--force", "reg:i=esi", "--write-dir", "w", "--json=j", "--minimize", "--derive",
-            "reg"]
-    check("c2force strip_options: `--x V`, `--x=V` and an abbreviation taken out with their values; a value with `=` "
-          "and flags kept (offline)",
-          (C.strip_options(argv, {"--write-directives", "--json"}, p),
-           C.strip_options(argv, {"--force", "--derive"}, p)),
-          (["s.c", "--func", "f", "--force", "reg:i=esi", "--minimize", "--derive", "reg"],
-           ["s.c", "--func", "f", "--write-dir", "w", "--json=j", "--minimize"]))
-    d = _tf.mkdtemp(prefix="c2force_rounds_")
-    f1, f2 = os.path.join(d, "a.c2force"), os.path.join(d, "b.c2force")
-    with open(f1, "w") as f:
-        f.write("# c2force directives\nscratch f t1 eax\norder f 0 2 < 1   # why\n# dropped: reg f a esi\n#   worse\n")
-    with open(f2, "w") as f:
-        f.write("order f 0 2 < 1\n# REFUSED: slot f b 8\nscratch f t1 eax\n# dropped: reg f a esi\n")
-    check("c2force directive_set: the directive lines and `# dropped:` lines, sorted; other comments left out "
-          "(offline)", (C.directive_set(f1) == C.directive_set(f2), C.directive_set(f1)),
-          (True, ("# dropped: reg f a esi", "order f 0 2 < 1", "scratch f t1 eax")))
+    # (the options left out of a later round and the line sets: cargo test -p forcerun)
     if BUILD.startswith("17.") and not X64:
         skip("c2force --rounds / --revise (3 checks)", "cl 17.00 x86 has c2force17.py's options, no --derive")
         return
@@ -267,8 +217,8 @@ def c2force_rounds_tests():
     rc1, out1 = _c2f(src, "--func", "args", "--asm-vs", src, "--rounds", "5")
     rc2, out2 = _c2f(src, "--func", "args", "--asm-vs", src, "--revise")
     check("c2force --rounds 5 (past the cap of 4) and --revise without given lines: exit 1, saying why (offline)",
-          (C.ROUNDS_MAX, rc1, "--rounds 5: 1 to 4" in out1, rc2, "--revise needs --directives" in out2),
-          (4, 1, True, 1, True))
+          (rc1, "--rounds 5: 1 to 4" in out1, rc2, "--revise needs --directives" in out2),
+          (1, True, 1, True))
     if lacking("regs") or X64 or ARCH:
         skip("c2force --rounds / --revise (2 compiled checks)", lacking("regs") or "x86 only")
         return
@@ -279,6 +229,7 @@ def c2force_rounds_tests():
     # the "original": args forced with `order 0 4 < 2`; the given file holds a wrong chain for its region, `3 < 6`
     # (applied, worse): without --revise the region is the given chain's and the derive is stuck; with it the chain is
     # derived again without the wrong one and replaces it
+    d = _tf.mkdtemp(prefix="c2force_rounds_")
     _c2f(src, "--func", "args", "--force", "order:0:4<2", "--keep", os.path.join(d, "k"))
     orig = _orig_of(os.path.join(d, "k", "forced", "sched.obj"), "_args", os.path.join(d, "o.s"))
     g = os.path.join(d, "g.c2force")
@@ -319,35 +270,8 @@ def c2force_minimize_tests():
     keeps a trial only when every order chain holds; a given file's `# dropped:` / `# REFUSED:` ... lines are read,
     not derived again, and carried into the file written."""
     import c2force as C
-    # C needs A: the first pass keeps A (C still there when A is tried), the second takes A out too
-    ok = lambda s: "C" not in s or "A" in s           # noqa: E731
-    logs = []
-    one = C._minimize(["A", "B", "C"], ok, log=logs.append, passes=1)
-    fix = C._minimize(["A", "B", "C"], ok, log=logs.append)
-    chain = C._minimize(["order f 0 1 < 2 < 3 < 4", "reg f a esi"], lambda s: any(
-        _re.fullmatch(r"order f 0 (\d+ < )*1( < \d+)* < 3( < \d+)*", x) for x in s), log=logs.append)
-    check("c2force minimize: one pass keeps a line a later removal made unneeded, the fixed point does not (2 passes, "
-          "said); the chain pass shortens to the nodes needed (offline)",
-          (one, fix, chain, any("stopped at the cap of 1 passes" in x for x in logs),
-           any("2 pass(es), the last changed nothing (a fixed point)" in x for x in logs), C.MINIMIZE_PASSES),
-          (["A"], [], ["order f 0 1 < 3"], True, True, 4))
+    # (the fixed point, the shortened chain: cargo test -p c2force, search.rs; the left-out lines read: -p forcerun, tests.rs)
     d = _tf.mkdtemp(prefix="c2force_min_")
-    f1 = os.path.join(d, "a.c2force")
-    with open(f1, "w") as f:
-        f.write("# c2force directives\nscratch f t1 eax\n# REFUSED: slot f b 8\n#   noslot\n"
-                "# dropped: order f 0 2 < 1\n"
-                "#   made it worse\n#   (bdiff 4 -> 6)\n# trimmed (applied in part; the forced code holds without it): "
-                "order f 1 3 < 4 < 5\n# dropped (refused or not reached in the forced compile): reg  f  a  esi\n"
-                "# dropped: scratch f t1 eax\n")
-    got = C.dropped_lines(f1)
-    check("c2force dropped_lines: every left-out form read (REFUSED, dropped, trimmed, da22cfd's `dropped (...)`), "
-          "each with how and its `#   ` lines (offline)",
-          [(x, w) for x, w in got],
-          [("slot f b 8", ["REFUSED in a.c2force", "noslot"]),
-           ("order f 0 2 < 1", ["dropped in a.c2force", "made it worse", "(bdiff 4 -> 6)"]),
-           ("order f 1 3 < 4 < 5", ["trimmed (applied in part; the forced code holds without it) in a.c2force"]),
-           ("reg f a esi", ["dropped (refused or not reached in the forced compile) in a.c2force"]),
-           ("scratch f t1 eax", ["dropped in a.c2force"])])
     if lacking("regs") or X64 or ARCH:
         skip("c2force --minimize / dropped lines (2 compiled checks)", lacking("regs") or "x86 only")
         return
@@ -392,45 +316,3 @@ def c2force_minimize_tests():
 
 
 c2force_minimize_tests()
-
-
-def c2force_guess_tests():
-    """drop_worse tries each line of a reg guess alone: reg_targets writes `VAR#k` for every web of one name in the
-    register it moves off. spore-decomp 0x00de74c0 (2026-12-01): `pNode#1 edi` and `pNode#2 edi`; with the DLL
-    counting #k right (audit B3), #2 reached the second web and kept the code at bdiff 6, while #1 alone gives 0.
-    Offline: forced_score is a stand-in scoring the reg lines given."""
-    import c2force as C
-    d = _tf.mkdtemp(prefix="c2force_guess_")
-    p1, p2, t = ("f", "pNode#1", "edi"), ("f", "pNode#2", "edi"), ("f", "t160", "ebx")
-    trials = []
-
-    def fake(src, cl, keep, func, fname, orig, reg, slot, scratch, order, colour, swap, with_log=False):
-        trials.append(sorted(x[1] for x in reg))
-        names = {x[1] for x in reg}
-        sc = (6, 3) if "pNode#2" in names else (0, 0) if "pNode#1" in names else (18, 2)
-        return (sc, "") if with_log else sc
-
-    def run(idle):
-        saved = C.forced_score, C.noops, C.tsweep.orig_instrs, C.JOBS[0]
-        C.forced_score, C.tsweep.orig_instrs, C.JOBS[0] = fake, (lambda p: []), 1
-        C.noops = lambda cur, log: {("reg", cur["reg"].index(x)) for x in idle if x in cur["reg"]}
-        del trials[:]
-        dropped, said = [], []
-        try:
-            out = C.drop_worse("s.c", [], d, "f", "f", "o.s", [p1, p2, t], [], [], [], {"reg": [p1, p2, t]},
-                               say=said.append, dropped=dropped)
-        finally:
-            C.forced_score, C.noops, C.tsweep.orig_instrs, C.JOBS[0] = saved
-        return out[0], [x for x, _ in dropped], list(trials), said
-    kept, dropped, tr, said = run(idle=())
-    check("c2force drop_worse: a guessed reg pair (`pNode#1 edi`, `pNode#2 edi`) is tried line by line; the wrong one "
-          "is dropped and said, the kind kept; a line outside a guess is not tried alone (offline)",
-          (kept, dropped, ["pNode#1", "t160"] in tr, ["pNode#2", "t160"] in tr,
-           ["pNode#1", "pNode#2"] in tr, any("the guessed line made the forced code worse" in x for x in said)),
-          ([p1, t], ["reg f pNode#2 edi"], True, True, False, True))
-    kept, dropped, tr, _ = run(idle=(p2,))
-    check("c2force drop_worse: a guessed line that did nothing (the DLL never reached it) is not compiled again "
-          "(offline)", (["pNode#1", "t160"] in tr, dropped), (False, []))
-
-
-c2force_guess_tests()

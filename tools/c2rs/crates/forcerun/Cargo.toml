@@ -1,0 +1,16 @@
+[package]
+name = "forcerun"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c2core.workspace = true
+metrics.workspace = true
+c2force.workspace = true
+neartriage.workspace = true
+toolchain.workspace = true
+trace.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

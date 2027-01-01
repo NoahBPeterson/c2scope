@@ -52,71 +52,7 @@ def c2force_cascade_offline_tests():
     got = sorted((t, r) for t, r, _o, _ph, _i in CS.origins(seg, final, {"t330"}, []))
     check("c2scratch origins: XMM temps of the final code (xmm1, the scalar view xmm0s) beside the integer ones "
           "(offline)", got, [("t322", "xmm1"), ("t333", "xmm0"), ("t64", "eax")])
-    # ... and inherits() follows t322's register to vdz, the Color web a `reg` line moves
-    check("c2force inherits: an XMM product's register comes from its source web (offline)",
-          C.inherits(final, "t322", {"vdz"}), ["_vdz"])
-    # (1) pick_names: the final code's temp, #k when a temp has several picks
-    pk = [({"n": 1, "tmp": 9}, None, ""), ({"n": 2, "tmp": 7}, None, ""), ({"n": 3, "tmp": 9}, None, ""),
-          ({"n": 4, "tmp": None}, None, "")]
-    check("c2force pick_names: tN, tN#k for a temp with several picks (offline)", C.pick_names(pk),
-          {1: "t9#1", 2: "t7", 3: "t9#2"})
-    # (a) scratch_resolve: an IL name (the pick's instruction names t235; the final code's temp is t89) is mapped
-    p = {"n": 19, "tmp": 89, "instr": 0, "reg": "edx"}
-    old = CS._instr
-    try:
-        CS._instr = lambda q: ("mov", "33", "t235:1004 <- 0:1004" if q["n"] == 19 else "t7:1004 <- 0:1004")
-        said = []
-        res = C.scratch_resolve([("F", "t235", "ecx"), ("F", "t89", "edx"), ("F", "t500", "eax")],
-                                [(p, None, ""), ({"n": 2, "tmp": 7}, None, "")], say=said.append)
-    finally:
-        CS._instr = old
-    check("c2force scratch: a line naming a pick's IL name is renamed to the final code's temp; the others as given "
-          "(offline)", (res, len(said), "t89" in (said or [""])[0]),
-          ([("F", "t89", "ecx"), ("F", "t89", "edx"), ("F", "t500", "eax")], 1, True))
-    # (3) saved_regs / moved_values: the callee-saved registers a listing restores; a value stock had right moved
-    check("c2force saved_regs: the callee-saved registers popped (offline)",
-          sorted(C.saved_regs([("push", "ebx"), ("mov", "ebx, ecx"), ("pop", "esi"), ("pop", "ebx"), ("pop", "eax"),
-                               ("ret", "")])), ["ebx", "esi"])
-    fn0 = {"rows": [{"name": "x", "out": "esi"}, {"name": "y", "out": "edi"}, {"name": "z", "out": "ebx"},
-                    {"name": "q", "out": "ecx"}]}
-    fn1 = {"rows": [{"name": "x", "out": "ebx"}, {"name": "y", "out": "esi"}, {"name": "z", "out": "edi"},
-                    {"name": "q", "out": "edx"}]}
-    C.AGREE.clear()
-    C.AGREE.update(y="edi", q="eax")
-    check("c2force moved_values: only a value whose votes all agreed with stock's register, named by no line "
-          "(offline)", C.moved_values(fn0, fn1, [("F", "x", "ebx")]), [("y", "edi", "esi")])
-    # (3) reg_cascade's choice, with the compiles stubbed: a line that drops a callee-saved register stock and the
-    # original save is left out when the code is closer without it; kept when it is not
-    orig_p = os.path.join(_tf.mkdtemp(prefix="c2force_casc_"), "o.s")
-    with open(orig_p, "w") as f:
-        f.write("00000000 push ebx\n00000001 mov ebx, ecx\n00000003 pop ebx\n00000004 ret \n")
-    saved = (C.compile_one, C.rows_of, C.pick_func, C.tsweep.listing_instrs, C.tsweep.bdiff, C.tsweep.rdiff)
-
-    def run_cascade(score_without):
-        L_stock = [("push", "ebx"), ("mov", "ebx, ecx"), ("pop", "ebx"), ("ret", "")]
-        L_forced = [("mov", "ebp, ecx"), ("ret", "")]
-        state = {}
-        C.compile_one = lambda src, cl, keep, func, dirs, more=(): (state.update(d=list(dirs)) or "", "x.asm", "x.obj")
-        C.rows_of = lambda log, func: None
-        C.pick_func = lambda funcs, func, *a: {"rows": [{"name": "c", "out": "ebp" if state["d"] else "ebx"}]}
-        C.tsweep.listing_instrs = lambda path, fname: L_stock if path == "stock.asm" else (L_forced if state["d"]
-                                                                                            else L_stock)
-        C.tsweep.bdiff = lambda L, o: (5 if state["d"] else score_without) if L is not o else 0
-        C.tsweep.rdiff = lambda L, o: 0
-        C.AGREE.clear()
-        fn0_ = {"rows": [{"name": "c", "out": "ebx"}]}
-        d = [("F", "c", "ebp")]
-        return C.reg_cascade("s.c", [], _tf.mkdtemp(), "F", "F", orig_p, fn0_, "stock.asm", d, d, [],
-                             say=lambda x: None)
-    try:
-        worse = run_cascade(9)
-        better = run_cascade(2)
-    finally:
-        C.compile_one, C.rows_of, C.pick_func, C.tsweep.listing_instrs, C.tsweep.bdiff, C.tsweep.rdiff = saved
-    check("c2force reg_cascade: a line that drops ebx (saved by stock and the original) is kept when the code is "
-          "closer with it, left out (with a dropped note) when closer without (offline)",
-          (worse[0], len(worse[1]), better[0], len(better[1]), "callee-saved" in (better[1] or [("", [""])])[0][1][0]),
-          ([("F", "c", "ebp")], 0, [], 1, True))
+    # (the value a register comes from, pick names, restored registers: cargo test -p forcerun)
     # (b) HintBuild: every quoted command names the build; one that already does is left alone
     import io
     buf = io.StringIO()
@@ -159,11 +95,12 @@ def c2force_cascade_offline_tests():
     # (d) lever_meaning / parse_levers
     txt = ("-- region 3 (3 instrs; ...)\n   WANTED ns:1-1                     \n   WANTED cut:2>3(anti)\n"
            "-- region 5 (2 instrs)\n   3/4  ns:1+1 -> 1 2\n-- region 8 (4 instrs)\n   WANTED unalias:14 + ns:2+1\n")
-    lv = C.parse_levers(txt)
+    lv = __import__("c2ffollow").parse_levers(txt)
+    meaning = lambda x: C.rs_call("text", dict(op="lever_meaning", label=x))
     check("c2force source levers: schedwant's WANTED lines per region, each with a one-line meaning (offline)",
-          (lv, C.lever_meaning("ns:1-1"), "register reuse" in C.lever_meaning("cut:2>3(anti)"),
-           "stops aliasing" in C.lever_meaning("unalias:14 + ns:2+1") and "; and one more use" in
-           C.lever_meaning("unalias:14 + ns:2+1")),
+          (lv, meaning("ns:1-1"), "register reuse" in meaning("cut:2>3(anti)"),
+           "stops aliasing" in meaning("unalias:14 + ns:2+1") and "; and one more use" in
+           meaning("unalias:14 + ns:2+1")),
           ({3: ["ns:1-1", "cut:2>3(anti)"], 8: ["unalias:14 + ns:2+1"]},
            "one fewer use of lex 1's result inside the region", True, True))
 

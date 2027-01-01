@@ -15,8 +15,10 @@
 //! The same through `call` in process: the extension module's `c2force(cmd, text)` (crates/pyext), which
 //! tools/c2force.py prefers (no process per question).
 
+pub mod directive;
 pub mod flow;
 pub mod frame;
+pub mod kinds;
 pub mod log;
 pub mod regs;
 pub mod report;
@@ -25,11 +27,12 @@ pub mod sched;
 pub use listing::score;
 pub mod search;
 pub mod text;
+pub mod votes;
 
 /// One question: `cmd` and its input text (JSON; for `log` the log itself) -> the answer as JSON text.
 pub fn call(cmd: &str, text: &str) -> Result<String, String> {
     if cmd == "log" {
-        return Ok(log::parse(text).to_string());
+        return serde_json::to_string(&log::parse(text)).map_err(|e| e.to_string());
     }
     let inp: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("bad JSON: {}", e))?;
     match cmd {
@@ -43,12 +46,12 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
-        "flowdist" => flow_dist(&inp).map(|v| v.to_string()),
+        "flowdist" => flow::distances(&inp).map(|v| v.to_string()),
         "wantsof" => wants_of(&inp).map(|v| v.to_string()),
         "readmore" => read_more(&inp).map(|v| v.to_string()),
-        "spillvotes" => spill_count(&inp).map(|v| v.to_string()),
+        "spillvotes" => votes::spill_json(&inp).map(|v| v.to_string()),
         "unwind64" => unwind64(&inp).map(|v| v.to_string()),
-        "unspillvotes" => unspill_votes(&inp).map(|v| v.to_string()),
+        "unspillvotes" => votes::unspill_json(&inp).map(|v| v.to_string()),
         "hookmore" => hookmore::answer(&inp).map(|v| v.to_string()),
         "branchscan" => branch_scan(&inp).map(|v| v.to_string()),
         "frameshape" => frame_shape(&inp).map(|v| v.to_string()),
@@ -57,7 +60,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "hookchk" => hookchk(inp["path"].as_str().unwrap_or(""), inp["at"].as_u64().unwrap_or(0)).map(|v| v.to_string()),
         "origrows64" => orig_rows64(inp["text"].as_str().unwrap_or("")).map(|v| v.to_string()),
         "resolvepad" => Ok(resolve_pad(&inp).to_string()),
-        "inlinecands" => Ok(inline_cands(&inp).to_string()),
+        "inlinecands" => Ok(votes::inline_json(&inp).to_string()),
         _ => Err(format!("unknown command {}", cmd)),
     }
 }
@@ -104,21 +107,17 @@ pub(crate) fn flow_truthy(v: &serde_json::Value) -> bool {
 /// chain that forced no pick and held nothing. Directives are numbered in the kinds' order.
 /// IN {log, kinds: [[kind, count]]}
 fn noops(inp: &serde_json::Value) -> serde_json::Value {
-    let t = log::parse(inp["log"].as_str().unwrap_or(""));
-    let evs = |name: &str, i: u64| -> Vec<String> {
-        t[name].as_array().into_iter().flatten().filter(|r| r[0].as_u64() == Some(i))
-            .flat_map(|r| r[1].as_array().cloned().unwrap_or_default()).map(|e| e["what"].as_str().unwrap_or("").to_string()).collect()
-    };
+    let a = log::parse(inp["log"].as_str().unwrap_or(""));
     let mut out = vec![];
-    let mut base = 0u64;
+    let mut base = 0usize;
     for kc in inp["kinds"].as_array().into_iter().flatten() {
-        let (kind, n) = (kc[0].as_str().unwrap_or(""), kc[1].as_u64().unwrap_or(0));
+        let (kind, n) = (kc[0].as_str().unwrap_or(""), kc[1].as_u64().unwrap_or(0) as usize);
         for i in base..base + n {
             let nop = match kind {
-                "reg" => evs("force", i).iter().all(|w| w == "same" || w == "refused"),
-                "slot" => evs("slot", i).iter().all(|w| w == "same" || w == "refused"),
-                "scratch" => evs("scratch", i).iter().all(|w| w == "refused"),
-                "order" => !evs("order", i).iter().any(|w| w == "applied" || w == "held"),
+                "reg" => a.force.of(i).iter().all(|e| e.what != log::What::Applied),
+                "slot" => a.slot.of(i).iter().all(|e| e.what != log::What::Applied),
+                "scratch" => a.scratch.of(i).iter().all(|e| e.what == log::What::Refused),
+                "order" => !a.order.of(i).iter().any(|e| matches!(e.what, log::What::Applied | log::What::Held)),
                 _ => false,
             };
             if nop {
@@ -128,48 +127,6 @@ fn noops(inp: &serde_json::Value) -> serde_json::Value {
         base += n;
     }
     serde_json::json!(out)
-}
-
-/// inline_cands' candidates (c2force.py), best first: [[site index, plain, "yes" | "no"]]; plain: the line names the
-/// callee alone (every site of it) and not the site's path.
-/// IN {sites: [{inlined, costfalse, callee, depth, seq, fit: [a, b] | null}], size: {callee: n | null}, near: bool,
-///     names: [callee], more: bool, less: bool, net}
-fn inline_cands(inp: &serde_json::Value) -> serde_json::Value {
-    use serde_json::json;
-    let sites: Vec<&serde_json::Value> = inp["sites"].as_array().into_iter().flatten().collect();
-    let b = |v: &serde_json::Value| v.as_bool().unwrap_or(false);
-    let i = |v: &serde_json::Value| v.as_i64().unwrap_or(0);
-    let callee = |k: usize| sites[k]["callee"].as_str().unwrap_or("");
-    let size = |k: usize| inp["size"][callee(k)].as_i64().unwrap_or(0);
-    let (net, more, less) = (i(&inp["net"]), b(&inp["more"]), b(&inp["less"]));
-    let names: Vec<&str> = inp["names"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
-    let inl: Vec<usize> = (0..sites.len()).filter(|&k| b(&sites[k]["inlined"])).collect();
-    let kept: Vec<usize> = (0..sites.len()).filter(|&k| !b(&sites[k]["inlined"]) && b(&sites[k]["costfalse"])).collect();
-    let mut out = vec![];
-    if b(&inp["near"]) {
-        let mut v = inl.clone();
-        v.sort_by_key(|&k| (i(&sites[k]["fit"][0]), i(&sites[k]["fit"][1]), i(&sites[k]["depth"]), i(&sites[k]["seq"])));
-        out.extend(v.into_iter().map(|k| json!([k, false, "no"])));
-    }
-    if !names.is_empty() {
-        out.extend(kept.iter().filter(|&&k| names.contains(&callee(k))).map(|&k| json!([k, false, "yes"])));
-    }
-    let no = net > 0 || more;
-    let from: &[usize] = if no { &inl } else if net < 0 || less { &kept } else { &[] };
-    let mut plain: Vec<usize> = vec![];
-    for &k in from {
-        if size(k) >= 3 && !plain.iter().any(|&p| callee(p) == callee(k)) {
-            plain.push(k);
-        }
-    }
-    plain.sort_by_key(|&k| ((size(k) - net.abs()).abs(), -size(k), i(&sites[k]["seq"])));
-    out.extend(plain.into_iter().take(4).map(|k| json!([k, true, if no { "no" } else { "yes" }])));
-    if no {
-        let mut top: Vec<usize> = inl.iter().cloned().filter(|&k| i(&sites[k]["depth"]) == 1 && size(k) >= 3).collect();
-        top.sort_by_key(|&k| (-size(k), i(&sites[k]["seq"])));
-        out.extend(top.into_iter().take(4).map(|k| json!([k, false, "no"])));
-    }
-    json!(out)
 }
 
 /// resolve_pad's choice (c2force.py): the colour whose growth puts a hole right below frame offset `off`. An ESP
@@ -872,74 +829,6 @@ fn branch_scan(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
 
 mod hookmore;
 
-/// unspill_votes (tools/c2force.py): aligned instructions where ours has an immediate and the original an integer
-/// register. IN {ours: [[mn, ops]], orig: [[mn, ops]]} -> [[k<value>, register, count]] in first-vote order.
-fn unspill_votes(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let two = regex::Regex::new(r"^\s*(st\(\d\))\s*,\s*(st\(\d\))\s*$").unwrap();
-    let side = |v: &serde_json::Value| -> Result<Vec<(String, Vec<String>)>, String> {
-        let mut out = vec![];
-        for x in v.as_array().ok_or("no listing")? {
-            let (mn, ops) = (x[0].as_str().ok_or("mn")?, x[1].as_str().ok_or("ops")?);
-            let (mn, mut ops) = (mn.to_lowercase(), ops.to_lowercase());
-            if mn.starts_with('f') {
-                if let Some(m) = two.captures(&ops) {
-                    ops = if &m[1] == "st(0)" { m[2].to_string() } else { m[1].to_string() };
-                }
-            }
-            let l = if ops.trim().is_empty() { vec![] } else { ops.split(',').map(|o| o.trim().to_string()).collect() };
-            out.push((mn, l));
-        }
-        Ok(out)
-    };
-    let (ours, orig) = (side(&inp["ours"])?, side(&inp["orig"])?);
-    let key = |x: &(String, Vec<String>)| format!("{}\x1f{}", x.0, x.1.iter().map(|o| if o.contains('[') { "M" } else { "V" }).collect::<Vec<_>>().join("\x1f"));
-    let (a, b): (Vec<String>, Vec<String>) = (ours.iter().map(key).collect(), orig.iter().map(key).collect());
-    let (x, y) = metrics::intern(&a, &b);
-    let imm = regex::Regex::new(r"^-?(?:0x[0-9a-f]+|\d+)$").unwrap();
-    let reg = regex::Regex::new(r"^(?:e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp)$").unwrap();
-    let mut votes: Vec<(String, String, u64)> = vec![];
-    for (tag, i1, i2, j1, j2) in metrics::opcodes(&x, &y) {
-        if !matches!(tag, metrics::Tag::Equal | metrics::Tag::Replace) || i2 - i1 != j2 - j1 {
-            continue;
-        }
-        for (i, j) in (i1..i2).zip(j1..j2) {
-            if a[i] != b[j] {
-                continue;
-            }
-            for (p, q) in ours[i].1.iter().zip(orig[j].1.iter()) {
-                if !(imm.is_match(p) && reg.is_match(q)) {
-                    continue;
-                }
-                let (neg, t) = match p.strip_prefix('-') { Some(t) => (true, t), None => (false, p.as_str()) };
-                let v = match t.strip_prefix("0x") {
-                    Some(h) => i128::from_str_radix(h, 16),
-                    None => t.parse::<i128>(),
-                }.map_err(|e| e.to_string())?;
-                let v = if neg { -v } else { v };
-                let w: u32 = match q.as_str() {
-                    "al" | "bl" | "cl" | "dl" | "ah" | "bh" | "ch" | "dh" => 8,
-                    "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" => 16,
-                    _ => 32,
-                };
-                let mut v = v & ((1i128 << w) - 1);
-                if v >= 1i128 << (w - 1) {
-                    v -= 1i128 << w;
-                }
-                let wide = match q.as_str() {
-                    "al" | "ah" | "ax" => "eax", "bl" | "bh" | "bx" => "ebx", "cl" | "ch" | "cx" => "ecx", "dl" | "dh" | "dx" => "edx",
-                    "si" => "esi", "di" => "edi", "bp" => "ebp", r => r,
-                };
-                let k = format!("k{}", v);
-                match votes.iter_mut().find(|e| e.0 == k && e.1 == wide) {
-                    Some(e) => e.2 += 1,
-                    None => votes.push((k, wide.to_string(), 1)),
-                }
-            }
-        }
-    }
-    Ok(serde_json::json!(votes))
-}
-
 /// unwind64 and frame_sig64's fragments (tools/c2force.py), on an AMD64 COFF object read as x64check.Coff reads it.
 /// IN {path, section, value, extent} (the function's symbol) -> {saved: [register], frame, frags: count,
 /// sig: [[begin, end, UNWIND_INFO hex]]}.
@@ -1027,93 +916,6 @@ fn unwind64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     }
     sig.sort();
     Ok(serde_json::json!({"saved": saved, "frame": frame, "frags": frags, "sig": sig}))
-}
-
-/// spill_count (tools/c2force.py): the memory / register votes per value over regmap's aligned instructions.
-/// IN {ours, orig: [[mn, ops]] (normalised), offs: [offset per ours row], ops: {offset: [[register, name]]},
-/// pairs: [[i, j]]} -> [[name, memory votes, register votes]]
-fn spill_count(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let side = |v: &serde_json::Value| -> Result<Vec<(String, String)>, String> {
-        v.as_array().ok_or("no listing")?.iter().map(|x| Ok((x[0].as_str().ok_or("mn")?.to_string(), x[1].as_str().ok_or("ops")?.to_string()))).collect()
-    };
-    let (ours, orig) = (side(&inp["ours"])?, side(&inp["orig"])?);
-    let reg = regex::Regex::new(r"^(?:\b(?:e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|xmm[0-7]|mm[0-7])\b|\bst\(\d\))$").unwrap();
-    let stack = regex::Regex::new(r"^(?:\w+ ptr )?\[(?:esp|ebp)(?: [+-] (?:0x)?[0-9a-f]+)?\]$").unwrap();
-    let base = regex::Regex::new(r"\[(e[a-d]x|e[sd]i|ebp)(?: [+-] |\])").unwrap();
-    fn wide(r: &str) -> String {
-        let r = r.to_lowercase();
-        if r.starts_with("xmm") {
-            return r.chars().take(4).collect();
-        }
-        match r.as_str() {
-            "al" | "ah" | "ax" => "eax", "bl" | "bh" | "bx" => "ebx", "cl" | "ch" | "cx" => "ecx", "dl" | "dh" | "dx" => "edx",
-            "si" => "esi", "di" => "edi", "bp" => "ebp", x => x,
-        }.to_string()
-    }
-    let int = |r: &str| !(r.starts_with("xmm") || r.starts_with("mm") || r.starts_with("st("));
-    fn reloaded(seq: &[(String, String)], j: usize, r: &str, reg: &regex::Regex, stack: &regex::Regex) -> bool {
-        let lo = j.saturating_sub(6);
-        for q in (lo..j).rev() {
-            let (mn, ops) = &seq[q];
-            let dst = ops.split(',').next().unwrap_or("").trim();
-            if reg.is_match(dst) && wide(dst) == r {
-                let src = ops.split_once(',').map_or("", |x| x.1.trim());
-                if mn == "mov" && reg.is_match(src) {
-                    return reloaded(seq, q, &wide(src), reg, stack);
-                }
-                return mn == "mov" && stack.is_match(src);
-            }
-        }
-        false
-    }
-    let mut votes: Vec<(String, u64, u64)> = vec![];
-    let mut vote = |name: &str, mem: bool| {
-        let k = match votes.iter().position(|e| e.0 == name) {
-            Some(k) => k,
-            None => { votes.push((name.to_string(), 0, 0)); votes.len() - 1 }
-        };
-        if mem { votes[k].1 += 1 } else { votes[k].2 += 1 }
-    };
-    let offs = inp["offs"].as_array().ok_or("offs")?;
-    for p in inp["pairs"].as_array().ok_or("pairs")? {
-        let (i, j) = (p[0].as_u64().ok_or("pair")? as usize, p[1].as_u64().ok_or("pair")? as usize);
-        let (Some(a), Some(b), Some(o)) = (ours.get(i), orig.get(j), offs.get(i)) else { return Err("a pair outside the listings".to_string()) };
-        let Some(vars) = inp["ops"].get(o.to_string()).and_then(|x| x.as_array()) else { continue };
-        if a.0 != b.0 {
-            continue;
-        }
-        let (xa, xb): (Vec<&str>, Vec<&str>) = (a.1.split(',').map(|x| x.trim()).collect(), b.1.split(',').map(|x| x.trim()).collect());
-        if xa.len() != xb.len() {
-            continue;
-        }
-        for (k, x) in xa.iter().enumerate() {
-            if let (Some(ma), Some(mb)) = (base.captures(x), base.captures(xb[k])) {
-                for v in vars {
-                    let (r, name) = (v[0].as_str().ok_or("r")?, v[1].as_str().ok_or("name")?);
-                    if r == &ma[1] && int(r) {
-                        vote(name, reloaded(&orig, j, &mb[1], &reg, &stack) && !reloaded(&ours, i, r, &reg, &stack));
-                    }
-                }
-                continue;
-            }
-            if !reg.is_match(x) {
-                continue;
-            }
-            for v in vars {
-                let (r, name) = (v[0].as_str().ok_or("r")?, v[1].as_str().ok_or("name")?);
-                if r != wide(x) || !int(r) {
-                    continue;
-                }
-                if stack.is_match(xb[k]) {
-                    vote(name, true);
-                } else if reg.is_match(xb[k]) {
-                    let used = k > 0 || !["mov", "lea", "movzx", "movsx", "pop", "setne", "sete"].contains(&a.0.as_str());
-                    vote(name, used && reloaded(&orig, j, &wide(xb[k]), &reg, &stack) && !reloaded(&ours, i, r, &reg, &stack));
-                }
-            }
-        }
-    }
-    Ok(serde_json::json!(votes))
 }
 
 /// Python's repr of an ASCII str.
@@ -1319,35 +1121,3 @@ fn wants_of(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     Ok(json!({"out": out, "wseg": wseg, "agree": agree, "voted": voted}))
 }
 
-/// flow_dist (tools/c2force.py): per candidate the distance from its sites to the nearest differing instruction.
-/// IN {sites: [[site]], lines: [source line | null], base, kidx: [key index | null], bad: [sorted]} -> [distance | null]
-fn flow_dist(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let ints = |k: &str| -> Result<Vec<Option<i64>>, String> {
-        inp[k].as_array().ok_or(k.to_string())?.iter().map(|x| if x.is_null() { Ok(None) } else { x.as_i64().map(Some).ok_or(k.to_string()) }).collect()
-    };
-    let (lines, kidx) = (ints("lines")?, ints("kidx")?);
-    let bad: Vec<i64> = ints("bad")?.into_iter().flatten().collect();
-    let base = inp["base"].as_i64().ok_or("base")?;
-    let have: std::collections::BTreeSet<i64> = lines.iter().flatten().cloned().collect();
-    let num = regex::Regex::new(r"[0-9]+").unwrap();
-    let mut out: Vec<Option<i64>> = vec![];
-    for c in inp["sites"].as_array().ok_or("sites")? {
-        let mut best: Option<i64> = None;
-        for site in c.as_array().ok_or("site")? {
-            let site = site.as_str().ok_or("site")?;
-            for n in num.find_iter(site.split('#').next().unwrap_or("")) {
-                let want = base + n.as_str().parse::<i64>().map_err(|e| e.to_string())?;
-                // the first of the nearest lines, in ascending order, as min() over the sorted list takes it
-                let Some(near) = have.iter().min_by_key(|x| (*x - want).abs()) else { continue };
-                for (i, l) in lines.iter().enumerate() {
-                    let Some(k) = (if *l == Some(*near) { *kidx.get(i).ok_or("kidx")? } else { None }) else { continue };
-                    let q = bad.partition_point(|b| *b < k);
-                    let d = [q.checked_sub(1), Some(q)].into_iter().flatten().filter_map(|j| bad.get(j)).map(|b| (b - k).abs()).min().ok_or("no differing instruction")?;
-                    best = Some(best.map_or(d, |b| b.min(d)));
-                }
-            }
-        }
-        out.push(best);
-    }
-    Ok(serde_json::json!(out))
-}

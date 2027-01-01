@@ -9,84 +9,160 @@
 //!   colours  {fname, widths, up, names: {index: directive name}|null}  -> [[fname, kind, rest, note]]
 //!   members  {fname}                                                    -> [[kind, rest, note]]
 
+use crate::directive::{CjoinLine, CorderLine, CsplitLine, CwidthLine, Directive, Elem};
 use indexmap::IndexMap;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
-struct Snap<'a> {
-    s: &'a Value,
-    ids: Vec<i64>, // the elements, in the snapshot's order
-}
-
-impl<'a> Snap<'a> {
-    fn new(s: &'a Value) -> Self {
-        let ids = s["elems"].as_object().map(|m| m.keys().filter_map(|k| k.parse().ok()).collect()).unwrap_or_default();
-        Snap { s, ids }
-    }
-    fn elem(&self, i: i64) -> &Value {
-        &self.s["elems"][i.to_string()]
-    }
-    fn listing(&self, i: i64) -> &Value {
-        &self.s["listing"][i.to_string()]
-    }
-    /// c2slots.ename: the listing's name, else the element's, else tv<key>.
-    fn ename(&self, i: i64) -> String {
-        let l = self.listing(i);
-        if l.as_object().map_or(false, |o| !o.is_empty()) {
-            return l["lname"].as_str().unwrap_or("").to_string();
-        }
-        let e = self.elem(i);
-        match e["name"].as_str().filter(|n| !n.is_empty()) {
-            Some(n) => n.to_string(),
-            None => format!("tv{}", pystr(&e["key"])),
-        }
-    }
-    /// c2slots_ename: `@IDX` when the name would match another element as well.
-    fn uname(&self, i: i64) -> String {
-        let nm = self.ename(i);
-        if self.ids.iter().filter(|&&j| fsmatch(&nm, &self.ename(j))).count() > 1 {
-            format!("@{}", i)
-        } else {
-            nm
-        }
-    }
-    fn size4(&self, i: i64) -> i64 {
-        self.elem(i)["size"].as_i64().filter(|&x| x != 0).unwrap_or(4)
-    }
-    fn npar(&self) -> i64 {
-        self.s["fn"]["nparams"].as_i64().filter(|&x| x != 0).unwrap_or_else(|| self.s["params"].as_array().map_or(0, |a| a.len() as i64))
-    }
-    /// our local colours that have a base: (colour, base, [(member, its offset)])
-    fn cols(&self) -> Vec<(i64, i64, Vec<(i64, Option<i64>)>)> {
-        let npar = self.npar();
-        self.s["obs"]["cols"].as_array().map(|a| a.iter().filter_map(|c| {
-            let (cc, base) = (c["c"].as_i64()?, c["base"].as_i64()?);
-            if cc < npar {
-                return None;
-            }
-            let mem = c["members"].as_array().map(|m| m.iter().map(|x| (x[0].as_i64().or_else(|| x[0].as_str().and_then(|t| t.parse().ok())).unwrap_or(-1), x[1].as_i64())).collect()).unwrap_or_default();
-            Some((cc, base, mem))
-        }).collect()).unwrap_or_default()
-    }
-}
-
-fn pystr(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => if *b { "True".into() } else { "False".into() },
-        v => v.to_string(),
-    }
-}
-
-fn truthy(v: &Value) -> bool {
-    match v {
+/// A flag as the snapshot has it: true, a number other than 0, a text.
+fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(match Value::deserialize(d)? {
         Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().map_or(true, |x| x != 0.0),
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
+    })
+}
+
+/// A frame element of our compile.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Element {
+    name: Option<String>,
+    key: Option<Key>,
+    size: Option<i64>,
+    align: Option<i64>,
+    #[serde(deserialize_with = "flag")]
+    param: bool,
+    /// it shares with nothing
+    #[serde(deserialize_with = "flag")]
+    never: bool,
+    /// the elements live at the same time
+    lod: Option<Vec<Option<i64>>>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Key {
+    Number(i64),
+    Text(String),
+}
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Key::Number(n) => write!(f, "{n}"),
+            Key::Text(s) => f.write_str(s),
+        }
+    }
+}
+impl Key {
+    fn number(&self) -> Option<i64> {
+        match self {
+            Key::Number(n) => Some(*n),
+            Key::Text(s) => s.parse().ok(),
+        }
+    }
+}
+/// Where our listing has an element.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Listed {
+    lname: Option<String>,
+    loff: Option<i64>,
+}
+#[derive(Clone, Debug, Deserialize)]
+struct Colour {
+    c: Option<i64>,
+    base: Option<i64>,
+    /// (element, its offset)
+    #[serde(default)]
+    members: Vec<(Key, Option<i64>)>,
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Observed {
+    #[serde(default)]
+    cols: Vec<Colour>,
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Fn {
+    nparams: Option<i64>,
+    /// the function's alignment cap
+    cap: Option<i64>,
+    capdef: Option<i64>,
+}
+
+/// The packer's snapshot of our compile (c2slots).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Snap {
+    #[serde(rename = "fn")]
+    f: Fn,
+    elems: IndexMap<i64, Element>,
+    listing: IndexMap<i64, Listed>,
+    obs: Observed,
+    params: Vec<serde::de::IgnoredAny>,
+}
+
+/// The original's offset of one of our elements: the most voted one, its votes, all votes.
+#[derive(Clone, Copy, Debug)]
+pub struct Voted {
+    pub off: i64,
+    pub votes: i64,
+    pub of: i64,
+}
+impl Voted {
+    fn most(&self) -> bool {
+        2 * self.votes > self.of
+    }
+}
+/// By element, in the order of the reading.
+pub type Om = IndexMap<i64, Voted>;
+
+/// (index, offset, votes, all votes) rows, as c2slots.orig_map gives them.
+pub fn om_of(rows: &[(i64, i64, i64, i64)]) -> Om {
+    rows.iter().map(|&(i, off, votes, of)| (i, Voted { off, votes, of })).collect()
+}
+
+type Members = Vec<(i64, Option<i64>)>;
+
+impl Snap {
+    fn elem(&self, i: i64) -> &Element {
+        static NONE: std::sync::OnceLock<Element> = std::sync::OnceLock::new();
+        self.elems.get(&i).unwrap_or_else(|| NONE.get_or_init(Element::default))
+    }
+    fn loff(&self, i: i64) -> Option<i64> {
+        self.listing.get(&i)?.loff
+    }
+    /// The listing's name, else the element's, else tv<key>.
+    fn ename(&self, i: i64) -> String {
+        if let Some(l) = self.listing.get(&i).filter(|l| l.lname.is_some() || l.loff.is_some()) {
+            return l.lname.clone().unwrap_or_default();
+        }
+        let e = self.elem(i);
+        match e.name.as_ref().filter(|n| !n.is_empty()) {
+            Some(n) => n.clone(),
+            None => e.key.as_ref().map_or("tvNone".into(), |k| format!("tv{k}")),
+        }
+    }
+    /// `@IDX` when the name would match another element as well.
+    fn uname(&self, i: i64) -> String {
+        let nm = self.ename(i);
+        if self.elems.keys().filter(|&&j| fsmatch(&nm, &self.ename(j))).count() > 1 { format!("@{i}") } else { nm }
+    }
+    fn size4(&self, i: i64) -> i64 {
+        self.elem(i).size.filter(|&x| x != 0).unwrap_or(4)
+    }
+    fn npar(&self) -> i64 {
+        self.f.nparams.filter(|&x| x != 0).unwrap_or(self.params.len() as i64)
+    }
+    /// our local colours that have a base: (colour, base, [(member, its offset)])
+    fn cols(&self) -> Vec<(i64, i64, Members)> {
+        let npar = self.npar();
+        self.obs.cols.iter().filter_map(|c| Some((c.c?, c.base?, c))).filter(|c| c.0 >= npar)
+            .map(|(cc, base, c)| (cc, base, c.members.iter().map(|m| (m.0.number().unwrap_or(-1), m.1)).collect())).collect()
     }
 }
 
@@ -103,12 +179,6 @@ pub fn fsmatch(want: &str, nm: &str) -> bool {
     b.split('$').next().unwrap_or("") == a && b[a.len().min(b.len())..].starts_with('$')
 }
 
-type Om = IndexMap<i64, (i64, i64, i64)>;
-
-fn load_om(v: &Value) -> Om {
-    v.as_array().map(|a| a.iter().map(|x| (x[0].as_i64().unwrap_or(-1), (x[1].as_i64().unwrap_or(0), x[2].as_i64().unwrap_or(0), x[3].as_i64().unwrap_or(0)))).collect()).unwrap_or_default()
-}
-
 /// Counter.most_common(1): the first key (in insertion order) with the highest count.
 fn most_common(v: &IndexMap<i64, i64>) -> (i64, i64) {
     let mut best = (0, i64::MIN);
@@ -120,36 +190,58 @@ fn most_common(v: &IndexMap<i64, i64>) -> (i64, i64) {
     best
 }
 
-pub fn derive_slots(inp: &Value) -> Value {
-    let s = Snap::new(&inp["s"]);
-    let om = load_om(&inp["om"]);
-    let offs = inp["offs"].as_object();
-    let frame = inp["frame"].as_i64().filter(|&x| x != 0);
-    let mut order: Vec<(i64, (i64, i64, i64))> = om.iter().map(|(&i, &v)| (i, v)).collect();
-    order.sort_by_key(|x| x.1 .0);
-    let mut out: Vec<(String, i64, String)> = vec![];
+/// A slot line to propose, or (not `derived`) an element left where it is, with why.
+#[derive(Clone, Debug)]
+pub struct Move {
+    pub name: String,
+    pub off: i64,
+    pub note: String,
+    pub derived: bool,
+}
+/// Two elements the original has in one slot, live at the same time in ours; slotwant's other wants.
+#[derive(Clone, Debug)]
+pub struct Conflict {
+    pub a: String,
+    pub b: String,
+    pub off: i64,
+    pub wants: Vec<String>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Slots {
+    pub moves: Vec<Move>,
+    /// elements at the original's offset already
+    pub agree: usize,
+    pub conflicts: Vec<Conflict>,
+}
+
+/// offs: the packer model's offsets (None: not asked); frame: the original's frame size.
+pub fn derive_slots(s: &Snap, om: &Om, offs: Option<&HashMap<i64, i64>>, frame: Option<i64>) -> Slots {
+    let frame = frame.filter(|&x| x != 0);
+    let mut order: Vec<(i64, Voted)> = om.iter().map(|(&i, &v)| (i, v)).collect();
+    order.sort_by_key(|x| x.1.off);
+    let mut out: Vec<Move> = vec![];
     let mut agree = 0;
     let mut moves: Vec<(usize, i64, i64, i64)> = vec![];
-    for (i, (o, n, t)) in order {
-        let nm = s.uname(i);
-        if offs.and_then(|m| m.get(&i.to_string())).and_then(|x| x.as_i64()) == Some(o) || s.listing(i)["loff"].as_i64() == Some(o) {
+    for (i, v) in order {
+        let (nm, o) = (s.uname(i), v.off);
+        if offs.and_then(|m| m.get(&i)) == Some(&o) || s.loff(i) == Some(o) {
             agree += 1;
             continue;
         }
-        if truthy(&s.elem(i)["param"]) {
-            out.push((nm, o, "a parameter: its home is fixed, not derived".into()));
+        if s.elem(i).param {
+            out.push(Move { name: nm, off: o, note: "a parameter: its home is fixed, not derived".into(), derived: false });
             continue;
         }
-        out.push((nm, o, format!("{} of {} votes{}", n, t, if 2 * n > t { "" } else { ": split, not derived" })));
-        if 2 * n > t {
-            moves.push((out.len() - 1, i, o, n));
+        out.push(Move { name: nm, off: o, note: format!("{} of {} votes{}", v.votes, v.of, if v.most() { "" } else { ": split, not derived" }), derived: v.most() });
+        if v.most() {
+            moves.push((out.len() - 1, i, o, v.votes));
         }
     }
-    let lod = |x: i64, y: i64| s.elem(x)["lod"].as_array().map_or(false, |a| a.iter().any(|v| v.as_i64() == Some(y)));
-    let conf = |x: i64, y: i64| truthy(&s.elem(x)["never"]) || truthy(&s.elem(y)["never"]) || lod(x, y) || lod(y, x);
+    let lod = |x: i64, y: i64| s.elem(x).lod.iter().flatten().any(|v| *v == Some(y));
+    let conf = |x: i64, y: i64| s.elem(x).never || s.elem(y).never || lod(x, y) || lod(y, x);
     moves.sort_by_key(|m| (-m.3, m.0));
     let mut kept: Vec<(usize, i64, i64, i64)> = vec![];
-    let mut conflicts: Vec<Value> = vec![];
+    let mut conflicts: Vec<Conflict> = vec![];
     for (k, i, o, n) in moves {
         let sz = s.size4(i);
         let hit = kept.iter().find(|&&(_, j, oj, _)| o < oj + s.size4(j) && oj < o + sz && conf(i, j)).map(|&(_, j, oj, _)| (j, oj));
@@ -157,23 +249,23 @@ pub fn derive_slots(inp: &Value) -> Value {
             kept.push((k, i, o, n));
             continue;
         };
-        let nm = out[k].0.clone();
+        let nm = out[k].name.clone();
         let (hn, hs) = (s.uname(hj), s.size4(hj));
         let why = if ho == o {
-            conflicts.push(json!([nm, hn, o, []]));
+            conflicts.push(Conflict { a: nm.clone(), b: hn.clone(), off: o, wants: vec![] });
             format!("the original has it at {} with {} ({} bytes at {}), which ours keeps live at the same time (the original shares that slot: \
                      one variable or a scope there, a source lever; `cjoin` is refused conflict; slotwant --want with:{},{})", o, hn, hs, ho, nm, hn)
         } else {
             let (lo, lo_o, lo_s) = if o < ho { (nm.clone(), o, sz) } else { (hn.clone(), ho, hs) };
             let gap = (ho - o).abs();
-            let mates: Vec<String> = om.iter().filter(|(_, v)| v.0 == lo_o).map(|(&j, _)| s.uname(j)).filter(|m| *m != lo).collect();
+            let mates: Vec<String> = om.iter().filter(|(_, v)| v.off == lo_o).map(|(&j, _)| s.uname(j)).filter(|m| *m != lo).collect();
             let mut w = vec![];
             if let Some(f) = frame {
                 w.push(format!("--want frame={}", f));
             }
             if let Some(m) = mates.first() {
                 w.push(format!("--want with:{},{}", lo, m));
-                conflicts.push(json!([lo, m, lo_o, frame.map(|f| vec![format!("frame={}", f)]).unwrap_or_default()]));
+                conflicts.push(Conflict { a: lo.clone(), b: m.clone(), off: lo_o, wants: frame.map(|f| format!("frame={f}")).into_iter().collect() });
             }
             let wants = if w.is_empty() { "--diag".to_string() } else { w.join(" ") };
             format!("the original has it at {} and {} ({} bytes) at {}: their bytes overlap at different offsets, which no colouring makes (a \
@@ -181,19 +273,23 @@ pub fn derive_slots(inp: &Value) -> Value {
                      {} bytes (ours {}): its type or size differs, a source question: slotwant {} (its model's size:{} edits)",
                     o, hn, hs, ho, lo, gap, lo_s, wants, lo)
         };
-        out[k].2 = format!("{}; not derived: {}", out[k].2, why);
+        out[k].note = format!("{}; not derived: {}", out[k].note, why);
+        out[k].derived = false;
     }
-    json!({"out": out.into_iter().map(|(a, b, c)| json!([a, b, c])).collect::<Vec<_>>(), "agree": agree, "conflicts": conflicts})
+    Slots { moves: out, agree, conflicts }
 }
 
-pub fn derive_colours(inp: &Value) -> Value {
-    let s = Snap::new(&inp["s"]);
-    let om = load_om(&inp["om"]);
-    let fname = inp["fname"].as_str().unwrap_or("");
-    let up = inp["up"].as_bool().unwrap_or(false);
-    let widths: Vec<i64> = inp["widths"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_else(|| vec![2, 4, 8]);
-    let names = inp["names"].as_object();
-    let name = |i: i64| names.and_then(|m| m.get(&i.to_string())).and_then(|x| x.as_str()).map(|x| x.to_string()).unwrap_or_else(|| s.uname(i));
+/// A corder, cwidth, csplit or cjoin line to propose, with why; or why none.
+#[derive(Clone, Debug)]
+pub enum Proposal {
+    Line { line: Directive, note: String },
+    Skip(String),
+}
+
+/// up: the packer goes up from the frame's low end (x64); names: the directive names of the elements where they are not
+/// the listing's.
+pub fn derive_colours(s: &Snap, om: &Om, fname: &str, widths: &[i64], up: bool, names: Option<&HashMap<i64, String>>) -> Vec<Proposal> {
+    let name = |i: i64| names.and_then(|m| m.get(&i)).cloned().unwrap_or_else(|| s.uname(i));
     let cols = s.cols();
     let mut est: IndexMap<i64, i64> = IndexMap::new();
     let mut rep: HashMap<i64, i64> = HashMap::new();
@@ -202,12 +298,12 @@ pub fn derive_colours(inp: &Value) -> Value {
         let mut best: Option<(i64, i64)> = None;
         for &(i, off) in mem {
             let (Some(v), Some(off)) = (om.get(&i), off) else { continue };
-            if !(2 * v.1 > v.2) {
+            if !v.most() {
                 continue;
             }
-            *votes.entry(v.0 - (off - cbase)).or_insert(0) += v.1;
-            if best.map_or(true, |b| v.1 > b.1) {
-                best = Some((i, v.1));
+            *votes.entry(v.off - (off - cbase)).or_insert(0) += v.votes;
+            if best.map_or(true, |b| v.votes > b.1) {
+                best = Some((i, v.votes));
             }
         }
         if !votes.is_empty() {
@@ -218,11 +314,11 @@ pub fn derive_colours(inp: &Value) -> Value {
             }
         }
     }
-    let mut out: Vec<Value> = vec![];
-    let size: HashMap<i64, i64> = cols.iter().map(|(c, _, m)| (*c, m.iter().map(|&(i, _)| s.elem(i)["size"].as_i64().unwrap_or(0)).max().unwrap_or(0))).collect();
+    let mut out: Vec<Proposal> = vec![];
+    let size: HashMap<i64, i64> = cols.iter().map(|(c, _, m)| (*c, m.iter().map(|&(i, _)| s.elem(i).size.unwrap_or(0)).max().unwrap_or(0))).collect();
     let base: HashMap<i64, i64> = cols.iter().map(|(c, b, _)| (*c, *b)).collect();
     let mut shift = 0i64;
-    let cap = s.s["fn"]["cap"].as_i64().filter(|&x| x != 0).or(s.s["fn"]["capdef"].as_i64().filter(|&x| x != 0)).unwrap_or(4);
+    let cap = s.f.cap.filter(|&x| x != 0).or(s.f.capdef.filter(|&x| x != 0)).unwrap_or(4);
     let mut skipped: Vec<String> = vec![];
     let mut order: Vec<(i64, i64)> = est.iter().map(|(&c, &b)| (c, b)).collect();
     order.sort_by_key(|&(c, _)| if up { base[&c] } else { c });
@@ -230,10 +326,10 @@ pub fn derive_colours(inp: &Value) -> Value {
         let mut ob = base[&c];
         if up {
             let mem = &cols.iter().find(|x| x.0 == c).unwrap().2;
-            let al = mem.iter().map(|&(i, _)| 1i64 << (s.elem(i)["align"].as_i64().filter(|&x| x != 0).unwrap_or(1) - 1)).max().unwrap_or(1);
+            let al = mem.iter().map(|&(i, _)| 1i64 << (s.elem(i).align.filter(|&x| x != 0).unwrap_or(1) - 1)).max().unwrap_or(1);
             ob = -((-(base[&c] + shift)).div_euclid(al)) * al;
         }
-        for &n in &widths {
+        for &n in widths {
             if size[&c] < n && b.rem_euclid(n) == 0 && ob.rem_euclid(n) != 0 && (if up { b - n < ob && ob < b } else { b < ob && ob < b + n }) {
                 let nm = name(rep[&c]);
                 if n > cap {
@@ -242,7 +338,8 @@ pub fn derive_colours(inp: &Value) -> Value {
                     est.insert(c, base[&c]);
                     break;
                 }
-                out.push(json!([fname, "cwidth", format!("{} {}", nm, n), format!("colour {} ({} bytes) at {}, the original's at {}", c, size[&c], base[&c], b)]));
+                out.push(Proposal::Line { line: CwidthLine { func: fname.into(), var: Elem(nm), width: n as u32 }.into(),
+                    note: format!("colour {} ({} bytes) at {}, the original's at {}", c, size[&c], base[&c], b) });
                 if up {
                     shift = b - base[&c];
                 }
@@ -271,25 +368,24 @@ pub fn derive_colours(inp: &Value) -> Value {
         }
         let ch = &want[i..want.len() - j];
         if ch.len() >= 2 {
-            let sp = |f: &dyn Fn(i64) -> String| ch.iter().map(|&c| f(c)).collect::<Vec<_>>();
-            out.push(json!([fname, "corder", sp(&|c| name(rep[&c])).join(" < "),
-                            format!("colours {} by the original's offsets {} (ours {})", sp(&|c| c.to_string()).join(" "),
-                                    sp(&|c| est[&c].to_string()).join(" "), sp(&|c| base[&c].to_string()).join(" "))]));
+            let sp = |f: &dyn std::ops::Fn(i64) -> String| ch.iter().map(|&c| f(c)).collect::<Vec<_>>();
+            out.push(Proposal::Line { line: CorderLine { func: fname.into(), chain: ch.iter().map(|c| Elem(name(rep[c]))).collect() }.into(),
+                            note: format!("colours {} by the original's offsets {} (ours {})", sp(&|c| c.to_string()).join(" "),
+                                    sp(&|c| est[&c].to_string()).join(" "), sp(&|c| base[&c].to_string()).join(" ")) });
         }
     }
-    out.extend(skipped.into_iter().map(|x| json!([fname, "skip", format!("cwidth {}", x), ""])));
-    json!(out)
+    out.extend(skipped.into_iter().map(|x| Proposal::Skip(format!("cwidth {x}"))));
+    out
 }
 
-pub fn derive_members(inp: &Value) -> Value {
-    let s = Snap::new(&inp["s"]);
-    let om = load_om(&inp["om"]);
-    let mut out: Vec<Value> = vec![];
+/// (csplit or cjoin line, why)
+pub fn derive_members(s: &Snap, om: &Om, fname: &str) -> Vec<(Directive, String)> {
+    let mut out: Vec<(Directive, String)> = vec![];
     let mut est: IndexMap<i64, (i64, i64)> = IndexMap::new();
     for (c, cbase, mem) in s.cols() {
         let good: Vec<(i64, i64)> = mem.iter().filter_map(|&(i, off)| {
             let (off, v) = (off?, om.get(&i)?);
-            if 2 * v.1 > v.2 { Some((i, v.0 - (off - cbase))) } else { None }
+            v.most().then_some((i, v.off - (off - cbase)))
         }).collect();
         if good.is_empty() {
             continue;
@@ -311,7 +407,8 @@ pub fn derive_members(inp: &Value) -> Value {
             for x in others {
                 let i = good.iter().filter(|g| g.1 == x).map(|g| g.0).min().unwrap();
                 let nm = s.uname(i);
-                out.push(json!(["csplit", nm, format!("{} is at {} in the original, colour {}'s first member at {}", nm, om[&i].0, c, stay)]));
+                let note = format!("{} is at {} in the original, colour {}'s first member at {}", nm, om[&i].off, c, stay);
+                out.push((CsplitLine { func: fname.into(), var: Elem(nm) }.into(), note));
             }
         }
     }
@@ -322,17 +419,41 @@ pub fn derive_members(inp: &Value) -> Value {
     by.sort_keys();
     for (b, cs) in by {
         for w in cs.windows(2) {
-            out.push(json!(["cjoin", format!("{} {}", s.uname(w[0].1), s.uname(w[1].1)), format!("colours {} and {} both at {} in the original", w[0].0, w[1].0, b)]));
+            out.push((CjoinLine { func: fname.into(), a: Elem(s.uname(w[0].1)), b: Elem(s.uname(w[1].1)) }.into(),
+                format!("colours {} and {} both at {} in the original", w[0].0, w[1].0, b)));
         }
     }
-    json!(out)
+    out
 }
 
+/// A colour line's words after FUNC.
+fn rest(d: &Directive) -> String {
+    d.to_string().splitn(3, ' ').nth(2).unwrap_or("").to_string()
+}
+
+/// The same for tools/c2force.py's x64 run.
 pub fn answer(inp: &Value) -> Result<Value, String> {
+    fn field<T: serde::de::DeserializeOwned>(inp: &Value, k: &str) -> Result<T, String> {
+        serde_json::from_value(inp[k].clone()).map_err(|e| format!("frame: {k}: {e}"))
+    }
+    let s: Snap = field(inp, "s")?;
+    let om = om_of(&field::<Vec<(i64, i64, i64, i64)>>(inp, "om")?);
+    let fname = inp["fname"].as_str().unwrap_or("");
     Ok(match inp["op"].as_str().unwrap_or("") {
-        "slots" => derive_slots(inp),
-        "colours" => derive_colours(inp),
-        "members" => derive_members(inp),
+        "slots" => {
+            let r = derive_slots(&s, &om, field::<Option<HashMap<i64, i64>>>(inp, "offs")?.as_ref(), inp["frame"].as_i64());
+            json!({"out": r.moves.iter().map(|m| json!([m.name, m.off, m.note])).collect::<Vec<_>>(), "agree": r.agree,
+                "conflicts": r.conflicts.iter().map(|c| json!([c.a, c.b, c.off, c.wants])).collect::<Vec<_>>()})
+        }
+        "colours" => {
+            let widths = field::<Option<Vec<i64>>>(inp, "widths")?.unwrap_or(vec![2, 4, 8]);
+            let names = field::<Option<HashMap<i64, String>>>(inp, "names")?;
+            json!(derive_colours(&s, &om, fname, &widths, inp["up"].as_bool().unwrap_or(false), names.as_ref()).iter().map(|p| match p {
+                Proposal::Line { line, note } => json!([fname, line.kind(), rest(line), note]),
+                Proposal::Skip(why) => json!([fname, "skip", why, ""]),
+            }).collect::<Vec<_>>())
+        }
+        "members" => json!(derive_members(&s, &om, fname).iter().map(|(d, note)| json!([d.kind(), rest(d), note])).collect::<Vec<_>>()),
         op => return Err(format!("frame: unknown op {}", op)),
     })
 }

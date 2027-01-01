@@ -229,3 +229,101 @@ def follow(a, src, cl, fname, asm_vs, c2name, keep, residual, summary, t0, say=p
             rec["icount"] = rep if isinstance(rep, str) else dict(
                 ours=rep.get("ours"), orig=rep.get("orig"), classes=rep.get("classes"), runs=len(rep.get("runs", [])))
     return rec
+
+
+# ------------------------------------------------------------- what the engine asks for (crates/forcerun, after.rs)
+def parse_levers(text):
+    """{region: [WANTED label]} from schedwant's report (`-- region K ...` headers, `WANTED a + b` lines)."""
+    out, reg = {}, None
+    for ln in text.splitlines():
+        m = re.match(r"-- region (\d+) ", ln)
+        if m:
+            reg = int(m.group(1))
+            continue
+        m = re.match(r"\s+WANTED (\S.*?)\s*$", ln)
+        if m and reg is not None:
+            out.setdefault(reg, []).append(m.group(1))
+    return out
+
+
+def source_levers(src, cl, func, asm_vs, asm_func=None, timeout=None, keep=None):
+    """schedwant on the STOCK compile (no directive file, no inline / flow lines: its levers are edits to the stock
+    source) against the original: {region: [WANTED label]}, or a string saying why there is none (a failure, the
+    deadline). Same source, flags and c2 build as the derive (--c2 passed explicitly)."""
+    import c2build
+    cmd = [sys.executable, os.path.join(HERE, "schedwant.py"),
+           "--c2", c2build.cli_name(), src, "--func", func, "--asm-vs", asm_vs]
+    if asm_func:
+        cmd += ["--asm-func", asm_func]
+    if keep:
+        cmd += ["--keep", keep]
+    try:
+        r = subprocess.run(cmd + ["--"] + list(cl), capture_output=True, text=True, env=clean_env(), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "schedwant did not finish in %d s" % timeout
+    if r.returncode:
+        return "schedwant failed (exit %d): %s" % (r.returncode, (r.stderr or r.stdout).strip().splitlines()[-1:])
+    return parse_levers(r.stdout)
+
+
+def meaning(label):
+    """What one perturbation of the DAG is in the source."""
+    import c2trace                                  # (loads the engine)
+    return json.loads(sys.modules["c2scope_py"].c2force("text", json.dumps({"op": "lever_meaning", "label": label})))
+
+
+def report_levers(levers, cap=4, regions=8):
+    """The verdict block's lines for source_levers' result."""
+    if isinstance(levers, str):
+        print("# source levers for the issue order: not read (%s)" % levers)
+        return
+    if not levers:
+        print("# source levers for the issue order: schedwant finds no single perturbation (or pair) of the stock "
+              "compile's DAG that gives the original's order in any region (an operand sort or the statement order "
+              "itself: `schedwant.py SRC --func F --asm-vs ORIG`)")
+        return
+    print("# source levers for the issue order (schedwant on the STOCK compile; region and lex numbers are the stock "
+          "compile's, not those of the forced compile's order lines): each WANTED change, made in the source, gives the "
+          "original's order there with stock cl")
+    for r in sorted(levers)[:regions]:
+        for lab in levers[r][:cap]:
+            print("#   region %d: %-28s %s" % (r, lab, meaning(lab)))
+        if len(levers[r]) > cap:
+            print("#   region %d: (%d more: `schedwant.py SRC --func F --asm-vs ORIG`)" % (r, len(levers[r]) - cap))
+    if len(levers) > regions:
+        print("#   (%d more region(s) with levers)" % (len(levers) - regions))
+
+
+def main(argv):
+    """c2ffollow.py ASK.json ANSWER.json: one step after a derive that ends short of the original; its report on stdout.
+    regions: c2fregions' summary of the forced listing (null: a small function); levers: schedwant's source changes;
+    follow: slotwant and icount."""
+    import argparse
+    sys.stdout.reconfigure(line_buffering=True)
+    with open(argv[0]) as f:
+        q = json.load(f)
+    a = argparse.Namespace(**q)
+    if a.op == "regions":
+        import c2fregions, tsweep
+        orig, res = tsweep.orig_instrs(a.asm_vs), None
+        if a.by_regions or (a.score != "whole" and len(orig) >= c2fregions.MIN):
+            lines, res = c2fregions.Regions(tsweep.listing_instrs(a.base, a.func), orig).lines(
+                tsweep.listing_instrs(a.forced, a.func))
+            print("\n".join(lines))
+            res = dict(res, scored_by_searches=a.by_regions)
+    elif a.op == "levers":
+        lv = source_levers(a.src, a.cl, a.func, a.asm_vs, a.asm_func, keep=os.path.join(a.keep, "schedwant"),
+                           timeout=1800 if a.left is None else max(30, int(a.left)))
+        report_levers(lv)
+        res = lv if isinstance(lv, str) else [dict(region=r, lever=x, meaning=meaning(x)) for r in sorted(lv) for x in lv[r]]
+    else:
+        import c2build
+        WANTS[:] = a.wants
+        res = follow(a, a.src, a.cl, a.func, a.asm_vs, c2build.cli_name(), a.keep, a.classes, a.summary, time.time())
+    with open(argv[1], "w") as f:
+        json.dump(res, f)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

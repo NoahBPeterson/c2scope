@@ -80,9 +80,6 @@ def c2force_inline_offline_tests():
           [("_callbig", "_big#1", "_big", 1, False, False, False), ("_callfi", "_fi#1", "_fi", 1, None, True, False),
            ("_nest", "_inner#1", "_inner", 1, True, True, True),
            ("_nest", "_inner#1/_add1#1", "_add1", 2, True, True, True)])
-    check("c2force inline: the default derive runs inline first; it is a derive kind (offline)",
-          (C.derive_kinds(None)[0], "inline" in C.DERIVE_KINDS, C.derive_kinds("inline,reg")), ("inline", True,
-                                                                                                ["inline", "reg"]))
     old = list(C.INLINE_MORE)
     d = _tf.mkdtemp(prefix="c2force_inl_more_")
     C.INLINE_MORE[:] = ["inline _f g no"]

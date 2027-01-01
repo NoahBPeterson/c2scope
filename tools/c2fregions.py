@@ -28,6 +28,7 @@ report(listing) is the per-region summary the run prints. tools/c2force.py: --sc
 import bisect, re, seqmatch
 import tsweep
 
+MIN = 500           # --score auto: regions from this many instructions of the original
 _REG = re.compile(r"\b(?:e?[abcd]x|[abcd][lh]|e?[sd]i|e?[sb]p|xmm\d|st\(\d\)|st)\b", re.I)
 _NUM = re.compile(r"(?<![\w$@?])-?(?:0x[0-9a-f]+|\d+)\b", re.I)
 

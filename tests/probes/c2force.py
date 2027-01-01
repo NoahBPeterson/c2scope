@@ -382,13 +382,13 @@ def c2force_sched_tests():
     # derive: a wanted order 1 6 4 2 (the traced one is 1 2 4 6) puts lex 6 before the predecessors it waits on (its
     # mov eax,[eax] overwrites the eax that 2 and 4 read): closed over them, 4 and 2 are pulled up before 6 in the
     # wanted order's own sequence, so the chain is 1<4<2<6, which applies
-    code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force\n"
-            "regs = c2force.sched_regions(%r, [], %r, '_args')\n"
-            "k, texts, lexo, want, how, dag = regs[0]\n"
-            "w = [1, 6, 4, 2] + [x for x in lexo if x not in (1, 2, 4, 6)]\n"
-            "d = c2force.derive_orders([(k, texts, lexo, w, 'test', dag)], '_args')\n"
+    code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force, c2fask\n"
+            "os.makedirs(%r, exist_ok=True)\n"
+            "r = c2fask.sched(dict(src=%r, cl=[], func='_args', keep=%r, asm_vs=None, asm_func=None, regions=[]))[0]\n"
+            "w = [1, 6, 4, 2] + [x for x in r['issued'] if x not in (1, 2, 4, 6)]\n"
+            "d = c2force.rs_call('sched', dict(op='derive_orders', fname='_args', regions=[[0, r['issued'], w, 'test', r['pred']]]))\n"
             "print(json.dumps([d[0][2], d[0][4][0] if d[0][4] else None, d[0][4][1] if d[0][4] else None]))"
-            % (HERE, src, os.path.join(keep, "close")))
+            % (HERE, os.path.join(keep, "close"), src, os.path.join(keep, "close")))
     r = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
     try:
         raw, closed, waits = _json.loads(r.stdout.strip().splitlines()[-1])
@@ -797,14 +797,16 @@ def c2force_spill_ordinal_tests():
                   dict(t="so", npass=1, gr=0x200, num=35, name="g_game"),     # its GLOBREG reused below
                   dict(t="so", npass=2, gr=0x200, num=35, name="imm0")],
           "rows": [dict(name="imm0", gr=0x200, id=35, npass=2, cls=0, imm=k0, out="ebp")],
-          "immof": {(1, 0x100): k0, (2, 0x200): k0}}
-    o = _cf.spill_ordinals(fn)
+          "immof": [[1, 0x100, k0], [2, 0x200, k0]]}
+    ordinals = lambda f: {(n, k): v for n, k, v in _cf.rs_call("regs", dict(op="spill_ordinals", classes=[0, None], fn=f))["k"]}
+    seen = lambda f: dict(_cf.rs_call("regs", dict(op="spill_ordinals", classes=[0, None], fn=f))["seen"])
+    o, n1 = ordinals(fn), seen(fn)
     fn2 = dict(fn, dec=fn["dec"][1:])                                         # the reused GLOBREG alone
-    o2 = _cf.spill_ordinals(fn2)
+    o2, n2 = ordinals(fn2), seen(fn2)
     check("c2force spill ordinals: k0#1 is the DLL's 2nd k0 sighting with pass 1's row-less zero, its 1st without "
           "it (g_game's sighting at the reused GLOBREG is not a k0 one: it counted before, and k0#1 was sent as #2, "
           "never reached); 2 k0 sightings for 1 row (the not-reached note)",
-          (o.get(("k0", 1)), o.get(("_seen", "k0")), o2.get(("k0", 1)), o2.get(("_seen", "k0"))), (2, 2, 1, 1))
+          (o.get(("k0", 1)), n1.get("k0"), o2.get(("k0", 1)), n2.get("k0")), (2, 2, 1, 1))
 
 
 c2force_spill_ordinal_tests()
@@ -1027,12 +1029,12 @@ def c2force_flow_tests():
     import c2force as _cf
     before = [(0, {0: "a", 1: "b"}), (1, {0: "x", 1: "y", 2: "x"}), (2, {0: "p", 1: "q"})]
     after = [(0, {0: "a", 1: "b"}), (1, {0: "z", 1: "w"}), (2, {0: "x", 1: "x", 2: "y"}), (3, {0: "p", 1: "q"})]
-    got, gone = _cf.remap_orders([("f", 1, [2, 1]), ("f", 2, _cf.Hold([1, 0])), ("f", 0, [1, 0]), ("f", 9, [0, 1])],
-                                 before, after, say=lambda s: None)
+    r = _cf.rs_call("sched", dict(op="remap_orders", before=before, after=after, odirs=[
+        ["f", 1, [2, 1], False], ["f", 2, [1, 0], True], ["f", 0, [1, 0], False], ["f", 9, [0, 1], False]]))
+    got, gone = r["out"], r["gone"]
     check("c2force remap_orders: a chain follows its region's instructions (r1 -> r2, lex by text and rank; a hold stays a "
           "hold); a chain of no known region is dropped",
-          ([(f, r, list(c), type(c).__name__) for f, r, c in got], [x[1] for x in gone]),
-          ([("f", 2, [1, 2], "list"), ("f", 3, [1, 0], "Hold"), ("f", 0, [1, 0], "list")], [9]))
+          (got, [x[1] for x in gone]), ([["f", 2, [1, 2], False], ["f", 3, [1, 0], True], ["f", 0, [1, 0], False]], [9]))
 
 
 def c2force_written_set_tests():
@@ -1081,23 +1083,16 @@ def c2force_written_set_tests():
     # keeps it as hold (bdiff 4 -> 0)
     _c2force(src, "--func", "args", "--force", "hold:0:5<6", "--keep", os.path.join(keep, "k3"))
     orig = _orig_listing(os.path.join(keep, "k3", "forced", "sched.obj"), "_args", os.path.join(keep, "o3.s"))
-    code = ("import sys, os, json; sys.path.insert(0, os.path.join(%r, 'tools')); import c2force\n"
-            "regs = c2force.sched_regions(%r, [], %r, '_args', %r, '_args')\n"
-            "dags = {x[0]: x[5] for x in regs}\n"
-            "o = [('_args', 0, [5, 6])]\n"
-            "out = c2force.drop_worse(%r, [], %r, '_args', '_args', %r, [], [], [], o, {'order': list(o)}, dags=dags)\n"
-            "print(json.dumps(c2force.order_lines(out[3])))"
-            % (HERE, src, os.path.join(keep, "h", "sched"), orig, src, os.path.join(keep, "h"), orig))
-    r = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
-    try:
-        got = _json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        got = None
-        print(r.stdout[-2000:], r.stderr[-2000:])
+    given, wfile = os.path.join(keep, "h.c2force"), os.path.join(keep, "w3.c2force")
+    with open(given, "w") as f:
+        f.write("order _args 0 5 < 6\n")
+    out = _c2force(src, "--func", "args", "--asm-vs", orig, "--directives", given, "--derive", "scratch", "--revise",
+                   "--write-directives", wfile)
+    got = [x.strip() for x in open(wfile) if not x.startswith("#")] if os.path.exists(wfile) else None
     check("c2force derive: an order pair refused not-ready whose blocking node does not wait on the later one is tried "
           "as hold and kept (args `order 5<6` -> `hold 5<6`, the original's code)",
           (got, bool(_re.search(r"order pairs refused not-ready in the derived chains: r0 5<6 \(lex 5 waits on 3\)",
-                                r.stdout))), (["hold _args 0 5 < 6"], True))
+                                out))), (["hold _args 0 5 < 6"], True))
     # (4) --budget: past the deadline no kind is derived; the report and the file say what was left out
     wfile = os.path.join(keep, "w4.c2force")
     out = _c2force(src, "--func", "args", "--asm-vs", orig, "--budget", "0", "--write-directives", wfile)
@@ -1121,10 +1116,13 @@ def c2force_written_set_tests():
             " ('add', 'eax, 1'), ('mov', 'esp, ebp'), ('pop', 'ebp'), ('ret', '')]\n"
             "orig = [('sub', 'esp, 0xc'), ('mov', 'eax, dword ptr [esp + 0x10]'), ('inc', 'eax'),"
             " ('add', 'esp, 0xc'), ('ret', '')]\n"
-            "k = c2force.rest_kinds(ours, orig)\n"
+            "side = c2force.tsweep._rs_side\n"
+            "k = c2force.rs_call('score', dict(x64=False, va0=None, win=8, want=['residual'], ours=side(ours, ours),"
+            " orig=side(orig, orig), frame_point=False))['residual']['lines']\n"
+            "k = [x[1] for x in k]\n"
             "fn = {'rows': [{'name': 'a', 'out': 'eax'}, {'name': 'a', 'out': 'esi'}]}\n"
-            "c2force.WSEG['a'] = {}\n"
-            "m = c2force.mixed_note(fn, 'a', 'mixed votes (esi->edi:3 eax->ecx:1): not derived')\n"
+            "m = c2force.rs_call('regs', dict(op='mixed_note', fn=fn, name='a', searched=True, note="
+            "'mixed votes (esi->edi:3 eax->ecx:1): not derived'))\n"
             "print(json.dumps([[x.split(':')[0] for x in k], m]))" % HERE)
     r = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
     try:
