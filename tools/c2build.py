@@ -49,7 +49,11 @@ A non-default build is described by tools/c2builds/<build>.json:
                           SchSelectInstrs has the cmp-delay rule (cl 15.00, docs/c2/port-1500.md)
 The toolchain lives in work/toolchain/c2-<build> (VS2005-style layout VC/Bin, VC/INCLUDE, VC/LIB, SDK/Include,
 SDK/Lib, so tools/msvc.py runs it unchanged) and work/toolchain/c2-<build>-trace (patched c2.dll + c2trace.dll).
-Create both with:  uv run tools/c2build.py setup --c2 13.10 [--from DIR] [--sdk DIR] [--sal DIR]
+Create both with:  uv run tools/c2build.py setup --c2 13.10 [--from DIR] [--include DIR] [--lib DIR] [--link DIR]
+[--sdk DIR] [--sal DIR]. It checks all of them first and lists everything that is missing at once. What the
+set-up can do without is a note; run the same command again with the option it names and the files are added to the
+toolchain that is there. link.exe, the libraries and sal.h are needed where the build compiles c2trace.dll itself
+(a table without "dll_build", e.g. 13.10) and a note elsewhere.
 Setup ends by checking that the table carries every function the tools hook (`c2build.py names [--all] [--full]`
 runs the same check). A full function index work/index/<build>/c2.dll.csv (every name carried over by
 tools/c2port.py, or built from the build's own public PDB with tools/pdbindex.py --out) is not needed by any tool:
@@ -509,6 +513,70 @@ def drop_telemetry(bin_dir):
             os.remove(os.path.join(bin_dir, f))
 
 
+LINK_FILES = re.compile(r"(link\.exe(\.config)?|cvtres\.exe|dbghelp\.dll|ms(pdb|obj)\w*\.dll)$", re.I)
+
+
+def _nonempty(d):
+    return os.path.isdir(d) and bool(os.listdir(d))
+
+
+def _has(d, name):
+    return os.path.isdir(d) and any(f.lower() == name for f in os.listdir(d))
+
+
+def setup_missing(src_bin, inc, lib, link, sdk, sal, own_dll=False):
+    """(what stops the set-up, what only some compiles need): every missing thing, each with the option that gives it.
+    own_dll: the set-up compiles c2trace.dll with this very compiler, so it cannot do without the linker, the C library
+    and, when there is an SDK, sal.h."""
+    stop, notes = [], []
+    needed = stop if own_dll else notes
+    if not _has(src_bin, "cl.exe"):
+        stop.append("cl.exe: not in %s (--from DIR)" % src_bin)
+    if not _nonempty(inc):
+        stop.append("the compiler's headers: no %s (--include DIR: the include folder of the same Visual C++ version)" % inc)
+    if not _has(src_bin, "link.exe") and not (link and _has(link, "link.exe")):
+        needed.append("link.exe: not in %s; cl without /c fails with D2027 (--link DIR: a folder with link.exe)" % (link or src_bin))
+    if not _nonempty(lib):
+        needed.append("libraries: no %s; compiling works, linking does not (--lib DIR)" % lib)
+    sdk_inc = tcpath(sdk, "Include")
+    for sub, what in (("Include", "<windows.h> will not be found"), ("Lib", "programs cannot be linked with Windows libraries")):
+        if not os.path.isdir(tcpath(sdk, sub)):
+            notes.append("Windows SDK: no %s; %s (--sdk DIR: a folder with Include and Lib)" % (tcpath(sdk, sub), what))
+    spec = tcpath(sdk_inc, "specstrings.h")
+    if os.path.isfile(spec) and not any(_has(d, "sal.h") for d in (inc, sdk_inc, sal) if d):
+        if re.search(rb'#\s*include\s*[<"]sal\.h[>"]', open(spec, "rb").read()):
+            needed.append("sal.h: the SDK's specstrings.h includes it and none of the folders has it, so <windows.h> fails "
+                         "with C1083 (--sal DIR: a folder with sal.h, such as VC/include of Visual C++ 2005 or 2008)")
+    return stop, notes
+
+
+def add_missing(tc, tr, lib, link, sdk, sal):
+    """Files a toolchain that is already there lacks: only adds, never replaces."""
+    def note(what, src):
+        print("added %s from %s" % (what, src))
+    if link and os.path.isdir(link):
+        for root in (tc, tr):
+            dst = os.path.join(root, "VC", "Bin")
+            for f in sorted(os.listdir(link)) if os.path.isdir(dst) else []:
+                if LINK_FILES.match(f) and not _has(dst, f.lower()):
+                    shutil.copy(os.path.join(link, f), os.path.join(dst, f))
+                    note(f, link)
+    inc = os.path.join(tc, "VC", "INCLUDE")
+    if sal and _has(sal, "sal.h") and not _has(inc, "sal.h"):
+        shutil.copy(tcpath(sal, "sal.h"), os.path.join(inc, "sal.h"))
+        note("sal.h", sal)
+    dst = os.path.join(tc, "VC", "LIB")
+    if _nonempty(lib) and os.path.isdir(dst) and not _nonempty(dst):
+        shutil.copytree(lib, dst, dirs_exist_ok=True)
+        note("the libraries", lib)
+    for sub in ("Include", "Lib"):
+        src, dst = os.path.realpath(tcpath(sdk, sub)), os.path.join(tc, "SDK", sub)
+        if os.path.isdir(src) and os.path.isdir(dst) and not os.path.islink(dst) and not os.listdir(dst):
+            os.rmdir(dst)                # the empty folder an earlier set-up made for a missing SDK
+            link_dir(src, dst)
+            note("SDK/" + sub, src)
+
+
 def setup(argv):
     import argparse
     ap = argparse.ArgumentParser(prog="c2build.py setup")
@@ -520,21 +588,35 @@ def setup(argv):
                     help="directory with bin/ include/ lib/ (or modern VC/Tools/MSVC/<ver>/) of the compiler")
     ap.add_argument("--sdk", default=d.get("sdk", os.path.join(mb, "vc9sp1", "WinSDK")), help="Windows SDK root (Include/, Lib/)")
     ap.add_argument("--sal", default=d.get("sal", os.path.join(mb, "sal")), help="directory holding a sal.h for SDK 6.0A headers")
+    ap.add_argument("--include", help="the compiler's headers, when --from has only bin/")
+    ap.add_argument("--lib", help="the compiler's libraries, when --from has only bin/")
+    ap.add_argument("--link", help="a folder with link.exe (and its DLLs), when the compiler's bin/ has none")
     a = ap.parse_args(argv)
     if t is None:
         sys.exit("setup is for non-default builds: pass --c2 13.10 (the 14.00 toolchain is set up by setup.py)")
     src_bin, src_inc, src_lib = _resolve_modern_vc(a.src, t.get("arch", "x86"))
+    src_inc, src_lib = a.include or src_inc, a.lib or src_lib
+    for opt, d, want in (("--include", a.include, None), ("--lib", a.lib, None), ("--link", a.link, "link.exe")):
+        if d and not (_has(d, want) if want else _nonempty(d)):
+            sys.exit("%s %s: %s" % (opt, d, "no %s in it" % want if want else "no such folder, or it is empty"))
+    tc = toolchain()
+    own_dll = not t.get("dll_build")
+    stop, notes = setup_missing(src_bin, src_inc, src_lib, a.link, a.sdk, a.sal, own_dll)
     c2 = os.path.join(src_bin, "c2.dll")
     if not os.path.isfile(c2):
-        sys.exit("no %s" % c2)
+        sys.exit("\n  ".join(["setup: nothing was written; missing:", "c2.dll: no %s (--from DIR)" % c2] + stop + notes))
     got = sha256(c2)
     if got != t["c2_sha256"]:
         other = [n for n in os.listdir(os.path.join(ROOT, "tools", "c2builds")) if n.endswith(".json")
                  and json.load(open(os.path.join(ROOT, "tools", "c2builds", n))).get("c2_sha256") == got]
         sys.exit("%s is not c2.dll %s (sha256 %s)%s" % (c2, t["version"], got,
                  "; it is %s: use --c2 %s" % (other[0][:-5], other[0][:-5]) if other else ""))
-    tc = toolchain()
-    if not os.path.isdir(tc):
+    fresh = not os.path.isdir(tc)
+    if fresh and stop:
+        sys.exit("\n  ".join(["setup: nothing was written; missing:"] + stop + notes))
+    if fresh:
+        for n in notes:
+            print("note: " + n)
         os.makedirs(os.path.join(tc, "VC"))
         shutil.copytree(src_bin, os.path.join(tc, "VC", "Bin"))
         ex = tcpath(a.src, "extra")
@@ -555,7 +637,6 @@ def setup(argv):
                 link_dir(src, os.path.join(tc, "SDK", sub))
             else:
                 os.makedirs(os.path.join(tc, "SDK", sub))
-                print("note: no %s; <windows.h> will not be found" % src)
         print("toolchain %s (c2.dll %s)" % (relpath(tc, ROOT), t["version"]))
     tr = toolchain(True)
     if not os.path.isdir(tr):
@@ -563,6 +644,13 @@ def setup(argv):
         shutil.copytree(os.path.join(tc, "VC", "Bin"), os.path.join(tr, "VC", "Bin"))
         for rel in ("VC/INCLUDE", "VC/LIB", "SDK"):
             link_dir(os.path.join(tc, rel), os.path.join(tr, rel))
+    add_missing(tc, tr, src_lib, a.link, a.sdk, a.sal)
+    if not fresh:                        # what the toolchain of an earlier, perhaps interrupted, set-up still lacks
+        vc = os.path.join(tc, "VC")
+        stop, _ = setup_missing(os.path.join(vc, "Bin"), os.path.join(vc, "INCLUDE"), os.path.join(vc, "LIB"), None,
+                                os.path.join(tc, "SDK"), None, own_dll)
+        if stop:
+            sys.exit("\n  ".join(["setup: %s is still missing:" % relpath(tc, ROOT)] + stop))
     for d in (tc, tr):
         drop_telemetry(os.path.join(d, "VC", "Bin"))
     import c2trace

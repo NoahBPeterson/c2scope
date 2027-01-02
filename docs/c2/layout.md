@@ -62,6 +62,15 @@ label, **[C code + trace]**), the epilogues of `MdmInsertEntryExit`, and FgCodeM
 label addresses between passes overstates the moves (58 of 150): labels are coalesced and their tuples reused, so a
 label "moves" when only its tuple was recycled.
 
+### 1.2 Which step moved a block, on your own source (13.10)
+
+`c2trace.py il SRC --func F --c2 13.10 --at @FgSimpleFoldCmps@4,@LgBuildLoopGraph@8,@SymGarbageCollection@4,@FgCodeMotion@4 -- FLAGS`
+prints the IL, blocks in order, at four points. Follow one call or line through the sections: moved between the 1st and the
+2nd, it was the DFS order (§2); between `@LgBuildLoopGraph@8` and the `@SymGarbageCollection@4` after it, a loop exit moved
+out of its loop (§4). Checked on a probe: an `if (..) { h(1); goto tail; }` inside a loop stays in place in the first two and is
+behind the loop's call in the third. 13.10 has no `FgDFOReorderLoopRecog` of its own, so `laysim.py` (which reads
+that pass) does not run on it, and none of this reads the order the original's source had.
+
 ## 2. The DFS rule, stated so it can be applied by hand
 
 `FgAddAllArcs` 10b28910 walks the blocks in lexical order and, for each label, adds an arc from every block

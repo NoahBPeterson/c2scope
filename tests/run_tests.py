@@ -7141,6 +7141,9 @@ def symkeys17_rs_tests():
         if VERBOSE or r.returncode or not m:
             print(r.stdout[-3000:], r.stderr[-2000:])
         check("%s (tests/%s_saved.py)" % (what, name), (r.returncode == 0 and int(m.group(2)) >= least) if m else r.stderr[-300:], True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "test_c2build_setup.py")], capture_output=True, text=True, cwd=HERE)
+    check("c2build.py setup lists everything missing and adds it later (tests/test_c2build_setup.py)",
+          r.returncode == 0 or (r.stdout + r.stderr)[-500:], True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "toolchain_saved.py")], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^toolchain_saved: (\d+) of (\d+) the same", r.stdout, re.M)
     if VERBOSE or not m or m.group(1) != m.group(2):

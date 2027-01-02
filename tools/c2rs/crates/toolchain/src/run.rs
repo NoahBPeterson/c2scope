@@ -197,7 +197,12 @@ impl<'a> Tracer<'a> {
             // (two whole DLLs, compared once per process)
             let (mine, own) = (std::fs::read(join(&bin, "c2.dll")).ok(), std::fs::read(ws.original_c2(&build.id)).ok());
             if own.is_none() {
-                return refused(format!("the original c2.dll is missing: {} (the set-up puts it there)", ws.original_c2(&build.id)));
+                let how = if build.id.is_default() {
+                    "uv run python setup.py --vs2005 DIR".to_string()
+                } else {
+                    format!("uv run tools/c2build.py setup --c2 {} --from DIR", build.id.as_str())
+                };
+                return refused(format!("the original c2.dll is missing: {}\nset this compiler up first: {how}", ws.original_c2(&build.id)));
             }
             if mine.is_none() || mine == own || !is_file(&join(&bin, "c2trace.dll")) {
                 return refused("traced toolchain not installed: uv run tools/c2trace.py install");
