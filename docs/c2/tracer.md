@@ -917,6 +917,18 @@ How the two are followed:
 What it cannot tell: two neighbouring cases with other instructions and no readable pick between them are named together
 (`case 7 or case 9`); an original built from other declarations can differ in operand order all over the function through
 the symbol keys (`symkeys.py sites`), which shows here as each such case's own; Color's registers are taken as they are.
+Two operands loaded the other way round show as `issue order`, not `operand order`: the instructions are the same.
+Bytes of the original's frame that no instruction touches are seen only through the slots they move: the report then names
+a size (`size:#5=12`) and cannot say whether a larger local, a local nothing uses or alignment is there; one element more
+is tried only at cases whose instructions differ. A second switch whose table neartriage cannot bound is not cut, and the
+notes count the instructions that are in no row.
+One edit per change is looked for: where a new local both adds a slot and widens another, the notes say how many elements
+the kept edits explain (`634 of 638 .. with: add:new,224,1,643`) and the rows that name the others are `unclear`.
+
+Cost (cl 13.10.3052 on a shared laptop, generated switches; the times of one run varied by up to 2x): 13,234 instructions
+and 3,480 picks 20 to 43 s, of it 7 s the traced compile; 17,645 and 4,691: 35 s; 22,691 and 5,969: 76 to 138 s, of it 20 to
+32 s the compile. `--from` leaves out the compile.
+
 Builds: those with both the scratch and the slots hooks (support-matrix.md). Tests: `case_report_tests`.
 
 ## `tsweep.py`: sweep variants scored by trace numbers

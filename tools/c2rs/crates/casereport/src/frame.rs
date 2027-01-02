@@ -143,14 +143,15 @@ fn add(s: &Snapshot, size: i64, uses: i64, at: usize, conf: &str) -> String {
     format!("add:new,{size},{uses},{},conf={conf}", at.clamp(lo, hi))
 }
 
-/// The neighbours of an `add:` edit: other use counts, other places among its equals.
-fn near(s: &Snapshot, edit: &str) -> Vec<String> {
+/// The neighbours of an `add:` edit: other use counts, other places among its equals, the sizes slots are off by.
+fn near(s: &Snapshot, edit: &str, steps: &[i64]) -> Vec<String> {
     let f: Vec<&str> = edit.splitn(5, ',').collect();
     let (true, [_, size, uses, at, conf]) = (edit.starts_with("add:"), &f[..]) else { return vec![] };
     let (Ok(size), Ok(uses), Ok(at), Some(conf)) = (size.parse(), uses.parse::<i64>(), at.parse::<usize>(), conf.strip_prefix("conf=")) else { return vec![] };
     let places = [1, 2, 4, 8, 16, 32].into_iter().map(|d| add(s, size, uses, at.saturating_sub(d), conf));
     let counts = [uses - 1, uses + 1, uses + 2, uses + 4].into_iter().filter(|u| *u > 0).map(|u| add(s, size, u, usize::MAX, conf));
-    places.chain(counts).collect::<BTreeSet<_>>().into_iter().collect()
+    let sizes = steps.iter().map(|d| add(s, d.abs(), uses, usize::MAX, conf));
+    places.chain(counts).chain(sizes).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// The edits that the differing instructions of a case allow.
@@ -265,7 +266,7 @@ pub fn read(s: &Snapshot, cases: &Cases, ours: &Listing, ours_text: &[(String, S
         let mut scored = score(&pool);
         let mut best: Vec<usize> = (0..pool.len()).collect();
         best.sort_by_key(|k| std::cmp::Reverse(scored[*k]));
-        let more: Vec<(Option<usize>, String)> = best.iter().take(12).flat_map(|k| near(s, &pool[*k].1).into_iter().map(|e| (pool[*k].0, e))).collect();
+        let more: Vec<(Option<usize>, String)> = best.iter().take(12).flat_map(|k| near(s, &pool[*k].1, &steps).into_iter().map(|e| (pool[*k].0, e))).collect();
         scored.extend(score(&more));
         let tried: Vec<&(Option<usize>, String)> = pool.iter().chain(&more).collect();
         let Some(top) = scored.iter().max().copied().filter(|t| t.0 > now.0 && (t.1 >= now.1 + 2 || now.0.0 - t.0.0 >= 2)) else { break };
@@ -304,6 +305,10 @@ pub fn read(s: &Snapshot, cases: &Cases, ours: &Listing, ours_text: &[(String, S
     // what is left: three slots or more in a row, all off by one amount
     let names: HashMap<ElemId, String> = s.elems.keys().map(|i| (*i, s.ename(*i))).collect();
     let rest = |i: &ElemId| want[i] - got.0.get(i).copied().unwrap_or(0);
+    if believed && right < want.len() && !edits.is_empty() {
+        let short: Vec<&str> = edits.iter().map(|e| e.split_once(",conf=").map_or(e.as_str(), |x| x.0)).collect();
+        notes.push(format!("slots: {right} of {} elements at the original's offset with: {}", want.len(), short.join(" ")));
+    }
     let mut k = 0;
     while k < by_place.len() {
         let d = rest(&by_place[k].1);

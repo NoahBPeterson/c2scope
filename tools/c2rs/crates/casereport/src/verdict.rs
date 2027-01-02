@@ -83,7 +83,7 @@ fn one(cases: &Cases, w: &Walk, regs: &Registers, slots: &Slots, r: usize) -> Ve
         // the scheduler reads the registers: another one can move an instruction
         let shifted = (0..w.picks.len()).any(|k| w.picks[k].row == Some(r) && !w.active[k].is_empty());
         return if shifted { verdict(Kind::Unclear, "the cursor is shifted here, and the order may follow from the registers".into()) }
-               else { verdict(Kind::Own, "issue order".into()) };
+               else { verdict(Kind::Own, "issue order: the scheduler's (schedwant.py), or two operands evaluated the other way round (symkeys.py sites)".into()) };
     }
     if let (Registers::Own(a), _) | (_, Slots::Own(a)) = (regs, slots) {
         return verdict(Kind::Own, a.clone());
