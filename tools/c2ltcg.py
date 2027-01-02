@@ -247,8 +247,8 @@ def main(argv):
             sys.exit("c2ltcg: missing object/library: %s" % p)
 
     import importlib, c2build
-    if snap is not None and not (sub in ("slots", "sched") or (sub in ("regs", "scratch") and c2build.get("arch") == "x64")):
-        sys.exit("c2ltcg %s: --snap is supported only with slots and sched, or with regs/scratch on x64" % sub)
+    if snap is not None and not (sub in ("slots", "sched") or (sub in ("regs", "scratch") and "ncol" in (c2build.get("hooks") or {}))):
+        sys.exit("c2ltcg %s: --snap is supported only with slots and sched, or with regs/scratch on a build with NColor probes" % sub)
     if sub == "sched" and rest[:1] == ["diff"]:
         sys.exit("c2ltcg sched: `diff` compares two compiler builds on ordinary objects: use c2sched_x64.py diff")
     if sub == "slots":

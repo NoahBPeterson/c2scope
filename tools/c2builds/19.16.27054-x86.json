@@ -83,6 +83,9 @@
         "align_base",
         "build_PData_seg"
     ],
+    "anti_rva": [
+        7208164
+    ],
     "arch": "x86",
     "c2_sha256": "1457c71eaed3e71faea83c4f890a712876bf552d2462ebce237964a45c490c6b",
     "dll": {
@@ -2201,7 +2204,7 @@
             "10207911=ecx>4>8>4$,ecx>4>4,ecx>4>0xc,ecx>8>0x1c>4~1006a3a0$,ecx>8>0>0x1c>4~1006a3a0$,ecx>8>0>0>0x1c>4~1006a3a0$"
         ],
         "ncol_fn": "@NColor@4=te3ec>0>0>4$",
-        "ncol_pref": "1023398f=ebp>-0x14*16:4:0x38:0x34,ebx>4>0x48,ebp>-4#4",
+        "ncol_pref": "1023398f=ebp>-0x14*16:4:0x38:0x34,ebx>4>0x48,ebp>-4#4,ebp>-4>0#4",
         "ncol_state": "1017e351=tfe40>0,tfe24>0,tfe44>0#%(nblk)d,tfdf8>0#%(ntup)d,tfdf0>0#%(ninfo)d,te428>0"
     },
     "image_base": "10000000",

@@ -241,10 +241,10 @@ impl Reader<'_> {
                 }
             }
             let (at, n) = (at + pr.len(), self.t.anti_words().len());
-            st.anti = match self.t.modern() {
-                Some(m) => Some(m.anti_rva.iter().map(|a| Some(self.base.wrapping_add(*a))).collect()),
-                None if v.len() >= at + n => Some((at..at + n).map(|i| v.word(i)).collect()),
-                None => None,
+            st.anti = if !self.t.anti_rva.is_empty() {
+                Some(self.t.anti_rva.iter().map(|a| Some(self.base.wrapping_add(*a))).collect())
+            } else {
+                (v.len() >= at + n).then(|| (at..at + n).map(|i| v.word(i)).collect())
             };
             (st.avail, st.prefwin) = (Some(avail), Some(win));
         } else if v.len() == 7 && is_list(v, 6) {
@@ -269,7 +269,11 @@ fn region(t: &Target, x: &mut Candidate, role: Role, v: &Values) -> Result<(), L
             x.prefs.push(w.into_iter().filter_map(|(r, n)| Some((t.reg(r)?, n))).collect());
             x.anti_r.extend(v.word(1));
             if is_list(v, 2) {
-                x.useable.push(t.bits(list(v, 2)?));
+                let mut w = list(v, 2)?;
+                if is_list(v, 3) {
+                    w.extend(list(v, 3)?); // the set's second node, where the hook reads it
+                }
+                x.useable.push(t.bits(w));
             }
         }
         Role::Coverage if v.len() >= 6 => {

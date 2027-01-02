@@ -4,10 +4,12 @@ use crate::build::zmm;
 
 /// The opcode of a REG leaf; SYMBOL, CONST, .. SCALED follow it.
 const OPREG_1700: u32 = 0x4fb;
+const OPREG_1700_X86: u32 = 0x528;
 
 fn opreg(build: &str) -> Option<u32> {
     match build {
         "19.16.27054-x64" => Some(0x6aa),
+        "19.16.27054-x86" => Some(0x703),
         "19.29.30159-x64" => Some(0x70a),
         "19.38.33145-x64" => Some(0x7aa),
         _ => None,
@@ -27,6 +29,7 @@ pub fn raw_words(lines: &[String], build: &str) -> Result<Vec<String>, String> {
         return Ok(lines.to_vec());
     }
     let from = opreg(build);
+    let to = if build.ends_with("-x86") { OPREG_1700_X86 } else { OPREG_1700 };
     let mut in_leaf = false;
     lines.iter().map(|ln| {
         let words = |s: &str| s.split_whitespace().map(|x| u32::from_str_radix(x, 16).map_err(|_| format!("IL dump: {ln:?}: {x:?} is no word"))).collect::<Result<Vec<u32>, _>>();
@@ -43,7 +46,7 @@ pub fn raw_words(lines: &[String], build: &str) -> Result<Vec<String>, String> {
                 }
                 if std::mem::replace(&mut in_leaf, true) && w.len() > 4 {
                     if let Some(op) = from.filter(|op| (*op..=op + 8).contains(&w[2])) {
-                        w[2] -= op - OPREG_1700;
+                        w[2] -= op - to;
                     }
                     w[4] &= 0xffff;
                     if w[3] & 0xff == 1 && w.len() > 7 && w[7] & 0x20 != 0 {
