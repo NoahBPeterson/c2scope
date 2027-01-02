@@ -129,7 +129,10 @@ impl Target {
                 format!("ecx>{:#x}>8", m.l_prefwin), format!("ecx>{:#x}>0xc", m.l_prefwin), format!("ecx>{:#x}>4", m.l_tied),
                 "ecx>4>0x48".into(),
             ]),
-            Kind::X64 | Kind::X86 => v.extend(["ecx>0x3c>8", "ecx>0x3c>0xc", "ecx>0x38>0x20", "ecx>4>0x44"].map(String::from)),
+            Kind::X64 | Kind::X86 => {
+                let (num, anti) = self.sym_offsets;
+                v.extend(["ecx>0x3c>8".into(), "ecx>0x3c>0xc".into(), format!("ecx>0x38>{num:#x}"), format!("ecx>4>{anti:#x}")]);
+            }
         }
         v.extend(["ecx".into(), format!("t{:x}>0", self.tls(0xf640)), "ecx>4".into()]);
         v

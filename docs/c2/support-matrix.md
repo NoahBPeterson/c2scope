@@ -48,6 +48,7 @@ has no table: every tool was written for it first.
 
 ## Change log
 
+- 2027-01-02: partial port of the x86 compiler of Visual Studio 2017 15.9 (`19.16.27054-x86`, `--c2 19.16-x86`): `c2trace` raw / il, `c2ncol --why`, `c2ltcg regs` (docs/c2/port-1916-x86.md). No column in the table yet.
 - 2027-01-01: new `scratch --cases` (13.10.3052, 14.00): the cases of a big switch, own / inherited / unclear; `rasim scratch` takes `cur:N:REG`, `c2slots.py what` takes `del:NAME`.
 - 2027-01-01: new `sumorder` (13.10.3052, 14.00): the C++ edit that turns a wrong commutative sort round.
 - 2026-12-22: `symkeys levers` searches once more with hash keys when frame, tmp and glob give no answer, and names the source line of a
