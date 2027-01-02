@@ -54,6 +54,12 @@
   "pas_ovl": "51254334"
  },
  "functions": {
+  "?TupReplaceBranchTarget@@YIXPAUtagTUPLE@@0H@Z": [
+   "1121c0",
+   122,
+   "pdb",
+   "?TupReplaceBranchTarget@@YIXPAUtagTUPLE@@0H@Z"
+  ],
   "@LoptRewriteUnfoldableCmp@12": [
    "65400",
    102,

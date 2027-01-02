@@ -3331,8 +3331,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
             "NColSubsumption",
         )
         for ver, exp_funcs, exp_absent, extra in (
-            ("19.16.27054-x64", 350, 69, ("@tailmatch@12",)),
-            ("19.29.30159-x64", 352, 66, ("@tailmatch@12", "@GetInlinee@28", "@InlineInlinee@28")),
+            ("19.16.27054-x64", 350, 71, ("@tailmatch@12",)),
+            ("19.29.30159-x64", 352, 68, ("@tailmatch@12", "@GetInlinee@28", "@InlineInlinee@28")),
         ):
             t = json.loads((ROOT / "tools" / "c2builds" / f"{ver}.json").read_text(encoding="utf-8"))
             self.assertEqual(len(t["functions"]), exp_funcs)

@@ -1388,6 +1388,8 @@
   "5": "b"
  },
  "absent_functions": [
+  "LgBuildLoopGraph",
+  "TupReplaceBranchTarget",
   "LpAddNewChildLoop",
   "LgoEvaluateZero",
   "LoptRewriteUnfoldableCmp",

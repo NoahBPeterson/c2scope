@@ -4576,6 +4576,7 @@
   ]
  },
  "absent_functions": [
+  "TupReplaceBranchTarget",
   "LpAddNewChildLoop",
   "LgoEvaluateZero",
   "LoptRewriteUnfoldableCmp",

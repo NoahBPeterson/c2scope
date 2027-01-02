@@ -83,6 +83,12 @@
   "__tls_index": "106efa48"
  },
  "functions": {
+  "?LgBuildLoopGraph@@YIXPAUtagFUNC@@H@Z": [
+   "201700",
+   2313,
+   "pdb-name",
+   "?LgBuildLoopGraph@@YIXPAUtagFUNC@@W4LG_OPTIONS@@@Z"
+  ],
   "??$MscMergeSort@VTuple@@@@YIPAVTuple@@PAV0@P6IH00@ZPAPAV0@@Z": [
    "187d40",
    699,
@@ -2600,6 +2606,7 @@
   "450": "fcc"
  },
  "absent_functions": [
+  "TupReplaceBranchTarget",
   "AddStackElement",
   "AlignmentWins",
   "BetterToDefer",

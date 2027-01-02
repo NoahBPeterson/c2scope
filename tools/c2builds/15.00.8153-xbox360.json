@@ -19,6 +19,12 @@
   "sal": ""
  },
  "functions": {
+  "@TupReplaceBranchTarget@12": [
+   "cb25d",
+   93,
+   "sig",
+   "work/index (explored)"
+  ],
   "@dop2_Codegen@4": [
    "75bec",
    0,
@@ -950,6 +956,7 @@
  "reader_name": "ecx>4",
  "symkeys_sort_ret": "10b89a00",
  "absent_functions": [
+  "LgBuildLoopGraph",
   "LpAddNewChildLoop",
   "LgoEvaluateZero",
   "LoptRewriteUnfoldableCmp",

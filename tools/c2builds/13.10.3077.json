@@ -47,6 +47,12 @@
   "fpdump": "1"
  },
  "functions": {
+  "@TupReplaceBranchTarget@12": [
+   "5f0c1",
+   123,
+   "sig",
+   "work/index (sig)"
+  ],
   "@MainInit@8": [
    "829c",
    205,

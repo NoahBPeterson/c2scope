@@ -64,6 +64,12 @@
   "flim": "1"
  },
  "functions": {
+  "?LgBuildLoopGraph@@YIXPAUtagFUNC@@H@Z": [
+   "b63f0",
+   514,
+   "pdb-name",
+   "?LgBuildLoopGraph@@YIXPAUtagFUNC@@W4LG_OPTIONS@@@Z"
+  ],
   "@LgoEvaluateZero@12": [
    "6d150",
    6774,
@@ -2512,6 +2518,7 @@
   "363": "fcc"
  },
  "absent_functions": [
+  "TupReplaceBranchTarget",
   "AddStackElement",
   "BuildLiveOnEntryAndExitSets",
   "BvBitCount",

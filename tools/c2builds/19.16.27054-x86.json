@@ -1,5 +1,6 @@
 {
     "absent_functions": [
+        "TupReplaceBranchTarget",
         "AddStackElement",
         "AlignmentWins",
         "BetterToDefer",

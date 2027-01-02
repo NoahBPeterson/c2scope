@@ -2736,6 +2736,7 @@
   "216": "fcc"
  },
  "absent_functions": [
+  "TupReplaceBranchTarget",
   "BvBitCount",
   "FgDFOReorderLoopRecog",
   "GetReg",

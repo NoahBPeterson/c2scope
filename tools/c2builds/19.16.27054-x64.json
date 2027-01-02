@@ -1,5 +1,7 @@
 {
  "absent_functions": [
+  "LgBuildLoopGraph",
+  "TupReplaceBranchTarget",
   "AddStackElement",
   "AlignmentWins",
   "BetterToDefer",
