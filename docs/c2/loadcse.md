@@ -450,3 +450,24 @@ On three Mount & Blade functions solved by hand before (bdiff before and after):
 | `GameData::pick_random_item` 0x48ca30 | 23 | 36 | 14 |
 
 The idea and the three functions are from the Mount & Blade decompilation.
+
+### 10.1 An ordered compare repeated behind another branch: put the constant first (13.10.3052, 14.00, 15.00)
+
+**Symptom.** `test edi, edi / jl` twice on one register with no write between, the second usually inside an inlined helper;
+ours has it once. Found by the Mount & Blade project on `build_appearance` 0x482240 (edit distance 13 to 8).
+
+**Rule. [M]** In `if (T1) { if (other) ..; if (T2) .. }`, where T2 is the same test on the same local and there is a branch
+between the two:
+
+| T1 written | T2, written `x >= 0` |
+|---|---|
+| `x >= 0` | dropped |
+| `0 <= x` | **kept** |
+
+The same for `x < 5`, `x > 7` and an unsigned `x >= 9u`, each against its mirror, on all three builds. It makes **no** difference
+for `==` and `!=`, nor when only a store or nothing stands between the tests (then the second test is dropped either way), nor for the
+helper's form (if, ?:, early return, by value or by reference) or a loop around it. With nothing between, `x > -1` against
+`x >= 0` keeps both tests (two different constants).
+On `build_appearance`: `0L <= x`, `!(0L > x)` keep it too; `!(x < 0)`, `(long)x >= 0`, `x >= 0L` do not; mirroring the helper's
+test instead changes its other uses (measured there). Why is not traced; the two outcomes with and without a branch
+suggest two different passes. `rwsweep --families cmp` writes the mirrored compare. Test: `tests/probes/repeated_test.py`.

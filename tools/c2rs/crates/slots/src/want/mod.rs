@@ -84,10 +84,16 @@ impl Want {
 
     pub fn parse(s: &Snapshot, text: &str) -> R<Want> {
         let (kind, arg) = text.split_once(':').unwrap_or((text, ""));
-        let usage = || Error(format!("want '{text}': with:A,B apart:A,B at:A=OFF frame=N ncol:SIZE=N"));
+        let usage = || Error(format!("want '{text}': with:A,B apart:A,B at:A=OFF (or A@OFF) frame=N ncol:SIZE=N"));
         let size = |i: ElemId| s.elems.get(&i).map_or(0, |e| e.size);
         if let Some(v) = text.strip_prefix("frame=") {
             return Ok(Want::new(Kind::Frame(int0(v)?), 4));
+        }
+        // NAME@OFF, as the slots report prints an element: at:NAME=OFF
+        if let Some((nm, v)) = text.rsplit_once('@').filter(|_| !text.contains(':')) {
+            if let (Ok(a), Ok(v)) = (s.resolve(nm.trim()), int0(v)) {
+                return Ok(Want::new(Kind::At(a, v), size(a).max(4)));
+            }
         }
         match kind {
             "ncol" => {

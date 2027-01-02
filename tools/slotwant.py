@@ -14,7 +14,7 @@ This tool runs the other way, in four steps:
   1. the want. Explicit (--want, repeatable; NAME = a listing name such as _namebuf$118012, a name stem, L<line>
      (the element first referenced on that line) or #IDX; $T and tv temporaries are best named by L<line>):
        with:A,B     A shares B's slot (one colour)          apart:A,B    A and B in different slots
-       at:A=OFF     A at packer offset OFF                  frame=N      the frame (sub esp) is N bytes
+       at:A=OFF     A at packer offset OFF (or A@OFF)       frame=N      the frame (sub esp) is N bytes
        ncol:SIZE=N  N colours of SIZE bytes
      or derived from the original (--asm-vs / --image): its frame size, and for elements whose slot the original's
      aligned code shows (2+ votes, a majority) every pair that shares a slot in one listing and not in the other

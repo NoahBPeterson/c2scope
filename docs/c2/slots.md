@@ -606,3 +606,12 @@ Two commands need no compile: `c2slots.py log LOG --asm OUR.asm` gives the repor
 `tests/slots_saved.py` holds saved answers (1,323: reports and snapshots from logs of nine builds, what-ifs, the
 original's map, slotwant), recorded from the Python code the crate replaced on 2026-12-31. On 98 traced functions kept
 under work/slotwant the two gave the same reports, snapshots, what-ifs, searches and slotwant output.
+
+## A swapped pair can come from a third element
+
+Two elements with equal sort keys, in a frame that is sorted (rule 7: T > 128), stand as the unstable quicksort leaves them, so
+any other element's size, use count or place in the creation order can swap them. Mount & Blade
+`MissionBlocker::probe_interaction` 0x529ec0 (13.10.3052, their measurement): `this` and `j`, 4 bytes and 3 uses each, were swapped, and no
+spelling of either helped; `int nfound[2]`, whose second element nothing read, had to be two ints. slotwant tries uses, sizes and
+scopes of single elements; it does not split or merge elements or change the creation order. So when it finds nothing for a tied
+pair, look for an array or struct with a member that no instruction reads.

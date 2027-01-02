@@ -86,3 +86,12 @@ pulled in as well.
   that is one more fact about the original (it was noinline, or too big).
 
 With several BETTER callees, a last row tries them all at once. The JSON has the rows under `real`.
+
+## Two functions at one address
+
+The linker folds functions with identical code (ICF), so calls to one address may have been calls to two functions, one with its
+body in view and one without. The sign: in one caller a global stays in its register across the call, in its neighbours it is read
+again after a call to the same address. Mount & Blade `Party::tick_stats` 0x4b2c00 went from 2 to a match with a second,
+`inline`, too-big-to-inline const member of the same body beside the opaque one; giving the one function a body for everybody
+broke four matched functions in that file (their measurements). calleevis tests a callee for all its calls in F at once, so a better row
+here that makes other functions of the unit worse is a reason to try a twin. It does not test single call sites.
