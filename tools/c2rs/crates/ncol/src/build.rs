@@ -71,6 +71,7 @@ struct Hooks {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Dll {
     curfunctls: Option<String>,
+    snum: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -116,6 +117,8 @@ pub struct Target {
     pub il_spec: String,
     /// the TLS word of the current FUNC
     pub curfunc: String,
+    /// offsets in a SYM: its number, its anti-preference set (struct SYM of 19.16 on, or 17.00's tagSYM)
+    pub sym_offsets: (u32, u32),
     /// this build's register number -> 17.00's (RegNorm::ByName)
     by_name: HashMap<u32, u32>,
 }
@@ -190,7 +193,8 @@ impl Target {
             (None, _) => Kind::X64,
         };
         let curfunc = t.dll.curfunctls.unwrap_or_else(|| "dccc".into());
-        Ok(Target { build, kind, probes, leaf_walk: t.hooks.regs_cand, il_spec: t.hooks.il_spec.unwrap_or_default(), curfunc, by_name })
+        let sym_offsets = if t.dll.snum.as_deref() == Some("4") { (4, 0x48) } else { (0x20, 0x44) };
+        Ok(Target { build, kind, probes, sym_offsets, leaf_walk: t.hooks.regs_cand, il_spec: t.hooks.il_spec.unwrap_or_default(), curfunc, by_name })
     }
 
     pub fn modern(&self) -> Option<&Modern> {
@@ -324,5 +328,7 @@ pub(crate) mod tests {
         assert!(Target::load(&root, "").unwrap_err().contains("no NColor hooks"));
         assert!(target("17.00-x86").is_x86());
         assert_eq!(target("17.00-x86").tls(0xf65c), 0xf65c - 0x38);
+        let t = target("19.16-x86");
+        assert_eq!((t.is_x86(), t.tls(0xf640), t.sym_offsets), (true, 0xfde8, (4, 0x48)));
     }
 }

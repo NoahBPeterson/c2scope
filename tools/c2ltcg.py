@@ -293,12 +293,12 @@ def main(argv):
         return c2trace.main()
     if snap is not None:
         rest = list(rest) + ["--export", os.path.abspath(snap)]
-    if sub in ("regs", "scratch") and c2build.get("arch") == "x64":
+    if sub in ("regs", "scratch") and (c2build.get("arch") == "x64" or "ncol" in (c2build.get("hooks") or {})):
         # x64 (cl 17.00 / 19.29): one allocator, NColor, assigns every register (no Color / RegSimpleAssign pair):
         # both go to its report, c2ncol.py (docs/c2/ncolor.md); it needs --func F (c2ncol's own --export is reached
         # via --snap because --export names this wrapper's DLL exports)
         if not any(a == "--func" or a.startswith("--func=") for a in rest):
-            sys.exit("c2ltcg %s: on x64 this is c2ncol.py's NColor report, which needs --func F" % sub)
+            sys.exit("c2ltcg %s: on this build this is c2ncol.py's NColor report, which needs --func F" % sub)
         return importlib.import_module("c2ncol").main(rest + tail)
     mod = importlib.import_module(MODS[sub])
     if sub in ("tsweep", "rwsweep", "helpersweep"):      # these read sys.argv themselves
