@@ -152,6 +152,25 @@ a leaf chain lists its cases in descending value. s4: 77, 20, 1 | 300 | default 
 500 | default | 50000, 20000, 9000. e5: 200, 10 | 3000 | default | 500000, 40000. In the listing all compares
 of a subtree come first (`jg je je je jne` for s4), then its bodies in that order.
 
+### 3.3 A whole case in the middle of another one: a jump that is gone from the code (13.10)
+
+The order is made before constants are propagated, so a branch that is folded later still counts. Probe (cl 13.10.3077 /O2, a
+switch in a loop; source order 5, 10, 4, 9; case 5 holds a two-armed solver inlined twice and falls into 10) **[M]**:
+
+| in case 4 | order in the code | instructions |
+|---|---|---|
+| nothing | 5: solver 1, solver 2; 10; 4; 9 | 145 |
+| `if (z) goto arm;`, `int z = 0` or `bool z = false` at the top | 5: solver 1, solver 2's head and both-apply block; **4**; solver 2's arms and join; 10; 9 | 145 |
+| the same with `const int z = 0`, or `if (0)` | as with nothing: the front end removes the branch | 145 |
+| a test that is always false because of an earlier test of the same local | case 4 in the middle too; the earlier test is code | 151 |
+| a real `if (m) goto arm;` | case 4 in the middle too | 149 |
+
+(`arm` is the solver's first arm in its second copy; the jump falls from there through the rest of the solver.) It is the rule
+of §2: the walk takes the lexically latest successor first, so the source of the jump is visited before case 5, visits the arms,
+and they go behind it. The cases between the jump's source and the walk go in the middle as well: the same jump from case 9 puts
+4 **and** 9 there. So a block run in the middle of another case, with no jump between them, says that its source had a path into the
+later part that c2 folded; it does not say which statement that was.
+
 ## 4. Loop exits are moved out of the loop (LgRemoveBreakBlocks)
 
 `LgBuildLoopGraph` 10b85e90 (called at the end of FgDFOReorderLoopRecog) runs `LgRemoveBreakBlocks1`
