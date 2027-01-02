@@ -1640,3 +1640,43 @@ Measured on Spore (15.00), every place tried alone on the best text of 714 unsol
 edit up to 8 times on those 192 gave no further match and a median of 3% fewer differing instructions: these edits finish
 a function that is nearly right, they do not rescue one that is far off. The mixes are therefore not a lifter reading.
 
+## Variants of a switch's end (2027-01-01, not built)
+
+**Symptom.** In a big switch many cases differ from the original only in "jumps into a shared tail" against "has its own
+copy", with equal bodies otherwise. That is the exit label's jump list (il_fg.md, "What sets the order of a label's
+reference list"), not the cases: rewriting a case does not help.
+
+**The case** (Mount & Blade `Operation::execute`, 69,416 bytes, 590 cases, 13.10.3052 /O2 /MT /Gy /TP; measured by that
+project). Four versions that behave the same and differ only in how the switch ends:
+
+| | last case | `default:` | cases identical | size |
+|---|---|---|---|---|
+| A | `if (c) X; else Y; break;` | `report; break;` | 378 | 67,344 |
+| B | as A | `goto bad;` and, after the switch, `goto ok; bad: report; ok:` | 479 | 69,192 |
+| C | `if (c) { X; break; } Y; break;` | as B | 587 | 69,416 |
+| D | `if (c) { X; goto ok; } Y; break;` | as B | 590, MATCH | 69,416 |
+
+Traced there: in A no whole move of the exit's list before code generation; in B one (1,516 jumps) and an early partial one (591),
+because the if/else join stands right before the last jump to the exit; in C the whole move alone. D was not traced. D
+gives the bytes; it is not proof of the original's wording.
+
+**Is it general?** A probe of ours, a switch of 61 cases with four kinds of body, with the same four ends. Cases among the
+first 59 whose code differs from version A's, with nothing but the end changed (split at each case's own constant, so
+a rough count) **[M]**:
+
+| compiler | B | C | D |
+|---|---|---|---|
+| 13.10.3052, 13.10.3077 | 23 | 28 | 28 |
+| 14.00, 15.00 | 9 | 0 | 9 |
+
+So the end reaches the other cases on all four builds, and which ends are alike depends on the build. The probe has no original to
+match, so it does not say which end is right more often.
+
+**What to do in the lifter.** The original's layout does not show the wording: last case, report and exit are consecutive
+in all four. So write the variants and keep the one whose whole function is nearest (rdiff, bdiff), instead of choosing one rule:
+
+- the report inside `default`, or after the switch;
+- the last case as if/else, with an early `break`, or with an early `goto` to the exit label.
+
+That is at most 6 compiles for a function with a switch, and worth trying only when the symptom above is there. Measured on
+that function and no help: moving an empty case to the end, and dead statements after the last if/else.

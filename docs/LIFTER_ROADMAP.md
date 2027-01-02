@@ -474,6 +474,10 @@ gained).
 
 Tested and dropped: giving the lifter the real signatures of the functions a function calls (0 gained of 920).
 
+- **Ends of a switch as variants** (from Mount & Blade, 2027-01-01; not built): how a switch ends decides which shared tail
+  survives in its other cases (378 to 590 of 590 cases on one function). Write up to 6 ends, keep the nearest: lift2il.md, "Variants
+  of a switch's end".
+
 ## Parked (real, but not on the critical path now)
 
 - **Hidden temporaries / register rotation** (step 3): shown to work, fixed 3 of 459. An argument passed straight through
