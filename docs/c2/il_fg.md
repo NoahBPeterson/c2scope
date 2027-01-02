@@ -714,6 +714,25 @@ own reading on 13.10, "the earlier jump keeps its copy" (widget_mgr::set_size), 
 the reference order for other shapes (a label referenced from a jump table, jumps made by different passes)
 was not probed. **[I beyond these shapes]**
 
+**What sets the order of a label's reference list** (measured by the Mount & Blade project with hooks on
+`@TupReplaceBranchTarget@12`, 13.10.3052, on a 590-case switch where the exit label's list alone decided about 200 cases;
+not re-measured here):
+
+- A whole-label move (`FgTransferLabelRefsNoRemove`, `FgCoalesceLabelGroupBlks`) pushes each jump on the front, so it
+  **reverses** the list.
+- Each allocation round that reloads a value on the edges to the exit puts an airlock block in front of it. After Color
+  `FgCoalesceLabelGroupBlks` merges these one at a time, one whole move each: the number of blocks sets the final direction.
+  Moves before `dop2_Codegen` count too.
+- A join label directly before the last `goto exit` (the last case ends in if/else) gives an early, partial move, and
+  jumps added later stand in another order than the rest.
+- In the variant traced, a user label (`goto ok;`) survived the merge after Color, and its jumps joined the list in another
+  order than `break` jumps.
+
+So when many cases of a big switch differ only by which side keeps a shared tail, look at how the switch ends before
+the cases. Their function, by the wording of its end: `default:` reports and breaks, 378 of 590 cases identical; the report
+after the switch (`default: goto bad;`) with a last case in if/else, 479; the last case with an early `break`, 587; with `goto ok;`
+there instead, 590 and a byte match. That is one wording that gives the bytes, not proof of the original's.
+
 **The 13.10 functions.** No PDB (port-1310.md §3); the names come from the 6030 PDB by code matching. The
 merge functions, read in 3077 and placed in 3052 by the index (`sig`/`calls`) and, for the probes, by the
 unique masked byte context **[C]**:
