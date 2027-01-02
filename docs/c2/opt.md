@@ -262,6 +262,9 @@ reads it.
      use after the call; c4 `at02`; (re-verified, C++ game flags: `at1`, `atc`)
    - between two calls it behaves like a normal variable: `t + t` is one read, and a store through an
      **incoming pointer parameter does not kill it**; **[C]** (c4 `at01`, `at03`, `at07`; (re-verified, C++ game flags: `atq`)
+   - in a function of more than 10,000 instruction tuples (after inlining) even `int* p = &t;` with `p` unused counts as
+     escaping, for every call in the function; `setge [t]` or `setge cl; mov [t], cl` before a call shows which. **[C]**
+     (sched.md "The 10,000-instruction limit")
    - if the address is only used locally (`int* p = &t; *p += 1;`), the indirection is resolved and `t` is an
      ordinary variable; local arrays and structs whose address never escapes are tracked element by element
      (`arr[0] = 1; arr[1] = 2; return arr[0];` → `return 1`). **[C]** (c4 `at05`; d1 `ds08`, `ds09`, `ds12`; k1

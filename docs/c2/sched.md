@@ -375,6 +375,37 @@ symbol its own address set (index at [sym] + 0x5f); reaching definitions; `Compu
 `_NumDummyIndices`, = 3n + 6 in every dump); `ComputeDefAliasesClosure`; 16 indices for temporaries
 (`_FirstTmpvarPasIndex`); `ComputePointsAtSets`; `MapPointsAtSets`; `BuildPasTypeTables`, `BuildPASLists`.
 
+**The 10,000-instruction limit** [C]: `ComputeAddressTaken` counts the function's instruction tuples (`TUP_IS_INSTR`:
+IL tuples, not machine instructions) and, when there are **more than 10,000**, sets `FuncTooBigForReachingDefs` and
+returns 1. The count is taken after inlining and after the flow graph is built (`dop2_InitialOptsAndSetup`: `Inline`,
+`FgBuildFlowGraph`, `ItfBuildInterference`), so inlined bodies count, and once per function. For such a function:
+
+- locals, parameters and globals c2 would otherwise track get no reaching definitions
+  (`AllocateSymAliasInfoStructs`). A pointer variable that holds `&x` therefore "goes global" even when it is never
+  read again: `x` is then in the set of every call and dereference that touches unknown memory, in the whole function,
+  before the address is taken as well as after. Under the limit a dead `char* p = &x;` has no effect.
+- there is one scope only (n = 1): `MergeAliasedSyms` puts the address-taken locals of all scopes into one set, so
+  an inner block no longer limits which calls reach a local.
+- no callee summary is recorded for it (`ItfSummarizeFuncInterf`, `ItfFlagParamsGoingGlobal` are skipped), so its
+  callers treat it as an unknown function (callee.md).
+- dereferences of constant addresses get no constant-deref set, and `ItfCSERefineInfo` returns at once.
+
+Where this was read: the consequences in the 14.00 source; the compare with 0x2710 and the jump on "greater" inside
+`ComputeAddressTaken` in the DLLs of 13.10.3052 (107a3d4b), 13.10.3077 (1077be49), 14.00.50727.42 (10b725b6), 14.00.50727.762
+(10b74299), 15.00.30729.1 (510bb6cb), 17.00.61030 x86 (50e10dd6) and x64 (1010bf87), 19.38 x64 (1017b470). The same compare
+is in 13.00, 13.10.6030 and both Xbox 360 builds, in a function not identified there [I]. That the consequences are the
+same outside 14.00 is [I], except the first on 13.10.3052, which was measured: one switch function cut to different numbers of
+cases behaved as tracked at 8,756 machine instructions and as untracked at 10,211 (M&B 0x49fa10; the two counts
+are of the listing, the limit itself is in tuples).
+
+**What it does to a store of a compare** (`r = a >= 0; f();`) [C for the code path in 14.00, measured on 13.10.3052]: when
+`r` is in the set of a call that follows in the same block, Globregs undoes `r` as a register candidate
+(`Enterloads`, `UndoRegCandidate`: the call may read or write it), the copy from the compare's temporary stays a store, and the
+code is `setge cl; mov [r], cl`. When `r` is in no such set it stays a candidate, `SubsumePseudos` merges the
+temporary into it, and if it then gets no register the code is `setge byte ptr [r]`. A store with no such call between
+it and the end of its block folds either way. So `setge [mem]` in front of a call says that the call's set does not hold
+the local. `volatile` also gives the two-instruction form.
+
 **What a set is** [C]: two arrays indexed by set number: `_PointsAtSets[i]`, a list of symbols, and
 `_PointsAtSetBvs[i]`, a bit vector over **symbol numbers** (sym + 0x38), not set numbers. Bit 0 is
 `UnknownGlobMemSym` (the tracer prints it and `KnownGlobMemSym` as `s0`, kind 0xc, like the scope symbols).
