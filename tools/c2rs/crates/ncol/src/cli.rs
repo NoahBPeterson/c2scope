@@ -103,7 +103,7 @@ fn exported(a: &Args, t: &Target, p: &Plan, log: &str) -> Result<(Vec<Function>,
     fns.retain(|f| !f.cands.is_empty());
     for f in &mut fns {
         if a.options.il {
-            if t.modern().is_some() {
+            if t.next_first {
                 f.il = il::register_names(&il::raw_words(&f.il, &t.build)?);
                 f.il_pre = il::register_names(&il::raw_words(&f.il_pre, &t.build)?);
             }

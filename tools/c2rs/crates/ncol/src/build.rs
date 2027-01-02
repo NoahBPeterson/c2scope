@@ -82,6 +82,9 @@ struct Table {
     hooks: Hooks,
     #[serde(default)]
     dll: Dll,
+    /// where the anti-preference sets are, if static and the table has no `ncol` (19.16 x86)
+    #[serde(default)]
+    anti_rva: Vec<u32>,
     #[serde(default)]
     regnames: HashMap<String, String>,
 }
@@ -119,11 +122,16 @@ pub struct Target {
     pub curfunc: String,
     /// offsets in a SYM: its number, its anti-preference set (struct SYM of 19.16 on, or 17.00's tagSYM)
     pub sym_offsets: (u32, u32),
+    /// the static anti-preference sets; empty: they are in TLS (`anti_words`)
+    pub anti_rva: Vec<u32>,
+    /// a register set's node is `[next, base, low, high]`, not 17.00's `[base, low, high, next]`
+    pub next_first: bool,
     /// this build's register number -> 17.00's (RegNorm::ByName)
     by_name: HashMap<u32, u32>,
 }
 
 pub const X64_1700: &str = "17.00.61030-x64";
+const X86_1700: &str = "17.00.61030-x86";
 /// 17.00's first state word (maxLive): the TLS words from 0xf600 on move with it
 const STATE_WORD: u32 = 0xf698;
 
@@ -143,9 +151,10 @@ pub(crate) fn zmm(name: &str) -> Option<(&str, bool)> {
     (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some((n, high))
 }
 
-fn name_map(root: &Path, t: &Table) -> Result<HashMap<u32, u32>, String> {
+/// This build's register numbers to those of the 17.00 build `like`, by name.
+fn name_map(root: &Path, t: &Table, like: &str) -> Result<HashMap<u32, u32>, String> {
     let num = |k: &String| k.parse::<u32>().map_err(|_| format!("regnames: {k:?} is not a number"));
-    let old: HashMap<String, u32> = table(root, X64_1700)?.regnames.iter().map(|(k, n)| Ok((n.clone(), num(k)?))).collect::<Result<_, String>>()?;
+    let old: HashMap<String, u32> = table(root, like)?.regnames.iter().map(|(k, n)| Ok((n.clone(), num(k)?))).collect::<Result<_, String>>()?;
     let mut out = HashMap::new();
     for (k, n) in &t.regnames {
         let n = zmm(n).map_or(n.clone(), |(d, h)| format!("ymm{d}{}", if h { "h" } else { "" }));
@@ -186,15 +195,24 @@ impl Target {
         if probes.ncol.len() != 5 {
             return Err(format!("{build}.json: hooks.ncol has {} entries, not 5", probes.ncol.len()));
         }
-        let by_name = if t.ncol.as_ref().is_some_and(|m| m.reg_norm == RegNorm::ByName) { name_map(root, &t)? } else { HashMap::new() };
+        let newer = t.dll.snum.as_deref() == Some("4");
+        let by_name = match &t.ncol {
+            Some(m) if m.reg_norm == RegNorm::ByName => name_map(root, &t, X64_1700)?,
+            None if newer && t.arch == Some(toolchain::builds::Arch::X86) => name_map(root, &t, X86_1700)?,
+            _ => HashMap::new(),
+        };
         let kind = match (t.ncol.take(), t.arch) {
             (Some(m), _) => Kind::Modern(Box::new(m)),
             (None, Some(toolchain::builds::Arch::X86)) => Kind::X86,
             (None, _) => Kind::X64,
         };
         let curfunc = t.dll.curfunctls.unwrap_or_else(|| "dccc".into());
-        let sym_offsets = if t.dll.snum.as_deref() == Some("4") { (4, 0x48) } else { (0x20, 0x44) };
-        Ok(Target { build, kind, probes, sym_offsets, leaf_walk: t.hooks.regs_cand, il_spec: t.hooks.il_spec.unwrap_or_default(), curfunc, by_name })
+        let sym_offsets = if newer { (4, 0x48) } else { (0x20, 0x44) };
+        let (anti_rva, next_first) = match &kind {
+            Kind::Modern(m) => (m.anti_rva.clone(), true),
+            Kind::X64 | Kind::X86 => (t.anti_rva, newer),
+        };
+        Ok(Target { build, kind, probes, sym_offsets, anti_rva, next_first, leaf_walk: t.hooks.regs_cand, il_spec: t.hooks.il_spec.unwrap_or_default(), curfunc, by_name })
     }
 
     pub fn modern(&self) -> Option<&Modern> {
@@ -213,6 +231,8 @@ impl Target {
     pub fn avail_regs(&self) -> Vec<RegNum> {
         match &self.kind {
             Kind::X64 => (1..17).chain(320..352).map(RegNum).collect(),
+            // (19.16 has k0..k7 and zmm0..zmm7 before them)
+            Kind::X86 if self.next_first => (1..9).chain(205..221).map(RegNum).collect(),
             Kind::X86 => (1..9).chain(189..205).map(RegNum).collect(),
             Kind::Modern(m) => m.avail_regs.clone(),
         }
@@ -222,14 +242,16 @@ impl Target {
     pub fn prefwin_regs(&self) -> Vec<RegNum> {
         match &self.kind {
             Kind::X64 => (1..17).chain(112..128).map(RegNum).collect(),
+            Kind::X86 if self.next_first => (1..9).chain(93..101).map(RegNum).collect(), // zmm
             Kind::X86 => (1..9).chain(85..93).map(RegNum).collect(),
             Kind::Modern(m) => m.prefwin_regs.clone(),
         }
     }
 
-    /// How many anti-preference sets the state event reads (a modern build's are static).
+    /// The TLS words of the anti-preference sets, which the state event reads (none where they are static).
     pub fn anti_words(&self) -> &'static [&'static str] {
         match self.kind {
+            _ if !self.anti_rva.is_empty() => &[],
             Kind::X64 => &["t119c8>0", "t119cc>0", "t119d0>0"],
             Kind::X86 => &["t113cc>0"],
             Kind::Modern(_) => &[],
@@ -247,11 +269,15 @@ impl Target {
 
     /// 17.00's number of this build's register `n`; None: 17.00 has no such register.
     pub fn reg(&self, n: u32) -> Option<RegNum> {
-        let Some(m) = self.modern() else { return Some(RegNum(n)) };
         if (1..=64).contains(&n) {
             return Some(RegNum(n));
         }
-        match m.reg_norm {
+        let norm = match self.modern() {
+            Some(m) => m.reg_norm,
+            None if self.by_name.is_empty() => return Some(RegNum(n)),
+            None => RegNorm::ByName,
+        };
+        match norm {
             RegNorm::ByName => self.by_name.get(&n).copied().map(RegNum),
             RegNorm::Ranges1938 => Some(RegNum(match n {
                 120..=135 => n - 120 + 112, // zmm
@@ -265,13 +291,26 @@ impl Target {
     }
 
     /// The first node of a register set, `[base, low, high, _]` in 17.00's numbers. Here and in modern builds' `[next,
-    /// base, low, high]` it covers 64 registers.
+    /// base, low, high]` it covers 64 registers. (19.16 x86: both nodes where the hook reads two.)
     pub fn bits(&self, w: Vec<u32>) -> BitNode {
-        if self.modern().is_none() || w.len() < 4 {
+        if !self.next_first || w.len() < 4 {
             return BitNode(w);
         }
-        let m = w[2] as u64 | (w[3] as u64) << 32;
-        let regs: Vec<u32> = (0..64).filter(|i| m >> i & 1 != 0).filter_map(|i| self.reg(w[1].wrapping_add(i))).map(|r| r.0).collect();
+        let regs: Vec<u32> = w.chunks_exact(4).flat_map(|n| {
+            let m = n[2] as u64 | (n[3] as u64) << 32;
+            (0..64).filter(move |i| m >> i & 1 != 0).filter_map(move |i| self.reg(n[1].wrapping_add(i))).map(|r| r.0)
+        }).collect();
+        if self.is_x86() {
+            // (its xmm banks are 189..=204 in 17.00: two nodes, which ncolsim reads one after the other)
+            let mut nodes: std::collections::BTreeMap<u32, u64> = Default::default();
+            for r in &regs {
+                *nodes.entry(r & !63).or_default() |= 1 << (r & 63);
+            }
+            if nodes.is_empty() {
+                return BitNode(vec![0; 4]);
+            }
+            return BitNode(nodes.into_iter().flat_map(|(base, b)| [base, b as u32, (b >> 32) as u32, 0]).collect());
+        }
         let Some(base) = regs.first().map(|r| r & !63) else { return BitNode(vec![0; 4]) };
         let bits = regs.iter().filter(|r| (base..base + 64).contains(r)).fold(0u64, |a, r| a | 1 << (*r - base));
         BitNode(vec![base, bits as u32, (bits >> 32) as u32, 0])
@@ -330,5 +369,14 @@ pub(crate) mod tests {
         assert_eq!(target("17.00-x86").tls(0xf65c), 0xf65c - 0x38);
         let t = target("19.16-x86");
         assert_eq!((t.is_x86(), t.tls(0xf640), t.sym_offsets), (true, 0xfde8, (4, 0x48)));
+        assert_eq!((t.anti_rva.as_slice(), t.anti_words().len()), (&[0x6dfce4][..], 0));
+        // xmm0, fxmm0l, fxmm0s, zmm7 (17.00's ymm7), edi, k0
+        assert_eq!([117, 205, 213, 100, 8, 76].map(|n| t.reg(n).map(|r| r.0)), [Some(101), Some(189), Some(197), Some(92), Some(8), None]);
+        assert_eq!(t.bits(vec![0, 0, 0x1de, 0]).0, [0, 0x1de, 0, 0]);
+        // fxmm0l..fxmm7l
+        assert_eq!(t.bits(vec![0, 192, 0xff << 13, 0]).0, [128, 0, 7 << 29, 0, 192, 0x1f, 0, 0]);
+        // xmm0s..xmm7s: 189..=196, over two nodes
+        assert_eq!(t.bits(vec![1, 128, 0, 7 << 29, 0, 192, 0x1f, 0]).0, [128, 0, 0xff << 13, 0]);
+        assert_eq!(target("17.00-x86").bits(vec![0, 0x1de, 0, 0]).0, [0, 0x1de, 0, 0]);
     }
 }
