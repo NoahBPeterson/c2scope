@@ -169,7 +169,13 @@ switch in a loop; source order 5, 10, 4, 9; case 5 holds a two-armed solver inli
 of §2: the walk takes the lexically latest successor first, so the source of the jump is visited before case 5, visits the arms,
 and they go behind it. The cases between the jump's source and the walk go in the middle as well: the same jump from case 9 puts
 4 **and** 9 there. So a block run in the middle of another case, with no jump between them, says that its source had a path into the
-later part that c2 folded; it does not say which statement that was.
+later part that c2 folded; it does not say which statement that was. Paths that did the same on the probe with a source order
+of 4, 5, 10, 9 (the jump at the end of solver 2's both-apply block, to the start of case 4): `if (z) goto`; `s->t = 5; if
+(s->t == 4) goto` (the store stays); a real `switch` or compare on the type there (stays in the code). A `do` loop or a two-pass
+`for` over the solver, a step and `continue`, a type kept in a local, and if/else instead of the switch did not.
+
+`c2trace.py il SRC --func F --folded -- FLAGS` lists such paths of your own source: every conditional branch that is there
+when the order is made and folded before Lower, and where it led.
 
 ## 4. Loop exits are moved out of the loop (LgRemoveBreakBlocks)
 

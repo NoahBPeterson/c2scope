@@ -4,6 +4,7 @@
 usage: c2trace.py il <src> --func SUBSTR [--at PASS,PASS..] [--grep REGEX] [--count REGEX] [--plain] [--symtab | --symraw]
                     [--funcraw] [-- <cl args>]
        c2trace.py il <src> --func SUBSTR --diff PASS_A,PASS_B[,PASS_C..] [--addr] [-- <cl args>]
+       c2trace.py il <src> --func SUBSTR --folded [--at PASS,PASS..] [-- <cl args>]
 
 Each pass is a c2 function name from work/index/c2.dll.csv (e.g. @Color@4, @FgCodeMotion@4); the default is
 the per-function phases of il_pipeline.md §5.3 plus the passes around register allocation. At each pass entry
@@ -45,7 +46,9 @@ on 14.00, +0x1c on 19.38), not an absolute file line; 19.38's front end counts a
 differently from 17.00 (compiler convention, see port-1938.md).
 --grep keeps only instruction (I, A, C, P) lines whose text matches (plus a per-pass header);
 --count prints one line per pass with the number of matching I lines, which is the quickest way to see which pass
-changes something. --diff prints, per function, a unified diff of the IL between each consecutive pair of the
+changes something. --folded lists the conditional branches that exist when c2 fixes the block order (the first
+@LgBuildLoopGraph@8; --at FIRST,..,LAST names other passes) and are folded before code generation, each with the path that went with it: such a path
+still decides the order (docs/c2/layout.md 3.3). Lines count from the function's first. --diff prints, per function, a unified diff of the IL between each consecutive pair of the
 listed passes (tuple addresses, line and length fields dropped unless --addr), i.e. what the passes from A up to
 (not including) B did.
 
@@ -136,10 +139,11 @@ def raw_trace(a, texts, cl):
 def main(argv):
     ap = argparse.ArgumentParser(prog="c2trace.py il", usage=__doc__.replace("%", "%%"))
     ap.add_argument("--func", required=True)
-    ap.add_argument("--at", default=",".join(DEFAULT))
+    ap.add_argument("--at")
     ap.add_argument("--grep")
     ap.add_argument("--count")
     ap.add_argument("--diff")
+    ap.add_argument("--folded", action="store_true")
     ap.add_argument("--addr", action="store_true")
     ap.add_argument("--plain", action="store_true")
     ap.add_argument("--keep")
@@ -151,7 +155,12 @@ def main(argv):
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
     a.symtab = a.symtab or a.symraw          # --symraw: --symtab with the whole SYM record
-    at = [p for p in (a.diff or a.at).split(",") if p]
+    if a.folded:
+        if a.diff or a.grep or a.count:
+            sys.exit("--folded is a report of its own: no --diff, --grep or --count with it")
+        a.at = a.at or ("?LgBuildLoopGraph@@YIXPAUtagFUNC@@H@Z" if c2build.name().startswith(("15.00.3", "17.00"))
+                        else "@LgBuildLoopGraph@8") + ",@dop2_Codegen@4"
+    at = [p for p in (a.diff or a.at or ",".join(DEFAULT)).split(",") if p]
     if a.diff and len(at) < 2:
         sys.exit("--diff needs at least two passes: --diff PASS_A,PASS_B")
     hooks = _hooks()
@@ -175,7 +184,7 @@ def main(argv):
             sys.stdout.write(out)
         for o in ("grep", "count"):
             args += ["--" + o, getattr(a, o)] if getattr(a, o) else []
-        args += ["--" + o for o in ("addr", "leafkind", "symtab", "symraw", "funcraw") if getattr(a, o)]
+        args += ["--" + o for o in ("folded", "addr", "leafkind", "symtab", "symraw", "funcraw") if getattr(a, o)]
         report(args + (["--diff"] if a.diff else []), log)
     return rc
 

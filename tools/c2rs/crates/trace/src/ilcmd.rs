@@ -2,7 +2,7 @@
 //! such a trace needs. Usage: cmd.rs.
 
 use crate::events::{dumps, DumpText, LogError};
-use crate::il::{Arch, Line, Stream};
+use crate::il::{Arch, Block, Instr, Line, Stream};
 use crate::symtab;
 use c2core::Build;
 use regex::Regex;
@@ -80,6 +80,8 @@ pub struct IlOptions {
     pub grep: Option<Regex>,
     pub count: Option<Regex>,
     pub diff: bool,
+    /// The conditional branches of the first pass that are folded in a later one.
+    pub folded: bool,
     pub addr: bool,
     pub leaf_kinds: bool,
     pub symtab: bool,
@@ -200,6 +202,9 @@ pub fn report(log: &str, raw: Option<&str>, o: &IlOptions, b: &Build) -> Result<
     if o.diff {
         return Ok(diff(&passes, &o.names, o.addr));
     }
+    if o.folded {
+        return folded(&passes, &o.names);
+    }
     let mut out = String::new();
     for p in &passes {
         if let Some(rx) = &o.count {
@@ -251,6 +256,80 @@ fn diff(passes: &[Pass], order: &[String], addr: bool) -> String {
         }
     }
     out
+}
+
+/// A block by its first instruction, and the first function it calls when that is not it.
+fn block_text(b: Option<&Block>) -> String {
+    let Some(b) = b else { return "the end of the function".to_string() };
+    let show = |i: &Instr| format!("line {}: {} {}", i.line, i.op, [i.operands().trim(), &format!("{:#}", i.notes)].join(" ; ").trim_end_matches([' ', ';']));
+    let Some(first) = b.instrs().next() else { return "a block without instructions".to_string() };
+    match b.instrs().find(|i| i.op.to_string() == "OPCALL").filter(|c| c.tuple != first.tuple) {
+        Some(c) => format!("{} .. {}", show(first), show(c)),
+        None => show(first),
+    }
+}
+
+/// `--folded`: each conditional branch of a function's first dump that a later dump no longer has as one, and the path
+/// that went with it. Tuples keep their address up to Lower, which replaces every OPBRANCH: the dumps are read up to the
+/// first one of the last pass named, the entry of code generation.
+fn folded(passes: &[Pass], names: &[String]) -> Result<String, String> {
+    let branch = |i: &Instr| i.op.to_string() == "OPBRANCH";
+    let mut funcs: Vec<&str> = vec![];
+    for p in passes {
+        if !funcs.contains(&p.func) {
+            funcs.push(p.func);
+        }
+    }
+    let mut out = String::new();
+    for f in funcs {
+        let all: Vec<&Pass> = passes.iter().filter(|p| p.func == f).collect();
+        let first = all[0];
+        let Some(end_at) = names.last().and_then(|n| all.iter().position(|p| p.name == n)).filter(|k| *k > 0) else {
+            return Err(format!("--folded: {} was not seen at {} after {}: nothing to compare with", f, names.last().map_or("?", |n| n), first.name));
+        };
+        let later = &all[1..=end_at];
+        let at: Vec<HashMap<u32, &Instr>> = later.iter().map(|p| p.stream.instrs().map(|i| (i.tuple.0, i)).collect()).collect();
+        let blocks = first.stream.blocks();
+        let to = |t: u32| blocks.iter().position(|b| b.labels().any(|l| l.tuple.0 == t));
+        // through blocks that are only a jump, to where they lead
+        let end = |mut b: Option<usize>| {
+            for _ in 0..blocks.len() {
+                let Some(x) = b.and_then(|k| blocks.get(k)) else { break };
+                let mut is = x.instrs();
+                match (is.next(), is.next()) {
+                    (Some(g), None) if g.op.to_string() == "OPGOTO" => match g.target().and_then(|t| to(t.0)) {
+                        Some(n) => b = Some(n),
+                        None => break,
+                    },
+                    (None, _) => b = b.map(|k| k + 1),
+                    _ => break,
+                }
+            }
+            block_text(b.and_then(|k| blocks.get(k)))
+        };
+        let (mut total, mut rows) = (0, vec![]);
+        for (k, b) in blocks.iter().enumerate() {
+            for i in b.instrs().filter(|i| branch(i)) {
+                total += 1;
+                let Some(n) = at.iter().position(|d| !d.get(&i.tuple.0).is_some_and(|x| branch(x))) else { continue };
+                let (target, next) = (end(i.target().and_then(|t| to(t.0))), end(Some(k + 1)));
+                let (what, gone) = if at[n].contains_key(&i.tuple.0) {
+                    ("always taken", format!("gone: the fall-through path to   {}", next))
+                } else if b.instrs().any(|x| x.tuple != i.tuple && at[n].contains_key(&x.tuple.0)) {
+                    ("never taken, or both ways lead to one place", format!("gone: the jump to   {}", target))
+                } else {
+                    ("its whole block is gone", format!("it went to   {}\n      or on to   {}", target, next))
+                };
+                let test = b.instrs().take_while(|x| x.tuple != i.tuple).last().map_or(String::new(), |x| format!("{} {}, ", x.op, x.operands().trim()));
+                rows.push(format!("  line {}: {}{:#}\n      {} (seen at dump {} of {}); {}", i.line, test, i.notes, what, n + 2, later.len() + 1, gone));
+            }
+        }
+        let _ = writeln!(out, "== {}: {} of {} conditional branches at the first {} are folded before {}", f, rows.len(), total, first.name, all[end_at].name);
+        for r in rows {
+            let _ = writeln!(out, "{}", r);
+        }
+    }
+    Ok(out)
 }
 
 /// A unified diff with one line of context, without the file header; "" when equal.

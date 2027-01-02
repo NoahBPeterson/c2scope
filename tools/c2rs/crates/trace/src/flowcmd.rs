@@ -1,6 +1,6 @@
 //! The commands `c2trace.py il`, `merges` and `loopheads` run on a kept trace log (LOG `-`: from standard input).
 //!
-//!   c2scope trace il LOG --func F --passes P,P.. [--raw LOG2] [--grep RE | --count RE] [--diff [--addr]]
+//!   c2scope trace il LOG --func F --passes P,P.. [--raw LOG2] [--grep RE | --count RE] [--diff [--addr]] [--folded]
 //!           [--leafkind] [--symtab | --symraw] [--funcraw] [--c2 BUILD]
 //!       P: the names of the trace's hooks in order; --raw: the second compile's log --leafkind / --symtab read.
 //!   c2scope trace merges LOG --func F [--pairs] [--off HEX,..] [--all] [--c2 BUILD]
@@ -130,13 +130,14 @@ fn to_json<T: Serialize>(x: &T) -> Result<String, String> {
 
 fn il(argv: &[String]) -> Answer {
     let a = Args::parse(argv, &["--func", "--passes", "--raw", "--grep", "--count", "--c2"],
-                        &["--diff", "--addr", "--leafkind", "--symtab", "--symraw", "--funcraw"])?;
+                        &["--diff", "--folded", "--addr", "--leafkind", "--symtab", "--symraw", "--funcraw"])?;
     let o = IlOptions {
         func: a.need("--func")?.to_string(),
         names: a.need("--passes")?.split(',').map(String::from).collect(),
         grep: a.regex("--grep")?,
         count: a.regex("--count")?,
         diff: a.has("--diff"),
+        folded: a.has("--folded"),
         addr: a.has("--addr"),
         leaf_kinds: a.has("--leafkind"),
         symtab: a.has("--symtab") || a.has("--symraw"),
